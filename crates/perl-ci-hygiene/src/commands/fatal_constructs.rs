@@ -95,6 +95,7 @@ fn report_exit_hits(exit_violations: &[String]) {
     println!();
     println!("exit() is only allowed in:");
     println!("  - bin/ directories (CLI entry points)");
+    println!("  - src/main.rs (binary-root entry point)");
     println!("  - lifecycle.rs (LSP exit handler)");
     println!("==================================================");
     for hit in exit_violations {
@@ -111,7 +112,7 @@ fn report_success() {
     println!();
     println!("{YELLOW}Policy summary:{NC}");
     println!("  - abort(): NEVER allowed (banned everywhere)");
-    println!("  - exit():  allowed in bin/ and lifecycle.rs only");
+    println!("  - exit():  allowed in bin/, src/main.rs, and lifecycle.rs only");
     println!();
     println!("{YELLOW}Note: panic!/unwrap!/expect! are enforced by Clippy deny lints:{NC}");
     println!("  - clippy::panic, clippy::unwrap_used, clippy::expect_used");
@@ -154,7 +155,18 @@ fn normalize_path_for_match(value: &str) -> String {
 }
 
 fn is_allowlisted_exit_hit(path: &Path) -> bool {
-    path_has_component(path, "bin") || path.file_name().is_some_and(|name| name == "lifecycle.rs")
+    path_has_component(path, "bin")
+        || path.file_name().is_some_and(|name| name == "lifecycle.rs")
+        || is_binary_root_main(path)
+}
+
+/// A crate's binary root: `src/main.rs`, whose parent directory is exactly
+/// `src`. Component-exact, never a substring match, so `src/sub/main.rs`,
+/// `srcx/main.rs`, `src/main_helper.rs`, and a crate-root `main.rs` stay
+/// violations while `src/bin/main.rs` is already covered by the `bin` rule.
+fn is_binary_root_main(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "main.rs")
+        && path.parent().and_then(Path::file_name).is_some_and(|name| name == "src")
 }
 
 #[cfg(test)]
@@ -176,9 +188,22 @@ mod tests {
         assert!(is_allowlisted_exit_hit(Path::new(
             "crates/perl-lsp-rs/src/runtime/dispatch/lifecycle.rs"
         )));
-        assert!(!is_allowlisted_exit_hit(Path::new(r"crates\perl-ci-hygiene\src\main.rs")));
         assert!(!is_allowlisted_exit_hit(Path::new("crates/example/src/binary/helper.rs")));
         assert!(!is_allowlisted_exit_hit(Path::new("crates/example/src/binutils.rs")));
         assert!(!is_allowlisted_exit_hit(Path::new("crates/example/src/notlifecycle.rs")));
+    }
+
+    #[test]
+    fn allowlisted_exit_hit_matches_binary_root_main_only() {
+        // Positives: a crate binary root, on either separator, and the
+        // already-allowlisted src/bin/main.rs shape.
+        assert!(is_allowlisted_exit_hit(Path::new("crates/perl-core-test-runner/src/main.rs")));
+        assert!(is_allowlisted_exit_hit(Path::new(r"crates\perl-core-test-runner\src\main.rs")));
+        assert!(is_allowlisted_exit_hit(Path::new("crates/example/src/bin/main.rs")));
+        // Negatives: the rule is component-exact, not a substring match.
+        assert!(!is_allowlisted_exit_hit(Path::new("crates/example/src/sub/main.rs")));
+        assert!(!is_allowlisted_exit_hit(Path::new("crates/example/srcx/main.rs")));
+        assert!(!is_allowlisted_exit_hit(Path::new("crates/example/src/main_helper.rs")));
+        assert!(!is_allowlisted_exit_hit(Path::new("crates/example/main.rs")));
     }
 }
