@@ -5,7 +5,6 @@
 // Intentional stdout diagnostics: progress/timing output for this standalone test binary.
 #![allow(clippy::print_stdout)]
 
-
 /// Final hardening tests targeting the last 13 mutation survivors
 ///
 /// Based on partial mutation testing results, these survivors remain:
