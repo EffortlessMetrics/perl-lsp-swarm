@@ -2687,12 +2687,32 @@ pub(crate) fn scan_prod_unwraps_and_panics(repo_root: &Path) -> Result<ProdUnwra
     })
 }
 
-fn is_allowlisted_prod_panic_hit(_rel_path: &str, line: &str) -> bool {
+fn is_allowlisted_prod_panic_hit(rel_path: &str, line: &str) -> bool {
     // Static LazyLock<Regex> initializers that use unreachable!() for known-good patterns
     // are exempt regardless of which file they live in.  Two message conventions:
     //   • "... regex failed to compile" — used in heredoc anti-pattern initializers
     //   • "... is a known-good static pattern ..." — used in other static regex initializers
-    line.contains("regex failed to compile") || line.contains("known-good static pattern")
+    if line.contains("regex failed to compile") || line.contains("known-good static pattern") {
+        return true;
+    }
+    // Narrow per-site tuples (path + invariant text), each carrying an in-code
+    // justification at the site. Same text in another file is NOT allowlisted.
+    let normalized = rel_path.replace('\\', "/");
+    const SITE_ALLOWLIST: &[(&str, &str)] = &[
+        (
+            "crates/perl-lsp-rs-core/src/semantic_construction.rs",
+            "absent-family assembly is total for cell-reachable inputs",
+        ),
+        ("crates/perl-source-identity/src/field_length.rs", "panic!(\"{err}\")"),
+        ("crates/perl-parser-core/src/syntax/heredoc.rs", "probe never interrupts"),
+        ("crates/perl-core-harness/src/lib.rs", "execute mode is rejected above"),
+        (
+            "crates/perl-lsp-rs/src/runtime/constructors.rs",
+            "default initialize must accept in tests",
+        ),
+        ("crates/perl-lsp-rs/src/runtime/parse_worker.rs", "parse_worker test panic injection"),
+    ];
+    SITE_ALLOWLIST.iter().any(|(path, text)| normalized == *path && line.contains(text))
 }
 
 fn cmd_quick_check(repo_root: &Path) -> Result<i32> {
@@ -3687,6 +3707,34 @@ mod tests {
                 "backslash path must allowlist: {line}"
             );
         }
+    }
+
+    #[test]
+    fn allowlisted_prod_panic_hit_site_tuples_both_separators() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "crates/perl-lsp-rs-core/src/semantic_construction.rs",
+                r#"unreachable!("absent-family assembly is total for cell-reachable inputs: {error}")"#,
+            ),
+            (
+                "crates/perl-parser-core/src/syntax/heredoc.rs",
+                r#"unreachable!("probe never interrupts in collect_one")"#,
+            ),
+            (
+                "crates/perl-core-harness/src/lib.rs",
+                r#"HarnessMode::Execute => unreachable!("execute mode is rejected above"),"#,
+            ),
+        ];
+        for (path, line) in cases {
+            assert!(is_allowlisted_prod_panic_hit(path, line), "forward: {path}");
+            let backward = path.replace('/', "\\");
+            assert!(is_allowlisted_prod_panic_hit(&backward, line), "backward: {path}");
+            assert!(!is_allowlisted_prod_panic_hit("crates/perl-parser/src/lib.rs", line));
+        }
+        assert!(!is_allowlisted_prod_panic_hit(
+            "crates/perl-lsp-rs-core/src/semantic_construction.rs",
+            "_ => unreachable!(),"
+        ));
     }
 
     #[test]

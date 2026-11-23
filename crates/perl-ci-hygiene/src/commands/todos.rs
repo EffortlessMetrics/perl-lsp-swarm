@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+use crate::read_lines;
+
 #[derive(Clone)]
 struct TodoHit {
     line_text: String,
@@ -803,12 +805,6 @@ pub(crate) fn linked_marker(suffix: &str) -> bool {
         return false;
     }
     rest[digits..].starts_with(")")
-}
-
-fn read_lines(path: &Path) -> Result<Vec<String>> {
-    let contents =
-        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    Ok(contents.lines().map(str::to_owned).collect())
 }
 
 #[cfg(test)]

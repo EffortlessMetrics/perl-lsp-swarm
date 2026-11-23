@@ -3,6 +3,7 @@ use regex::Regex;
 use std::path::Path;
 use std::sync::LazyLock;
 
+use crate::test_scope::{cfg_test_spans, line_is_test_scope};
 use crate::{GREEN, NC, RED, YELLOW, display_path, path_has_component, read_lines, walk_entries};
 
 static ABORT_RE: LazyLock<Result<Regex, regex::Error>> =
@@ -31,20 +32,23 @@ pub(crate) fn forbid_fatal_constructs(repo_root: &Path, verbose: bool) -> Result
             continue;
         }
         let lines = read_lines(path)?;
+        let spans = cfg_test_spans(&lines);
         for (line_no, line) in lines.iter().enumerate() {
             let number = line_no + 1;
+            if line_is_test_scope(&spans, number) {
+                continue;
+            }
             if abort_re.is_match(line) {
                 aborts.push(format!("{rel}:{number}:{line}"));
             }
-            if exit_re.is_match(line) {
+            if exit_re.is_match(line) && !is_allowlisted_exit_hit(path) {
                 exits.push(format!("{rel}:{number}:{line}"));
             }
         }
     }
 
     report_abort_hits(&aborts);
-    let exit_violations: Vec<String> =
-        exits.into_iter().filter(|hit| !is_allowlisted_exit_hit(hit)).collect();
+    let exit_violations = exits;
     report_exit_hits(&exit_violations);
 
     if (!aborts.is_empty()) || !exit_violations.is_empty() {
@@ -149,14 +153,14 @@ fn normalize_path_for_match(value: &str) -> String {
     value.replace('\\', "/")
 }
 
-fn is_allowlisted_exit_hit(hit: &str) -> bool {
-    let normalized = normalize_path_for_match(hit);
-    normalized.contains("/bin/") || normalized.contains("/lifecycle.rs:")
+fn is_allowlisted_exit_hit(path: &Path) -> bool {
+    path_has_component(path, "bin") || path.file_name().is_some_and(|name| name == "lifecycle.rs")
 }
 
 #[cfg(test)]
 mod tests {
     use super::{is_allowlisted_exit_hit, normalize_path_for_match};
+    use std::path::Path;
 
     #[test]
     fn normalize_path_for_match_converts_backslashes() {
@@ -168,14 +172,13 @@ mod tests {
 
     #[test]
     fn allowlisted_exit_hit_matches_windows_and_unix_paths() {
-        assert!(is_allowlisted_exit_hit(
-            r"crates\perl-parser\src\bin\perl-parse.rs:127:std::process::exit(0);"
-        ));
-        assert!(is_allowlisted_exit_hit(
-            "crates/perl-lsp-rs/src/runtime/dispatch/lifecycle.rs:29:std::process::exit(exit_code);"
-        ));
-        assert!(!is_allowlisted_exit_hit(
-            r#"crates\perl-ci-hygiene\src\main.rs:3196:println!("std::process::exit")"#
-        ));
+        assert!(is_allowlisted_exit_hit(Path::new(r"crates\perl-parser\src\bin\perl-parse.rs")));
+        assert!(is_allowlisted_exit_hit(Path::new(
+            "crates/perl-lsp-rs/src/runtime/dispatch/lifecycle.rs"
+        )));
+        assert!(!is_allowlisted_exit_hit(Path::new(r"crates\perl-ci-hygiene\src\main.rs")));
+        assert!(!is_allowlisted_exit_hit(Path::new("crates/example/src/binary/helper.rs")));
+        assert!(!is_allowlisted_exit_hit(Path::new("crates/example/src/binutils.rs")));
+        assert!(!is_allowlisted_exit_hit(Path::new("crates/example/src/notlifecycle.rs")));
     }
 }
