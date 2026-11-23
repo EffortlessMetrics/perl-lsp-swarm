@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-11-22
+
+### Language intelligence
+#### Added
+- Native critic adds the strict-only maintainability rule native.maintainability.too_many_branches, which reports named subroutines with more than 10 branch points (#17716). ([#17716](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/17716))
+#### Fixed
+- Native critic distinguishes explicit strict and warnings imports from heredoc, quoted, POD, and data text, and recognizes imports sharing one line. ([#18010](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/18010))
+- Backslash-delimited substitution and transliteration replacements now preserve their closing delimiters, modifiers, and following statements. ([#18334](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/18334))
+- documentHighlight inside a subroutine now includes scalar element and last-index spellings of local array and hash containers (for example `$items[0]` and `$#items` with `@items`, `$h{k}` with `%h`) while excluding same-named subscript index operands and occurrences outside the enclosing sub. ([#18554](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/18554))
+- Go-to-definition and completion no longer go silent for the rest of a line when a `#` appears inside a string or regex earlier on that line; a `#` in a real comment still suppresses both (#19206). ([#19209](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/19209))
+### Editor behavior
+#### Fixed
+- Workspace diagnostic pulls clear stale findings after unsupported ranged edits and recover after full resynchronization without clearing unrelated files. ([#17999](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/17999))
+- DAP stackTrace at a stopOnEntry pause now returns the entry frame instead of an empty stack: the engine breakpoint acknowledgement no longer restores a stale pre-query execution state over a suspension the output reader published while the query was in flight, and a bare debugger prompt no longer downgrades an already-admitted source frame to an `<unknown>` placeholder. ([#18536](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/18536))
+### Performance and reliability
+#### Fixed
+- The push diagnostics stream no longer republishes byte-identical diagnostics once per settled keystroke, and no longer stalls behind background work it does not need. The publication sink now records a content hash of the committed diagnostics array and suppresses an outbound frame when a replacement carries the same document instance, the same early/full phase, and the same payload as the last committed publication (#18774) -- clears and phase changes still always send, and receipts plus active-document readiness still observe every accepted generation. The debounced publish path also stopped waiting for workspace-index readiness: an edit landing while the post-open index scan is still Building publishes from the current snapshot instead of blocking the diagnostics worker for up to two seconds, while pull diagnostics and workspace diagnostics keep their explicit wait-for-readiness behaviour. The Normal-mode diagnostic debounce default drops from 250ms to 50ms so a settled keystroke no longer carries a visible quarter-second tick, and the debouncer gained a maximum-deferral bound (four intervals from the first schedule) so continuous fast typing cannot postpone publication indefinitely. `PERL_LSP_DIAGNOSTIC_DEBOUNCE_MS` / `--diagnostic-debounce-ms` restore any other window. ([#18774](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/18774))
+- The nightly flake-detection lane no longer fails because one workspace package's lib target contains no unit tests: a zero-test block contributes no verdict that outranks COMPLETE_PASS once any block has observed a test, while the sweep-level NO_TESTS_DISCOVERED verdict still fires when nothing was observed (#18648). The extractor's own fixture suite now runs in the CI Gate Self-Tests lane instead of running nowhere. ([#19498](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/19498))
+### Packaging and distribution
+#### Added
+- perl-workspace-core gains non-executing Dist::Zilla environment adapter detection for #2980. `detect_dist_zilla` classifies `dist.ini` projects without executing `dzil` or plugins, admits `lib`/`t/lib` source roots, selects or rejects `.build` and `blib/*` generated roots with freshness and typed rejection reasons, records reviewed plugin registry notes from authoring facts, and admits only explicitly configured `dzil` executable candidates (never PATH-derived defaults). ([#18940](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/18940))
+### Developer experience
+#### Fixed
+- Six xtask pr_fast portfolio composition tests failed on main because the hardcoded gate-name snapshot in xtask/src/tasks/gates/non_rust_composition_tests.rs predated the regex_static_ratchet (#16334) and public_api_baseline_canonical (#18736) additions to the pr_fast tier; the snapshot now names both gates in policy order. ([#19133](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/19133))
+- Unit-test builds of `perl-lsp-rs` no longer bind the outbound writer to the process stdout. In a test build the process stdout is libtest's own event stream, so an LSP base-protocol frame written there landed on the `--format json` observation the nightly flake lane parses: the extractor reported `STREAM_INVALID`, the lane failed closed with exit 3 and zero test failures, and the retry, quarantine and stable-failure-issue steps never ran. Production is unchanged -- the stdio launcher still writes frames to stdout -- and tests that assert on emitted frames keep using `LspServer::with_io` / `LspServer::with_output` (#19459). ([#19459](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/19459))
+#### Security
+- The Cargo Deny policy-enforcement lane is green again on main: RUSTSEC-2026-0543 marks chrono as unmaintained with all versions affected and no safe upgrade available, so the advisory is disposed explicitly in deny.toml with an accurate reachability statement rather than by a dependency bump. chrono stays a direct dependency of six workspace crates; no published crate other than crates/perl-corpus links chrono at runtime (one use site there), plus two dev-target use sites in crates/perl-lsp-rs, and every remaining chrono use site is in publish = false workspace tooling. The disposition records bounded maintenance-abandonment exposure rather than claiming no risk, and the durable chrono migration to jiff or time is tracked separately (#19562) ([#19563](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/19563))
+
 <!-- changelog coverage: retrospective_covered_through = da86c123a (this PR's
      base commit, conservative floor for the audited range). Post-audit
      user-facing PRs merged after this PR was authored are NOT covered here
