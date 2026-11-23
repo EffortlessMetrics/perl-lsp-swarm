@@ -11,6 +11,9 @@
 //! - Memory safety in concurrent AST operations
 //! - Position tracking and UTF-16 conversion edge cases
 
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::{Parser, ast::Node};
 use proptest::prelude::*;
 use rstest::*;

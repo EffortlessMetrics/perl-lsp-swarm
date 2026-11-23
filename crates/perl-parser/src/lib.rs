@@ -44,6 +44,7 @@
 // NOTE: missing_docs enabled with baseline enforcement (Issue #197)
 // Baseline enforced via ci/missing_docs_baseline.txt
 #![warn(missing_docs)]
+#![cfg_attr(test, allow(clippy::print_stdout))]
 #![allow(
     // Core allows for parser/lexer code
     clippy::too_many_lines,

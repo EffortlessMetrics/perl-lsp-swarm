@@ -2,6 +2,9 @@
 //!
 //! This example demonstrates how to parse Perl code and work with the resulting AST.
 
+//! Output is this demo's product on stdout, so the workspace print_stdout deny is opted out here.
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
 use perl_parser::Parser;
 
 fn main() {

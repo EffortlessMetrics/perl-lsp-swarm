@@ -1,3 +1,6 @@
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::{Parser, SymbolExtractor};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

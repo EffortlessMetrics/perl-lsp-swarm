@@ -1,3 +1,6 @@
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 /// Minimal reproducer for UTF-16 position roundtrip bug discovered during fuzzing
 ///
 /// Bug: offset_to_utf16_line_col and utf16_line_col_to_offset are asymmetric when handling

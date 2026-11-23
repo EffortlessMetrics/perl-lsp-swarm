@@ -11,6 +11,9 @@
 //! - Documentation quality enforcement under various failure conditions
 //! - Cross-reference validation with circular dependencies
 
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 use proptest::prelude::*;
 use rstest::*;
 use std::collections::HashMap;

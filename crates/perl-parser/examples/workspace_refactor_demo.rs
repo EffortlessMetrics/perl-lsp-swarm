@@ -5,6 +5,9 @@
 //! Note: This demo is currently disabled due to API changes.
 //! The workspace refactoring features are being refactored.
 
+//! Output is this demo's product on stdout, so the workspace print_stdout deny is opted out here.
+#![allow(clippy::print_stdout)]
+
 fn main() {
     println!("Workspace refactoring demo is currently disabled.");
     println!("The workspace refactoring API is being updated.");

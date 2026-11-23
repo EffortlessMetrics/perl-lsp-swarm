@@ -10,6 +10,9 @@
     reason = "tracked conversion debt: https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/3021"
 )]
 
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::{ErrorCategory, ErrorClass, ParseError, Parser};
 use std::time::{Duration, Instant};
 

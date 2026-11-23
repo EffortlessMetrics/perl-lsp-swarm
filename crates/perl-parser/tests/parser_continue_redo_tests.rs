@@ -13,6 +13,9 @@
 //! - AC7: LSP integration tests validate continue/redo syntax highlighting
 //! - AC8: Go-to-definition works for labels referenced in continue/redo
 
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 use perl_corpus::{continue_redo_cases, find_continue_redo_case, valid_continue_redo_cases};
 use perl_parser::{Node, NodeKind, Parser};
 use perl_tdd_support::{must, must_some};

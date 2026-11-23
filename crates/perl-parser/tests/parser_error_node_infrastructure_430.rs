@@ -7,6 +7,9 @@
     reason = "tracked conversion debt: https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/3021"
 )]
 
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::{Node, NodeKind, Parser, SourceLocation};
 
 /// AC1: NodeKind enum includes Error variant with message, expected tokens, found token, and optional partial node

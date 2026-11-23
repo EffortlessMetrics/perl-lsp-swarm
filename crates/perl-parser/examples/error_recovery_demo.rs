@@ -3,6 +3,9 @@
 //! This example shows how the parser can continue parsing after encountering
 //! syntax errors, producing partial ASTs with error nodes.
 
+//! Output is this demo's product on stdout, so the workspace print_stdout deny is opted out here.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::{NodeKind, Parser};
 
 fn main() {

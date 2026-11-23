@@ -1,3 +1,6 @@
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::position::{offset_to_utf16_line_col, utf16_line_col_to_offset};
 
 #[test]

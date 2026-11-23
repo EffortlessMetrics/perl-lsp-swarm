@@ -5,6 +5,9 @@
 //! Note: This demo requires the 'incremental' feature and the 'yansi' dependency which
 //! are not included by default. To run this demo, add yansi to dev-dependencies.
 
+//! Output is this demo's product on stdout, so the workspace print_stdout deny is opted out here.
+#![allow(clippy::print_stdout)]
+
 fn main() {
     println!("This demo requires the 'incremental' feature and yansi dependency.");
     println!("To run it:");

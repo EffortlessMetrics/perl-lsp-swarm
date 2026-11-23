@@ -1,6 +1,9 @@
 //! Comprehensive operator precedence tests for Perl parser
 //! Tests all operator precedence levels to ensure correct parsing
 
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::Parser;
 
 #[test]

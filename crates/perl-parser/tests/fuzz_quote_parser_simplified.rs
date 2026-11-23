@@ -1,3 +1,6 @@
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 /// Simplified but comprehensive fuzz testing for quote parser components
 /// Focus on bounded testing to discover crashes, panics, and invariant violations
 ///

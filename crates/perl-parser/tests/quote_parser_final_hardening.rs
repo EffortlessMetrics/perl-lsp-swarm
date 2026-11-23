@@ -2,6 +2,9 @@
     clippy::unwrap_used,
     reason = "tracked conversion debt: https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/3021"
 )]
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 
 /// Final hardening tests targeting the last 13 mutation survivors
 ///

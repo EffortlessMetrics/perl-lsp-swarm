@@ -4,6 +4,9 @@
 //! including different path separators, line endings, file system behaviors,
 //! and environment-specific features.
 
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::Parser;
 use std::time::Duration;
 
