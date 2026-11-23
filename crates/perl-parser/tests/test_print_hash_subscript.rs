@@ -2,12 +2,13 @@
 #![allow(clippy::print_stdout)]
 
 use perl_parser::Parser;
+use perl_tdd_support::must_with;
 
 #[test]
 fn print_hash_subscript_not_indirect_call() {
     let code = "print $config{host};";
     let mut parser = Parser::new(code);
-    let ast = parser.parse().expect("parse failed");
+    let ast = must_with(parser.parse(), "parse failed");
     let sexp = ast.to_sexp();
 
     println!("Code: {}", code);
@@ -23,7 +24,7 @@ fn print_hash_subscript_not_indirect_call() {
 fn print_array_subscript_not_indirect_call() {
     let code = "print $array[0];";
     let mut parser = Parser::new(code);
-    let ast = parser.parse().expect("parse failed");
+    let ast = must_with(parser.parse(), "parse failed");
     let sexp = ast.to_sexp();
 
     println!("Code: {}", code);
@@ -36,7 +37,7 @@ fn print_array_subscript_not_indirect_call() {
 fn print_legitimate_indirect_call() {
     let code = r#"print $fh "text";"#;
     let mut parser = Parser::new(code);
-    let ast = parser.parse().expect("parse failed");
+    let ast = must_with(parser.parse(), "parse failed");
     let sexp = ast.to_sexp();
 
     println!("Code: {}", code);

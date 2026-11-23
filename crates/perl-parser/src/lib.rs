@@ -345,7 +345,7 @@ pub use scope_analyzer::{IssueKind, ScopeAnalyzer, ScopeIssue};
 /// Test generation, coverage reporting, and refactoring suggestions.
 pub use test_generator::{
     CoverageReport, Priority, RefactoringCategory, RefactoringSuggester, RefactoringSuggestion,
-    TestCase, TestFramework, TestGenerator, TestGeneratorOptions, TestResults, TestRunner,
+    TestCase, TestFramework, TestGenerator, TestGeneratorOptions, TestResults,
 };
 /// Type inference types: Perl types, constraints, and inference engine.
 pub use type_inference::{

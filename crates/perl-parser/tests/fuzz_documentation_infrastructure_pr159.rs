@@ -12,6 +12,8 @@
 //! Labels: tests:fuzz, perl-fuzz:pr159, documentation:infrastructure
 
 #![allow(unnameable_test_items, dead_code)]
+// Intentional stderr diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stderr)]
 
 use perl_parser::*;
 use proptest::prelude::*;

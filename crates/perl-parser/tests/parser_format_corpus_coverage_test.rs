@@ -1,6 +1,8 @@
 // Test for issue #432: Corpus Coverage - Format Statements Test Fixtures
 // Validates all acceptance criteria for format statement coverage
 
+// Intentional stderr diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stderr)]
 use perl_parser::{Node, NodeKind, Parser};
 use std::fs;
 use std::path::Path;

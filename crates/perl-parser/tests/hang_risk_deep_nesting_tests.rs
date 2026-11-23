@@ -19,6 +19,9 @@
 //! - Pattern match nesting
 //! - Complex real-world pathological patterns
 
+// Intentional stderr diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stderr)]
+
 use perl_parser::{ParseError, Parser};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

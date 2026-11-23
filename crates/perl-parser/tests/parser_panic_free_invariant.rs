@@ -5,6 +5,7 @@
 //! result, never unwind the parser process.
 
 use perl_parser::Parser;
+use perl_tdd_support::must_with;
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -54,10 +55,7 @@ fn repository_and_fuzz_corpora_are_panic_free() {
 
     let mut panics = Vec::new();
     for path in inputs {
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) => panic!("failed to read {}: {error}", path.display()),
-        };
+        let bytes = must_with(fs::read(&path), format!("failed to read {}", path.display()));
         let source = String::from_utf8_lossy(&bytes);
         if panic::catch_unwind(AssertUnwindSafe(|| parse_without_unwinding(&source))).is_err() {
             panics.push(path.display().to_string());

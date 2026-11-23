@@ -506,6 +506,7 @@ fn assert_location_valid(location: &Value, context: &str) {
 
 /// Synchronous wait for condition (for non-async tests)
 #[allow(dead_code)]
+#[allow(clippy::print_stderr)]
 pub fn wait_for_sync<F>(
     mut condition: F,
     timeout: Option<Duration>,

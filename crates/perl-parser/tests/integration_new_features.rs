@@ -1,5 +1,7 @@
 //! Integration tests for all new features implemented in perl-parser
 
+// Intentional stderr diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stderr)]
 use perl_parser::Parser;
 
 #[test]
