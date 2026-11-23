@@ -4239,6 +4239,46 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn check_unwraps_prod_ignores_gated_items_but_scans_resumed_production() -> Result<()> {
+        // The phantom class behind the 6-vs-1 unwrap FAIL: `#[cfg(test)]`
+        // impl blocks and struct-literal fields carried unwrap/expect sites
+        // that no production build compiles. They drop out; the production
+        // unwrap after them remains the one offender.
+        let root = unwraps_prod_dual_failure_fixture("gated_items")?;
+        let lib = root.join("crates/demo/src/lib.rs");
+        std::fs::write(
+            &lib,
+            "#[cfg(test)]\n\
+             impl Helper {\n\
+             \x20   fn drain(&self) { let _ = self.m.lock().unwrap(); }\n\
+             }\n\
+             pub struct S { pub a: u8 }\n\
+             pub fn build(v: Option<u8>) -> S {\n\
+             \x20   S {\n\
+             \x20       #[cfg(test)]\n\
+             \x20       b: v.expect(\"test-only field\"),\n\
+             \x20       a: 1,\n\
+             \x20   }\n\
+             }\n\
+             pub fn prod() { let _ = \"x\".parse::<i32>().unwrap(); }\n",
+        )?;
+        let report = scan_prod_unwraps_and_panics(&root)?;
+        assert_eq!(
+            report.unwrap_offenders.len(),
+            1,
+            "only the resumed production unwrap should remain; got {:?}",
+            report.unwrap_offenders
+        );
+        assert!(
+            report.unwrap_offenders[0].contains("prod()"),
+            "the surviving offender should be the production one; got {:?}",
+            report.unwrap_offenders
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
     // ── first_cfg_test_line_number tests (#2894) ───────────────────────────────
 
     #[test]
