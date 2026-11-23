@@ -104,10 +104,13 @@ fn test_todo_test_baseline_file_exists_and_contains_zero() -> TestResult {
     Ok(())
 }
 
-/// Test 3: perl-release-readiness (successor to absorbed perl-lsp-feature-policy) has perl-tdd-support.
+/// Test 3: perl-release-readiness avoids the parser test helpers (#18089).
+/// Receipt fixtures are self-contained; its dev-deps are sha2 + tempfile only.
 #[test]
-fn test_perl_release_readiness_has_tdd_support_dev_dependency() -> TestResult {
-    assert!(cargo_toml_has_dev_dep("perl-release-readiness", "perl-tdd-support")?);
+fn test_perl_release_readiness_avoids_tdd_support_dev_dependency() -> TestResult {
+    assert!(cargo_toml_has_dev_dep("perl-release-readiness", "sha2")?);
+    assert!(cargo_toml_has_dev_dep("perl-release-readiness", "tempfile")?);
+    assert!(!cargo_toml_has_dev_dep("perl-release-readiness", "perl-tdd-support")?);
     Ok(())
 }
 
