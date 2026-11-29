@@ -6498,8 +6498,8 @@ jobs:
     /// nothing else, so this control's receipt names the rule it proves.
     #[test]
     fn preapproved_v10_subject_rejects_extra_job_env_keys() -> Result<()> {
-        let tampered = PREAPPROVED_FIXTURE
-            .replace("    steps:\n", "      EXTRA_BOUNDARY: '0'\n    steps:\n");
+        let tampered =
+            PREAPPROVED_FIXTURE.replace("    steps:\n", "      EXTRA_BOUNDARY: '0'\n    steps:\n");
         ensure!(
             tampered != PREAPPROVED_FIXTURE,
             "the extra job env key must apply to the canonical preapproved fixture"
