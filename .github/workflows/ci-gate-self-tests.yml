@@ -1045,8 +1045,10 @@ jobs:
 
       - name: Summary
         if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
         run: |
-          if [ "${{ job.status }}" = "success" ]; then
+          if [ "$JOB_STATUS" = "success" ]; then
             echo "## Fenced json example gate self-test passed" >> "$GITHUB_STEP_SUMMARY"
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The gate rejects a trailing comma in a fenced json block and leaves legitimately partial json (bare fragments, elision markers, //-annotated blocks) alone (#16940)." >> "$GITHUB_STEP_SUMMARY"
