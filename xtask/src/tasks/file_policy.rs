@@ -6101,10 +6101,10 @@ review_after = "2026-06-01"
     /// Contract version carried by the in-family shape fixture base.
     ///
     /// `validate_subject_workflow` reaches the in-family shape scan
-    /// (`scan_trusted_workflow_shape`) only when the subject's contract-version
-    /// is *not* the preapproved one. The trusted workflow on `main` is v9, so a
-    /// v9 base sends every changed subject to the strict v10 preapproval path
-    /// and the in-family path can no longer be reached through the
+    /// (`scan_trusted_workflow_shape`) whenever the subject does not differ
+    /// from the base, or its version is not the preapproved one; a *modified*
+    /// trusted workflow always lands on the strict v10 path, so the scan's
+    /// rejection of a modified workflow is unreachable through the
     /// integration gate. Pinning this fixture base below the live version
     /// keeps the in-family controls on the path they were written for.
     ///
