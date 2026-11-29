@@ -6446,6 +6446,15 @@ jobs:
     /// `Compile All Targets (bit-rot guard)` context executes this
     /// discriminator. A rename that drops the prefix silently returns this
     /// control to the advisory nightly only.
+    ///
+    /// This control asserts the rule that actually rejects its fixture (#19614).
+    /// The live trusted workflow carries step-level `shell:` and `env:` keys,
+    /// which the v10 step-key allowlist forbids, and that allowlist is checked
+    /// before the job-env rule, so the job-env rule never fires here. Naming
+    /// the job-env rule (or accepting any message that merely contains "v10")
+    /// would let a required-context receipt claim a rule this fixture never
+    /// reached. The job-env rule is proven on a fixture that satisfies the
+    /// step-key allowlist by `preapproved_v10_subject_rejects_extra_job_env_keys`.
     #[test]
     fn preapproved_v10_subject_rejects_v7_shape_scan_bypass_tampering() -> Result<()> {
         let (temp, base) = exact_fixture()?;
@@ -6455,9 +6464,14 @@ jobs:
         workflow = workflow.replace("    steps:\n", "      EXTRA_BOUNDARY: '0'\n    steps:\n");
         write_fixture(temp.path(), workflow_path, &workflow)?;
         let subject = commit_fixture(temp.path(), "v10 in-family env tamper")?;
-        ensure!(
-            validate_preapproved_subject_workflow(&workflow).is_err(),
-            "strict preapproval must reject extra job env keys on v10 subjects"
+        let error = must_err_with(
+            validate_preapproved_subject_workflow(&workflow),
+            "strict preapproval must reject the live trusted workflow at v10",
+        );
+        assert_eq!(
+            error.to_string(),
+            "preapproved v10 step contains an unapproved control field",
+            "the live fixture must be rejected by the step-key allowlist: {error}"
         );
         ensure!(
             scan_trusted_workflow_shape(&workflow).is_ok(),
@@ -6468,10 +6482,36 @@ jobs:
             validate_subject_workflow(temp.path(), &base, &subject),
             "integration path must reject v10 tampering that passes shape scan",
         );
-        assert!(
-            error.to_string().contains("unapproved variable")
-                || error.to_string().contains("preapproved v10"),
-            "rejection must come from strict preapproval, got: {error}"
+        assert_eq!(
+            error.to_string(),
+            "preapproved v10 step contains an unapproved control field",
+            "the integration path must reject on the step-key allowlist: {error}"
+        );
+        Ok(())
+    }
+
+    /// The job-env rule is only reachable on a fixture that satisfies the
+    /// step-key allowlist, because that allowlist is checked first (#19614).
+    /// The canonical preapproved fixture is that fixture: exactly five steps,
+    /// only allow-listed step keys, and exactly the five canonical job env
+    /// variables. One extra job env key therefore reaches the job-env rule and
+    /// nothing else, so this control's receipt names the rule it proves.
+    #[test]
+    fn preapproved_v10_subject_rejects_extra_job_env_keys() -> Result<()> {
+        let tampered = PREAPPROVED_FIXTURE
+            .replace("    steps:\n", "      EXTRA_BOUNDARY: '0'\n    steps:\n");
+        ensure!(
+            tampered != PREAPPROVED_FIXTURE,
+            "the extra job env key must apply to the canonical preapproved fixture"
+        );
+        let error = must_err_with(
+            validate_preapproved_subject_workflow(&tampered),
+            "strict preapproval must reject extra job env keys on v10 subjects",
+        );
+        assert_eq!(
+            error.to_string(),
+            "preapproved v10 exact-tree job env contains an unapproved variable",
+            "the job-env rule must fire once the step-key allowlist is satisfied: {error}"
         );
         Ok(())
     }
@@ -6817,20 +6857,39 @@ jobs:
             "the canonical preapproved subject must be accepted against the live trusted base",
         )?;
 
-        for (label, injected) in [
+        // The step count is the first structural rule the strict validator
+        // reaches, so a tamper that changes it is rejected before any content
+        // rule runs (#19609). Every case below must therefore keep the
+        // canonical step count and must be rejected by the specific rule it
+        // names.
+        let step_count = |source: &str| -> Result<usize> {
+            let workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(source)?;
+            workflow
+                .get("jobs")
+                .and_then(|jobs| jobs.get("exact-tree"))
+                .and_then(|job| job.get("steps"))
+                .and_then(serde_yaml_ng::Value::as_sequence)
+                .map(Vec::len)
+                .ok_or_else(|| eyre!("preapproved fixture must have an exact-tree step sequence"))
+        };
+        let baseline_step_count = step_count(PREAPPROVED_FIXTURE)?;
+        assert_eq!(baseline_step_count, 5);
+        for (label, injected, expected_rule) in [
             (
                 "candidate sha interpolation in the evaluator",
                 (
                     "--subject-sha \"$SUBJECT_SHA\"",
                     "--subject-sha ${{ github.event.pull_request.head.sha }}",
                 ),
+                "v10 evaluator must be the exact trusted invocation",
             ),
             (
-                "candidate checkout step",
+                "candidate checkout inside the trusted checkout step",
                 (
-                    "      - name: Upload exact-tree receipt",
-                    "      - name: Checkout candidate content\n        run: git checkout \"$SUBJECT_INPUT_SHA\"\n\n      - name: Upload exact-tree receipt",
+                    "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n",
+                    "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n        run: git checkout \"$SUBJECT_INPUT_SHA\"\n",
                 ),
+                "v10 contains an unapproved executable step",
             ),
         ] {
             let (temp, base) = exact_fixture()?;
@@ -6839,27 +6898,25 @@ jobs:
                 workflow != PREAPPROVED_FIXTURE,
                 "injection must apply to the preapproved fixture: {label}"
             );
+            assert_eq!(
+                step_count(&workflow)?,
+                baseline_step_count,
+                "the tamper must retain the canonical step count: {label}"
+            );
             write_fixture(temp.path(), workflow_path, &workflow)?;
             let subject = commit_fixture(temp.path(), "preapproved tampering")?;
             let error = must_err_with(
                 validate_subject_workflow(temp.path(), &base, &subject),
                 "candidate-derived execution must fail closed on the preapproved path",
             );
-            let message = error.to_string();
-            assert!(
-                message.contains("v10"),
-                "rejection must come from the strict preapproval validator, got: {error}"
+            // The exact rule subsumes the in-family exclusion: the in-family
+            // shape scan emits its own messages, so an exact strict-validator
+            // message also proves the rejection did not come from that scan.
+            assert_eq!(
+                error.to_string(),
+                expected_rule,
+                "rejection must come from the named strict rule, got: {error}"
             );
-            for in_family_only in [
-                "must not execute candidate source",
-                "must not execute or import candidate-derived content",
-                "exactly one reserved contract-verification step ID",
-            ] {
-                assert!(
-                    !message.contains(in_family_only),
-                    "rejection must not come from the in-family shape scan ({in_family_only}): {error}"
-                );
-            }
         }
         Ok(())
     }
