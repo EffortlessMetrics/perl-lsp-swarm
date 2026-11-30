@@ -877,6 +877,13 @@ server. `--json` is an output modifier for `--doctor` and the composed
 | `--perltidy-compat-report <profile>` | Report native formatter compatibility for a `.perltidyrc` profile and exit. Mutually exclusive with `--perlcritic-compat-report`. |
 | `--perlcritic-compat-report <profile>` | Report native critic compatibility for a `.perlcriticrc` profile and exit. Mutually exclusive with `--perltidy-compat-report`. |
 
+Ordinary `--doctor` reports external Critic as retired: native Critic requires no
+external executable, and this command neither looks up nor executes `perlcritic`.
+The JSON `perlcritic` row is retained with `source: "retired"` and `binary`,
+`version`, and `error` set to `null`. `retired` describes the product boundary;
+it does not report a missing executable on `PATH`. Perl and `perltidy` probes
+continue normally.
+
 ### Tool mode (no editor required)
 
 | Flag | Description |
@@ -1409,32 +1416,11 @@ checked base registration is
 
 #### Zed (`settings.json`)
 
-Zed requires a language extension that registers the language server ID used
-below. The `lsp` block configures known servers; it does not register a new
-language server by itself.
-
-```json
-{
-  "lsp": {
-    "perl-lsp": {
-      "binary": {
-        "path": "/usr/local/bin/perllsp",
-        "arguments": ["--stdio"]
-      },
-      "initialization_options": {
-        "perl": {
-          "workspace": {
-            "includePaths": ["lib", ".", "local/lib/perl5"]
-          },
-          "inlayHints": {
-            "enabled": true
-          }
-        }
-      }
-    }
-  }
-}
-```
+**Planned / not proven.** Zed settings configure IDs already registered by the
+Perl extension. The EffortlessMetrics executable `perllsp` would use the
+proposed provider ID `perl-lsp-rs`. The existing `perl-lsp` settings belong
+to the tree-sitter-perl provider. See the
+[Zed integration status](https://github.com/EffortlessMetrics/perl-lsp-swarm/blob/main/docs/EDITORS/ZED_SETUP.md).
 
 #### Emacs (eglot)
 
