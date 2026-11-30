@@ -5,6 +5,13 @@ import { createHash, randomUUID } from 'crypto';
 import * as vscode from 'vscode';
 import { runBoundedProcess } from '../../testAdapter';
 import {
+  buildVsixCandidatePayloadManifest,
+  canonicalVsixPayloadJson,
+  deriveVsixTargetProjection,
+  type VsixCandidatePayloadManifest,
+  type VsixProjectionInput,
+} from '../../vsixPackageProjection';
+import {
   assertProviderSucceeded,
   assertDailyDriverRenameEdits,
   debuggeeCreationTimeFromProbe,
@@ -443,6 +450,407 @@ async function expectedDocumentSymbols(document: vscode.TextDocument): Promise<R
   }
 }
 
+// These fixtures are ASCII with LF endings. Validate against captured bytes;
+// TextDocument.offsetAt clamps invalid ranges and cannot serve as this check.
+function textAfterFixtureEdits(
+  source: string,
+  edits: readonly vscode.TextEdit[],
+): string | undefined {
+  const lines = source.split('\n');
+  const offset = (position: vscode.Position | undefined): number | undefined => {
+    if (
+      !position ||
+      !Number.isSafeInteger(position.line) ||
+      !Number.isSafeInteger(position.character) ||
+      position.line < 0 ||
+      position.character < 0
+    )
+      return undefined;
+    const line = lines[position.line];
+    if (line === undefined || position.character > line.length) return undefined;
+    return (
+      lines.slice(0, position.line).reduce((sum, item) => sum + item.length + 1, 0) +
+      position.character
+    );
+  };
+  const replacements: Array<{ start: number; end: number; text: string }> = [];
+  for (const edit of edits) {
+    const start = offset(edit?.range?.start);
+    const end = offset(edit?.range?.end);
+    if (
+      start === undefined ||
+      end === undefined ||
+      end < start ||
+      typeof edit?.newText !== 'string'
+    )
+      return undefined;
+    replacements.push({ start, end, text: edit.newText });
+  }
+  replacements.sort((left, right) => left.start - right.start || left.end - right.end);
+  for (let index = 1; index < replacements.length; index += 1) {
+    const previous = replacements[index - 1];
+    const current = replacements[index];
+    if (
+      !previous ||
+      !current ||
+      current.start < previous.end ||
+      (current.start === previous.start && current.end === previous.end)
+    )
+      return undefined;
+  }
+  let result = source;
+  for (const replacement of replacements.reverse()) {
+    result = result.slice(0, replacement.start) + replacement.text + result.slice(replacement.end);
+  }
+  return result;
+}
+
+async function expectedFormatting(document: vscode.TextDocument): Promise<ReceiptValue> {
+  const source = 'my $x=1;\nour @y;\nstate %z;\n';
+  const expected = 'my $x = 1;\nour @y;\nstate %z;\n';
+  const options = { tabSize: 4, insertSpaces: true };
+  const started = performance.now();
+  const evidence: ReceiptValue = {
+    subject: document.uri.toString(),
+    source_sha256: createHash('sha256').update(source).digest('hex'),
+    expected_sha256: createHash('sha256').update(expected).digest('hex'),
+    options,
+    oracle:
+      'perl-lsp-perltidy/native_formatter_layout_tests::native_formatter_formats_simple_lexical_declarations',
+  };
+  try {
+    assert.equal(document.getText(), source, 'formatting fixture changed before query');
+    const beforeVersion = document.version;
+    const edits = await withTimeout(
+      'formatting golden fixture',
+      vscode.commands.executeCommand<vscode.TextEdit[]>(
+        'vscode.executeFormatDocumentProvider',
+        document.uri,
+        options,
+      ),
+      15_000,
+    );
+    evidence.edit_count = Array.isArray(edits) ? edits.length : null;
+    if (!Array.isArray(edits) || textAfterFixtureEdits(source, edits) !== expected) {
+      return {
+        ...evidence,
+        status: 'wrong_answer',
+        reason: 'formatting edits did not produce the complete expected bytes',
+      };
+    }
+    const checkedEdit = new vscode.WorkspaceEdit();
+    checkedEdit.set(document.uri, edits);
+    if (
+      !(await vscode.workspace.applyEdit(checkedEdit)) ||
+      document.version <= beforeVersion ||
+      document.getText() !== expected
+    ) {
+      return {
+        ...evidence,
+        status: 'wrong_answer',
+        reason: 'formatting edit was rejected or applied incomplete bytes',
+      };
+    }
+    const requery = await withTimeout(
+      'formatting golden fixture after apply',
+      vscode.commands.executeCommand<vscode.TextEdit[]>(
+        'vscode.executeFormatDocumentProvider',
+        document.uri,
+        options,
+      ),
+      15_000,
+    );
+    return {
+      ...evidence,
+      status: Array.isArray(requery) && requery.length === 0 ? 'ok' : 'wrong_answer',
+      before_version: beforeVersion,
+      after_version: document.version,
+      applied_sha256: createHash('sha256').update(document.getText()).digest('hex'),
+      requery_edit_count: Array.isArray(requery) ? requery.length : null,
+      duration_ms: Math.round(performance.now() - started),
+    };
+  } catch (error: unknown) {
+    return {
+      ...evidence,
+      status: 'error',
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+async function expectedWorkspaceSymbols(
+  document: vscode.TextDocument,
+  query: string,
+): Promise<ReceiptValue> {
+  const source = `sub ${query} { 1; }\n`;
+  const expected = {
+    name: query,
+    kind: vscode.SymbolKind.Function,
+    uri: document.uri.toString(),
+    range: { line: 0, start: 0, end_line: 0, end: source.length - 1 },
+  };
+  const evidence: ReceiptValue = {
+    subject: document.uri.toString(),
+    query,
+    expected,
+    source_sha256: createHash('sha256').update(source).digest('hex'),
+  };
+  try {
+    assert.equal(document.getText(), source, 'workspace symbol fixture changed');
+    const answer = await withTimeout(
+      'workspace symbol exact fixture query',
+      vscode.commands.executeCommand<vscode.SymbolInformation[]>(
+        'vscode.executeWorkspaceSymbolProvider',
+        query,
+      ),
+      15_000,
+    );
+    const observed = (Array.isArray(answer) ? answer : []).map((symbol) => ({
+      name: symbol?.name ?? null,
+      kind: symbol?.kind ?? null,
+      uri: symbol?.location?.uri?.toString() ?? null,
+      range: symbol?.location?.range
+        ? {
+            line: symbol.location.range.start?.line ?? null,
+            start: symbol.location.range.start?.character ?? null,
+            end_line: symbol.location.range.end?.line ?? null,
+            end: symbol.location.range.end?.character ?? null,
+          }
+        : null,
+    }));
+    return {
+      ...evidence,
+      observed,
+      status:
+        observed.length === 1 && JSON.stringify(observed[0]) === JSON.stringify(expected)
+          ? 'ok'
+          : 'wrong_answer',
+    };
+  } catch (error: unknown) {
+    return {
+      ...evidence,
+      status: 'error',
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+async function expectedCodeAction(document: vscode.TextDocument): Promise<ReceiptValue> {
+  const source = 'sub broken {\n';
+  const expected = source + '\n}';
+  const evidence: ReceiptValue = {
+    subject: document.uri.toString(),
+    expected_code: 'PL002',
+    source_sha256: createHash('sha256').update(source).digest('hex'),
+    expected_sha256: createHash('sha256').update(expected).digest('hex'),
+  };
+  const entireDocument = () =>
+    new vscode.Range(new vscode.Position(0, 0), document.positionAt(document.getText().length));
+  const associatedParseError = (diagnostic: vscode.Diagnostic) =>
+    diagnosticCode(diagnostic) === 'PL002' &&
+    diagnostic.source === 'perl-lsp' &&
+    diagnostic.message.includes('Unclosed') &&
+    diagnostic.message.includes('`{`');
+  try {
+    // Publish the independent server-oracle fixture after readiness. Require a
+    // fresh change event, so an initial cached empty report cannot pass.
+    const seed = new vscode.WorkspaceEdit();
+    seed.set(document.uri, [{ range: entireDocument(), newText: source }]);
+    const seedVersion = document.version;
+    const beforeAbort = new AbortController();
+    const beforeWait = waitForDiagnostic(
+      document.uri,
+      (items) => items.some(associatedParseError),
+      'code_action PL002 before apply',
+      true,
+      beforeAbort.signal,
+    );
+    void beforeWait.catch(() => undefined);
+    let before: vscode.Diagnostic[];
+    try {
+      if (
+        !(await vscode.workspace.applyEdit(seed)) ||
+        document.version <= seedVersion ||
+        document.getText() !== source
+      ) {
+        return {
+          ...evidence,
+          status: 'wrong_answer',
+          reason: 'PL002 source edit was not applied exactly',
+        };
+      }
+      before = await beforeWait;
+    } finally {
+      beforeAbort.abort();
+    }
+    const query = () =>
+      withTimeout(
+        'PL002 quickfix query',
+        vscode.commands.executeCommand<Array<vscode.CodeAction | vscode.Command>>(
+          'vscode.executeCodeActionProvider',
+          document.uri,
+          entireDocument(),
+          vscode.CodeActionKind.QuickFix.value,
+        ),
+        15_000,
+      );
+    const answer = await query();
+    const fixes = (Array.isArray(answer) ? answer : []).filter(
+      (action): action is vscode.CodeAction =>
+        action.title === 'Add closing brace' && 'edit' in action,
+    );
+    evidence.offered_fix_count = fixes.length;
+    const fix = fixes[0];
+    if (
+      fixes.length !== 1 ||
+      !fix ||
+      fix.disabled ||
+      fix.command ||
+      fix.kind?.value !== 'quickfix' ||
+      !fix.diagnostics?.some(
+        (item) =>
+          associatedParseError(item) &&
+          before.some(
+            (actual) =>
+              associatedParseError(actual) &&
+              JSON.stringify(actual.range) === JSON.stringify(item.range),
+          ),
+      )
+    ) {
+      return {
+        ...evidence,
+        status: 'wrong_answer',
+        reason:
+          'expected one enabled quickfix with a checked text projection associated with the observed PL002',
+      };
+    }
+    const entries = fix.edit?.entries() ?? [];
+    const entry = entries[0];
+    const edits = entry?.[1];
+    const eof = document.positionAt(source.length);
+    const edit = edits?.[0];
+    if (
+      entries.length !== 1 ||
+      !entry ||
+      entry[0].toString() !== document.uri.toString() ||
+      !edits ||
+      edits.length !== 1 ||
+      !edit ||
+      edit.newText !== '\n}' ||
+      edit.range.start.line !== eof.line ||
+      edit.range.start.character !== eof.character ||
+      edit.range.end.line !== eof.line ||
+      edit.range.end.character !== eof.character ||
+      textAfterFixtureEdits(source, edits) !== expected
+    ) {
+      return {
+        ...evidence,
+        status: 'wrong_answer',
+        reason: 'PL002 fix must contain only the expected EOF insertion in the owned document',
+      };
+    }
+    const beforeVersion = document.version;
+    // Reconstruct from checked text edits; never apply opaque resource
+    // operations or a provider-supplied command from the returned action.
+    const checkedEdit = new vscode.WorkspaceEdit();
+    checkedEdit.set(document.uri, edits);
+    if (
+      !(await vscode.workspace.applyEdit(checkedEdit)) ||
+      document.version <= beforeVersion ||
+      document.getText() !== expected
+    ) {
+      return {
+        ...evidence,
+        status: 'wrong_answer',
+        reason: 'PL002 edit was rejected or applied incomplete bytes',
+      };
+    }
+    const appliedVersion = document.version;
+    const appliedSha256 = createHash('sha256').update(document.getText()).digest('hex');
+    // The public diagnostics event carries no report version. Introduce a
+    // distinct, named diagnostic after verifying the action's exact bytes so
+    // a delayed pre-action report cannot satisfy the clearing observation.
+    const freshnessPrefix = 'use strict;\nmy $packaged_action_after = 1;\n';
+    const requerySource = freshnessPrefix + expected;
+    const freshnessEdit = new vscode.WorkspaceEdit();
+    freshnessEdit.insert(document.uri, new vscode.Position(0, 0), freshnessPrefix);
+    const afterAbort = new AbortController();
+    const afterWait = waitForDiagnostic(
+      document.uri,
+      (items) =>
+        document.version > appliedVersion &&
+        document.getText() === requerySource &&
+        !items.some((item) => ['PL002', 'PL100'].includes(String(diagnosticCode(item)))) &&
+        items.some(
+          (item) =>
+            diagnosticCode(item) === 'PL102' &&
+            item.source === 'perl-lsp' &&
+            item.message.includes('$packaged_action_after'),
+        ),
+      'code_action PL002 clearing with new PL102 after freshness edit',
+      true,
+      afterAbort.signal,
+    );
+    void afterWait.catch(() => undefined);
+    let after: vscode.Diagnostic[];
+    try {
+      if (
+        !(await vscode.workspace.applyEdit(freshnessEdit)) ||
+        document.version <= appliedVersion ||
+        document.getText() !== requerySource
+      ) {
+        return {
+          ...evidence,
+          status: 'wrong_answer',
+          reason: 'PL002 freshness edit was not applied exactly',
+        };
+      }
+      after = await afterWait;
+    } finally {
+      afterAbort.abort();
+    }
+    const requeryVersion = document.version;
+    const requery = await query();
+    const remaining = (Array.isArray(requery) ? requery : []).filter(
+      (action) =>
+        action.title === 'Add closing brace' ||
+        ('diagnostics' in action &&
+          action.diagnostics?.some((item) => diagnosticCode(item) === 'PL002')),
+    );
+    return {
+      ...evidence,
+      status:
+        Array.isArray(requery) &&
+        remaining.length === 0 &&
+        document.version === requeryVersion &&
+        document.getText() === requerySource
+          ? 'ok'
+          : 'wrong_answer',
+      before_version: beforeVersion,
+      applied_version: appliedVersion,
+      after_version: document.version,
+      applied_sha256: appliedSha256,
+      requery_source_sha256: createHash('sha256').update(requerySource).digest('hex'),
+      before_code_count: before.filter(associatedParseError).length,
+      after_code_count: after.filter((item) => diagnosticCode(item) === 'PL002').length,
+      fresh_diagnostic_code: 'PL102',
+      fresh_diagnostic_symbol: '$packaged_action_after',
+      fresh_diagnostic_count: after.filter(
+        (item) =>
+          diagnosticCode(item) === 'PL102' && item.message.includes('$packaged_action_after'),
+      ).length,
+      diagnostic_report_version: 'not_exposed_by_public_vscode_api',
+      requery_fix_count: remaining.length,
+    };
+  } catch (error: unknown) {
+    return {
+      ...evidence,
+      status: 'error',
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 async function waitForDiagnostic(
   uri: vscode.Uri,
   predicate: (diagnostics: readonly vscode.Diagnostic[]) => boolean,
@@ -564,6 +972,178 @@ function requireCandidateArtifactManifest(
     'observed bundled-server identity differs from manifest',
   );
   return manifest;
+}
+
+function observePackagedVersionExpectation(
+  extension: vscode.Extension<unknown>,
+  bundledServerPath: string,
+  bundledServerSha256: string,
+  artifactManifest: CandidateArtifactManifest | undefined,
+): {
+  extensionId: string | null;
+  extensionVersion: string | null;
+  serverVersion: string | null;
+  receipt: ReceiptValue;
+} {
+  const payloadPath = process.env.PERL_LSP_CANDIDATE_PAYLOAD_MANIFEST?.trim();
+  const projectionPath = process.env.PERL_LSP_VSIX_PROJECTION_INPUT?.trim();
+  const topologyPath = process.env.PERL_LSP_RELEASE_TOPOLOGY?.trim();
+  const embeddedPath = path.join(extension.extensionPath, 'vsix-candidate-payload.json');
+  const hasEmbeddedPayload = fs.existsSync(embeddedPath);
+  if (
+    !payloadPath &&
+    !projectionPath &&
+    !topologyPath &&
+    !hasEmbeddedPayload &&
+    !artifactManifest
+  ) {
+    const version =
+      typeof extension.packageJSON?.version === 'string' ? extension.packageJSON.version : null;
+    return {
+      extensionId: extension.id,
+      extensionVersion: version,
+      serverVersion: version,
+      receipt: { status: 'ok', source: 'extension_package_same_version_smoke', version },
+    };
+  }
+
+  const observation: ReceiptValue = {
+    status: 'error',
+    source: 'candidate_payload_manifest',
+    payload_path: payloadPath ?? null,
+    projection_input_path: projectionPath ?? null,
+    embedded_payload_path: hasEmbeddedPayload ? embeddedPath : null,
+  };
+  try {
+    // These are the existing prebuilt producer inputs. The projection builder
+    // owns payload validation; an extension version never supplies an RC identity.
+    assert.ok(payloadPath, 'candidate-bound version checks require the producer payload manifest');
+    assert.ok(projectionPath, 'candidate payload version checks require its producer projection');
+    assert.ok(artifactManifest, 'candidate payload version checks require the artifact envelope');
+    const payloadBytes = fs.readFileSync(payloadPath);
+    const supplied = JSON.parse(payloadBytes.toString('utf8')) as VsixCandidatePayloadManifest;
+    const projectionBytes = fs.readFileSync(projectionPath);
+    const projectionInput = JSON.parse(projectionBytes.toString('utf8')) as VsixProjectionInput;
+    const projection = deriveVsixTargetProjection(projectionInput).find(
+      (row) => row.vscodeTargetId === supplied.package?.vscodeTargetId,
+    );
+    assert.ok(projection, 'candidate payload target is absent from its producer projection');
+    assert.equal(
+      supplied.releaseTopologySha256,
+      projectionInput.releaseTopologySha256,
+      'candidate payload and projection have different topology identities',
+    );
+    const payload = buildVsixCandidatePayloadManifest({
+      schema: supplied.schema,
+      ...(supplied.preRelease === undefined ? {} : { preRelease: supplied.preRelease }),
+      extension: supplied.extension,
+      candidate: supplied.candidate,
+      releaseTopologySha256: supplied.releaseTopologySha256,
+      projection,
+      packageInventorySha256: supplied.package.inventorySha256,
+      server: supplied.server ?? undefined,
+      dap: supplied.dap?.payload ?? undefined,
+    });
+    const canonicalPayload = canonicalVsixPayloadJson(payload);
+    assert.equal(
+      canonicalVsixPayloadJson(supplied),
+      canonicalPayload,
+      'candidate payload is not the canonical producer projection',
+    );
+    if (topologyPath) {
+      const topologyBytes = fs.readFileSync(topologyPath);
+      assert.equal(
+        createHash('sha256').update(topologyBytes).digest('hex'),
+        payload.releaseTopologySha256,
+        'supplied release topology differs from the payload topology identity',
+      );
+      // Packaging admits the topology. Bind its selected mapping here without
+      // allocating a version or treating the projection as publication authority.
+      const topology = JSON.parse(topologyBytes.toString('utf8'));
+      assert.equal(topology.schema, 4, 'mapped version checks require topology v4');
+      assert.equal(payload.schema, 'vsix_candidate_payload.v2');
+      assert.deepStrictEqual(
+        {
+          extension: payload.extension,
+          candidate: payload.candidate,
+          preRelease: payload.preRelease,
+        },
+        {
+          extension: {
+            id: `${topology.vsix.publisher}.${topology.vsix.name}`,
+            version: topology.vsix.version,
+            sourceSha: topology.prepared_swarm_sha,
+          },
+          candidate: {
+            id: topology.vsix.candidate_id,
+            release: topology.release,
+            sourceSha: topology.prepared_swarm_sha,
+          },
+          preRelease: topology.vsix.pre_release,
+        },
+        'candidate payload differs from the supplied release mapping',
+      );
+    }
+    if (hasEmbeddedPayload) {
+      const embeddedBytes = fs.readFileSync(embeddedPath);
+      assert.equal(
+        canonicalVsixPayloadJson(JSON.parse(embeddedBytes.toString('utf8'))),
+        canonicalPayload,
+        'installed payload differs from the producer identity',
+      );
+      observation.embedded_payload_sha256 = createHash('sha256')
+        .update(embeddedBytes)
+        .digest('hex');
+    }
+    assert.equal(payload.candidate.id, artifactManifest.candidate_id, 'payload candidate mismatch');
+    assert.equal(
+      payload.extension.sourceSha,
+      artifactManifest.frozen_product_sha,
+      'payload extension source mismatch',
+    );
+    assert.equal(
+      payload.candidate.sourceSha,
+      artifactManifest.frozen_product_sha,
+      'payload candidate source mismatch',
+    );
+    assert.equal(
+      payload.package.mode,
+      'target_specific',
+      'a universal managed payload does not prove this bundled-server journey',
+    );
+    assert.ok(payload.server, 'bundled-server identity requires a native payload');
+    assert.equal(payload.server.sha256, bundledServerSha256, 'payload bundled-server SHA mismatch');
+    assert.equal(
+      path.relative(extension.extensionPath, bundledServerPath).replaceAll('\\', '/'),
+      `bin/${payload.package.vscodeTargetId}/${payload.server.member}`,
+      'observed bundled-server path differs from the producer member',
+    );
+    return {
+      extensionId: payload.extension.id,
+      extensionVersion: payload.extension.version,
+      serverVersion: payload.candidate.release,
+      receipt: {
+        ...observation,
+        status: 'ok',
+        payload_sha256: createHash('sha256').update(payloadBytes).digest('hex'),
+        projection_input_sha256: createHash('sha256').update(projectionBytes).digest('hex'),
+        schema: payload.schema,
+        extension: payload.extension,
+        candidate: payload.candidate,
+        release_topology_sha256: payload.releaseTopologySha256,
+      },
+    };
+  } catch (error: unknown) {
+    return {
+      extensionId: null,
+      extensionVersion: null,
+      serverVersion: null,
+      receipt: {
+        ...observation,
+        message: error instanceof Error ? error.message : String(error),
+      },
+    };
+  }
 }
 
 function writeVerifiedChildArtifact(receipt: ReceiptValue, sourceReceiptPath: string): void {
@@ -803,7 +1383,6 @@ suite('Packaged VSIX bundled-server journey', function () {
     assert.ok(extension, 'packaged journey requires the installed extension');
 
     const bundledServerPath = bundledBinaryPath(extension.extensionPath);
-    const expectedVersion = extension.packageJSON?.version ?? null;
     const workspaceFile = path.join(workspacePath, `packaged_daily_driver_${randomUUID()}.pl`);
     const fixtureText = [
       'use strict;',
@@ -816,6 +1395,14 @@ suite('Packaged VSIX bundled-server journey', function () {
     let fixtureDocument: vscode.TextDocument | undefined;
     const diagnosticFile = path.join(workspacePath, `packaged_diagnostic_${randomUUID()}.pl`);
     let diagnosticDocument: vscode.TextDocument | undefined;
+    const formattingFile = path.join(workspacePath, `packaged_formatting_${randomUUID()}.pl`);
+    const workspaceSymbolName = `packaged_workspace_probe_${randomUUID().replaceAll('-', '')}`;
+    const workspaceSymbolFile = path.join(
+      workspacePath,
+      `packaged_workspace_symbol_${randomUUID()}.pl`,
+    );
+    const codeActionFile = path.join(workspacePath, `packaged_code_action_${randomUUID()}.pl`);
+    const semanticDocuments: vscode.TextDocument[] = [];
 
     const config = vscode.workspace.getConfiguration('perl-lsp');
     const configurationContributions = extension.packageJSON?.contributes?.configuration;
@@ -843,6 +1430,9 @@ suite('Packaged VSIX bundled-server journey', function () {
     try {
       fs.writeFileSync(workspaceFile, fixtureText, { flag: 'wx' });
       fs.writeFileSync(diagnosticFile, "use warnings;\nprint 'probe';\n", { flag: 'wx' });
+      fs.writeFileSync(formattingFile, 'my $x=1;\nour @y;\nstate %z;\n', { flag: 'wx' });
+      fs.writeFileSync(workspaceSymbolFile, `sub ${workspaceSymbolName} { 1; }\n`, { flag: 'wx' });
+      fs.writeFileSync(codeActionFile, 'use strict;\nuse warnings;\n', { flag: 'wx' });
       if (registeredConfigurationKeys.has('perl-lsp.autoDownload')) {
         await config.update('autoDownload', false, vscode.ConfigurationTarget.Global);
       }
@@ -943,15 +1533,6 @@ suite('Packaged VSIX bundled-server journey', function () {
             )
           : readinessDeferredProvider('bundled completion after edit', readinessReason),
       };
-
-      const formatting = readinessReady
-        ? await providerResult(
-            'bundled formatting',
-            'vscode.executeFormatDocumentProvider',
-            document.uri,
-            { tabSize: 4, insertSpaces: true },
-          )
-        : readinessDeferredProvider('bundled formatting', readinessReason);
 
       const renameStarted = performance.now();
       let rename: ReceiptValue;
@@ -1130,19 +1711,71 @@ suite('Packaged VSIX bundled-server journey', function () {
         };
       }
 
+      const observeSemanticFixture = async (
+        file: string,
+        label: string,
+        observe: (owned: vscode.TextDocument) => Promise<ReceiptValue>,
+      ): Promise<ReceiptValue> => {
+        if (!readinessReady) return readinessDeferredProvider(label, readinessReason);
+        const owned = await vscode.workspace.openTextDocument(file);
+        semanticDocuments.push(owned);
+        await vscode.window.showTextDocument(owned);
+        const ready = await observeActiveDocumentReadiness(
+          activation?.waitForActiveDocumentReady,
+          owned.uri.toString(),
+          30_000,
+        );
+        if (ready.status !== 'ready')
+          return { status: 'not_proven', label, subject: owned.uri.toString(), readiness: ready };
+        return await observe(owned);
+      };
+      const formatting = await observeSemanticFixture(
+        formattingFile,
+        'formatting',
+        expectedFormatting,
+      );
+      const workspaceSymbols = await observeSemanticFixture(
+        workspaceSymbolFile,
+        'workspace_symbols',
+        (owned) => expectedWorkspaceSymbols(owned, workspaceSymbolName),
+      );
+      const codeAction = await observeSemanticFixture(
+        codeActionFile,
+        'code_action',
+        expectedCodeAction,
+      );
+
       const diagnostics = vscode.languages.getDiagnostics(document.uri);
       const metrics = activation?.getLanguageClientStartupMetrics
         ? await waitForStartupMetrics(activation.getLanguageClientStartupMetrics, 30_000)
         : {};
       const finalReadiness = activation?.getActiveDocumentReadiness?.() ?? null;
+      const artifactHashes = {
+        vsix_sha256: process.env.PERL_LSP_VSIX_SHA256 ?? null,
+        bundled_server_sha256: sha256(bundledServerPath),
+      };
+      const artifactManifest = requireCandidateArtifactManifest(
+        artifactHashes.vsix_sha256 ?? undefined,
+        artifactHashes.bundled_server_sha256,
+      );
+      const versionExpectation = observePackagedVersionExpectation(
+        extension,
+        bundledServerPath,
+        artifactHashes.bundled_server_sha256,
+        artifactManifest,
+      );
+      const expectedVersion = versionExpectation.serverVersion;
+      const extensionIdentityMatches =
+        versionExpectation.extensionId !== null &&
+        versionExpectation.extensionVersion !== null &&
+        extension.id === versionExpectation.extensionId &&
+        extension.packageJSON?.version === versionExpectation.extensionVersion;
       const receipt: ReceiptValue = {
         schema_version: 1,
         outcome: 'completed',
         repository_sha: process.env.PERL_LSP_CURRENT_SOURCE_SHA ?? null,
-        artifact_hashes: {
-          vsix_sha256: process.env.PERL_LSP_VSIX_SHA256 ?? null,
-          bundled_server_sha256: sha256(bundledServerPath),
-        },
+        artifact_hashes: artifactHashes,
+        version_expectation: versionExpectation.receipt,
         server_identity: {
           path: bundledServerPath,
           source: 'packaged_vsix_bundle',
@@ -1158,10 +1791,7 @@ suite('Packaged VSIX bundled-server journey', function () {
               : false,
           activated_version: metrics.server_version ?? null,
           activated_version_match:
-            bundledVersion.status === 'ok' &&
-            expectedVersion !== null &&
-            metrics.server_version === bundledVersion.version &&
-            metrics.server_version === expectedVersion,
+            expectedVersion !== null && metrics.server_version === expectedVersion,
           activated_path: metrics.binary_resolution_path ?? null,
           activated_path_match: pathsEquivalent(metrics.binary_resolution_path, bundledServerPath),
           startup_source: metrics.binary_resolution_source ?? null,
@@ -1171,6 +1801,9 @@ suite('Packaged VSIX bundled-server journey', function () {
         vsix_identity: {
           extension_id: extension.id,
           version: extension.packageJSON?.version ?? null,
+          expected_extension_id: versionExpectation.extensionId,
+          expected_version: versionExpectation.extensionVersion,
+          identity_match: extensionIdentityMatches,
           path: extension.extensionPath,
         },
         vscode_version: vscode.version,
@@ -1182,6 +1815,8 @@ suite('Packaged VSIX bundled-server journey', function () {
           immediate_phase: readinessReady ? 'after_active_document_readiness' : 'not_proven',
           after_edit: afterEdit,
           formatting,
+          workspace_symbols: workspaceSymbols,
+          code_action: codeAction,
           rename,
           diagnostic_answer: diagnosticAnswer,
         },
@@ -1200,9 +1835,17 @@ suite('Packaged VSIX bundled-server journey', function () {
         unexplained_empty: 'not_scored',
         known_limitations: [
           'DAP preview is not exercised by this slice.',
+          ...(versionExpectation.receipt.source === 'extension_package_same_version_smoke'
+            ? [
+                'No candidate payload mapping was supplied; version checks cover same-version smoke and do not prove an RC release identity.',
+              ]
+            : []),
           'The public VS Code API does not expose server index generation or semantic exactness.',
           'Hover and references cover the named scalar and its two occurrences in this fixture only; cross-file references and post-edit/restart freshness are not proven.',
           'Document symbols cover one scalar leaf with its name, kind, source ranges and empty children; nested and package outlines are not proven.',
+          'Workspace symbols cover one unique source subroutine and its full range; workspace-wide completeness and answering tier are not proven.',
+          'Formatting covers the complete native-layout golden fixture, application and idempotent requery; engine identity and general formatting coverage require the exact server artifact.',
+          'The retained PL002 action covers a single unclosed block, checked text projection and EOF insertion, a separate named-diagnostic freshness edit and requery. Public diagnostics events expose no report version, and WorkspaceEdit.entries exposes no resource operations; the original action as a whole and general code actions are not proven.',
           ...(readinessReady
             ? []
             : [
@@ -1223,13 +1866,6 @@ suite('Packaged VSIX bundled-server journey', function () {
         },
         shutdown: 'pending',
       };
-
-      requireCandidateArtifactManifest(
-        typeof receipt.artifact_hashes === 'object' && receipt.artifact_hashes !== null
-          ? ((receipt.artifact_hashes as Record<string, unknown>).vsix_sha256 as string | undefined)
-          : undefined,
-        (receipt.artifact_hashes as Record<string, unknown>).bundled_server_sha256 as string,
-      );
 
       if (activationStop) {
         try {
@@ -1252,6 +1888,8 @@ suite('Packaged VSIX bundled-server journey', function () {
         ['symbols', readyProviders.symbols],
         ['completion after edit', afterEdit.immediate_requery],
         ['formatting', formatting],
+        ['workspace_symbols', workspaceSymbols],
+        ['code_action', codeAction],
         ['rename', rename],
       ] as const;
       const providerFailures = providerResults.filter(
@@ -1261,7 +1899,10 @@ suite('Packaged VSIX bundled-server journey', function () {
             label === 'hover' ||
             label === 'definition' ||
             label === 'references' ||
-            label === 'symbols') &&
+            label === 'symbols' ||
+            label === 'formatting' ||
+            label === 'workspace_symbols' ||
+            label === 'code_action') &&
             result.status !== 'ok') ||
           (label === 'rename' &&
             (result.status === 'unsafe_refusal' ||
@@ -1283,8 +1924,26 @@ suite('Packaged VSIX bundled-server journey', function () {
             metrics,
           },
         }));
-      const bundledVersionBlocker =
-        bundledVersion.status === 'error'
+      const candidatePayloadBlocker =
+        versionExpectation.receipt.status === 'error'
+          ? { label: 'candidate_payload_identity', result: versionExpectation.receipt }
+          : null;
+      const extensionIdentityBlocker =
+        candidatePayloadBlocker || extensionIdentityMatches
+          ? null
+          : {
+              label: 'extension_identity',
+              result: {
+                expected: {
+                  id: versionExpectation.extensionId,
+                  version: versionExpectation.extensionVersion,
+                },
+                actual: { id: extension.id, version: extension.packageJSON?.version ?? null },
+              },
+            };
+      const bundledVersionBlocker = candidatePayloadBlocker
+        ? null
+        : bundledVersion.status === 'error'
           ? {
               label: 'bundled_server_version',
               result: {
@@ -1323,23 +1982,25 @@ suite('Packaged VSIX bundled-server journey', function () {
             },
           };
       const activatedVersion = metrics.server_version;
-      const activatedVersionBlocker =
-        bundledVersion.status !== 'ok' || expectedVersion === null || !activatedVersion
+      const activatedVersionBlocker = candidatePayloadBlocker
+        ? null
+        : expectedVersion === null || !activatedVersion
           ? {
               label: 'activated_server_version',
               result: {
-                expected: expectedVersion ?? bundledVersion.version,
+                expected: expectedVersion,
                 actual: activatedVersion ?? null,
                 message: 'initialized server did not report a comparable semantic version',
               },
             }
-          : activatedVersion !== bundledVersion.version || activatedVersion !== expectedVersion
+          : activatedVersion !== expectedVersion
             ? {
                 label: 'activated_server_version',
                 result: {
-                  expected: { package: expectedVersion, bundled: bundledVersion.version },
+                  expected: expectedVersion,
                   actual: activatedVersion,
-                  message: 'initialized server version disagrees with packaged identities',
+                  message:
+                    'initialized server version disagrees with the expected release identity',
                 },
               }
             : null;
@@ -1359,6 +2020,8 @@ suite('Packaged VSIX bundled-server journey', function () {
           ]
         : [];
       const productBlockers = [
+        ...(candidatePayloadBlocker ? [candidatePayloadBlocker] : []),
+        ...(extensionIdentityBlocker ? [extensionIdentityBlocker] : []),
         ...(bundledVersionBlocker ? [bundledVersionBlocker] : []),
         ...(activatedPathBlocker ? [activatedPathBlocker] : []),
         ...(activatedVersionBlocker ? [activatedVersionBlocker] : []),
@@ -1408,7 +2071,7 @@ suite('Packaged VSIX bundled-server journey', function () {
           cleanupErrors.push(error);
         }
       }
-      for (const ownedDocument of [diagnosticDocument, fixtureDocument]) {
+      for (const ownedDocument of [...semanticDocuments, diagnosticDocument, fixtureDocument]) {
         if (ownedDocument && !ownedDocument.isClosed) {
           try {
             await vscode.window.showTextDocument(ownedDocument);
@@ -1425,7 +2088,13 @@ suite('Packaged VSIX bundled-server journey', function () {
           cleanupErrors.push(error);
         }
       }
-      for (const ownedFile of [workspaceFile, diagnosticFile]) {
+      for (const ownedFile of [
+        workspaceFile,
+        diagnosticFile,
+        formattingFile,
+        workspaceSymbolFile,
+        codeActionFile,
+      ]) {
         if (!fs.existsSync(ownedFile)) continue;
         try {
           const cleanup = new vscode.WorkspaceEdit();

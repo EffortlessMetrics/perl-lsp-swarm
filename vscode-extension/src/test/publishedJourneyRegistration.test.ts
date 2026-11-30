@@ -2,6 +2,12 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
+import {
+  buildVsixCandidatePayloadManifest,
+  canonicalVsixPayloadJson,
+  deriveVsixTargetProjection,
+  type VsixProjectionInput,
+} from '../vsixPackageProjection';
 
 type RegisteredJourney = () => Promise<void>;
 
@@ -14,6 +20,7 @@ interface Harness {
   activeDiagnosticListeners: () => number;
   stopCalls: () => number;
   receiptDirectory: string;
+  workspaceFiles: () => string[];
   cleanup: () => void;
 }
 
@@ -31,18 +38,51 @@ type ProviderAnswerControl =
   | 'duplicate'
   | 'missing_use'
   | 'extra'
-  | 'reversed';
+  | 'reversed'
+  | 'wrong_text'
+  | 'overlap'
+  | 'out_of_bounds'
+  | 'requery_edits'
+  | 'reject_apply'
+  | 'partial_apply'
+  | 'command'
+  | 'disabled'
+  | 'wrong_diagnostic'
+  | 'stale_requery'
+  | 'stale_diagnostics'
+  | 'empty_diagnostics'
+  | 'missing_event';
 
 interface ProviderAnswerControls {
   hover?: ProviderAnswerControl;
   references?: ProviderAnswerControl;
   symbols?: ProviderAnswerControl;
+  workspace_symbols?: ProviderAnswerControl;
+  formatting?: ProviderAnswerControl;
+  code_action?: ProviderAnswerControl;
+}
+
+interface PackagedIdentityControls {
+  extensionId?: string;
+  extensionVersion?: string;
+  bundledVersion?: string;
+  initializedVersion?: string;
+  mappedRelease?: string;
+  embeddedPayload?: boolean;
+  producer?:
+    | 'missing_payload'
+    | 'missing_projection'
+    | 'wrong_source'
+    | 'wrong_candidate'
+    | 'wrong_server_hash'
+    | 'embedded_mismatch';
 }
 
 function mockJourneySupportPath(
   directory: string,
   receiptDirectory: string,
   actualSupportPath: string,
+  identity: PackagedIdentityControls,
 ): string {
   const mockPath = path.join(directory, 'journeySupport.mock.js');
   fs.writeFileSync(
@@ -54,7 +94,7 @@ module.exports = {
   ...actual,
   assertProviderSucceeded: () => {},
   bundledBinaryPath: (extensionPath) => require('node:path').join(extensionPath, 'bin', 'win32-x64', 'perllsp.exe'),
-  bundledServerVersion: async () => ({ status: 'ok', version: '0.17.0', stdout: '0.17.0', stderr: '', outcome: 'completed', output_truncated: false, termination_confirmed: true }),
+  bundledServerVersion: async () => ({ status: 'ok', version: ${JSON.stringify(identity.bundledVersion ?? '0.17.0')}, stdout: ${JSON.stringify(identity.bundledVersion ?? '0.17.0')}, stderr: '', outcome: 'completed', output_truncated: false, termination_confirmed: true }),
   pathsEquivalent: () => true,
   platformLabel: () => 'windows',
   providerPosition: () => ({ line: 3, character: 3 }),
@@ -71,7 +111,7 @@ module.exports = {
     binary_resolution_path: 'C:/extension/bin/win32-x64/perllsp.exe',
     server_start_status: 'ok',
     initialize_status: 'ok',
-    server_version: '0.17.0',
+    server_version: ${JSON.stringify(identity.initializedVersion ?? '0.17.0')},
   }),
 };
 `,
@@ -93,12 +133,36 @@ function fakeVscode(
   initialGeneration: number,
   rejectDiagnosticEdit: boolean,
   providerControls: ProviderAnswerControls,
+  identity: PackagedIdentityControls = {},
 ): Record<string, unknown> {
   let generation = initialGeneration;
   let stopCallCount = 0;
   let diagnosticPath: string | undefined;
   let diagnosticEdited = false;
   const diagnosticHandlers = new Set<(event: { uris: readonly unknown[] }) => void>();
+  const extraDocuments = new Map<
+    string,
+    {
+      uri: { fsPath: string; toString: () => string };
+      text: string;
+      version: number;
+      readonly lineCount: number;
+      getText: () => string;
+      positionAt: (offset: number) => { line: number; character: number };
+    }
+  >();
+  const extraDocument = (prefix: string) =>
+    [...extraDocuments.values()].find((item) => path.basename(item.uri.fsPath).startsWith(prefix));
+  const formattedText = 'my $x = 1;\nour @y;\nstate %z;\n';
+  const brokenText = 'sub broken {\n';
+  const freshnessPrefix = 'use strict;\nmy $packaged_action_after = 1;\n';
+  const parseDiagnostic = {
+    code: 'PL002',
+    source: 'perl-lsp',
+    message: 'Unclosed `{` -- check for a missing `}` to close the block',
+    range: { start: { line: 0, character: 11 }, end: { line: 0, character: 12 } },
+  };
+
   let documentText = '\n\n\nmy $value = 42;\nprint $value;\n';
   const document = {
     uri: {
@@ -186,7 +250,7 @@ function fakeVscode(
       binary_resolution_path: 'C:/extension/bin/win32-x64/perllsp.exe',
       server_start_status: 'ok',
       initialize_status: 'ok',
-      server_version: '0.17.0',
+      server_version: identity.initializedVersion ?? '0.17.0',
     }),
     getActiveDocumentReadiness: () => ({
       generation,
@@ -210,6 +274,7 @@ function fakeVscode(
   }
   class WorkspaceEdit {
     deletePath: string | undefined;
+    textEditUri: { toString: () => string } | undefined;
     readonly inserted: Array<{
       uri: { toString: () => string };
       position: { line: number; character: number };
@@ -232,7 +297,7 @@ function fakeVscode(
     }
 
     set(
-      _uri: unknown,
+      uri: { toString: () => string },
       edits: Array<{
         range: {
           start: { line: number; character: number };
@@ -241,6 +306,7 @@ function fakeVscode(
         newText: string;
       }>,
     ): void {
+      this.textEditUri = uri;
       this.textEdits.push(...edits);
     }
 
@@ -249,7 +315,7 @@ function fakeVscode(
     }
 
     entries(): Array<[unknown, unknown]> {
-      return this.textEdits.length > 0 ? [[document.uri, this.textEdits]] : [];
+      return this.textEdits.length > 0 ? [[this.textEditUri, this.textEdits]] : [];
     }
   }
   class Position {
@@ -274,6 +340,13 @@ function fakeVscode(
     SymbolKind: { Variable: 12, Function: 11 },
     WorkspaceEdit,
     Position,
+    Range: class Range {
+      constructor(
+        readonly start: Position,
+        readonly end: Position,
+      ) {}
+    },
+    CodeActionKind: { QuickFix: { value: 'quickfix' } },
     Location,
     // The packaged journey (`packagedBundleJourney.test.ts`) reaches for
     // `vscode.Uri.file(...)` from its cleanup path (#15558, #15572). The local
@@ -299,6 +372,27 @@ function fakeVscode(
             uri: { fsPath: 'coexistence-report.md', toString: () => 'untitled:coexistence-report' },
           };
         }
+        if (
+          /^packaged_(?:formatting|workspace_symbol|code_action)_/.test(path.basename(filePath))
+        ) {
+          const opened = {
+            uri: { fsPath: filePath, toString: () => `file://${filePath}` },
+            text: fs.readFileSync(filePath, 'utf8'),
+            version: 1,
+            get lineCount() {
+              return this.text.split('\n').length;
+            },
+            getText() {
+              return this.text;
+            },
+            positionAt(offset: number) {
+              const prefix = this.text.slice(0, offset).split('\n');
+              return { line: prefix.length - 1, character: prefix[prefix.length - 1]?.length ?? 0 };
+            },
+          };
+          extraDocuments.set(opened.uri.toString(), opened);
+          return opened;
+        }
         if (path.basename(filePath).startsWith('packaged_diagnostic_')) {
           diagnosticPath = filePath;
           diagnosticDocument.uri.fsPath = filePath;
@@ -321,6 +415,43 @@ function fakeVscode(
           if (!fs.existsSync(edit.deletePath)) return false;
           fs.rmSync(edit.deletePath, { force: true });
         }
+        const extra = extraDocuments.get(edit?.textEditUri?.toString() ?? '');
+        if (extra && edit?.textEdits.length) {
+          const formatting = path.basename(extra.uri.fsPath).startsWith('packaged_formatting_');
+          const action = path.basename(extra.uri.fsPath).startsWith('packaged_code_action_');
+          const control = formatting ? providerControls.formatting : providerControls.code_action;
+          const applyingAction = action && extra.text === brokenText;
+          if (control === 'reject_apply' && (formatting || applyingAction)) return false;
+          const offset = (position: { line: number; character: number }) => {
+            const lines = extra.text.split('\n');
+            const line = lines[position.line];
+            if (line === undefined || position.character < 0 || position.character > line.length) {
+              throw new Error('test double received an out-of-bounds text edit');
+            }
+            return (
+              lines.slice(0, position.line).reduce((sum, item) => sum + item.length + 1, 0) +
+              position.character
+            );
+          };
+          const replacements = edit.textEdits
+            .map((item) => ({
+              start: offset(item.range.start),
+              end: offset(item.range.end),
+              newText: item.newText,
+            }))
+            .sort((left, right) => right.start - left.start);
+          for (const replacement of replacements) {
+            extra.text =
+              extra.text.slice(0, replacement.start) +
+              replacement.newText +
+              extra.text.slice(replacement.end);
+          }
+          if (control === 'partial_apply' && formatting) extra.text = 'my $x = 1;\n';
+          if (control === 'partial_apply' && applyingAction) extra.text = brokenText;
+          extra.version += 1;
+          if (action) for (const handler of diagnosticHandlers) handler({ uris: [extra.uri] });
+          return true;
+        }
         for (const textEdit of edit?.textEdits ?? []) {
           const lines = documentText.split('\n');
           const line = lines[textEdit.range.start.line];
@@ -333,6 +464,22 @@ function fakeVscode(
           documentText = lines.join('\n');
         }
         for (const inserted of edit?.inserted ?? []) {
+          const extra = extraDocuments.get(inserted.uri.toString());
+          if (extra) {
+            if (
+              inserted.position.line !== 0 ||
+              inserted.position.character !== 0 ||
+              inserted.newText !== freshnessPrefix
+            )
+              return false;
+            extra.text = inserted.newText + extra.text;
+            extra.version += 1;
+            if (providerControls.code_action !== 'missing_event') {
+              for (const handler of diagnosticHandlers) handler({ uris: [extra.uri] });
+            }
+            continue;
+          }
+
           if (
             diagnosticPath &&
             inserted.uri.toString() === diagnosticDocument.uri.toString() &&
@@ -387,10 +534,10 @@ function fakeVscode(
     },
     extensions: {
       getExtension: () => ({
-        id: 'EffortlessMetrics.perl-lsp-rs',
+        id: identity.extensionId ?? 'EffortlessMetrics.perl-lsp-rs',
         extensionPath,
         packageJSON: {
-          version: '0.17.0',
+          version: identity.extensionVersion ?? '0.17.0',
           contributes: {
             configuration: [
               {
@@ -422,6 +569,102 @@ function fakeVscode(
         }
         calls.push(command);
         firstProviderCall();
+        if (command === 'vscode.executeWorkspaceSymbolProvider') {
+          const opened = extraDocument('packaged_workspace_symbol_');
+          const name = opened?.text.match(/^sub (\w+) /)?.[1];
+          if (!opened || !name || args[0] !== name)
+            throw new Error('workspace symbols must query the exact unique fixture name');
+          const control = providerControls.workspace_symbols;
+          if (control === 'empty') return [];
+          if (control === 'missing') return undefined;
+          const result = {
+            name: control === 'wrong_subject' ? 'unrelated' : name,
+            kind: control === 'wrong_kind' ? 12 : 11,
+            location:
+              control === 'malformed'
+                ? null
+                : {
+                    uri:
+                      control === 'wrong_uri'
+                        ? { toString: () => 'file:///unrelated.pl' }
+                        : opened.uri,
+                    range: {
+                      start: { line: 0, character: 0 },
+                      end: {
+                        line: 0,
+                        character:
+                          opened.text.trimEnd().length + (control === 'wrong_range' ? 1 : 0),
+                      },
+                    },
+                  },
+          };
+          return control === 'duplicate' ? [result, result] : [result];
+        }
+        if (command === 'vscode.executeFormatDocumentProvider') {
+          const opened = extraDocument('packaged_formatting_');
+          // The previous observer queried the daily-driver fixture; retain its
+          // healthy behavior while proving the new callback against that baseline.
+          if (!opened) return [];
+          if (
+            (args[0] as { toString: () => string }).toString() !== opened.uri.toString() ||
+            JSON.stringify(args[1]) !== JSON.stringify({ tabSize: 4, insertSpaces: true })
+          ) {
+            throw new Error('formatting must query the owned golden fixture with explicit options');
+          }
+          const control = providerControls.formatting;
+          if (control === 'empty') return [];
+          if (control === 'missing') return undefined;
+          if (opened.text === formattedText && control !== 'requery_edits') return [];
+          const result = {
+            range: {
+              start: { line: 0, character: 0 },
+              end: { line: control === 'out_of_bounds' ? 99 : 3, character: 0 },
+            },
+            newText: control === 'wrong_text' ? formattedText.replace('= 1', '= 2') : formattedText,
+          };
+          return control === 'overlap' ? [result, result] : [result];
+        }
+        if (command === 'vscode.executeCodeActionProvider') {
+          const opened = extraDocument('packaged_code_action_');
+          if (
+            !opened ||
+            (args[0] as { toString: () => string }).toString() !== opened.uri.toString() ||
+            args[2] !== 'quickfix'
+          )
+            throw new Error('code actions must query the owned PL002 fixture and quickfix kind');
+          const control = providerControls.code_action;
+          if (control === 'empty') return [];
+          if (control === 'missing') return undefined;
+          if (opened.text !== brokenText && control !== 'stale_requery') return [];
+          const result = {
+            title: 'Add closing brace',
+            kind: { value: control === 'wrong_kind' ? 'refactor' : 'quickfix' },
+            diagnostics: [
+              { ...parseDiagnostic, code: control === 'wrong_diagnostic' ? 'PL100' : 'PL002' },
+            ],
+            ...(control === 'disabled' ? { disabled: { reason: 'not available' } } : {}),
+            ...(control === 'command'
+              ? { command: { command: 'unsafe.command', title: 'unsafe' } }
+              : {}),
+            edit: {
+              entries: () => [
+                [
+                  control === 'wrong_uri' ? { toString: () => 'file:///unrelated.pl' } : opened.uri,
+                  [
+                    {
+                      range: {
+                        start: { line: 1, character: 0 },
+                        end: { line: control === 'wrong_range' ? 0 : 1, character: 0 },
+                      },
+                      newText: control === 'wrong_text' ? '\n}\nmalicious();' : '\n}',
+                    },
+                  ],
+                ],
+              ],
+            },
+          };
+          return control === 'duplicate' ? [result, result] : [result];
+        }
         if (command === 'vscode.executeDocumentRenameProvider') {
           const [uri, position, newName] = args as [
             { toString?: () => string },
@@ -555,12 +798,27 @@ function fakeVscode(
       },
     },
     languages: {
-      getDiagnostics: (uri: { fsPath?: string }) =>
-        uri.fsPath === diagnosticPath
+      getDiagnostics: (uri: { fsPath?: string; toString?: () => string }) => {
+        const extra = extraDocuments.get(uri.toString?.() ?? '');
+        if (extra && path.basename(extra.uri.fsPath).startsWith('packaged_code_action_')) {
+          if (extra.text.startsWith(freshnessPrefix)) {
+            if (providerControls.code_action === 'stale_diagnostics')
+              return [parseDiagnostic, strictDiagnostic];
+            if (providerControls.code_action === 'empty_diagnostics') return [];
+            return [{ ...freshDiagnostic, message: 'Unused variable $packaged_action_after' }];
+          }
+          return extra.text === brokenText
+            ? [parseDiagnostic, strictDiagnostic]
+            : extra.text.includes('use strict;')
+              ? []
+              : [strictDiagnostic];
+        }
+        return uri.fsPath === diagnosticPath
           ? diagnosticEdited
             ? [freshDiagnostic]
             : [strictDiagnostic]
-          : [],
+          : [];
+      },
       onDidChangeDiagnostics: (handler: (event: { uris: readonly unknown[] }) => void) => {
         diagnosticHandlers.add(handler);
         return { dispose: () => diagnosticHandlers.delete(handler) };
@@ -571,7 +829,12 @@ function fakeVscode(
 
 function loadRegisteredJourney(
   source: string,
-  harness: { calls: string[]; receiptDirectory: string; vscode: Record<string, unknown> },
+  harness: {
+    calls: string[];
+    receiptDirectory: string;
+    vscode: Record<string, unknown>;
+    identity: PackagedIdentityControls;
+  },
 ): RegisteredJourney {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-4346-registered-'));
   const sourceRoot = path.join(directory, 'src');
@@ -585,6 +848,7 @@ function loadRegisteredJourney(
   );
   const serverVersionSourcePath = path.join(sourceRoot, 'packagedServerVersion.ts');
   const adapterSourcePath = path.join(sourceRoot, 'testAdapter.ts');
+  const projectionSourcePath = path.join(sourceRoot, 'vsixPackageProjection.ts');
   fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
   fs.copyFileSync(
     path.resolve(__dirname, '../../src/test/published/journeySupport.ts'),
@@ -599,6 +863,10 @@ function loadRegisteredJourney(
     serverVersionSourcePath,
   );
   fs.copyFileSync(path.resolve(__dirname, '../../src/testAdapter.ts'), adapterSourcePath);
+  fs.copyFileSync(
+    path.resolve(__dirname, '../../src/vsixPackageProjection.ts'),
+    projectionSourcePath,
+  );
   fs.writeFileSync(sourcePath, source, 'utf8');
   const outputRoot = path.join(directory, 'out');
   try {
@@ -611,6 +879,7 @@ function loadRegisteredJourney(
         suspensionSourcePath,
         serverVersionSourcePath,
         adapterSourcePath,
+        projectionSourcePath,
         '--rootDir',
         sourceRoot,
         '--target',
@@ -636,6 +905,7 @@ function loadRegisteredJourney(
     directory,
     harness.receiptDirectory,
     actualSupportPath,
+    harness.identity,
   );
   const compiledJourneyPath = path.join(
     outputRoot,
@@ -686,6 +956,7 @@ async function makeHarness(
   initialGeneration = 0,
   rejectDiagnosticEdit = false,
   providerControls: ProviderAnswerControls = {},
+  identity: PackagedIdentityControls = {},
 ): Promise<Harness> {
   const receiptDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-4346-receipts-'));
   const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-4346-workspace-'));
@@ -715,8 +986,32 @@ async function makeHarness(
     initialGeneration,
     rejectDiagnosticEdit,
     providerControls,
+    identity,
   );
-  const journey = loadRegisteredJourney(source, { calls, receiptDirectory, vscode });
+  const registeredJourney = loadRegisteredJourney(source, {
+    calls,
+    receiptDirectory,
+    vscode,
+    identity,
+  });
+  const identityEnvironment = mappedIdentityEnvironment(extensionPath, identity);
+  const journey: RegisteredJourney = async function (this: unknown) {
+    const prior = Object.fromEntries(
+      Object.keys(identityEnvironment).map((key) => [key, process.env[key]]),
+    );
+    for (const [key, value] of Object.entries(identityEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    try {
+      await registeredJourney.call(this);
+    } finally {
+      for (const [key, value] of Object.entries(prior)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  };
   return {
     journey,
     calls,
@@ -726,11 +1021,100 @@ async function makeHarness(
     activeDiagnosticListeners: vscode.activeDiagnosticListeners as () => number,
     stopCalls: vscode.stopCalls as () => number,
     receiptDirectory,
+    workspaceFiles: () => fs.readdirSync(workspacePath),
     cleanup: () => {
       fs.rmSync(receiptDirectory, { recursive: true, force: true });
       fs.rmSync(workspacePath, { recursive: true, force: true });
       fs.rmSync(extensionPath, { recursive: true, force: true });
     },
+  };
+}
+
+function mappedIdentityEnvironment(
+  extensionPath: string,
+  identity: PackagedIdentityControls,
+): NodeJS.ProcessEnv {
+  if (identity.mappedRelease === undefined) return {};
+  const sourceSha = 'b'.repeat(40);
+  const candidateId = 'registered-mapped-rc';
+  const projectionInput: VsixProjectionInput = {
+    releaseTopologySha256: 'd'.repeat(64),
+    includeUniversalManaged: false,
+    targets: [
+      {
+        target: 'x86_64-pc-windows-msvc',
+        os: 'windows',
+        architecture: 'x86_64',
+        libc: null,
+        archiveName: `perllsp-${identity.mappedRelease}-x86_64-pc-windows-msvc.zip`,
+        requiredMembers: ['perllsp.exe', 'perl-dap.exe'],
+      },
+    ],
+  };
+  const projection = deriveVsixTargetProjection(projectionInput)[0];
+  if (!projection) throw new Error('mapped identity fixture has no projection');
+  const payloadSource = identity.producer === 'wrong_source' ? 'c'.repeat(40) : sourceSha;
+  const payloadCandidate =
+    identity.producer === 'wrong_candidate' ? 'another-candidate' : candidateId;
+  const payload = buildVsixCandidatePayloadManifest({
+    schema: 'vsix_candidate_payload.v2',
+    preRelease: true,
+    extension: {
+      id: 'EffortlessMetrics.perl-lsp-rs',
+      version: '0.17.0',
+      sourceSha: payloadSource,
+    },
+    candidate: { id: payloadCandidate, release: identity.mappedRelease, sourceSha: payloadSource },
+    releaseTopologySha256: projectionInput.releaseTopologySha256,
+    projection,
+    packageInventorySha256: 'c'.repeat(64),
+    server: {
+      candidateId: payloadCandidate,
+      target: 'x86_64-pc-windows-msvc',
+      member: 'perllsp.exe',
+      sha256: identity.producer === 'wrong_server_hash' ? 'f'.repeat(64) : 'a'.repeat(64),
+      identityRef: 'registered-fixture:binaries/perllsp',
+    },
+    dap: {
+      candidateId: payloadCandidate,
+      target: 'x86_64-pc-windows-msvc',
+      member: 'perl-dap.exe',
+      sha256: 'e'.repeat(64),
+      identityRef: 'registered-fixture:binaries/perl-dap',
+    },
+  });
+  const manifestPath = path.join(extensionPath, 'producer-payload.json');
+  const projectionPath = path.join(extensionPath, 'producer-projection.json');
+  if (identity.producer !== 'missing_payload') {
+    fs.writeFileSync(manifestPath, canonicalVsixPayloadJson(payload));
+  }
+  fs.writeFileSync(projectionPath, JSON.stringify(projectionInput));
+  if (identity.embeddedPayload || identity.producer === 'embedded_mismatch') {
+    const embedded =
+      identity.producer === 'embedded_mismatch'
+        ? { ...payload, candidate: { ...payload.candidate, release: '0.18.0-rc.2' } }
+        : payload;
+    fs.writeFileSync(
+      path.join(extensionPath, 'vsix-candidate-payload.json'),
+      canonicalVsixPayloadJson(embedded),
+    );
+  }
+  return {
+    PERL_LSP_CANDIDATE_PAYLOAD_MANIFEST: manifestPath,
+    PERL_LSP_VSIX_PROJECTION_INPUT:
+      identity.producer === 'missing_projection' ? undefined : projectionPath,
+    PERL_LSP_CANDIDATE_ID: candidateId,
+    PERL_LSP_CURRENT_SOURCE_SHA: sourceSha,
+    PERL_LSP_ARTIFACT_SET_ID: 'registered-artifact-set',
+    PERL_LSP_VSIX_SHA256: 'a'.repeat(64),
+    PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST: JSON.stringify({
+      candidate_id: candidateId,
+      frozen_product_sha: sourceSha,
+      artifact_set_id: 'registered-artifact-set',
+      platform: 'windows',
+      vsix_sha256: 'a'.repeat(64),
+      bundled_server_sha256: 'a'.repeat(64),
+    }),
   };
 }
 
@@ -757,16 +1141,24 @@ describe('registered packaged journey readiness contract', () => {
     }
   }
 
-  function assertBothDocumentsReachedReadiness(
+  function assertAllDocumentsReachedReadiness(
     args: Array<{ uri: string; timeoutMs?: number }>,
   ): void {
-    expect(args).toHaveLength(2);
+    expect(args).toHaveLength(5);
     expect(args[0]).toEqual({
       uri: 'file:///workspace/packaged_daily_driver.pl',
       timeoutMs: 30_000,
     });
     expect(args[1]).toMatchObject({ timeoutMs: 30_000 });
     expect(args[1]?.uri).toContain('packaged_diagnostic_');
+    for (const [index, prefix] of [
+      'packaged_formatting_',
+      'packaged_workspace_symbol_',
+      'packaged_code_action_',
+    ].entries()) {
+      expect(args[index + 2]).toMatchObject({ timeoutMs: 30_000 });
+      expect(args[index + 2]?.uri).toContain(prefix);
+    }
   }
 
   // Each test transpiles the packaged journey with the real pinned tsc inside
@@ -774,6 +1166,140 @@ describe('registered packaged journey readiness contract', () => {
   // just the assertions. The readiness timing assertions below keep their own
   // 1s watchdogs; this bound only covers the transpile + execution envelope.
   const transpileTimeoutMs = 120_000;
+
+  const mappedRelease = '0.18.0-rc.1';
+  test.each([
+    ['accepts matching RC', {}, []],
+    ['accepts matching embedded RC', { embeddedPayload: true }, []],
+    [
+      'rejects numeric extension version from the probe',
+      { bundledVersion: '0.17.0' },
+      ['bundled_server_version'],
+    ],
+    [
+      'rejects numeric extension version from initialize',
+      { initializedVersion: '0.17.0' },
+      ['activated_server_version'],
+    ],
+    [
+      'rejects both stale numeric server reports',
+      { bundledVersion: '0.17.0', initializedVersion: '0.17.0' },
+      ['bundled_server_version', 'activated_server_version'],
+    ],
+    [
+      'rejects a different extension version',
+      { extensionVersion: '0.17.1' },
+      ['extension_identity'],
+    ],
+    [
+      'rejects a different extension id',
+      { extensionId: 'OtherPublisher.perl-lsp-rs' },
+      ['extension_identity'],
+    ],
+  ] as const)(
+    'mapped RC identity %s through the registered callback',
+    async (_name, changed, expectedBlockers) => {
+      const identity: PackagedIdentityControls = {
+        mappedRelease,
+        bundledVersion: mappedRelease,
+        initializedVersion: mappedRelease,
+        ...changed,
+      };
+      const harness = await makeHarness(
+        journeySource(),
+        Promise.resolve(),
+        true,
+        0,
+        1,
+        false,
+        {},
+        identity,
+      );
+      try {
+        const run = harness.journey.call({ timeout: () => undefined });
+        if (expectedBlockers.length > 0) await expect(run).rejects.toThrow(expectedBlockers[0]);
+        else await run;
+        const receipt = readReceipt(harness.receiptDirectory);
+        expect(
+          (receipt.product_blockers as Array<{ label: string }>).map((row) => row.label),
+        ).toEqual(expectedBlockers);
+        expect(receipt.version_expectation).toMatchObject({
+          status: 'ok',
+          source: 'candidate_payload_manifest',
+          extension: { id: 'EffortlessMetrics.perl-lsp-rs', version: '0.17.0' },
+          candidate: { id: 'registered-mapped-rc', release: mappedRelease },
+        });
+        expect(receipt.server_identity).toMatchObject({
+          expected_version: mappedRelease,
+          version: identity.bundledVersion,
+          version_match: identity.bundledVersion === mappedRelease,
+          activated_version: identity.initializedVersion,
+          activated_version_match: identity.initializedVersion === mappedRelease,
+        });
+        expect(receipt.vsix_identity).toMatchObject({
+          expected_extension_id: 'EffortlessMetrics.perl-lsp-rs',
+          expected_version: '0.17.0',
+          identity_match:
+            (identity.extensionId ?? 'EffortlessMetrics.perl-lsp-rs') ===
+              'EffortlessMetrics.perl-lsp-rs' &&
+            (identity.extensionVersion ?? '0.17.0') === '0.17.0',
+        });
+        expect(harness.stopCalls()).toBe(1);
+        expect(harness.workspaceFiles()).toEqual([]);
+        expect(harness.activeDiagnosticListeners()).toBe(0);
+      } finally {
+        harness.cleanup();
+      }
+    },
+    transpileTimeoutMs,
+  );
+
+  test.each([
+    'missing_payload',
+    'missing_projection',
+    'wrong_source',
+    'wrong_candidate',
+    'wrong_server_hash',
+    'embedded_mismatch',
+  ] as const)(
+    'mapped RC producer identity rejects %s through the registered callback',
+    async (producer) => {
+      const harness = await makeHarness(
+        journeySource(),
+        Promise.resolve(),
+        true,
+        0,
+        1,
+        false,
+        {},
+        {
+          mappedRelease,
+          bundledVersion: mappedRelease,
+          initializedVersion: mappedRelease,
+          producer,
+        },
+      );
+      try {
+        await expect(harness.journey.call({ timeout: () => undefined })).rejects.toThrow(
+          'candidate_payload_identity',
+        );
+        const receipt = readReceipt(harness.receiptDirectory);
+        expect(receipt.version_expectation).toMatchObject({
+          status: 'error',
+          source: 'candidate_payload_manifest',
+        });
+        expect(receipt.product_blockers).toEqual([
+          expect.objectContaining({ label: 'candidate_payload_identity' }),
+        ]);
+        expect(harness.stopCalls()).toBe(1);
+        expect(harness.workspaceFiles()).toEqual([]);
+        expect(harness.activeDiagnosticListeners()).toBe(0);
+      } finally {
+        harness.cleanup();
+      }
+    },
+    transpileTimeoutMs,
+  );
 
   test.each([
     ['hover', 'empty'],
@@ -799,6 +1325,38 @@ describe('registered packaged journey readiness contract', () => {
     ['symbols', 'unexpected_children'],
     ['symbols', 'extra'],
     ['symbols', 'malformed'],
+    ['workspace_symbols', 'empty'],
+    ['workspace_symbols', 'missing'],
+    ['workspace_symbols', 'wrong_subject'],
+    ['workspace_symbols', 'wrong_kind'],
+    ['workspace_symbols', 'wrong_uri'],
+    ['workspace_symbols', 'wrong_range'],
+    ['workspace_symbols', 'duplicate'],
+    ['workspace_symbols', 'malformed'],
+    ['formatting', 'empty'],
+    ['formatting', 'missing'],
+    ['formatting', 'wrong_text'],
+    ['formatting', 'out_of_bounds'],
+    ['formatting', 'overlap'],
+    ['formatting', 'reject_apply'],
+    ['formatting', 'partial_apply'],
+    ['formatting', 'requery_edits'],
+    ['code_action', 'empty'],
+    ['code_action', 'missing'],
+    ['code_action', 'wrong_kind'],
+    ['code_action', 'wrong_uri'],
+    ['code_action', 'wrong_range'],
+    ['code_action', 'wrong_text'],
+    ['code_action', 'wrong_diagnostic'],
+    ['code_action', 'duplicate'],
+    ['code_action', 'command'],
+    ['code_action', 'disabled'],
+    ['code_action', 'reject_apply'],
+    ['code_action', 'partial_apply'],
+    ['code_action', 'stale_requery'],
+    ['code_action', 'stale_diagnostics'],
+    ['code_action', 'empty_diagnostics'],
+    ['code_action', 'missing_event'],
   ] as const)(
     'fixture-specific %s rejects %s through the registered callback',
     async (provider, control) => {
@@ -824,7 +1382,11 @@ describe('registered packaged journey readiness contract', () => {
         expect(receipt.product_blockers).toEqual([
           expect.objectContaining({
             label: provider,
-            result: expect.objectContaining({ status: 'wrong_answer' }),
+            result: expect.objectContaining({
+              status: ['stale_diagnostics', 'empty_diagnostics', 'missing_event'].includes(control)
+                ? 'error'
+                : 'wrong_answer',
+            }),
           }),
         ]);
         expect(harness.stopCalls()).toBe(1);
@@ -897,6 +1459,72 @@ describe('registered packaged journey readiness contract', () => {
   );
 
   test(
+    'semantic receipts bind applied bytes and fresh requery through the registered callback',
+    async () => {
+      const harness = await makeHarness(journeySource(), Promise.resolve(), true, 0, 1);
+      try {
+        await harness.journey.call({ timeout: () => undefined });
+        const receipt = readReceipt(harness.receiptDirectory);
+        const requests = receipt.requests as Record<string, unknown>;
+        expect(receipt.product_blockers).toEqual([]);
+        expect(requests.formatting).toMatchObject({
+          status: 'ok',
+          source_sha256: '21e9a2415dd20a598490a1c9fc62135d9a875e4567b71492168f2b4d49a9f3ba',
+          expected_sha256: 'ee109372cef9c10cde0b2d8387b7097b3e52c64967a403887e60c26d4baf0317',
+          applied_sha256: 'ee109372cef9c10cde0b2d8387b7097b3e52c64967a403887e60c26d4baf0317',
+          options: { tabSize: 4, insertSpaces: true },
+          before_version: 1,
+          after_version: 2,
+          edit_count: 1,
+          requery_edit_count: 0,
+        });
+        const symbols = requests.workspace_symbols as {
+          query: string;
+          expected: unknown;
+          observed: unknown;
+        };
+        expect(symbols).toMatchObject({ status: 'ok', expected: { kind: 11 } });
+        expect(symbols.query).toMatch(/^packaged_workspace_probe_[0-9a-f]{32}$/);
+        expect(symbols.observed).toEqual([symbols.expected]);
+        expect(requests.code_action).toMatchObject({
+          status: 'ok',
+          expected_code: 'PL002',
+          offered_fix_count: 1,
+          source_sha256: 'af18c82992297b9b2c595cca85f55aa86d4899cce1e83408369ae07b6240df4d',
+          expected_sha256: 'b91510f213d9eb64e68db05ade87ccdcc6c48ec648dab0eab86e502e4907b2cc',
+          applied_sha256: 'b91510f213d9eb64e68db05ade87ccdcc6c48ec648dab0eab86e502e4907b2cc',
+          requery_source_sha256: '4ac76d6d9f8f8122dd8ee5502f2edf6bee57419b9f1267025bc5c022a2f3981b',
+          before_version: 2,
+          applied_version: 3,
+          after_version: 4,
+          before_code_count: 1,
+          after_code_count: 0,
+          fresh_diagnostic_code: 'PL102',
+          fresh_diagnostic_symbol: '$packaged_action_after',
+          fresh_diagnostic_count: 1,
+          requery_fix_count: 0,
+          diagnostic_report_version: 'not_exposed_by_public_vscode_api',
+        });
+        expect(
+          harness.calls.filter((command) => command === 'vscode.executeFormatDocumentProvider'),
+        ).toHaveLength(2);
+        expect(
+          harness.calls.filter((command) => command === 'vscode.executeCodeActionProvider'),
+        ).toHaveLength(2);
+        expect(
+          harness.calls.filter((command) => command === 'vscode.executeWorkspaceSymbolProvider'),
+        ).toHaveLength(1);
+        expect(harness.activeDiagnosticListeners()).toBe(0);
+        expect(harness.stopCalls()).toBe(1);
+        expect(harness.workspaceFiles()).toEqual([]);
+      } finally {
+        harness.cleanup();
+      }
+    },
+    transpileTimeoutMs,
+  );
+
+  test(
     'candidate registered callback withholds providers until readiness resolves',
     async () => {
       const source = journeySource();
@@ -922,7 +1550,7 @@ describe('registered packaged journey readiness contract', () => {
         await run;
         expect(harness.calls).toContain('vscode.executeCompletionItemProvider');
         expect(harness.calls).toContain('vscode.executeDocumentSymbolProvider');
-        assertBothDocumentsReachedReadiness(harness.readinessArguments);
+        assertAllDocumentsReachedReadiness(harness.readinessArguments);
         const receipt = JSON.parse(
           fs.readFileSync(
             path.join(harness.receiptDirectory, 'packaged_bundle_journey_receipt.json'),
@@ -961,7 +1589,7 @@ describe('registered packaged journey readiness contract', () => {
       const harness = await makeHarness(journeySource(), readiness, true, 0, 1);
       try {
         await harness.journey.call({ timeout: () => undefined });
-        assertBothDocumentsReachedReadiness(harness.readinessArguments);
+        assertAllDocumentsReachedReadiness(harness.readinessArguments);
         expect(harness.calls).toContain('vscode.executeCompletionItemProvider');
         const receipt = readReceipt(harness.receiptDirectory);
         const requests = receipt.requests as {
