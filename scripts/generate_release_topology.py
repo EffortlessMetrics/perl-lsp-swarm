@@ -384,10 +384,10 @@ def release_build_matrix(
             or not isinstance(step["run"], str)
         ):
             raise TopologyError(f"release build step {name!r} has unsupported execution context")
-        actual = [
-            line.strip() for line in step["run"].splitlines()
-            if line.strip() and not line.lstrip().startswith("#")
-        ]
+        # Bash tokenizes ASCII spaces and tabs. For example a trailing NBSP
+        # in a DAP_BIN assignment becomes part of the executable filename.
+        lines = (line.strip(" \t") for line in step["run"].split("\n"))
+        actual = [line for line in lines if line and not line.startswith("#")]
         if actual != commands:
             raise TopologyError(f"release build step {name!r} has unrecognized executable producer")
     return rows

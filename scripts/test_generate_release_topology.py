@@ -542,6 +542,8 @@ class ReleaseTopologyTests(unittest.TestCase):
                 (workflow[start:end], workflow[package:end] + workflow[verify:package] + workflow[start:verify]),
                 ('-p perl-dap --bin perl-dap', '-p perllsp --bin perl-mcp'),
                 ('DAP_BIN="perl-dap.exe"', 'DAP_BIN="perl-mcp.exe"'),
+                # Bash keeps the nonbreaking space in this assigned filename.
+                ('DAP_BIN="perl-dap.exe"', 'DAP_BIN="perl-dap.exe"\u00a0'),
                 ('DAP_BIN="perl-dap"', 'DAP_BIN=""'),
                 ('cp "target/${TARGET}/release/${DAP_BIN}" "$PKG_NAME/"',
                  'if [[ "$TARGET" != *darwin* ]]; then cp "target/${TARGET}/release/${DAP_BIN}" "$PKG_NAME/"; fi'),
