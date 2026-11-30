@@ -1,4 +1,4 @@
-# Runtime dependencies for release_topology.v1 schema validation.
+# Runtime dependencies for release_topology.v1 schema and release-workflow validation.
 # Keep every version pinned: these requirements are installed by every
 # workflow that invokes scripts/generate_release_topology.py (Python >=3.11).
 # Also the pinned source of jsonschema for the Draft 2020-12 schema proof
@@ -9,3 +9,4 @@ jsonschema-specifications==2025.9.1
 referencing==0.37.0
 rpds-py==0.30.0
 typing-extensions==4.15.0; python_version < "3.13"
+PyYAML==6.0.3

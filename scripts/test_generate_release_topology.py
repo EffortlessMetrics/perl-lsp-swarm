@@ -53,14 +53,10 @@ def release_workflow_fixture(target, schema_version):
 
 
 def downstream_fixture(target):
-    windows = "windows" in target
-    return {
-        "platforms": {
-            "windows": {"required_binaries": ["perllsp.exe", "perl-dap.exe"]},
-            "unix": {"required_binaries": ["perllsp", "perl-dap"]},
-        },
-        "targets": [{"triple": target, "platform": "windows" if windows else "unix"}],
-    }
+    path = MODULE_PATH.parents[1] / "docs/reference/downstream-dap-integrations.json"
+    contract = json.loads(path.read_text(encoding="utf-8"))
+    contract["targets"] = [entry for entry in contract["targets"] if entry["triple"] == target]
+    return contract
 
 
 class ReleaseTopologyTests(unittest.TestCase):
@@ -483,6 +479,25 @@ class ReleaseTopologyTests(unittest.TestCase):
                     with self.assertRaisesRegex(MODULE.TopologyError, diagnostic):
                         MODULE.validate_manifest(manifest, root, frozen_sha)
 
+    def test_downstream_archive_layout_matches_package_producer(self):
+        for target, platform, wrong_extension, wrong_mode in (
+            ("x86_64-pc-windows-msvc", "windows", ".tar.gz", True),
+            ("x86_64-apple-darwin", "unix", ".zip", False),
+        ):
+            with self.valid_manifest_fixture(target=target) as (root, manifest, sha):
+                path = root / MODULE.DOWNSTREAM_ARCHIVES
+                original = json.loads(path.read_text())
+                for key, wrong in (("ext", wrong_extension), ("require_executable_bit", wrong_mode)):
+                    with self.subTest(target=target, field=key):
+                        changed = deepcopy(original)
+                        changed["platforms"][platform][key] = wrong
+                        path.write_text(json.dumps(changed))
+                        manifest["sources"][MODULE.DOWNSTREAM_ARCHIVES]["sha256"] = MODULE.sha256(path)
+                        with self.assertRaisesRegex(MODULE.TopologyError, target):
+                            MODULE.build_manifest(root, "0.18.0", sha)
+                        with self.assertRaisesRegex(MODULE.TopologyError, target):
+                            MODULE.validate_manifest(manifest, root, sha)
+
     def test_release_inventory_consumes_policy_bytes_and_binary_names(self):
         with self.valid_manifest_fixture() as (root, frozen, frozen_sha):
             policy = root / MODULE.PRODUCT_TOPOLOGY
@@ -495,8 +510,60 @@ class ReleaseTopologyTests(unittest.TestCase):
             self.assertEqual(generated["binary_targets"], frozen["binary_targets"])
 
             policy.write_text(original.replace('dap_binary = "perl-dap"', 'dap_binary = "fixture-dap"'))
+            with self.assertRaisesRegex(MODULE.TopologyError, "Build binaries"):
+                MODULE.build_manifest(root, "0.18.0", frozen_sha)
+            workflow = root / ".github/workflows/release.yml"
+            workflow.write_text(workflow.read_text().replace("--bin perl-dap", "--bin fixture-dap")
+                                .replace('DAP_BIN="perl-dap', 'DAP_BIN="fixture-dap'))
             with self.assertRaisesRegex(MODULE.TopologyError, "fixture-dap"):
                 MODULE.build_manifest(root, "0.18.0", frozen_sha)
+            downstream = root / MODULE.DOWNSTREAM_ARCHIVES
+            downstream.write_text(downstream.read_text().replace("perl-dap", "fixture-dap"))
+            renamed = MODULE.build_manifest(root, "0.18.0", frozen_sha)
+            MODULE.validate_manifest(renamed, root, frozen_sha)
+            self.assertEqual(renamed["binary_targets"][0]["required_members"][:2], ["perllsp", "fixture-dap"])
+
+            for name in ("PERLLSP", "perl-mcp", "perl-lsp-fixture", "fixture_server"):
+                with self.subTest(name=name):
+                    policy.write_text(original.replace('dap_binary = "perl-dap"', f'dap_binary = "{name}"'))
+                    with self.assertRaisesRegex(MODULE.TopologyError, "distinct|forbids"):
+                        MODULE.build_manifest(root, "0.18.0", frozen_sha)
+
+    def test_release_topology_rejects_unrecognized_binary_producers(self):
+        with self.valid_manifest_fixture() as (root, manifest, sha):
+            relative = ".github/workflows/release.yml"
+            path = root / relative
+            workflow = path.read_text()
+            start = workflow.index("      - name: Build binaries")
+            verify = workflow.index("      - name: Verify exact release build identity", start)
+            package = workflow.index("      - name: Package binaries", verify)
+            end = workflow.index("      - name: Bind post-strip", package)
+            mutations = (
+                (workflow[start:end], workflow[package:end] + workflow[verify:package] + workflow[start:verify]),
+                ('-p perl-dap --bin perl-dap', '-p perllsp --bin perl-mcp'),
+                ('DAP_BIN="perl-dap.exe"', 'DAP_BIN="perl-mcp.exe"'),
+                ('DAP_BIN="perl-dap"', 'DAP_BIN=""'),
+                ('cp "target/${TARGET}/release/${DAP_BIN}" "$PKG_NAME/"',
+                 'if [[ "$TARGET" != *darwin* ]]; then cp "target/${TARGET}/release/${DAP_BIN}" "$PKG_NAME/"; fi'),
+                ('cd "$PKG_NAME"', 'cp extra-server "$PKG_NAME/"\n          cd "$PKG_NAME"'),
+                ('sha256sum "$BIN" "$DAP_BIN"', 'sha256sum "$BIN"'),
+                ('tar czf "${PKG_NAME}${EXT}" "$PKG_NAME"', 'tar czf "${PKG_NAME}${EXT}" "$PKG_NAME/$BIN"'),
+                ('      - name: Build binaries', '      - name: Build binaries\n        if: false'),
+                ('      - name: Package binaries', '      - name: Package binaries\n        continue-on-error: true'),
+                ('      - name: Checkout', '      - name: Build binaries'),
+                ('  build:\n', '  build:\n    if: false\n'),
+                ('      matrix:\n', '      matrix:\n        exclude: [{target: x86_64-unknown-linux-gnu}]\n'),
+                ('    strategy:\n', '    strategy: {}\n    strategy:\n'),
+            )
+            for original, replacement in mutations:
+                with self.subTest(mutation=replacement):
+                    self.assertIn(original, workflow)
+                    path.write_text(workflow.replace(original, replacement, 1))
+                    manifest["sources"][relative]["sha256"] = MODULE.sha256(path)
+                    with self.assertRaisesRegex(MODULE.TopologyError, "release build"):
+                        MODULE.build_manifest(root, "0.18.0", sha)
+                    with self.assertRaisesRegex(MODULE.TopologyError, "release build"):
+                        MODULE.validate_manifest(manifest, root, sha)
 
     def test_v2_schema_accepts_public_checksum_inventory_without_upgrading_v1(self):
         with self.valid_manifest_fixture() as (_, manifest, _):
@@ -667,14 +734,16 @@ class ReleaseTopologyTests(unittest.TestCase):
             for name, candidate in mutations.items():
                 with self.subTest(name=name):
                     self.assertNotEqual(candidate, workflow)
-                    with self.assertRaises(MODULE.TopologyError):
-                        MODULE.consolidated_checksum_producer(candidate)
                     workflow_path.write_text(candidate, encoding="utf-8")
                     current = deepcopy(manifest)
                     current["sources"][".github/workflows/release.yml"]["sha256"] = MODULE.sha256(workflow_path)
                     with self.assertRaisesRegex(MODULE.TopologyError, "checksum producer"):
+                        MODULE.consolidated_checksum_producer(candidate)
+                    # Broken YAML is rejected before the checksum producer can be reached.
+                    diagnostic = "release build" if name in ("duplicate global env", "inline jobs") else "checksum producer"
+                    with self.assertRaisesRegex(MODULE.TopologyError, diagnostic):
                         MODULE.validate_manifest(current, root, frozen_sha)
-                    with self.assertRaisesRegex(MODULE.TopologyError, "checksum producer"):
+                    with self.assertRaisesRegex(MODULE.TopologyError, diagnostic):
                         MODULE.build_manifest(root, "0.18.0", frozen_sha, schema_version=2)
 
     def test_actual_checksum_producer_executes_both_archive_formats_and_negative_controls(self):
@@ -746,17 +815,11 @@ class ReleaseTopologyTests(unittest.TestCase):
         self.assertIn("Duplicate archive filename", run.stdout)
 
     def test_duplicate_target_is_rejected(self):
-        workflow = """
-        matrix:
-          include:
-            - target: x86_64-unknown-linux-gnu
-              os: ubuntu-22.04
-            - target: x86_64-unknown-linux-gnu
-              os: ubuntu-22.04
-        steps:
-        """
-        with self.assertRaises(MODULE.TopologyError):
-            MODULE.derive_targets(workflow, "0.18.0", MODULE_PATH.parents[1])
+        root = MODULE_PATH.parents[1]
+        workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        workflow = workflow.replace("- target: aarch64-unknown-linux-gnu", "- target: x86_64-unknown-linux-gnu")
+        with self.assertRaisesRegex(MODULE.TopologyError, "duplicate release target"):
+            MODULE.derive_targets(workflow, "0.18.0", root)
 
     def test_git_input_check_preserves_fatal_repository_error(self):
         with TemporaryDirectory() as temporary:
@@ -1527,6 +1590,23 @@ class ReleaseTopologyTests(unittest.TestCase):
             )
             self.assertEqual(frozen_run[0], 0, frozen_run[2])
             self.assertIn("release-topology: PASS", frozen_run[1])
+            for key, foreign in (("binary_targets", "[]"), ("required_members", '["perl-mcp"]')):
+                ambiguous = frozen_root / "duplicate-key.json"
+                marker = f'"{key}":'
+                raw = frozen_output.read_text()
+                self.assertIn(marker, raw)
+                ambiguous.write_text(raw.replace(marker, f'{marker} {foreign}, {marker}', 1))
+                # A last-key-wins decoder would silently recover the clean control.
+                self.assertEqual(json.loads(ambiguous.read_bytes()), json.loads(raw))
+                run = run_cli([
+                    "--root", str(frozen_root), "--release", "0.18.0", "--frozen-product-sha", frozen_sha,
+                    "--output", str(ambiguous), "--check",
+                ])
+                self.assertNotEqual(run[0], 0)
+                self.assertIn(f"duplicate JSON key: {key}", run[2])
+                with self.assertRaisesRegex(MODULE.TopologyError, f"duplicate JSON key: {key}"):
+                    MODULE.load_frozen_authority(ambiguous, MODULE.sha256(ambiguous))
+
             explicit_output = frozen_root / "explicit-selection.json"
             explicit = run_cli([
                 "--root", str(frozen_root), "--release", "0.18.0",

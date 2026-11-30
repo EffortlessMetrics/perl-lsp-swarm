@@ -54,10 +54,6 @@ SOURCE_PATHS = [
     "scripts/inject-sha-assets.sh",
     "scripts/publish-topo.py",
 ]
-TARGET_RE = re.compile(
-    r"(?ms)^\s*- target:\s*(?P<target>[A-Za-z0-9_-]+)\s*$"
-    r"(?P<body>.*?)(?=^\s*- target:|^\s*steps:|\Z)"
-)
 
 
 class TopologyError(ValueError):
@@ -253,7 +249,7 @@ def derive_crates(metadata: dict[str, Any], root: Path | None = None) -> list[di
     return entries
 
 
-def product_executables(root: Path) -> tuple[str, str]:
+def product_executables(root: Path) -> list[tuple[str, str]]:
     """Consume the staged policy's public executable unit at every MCP stage."""
     try:
         policy = tomllib.loads((root / PRODUCT_TOPOLOGY).read_text(encoding="utf-8"))
@@ -263,19 +259,36 @@ def product_executables(root: Path) -> tuple[str, str]:
             or policy["mcp_stage"] not in ("absent", "admitted", "required")
         ):
             raise TopologyError("unsupported staged product topology")
-        product = policy["targets"]["product_binary"]
-        dap = policy["targets"]["dap_binary"]
+        executables = [
+            (policy["packages"]["product"], policy["targets"]["product_binary"]),
+            (policy["packages"]["dap"], policy["targets"]["dap_binary"]),
+        ]
+        forbidden = policy["executables"]
+        names = forbidden["forbidden_names"]
+        prefixes = forbidden["forbidden_prefixes"]
+        tokens = forbidden["forbidden_tokens"]
     except (KeyError, TypeError, tomllib.TOMLDecodeError) as error:
         raise TopologyError(f"invalid {PRODUCT_TOPOLOGY}: {error}") from error
-    if not all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name)
-               for name in (product, dap)) or product.casefold() == dap.casefold():
-        raise TopologyError("product topology must declare two distinct executable basenames")
-    return product, dap
+    if not all(isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", item)
+               for pair in executables for item in pair):
+        raise TopologyError("product topology requires package and executable basenames")
+    if not all(isinstance(group, list) and all(isinstance(s, str) and s for s in group)
+               for group in (names, prefixes, tokens)):
+        raise TopologyError("invalid product topology executable exclusions")
+    if len({binary.casefold() for _, binary in executables}) != len(executables):
+        raise TopologyError("product topology must declare distinct executable identities")
+    for _, binary in executables:
+        if (binary in names or binary.startswith(tuple(prefixes))
+                or any(token in tokens for token in re.split("[-_]", binary))):
+            raise TopologyError(f"product topology forbids its declared executable {binary}")
+    return executables
 
 
-def downstream_platforms(root: Path) -> tuple[dict[str, str], dict[str, Any]]:
+def downstream_platforms(root: Path, product: str) -> tuple[dict[str, str], dict[str, Any]]:
     try:
         contract = load_unique_json((root / DOWNSTREAM_ARCHIVES).read_text(encoding="utf-8"))
+        if contract["archive_name_pattern"] != f"{product}-{{version}}-{{triple}}{{ext}}":
+            raise TopologyError("downstream archive naming pattern differs from package producer")
         targets = contract["targets"]
         platforms = contract["platforms"]
         if not isinstance(targets, list) or not isinstance(platforms, dict):
@@ -291,6 +304,136 @@ def downstream_platforms(root: Path) -> tuple[dict[str, str], dict[str, Any]]:
         return by_target, platforms
     except (KeyError, TypeError, ValueError) as error:
         raise TopologyError(f"invalid {DOWNSTREAM_ARCHIVES}: {error}") from error
+
+
+def release_build_matrix(
+    workflow: str, executables: list[tuple[str, str]]
+) -> list[dict[str, Any]]:
+    """Recognize the reviewed build job's matrix and two inventory-producing steps."""
+    try:
+        import yaml
+    except ImportError as error:
+        raise TopologyError("release build requires scripts/requirements-release.txt") from error
+
+    class WorkflowLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            mapping = super().construct_mapping(node, deep=deep)
+            if len(mapping) != len(node.value):
+                raise TopologyError("release build workflow has duplicate mapping keys")
+            return mapping
+
+    try:
+        document = yaml.load(workflow, Loader=WorkflowLoader)
+        build = document["jobs"]["build"]
+        strategy = build["strategy"]
+        matrix = strategy["matrix"]
+        rows = matrix["include"]
+        steps = build["steps"]
+    except (yaml.YAMLError, KeyError, TypeError) as error:
+        raise TopologyError(f"invalid release build job: {error}") from error
+    if (
+        not isinstance(build, dict)
+        or set(build) - {"name", "needs", "runs-on", "timeout-minutes", "strategy", "steps"}
+        or build.get("needs") != "release-metadata"
+        or build.get("runs-on") != "${{ matrix.os }}"
+        or set(strategy) - {"fail-fast", "matrix"}
+        or set(matrix) != {"include"}
+        or not isinstance(rows, list)
+        or not rows
+        or not isinstance(steps, list)
+        or not all(isinstance(step, dict) for step in steps)
+    ):
+        raise TopologyError("unsupported release build job or matrix")
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or set(row) != {"target", "os", "use_cross"}
+            or not all(isinstance(row[k], str) and re.fullmatch(r"[A-Za-z0-9_.-]+", row[k])
+                       for k in ("target", "os"))
+            or type(row["use_cross"]) is not bool
+        ):
+            raise TopologyError("release build matrix requires literal target, runner and use_cross")
+
+    # The policy provides package and --bin identities independently.
+    build_commands = ["set -euo pipefail"] + [
+        f'$BUILD_CMD build --locked --release --target "$TARGET" -p {package} --bin {binary}'
+        for package, binary in executables
+    ]
+    target_env = {"TARGET": "${{ matrix.target }}"}
+    package_env = {
+        **target_env,
+        "VERSION": "${{ needs.release-metadata.outputs.version }}",
+        "USE_CROSS": "${{ matrix.use_cross }}",
+    }
+    product, dap = [binary for _, binary in executables]
+    producers = (
+        ("Build binaries", target_env, build_commands),
+        ("Package binaries", package_env, package_commands(product, dap)),
+    )
+    previous = -1
+    for name, env, commands in producers:
+        matches = [i for i, step in enumerate(steps) if step.get("name") == name]
+        if len(matches) != 1 or matches[0] <= previous:
+            raise TopologyError(f"release build job requires one ordered {name!r} step")
+        previous = matches[0]
+        step = steps[previous]
+        if (
+            set(step) != {"name", "run", "shell", "env"}
+            or step["shell"] != "bash"
+            or step["env"] != env
+            or not isinstance(step["run"], str)
+        ):
+            raise TopologyError(f"release build step {name!r} has unsupported execution context")
+        actual = [
+            line.strip() for line in step["run"].splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        if actual != commands:
+            raise TopologyError(f"release build step {name!r} has unrecognized executable producer")
+    return rows
+
+
+def package_commands(product: str, dap: str) -> list[str]:
+    """Closed command shape of release.yml's Windows/Unix package producers.
+
+    Each command in these two branches affects what is staged, checksummed or
+    archived. Recognize complete lines without interpreting or executing Bash.
+    """
+    body = r'''set -euo pipefail
+NAME="@PRODUCT@"
+if [[ "$TARGET" == *"windows"* ]]; then
+  BIN="${NAME}.exe"
+  DAP_BIN="@DAP@.exe"
+  EXT=".zip"
+else
+  BIN="${NAME}"
+  DAP_BIN="@DAP@"
+  EXT=".tar.gz"
+fi
+PKG_NAME="${NAME}-${VERSION}-${TARGET}"
+mkdir -p "$PKG_NAME"
+cp "target/${TARGET}/release/${BIN}" "$PKG_NAME/"
+cp "target/${TARGET}/release/${DAP_BIN}" "$PKG_NAME/"
+if [[ "$TARGET" != *"windows"* ]] && [ "$USE_CROSS" != "true" ]; then
+  strip "${PKG_NAME}/${BIN}" 2>/dev/null || true
+  strip "${PKG_NAME}/${DAP_BIN}" 2>/dev/null || true
+fi
+cp README.md LICENSE-APACHE LICENSE-MIT "$PKG_NAME/" 2>/dev/null || true
+cd "$PKG_NAME"
+if command -v sha256sum >/dev/null; then
+  sha256sum "$BIN" "$DAP_BIN" > SHA256SUMS.txt
+else
+  shasum -a 256 "$BIN" "$DAP_BIN" > SHA256SUMS.txt
+fi
+cd ..
+if [ "$EXT" = ".zip" ]; then
+  7z a "${PKG_NAME}${EXT}" "${PKG_NAME}"/*
+else
+  tar czf "${PKG_NAME}${EXT}" "$PKG_NAME"
+fi
+printf 'ASSET=%s%s\n' "$PKG_NAME" "$EXT" >> "$GITHUB_ENV"
+printf 'PKG_NAME=%s\n' "$PKG_NAME" >> "$GITHUB_ENV"'''
+    return [line.strip() for line in body.replace("@PRODUCT@", product).replace("@DAP@", dap).splitlines()]
 
 
 def target_identity(target: str, runner: str) -> dict[str, Any]:
@@ -309,43 +452,39 @@ def target_identity(target: str, runner: str) -> dict[str, Any]:
     else:
         raise TopologyError(f"unsupported release target OS: {target}")
     libc = "gnu" if "-gnu" in target else "musl" if "-musl" in target else None
-    extension = ".zip" if os_name == "windows" else ".tar.gz"
     return {
         "target": target,
         "os": os_name,
         "architecture": architecture,
         "libc": libc,
         "runner": runner,
-        "archive_name": extension,
     }
 
 
 def derive_targets(release_text: str, release: str, root: Path) -> list[dict[str, Any]]:
-    binaries = product_executables(root)
-    by_target, platforms = downstream_platforms(root)
+    executables = product_executables(root)
+    product = executables[0][1]
+    by_target, platforms = downstream_platforms(root, product)
     targets: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for match in TARGET_RE.finditer(release_text):
-        target = match.group("target")
+    for row in release_build_matrix(release_text, executables):
+        target = row["target"]
         if target in seen:
             raise TopologyError(f"duplicate release target: {target}")
         seen.add(target)
-        runner_match = re.search(
-            r"^\s*os:\s*(\S+)\s*$", match.group("body"), re.MULTILINE
-        )
-        if not runner_match:
-            raise TopologyError(f"release target has no runner: {target}")
-        identity = target_identity(target, runner_match.group(1))
-        identity["archive_name"] = (
-            f"perllsp-{release}-{target}{identity['archive_name']}"
-        )
+        identity = target_identity(target, row["os"])
         platform = "windows" if identity["os"] == "windows" else "unix"
         if by_target.get(target) != platform:
             raise TopologyError(f"{target}: downstream archive must select platform {platform!r}")
         suffix = ".exe" if platform == "windows" else ""
-        members = [name + suffix for name in binaries]
+        members = [binary + suffix for _, binary in executables]
         spec = platforms.get(platform)
-        required = spec.get("required_binaries") if isinstance(spec, dict) else None
+        extension = ".zip" if platform == "windows" else ".tar.gz"
+        if (not isinstance(spec, dict) or spec.get("ext") != extension
+                or spec.get("require_executable_bit") is not (platform == "unix")):
+            raise TopologyError(f"{target}: downstream {platform} archive extension or executable mode disagrees")
+        identity["archive_name"] = f"{product}-{release}-{target}{extension}"
+        required = spec.get("required_binaries")
         if not isinstance(required, list) or len(required) != len(members) or not all(
             name in required for name in members
         ):
@@ -358,8 +497,6 @@ def derive_targets(release_text: str, release: str, root: Path) -> list[dict[str
             "SHA256SUMS.txt",
         ]
         targets.append(identity)
-    if not targets:
-        raise TopologyError("release workflow has no target matrix")
     extra = by_target.keys() - seen
     if extra:
         raise TopologyError(f"downstream archive targets absent from release workflow: {sorted(extra)}")
@@ -821,7 +958,7 @@ def ensure_committed_topology_inputs(root: Path, paths: list[str]) -> None:
 
 def load_manifest(path: Path) -> dict[str, Any]:
     try:
-        value = load_topology_json(path.read_text(encoding="utf-8"), supported_versions=(1, 2, 3, 4))
+        value = load_topology_json(path.read_text(encoding="utf-8"), supported_versions=(1, 2, 3, 4), require_unique_keys=True)
     except (OSError, ValueError) as error:
         raise TopologyError(f"cannot read frozen topology {path}: {error}") from error
     if not isinstance(value, dict):
@@ -846,7 +983,7 @@ def load_frozen_authority(
             "frozen topology digest differs from --frozen-topology-sha256"
         )
     try:
-        value = load_topology_json(raw, supported_versions=(1, 2, 3, 4))
+        value = load_topology_json(raw, supported_versions=(1, 2, 3, 4), require_unique_keys=True)
     except ValueError as error:
         raise TopologyError(f"cannot parse frozen topology {path}: {error}") from error
     if not isinstance(value, dict):

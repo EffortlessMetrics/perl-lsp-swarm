@@ -18,7 +18,9 @@ def _reject_non_json_constant(value: str) -> Any:
     raise ValueError(f"release topology forbids non-JSON constant {value}")
 
 
-def load_topology_json(raw: bytes | str, *, supported_versions=(1, 2)) -> dict[str, Any]:
+def load_topology_json(
+    raw: bytes | str, *, supported_versions=(1, 2), require_unique_keys: bool = False
+) -> dict[str, Any]:
     """Preserve ordinary decoded values and original evidence bytes after admission.
 
     Only the root schema field has this exact-number contract. JSON owns key
@@ -44,7 +46,9 @@ def load_topology_json(raw: bytes | str, *, supported_versions=(1, 2)) -> dict[s
         raise ValueError("release topology schema has an unsupported numeric representation") from error
     if version not in supported_versions:
         raise ValueError(admission_error)
-    return load_unique_json(raw) if version == 4 else json.loads(raw, parse_constant=_reject_non_json_constant)
+    if version == 4 or require_unique_keys:
+        return load_unique_json(raw)
+    return json.loads(raw, parse_constant=_reject_non_json_constant)
 
 
 def load_unique_json(raw: bytes | str) -> Any:
