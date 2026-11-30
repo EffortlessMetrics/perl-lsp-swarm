@@ -5,4 +5,6 @@ use lib "$FindBin::Bin/../lib";
 use Fixture::Shipment ();
 use Test::More tests => 1;
 
-is(Fixture::Shipment::price(2), 14, 'two units at the beta rate');
+subtest 'beta shipment price' => sub {
+    is(Fixture::Shipment::price(2), 14, 'two units at the beta rate');
+};

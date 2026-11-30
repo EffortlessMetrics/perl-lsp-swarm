@@ -7,7 +7,8 @@ module and assert different prices for the same quantity.
 
 ## Baseline
 
-In Test Explorer, select the alpha item and look for **Run With Coverage**.
+In Test Explorer, expand alpha's `t/price.t` and select `alpha shipment price`.
+Beta has a separate child named `beta shipment price`. Look for **Run With Coverage**.
 If the installed extension offers the profile, run it for alpha and then both
 roots. If the profile is unavailable, record that result for the installed
 journey. To check the fixture's ordinary tests independently, run the following
