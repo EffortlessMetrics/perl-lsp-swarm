@@ -2856,7 +2856,20 @@ jobs:
       # require the real workflow assertion and both positive/negative controls.
       # #19262: the complete local admission target and this CI job share one producer.
       - name: Required merge surface
+        id: required_surface
         run: bash scripts/ci/required-merge-surface.sh
+
+      # Preserve the exact attempted-group receipt when the complete job log
+      # is too large to retrieve. This diagnostic upload does not adjudicate proof.
+      - name: Upload required merge surface diagnostic receipt
+        if: ${{ !cancelled() && (steps.required_surface.outcome == 'success' || steps.required_surface.outcome == 'failure') }}
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: required-merge-surface-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: target/receipts/required-merge-surface.json
+          if-no-files-found: warn
+          retention-days: 7
 
 
   lsp-memory-smoke:
