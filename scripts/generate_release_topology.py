@@ -23,11 +23,11 @@ from typing import Any
 
 if __package__:
     from .release_vsix_mapping import mapped_vsix_identity, mapping_from_topology
-    from .release_topology_json import load_topology_json
+    from .release_topology_json import load_topology_json, load_unique_json
     from .release_subject_projection import topology_subject_projection
 else:
     from release_vsix_mapping import mapped_vsix_identity, mapping_from_topology
-    from release_topology_json import load_topology_json
+    from release_topology_json import load_topology_json, load_unique_json
     from release_subject_projection import topology_subject_projection
 
 
@@ -40,13 +40,16 @@ VERSION_DERIVED_SOURCE_PATHS = {
     "Cargo.lock",
     "vscode-extension/package.json",
 }
+PRODUCT_TOPOLOGY = "policy/product-topology.toml"
+DOWNSTREAM_ARCHIVES = "docs/reference/downstream-dap-integrations.json"
 SOURCE_PATHS = [
     "Cargo.toml",
     "Cargo.lock",
     SCHEMA_RELATIVE_PATH,
     ".github/workflows/release.yml",
     "vscode-extension/package.json",
-    "docs/reference/downstream-dap-integrations.json",
+    PRODUCT_TOPOLOGY,
+    DOWNSTREAM_ARCHIVES,
     "vscode-extension/src/downloader.ts",
     "scripts/inject-sha-assets.sh",
     "scripts/publish-topo.py",
@@ -250,6 +253,46 @@ def derive_crates(metadata: dict[str, Any], root: Path | None = None) -> list[di
     return entries
 
 
+def product_executables(root: Path) -> tuple[str, str]:
+    """Consume the staged policy's public executable unit at every MCP stage."""
+    try:
+        policy = tomllib.loads((root / PRODUCT_TOPOLOGY).read_text(encoding="utf-8"))
+        if (
+            type(policy["schema_version"]) is not int or policy["schema_version"] != 1
+            or policy["contract"] != "product_topology.v1"
+            or policy["mcp_stage"] not in ("absent", "admitted", "required")
+        ):
+            raise TopologyError("unsupported staged product topology")
+        product = policy["targets"]["product_binary"]
+        dap = policy["targets"]["dap_binary"]
+    except (KeyError, TypeError, tomllib.TOMLDecodeError) as error:
+        raise TopologyError(f"invalid {PRODUCT_TOPOLOGY}: {error}") from error
+    if not all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name)
+               for name in (product, dap)) or product.casefold() == dap.casefold():
+        raise TopologyError("product topology must declare two distinct executable basenames")
+    return product, dap
+
+
+def downstream_platforms(root: Path) -> tuple[dict[str, str], dict[str, Any]]:
+    try:
+        contract = load_unique_json((root / DOWNSTREAM_ARCHIVES).read_text(encoding="utf-8"))
+        targets = contract["targets"]
+        platforms = contract["platforms"]
+        if not isinstance(targets, list) or not isinstance(platforms, dict):
+            raise TopologyError("downstream archive contract requires targets and platforms")
+        by_target = {}
+        for entry in targets:
+            target, platform = entry["triple"], entry["platform"]
+            if not isinstance(target, str) or not isinstance(platform, str):
+                raise TopologyError("downstream archive target and platform must be strings")
+            if target in by_target:
+                raise TopologyError(f"duplicate downstream archive target: {target}")
+            by_target[target] = platform
+        return by_target, platforms
+    except (KeyError, TypeError, ValueError) as error:
+        raise TopologyError(f"invalid {DOWNSTREAM_ARCHIVES}: {error}") from error
+
+
 def target_identity(target: str, runner: str) -> dict[str, Any]:
     if target.startswith("aarch64"):
         architecture = "aarch64"
@@ -267,7 +310,6 @@ def target_identity(target: str, runner: str) -> dict[str, Any]:
         raise TopologyError(f"unsupported release target OS: {target}")
     libc = "gnu" if "-gnu" in target else "musl" if "-musl" in target else None
     extension = ".zip" if os_name == "windows" else ".tar.gz"
-    binary_suffix = ".exe" if os_name == "windows" else ""
     return {
         "target": target,
         "os": os_name,
@@ -275,11 +317,12 @@ def target_identity(target: str, runner: str) -> dict[str, Any]:
         "libc": libc,
         "runner": runner,
         "archive_name": extension,
-        "binary_members": [f"perllsp{binary_suffix}", f"perl-dap{binary_suffix}"],
     }
 
 
-def derive_targets(release_text: str, release: str) -> list[dict[str, Any]]:
+def derive_targets(release_text: str, release: str, root: Path) -> list[dict[str, Any]]:
+    binaries = product_executables(root)
+    by_target, platforms = downstream_platforms(root)
     targets: list[dict[str, Any]] = []
     seen: set[str] = set()
     for match in TARGET_RE.finditer(release_text):
@@ -296,19 +339,30 @@ def derive_targets(release_text: str, release: str) -> list[dict[str, Any]]:
         identity["archive_name"] = (
             f"perllsp-{release}-{target}{identity['archive_name']}"
         )
-        suffix = ".exe" if identity["os"] == "windows" else ""
+        platform = "windows" if identity["os"] == "windows" else "unix"
+        if by_target.get(target) != platform:
+            raise TopologyError(f"{target}: downstream archive must select platform {platform!r}")
+        suffix = ".exe" if platform == "windows" else ""
+        members = [name + suffix for name in binaries]
+        spec = platforms.get(platform)
+        required = spec.get("required_binaries") if isinstance(spec, dict) else None
+        if not isinstance(required, list) or len(required) != len(members) or not all(
+            name in required for name in members
+        ):
+            raise TopologyError(f"{target}: downstream required_binaries must contain exactly {members}")
         identity["required_members"] = [
-            f"perllsp{suffix}",
-            f"perl-dap{suffix}",
+            *members,
             "README.md",
             "LICENSE-APACHE",
             "LICENSE-MIT",
             "SHA256SUMS.txt",
         ]
-        del identity["binary_members"]
         targets.append(identity)
     if not targets:
         raise TopologyError("release workflow has no target matrix")
+    extra = by_target.keys() - seen
+    if extra:
+        raise TopologyError(f"downstream archive targets absent from release workflow: {sorted(extra)}")
     return targets
 
 
@@ -1477,18 +1531,8 @@ def build_manifest(
             f"workspace version {workspace_version} does not match requested release {release}"
         )
     workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
-    targets = derive_targets(workflow, release)
-    downstream = json.loads(
-        (root / "docs/reference/downstream-dap-integrations.json").read_text()
-    )
-    downstream_targets = {entry["triple"] for entry in downstream.get("targets", [])}
+    targets = derive_targets(workflow, release, root)
     workflow_targets = {entry["target"] for entry in targets}
-    if downstream_targets != workflow_targets:
-        raise TopologyError(
-            "downstream archive contract disagrees with release workflow: "
-            f"missing={sorted(workflow_targets - downstream_targets)}, "
-            f"extra={sorted(downstream_targets - workflow_targets)}"
-        )
     downloader_targets = derive_downloader_targets(
         (root / "vscode-extension/src/downloader.ts").read_text(encoding="utf-8"),
         workflow_targets,
@@ -1698,7 +1742,7 @@ def validate_manifest(
     if len(archive_names) != len(set(archive_names)):
         raise TopologyError("archive names must be unique")
     workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
-    expected_targets = derive_targets(workflow, release)
+    expected_targets = derive_targets(workflow, release, root)
     if targets != expected_targets:
         raise TopologyError("binary_targets does not match the release workflow")
     if schema_version in (2, 3, 4) and manifest.get("checksum_assets") != derive_checksum_assets(
@@ -1707,15 +1751,6 @@ def validate_manifest(
         raise TopologyError("checksum_assets does not match the public archive checksum inventory")
     if schema_version in (3, 4) and manifest.get("subject_projection") != derive_subject_projection(workflow, root):
         raise TopologyError("subject_projection does not match the terminal producer")
-    downstream = json.loads(
-        (root / "docs/reference/downstream-dap-integrations.json").read_text()
-    )
-    if {entry["triple"] for entry in downstream.get("targets", [])} != set(
-        target_names
-    ):
-        raise TopologyError(
-            "binary_targets does not match the downstream archive contract"
-        )
     downloader_targets = derive_downloader_targets(
         (root / "vscode-extension/src/downloader.ts").read_text(encoding="utf-8"),
         set(target_names),
@@ -1819,10 +1854,6 @@ def main() -> int:
         vsix_mapping = None
         if args.vsix_mapping:
             try:
-                if __package__:
-                    from .release_topology_json import load_unique_json
-                else:
-                    from release_topology_json import load_unique_json
                 vsix_mapping = load_unique_json(args.vsix_mapping.read_bytes().decode("utf-8"))
             except (UnicodeError, ValueError) as error:
                 raise TopologyError(f"invalid VSIX mapping: {error}") from error

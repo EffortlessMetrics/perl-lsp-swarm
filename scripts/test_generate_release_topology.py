@@ -36,28 +36,40 @@ def release_selection_fixture(workflow):
     return "\n  publish-release:\n    steps:\n" + workflow[start:end] + "\n"
 
 
+def release_workflow_fixture(target, schema_version):
+    workflow = (MODULE_PATH.parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    build = workflow.index("  build:\n")
+    include = workflow.index("        include:\n", build) + len("        include:\n")
+    steps = workflow.index("    steps:\n", include)
+    row = re.search(rf"^          - target: {re.escape(target)}\n(?:            [^\n]+\n)+",
+                    workflow[include:steps], re.MULTILINE)
+    if row is None:
+        raise AssertionError(f"missing fixture target {target}")
+    end = workflow.index("\n  publisher-eligibility:", steps)
+    result = "jobs:\n" + workflow[build:include] + row.group() + workflow[steps:end]
+    if schema_version == 3:
+        result += release_selection_fixture(workflow)
+    return result
+
+
+def downstream_fixture(target):
+    windows = "windows" in target
+    return {
+        "platforms": {
+            "windows": {"required_binaries": ["perllsp.exe", "perl-dap.exe"]},
+            "unix": {"required_binaries": ["perllsp", "perl-dap"]},
+        },
+        "targets": [{"triple": target, "platform": "windows" if windows else "unix"}],
+    }
+
+
 class ReleaseTopologyTests(unittest.TestCase):
     @contextmanager
-    def valid_manifest_fixture(self, schema_version=1):
+    def valid_manifest_fixture(self, schema_version=1, target="x86_64-unknown-linux-gnu"):
         release = "0.18.0"
         frozen_sha = "a" * 40
-        workflow = """
-        matrix:
-          include:
-            - target: x86_64-unknown-linux-gnu
-              os: ubuntu-22.04
-        steps:
-        """
-        if schema_version in (2, 3):
-            actual = (MODULE_PATH.parents[1] / ".github/workflows/release.yml").read_text(
-                encoding="utf-8"
-            )
-            candidate_start = actual.index("  candidate:\n")
-            candidate_end = actual.index("\n  publisher-eligibility:", candidate_start)
-            workflow = "jobs:\n  build:\n" + workflow.rstrip() + "\n" + actual[candidate_start:candidate_end]
-            if schema_version == 3:
-                workflow += release_selection_fixture(actual)
-        downstream = {"targets": [{"triple": "x86_64-unknown-linux-gnu"}]}
+        workflow = release_workflow_fixture(target, schema_version)
+        downstream = downstream_fixture(target)
         downloader = """
         return arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin';
         archPrefix = arch === 'arm64' ? 'aarch64' : 'x86_64';
@@ -104,6 +116,9 @@ class ReleaseTopologyTests(unittest.TestCase):
                 "vscode-extension/package.json": json.dumps(
                     {"name": "perl-lsp-rs", "version": release}
                 ),
+                "policy/product-topology.toml": (
+                    MODULE_PATH.parents[1] / "policy/product-topology.toml"
+                ).read_text(encoding="utf-8"),
                 "docs/reference/downstream-dap-integrations.json": json.dumps(
                     downstream
                 ),
@@ -127,7 +142,7 @@ class ReleaseTopologyTests(unittest.TestCase):
                 (MODULE_PATH.parents[1] / schema_relative).read_text(encoding="utf-8"), encoding="utf-8"
             )
 
-            targets = MODULE.derive_targets(workflow, release)
+            targets = MODULE.derive_targets(workflow, release, root)
             crates = MODULE.derive_crates(metadata)
             for entry in crates:
                 entry["package_path"] = (
@@ -151,7 +166,7 @@ class ReleaseTopologyTests(unittest.TestCase):
                     "version": release,
                     "asset_name": "perl-lsp-rs-0.18.0.vsix",
                     "package_path": "vscode-extension",
-                    "managed_targets": ["x86_64-unknown-linux-gnu"],
+                    "managed_targets": [target],
                     "bundled_targets": [],
                 },
                 "primary_channels": MODULE.PRIMARY_CHANNELS,
@@ -415,26 +430,73 @@ class ReleaseTopologyTests(unittest.TestCase):
             self.assertEqual(load_topology_json(raw, supported_versions=(1, 2, 3, 4))["schema"], 4)
 
     def test_target_derivation_preserves_runner_and_archive_identity(self):
-        workflow = """
-        matrix:
-          include:
-            - target: x86_64-unknown-linux-gnu
-              os: ubuntu-22.04
-            - target: aarch64-pc-windows-msvc
-              os: windows-11-arm
-        steps:
-        """
-        targets = MODULE.derive_targets(workflow, "0.18.0")
-        self.assertEqual(
-            [entry["target"] for entry in targets],
-            ["x86_64-unknown-linux-gnu", "aarch64-pc-windows-msvc"],
-        )
-        self.assertEqual(
-            targets[0]["archive_name"], "perllsp-0.18.0-x86_64-unknown-linux-gnu.tar.gz"
-        )
-        self.assertEqual(
-            targets[1]["required_members"][:2], ["perllsp.exe", "perl-dap.exe"]
-        )
+        root = MODULE_PATH.parents[1]
+        workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        targets = {row["target"]: row for row in MODULE.derive_targets(workflow, "0.18.0", root)}
+        linux = targets["x86_64-unknown-linux-gnu"]
+        self.assertEqual(linux["archive_name"], "perllsp-0.18.0-x86_64-unknown-linux-gnu.tar.gz")
+        windows = targets["aarch64-pc-windows-msvc"]
+        self.assertEqual(windows["runner"], "windows-11-arm")
+        self.assertEqual(windows["required_members"][:2], ["perllsp.exe", "perl-dap.exe"])
+
+    def test_downstream_archive_contract_requires_exact_platform_executables(self):
+        for target in (
+            "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-musl",
+            "x86_64-apple-darwin", "x86_64-pc-windows-msvc",
+        ):
+            with self.valid_manifest_fixture(target=target) as (root, manifest, frozen_sha):
+                relative = "docs/reference/downstream-dap-integrations.json"
+                path = root / relative
+                baseline = json.loads(path.read_text())
+                platform = baseline["targets"][0]["platform"]
+                policy_members = baseline["platforms"][platform]["required_binaries"]
+                unexpected = "perl-mcp.exe" if platform == "windows" else "perl-mcp"
+                for label, members in (
+                    ("missing", policy_members[:1]),
+                    ("unexpected", [*policy_members, unexpected]),
+                    ("duplicate", [*policy_members, policy_members[1]]),
+                ):
+                    with self.subTest(target=target, mutation=label):
+                        changed = deepcopy(baseline)
+                        changed["platforms"][platform]["required_binaries"] = members
+                        path.write_text(json.dumps(changed))
+                        manifest["sources"][relative]["sha256"] = MODULE.sha256(path)
+                        with self.assertRaisesRegex(MODULE.TopologyError, target):
+                            MODULE.build_manifest(root, "0.18.0", frozen_sha)
+                        with self.assertRaisesRegex(MODULE.TopologyError, target):
+                            MODULE.validate_manifest(manifest, root, frozen_sha)
+
+    def test_downstream_target_mapping_is_unambiguous(self):
+        with self.valid_manifest_fixture() as (root, manifest, frozen_sha):
+            path = root / MODULE.DOWNSTREAM_ARCHIVES
+            original = json.loads(path.read_text())
+            row = original["targets"][0]
+            for targets, diagnostic in (
+                ([row, row], "duplicate downstream"),
+                ([{**row, "platform": "windows"}], "must select platform"),
+                ([], "must select platform"),
+                ([row, {**row, "triple": "unbuilt"}], "absent from release workflow"),
+            ):
+                with self.subTest(targets=targets):
+                    path.write_text(json.dumps({**original, "targets": targets}))
+                    manifest["sources"][MODULE.DOWNSTREAM_ARCHIVES]["sha256"] = MODULE.sha256(path)
+                    with self.assertRaisesRegex(MODULE.TopologyError, diagnostic):
+                        MODULE.validate_manifest(manifest, root, frozen_sha)
+
+    def test_release_inventory_consumes_policy_bytes_and_binary_names(self):
+        with self.valid_manifest_fixture() as (root, frozen, frozen_sha):
+            policy = root / MODULE.PRODUCT_TOPOLOGY
+            original = policy.read_text()
+            policy.write_text(original.replace('mcp_stage = "absent"', 'mcp_stage = "admitted"'))
+            with self.assertRaisesRegex(MODULE.TopologyError, "source hash is stale"):
+                MODULE.validate_manifest(frozen, root, frozen_sha)
+            generated = MODULE.build_manifest(root, "0.18.0", frozen_sha)
+            self.assertEqual(generated["sources"][MODULE.PRODUCT_TOPOLOGY]["sha256"], MODULE.sha256(policy))
+            self.assertEqual(generated["binary_targets"], frozen["binary_targets"])
+
+            policy.write_text(original.replace('dap_binary = "perl-dap"', 'dap_binary = "fixture-dap"'))
+            with self.assertRaisesRegex(MODULE.TopologyError, "fixture-dap"):
+                MODULE.build_manifest(root, "0.18.0", frozen_sha)
 
     def test_v2_schema_accepts_public_checksum_inventory_without_upgrading_v1(self):
         with self.valid_manifest_fixture() as (_, manifest, _):
@@ -618,7 +680,7 @@ class ReleaseTopologyTests(unittest.TestCase):
     def test_actual_checksum_producer_executes_both_archive_formats_and_negative_controls(self):
         workflow = (MODULE_PATH.parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
         body = MODULE.consolidated_checksum_producer(workflow)
-        targets = MODULE.derive_targets(workflow, "0.18.0")
+        targets = MODULE.derive_targets(workflow, "0.18.0", MODULE_PATH.parents[1])
         self.assertTrue(any(target["archive_name"].endswith(".zip") for target in targets))
         self.assertTrue(any(target["archive_name"].endswith(".tar.gz") for target in targets))
         bash = bash_binary()
@@ -694,7 +756,7 @@ class ReleaseTopologyTests(unittest.TestCase):
         steps:
         """
         with self.assertRaises(MODULE.TopologyError):
-            MODULE.derive_targets(workflow, "0.18.0")
+            MODULE.derive_targets(workflow, "0.18.0", MODULE_PATH.parents[1])
 
     def test_git_input_check_preserves_fatal_repository_error(self):
         with TemporaryDirectory() as temporary:
@@ -1297,14 +1359,17 @@ class ReleaseTopologyTests(unittest.TestCase):
                 "[dependencies]\nfixture-crate = { path = '../fixture', version = '0.18.0' }\n",
                 "fixture/Cargo.toml": "[package]\nname = 'fixture-crate'\n"
                 "version = '0.18.0'\n",
-                ".github/workflows/release.yml": "matrix:\n  include:\n"
-                "    - target: x86_64-unknown-linux-gnu\n"
-                "      os: ubuntu-22.04\nsteps:\n",
+                ".github/workflows/release.yml": release_workflow_fixture(
+                    "x86_64-unknown-linux-gnu", schema_version
+                ),
                 "vscode-extension/package.json": json.dumps(
                     {"name": "perl-lsp-rs", "version": "0.18.0"}
                 ),
+                "policy/product-topology.toml": (
+                    MODULE_PATH.parents[1] / "policy/product-topology.toml"
+                ).read_text(encoding="utf-8"),
                 "docs/reference/downstream-dap-integrations.json": json.dumps(
-                    {"targets": [{"triple": "x86_64-unknown-linux-gnu"}]}
+                    downstream_fixture("x86_64-unknown-linux-gnu")
                 ),
                 "vscode-extension/src/downloader.ts": "return arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin';\n"
                 "archPrefix = arch === 'arm64' ? 'aarch64' : 'x86_64';\n"
@@ -1315,19 +1380,9 @@ class ReleaseTopologyTests(unittest.TestCase):
                     encoding="utf-8"
                 ),
             }
-            actual_workflow = (MODULE_PATH.parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
             if schema_version == 3:
                 for name in ("release_subject_projection.py", "release_terminal_manifest.py"):
                     files[f"scripts/{name}"] = (MODULE_PATH.parent / name).read_text(encoding="utf-8")
-            candidate_start = actual_workflow.index("  candidate:\n")
-            candidate_end = actual_workflow.index("\n  publisher-eligibility:", candidate_start)
-            files[".github/workflows/release.yml"] = (
-                "jobs:\n  build:\n"
-                + "".join("    " + line + "\n" for line in files[".github/workflows/release.yml"].splitlines())
-                + actual_workflow[candidate_start:candidate_end]
-            )
-            if schema_version == 3:
-                files[".github/workflows/release.yml"] += release_selection_fixture(actual_workflow)
             for relative, contents in files.items():
                 path = frozen_root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
