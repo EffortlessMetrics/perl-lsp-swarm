@@ -26,6 +26,19 @@ broad_globs_require_reason = true
 coverage_required_for_production_surfaces = true
 
 [[allow]]
+id = "non-rust-publication-drift-historical-replay"
+path = "scripts/release/replay_publication_drift_10005.py"
+kind = "ci_tooling"
+language = "python"
+surface = "tooling"
+classification = "test"
+owner = "release/ci"
+reason = "Offline Git-object fixture for the historical public #10005 transaction exercises the existing publication-drift binary without executing either observed tree."
+covered_by = ["python3 scripts/release/replay_publication_drift_10005.py <swarm-repo> <public-repo> <publication-drift-binary>"]
+created = "2026-11-30"
+review_after = "2027-02-28"
+
+[[allow]]
 id = "non-rust-xtask-ai-dependency-proof"
 path = "scripts/tests/test_xtask_ai_dependencies.py"
 kind = "ci_tooling"
