@@ -1277,17 +1277,13 @@ jobs:
                 test "$CX43_RESULT" = "skipped"
                 test "$GITHUB_RESULT" = "skipped"
                 test "$FALLBACK_RESULT" = "skipped"
-              elif [ "$FALLBACK_RESULT" = "success" ]; then
-                # Self-hosted preflight failover: fallback ran on GitHub-hosted.
-                # The fallback only triggers when preflight_ok=false, so this is
-                # safe — we know the primary failed at preflight, not at test time.
+              elif [ "$FALLBACK_RESULT" = "success" ] &&
+                   [ "$CX53_RESULT" = "failure" ] && [ "${CX53_PREFLIGHT_OK:-}" = "false" ]; then
                 echo "::warning::CX53 preflight failed; lane passed via GitHub-hosted fallback. Check CX53 disk and em-ci-rust image."
                 test "$CX43_RESULT" = "skipped"
                 test "$GITHUB_RESULT" = "skipped"
               else
-                # Primary failed and no fallback ran (real test failure, or fallback
-                # itself failed). Fail the check.
-                echo "::error::Rust Small on CX53 failed ($CX53_RESULT); fallback result: $FALLBACK_RESULT"
+                echo "::error::No passing Rust Small route for CX53 (primary=$CX53_RESULT, preflight_ok=${CX53_PREFLIGHT_OK:-unknown}, fallback=$FALLBACK_RESULT)."
                 exit 1
               fi
               ;;
@@ -1296,12 +1292,13 @@ jobs:
                 test "$CX53_RESULT" = "skipped"
                 test "$GITHUB_RESULT" = "skipped"
                 test "$FALLBACK_RESULT" = "skipped"
-              elif [ "$FALLBACK_RESULT" = "success" ]; then
+              elif [ "$FALLBACK_RESULT" = "success" ] &&
+                   [ "$CX43_RESULT" = "failure" ] && [ "${CX43_PREFLIGHT_OK:-}" = "false" ]; then
                 echo "::warning::CX43 preflight failed; lane passed via GitHub-hosted fallback. Check CX43 disk and em-ci-rust image."
                 test "$CX53_RESULT" = "skipped"
                 test "$GITHUB_RESULT" = "skipped"
               else
-                echo "::error::Rust Small on CX43 failed ($CX43_RESULT); fallback result: $FALLBACK_RESULT"
+                echo "::error::No passing Rust Small route for CX43 (primary=$CX43_RESULT, preflight_ok=${CX43_PREFLIGHT_OK:-unknown}, fallback=$FALLBACK_RESULT)."
                 exit 1
               fi
               ;;
