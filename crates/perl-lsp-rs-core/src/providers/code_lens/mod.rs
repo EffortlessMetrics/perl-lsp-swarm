@@ -270,6 +270,15 @@ impl CodeLensProvider {
             command: None,
             data: Some(json!({
                 "name": name,
+                "uri": self.file_path,
+                "declarationStart": match &node.kind {
+                    NodeKind::Subroutine { name_span: Some(span), .. } => Some(span.start),
+                    _ => None,
+                },
+                "declarationEnd": match &node.kind {
+                    NodeKind::Subroutine { name_span: Some(span), .. } => Some(span.end),
+                    _ => None,
+                },
                 "kind": match &node.kind {
                     NodeKind::Subroutine { .. } => "subroutine",
                     NodeKind::Package { .. } => "package",

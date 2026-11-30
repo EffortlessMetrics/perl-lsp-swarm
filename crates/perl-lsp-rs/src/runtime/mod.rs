@@ -66,6 +66,8 @@ mod workspace_progress;
 
 #[cfg(test)]
 mod active_document_readiness_tests;
+#[cfg(all(test, feature = "workspace"))]
+mod bareword_usage_tests;
 #[cfg(test)]
 mod diagnostics_sink_tests;
 #[cfg(test)]

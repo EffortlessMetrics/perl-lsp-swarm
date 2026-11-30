@@ -290,6 +290,9 @@ pub(super) fn handle_identifier(
     {
         return;
     }
+    if context.resolved_calls.resolves_bareword((node.location.start, node.location.end)) {
+        return;
+    }
     issues.push(ScopeIssue {
         kind: super::IssueKind::UnquotedBareword,
         variable_name: name.to_string(),

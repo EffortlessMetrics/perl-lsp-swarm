@@ -1126,6 +1126,14 @@ impl LspServer {
                     let provider = CodeLensProvider::with_source(doc.text_arc.to_string())
                         .with_file_path(uri.to_string());
                     let mut lenses = provider.extract(ast);
+                    for lens in &mut lenses {
+                        if let Some(data) = lens.data.as_mut()
+                            && data.get("kind").and_then(Value::as_str) == Some("subroutine")
+                        {
+                            data["incarnation"] = json!(doc.incarnation);
+                            data["generation"] = json!(doc.current_generation());
+                        }
+                    }
 
                     // Add shebang lens if applicable
                     if let Some(shebang_lens) = get_shebang_lens(&doc.text) {
@@ -1206,9 +1214,99 @@ impl LspServer {
             .and_then(|d| d.get("kind"))
             .and_then(|k| k.as_str())
             .unwrap_or("unknown");
-        let reference_count =
-            self.count_code_lens_references(symbol_name, symbol_kind, start, deadline);
+        let reference_count = if symbol_kind == "subroutine"
+            && lens
+                .data
+                .as_ref()
+                .and_then(|data| data.get("declarationStart"))
+                .and_then(Value::as_u64)
+                .is_some()
+        {
+            let Some(count) = lens
+                .data
+                .as_ref()
+                .and_then(|data| self.count_bound_subroutine_lens(data, start, deadline))
+            else {
+                // The originating document or declaration moved. Leave this lens
+                // unresolved instead of assigning a count to a different binding.
+                return lens;
+            };
+            count
+        } else {
+            self.count_code_lens_references(symbol_name, symbol_kind, start, deadline)
+        };
         resolve_code_lens(lens, reference_count)
+    }
+
+    fn count_bound_subroutine_lens(
+        &self,
+        data: &Value,
+        started: Instant,
+        deadline: Duration,
+    ) -> Option<usize> {
+        if started.elapsed() >= deadline {
+            return None;
+        }
+        let uri = data.get("uri")?.as_str()?;
+        let start = usize::try_from(data.get("declarationStart")?.as_u64()?).ok()?;
+        let end = usize::try_from(data.get("declarationEnd")?.as_u64()?).ok()?;
+        let doc = {
+            let documents = self.documents_guard();
+            self.get_document(&documents, uri).cloned()?
+        };
+        if doc.full_sync_required()
+            || data.get("incarnation")?.as_u64()? != doc.incarnation
+            || data.get("generation")?.as_u64()? != u64::from(doc.current_generation())
+        {
+            return None;
+        }
+        let parsed = doc.current_parsed()?;
+        let ast = parsed.ast()?;
+        let calls = perl_symbol::surface::SubroutineCalls::with_source(ast, &doc.text);
+        let binding = calls.binding_at(start)?;
+        if calls.has_unknown_references(binding) {
+            return None;
+        }
+        if !calls
+            .declarations
+            .iter()
+            .any(|declaration| declaration.anchor_span == Some((start, end)))
+        {
+            return None;
+        }
+        let declaration = &calls.declarations[binding];
+        #[cfg(feature = "workspace")]
+        let foreign_count = self
+            .foreign_subroutine_reference_locations(uri, &calls, binding, started, deadline)?
+            .len();
+        #[cfg(not(feature = "workspace"))]
+        let foreign_count = 0;
+        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+        if let Some(anchor) = declaration.anchor_span
+            && let super::references::SourceBackedReferenceAttempt::Exact(locations) = self
+                .live_source_backed_reference_locations(
+                    uri,
+                    declaration.name.rsplit("::").next().unwrap_or(&declaration.name),
+                    &doc.text,
+                    None,
+                    start,
+                    false,
+                    Some(anchor),
+                )
+        {
+            if started.elapsed() >= deadline
+                || !self.user_answer_text_is_current(uri, doc.current_generation())
+            {
+                return None;
+            }
+            return Some(locations.len() + foreign_count);
+        }
+        if started.elapsed() >= deadline
+            || !self.user_answer_text_is_current(uri, doc.current_generation())
+        {
+            return None;
+        }
+        Some(calls.references(binding, false).len() + foreign_count)
     }
 
     /// Count references for a code lens. Uses three fallback tiers:
@@ -1281,25 +1379,7 @@ impl LspServer {
 
         // Parse the code lens
         if let Ok(lens) = serde_json::from_value::<crate::code_lens_provider::CodeLens>(params) {
-            // Extract the symbol name and kind from the lens data
-            let symbol_name = lens
-                .data
-                .as_ref()
-                .and_then(|d| d.get("name"))
-                .and_then(|n| n.as_str())
-                .unwrap_or("");
-
-            let symbol_kind = lens
-                .data
-                .as_ref()
-                .and_then(|d| d.get("kind"))
-                .and_then(|k| k.as_str())
-                .unwrap_or("unknown");
-
-            let total_references =
-                self.count_code_lens_references(symbol_name, symbol_kind, start, deadline);
-
-            let resolved = resolve_code_lens(lens, total_references);
+            let resolved = self.resolve_code_lens_for_client(lens, start, deadline);
             return Ok(Some(json!(resolved)));
         }
 
@@ -2418,14 +2498,30 @@ impl LspServer {
             // the workspace_config lock below) so `perl.runCritic` (engine Native)
             // reports the same rule set as the editor's on-type native pull
             // diagnostics.
-            let (critic_engine, native_profile, native_include, native_exclude, native_severity) = {
+            let (
+                critic_engine,
+                native_profile,
+                native_include,
+                native_exclude,
+                native_severity,
+                accepted_critic_config,
+            ) = {
                 let config = self.config.lock();
+                // #6969: clone the live config in the same single read so
+                // the provider can capture the accepted critic snapshot at
+                // request time, for the workspace root that owns the
+                // target file. The unopened-file `perl.runCritic` route
+                // then evaluates through `NativeCriticService` under the
+                // #8253 accepted state (including `Disabled` and per-root
+                // policy) instead of rebuilding policy from raw siblings.
+                let accepted_critic_config = config.clone();
                 (
                     config.critic_engine,
                     config.native_critic_profile.clone(),
                     config.native_critic_include.clone(),
                     config.native_critic_exclude.clone(),
                     config.perlcritic_severity,
+                    accepted_critic_config,
                 )
             };
             let provider = ExecuteCommandProvider::with_workspace_roots(workspace_roots)
@@ -2436,7 +2532,8 @@ impl LspServer {
                     native_include,
                     native_exclude,
                     native_severity,
-                );
+                )
+                .with_accepted_critic_config(accepted_critic_config);
 
             match command {
                 // Keep existing test commands for backward compatibility
@@ -3317,9 +3414,8 @@ mod tests {
         let source_uri = "file:///workspace/stale_code_lens_source.pl";
         let caller_uri = "file:///workspace/stale_code_lens_caller.pl";
         let source_text = "package StaleCount::Source;\nsub count_me { return 1; }\n1;\n";
-        let caller_v1 = "package StaleCount::Caller;\nsub a { count_me(); count_me(); }\n1;\n";
-        let caller_v2 =
-            "package StaleCount::Caller;\nsub a { count_me(); count_me(); count_me(); }\n1;\n";
+        let caller_v1 = "package StaleCount::Caller;\nsub a { StaleCount::Source::count_me(); StaleCount::Source::count_me(); }\n1;\n";
+        let caller_v2 = "package StaleCount::Caller;\nsub a { StaleCount::Source::count_me(); StaleCount::Source::count_me(); StaleCount::Source::count_me(); }\n1;\n";
 
         server.test_apply_did_open(source_uri, source_text, 1)?;
         server.test_apply_did_open(caller_uri, caller_v1, 1)?;
@@ -3334,7 +3430,7 @@ mod tests {
         let fresh_title = resolve_code_lens_reference_title(&server, source_uri, "count_me")?;
         assert_eq!(
             fresh_title, "2 references",
-            "fresh workspace index should supply tier-1 count_usages before the edit: {fresh_title}"
+            "fresh qualified calls should count across files: {fresh_title}"
         );
 
         server
@@ -3347,10 +3443,9 @@ mod tests {
         );
 
         let stale_title = resolve_code_lens_reference_title(&server, source_uri, "count_me")?;
-        assert_ne!(
-            stale_title, "2 references",
-            "stale workspace index must not supply tier-1 count_usages; got stale index count: \
-             {stale_title}"
+        assert_eq!(
+            stale_title, "3 references",
+            "the current caller buffer must replace the stale count: {stale_title}"
         );
 
         Ok(())

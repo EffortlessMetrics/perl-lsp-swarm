@@ -202,6 +202,8 @@ pub enum ScopeKind {
 /// - Symbol overloading: Multiple definitions with scope precedence
 /// - Context sensitivity: Scalar/array/hash context resolution
 pub struct SymbolTable {
+    /// Source-ordered callable binding identities shared with diagnostics and indexing.
+    pub resolved_calls: perl_symbol::surface::SubroutineCalls,
     /// Symbols indexed by name with multiple definitions support
     pub symbols: HashMap<String, Vec<Symbol>>,
     /// References indexed by name for find-all-references
@@ -238,6 +240,7 @@ impl SymbolTable {
     /// Create a new symbol table for Index/Analyze workflows.
     pub fn new() -> Self {
         let mut table = SymbolTable {
+            resolved_calls: Default::default(),
             symbols: HashMap::new(),
             references: HashMap::new(),
             scopes: HashMap::new(),
@@ -633,6 +636,8 @@ impl SymbolExtractor {
         // route-path synthesis stays retired for exactly that set.
         self.dancer2_canonical_routes = canonical_dancer2_route_admission(node);
         self.visit_node(node);
+        self.table.resolved_calls =
+            perl_symbol::surface::SubroutineCalls::with_source(node, &self.source);
         self.upgrade_package_symbols_from_framework_flags();
         self.table
     }

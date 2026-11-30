@@ -109,7 +109,9 @@ use crate::workspace_symbol_query::{
 };
 pub use perl_symbol::MIN_LOOSE_MATCH_QUERY_CHARS;
 use perl_symbol::surface::decl::{SymbolDecl, extract_symbol_decls};
-use perl_symbol::surface::facts::{symbol_decls_to_semantic_facts, symbol_refs_to_semantic_facts};
+use perl_symbol::surface::facts::symbol_decls_to_semantic_facts;
+#[cfg(test)]
+use perl_symbol::surface::facts::symbol_refs_to_semantic_facts;
 // Only used by `build_canonical_fact_shard_for_ast`, which is now
 // `#[cfg(test)]`-gated (shadow/parity-harness-only as of the 1711-B cutover).
 #[cfg(test)]
@@ -3868,6 +3870,7 @@ impl WorkspaceIndex {
         refs: &[perl_symbol::surface::r#ref::SymbolRef],
         inherited_method_aliases: &std::collections::BTreeMap<String, EntityId>,
         source: &str,
+        calls: &perl_symbol::surface::SubroutineCalls,
     ) -> FileFactShard {
         let file_id = Self::hash_uri_to_file_id(uri);
 
@@ -3881,11 +3884,12 @@ impl WorkspaceIndex {
         // parent's method entity.
         let entity_ids_by_name: std::collections::BTreeMap<String, EntityId> =
             decl_facts.entities.iter().map(|e| (e.canonical_name.clone(), e.id)).collect();
-        let ref_facts = symbol_refs_to_semantic_facts(
+        let ref_facts = perl_symbol::surface::facts::symbol_refs_to_semantic_facts_with_calls(
             refs,
             file_id,
             &entity_ids_by_name,
             inherited_method_aliases,
+            calls,
         );
 
         #[cfg(test)]
@@ -5646,7 +5650,29 @@ impl FileExtractionBundle {
         };
         #[cfg(test)]
         let visit_start = Instant::now();
+        visitor.resolved_calls =
+            perl_symbol::surface::SubroutineCalls::with_declarations_and_source(
+                ast,
+                canonical_decls.to_vec(),
+                doc.text(),
+            );
         visitor.visit_unified(ast, &legacy_decls, &mut file_index, &mut symbol_refs);
+        for symbol_ref in &mut symbol_refs {
+            if let Some(call) = visitor
+                .resolved_calls
+                .calls
+                .iter()
+                .find(|call| call.full_span == symbol_ref.full_span)
+                && matches!(
+                    symbol_ref.kind,
+                    perl_symbol::surface::SymbolRefKind::SubroutineCall
+                        | perl_symbol::surface::SymbolRefKind::StaticMethodCall
+                        | perl_symbol::surface::SymbolRefKind::CoderefReference
+                )
+            {
+                symbol_ref.anchor_span = Some(call.span);
+            }
+        }
         #[cfg(test)]
         reindex_metrics::record_visit(visit_start.elapsed());
 
@@ -5658,6 +5684,7 @@ impl FileExtractionBundle {
             &symbol_refs,
             inherited_method_aliases,
             doc.text(),
+            &visitor.resolved_calls,
         );
 
         let file_id = WorkspaceIndex::hash_uri_to_file_id(uri_str);
@@ -5862,6 +5889,7 @@ fn dynamic_isa_facts(
 
 /// AST visitor for extracting symbols and references
 struct IndexVisitor {
+    resolved_calls: perl_symbol::surface::SubroutineCalls,
     document: Document,
     uri: String,
     current_package: Option<String>,
@@ -5908,7 +5936,13 @@ fn strip_matching_quote_delimiters(raw_content: &str) -> &str {
 impl IndexVisitor {
     fn new(document: &mut Document, uri: String, workspace_folder_uri: Option<String>) -> Self {
         let current_package = initial_package_for_uri(&uri);
-        Self { document: document.clone(), uri, current_package, workspace_folder_uri }
+        Self {
+            resolved_calls: Default::default(),
+            document: document.clone(),
+            uri,
+            current_package,
+            workspace_folder_uri,
+        }
     }
 
     fn visit(&mut self, node: &Node, file_index: &mut FileIndex) {
@@ -6628,6 +6662,48 @@ impl IndexVisitor {
         symbol_refs: &mut Vec<perl_symbol::surface::r#ref::SymbolRef>,
     ) {
         match &node.kind {
+            NodeKind::Identifier { name } => {
+                if let Some(call) = self
+                    .resolved_calls
+                    .calls
+                    .iter()
+                    .find(|call| {
+                        call.bareword && call.full_span == (node.location.start, node.location.end)
+                    })
+                    .cloned()
+                {
+                    let declaration = &self.resolved_calls.declarations[call.declaration];
+                    let package =
+                        declaration.container.clone().unwrap_or_else(|| "main".to_owned());
+                    let qualified_name = declaration.qualified_name.clone();
+                    let location = self.node_to_range(node);
+                    let reference = SymbolReference {
+                        uri: self.uri.clone(),
+                        range: location,
+                        kind: ReferenceKind::Usage,
+                        package: Some(package.clone()),
+                    };
+                    file_index.references.entry(name.clone()).or_default().push(reference.clone());
+                    let qualified = if qualified_name.contains("::") {
+                        qualified_name.clone()
+                    } else {
+                        format!("{package}::{qualified_name}")
+                    };
+                    if qualified != *name {
+                        file_index.references.entry(qualified).or_default().push(reference);
+                    }
+                    symbol_refs.push(perl_symbol::surface::SymbolRef {
+                        kind: perl_symbol::surface::SymbolRefKind::SubroutineCall,
+                        name: name.clone(),
+                        qualified_name,
+                        sigil: None,
+                        package_qualifier: Some(package),
+                        full_span: call.full_span,
+                        anchor_span: Some(call.span),
+                    });
+                }
+            }
+
             NodeKind::Package { name, block, .. } => {
                 // NEW COVERAGE: `IndexVisitor::visit_node` never recurses
                 // into `block` for references today (only

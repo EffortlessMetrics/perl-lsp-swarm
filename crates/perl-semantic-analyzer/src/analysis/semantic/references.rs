@@ -59,6 +59,52 @@ impl SemanticAnalyzer {
         position: usize,
         include_declaration: bool,
     ) -> Vec<SourceLocation> {
+        let calls = &self.symbol_table.resolved_calls;
+        if let Some(binding) = calls.binding_at(position) {
+            let mut locations: Vec<_> = calls
+                .references(binding, include_declaration)
+                .into_iter()
+                .map(|(start, end)| SourceLocation { start, end })
+                .collect();
+            if calls.has_unknown_references(binding) {
+                let declaration = &calls.declarations[binding];
+                // The query can be on a bareword absent from the legacy table.
+                // Recover its already-selected declaration by source identity,
+                // then retain only compatibility references outside the lower
+                // resolved relation. A shadowed call cannot leak back by name.
+                if let Some(symbol) = self.symbol_table.symbols.values().flatten().find(|symbol| {
+                    symbol.kind == SymbolKind::Subroutine
+                        && (symbol.location.start, symbol.location.end) == declaration.full_span
+                }) {
+                    for location in self.find_all_references_for_symbol(symbol, false) {
+                        let owned = calls.calls.iter().any(|call| {
+                            call.full_span == (location.start, location.end)
+                                || (call.full_span.0 <= location.start
+                                    && location.end <= call.full_span.1
+                                    // A coderef's legacy child can include
+                                    // parentheses inside the lower parent
+                                    // span. It must contain the callee;
+                                    // nested unknown arguments do not.
+                                    && ((location.start <= call.span.0
+                                        && call.span.1 <= location.end)
+                                        || (call.span != call.full_span
+                                            && location.end <= call.span.1)))
+                        });
+                        if !owned && !calls.rejects_callable_at(location.start) {
+                            locations.push(location);
+                        }
+                    }
+                }
+            }
+            locations.sort_by_key(|location| (location.start, location.end));
+            locations.dedup_by_key(|location| (location.start, location.end));
+            return locations;
+        }
+
+        if self.symbol_table.resolved_calls.rejects_callable_at(position) {
+            return Vec::new();
+        }
+
         // First find the symbol at this position (either definition or reference)
         let symbol = if let Some(def) = self.find_definition(position) {
             Some(def)
