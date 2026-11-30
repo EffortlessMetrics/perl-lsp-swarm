@@ -339,7 +339,7 @@ impl ExecuteCommandProvider {
     ///
     /// An explicitly attached snapshot wins. Otherwise, when the live
     /// server config is attached, capture the accepted snapshot now, for
-    /// the longest workspace root containing `file_path` (or the
+    /// the deepest canonical workspace root containing `file_path` (or the
     /// server-global subject when no root contains it), so the run is
     /// judged against the same per-root accepted state the
     /// pull-diagnostics path uses, `Disabled` included.
@@ -359,17 +359,23 @@ impl ExecuteCommandProvider {
             // registered roots are plain paths: compare canonical forms on
             // both sides (as `find_workspace_root` does) or the prefix test
             // silently never matches and the run falls back to the global
-            // subject. The captured root keeps the registered spelling.
+            // subject. Rank containment by canonical depth too: a long
+            // parent alias must not outrank a nested root. Equal canonical
+            // roots retain the existing registered-spelling length tie.
+            // The captured root keeps the registered spelling.
             let canonical_file = file_path.canonicalize().ok();
             let owning_root = self
                 .workspace_roots
                 .iter()
-                .filter(|root| {
-                    let Ok(canonical_root) = root.canonicalize() else { return false };
-                    canonical_file.as_ref().is_some_and(|path| path.starts_with(&canonical_root))
+                .filter_map(|root| {
+                    let canonical_root = root.canonicalize().ok()?;
+                    canonical_file
+                        .as_ref()
+                        .is_some_and(|path| path.starts_with(&canonical_root))
+                        .then_some((root, canonical_root.components().count()))
                 })
-                .max_by_key(|root| root.as_os_str().len());
-            let owning_root = owning_root.map(|root| root.to_string_lossy().into_owned());
+                .max_by_key(|(root, depth)| (*depth, root.as_os_str().len()))
+                .map(|(root, _)| root.to_string_lossy().into_owned());
             return AcceptedCriticSnapshot::capture(config, owning_root.as_deref()).state().clone();
         }
         let cfg = &self.native_critic_config;
@@ -1025,8 +1031,8 @@ impl ExecuteCommandProvider {
         // This provider is a synchronous one-shot: the accepted state is
         // captured for this request (see `effective_critic_state`) and
         // cannot move underneath the run, so both gates are open. The
-        // publishability check below still applies: a non-publishable
-        // run is reported as stale, never as a successful empty result.
+        // result projection still preserves incomplete dispositions:
+        // publishability permits storing Partial, not claiming success.
         use perl_lsp_rs_core::tooling::perl_critic::{
             NativeCriticService, NativeCriticSubject, RunGate, critic_source_identity_for_uri,
         };
@@ -1079,28 +1085,53 @@ impl ExecuteCommandProvider {
         completeness: &NativeCriticRunCompleteness,
         formatted_violations: Vec<Value>,
     ) -> Value {
-        if !completeness.is_publishable() {
-            // The subject is an accepted snapshot and both gates are open,
-            // so this is unreachable today; if the service ever judges an
-            // evaluation incomplete or cancelled, report it the way the
-            // open-document route reports stale (empty violation list,
-            // no findings dressed up as a successful result) instead of
-            // publishing partial findings as plain success.
-            return json!({
-                "status": "stale",
-                "staleReason": "critic evaluation did not complete",
-                "violations": Vec::<Value>::new(),
-                "violationCount": 0,
-                "analyzerUsed": "native"
-            });
-        }
+        // Existing command clients inspect `error` before treating an empty
+        // response as a clean run. Preserve the more specific status as well
+        // so callers can distinguish partial, unavailable, and stale work.
+        let (status, error) = match completeness {
+            NativeCriticRunCompleteness::Complete | NativeCriticRunCompleteness::Disabled => {
+                return json!({
+                    "status": "success",
+                    "violations": formatted_violations,
+                    "violationCount": formatted_violations.len(),
+                    "analyzerUsed": "native"
+                });
+            }
+            NativeCriticRunCompleteness::Partial { unresolved_producer_identities } => {
+                return json!({
+                    "status": "partial",
+                    "error": format!(
+                        "native critic evaluation is partial: {unresolved_producer_identities} unresolved producer identities"
+                    ),
+                    "unresolvedProducerIdentities": unresolved_producer_identities,
+                    "violations": formatted_violations,
+                    "violationCount": formatted_violations.len(),
+                    "analyzerUsed": "native"
+                });
+            }
+            NativeCriticRunCompleteness::NotReady => {
+                ("unavailable", "native critic analysis inputs are not ready")
+            }
+            NativeCriticRunCompleteness::Stale => ("stale", "critic evaluation did not complete"),
+            NativeCriticRunCompleteness::Cancelled => {
+                ("cancelled", "native critic evaluation was cancelled")
+            }
+            NativeCriticRunCompleteness::InstrumentFailure => {
+                ("error", "native critic evaluation failed")
+            }
+        };
 
-        json!({
-            "status": "success",
-            "violations": formatted_violations,
-            "violationCount": formatted_violations.len(),
+        let mut result = json!({
+            "status": status,
+            "error": error,
+            "violations": [],
+            "violationCount": 0,
             "analyzerUsed": "native"
-        })
+        });
+        if matches!(completeness, NativeCriticRunCompleteness::Stale) {
+            result["staleReason"] = json!(error);
+        }
+        result
     }
 
     pub(crate) fn run_builtin_critic(&self, file_path: &Path) -> Result<Value, String> {
