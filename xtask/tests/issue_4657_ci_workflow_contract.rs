@@ -11,7 +11,7 @@ const WORKFLOW_POLICY_COMMAND: &str =
     "        run: cargo test -p xtask --bin xtask --locked -- workflow_policy_lint";
 const WORKFLOW_POLICY_STEP: &str =
     "      - name: Workflow policy CLI wiring (required merge surface)";
-const REQUIRED_JOB_IF: &str = "    if: ${{ !cancelled() && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true' }}";
+const REQUIRED_JOB_IF: &str = "    if: ${{ !cancelled() && (github.event_name == 'merge_group' || (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')) }}";
 
 use serde_yaml_ng::Value;
 
@@ -383,6 +383,15 @@ fn required_cache_harness_wiring_is_independently_enforced()
     let root = project_root()?;
     let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))?.replace("\r\n", "\n");
     assert_eq!(cache_harness_wiring(&ci), Ok(()));
+
+    // Native groups must reach the refusing preflight when admission is missing.
+    // The former condition could skip the required context instead.
+    let skipped_group = ci.replace(
+        REQUIRED_JOB_IF,
+        "    if: ${{ !cancelled() && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true' }}",
+    );
+    assert_ne!(skipped_group, ci, "the reachability mutation must alter the workflow");
+    assert!(cache_harness_wiring(&skipped_group).is_err());
 
     let job = job_block(&ci, "check-all-targets").ok_or("required job is absent")?;
     let mutated_job = job.replacen(

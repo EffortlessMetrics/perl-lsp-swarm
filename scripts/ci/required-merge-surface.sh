@@ -141,6 +141,7 @@ _finish() {
 import datetime
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -186,11 +187,25 @@ packet = {
     'recorded_at_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
 }
 out = root / 'target/receipts/required-merge-surface.json'
-out.parent.mkdir(parents=True, exist_ok=True)
-temporary = out.with_suffix('.tmp')
-temporary.write_text(json.dumps(packet, indent=2) + '\n', encoding='utf-8')
-temporary.replace(out)
-print(f'required-merge-surface: {packet["result"]}; commands_attempted={attempted}; required={len(names)}; head={head}')
+try:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    temporary = out.with_suffix('.tmp')
+    temporary.write_text(json.dumps(packet, indent=2) + '\n', encoding='utf-8')
+    temporary.replace(out)
+except OSError as error:
+    # The hosted job has already adjudicated every command and source check.
+    # Its final upload is diagnostic only. Local admission still requires the
+    # retained receipt, and an output failure must never turn a failed proof green.
+    hosted_diagnostic = (
+        os.environ.get('GITHUB_ACTIONS') == 'true'
+        and os.environ.get('GITHUB_JOB') == 'check-all-targets'
+    )
+    level = 'warning' if hosted_diagnostic else 'error'
+    print(f'::{level}::required-merge-surface receipt could not be retained: {error}', file=sys.stderr)
+    if not hosted_diagnostic:
+        rc = 1
+result = 'pass' if rc == 0 else 'not_proven'
+print(f'required-merge-surface: {result}; commands_attempted={attempted}; required={len(names)}; head={head}')
 sys.exit(rc)
 PY
   rc=$?

@@ -149,17 +149,46 @@ class RequiredMergeSurfaceTests(unittest.TestCase):
 
     def test_ci_retains_setup_compile_and_exactly_one_shared_producer(self):
         data = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
-        steps = data['jobs']['check-all-targets']['steps']
-        self.assertEqual(len(steps), 8)
+        job = data['jobs']['check-all-targets']
+        steps = job['steps']
+        self.assertEqual(job['name'], 'Compile All Targets (bit-rot guard)')
+        self.assertEqual(len(steps), 10)
+        self.assertEqual(job['needs'], ['draft-pr-check', 'preflight-latest-check', 'conflict-markers', 'rust-formatting'])
+        self.assertEqual(job['if'], "${{ !cancelled() && (github.event_name == 'merge_group' || (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')) }}")
+        self.assertNotIn('continue-on-error', job)
         self.assertEqual(steps[0]['name'], 'Require cheap prerequisite proof')
-        self.assertEqual(steps[5]['name'], 'Compile all targets (catches integration-test + bench bit-rot)')
-        self.assertEqual(steps[5]['run'], 'just check-all-targets')
-        self.assertEqual(steps[6]['run'], 'bash scripts/ci/required-merge-surface.sh')
-        self.assertEqual(steps[6]['id'], 'required_surface')
-        self.assertNotIn('continue-on-error', steps[6])
-        self.assertEqual(steps[7]['with']['path'], 'target/receipts/required-merge-surface.json')
-        self.assertEqual(steps[7]['if'], "${{ !cancelled() && (steps.required_surface.outcome == 'success' || steps.required_surface.outcome == 'failure') }}")
-        self.assertTrue(steps[7]['continue-on-error'], 'a diagnostic upload must not replace the gate verdict')
+        self.assertIn('actions/checkout@', steps[1]['uses'])
+        self.assertEqual(steps[1]['with']['fetch-depth'], 0)
+        self.assertNotIn('ref', steps[1]['with'])
+        self.assertEqual(steps[2], {
+            'name': 'Verify required merge-group prerequisites before Cargo',
+            'if': "github.event_name == 'merge_group'",
+            'env': {'DRAFT_RESULT': '${{ needs.draft-pr-check.result }}',
+                    'RUN_CI': '${{ needs.draft-pr-check.outputs.run_ci }}',
+                    'PREFLIGHT_RESULT': '${{ needs.preflight-latest-check.result }}',
+                    'IS_LATEST': '${{ needs.preflight-latest-check.outputs.is_latest }}'},
+            'shell': 'bash',
+            'run': 'git cat-file blob "$GITHUB_SHA:scripts/ci/required_merge_group_suites.py" | python3 -IB - --preflight\n'
+                   "python3 -B -m unittest discover -s scripts/ci -p test_required_merge_group_suites.py\n",
+        })
+        self.assertEqual(steps[6]['name'], 'Compile all targets (catches integration-test + bench bit-rot)')
+        self.assertEqual(steps[6]['run'], 'just check-all-targets')
+        self.assertEqual(steps[7]['run'], 'bash scripts/ci/required-merge-surface.sh')
+        self.assertEqual(steps[7]['id'], 'required_surface')
+        self.assertNotIn('continue-on-error', steps[7])
+        self.assertEqual(steps[8], {
+            'name': 'Run required xtask library and core runner suites on the native merge group',
+            'if': "github.event_name == 'merge_group'",
+            'shell': 'bash',
+            'run': 'git cat-file blob "$GITHUB_SHA:scripts/ci/required_merge_group_suites.py" | python3 -IB -',
+        })
+        self.assertEqual(steps[9]['with']['path'], 'target/receipts/required-merge-surface.json')
+        self.assertEqual(steps[9]['if'], "${{ !cancelled() && (steps.required_surface.outcome == 'success' || steps.required_surface.outcome == 'failure') }}")
+        self.assertIs(steps[9]['continue-on-error'], True)
+        upload_inputs = steps[9]['with']
+        self.assertEqual(upload_inputs['name'],
+                         'required-merge-surface-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}')
+        self.assertEqual(upload_inputs['if-no-files-found'], 'warn')
         self.assertEqual(sum(s.get('name', '').endswith('(required merge surface)') for s in steps), 0)
 
     def test_admission_route_is_separate_from_pr_fast_and_non_skippable(self):
@@ -322,6 +351,54 @@ class RequiredMergeSurfaceTests(unittest.TestCase):
         self.assertEqual(receipt['result'], 'not_proven')
         self.assertNotEqual(receipt['exit_code'], 0)
         self.assertEqual(receipt['commands_attempted'], 1)
+
+    def test_missing_hosted_diagnostic_preserves_final_command_verdict(self):
+        # Exercise the installed EXIT trap on a clean disposable Git subject.
+        # Command status and progress are inputs here; this does not run the suite.
+        source = SCRIPT.read_text(encoding='utf-8')
+        finalizer = source[source.index('_finish() {'):source.index('# required merge surface command 1:')]
+        required = len(producer_commands())
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            producer = root / SCRIPT.relative_to(ROOT)
+            producer.parent.mkdir(parents=True)
+            shutil.copyfile(SCRIPT, producer)
+            (root / '.gitignore').write_text('/target/\n', encoding='utf-8')
+            for args in (['init', '-q'], ['add', '.'],
+                         ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                          'commit', '-qm', 'Fixture']):
+                subprocess.run(['git', *args], cwd=root, check=True, capture_output=True)
+            receipt = root / 'target/receipts/required-merge-surface.json'
+            for blocked, attempted, command_rc, actions, job, expected_rc in (
+                (False, required, 0, 'true', 'check-all-targets', 0),
+                (False, required - 1, 0, 'true', 'check-all-targets', 1),
+                (True, required, 97, 'true', 'check-all-targets', 1),
+                (True, required - 1, 0, 'true', 'check-all-targets', 1),
+                (True, required, 0, 'true', 'check-all-targets', 0),
+                (True, required, 0, '', 'check-all-targets', 1),
+                (True, required, 0, 'true', 'different-job', 1),
+            ):
+                with self.subTest(blocked=blocked, attempted=attempted, command_rc=command_rc,
+                                  actions=actions, job=job):
+                    receipt.unlink(missing_ok=True)
+                    if blocked:
+                        receipt.with_suffix('.tmp').mkdir(parents=True, exist_ok=True)
+                    shell = ('set -euo pipefail\nsubject_sha=$(git rev-parse HEAD)\n_step_index=$1\n'
+                             + finalizer + '\nexit "$2"')
+                    result = subprocess.run(
+                        ['bash', '-c', shell, 'fixture', str(attempted), str(command_rc)],
+                        cwd=root, env={**os.environ, 'GITHUB_ACTIONS': actions, 'GITHUB_JOB': job},
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(result.returncode, expected_rc, result.stderr)
+                    verdict = 'pass' if expected_rc == 0 else 'not_proven'
+                    self.assertIn(f'required-merge-surface: {verdict};', result.stdout)
+                    if blocked:
+                        self.assertFalse(receipt.exists())
+                    else:
+                        packet = json.loads(receipt.read_bytes())
+                        self.assertEqual(packet['result'], 'pass' if expected_rc == 0 else 'not_proven')
+                        self.assertEqual(packet['exit_code'], expected_rc)
 
     def test_producer_is_tracked_and_receipt_ignored(self):
         subprocess.run(['git', '-C', str(ROOT), 'ls-files', '--error-unmatch', '--',

@@ -2790,7 +2790,8 @@ jobs:
     # Keep the required context running when a cheap prerequisite fails:
     # GitHub treats a skipped dependent job as successful for protection.
     # Respect workflow cancellation so expensive compilation can still stop.
-    if: ${{ !cancelled() && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true' }}
+    # Native groups must reach the refusing preflight even if admission failed.
+    if: ${{ !cancelled() && (github.event_name == 'merge_group' || (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')) }}
     steps:
       - name: Require cheap prerequisite proof
         shell: bash
@@ -2830,6 +2831,18 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
 
+      - name: Verify required merge-group prerequisites before Cargo
+        if: github.event_name == 'merge_group'
+        env:
+          DRAFT_RESULT: ${{ needs.draft-pr-check.result }}
+          RUN_CI: ${{ needs.draft-pr-check.outputs.run_ci }}
+          PREFLIGHT_RESULT: ${{ needs.preflight-latest-check.result }}
+          IS_LATEST: ${{ needs.preflight-latest-check.outputs.is_latest }}
+        shell: bash
+        run: |
+          git cat-file blob "$GITHUB_SHA:scripts/ci/required_merge_group_suites.py" | python3 -IB - --preflight
+          python3 -B -m unittest discover -s scripts/ci -p test_required_merge_group_suites.py
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
         with:
@@ -2858,6 +2871,11 @@ jobs:
       - name: Required merge surface
         id: required_surface
         run: bash scripts/ci/required-merge-surface.sh
+
+      - name: Run required xtask library and core runner suites on the native merge group
+        if: github.event_name == 'merge_group'
+        shell: bash
+        run: git cat-file blob "$GITHUB_SHA:scripts/ci/required_merge_group_suites.py" | python3 -IB -
 
       # Preserve the exact attempted-group receipt when the complete job log
       # is too large to retrieve. This diagnostic upload does not adjudicate proof.

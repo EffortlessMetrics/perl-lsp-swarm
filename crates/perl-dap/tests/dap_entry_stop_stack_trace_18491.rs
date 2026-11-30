@@ -159,7 +159,8 @@ print "$x\n";
 
     response_success(adapter.handle_request(4, "configurationDone", None), "configurationDone")?;
 
-    let entry_stop = wait_for_event(&rx, "stopped", bound)?;
+    let entry_stop = wait_for_event(&rx, "stopped", bound)
+        .map_err(|error| format!("ENTRY stop after configurationDone: {error}"))?;
     let entry_body = event_body(&entry_stop, "stopped")?;
     let entry_reason = entry_body.get("reason").and_then(Value::as_str).unwrap_or("");
     assert!(
@@ -222,7 +223,8 @@ print "$x\n";
         adapter.handle_request(6, "continue", Some(json!({ "threadId": thread_id }))),
         "continue",
     )?;
-    let breakpoint_stop = wait_for_event(&rx, "stopped", bound)?;
+    let breakpoint_stop = wait_for_event(&rx, "stopped", bound)
+        .map_err(|error| format!("BREAKPOINT stop after continue: {error}"))?;
     let breakpoint_body = event_body(&breakpoint_stop, "stopped")?;
     assert_eq!(
         breakpoint_body.get("reason").and_then(Value::as_str),

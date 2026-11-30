@@ -3523,27 +3523,27 @@ pub fn wait_for_event(
     timeout: Duration,
 ) -> Result<DapMessage, String> {
     let deadline = Instant::now() + timeout;
+    let mut recent_events = VecDeque::with_capacity(RECENT_EVENT_LIMIT);
     loop {
         let now = Instant::now();
         if now >= deadline {
-            return Err(format!("timeout waiting for event `{event_name}`"));
+            return Err(wait_error("timeout", event_name, &recent_events));
         }
         let remaining = deadline.saturating_duration_since(now);
         match rx.recv_timeout(remaining) {
             Ok(message) => {
-                if let (DapMessage::Event { event, .. }, _) = &message
-                    && event == event_name
-                {
-                    return Ok(message.0);
+                if let (DapMessage::Event { event, body, .. }, _) = &message {
+                    if event == event_name {
+                        return Ok(message.0);
+                    }
+                    push_recent_event(&mut recent_events, summarize_event(event, body.as_ref()));
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                return Err(format!("timeout waiting for event `{event_name}`"));
+                return Err(wait_error("timeout", event_name, &recent_events));
             }
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(format!(
-                    "channel disconnected waiting for `{event_name}` — debuggee exited or crashed"
-                ));
+                return Err(wait_error("event channel disconnected", event_name, &recent_events));
             }
         }
     }

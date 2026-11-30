@@ -650,6 +650,8 @@ jobs:
     # analysis + receipt + guidance + gate together, not guidance alone.
     timeout-minutes: 135
     env:
+      # Enabled only after the current container export passes host read-back.
+      RIPR_EXECUTABLE_EXPORT_READY: "false"
       RIPR_VERSION: "0.11.0"
       RIPR_GIT_REPOSITORY: "https://github.com/EffortlessMetrics/ripr-swarm.git"
       RIPR_GIT_REV: "9b9143798615bbf1a14c2dbd23a2359a29942078"
@@ -744,7 +746,9 @@ jobs:
         run: python3 scripts/tests/test_observe_xtask_build.py
 
       - name: Check hosted xtask build ordering
-        run: python3 scripts/tests/test_ripr_host_build_order.py
+        run: |
+          python3 scripts/tests/test_ripr_host_build_order.py
+          python3 scripts/tests/test_ripr_executable_export.py
 
       - name: Run ripr doctor
         run: ripr doctor
@@ -835,6 +839,11 @@ jobs:
               rustc_version="$(rustc --version)"; cargo_version="$(cargo --version)"
               ripr_version="$(ripr --version)"; ripr_path="$(command -v ripr)"
               ripr_sha256="$(sha256sum "$ripr_path" | cut -d " " -f 1)"
+              # Preserve the exact analyzer as optional replay data.
+              if ! timeout --signal=TERM --kill-after=5s 30s bash scripts/ci/export-ripr-executable.sh export \
+                "$ripr_path" "$ripr_sha256" "$ripr_version" "$rustc_version" "$cargo_version"; then
+                echo "::warning::RIPR executable export unavailable; analysis remains authoritative." >&2
+              fi
               {
                 printf "docker_memory=14g\ndocker_memory_swap=14g\nsource_head_sha=%s\nsource_base_ref=%s\n" "$(git rev-parse HEAD)" "$base_arg"
                 printf "head=%s\nbase=%s\nripr_version=%s\nripr_sha256=%s\nindex_limit=%s\n" "$(git rev-parse HEAD)" "$base_arg" "$ripr_version" "$ripr_sha256" "$RIPR_MAX_DIFF_INDEX_FILES"
@@ -858,6 +867,13 @@ jobs:
           container_status=$?
           set -e
           printf "container_exit=%s\n" "$container_status" >> target/ripr/pr/ripr-measurement-config.txt
+          executable_ready=false
+          if MEASUREMENT_IMAGE_ID="$image_id" MEASUREMENT_IMAGE_DIGEST="$image_digest" \
+            timeout --signal=TERM --kill-after=5s 30s bash scripts/ci/export-ripr-executable.sh verify; then
+            executable_ready=true
+          fi
+          printf "RIPR_EXECUTABLE_EXPORT_READY=%s\n" "$executable_ready" >> "$GITHUB_ENV" ||
+            echo "::warning::Could not record optional RIPR executable export readiness." >&2
           exit "$container_status"
 
       # Build host artifacts after the container writes the shared target tree.
@@ -1131,6 +1147,18 @@ jobs:
         with:
           path: target/receipts/quality/ripr-plus.json
           key: ripr-plus-receipt-v1-${{ env.RIPR_VERSION }}-${{ github.sha }}-${{ hashFiles('policy/ripr-suppressions.toml') }}
+
+      # Replay bytes have no quality-gate authority and never replace its receipts.
+      - name: Upload exact RIPR executable
+        if: always() && env.RIPR_EXECUTABLE_EXPORT_READY == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: ripr-container-executable-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RIPR_FRESHNESS_HANDOFF }}/ripr-executable/*
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: warn
 
   # -------------------------------------------------------------------------
   # 2d. ripr disk-full failover -- runs ripr on GitHub-hosted when the primary

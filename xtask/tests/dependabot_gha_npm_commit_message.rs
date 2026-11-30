@@ -19,6 +19,9 @@
 
 use anyhow::{Result, anyhow, bail};
 
+#[path = "support/required_merge_surface.rs"]
+mod required_merge_surface;
+
 #[path = "support/dependabot_gha_npm.rs"]
 mod dependabot_gha_npm;
 
@@ -306,34 +309,18 @@ fn both_governed_row_identities_are_distinct() -> Result<()> {
     Ok(())
 }
 
-const REQUIRED_STEP: &str = "      - name: Dependabot GitHub Actions and npm commit-message contract (required merge surface)\n        run: cargo test -p xtask --test dependabot_gha_npm_commit_message --locked -- --nocapture";
+const REQUIRED_STEP: &str =
+    "Dependabot GitHub Actions and npm commit-message contract (required merge surface)";
 const REQUIRED_COMMAND: &str =
     "cargo test -p xtask --test dependabot_gha_npm_commit_message --locked -- --nocapture";
 const SHARED_RUN: &str = "        run: bash scripts/ci/required-merge-surface.sh";
 
-fn check_all_targets_job(workflow: &str) -> Result<&str> {
-    let start = workflow
-        .find("\n  check-all-targets:")
-        .ok_or_else(|| anyhow!("`.github/workflows/ci.yml` must keep job `check-all-targets`"))?;
-    let section = &workflow[start + 1..];
-    let end = section
-        .match_indices('\n')
-        .find(|(idx, _)| {
-            let line = &section[idx + 1..];
-            line.starts_with("  ") && !line.starts_with("   ") && !line.starts_with("  #")
-        })
-        .map(|(idx, _)| idx)
-        .unwrap_or(section.len());
-    Ok(&section[..end])
-}
-
 fn required_wiring_is_present(workflow: &str, shared_producer: &str) -> bool {
-    let Ok(job) = check_all_targets_job(workflow) else {
-        return false;
-    };
-    (job.contains(REQUIRED_STEP) || job.lines().any(|line| line == SHARED_RUN))
-        && shared_producer.lines().any(|line| line.trim_start() == REQUIRED_COMMAND)
-        && !job.contains("continue-on-error: true")
+    required_merge_surface::commands_are_required(
+        workflow,
+        shared_producer,
+        &[(REQUIRED_STEP, REQUIRED_COMMAND)],
+    )
 }
 
 /// `.github/dependabot.yml` is not in ci-scope's `CI_CONFIG_PATHS`, so this

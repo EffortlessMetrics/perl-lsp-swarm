@@ -510,6 +510,34 @@ class ExecutableCancellationControls(unittest.TestCase):
                     verdict = "superseded" if moved else "cancelled-no-verdict"
                     self.assertIn(f"RUST_SMALL_GATE_VERDICT={verdict}\n", result.stdout)
 
+    def test_successful_fallback_requires_selected_primary_preflight_failure(self) -> None:
+        for primary, other in (("CX53", "CX43"), ("CX43", "CX53")):
+            for primary_result, preflight, admitted in (
+                ("failure", "false", True),
+                ("failure", "true", False),
+                ("failure", None, False),
+                ("failure", "unknown", False),
+                ("skipped", "false", False),
+            ):
+                with self.subTest(primary=primary, result=primary_result, preflight=preflight):
+                    values = {
+                        "ROUTER_TARGET": primary.lower(),
+                        f"{primary}_RESULT": primary_result,
+                        "GITHUB_RESULT": "skipped",
+                        "FALLBACK_RESULT": "success",
+                    }
+                    if preflight is not None:
+                        values[f"{primary}_PREFLIGHT_OK"] = preflight
+                    else:
+                        # A signal from the other runner cannot admit this fallback.
+                        values[f"{other}_PREFLIGHT_OK"] = "false"
+                    result = self._run_evaluate(values)
+                    if admitted:
+                        self.assertEqual(result.returncode, 0, result.stdout)
+                        self.assertIn("Perl LSP Rust Small Result: success", result.stdout)
+                    else:
+                        self._assert_red(result)
+
     def test_preflight_true_failure_keeps_failure_precedence(self) -> None:
         for primary in ("CX53", "CX43"):
             for moved in (False, True):

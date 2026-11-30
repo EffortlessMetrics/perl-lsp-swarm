@@ -17,6 +17,7 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.ci.check_rolling_installed_workflow import parse_workflow
 from scripts.ci.evaluate_ci_gate import evaluate
 from scripts.ci.validate_gate_enforcement_contract import _constant_truth
 
@@ -473,22 +474,57 @@ class WorkflowTests(unittest.TestCase):
                 )
                 self.assertEqual(artifact_id == "77", result.returncode == 0, result.stdout)
 
+    def assert_compile_errors_propagate(self, source: str) -> None:
+        compile_job = parse_workflow(source)
+        steps = compile_job["steps"]
+        for entry in [compile_job, *steps]:
+            # Refuse key spellings outside the block parser's supported subset.
+            for key in entry:
+                self.assertRegex(key, r"^[A-Za-z][A-Za-z0-9_-]*$")
+            if (
+                entry is steps[-1]
+                and entry.get("name") == "Upload required merge surface diagnostic receipt"
+                and entry.get("uses", "").startswith("actions/upload-artifact@")
+            ):
+                continue
+            self.assertNotIn("continue-on-error", [key.lower() for key in entry], entry.get("name"))
+
+    def test_required_compile_rejects_job_and_proof_step_error_overrides(self) -> None:
+        source = job(self.workflow, "check-all-targets")
+        for anchor, indent in (
+            ("    name: Compile All Targets (bit-rot guard)", 4),
+            ("      - name: Require cheap prerequisite proof", 8),
+            ("      - name: Compile all targets (catches integration-test + bench bit-rot)", 8),
+            ("      - name: Required merge surface", 8),
+        ):
+            with self.subTest(anchor=anchor):
+                self.assertEqual(1, source.count(anchor))
+                altered = source.replace(anchor, anchor + "\n" + " " * indent + "continue-on-error: true")
+                with self.assertRaisesRegex(AssertionError, "continue-on-error"):
+                    self.assert_compile_errors_propagate(altered)
+
     def test_required_compile_refuses_failed_or_missing_cheap_proof_before_checkout(self) -> None:
         compile_job = job(self.workflow, "check-all-targets")
         condition = next(line.strip() for line in compile_job.splitlines() if line.startswith("    if:"))
         self.assertEqual(
-            "if: ${{ !cancelled() && needs.draft-pr-check.outputs.run_ci == 'true' && "
-            "needs.preflight-latest-check.outputs.is_latest == 'true' }}",
+            "if: ${{ !cancelled() && (github.event_name == 'merge_group' || "
+            "(needs.draft-pr-check.outputs.run_ci == 'true' && "
+            "needs.preflight-latest-check.outputs.is_latest == 'true')) }}",
             condition,
         )
-        for cancelled, run_ci, latest, expected in (
-            (False, True, True, True),
-            (True, True, True, False),
-            (False, False, True, False),
-            (False, True, False, False),
+        for event, cancelled, run_ci, latest, expected in (
+            ("pull_request", False, True, True, True),
+            ("pull_request", True, True, True, False),
+            ("pull_request", False, False, True, False),
+            ("pull_request", False, True, False, False),
+            ("merge_group", False, True, True, True),
+            ("merge_group", False, False, True, True),
+            ("merge_group", False, True, False, True),
+            ("merge_group", True, True, True, False),
         ):
             expression = condition.removeprefix("if: ${{ ").removesuffix(" }}")
             expression = expression.replace("!cancelled()", "false" if cancelled else "true")
+            expression = expression.replace("github.event_name == 'merge_group'", str(event == "merge_group").lower())
             expression = expression.replace(
                 "needs.draft-pr-check.outputs.run_ci == 'true'", str(run_ci).lower()
             ).replace(
@@ -500,7 +536,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("CONFLICT_RESULT: ${{ needs.conflict-markers.result }}", guard)
         self.assertIn("FORMAT_RESULT: ${{ needs.rust-formatting.result }}", guard)
         self.assertIn("EVENT_NAME: ${{ github.event_name }}", guard)
-        self.assertNotIn("continue-on-error:", compile_job)
+        self.assert_compile_errors_propagate(compile_job)
         self.assertNotIn("if:", guard)
         self.assertLess(compile_job.index("Require cheap prerequisite proof"), compile_job.index("uses: actions/checkout@"))
         script = textwrap.dedent(guard.split("run: |\n", 1)[1]).split("# INTENTIONAL:", 1)[0]
