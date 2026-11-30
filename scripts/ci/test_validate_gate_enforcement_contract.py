@@ -618,6 +618,33 @@ class ContractTests(unittest.TestCase):
         self.assertIn("job_unreachable", codes)
         self.assertIn("required_event_path_filtered", codes)
 
+    def test_quoted_workflow_trigger_cannot_hide_required_path_filter(self) -> None:
+        for key in ('"paths"', "'paths-ignore'"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                workflow = WORKFLOW.replace("on:\n", '"on":\n').replace(
+                    "  pull_request:\n", f'  pull_request:\n    {key}: ["src/**"]\n'
+                )
+                policy = fixture(root, REQUIRED, workflow=workflow)
+                result = contract.validate(root, policy)
+                self.assertIn(
+                    "required_event_path_filtered",
+                    {finding["code"] for finding in result["findings"]},
+                )
+
+    def test_inline_event_configuration_cannot_hide_required_path_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflow = WORKFLOW.replace("on:\n", '"on":\n').replace(
+                "  pull_request:\n", '  pull_request: {paths: ["src/**"]}\n'
+            )
+            policy = fixture(root, REQUIRED, workflow=workflow)
+            result = contract.validate(root, policy)
+            self.assertIn(
+                "unresolved_producer_events",
+                {finding["code"] for finding in result["findings"]},
+            )
+
     def test_conditional_applicability_must_match_observed_job_condition(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

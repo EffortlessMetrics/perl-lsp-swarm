@@ -399,17 +399,17 @@ def _parse_events(lines: list[str]) -> tuple[frozenset[str], frozenset[str]]:
             continue
         indent = _indent(line)
         stripped = line.strip()
-        if indent == 2 and ":" in stripped:
-            key = stripped.split(":", 1)[0].strip().strip("'\"")
-            if EVENT_NAME.fullmatch(key):
+        raw_key, separator, raw_value = stripped.partition(":")
+        key = _unquote(raw_key)
+        if indent == 2:
+            config = _strip_inline_comment(raw_value).strip()
+            if separator and EVENT_NAME.fullmatch(key) and config in {"", "{}"}:
                 current_event = key
                 events.add(key)
             else:
                 current_event = None
                 events.add(UNSUPPORTED_EVENT)
-        elif indent == 2:
-            events.add(UNSUPPORTED_EVENT)
-        elif indent >= 4 and current_event and stripped.split(":", 1)[0] in {
+        elif indent >= 4 and current_event and separator and key in {
             "paths",
             "paths-ignore",
         }:
