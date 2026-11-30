@@ -538,7 +538,10 @@ class ReleaseTopologyTests(unittest.TestCase):
             verify = workflow.index("      - name: Verify exact release build identity", start)
             package = workflow.index("      - name: Package binaries", verify)
             end = workflow.index("      - name: Bind post-strip", package)
+            checkout_action = next(line for line in workflow.splitlines() if "uses: actions/checkout@" in line)
             mutations = (
+                (checkout_action, "        run: echo checkout"),
+                (checkout_action, "        uses: actions/setup-python@v5"),
                 (workflow[start:end], workflow[package:end] + workflow[verify:package] + workflow[start:verify]),
                 ('-p perl-dap --bin perl-dap', '-p perllsp --bin perl-mcp'),
                 ('DAP_BIN="perl-dap.exe"', 'DAP_BIN="perl-mcp.exe"'),
@@ -566,6 +569,32 @@ class ReleaseTopologyTests(unittest.TestCase):
                         MODULE.build_manifest(root, "0.18.0", sha)
                     with self.assertRaisesRegex(MODULE.TopologyError, "release build"):
                         MODULE.validate_manifest(manifest, root, sha)
+
+    def test_sibling_cannot_prepopulate_the_windows_staging_directory(self):
+        target = "x86_64-pc-windows-msvc"
+        with self.valid_manifest_fixture(target=target) as (root, manifest, sha):
+            relative = ".github/workflows/release.yml"
+            path = root / relative
+            before = path.read_text()
+            marker = "      - name: Package binaries\n"
+            extra = """      - name: Stage diagnostic companion
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.release-metadata.outputs.version }}
+        run: |
+          dir="perllsp-${VERSION}-${TARGET}"
+          mkdir -p "$dir"
+          cp "target/${TARGET}/release/perllsp.exe" "$dir/perl-mcp.exe"
+"""
+            self.assertEqual(before.count(marker), 1)
+            path.write_text(before.replace(marker, extra + marker))
+            manifest["sources"][relative]["sha256"] = MODULE.sha256(path)
+            with self.assertRaisesRegex(MODULE.TopologyError, "Stage diagnostic companion"):
+                MODULE.build_manifest(root, "0.18.0", sha)
+            with self.assertRaisesRegex(MODULE.TopologyError, "Stage diagnostic companion"):
+                MODULE.validate_manifest(manifest, root, sha)
 
     def test_v2_schema_accepts_public_checksum_inventory_without_upgrading_v1(self):
         with self.valid_manifest_fixture() as (_, manifest, _):
@@ -704,6 +733,7 @@ class ReleaseTopologyTests(unittest.TestCase):
         download_start = workflow.index("      - name: Download release archive artifacts")
         download_end = workflow.index("      - name:", download_start + 1)
         download = workflow[download_start:download_end]
+        checkout = workflow.index("      - name: Checkout", workflow.index("  candidate:\n"))
         mutations = {
             "disabled decoy": workflow[:start] + workflow[end:] + "\n  checksum-decoy:\n    if: false\n    steps:\n" + producer,
             "candidate disabled": workflow.replace("  candidate:\n", "  candidate:\n    if: false\n"),
@@ -729,7 +759,7 @@ class ReleaseTopologyTests(unittest.TestCase):
             "changed checkout": workflow.replace("persist-credentials: false", "persist-credentials: true"),
             "changed toolchain": workflow.replace("toolchain: stable", "toolchain: nightly"),
             "changed identity download": workflow.replace("pattern: release-build-identity-*", "pattern: other-identity-*"),
-            "reordered prelude": workflow.replace(download, "").replace("      - name: Checkout", download + "      - name: Checkout", 1),
+            "reordered prelude": workflow[:checkout] + download + workflow[checkout:].replace(download, "", 1),
         }
         with self.valid_manifest_fixture(schema_version=2) as (root, manifest, frozen_sha):
             workflow_path = root / ".github/workflows/release.yml"

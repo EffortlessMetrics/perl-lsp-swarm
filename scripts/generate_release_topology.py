@@ -306,6 +306,46 @@ def downstream_platforms(root: Path, product: str) -> tuple[dict[str, str], dict
         raise TopologyError(f"invalid {DOWNSTREAM_ARCHIVES}: {error}") from error
 
 
+def classified_build_steps(steps: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    # Package binaries archives an entire directory. A new sibling producer can
+    # pre-populate it even when the reviewed package commands are unchanged.
+    roles = {
+        "Checkout": "actions/checkout",
+        "Setup Python": "actions/setup-python",
+        "Install pinned release topology validator": "run",
+        "Reject an occupied release tag": "run",
+        "Setup Rust": "dtolnay/rust-toolchain",
+        "Install cross": "run",
+        "Cache cargo dependencies": "Swatinem/rust-cache",
+        "Prepare exact release build identity": "run",
+        "Build binaries": "run",
+        "Verify exact release build identity": "run",
+        "Package binaries": "run",
+        "Bind post-strip package members to validated build evidence": "run",
+        "Upload artifact": "actions/upload-artifact",
+        "Retain release build identity evidence": "actions/upload-artifact",
+    }
+    classified = {}
+    for step in steps:
+        name = step.get("name")
+        if not isinstance(name, str) or name not in roles or name in classified:
+            raise TopologyError(f"release build has unknown or duplicate step {name!r}")
+        role = roles[name]
+        if role == "run":
+            valid = "uses" not in step and isinstance(step.get("run"), str)
+        else:
+            uses = step.get("uses")
+            action, _, revision = uses.partition("@") if isinstance(uses, str) else ("", "", "")
+            valid = "run" not in step and action == role and bool(revision)
+        if not valid:
+            raise TopologyError(f"release build step {name!r} requires {role!r}")
+        classified[name] = step
+    missing = roles.keys() - classified.keys()
+    if missing:
+        raise TopologyError(f"release build is missing steps: {sorted(missing)}")
+    return classified
+
+
 def release_build_matrix(
     workflow: str, executables: list[tuple[str, str]]
 ) -> list[dict[str, Any]]:
@@ -370,13 +410,12 @@ def release_build_matrix(
         ("Build binaries", target_env, build_commands),
         ("Package binaries", package_env, package_commands(product, dap)),
     )
-    previous = -1
+    classified = classified_build_steps(steps)
+    producer_names = [name for name, _, _ in producers]
+    if [name for name in classified if name in producer_names] != producer_names:
+        raise TopologyError("release build requires Build binaries before Package binaries")
     for name, env, commands in producers:
-        matches = [i for i, step in enumerate(steps) if step.get("name") == name]
-        if len(matches) != 1 or matches[0] <= previous:
-            raise TopologyError(f"release build job requires one ordered {name!r} step")
-        previous = matches[0]
-        step = steps[previous]
+        step = classified[name]
         if (
             set(step) != {"name", "run", "shell", "env"}
             or step["shell"] != "bash"
