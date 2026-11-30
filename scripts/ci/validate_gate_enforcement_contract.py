@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import stat
 import subprocess
@@ -129,9 +130,9 @@ def _git(root: Path, *args: str) -> str:
         ["git", "-C", str(root), *args],
         check=True,
         capture_output=True,
-        text=True,
     )
-    return completed.stdout.strip()
+    # Preserve exact filename bytes in NUL-delimited output (no newline folding).
+    return os.fsdecode(completed.stdout).strip()
 
 
 def _repository_state(root: Path) -> tuple[str, bool]:
@@ -149,7 +150,7 @@ def _relative_repo_path(root: Path, path: Path) -> str:
         raise ValueError(f"path escapes repository root: {path}") from error
 
 
-def _safe_repo_path(root: Path, raw: str, *, subject: str) -> tuple[Path, str]:
+def _regular_repo_path(root: Path, raw: str, *, subject: str) -> tuple[Path, str]:
     if not isinstance(raw, str) or not raw:
         raise ValueError(f"{subject} path must be a non-empty repository-relative string")
     if "\\" in raw:
@@ -172,11 +173,16 @@ def _safe_repo_path(root: Path, raw: str, *, subject: str) -> tuple[Path, str]:
         raise ValueError(f"{subject} path is missing or outside the repository: {raw!r}") from error
     if not stat.S_ISREG(resolved.stat().st_mode):
         raise ValueError(f"{subject} path is not a regular file: {raw!r}")
+    return resolved, pure.as_posix()
+
+
+def _safe_repo_path(root: Path, raw: str, *, subject: str) -> tuple[Path, str]:
+    resolved, relative = _regular_repo_path(root, raw, subject=subject)
     try:
-        _git(root_resolved, "ls-files", "--error-unmatch", "--", pure.as_posix())
+        _git(root, "ls-files", "--error-unmatch", "--", relative)
     except subprocess.CalledProcessError as error:
         raise ValueError(f"{subject} path is not tracked by git: {raw!r}") from error
-    return resolved, pure.as_posix()
+    return resolved, relative
 
 
 def _sha256(path: Path) -> str:
@@ -413,7 +419,10 @@ def _parse_events(lines: list[str]) -> tuple[frozenset[str], frozenset[str]]:
 
 
 def read_workflow(root: Path, raw_path: str) -> Workflow:
-    path, relative = _safe_repo_path(root, raw_path, subject="workflow")
+    return _parse_workflow(*_safe_repo_path(root, raw_path, subject="workflow"))
+
+
+def _parse_workflow(path: Path, relative: str) -> Workflow:
     lines = path.read_text(encoding="utf-8").splitlines()
     events, path_filtered_events = _parse_events(lines)
     jobs_index = next(
@@ -466,17 +475,32 @@ def read_workflow(root: Path, raw_path: str) -> Workflow:
     )
 
 
-def read_workflow_catalog(root: Path) -> dict[str, Workflow]:
+def read_workflow_catalog(root: Path, *, revision: str = "HEAD") -> dict[str, Workflow]:
     workflow_dir = root / ".github" / "workflows"
     if not workflow_dir.is_dir():
         raise ValueError("repository has no .github/workflows directory")
-    catalog: dict[str, Workflow] = {}
-    candidates = sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")])
-    for candidate in candidates:
-        relative = candidate.relative_to(root).as_posix()
-        workflow = read_workflow(root, relative)
-        catalog[relative] = workflow
-    return catalog
+    # A clean sparse checkout can omit committed workflow files. Inventory HEAD
+    # once instead of asking Git about each of the visible files in isolation.
+    prefix = ".github/workflows/"
+    names = _git(root, "ls-tree", "-rz", "--name-only", revision, "--", prefix)
+    tracked = {
+        path for path in names.split("\0")
+        if path.startswith(prefix)
+        and "/" not in path[len(prefix):]
+        and path.endswith((".yml", ".yaml"))
+    }
+    present = {
+        path.relative_to(root).as_posix()
+        for path in workflow_dir.iterdir() if path.name.endswith((".yml", ".yaml"))
+    }
+    if missing := tracked - present:
+        raise ValueError(f"workflow catalog missing tracked files: {sorted(missing)!r}")
+    if extra := present - tracked:
+        raise ValueError(f"workflow paths not tracked by git at HEAD: {sorted(extra)!r}")
+    return {
+        relative: _parse_workflow(*_regular_repo_path(root, relative, subject="workflow"))
+        for relative in sorted(tracked)
+    }
 
 
 def build_producer_index(
@@ -831,7 +855,7 @@ def validate(root: Path, policy_path: Path, *, qualification_sources: Iterable[s
     if not isinstance(contexts, list) or not contexts:
         raise ValueError("policy must contain at least one [[checks]] entry")
 
-    workflows = read_workflow_catalog(root)
+    workflows = read_workflow_catalog(root, revision=repository_sha)
     producer_index = build_producer_index(workflows)
 
     selected_sources = sorted(set(qualification_sources))

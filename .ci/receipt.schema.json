@@ -6,14 +6,29 @@
   "type": "object",
   "required": ["schema_version", "metadata", "gates", "summary"],
   "additionalProperties": false,
+  "if": { "properties": { "schema_version": { "const": "gates.v1" } } },
+  "then": {
+    "properties": {
+      "metadata": { "required": ["git_sha_short", "git_dirty"] },
+      "summary": {
+        "properties": {
+          "tier_results": {
+            "additionalProperties": { "required": ["total", "passed", "failed", "skipped", "duration_ms"] }
+          }
+        }
+      },
+      "diff_config": { "required": ["comparable_fields", "ignored_fields", "threshold_fields"] }
+    }
+  },
   "properties": {
     "schema_version": {
-      "description": "Schema version for forward compatibility. Accepts both integer (Rust u32 serialization) and semver string formats (#2093 §7.1).",
+      "description": "The native xtask gates producer emits gates.v1. Earlier receipts use the legacy version formats (#2093 §7.1).",
       "oneOf": [
+        { "const": "gates.v1" },
         { "type": "integer", "minimum": 1 },
         { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" }
       ],
-      "examples": ["1.0.0", 1]
+      "examples": ["gates.v1", "1.0.0", 1]
     },
     "metadata": {
       "$ref": "#/$defs/metadata"

@@ -3553,7 +3553,7 @@ fn load_receipt(path: &PathBuf) -> Result<Receipt> {
     Ok(receipt)
 }
 
-fn validate_attempt_histories(receipt: &Receipt) -> Result<()> {
+pub(super) fn validate_attempt_histories(receipt: &Receipt) -> Result<()> {
     for gate in &receipt.gates {
         let Some(metrics) = &gate.metrics else {
             continue;

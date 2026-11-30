@@ -1,3 +1,4 @@
+use crate::tasks::gates::{GATES_RECEIPT_SCHEMA_VERSION, Receipt, validate_attempt_histories};
 use crate::tasks::metrics::ratchet::{self, SubsystemBaseline};
 use crate::utils::project_root;
 use chrono::Utc;
@@ -818,8 +819,8 @@ fn prepare_receipt_payload(
     }
     let raw = fs::read_to_string(&receipt_path)
         .with_context(|| format!("reading {}", receipt_path.display()))?;
-    let mut json_value: serde_json::Value = serde_json::from_str(&raw)
-        .with_context(|| format!("parsing {}", receipt_path.display()))?;
+    let mut json_value =
+        parse_receipt(&raw).with_context(|| format!("parsing {}", receipt_path.display()))?;
     let validator = receipt_validator(root)?;
     validate_receipt_with(&validator, root, &json_value)?;
     if let Some(object) = json_value.as_object_mut() {
@@ -844,8 +845,9 @@ fn prepare_receipt_payload(
         }
         object.insert("ux_scorecard".to_string(), block);
     }
-    validate_receipt_with(&validator, root, &json_value)?;
-    Ok(Some((receipt_path, format!("{}\n", serde_json::to_string_pretty(&json_value)?))))
+    let payload = format!("{}\n", serde_json::to_string_pretty(&json_value)?);
+    validate_receipt_with(&validator, root, &parse_receipt(&payload)?)?;
+    Ok(Some((receipt_path, payload)))
 }
 
 fn receipt_validator(root: &Path) -> Result<jsonschema::Validator> {
@@ -858,6 +860,21 @@ fn receipt_validator(root: &Path) -> Result<jsonschema::Validator> {
         .with_context(|| format!("compiling {}", schema_path.display()))
 }
 
+fn parse_receipt(raw: &str) -> Result<serde_json::Value> {
+    // Derived struct deserialization rejects a repeated top-level selector, including escaped keys.
+    #[derive(Deserialize)]
+    struct ReceiptVersion {
+        #[serde(default)]
+        schema_version: serde_json::Value,
+    }
+    let version: ReceiptVersion = serde_json::from_str(raw).context("reading receipt version")?;
+    if version.schema_version.as_str() == Some(GATES_RECEIPT_SCHEMA_VERSION) {
+        let native: Receipt = serde_json::from_str(raw).context("parsing native gates receipt")?;
+        validate_attempt_histories(&native)?;
+    }
+    Ok(serde_json::from_str(raw)?)
+}
+
 fn validate_receipt_with(
     validator: &jsonschema::Validator,
     root: &Path,
@@ -866,15 +883,14 @@ fn validate_receipt_with(
     let schema_path = root.join(".ci/receipt.schema.json");
     let violations: Vec<String> =
         validator.iter_errors(receipt).map(|error| error.to_string()).collect();
-    if violations.is_empty() {
-        Ok(())
-    } else {
+    if !violations.is_empty() {
         bail!(
             "receipt schema validation failed for {}: {}",
             schema_path.display(),
             violations.join("; ")
         )
     }
+    Ok(())
 }
 
 /// Thin wrapper retained for the focused schema tests; production callers
@@ -2122,6 +2138,57 @@ mod tests {
             error.to_string().contains("receipt schema validation failed"),
             "schema-invalid receipt error missing context",
         )
+    }
+
+    #[test]
+    fn native_receipt_validation_checks_typed_counts_and_attempt_history() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = install_valid_receipt(root.path())?;
+        let mut receipt: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+        receipt["schema_version"] = json!(GATES_RECEIPT_SCHEMA_VERSION);
+        let validator = receipt_validator(root.path())?;
+        parse_receipt(&receipt.to_string())?;
+
+        let mut overflow = receipt.clone();
+        overflow["summary"]["passed"] = json!(u64::from(u32::MAX) + 1);
+        receipt["gates"][0]["metrics"] = json!({
+            "test_execution_reached": true,
+            "test_execution_reached_attempts": [{"attempt": 2, "test_execution_reached": true}]
+        });
+        for invalid in [overflow, receipt] {
+            check_true(validator.is_valid(&invalid), "control should pass structural schema")?;
+            check_true(
+                parse_receipt(&invalid.to_string()).is_err(),
+                "native reader rejected input must fail scorecard validation",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_receipt_rejects_raw_duplicates_before_enrichment() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = install_valid_receipt(root.path())?;
+        let raw = fs::read_to_string(path)?.replace(r#""1.0.0""#, r#""gates.v1""#);
+        parse_receipt(&raw)?;
+        for (member, repeated, field) in [
+            (r#""git_dirty": false"#, r#""git_dirty": true, "git_dirty": false"#, "git_dirty"),
+            (
+                r#""schema_version": "gates.v1""#,
+                r#""schema_version": "gates.v1", "schema_\u0076ersion": 1"#,
+                "schema_version",
+            ),
+        ] {
+            let duplicate = raw.replacen(member, repeated, 1);
+            let Err(error) = parse_receipt(&duplicate) else {
+                bail!("duplicate member accepted: {field}");
+            };
+            check_true(
+                format!("{error:#}").contains(&format!("duplicate field `{field}`")),
+                "raw duplicate diagnosis",
+            )?;
+        }
+        Ok(())
     }
 
     #[test]

@@ -3,6 +3,7 @@
 These tests prove hook dispatch and failure propagation, not Rust gate execution.
 All Git fixtures strip inherited selectors and use isolated configuration.
 """
+import copy
 import json
 import os
 from pathlib import Path
@@ -295,14 +296,12 @@ class PublicationReceiptSchemaTests(unittest.TestCase):
         embedded = body.split('r#"', 1)[1].split('\n"#\n}', 1)[0] + "\n"
         self.assertEqual(embedded, (ROOT / "hooks/pre-push").read_text(encoding="utf-8"))
 
-    def test_native_publication_receipt_validates_and_unknown_tier_does_not(self):
-        from jsonschema import Draft7Validator
-        schema = json.loads((ROOT / ".ci/receipt.schema.json").read_text(encoding="utf-8"))
-        Draft7Validator.check_schema(schema)
-        validator = Draft7Validator(schema)
-        receipt = {
-            "schema_version": 1,
+    @staticmethod
+    def publication_receipt():
+        return {
+            "schema_version": "gates.v1",
             "metadata": {"timestamp": "2026-10-17T00:00:00Z", "git_sha": "a" * 40,
+                         "git_sha_short": "a" * 7, "git_dirty": False,
                          "git_branch": "fixture", "toolchain": {"rustc_version": "rustc 1.95.0"},
                          "platform": {"os": "windows", "arch": "x86_64"},
                          "environment": {"type": "local"}},
@@ -311,12 +310,46 @@ class PublicationReceiptSchemaTests(unittest.TestCase):
                        "command": "cargo xtask commit-check whitespace_check"}],
             "summary": {"total_gates": 1, "passed": 1, "failed": 0, "skipped": 0,
                         "total_duration_ms": 1, "overall_status": "pass",
-                        "tier_results": {"publication": {"passed": 1, "failed": 0, "skipped": 0}}},
+                        "tier_results": {"publication": {"total": 1, "passed": 1, "failed": 0,
+                                                         "skipped": 0, "duration_ms": 1}}},
+            "diff_config": {"comparable_fields": [], "ignored_fields": [], "threshold_fields": {}},
             "agent_receipt": {"sha": "a" * 40, "is_latest": True, "tier": "publication",
                               "scope": {"direct_crates": [], "reverse_deps": [], "risk_tags": []},
                               "selected_lanes": [], "failures": [], "suggested_next_actions": [],
                               "staged_tree_oid": "b" * 40}}
+
+    def test_publication_receipt_schema_accepts_known_versions_and_tiers(self):
+        from jsonschema import Draft7Validator
+        schema = json.loads((ROOT / ".ci/receipt.schema.json").read_text(encoding="utf-8"))
+        Draft7Validator.check_schema(schema)
+        validator = Draft7Validator(schema)
+        receipt = self.publication_receipt()
         validator.validate(receipt)
+        for path in (ROOT / ".ci/examples").glob("receipt-*.json"):
+            with self.subTest(example=path.name):
+                validator.validate(json.loads(path.read_text(encoding="utf-8")))
+        for parent, fields in (
+            (("metadata",), ("git_sha_short", "git_dirty")),
+            (("summary", "tier_results", "publication"), ("total", "passed", "failed", "skipped", "duration_ms")),
+            (("diff_config",), ("comparable_fields", "ignored_fields", "threshold_fields")),
+        ):
+            for field in fields:
+                with self.subTest(parent=parent, field=field):
+                    missing = copy.deepcopy(receipt)
+                    node = missing
+                    for key in parent:
+                        node = node[key]
+                    del node[field]
+                    self.assertFalse(validator.is_valid(missing))
+                    for version in (1, "1.0.0"):
+                        validator.validate({**missing, "schema_version": version})
+        for version in (1, "1.0.0"):
+            with self.subTest(version=version):
+                validator.validate({**receipt, "schema_version": version})
+        for version in ("gates.v2", "ci_gate_shard.v1", "gates.v1-extra"):
+            with self.subTest(version=version):
+                errors = list(validator.iter_errors({**receipt, "schema_version": version}))
+                self.assertEqual([["schema_version"]], [list(error.path) for error in errors])
         receipt["gates"][0]["tier"] = "unreviewed-role"
         self.assertTrue(list(validator.iter_errors(receipt)), "unknown role must not validate")
 

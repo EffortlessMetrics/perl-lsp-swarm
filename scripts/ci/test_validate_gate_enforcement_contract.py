@@ -12,6 +12,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("validate_gate_enforcement_contract.py")
@@ -190,9 +191,7 @@ _LIVE_CATALOG: tuple[dict, dict] | None = None
 def _live_catalog() -> tuple[dict, dict]:
     """Build the real workflow catalog and producer index once per process.
 
-    ``read_workflow`` shells out to git per tracked workflow file, so
-    rebuilding the catalog in every test method multiplies into hundreds of
-    subprocesses on Windows runners.
+    The catalog parses each tracked workflow; share it across live tests.
     """
     global _LIVE_CATALOG
     if _LIVE_CATALOG is None:
@@ -238,6 +237,46 @@ def _job_direct_children(job_block_lines: list[str]) -> list[str]:
         if indent == 4 and ":" in line:
             children.append(line.strip().split(":", 1)[0].strip().strip("'\""))
     return children
+
+
+class WorkflowCatalogCheckoutTests(unittest.TestCase):
+    def test_sparse_checkout_must_materialize_every_tracked_workflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = fixture(root, REQUIRED)
+            extra = ".github/workflows/maintenance.yaml"
+            (root / extra).write_text("on: schedule\njobs: {}\n", encoding="utf-8")
+            commit_all(root)
+            # A legitimate partial checkout is clean, but is not a complete catalog.
+            run_git(root, "sparse-checkout", "set", "--no-cone",
+                    "/.ci/", "/.github/workflows/ci.yml")
+            self.assertFalse((root / extra).exists())
+            self.assertEqual(run_git(root, "status", "--porcelain"), "")
+            with self.assertRaisesRegex(ValueError, r"missing.*maintenance\.yaml"):
+                contract.validate(root, policy)
+            run_git(root, "sparse-checkout", "disable")
+            self.assertEqual(contract.validate(root, policy)["status"], "SUCCESS")
+
+    def test_catalog_checks_membership_once_and_preserves_file_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture(root, REQUIRED)
+            workflows = root / ".github/workflows"
+            (workflows / "subdir").mkdir()
+            expected = ["ci.yml", "nightly report.yaml"]
+            if os.name == "posix":
+                # Git -z distinguishes line breaks in legal POSIX filenames.
+                expected.extend(["a\rb.yml", "a\nb.yml"])
+            for name in [*expected[1:], "subdir/not-a-workflow.yml", "README.md"]:
+                (workflows / name).write_text("on: schedule\njobs: {}\n", encoding="utf-8")
+            commit_all(root)
+            with mock.patch.object(contract, "_git", wraps=contract._git) as git:
+                catalog = contract.read_workflow_catalog(root)
+            self.assertEqual(set(catalog), {f".github/workflows/{name}" for name in expected})
+            self.assertEqual(git.call_count, 1)
+            (workflows / "scratch.yaml").write_text("on: push\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"not tracked by git.*scratch\.yaml"):
+                contract.read_workflow_catalog(root)
 
 
 class TrustedBaseRatchetRequiredShapeTests(unittest.TestCase):
