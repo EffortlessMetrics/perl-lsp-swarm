@@ -680,6 +680,42 @@ class ContractTests(unittest.TestCase):
             {finding["code"] for finding in result["findings"]},
         )
 
+    def test_quoted_trigger_cannot_hide_a_duplicate_producer(self) -> None:
+        for trigger in ('"on": [pull_request]', "'on':\n  pull_request: {}"):
+            with self.subTest(trigger=trigger), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                policy = fixture(root, REQUIRED)
+                duplicate = root / ".github/workflows/duplicate.yml"
+                duplicate.write_text(
+                    f"{trigger}\njobs:\n  second:\n    name: Compile All Targets\n"
+                    "    runs-on: ubuntu-latest\n    steps:\n      - run: 'true'\n",
+                    encoding="utf-8",
+                )
+                commit_all(root, "quoted trigger duplicate")
+                result = contract.validate(root, policy)
+                self.assertIn(
+                    "duplicate_emitted_context",
+                    {finding["code"] for finding in result["findings"]},
+                )
+
+    def test_unresolved_trigger_refuses_a_registered_context_emitter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = fixture(root, REQUIRED)
+            duplicate = root / ".github/workflows/duplicate.yml"
+            duplicate.write_text(
+                '"on": {pull_request: {}}\njobs:\n  second:\n'
+                "    name: Compile All Targets\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: 'true'\n",
+                encoding="utf-8",
+            )
+            commit_all(root, "unresolved trigger duplicate")
+            result = contract.validate(root, policy)
+            self.assertIn(
+                "unresolved_producer_events",
+                {finding["code"] for finding in result["findings"]},
+            )
+
     def test_disjoint_event_producers_are_registered_without_collision(self) -> None:
         base_workflow = WORKFLOW.replace(
             "on:\n  pull_request:\n  merge_group: {}",
