@@ -63,7 +63,6 @@ REQUIRED = (
     "Compile All Targets (bit-rot guard)",
     "Conflict marker check",
     "validate-title",
-    "Gate Enforcement Contract",
 )
 CONDITIONAL_REQUIRED_JOBS = {
     ("Compile All Targets (bit-rot guard)", "check-all-targets"),
@@ -117,6 +116,22 @@ def run_cli(data, extra_args=None):
 
 
 class ClassifierTests(unittest.TestCase):
+    def test_advisory_contract_failure_does_not_claim_required_enforcement(self) -> None:
+        data = payload()
+        data["check_runs"].append({
+            "name": "Gate Enforcement Contract",
+            "head_sha": HEAD,
+            "status": "completed",
+            "conclusion": "failure",
+            "app": {"id": GITHUB_ACTIONS_APP},
+        })
+        data["required_contexts"] = detector.required_contexts_from_policy(
+            POLICY.read_text(encoding="utf-8")
+        )
+        result = classify(data)
+        self.assertEqual("COMPLETE_GREEN", result["verdict"])
+        self.assertNotIn("Gate Enforcement Contract", result["required_contexts"])
+
     def test_all_required_success_on_head_with_clean_merge_is_complete_green(self) -> None:
         result = classify(payload())
         self.assertEqual("COMPLETE_GREEN", result["verdict"])
