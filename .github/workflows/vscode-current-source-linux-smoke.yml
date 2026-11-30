@@ -33,7 +33,7 @@ permissions:
 
 jobs:
   current-source-linux-smoke:
-    name: Current-source Linux smoke (${{ matrix.vscode_version }})
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Manual Linux candidate pair (stable)' || format('Current-source Linux smoke ({0})', matrix.vscode_version) }}
     runs-on: ubuntu-24.04
     # 30 minutes: the packaged journeys now include the crash-recovery legs
     # (#7848), whose watchdog row legitimately waits one real watchdog
@@ -43,7 +43,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        vscode_version: ['1.125.0', 'stable']
+        # One bounded manual diagnostic; ordinary PR coverage is unchanged.
+        # This is not the complete #4346 installed cohort or qualification.
+        vscode_version: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["stable"]' || '["1.125.0", "stable"]') }}
 
     defaults:
       run:
@@ -69,6 +71,67 @@ jobs:
           echo "PERL_LSP_SMOKE_RUNNER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
           echo "PERL_LSP_SMOKE_RUNNER_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
+      - name: Admit exact manual diagnostic subject
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: .
+        env:
+          ACCEPTED_BASE_SHA: ${{ inputs.accepted_base_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PERL_LSP_SMOKE_SUBJECT_SHA"
+          test -z "$(git status --porcelain)"
+          [[ "$ACCEPTED_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse "$ACCEPTED_BASE_SHA^{commit}")" = "$ACCEPTED_BASE_SHA"
+          test "$ACCEPTED_BASE_SHA" != "$PERL_LSP_SMOKE_SUBJECT_SHA"
+          git merge-base --is-ancestor "$ACCEPTED_BASE_SHA" "$PERL_LSP_SMOKE_SUBJECT_SHA"
+          python3 - <<'PY'
+          import json, os, re, tomllib
+          from pathlib import Path
+          root = Path(os.environ['GITHUB_WORKSPACE']).resolve(strict=True)
+          target = (root / 'target').resolve()
+          if not target.is_relative_to(root):
+              raise SystemExit('Release identity output must remain inside the exact checkout')
+          package = json.loads((root / 'vscode-extension/package.json').read_text())
+          cargo = tomllib.loads((root / 'Cargo.toml').read_text())
+          version = cargo['workspace']['package']['version']
+          if not re.fullmatch(r'\d+\.\d+\.\d+', version) or package['version'] != version:
+              raise SystemExit('The v1 diagnostic requires one same-version native/extension source')
+          extension_id = f"{package['publisher']}.{package['name']}"
+          if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', extension_id):
+              raise SystemExit('Invalid extension identity')
+          run = os.environ['GITHUB_RUN_ID']
+          attempt = os.environ['GITHUB_RUN_ATTEMPT']
+          work = target / 'receipts/vscode-smoke' / f'manual-v1-{run}-{attempt}'
+          work.mkdir(parents=True, exist_ok=False)
+          (work / 'receipts').mkdir()
+          name = f'perllsp-{version}-x86_64-unknown-linux-gnu'
+          values = {
+              'SOURCE_SMOKE_WORK': str(work),
+              'SOURCE_SMOKE_VERSION': version,
+              'SOURCE_SMOKE_TARGET': 'x86_64-unknown-linux-gnu',
+              'SOURCE_SMOKE_EXTENSION_ID': extension_id,
+              'SOURCE_SMOKE_BASE_SHA': os.environ['ACCEPTED_BASE_SHA'],
+              'SOURCE_SMOKE_CANDIDATE_ID': f"current-source-{os.environ['PERL_LSP_SMOKE_SUBJECT_SHA']}",
+              'SOURCE_SMOKE_ARTIFACT_SET_ID': f'current-source-linux-stable-{run}-{attempt}',
+              'SOURCE_SMOKE_PACKAGE_NAME': name,
+              'SOURCE_SMOKE_PACKAGE_DIR': str(work / name),
+              'SOURCE_SMOKE_ARCHIVE': str(work / f'{name}.tar.gz'),
+              'SOURCE_SMOKE_VSIX': str(work / 'candidate-linux-x64.vsix'),
+              'SOURCE_SMOKE_TOPOLOGY': str(work / 'release-topology.json'),
+              'SOURCE_SMOKE_PROJECTION': str(work / 'vsix-projection-input.json'),
+              'SOURCE_SMOKE_PAYLOAD': str(work / 'prebuilt-v1'),
+          }
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              for key, value in values.items():
+                  if '\n' in value or '\r' in value:
+                      raise SystemExit('Manual diagnostic input must be a single line')
+                  output.write(f'{key}={value}\n')
+          (work / 'phase.txt').write_text(
+              'Exact proposed-source diagnostic; no freeze, RC, protected qualification, '
+              'complete installed cohort, or publication claim.\n'
+          )
+          PY
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
         with:
@@ -76,6 +139,56 @@ jobs:
 
       - name: Setup VS Code toolchain
         uses: ./.github/actions/setup-vscode-toolchain
+
+      - name: Setup manual release schema Python
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned manual release dependencies
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: .
+        run: python3 -m pip install -r scripts/requirements-release.txt
+
+      - name: Resolve official manual editor host
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          node - <<'JS'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { downloadAndUnzipVSCode } = require('@vscode/test-electron');
+          (async () => {
+            const url = 'https://update.code.visualstudio.com/api/update/linux-x64/stable/latest';
+            const response = await fetch(url, { signal: AbortSignal.timeout(30000) });
+            if (!response.ok) throw new Error(`Official editor metadata HTTP ${response.status}`);
+            const metadata = await response.json();
+            if (!/^\d+\.\d+\.\d+$/.test(metadata.name) || !/^[0-9a-f]{40}$/.test(metadata.version)
+              || !/^[0-9a-f]{64}$/.test(metadata.sha256hash)) throw new Error('Incomplete official editor identity');
+            const archive = new URL(metadata.url);
+            if (archive.protocol !== 'https:' || archive.hostname !== 'vscode.download.prss.microsoft.com') {
+              throw new Error('Unexpected official editor archive origin');
+            }
+            const cachePath = path.join(process.env.RUNNER_TEMP,
+              `perl-lsp-vscode-${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT}`);
+            if (fs.existsSync(cachePath)) throw new Error('Manual editor cache must be fresh');
+            const executable = await downloadAndUnzipVSCode({
+              version: metadata.name, platform: 'linux-x64', cachePath,
+            });
+            const app = path.join(path.dirname(executable), 'resources/app');
+            const installed = JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8'));
+            const product = JSON.parse(fs.readFileSync(path.join(app, 'product.json'), 'utf8'));
+            if (installed.version !== metadata.name || product.commit !== metadata.version || product.quality !== 'stable') {
+              throw new Error('Acquired editor does not match official stable identity');
+            }
+            fs.writeFileSync(path.join(process.env.SOURCE_SMOKE_WORK, 'official-editor.json'),
+              JSON.stringify({ metadata_url: url, metadata, executable, cachePath,
+                observed_version: installed.version, observed_commit: product.commit }, null, 2) + '\n', { flag: 'wx' });
+            fs.appendFileSync(process.env.GITHUB_ENV,
+              `SOURCE_SMOKE_VSCODE_VERSION=${metadata.name}\nSOURCE_SMOKE_VSCODE_CACHE=${cachePath}\n`
+              + `PERL_LSP_VSCODE_VERSION=${metadata.name}\nPERL_LSP_VSCODE_CACHE_PATH=${cachePath}\n`);
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+          JS
 
       - name: Test VSIX inventory and orchestration contracts
         run: >-
@@ -105,19 +218,75 @@ jobs:
           cargo test -p perllsp --tests
           --locked -- --test-threads=1
 
+      - name: Prepare manual release build identity
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: .
+        run: |
+          set -euo pipefail
+          python3 scripts/generate_release_topology.py \
+            --schema-version 1 --root "$GITHUB_WORKSPACE" \
+            --release "$SOURCE_SMOKE_VERSION" --frozen-product-sha "$PERL_LSP_SMOKE_SUBJECT_SHA" \
+            --output "$SOURCE_SMOKE_TOPOLOGY"
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          raw = Path(os.environ['SOURCE_SMOKE_TOPOLOGY']).read_bytes()
+          topology = json.loads(raw)
+          projection = {
+              'releaseTopologySha256': hashlib.sha256(raw).hexdigest(),
+              'targets': [{
+                  'target': row['target'], 'os': row['os'], 'architecture': row['architecture'],
+                  'libc': row['libc'], 'archiveName': row['archive_name'],
+                  'requiredMembers': row['required_members'],
+              } for row in topology['binary_targets']],
+              'includeUniversalManaged': False,
+          }
+          with Path(os.environ['SOURCE_SMOKE_PROJECTION']).open('x') as output:
+              json.dump(projection, output, sort_keys=True, separators=(',', ':'))
+              output.write('\n')
+          PY
+          # Legacy topology field spelling is not a release-freeze decision.
+          # Do not export candidate fields into the standalone first-hour leaf.
+          python3 scripts/release_build_identity.py prepare \
+            --workspace-root "$GITHUB_WORKSPACE" --repository "$GITHUB_REPOSITORY" \
+            --release-version "$SOURCE_SMOKE_VERSION" --source-revision "$PERL_LSP_SMOKE_SUBJECT_SHA" \
+            --target "$SOURCE_SMOKE_TARGET" --candidate-identity "$SOURCE_SMOKE_CANDIDATE_ID" \
+            --artifact-role archive --release-topology "$SOURCE_SMOKE_TOPOLOGY" \
+            --product-identity policy/product-identity.toml --runner cargo \
+            --output "$SOURCE_SMOKE_WORK/release-build-identity.json"
+
       - name: Build current Rust server
         id: build
         working-directory: .
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/perl-lsp-current-source-target
-        run: cargo build -p perllsp --bin perllsp -p perl-dap --bin perl-dap --release --locked
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+            python3 scripts/release_build_identity.py build \
+              --workspace-root "$GITHUB_WORKSPACE" --input "$SOURCE_SMOKE_WORK/release-build-identity.json" \
+              --runner cargo --receipt "$SOURCE_SMOKE_WORK/release-build-receipt.json"
+            echo "server_path=$CARGO_TARGET_DIR/$SOURCE_SMOKE_TARGET/release/perllsp" >> "$GITHUB_OUTPUT"
+            echo "dap_path=$CARGO_TARGET_DIR/$SOURCE_SMOKE_TARGET/release/perl-dap" >> "$GITHUB_OUTPUT"
+          else
+            cargo build -p perllsp --bin perllsp -p perl-dap --bin perl-dap --release --locked
+            echo "server_path=$CARGO_TARGET_DIR/release/perllsp" >> "$GITHUB_OUTPUT"
+            echo "dap_path=$CARGO_TARGET_DIR/release/perl-dap" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Bind built DAP identity
         working-directory: .
-        run: echo "PERL_LSP_DAP_SHA256=$(sha256sum "${RUNNER_TEMP}/perl-lsp-current-source-target/release/perl-dap" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+        env:
+          BUILT_DAP: ${{ steps.build.outputs.dap_path }}
+        run: echo "PERL_LSP_DAP_SHA256=$(sha256sum "$BUILT_DAP" | cut -d' ' -f1)" >> "$GITHUB_ENV"
 
       - name: Run exact current-source smoke under Xvfb
         id: smoke
+        # Preserve the incumbent PR route and admission unchanged. Its missing
+        # canonical payload/projection join is not repaired or qualified here.
+        if: github.event_name != 'workflow_dispatch'
         env:
           PERL_LSP_E2E: '1'
           PERL_LSP_DIAGNOSTIC_MODE: normal
@@ -137,14 +306,182 @@ jobs:
           PERL_LSP_TEST_EXPLORER_JOURNEY: '1'
         run: xvfb-run -a npm run test:published:local
 
+      - name: Prepare manual release-shaped archive
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: .
+        run: |
+          set -euo pipefail
+          mkdir "$SOURCE_SMOKE_PACKAGE_DIR"
+          cp "target/$SOURCE_SMOKE_TARGET/release/perllsp" "$SOURCE_SMOKE_PACKAGE_DIR/perllsp"
+          cp "target/$SOURCE_SMOKE_TARGET/release/perl-dap" "$SOURCE_SMOKE_PACKAGE_DIR/perl-dap"
+          strip "$SOURCE_SMOKE_PACKAGE_DIR/perllsp" "$SOURCE_SMOKE_PACKAGE_DIR/perl-dap"
+          cp README.md LICENSE-APACHE LICENSE-MIT "$SOURCE_SMOKE_PACKAGE_DIR/"
+          (cd "$SOURCE_SMOKE_PACKAGE_DIR" && sha256sum perllsp perl-dap >SHA256SUMS.txt)
+          tar -czf "$SOURCE_SMOKE_ARCHIVE" -C "$SOURCE_SMOKE_WORK" "$SOURCE_SMOKE_PACKAGE_NAME"
+          python3 scripts/release_package_evidence.py \
+            --receipt "$SOURCE_SMOKE_WORK/release-build-receipt.json" \
+            --package-dir "$SOURCE_SMOKE_PACKAGE_DIR" --archive "$SOURCE_SMOKE_ARCHIVE" \
+            --source-sha "$PERL_LSP_SMOKE_SUBJECT_SHA" --version "$SOURCE_SMOKE_VERSION" \
+            --target "$SOURCE_SMOKE_TARGET" --output "$SOURCE_SMOKE_WORK/release-package-evidence.json"
+
+      - name: Package one manual VSIX and measure its inventory
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          node - <<'JS'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { spawnSync } = require('node:child_process');
+          const env = process.env;
+          const extension = path.join(env.GITHUB_WORKSPACE, 'vscode-extension');
+          const local = require(path.join(extension, 'scripts/run-local-vsix-smoke.js'));
+          const inventory = require(path.join(extension, 'scripts/check-vsix-inventory-transition.js'));
+          const packageEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('PERL_LSP_')));
+          Object.assign(packageEnv, {
+            PERL_LSP_CURRENT_SOURCE_SMOKE: '1', PERL_LSP_CURRENT_SOURCE_DAP_STAGED: '1',
+            PERL_LSP_PACKAGE_BASE_SHA: env.SOURCE_SMOKE_BASE_SHA,
+            PERL_LSP_CURRENT_SOURCE_SHA: env.PERL_LSP_SMOKE_SUBJECT_SHA,
+            PERL_LSP_SMOKE_RECEIPTS_DIR: path.join(env.SOURCE_SMOKE_WORK, 'receipts'),
+          });
+          if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('Wrong packaging host');
+          if (fs.existsSync(env.SOURCE_SMOKE_VSIX)) throw new Error('Refusing to overwrite retained VSIX');
+          const restore = local.stageServerForPackage(
+            path.join(env.SOURCE_SMOKE_PACKAGE_DIR, 'perllsp'), extension,
+            path.join(env.SOURCE_SMOKE_PACKAGE_DIR, 'perl-dap'),
+          );
+          (async () => {
+            try {
+              const packed = spawnSync('npm', ['exec', '--offline', '--no', '--', 'vsce', 'package',
+                '--target', 'linux-x64', '--out', env.SOURCE_SMOKE_VSIX],
+                { cwd: extension, env: packageEnv, stdio: 'inherit' });
+              if (packed.error || packed.status !== 0) throw packed.error || new Error(`vsce exit ${packed.status}`);
+              const args = local.inventoryTransitionArgs(packageEnv, env.SOURCE_SMOKE_VSIX);
+              args.push('--receipt', path.join(env.SOURCE_SMOKE_WORK, 'receipts/vsix_inventory_transition.json'));
+              const checked = spawnSync(process.execPath, args, { cwd: extension, env: packageEnv, encoding: 'utf8' });
+              const policy = local.interpretTransitionResult(checked, env.PERL_LSP_SMOKE_SUBJECT_SHA);
+              if (!local.shouldRunBehavioralSmoke({ package_creation: { status: 'pass' }, package_inventory: policy })) {
+                throw new Error('Existing inventory policy did not admit installed behavior');
+              }
+              const measured = await inventory.collectArchiveInventory(env.SOURCE_SMOKE_VSIX);
+              if (policy.transition?.measured_package?.archive_sha256 !== measured.archive_sha256) {
+                throw new Error('VSIX changed after inventory policy observation');
+              }
+              fs.writeFileSync(path.join(env.SOURCE_SMOKE_WORK, 'semantic-inventory.json'),
+                inventory.canonicalJson(measured.inventory), { flag: 'wx' });
+              fs.writeFileSync(path.join(env.SOURCE_SMOKE_WORK, 'semantic-inventory.sha256'),
+                `${inventory.semanticInventorySha256(measured.inventory)}\n`, { flag: 'wx' });
+              fs.writeFileSync(path.join(env.SOURCE_SMOKE_WORK, 'vsix.sha256'), `${measured.archive_sha256}\n`, { flag: 'wx' });
+              // A behavior-safe size failure permits observation, never a green terminal result.
+              fs.writeFileSync(path.join(env.SOURCE_SMOKE_WORK, 'inventory-transition.exit-code'),
+                `${checked.status}\n`, { flag: 'wx' });
+            } finally {
+              restore();
+            }
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+          JS
+          test -z "$(git status --porcelain)"
+
+      - name: Prepare canonical manual v1 payload
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: .
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare_vsix_prebuilt_payload.py \
+            --receipt "$SOURCE_SMOKE_WORK/release-build-receipt.json" \
+            --package-evidence "$SOURCE_SMOKE_WORK/release-package-evidence.json" \
+            --archive "$SOURCE_SMOKE_ARCHIVE" --topology "$SOURCE_SMOKE_TOPOLOGY" --projection "$SOURCE_SMOKE_PROJECTION" \
+            --output "$SOURCE_SMOKE_PAYLOAD" --source-sha "$PERL_LSP_SMOKE_SUBJECT_SHA" \
+            --target "$SOURCE_SMOKE_TARGET" --candidate-id "$SOURCE_SMOKE_CANDIDATE_ID" \
+            --release-version "$SOURCE_SMOKE_VERSION" \
+            --inventory-sha256 "$(cat "$SOURCE_SMOKE_WORK/semantic-inventory.sha256")" \
+            --extension-id "$SOURCE_SMOKE_EXTENSION_ID"
+
+      - name: Run manual candidate formatting pair under Xvfb
+        id: manual_smoke
+        if: github.event_name == 'workflow_dispatch'
+        shell: xvfb-run -a bash --noprofile --norc -e -o pipefail {0}
+        run: |
+          node - <<'JS'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const crypto = require('node:crypto');
+          const { spawnSync } = require('node:child_process');
+          const env = process.env;
+          const extension = path.join(env.GITHUB_WORKSPACE, 'vscode-extension');
+          const local = require(path.join(extension, 'scripts/run-local-vsix-smoke.js'));
+          const packaging = require(path.join(extension, 'scripts/package-vsix.js'));
+          const digest = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+          const vsixSha = fs.readFileSync(path.join(env.SOURCE_SMOKE_WORK, 'vsix.sha256'), 'utf8').trim();
+          if (digest(env.SOURCE_SMOKE_VSIX) !== vsixSha) throw new Error('Retained VSIX changed');
+          const inventorySha = fs.readFileSync(path.join(env.SOURCE_SMOKE_WORK, 'semantic-inventory.sha256'), 'utf8').trim();
+          const manifestPath = path.join(env.SOURCE_SMOKE_PAYLOAD, 'vsix-candidate-payload.json');
+          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          const projection = JSON.parse(fs.readFileSync(env.SOURCE_SMOKE_PROJECTION, 'utf8'));
+          packaging.validateProjectionManifest(manifest, projection, 'linux-x64');
+          const serverSha = digest(path.join(env.SOURCE_SMOKE_PAYLOAD, 'bin/linux-x64/perllsp'));
+          const dapSha = digest(path.join(env.SOURCE_SMOKE_PAYLOAD, 'bin/linux-x64/perl-dap'));
+          const cleanEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('PERL_LSP_')));
+          const checker = path.join(extension, 'scripts/check-vsix-prebuilt-payload.js');
+          for (const args of [
+            ['--member', 'bin/linux-x64/perllsp', '--sha256', serverSha],
+            ['--member', 'bin/linux-x64/perl-dap', '--sha256', dapSha],
+            ['--inventory-sha256', inventorySha],
+          ]) {
+            const checked = spawnSync(process.execPath, [checker, '--vsix', env.SOURCE_SMOKE_VSIX,
+              '--vsix-sha256', vsixSha, ...args], { cwd: extension, env: cleanEnv, stdio: 'inherit' });
+            if (checked.error || checked.status !== 0) throw checked.error || new Error(`VSIX check exit ${checked.status}`);
+          }
+          const envelope = local.constructCandidateArtifactManifest({
+            PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST: '1',
+            PERL_LSP_CURRENT_SOURCE_SHA: env.PERL_LSP_SMOKE_SUBJECT_SHA,
+            PERL_LSP_CANDIDATE_ID: env.SOURCE_SMOKE_CANDIDATE_ID,
+            PERL_LSP_ARTIFACT_SET_ID: env.SOURCE_SMOKE_ARTIFACT_SET_ID,
+          }, env.PERL_LSP_SMOKE_SUBJECT_SHA, 'linux', vsixSha, serverSha);
+          if (!envelope) throw new Error('Missing candidate artifact identity');
+          fs.writeFileSync(path.join(env.SOURCE_SMOKE_WORK, 'candidate-artifact-envelope.json'), `${envelope}\n`, { flag: 'wx' });
+          const launchEnv = {
+            ...cleanEnv,
+            PERL_LSP_CURRENT_SOURCE_SHA: env.PERL_LSP_SMOKE_SUBJECT_SHA,
+            PERL_LSP_SERVER_SOURCE_SHA: env.PERL_LSP_SMOKE_SUBJECT_SHA,
+            PERL_LSP_CANDIDATE_ID: env.SOURCE_SMOKE_CANDIDATE_ID,
+            PERL_LSP_ARTIFACT_SET_ID: env.SOURCE_SMOKE_ARTIFACT_SET_ID,
+            PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST: envelope,
+            PERL_LSP_CANDIDATE_PAYLOAD_MANIFEST: manifestPath,
+            PERL_LSP_VSIX_PROJECTION_INPUT: env.SOURCE_SMOKE_PROJECTION,
+            PERL_LSP_PUBLISHED_EXTENSION_SOURCE: 'vsix',
+            PERL_LSP_PUBLISHED_VSIX_PATH: env.SOURCE_SMOKE_VSIX,
+            PERL_LSP_PUBLISHED_EXTENSION_ID: env.SOURCE_SMOKE_EXTENSION_ID,
+            PERL_LSP_VSIX_SHA256: vsixSha,
+            PERL_LSP_PACKAGED_BUNDLE_SMOKE: '1',
+            PERL_LSP_PACKAGED_DAP_BREAKPOINT: '1',
+            PERL_LSP_DAP_SHA256: dapSha,
+            PERL_LSP_DAP_VSIX_MEMBER: 'extension/bin/linux-x64/perl-dap',
+            PERL_LSP_E2E: '1', PERL_LSP_DIAGNOSTIC_MODE: 'normal',
+            PERL_LSP_VSCODE_VERSION: env.SOURCE_SMOKE_VSCODE_VERSION,
+            PERL_LSP_VSCODE_CACHE_PATH: env.SOURCE_SMOKE_VSCODE_CACHE,
+            PERL_LSP_SMOKE_SOURCE_LABEL: 'hosted-linux-manual-v1',
+            PERL_LSP_SMOKE_RECEIPTS_DIR: path.join(env.SOURCE_SMOKE_WORK, 'receipts/formatting-pair'),
+          };
+          // No topology-v4 selector or caller profiles: the existing runner owns
+          // two fresh workspaces/profiles and distinct default/disabled receipts.
+          for (const leg of ['default', 'disabled']) {
+            if (digest(env.SOURCE_SMOKE_VSIX) !== vsixSha) throw new Error('VSIX changed between legs');
+            const run = local.runPublishedSmoke({ ...launchEnv, PERL_LSP_PACKAGED_FORMATTING_LEG: leg });
+            if (run.result.error || run.result.status !== 0) throw run.result.error || new Error(`${leg}: ${run.phase} exit ${run.result.status}`);
+          }
+          if (digest(env.SOURCE_SMOKE_VSIX) !== vsixSha) throw new Error('VSIX changed after installed pair');
+          const inventoryExit = fs.readFileSync(path.join(env.SOURCE_SMOKE_WORK, 'inventory-transition.exit-code'), 'utf8').trim();
+          if (!['0', '1'].includes(inventoryExit)) throw new Error('Missing terminal inventory disposition');
+          process.exitCode = Number(inventoryExit);
+          JS
+
       - name: Run installed first-hour byte leaf under Xvfb
         # #16987: separate source-SHA leaf; candidate-manifest smoke above remains authoritative for its own claim.
         if: ${{ always() && matrix.vscode_version == 'stable' && steps.build.outcome == 'success' }}
         env:
           PERL_LSP_E2E: '1'
           PERL_LSP_DIAGNOSTIC_MODE: normal
-          PERL_LSP_FIRST_HOUR_SERVER_PATH: ${{ runner.temp }}/perl-lsp-current-source-target/release/perllsp
-          PERL_LSP_DAP_PATH: ${{ runner.temp }}/perl-lsp-current-source-target/release/perl-dap
+          PERL_LSP_FIRST_HOUR_SERVER_PATH: ${{ steps.build.outputs.server_path }}
+          PERL_LSP_DAP_PATH: ${{ steps.build.outputs.dap_path }}
           PERL_LSP_PACKAGE_BASE_MODE: ${{ github.event_name == 'pull_request' && 'pull_request' || 'accepted' }}
           PERL_LSP_PACKAGE_PR_BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
           PERL_LSP_PACKAGE_BASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.accepted_base_sha || '' }}
@@ -165,7 +502,7 @@ jobs:
           PERL_LSP_SMOKE_RUN_ATTEMPT: ${{ github.run_attempt }}
           PERL_LSP_SMOKE_JOB_STATUS: ${{ job.status }}
           PERL_LSP_SMOKE_BUILD_OUTCOME: ${{ steps.build.outcome }}
-          PERL_LSP_SMOKE_TEST_OUTCOME: ${{ steps.smoke.outcome }}
+          PERL_LSP_SMOKE_TEST_OUTCOME: ${{ github.event_name == 'workflow_dispatch' && steps.manual_smoke.outcome || steps.smoke.outcome }}
         run: |
           python3 - <<'PY'
           import json
@@ -242,6 +579,7 @@ jobs:
               'latest_head_relationship': 'not_evaluated_here',
               'merge_verdict_authority': '#2911',
               'limitations': [
+                  'Manual v1 dispatch observes a bounded packaged formatting/LSP/DAP pair; it is not the complete installed cohort or protected qualification.',
                   'A queued run that never starts cannot emit an in-job receipt.',
                   'Queued-head supersession requires the observed multi-push receipt owned by #6887.',
                   'This exact-subject result does not authorize merge after the pull-request head moves.',

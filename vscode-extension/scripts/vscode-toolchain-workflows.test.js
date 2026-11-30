@@ -3,8 +3,11 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
+const vm = require('node:vm');
 const { test } = require('node:test');
-const { constructCandidateArtifactManifest } = require('./run-local-vsix-smoke.js');
+const localSmoke = require('./run-local-vsix-smoke.js');
+const { constructCandidateArtifactManifest } = localSmoke;
 
 const extensionRoot = path.resolve(__dirname, '..');
 const repositoryRoot = path.resolve(extensionRoot, '..');
@@ -21,6 +24,253 @@ const extensionWorkflows = [
 function readWorkflow(name) {
   return fs.readFileSync(path.join(repositoryRoot, '.github', 'workflows', name), 'utf8');
 }
+
+function currentSourceStep(name) {
+  const workflow = readWorkflow('vscode-current-source-linux-smoke.yml');
+  const start = workflow.indexOf(`      - name: ${name}\n`);
+  assert.notEqual(start, -1, `Missing workflow step: ${name}`);
+  const end = workflow.indexOf('\n      - name:', start + 1);
+  return workflow.slice(start, end === -1 ? workflow.length : end);
+}
+
+function manualNodeSource(name) {
+  const step = currentSourceStep(name);
+  const match = step.match(/          node - <<'JS'\n([\s\S]*?)\n          JS(?:\n|$)/);
+  assert.ok(match, `${name} must execute its checked inline Node body`);
+  return match[1].split('\n').map((line) => line.slice(10)).join('\n');
+}
+
+// Execute the actual workflow glue. Native builds, vsce, canonical validators
+// and editor launches are explicit boundaries; no shell or host runs here.
+async function executeManualNode(name, options = {}) {
+  const root = '/owned/source';
+  const work = `${root}/target/receipts/vscode-smoke/manual-v1-42-1`;
+  const sourceSha = 'a'.repeat(40);
+  const env = {
+    GITHUB_WORKSPACE: root,
+    PERL_LSP_SMOKE_SUBJECT_SHA: sourceSha,
+    SOURCE_SMOKE_WORK: work,
+    SOURCE_SMOKE_VERSION: '0.17.0',
+    SOURCE_SMOKE_TARGET: 'x86_64-unknown-linux-gnu',
+    SOURCE_SMOKE_EXTENSION_ID: 'EffortlessMetrics.perl-lsp-rs',
+    SOURCE_SMOKE_CANDIDATE_ID: `current-source-${sourceSha}`,
+    SOURCE_SMOKE_ARTIFACT_SET_ID: 'current-source-linux-stable-42-1',
+    SOURCE_SMOKE_BASE_SHA: 'b'.repeat(40),
+    SOURCE_SMOKE_PACKAGE_DIR: `${work}/perllsp-0.17.0-x86_64-unknown-linux-gnu`,
+    SOURCE_SMOKE_VSIX: `${work}/candidate-linux-x64.vsix`,
+    SOURCE_SMOKE_PAYLOAD: `${work}/prebuilt-v1`,
+    SOURCE_SMOKE_PROJECTION: `${work}/vsix-projection-input.json`,
+    SOURCE_SMOKE_VSCODE_VERSION: '1.148.0',
+    SOURCE_SMOKE_VSCODE_CACHE: '/owned/editor-cache',
+    PERL_LSP_RELEASE_TOPOLOGY: '/ambient/mapped-v2.json',
+    PERL_LSP_FIRST_HOUR_SERVER_PATH: '/ambient/server',
+    PERL_LSP_SMOKE_USER_DATA_DIR: '/ambient/profile',
+    PERL_LSP_TEST_EXPLORER_SMOKE: '1',
+  };
+  const sha = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
+  const vsixBytes = Buffer.from('one retained VSIX');
+  const vsixSha = sha(vsixBytes);
+  const inventorySha = 'c'.repeat(64);
+  const files = new Map([
+    [`${work}/vsix.sha256`, Buffer.from(`${vsixSha}\n`)],
+    [`${work}/semantic-inventory.sha256`, Buffer.from(`${inventorySha}\n`)],
+    [`${work}/inventory-transition.exit-code`, Buffer.from(`${options.inventoryExit ?? 0}\n`)],
+    [`${env.SOURCE_SMOKE_PAYLOAD}/vsix-candidate-payload.json`, Buffer.from('{}')],
+    [env.SOURCE_SMOKE_PROJECTION, Buffer.from('{}')],
+    [`${env.SOURCE_SMOKE_PAYLOAD}/bin/linux-x64/perllsp`, Buffer.from('server')],
+    [`${env.SOURCE_SMOKE_PAYLOAD}/bin/linux-x64/perl-dap`, Buffer.from('dap')],
+  ]);
+  const packagingStep = name === 'Package one manual VSIX and measure its inventory';
+  if (!packagingStep) files.set(env.SOURCE_SMOKE_VSIX, vsixBytes);
+  else {
+    files.delete(`${work}/vsix.sha256`);
+    files.delete(`${work}/semantic-inventory.sha256`);
+    files.delete(`${work}/inventory-transition.exit-code`);
+  }
+  const calls = { package: [], transition: [], checks: [], legs: [], restored: 0, measured: 0 };
+  const report = {
+    schema_version: 'vsix_inventory_transition.v1', receipt_kind: 'vsix_inventory_transition',
+    candidate_sha: sourceSha, platform: 'linux', architecture: 'x64',
+    state: options.policy === 'instrument' ? 'not_proven' : options.policy ? 'transition_required' : 'no_change',
+    passed: !options.policy, package_policy_class: options.policy === 'instrument' ? 'not_proven' : options.policy || 'pass',
+    behavior_safe: !['structural', 'instrument'].includes(options.policy),
+    policy_violations: options.policy ? ['fixture policy failure'] : [], declaration_violations: [],
+    measured_package: { archive_sha256: vsixSha },
+  };
+  const memoryFs = {
+    existsSync: (file) => files.has(file),
+    readFileSync(file, encoding) {
+      assert.ok(files.has(file), `Missing fixture file: ${file}`);
+      return encoding ? files.get(file).toString(encoding) : files.get(file);
+    },
+    writeFileSync(file, value, writeOptions) {
+      if (writeOptions?.flag === 'wx') assert.equal(files.has(file), false, `Refused overwrite: ${file}`);
+      files.set(file, Buffer.from(value));
+    },
+  };
+  const local = {
+    inventoryTransitionArgs: localSmoke.inventoryTransitionArgs,
+    interpretTransitionResult: localSmoke.interpretTransitionResult,
+    shouldRunBehavioralSmoke: localSmoke.shouldRunBehavioralSmoke,
+    constructCandidateArtifactManifest,
+    stageServerForPackage(server, extension, dap) {
+      assert.equal(server, `${env.SOURCE_SMOKE_PACKAGE_DIR}/perllsp`);
+      assert.equal(dap, `${env.SOURCE_SMOKE_PACKAGE_DIR}/perl-dap`);
+      assert.equal(extension, `${root}/vscode-extension`);
+      return () => { calls.restored += 1; };
+    },
+    runPublishedSmoke(legEnv) {
+      calls.legs.push(legEnv);
+      if (options.changeBetweenLegs) files.set(env.SOURCE_SMOKE_VSIX, Buffer.from('changed VSIX'));
+      return { phase: 'run', result: { status: options.legFailure ? 1 : 0 } };
+    },
+  };
+  const spawnSync = (command, args, spawnOptions) => {
+    if (command === 'npm') {
+      calls.package.push({ args, env: spawnOptions.env });
+      files.set(env.SOURCE_SMOKE_VSIX, vsixBytes);
+      return { status: options.packageFailure ? 1 : 0 };
+    }
+    if (args[0].endsWith('check-vsix-inventory-transition.js')) {
+      calls.transition.push({ args, env: spawnOptions.env });
+      return { status: options.policy === 'instrument' ? 2 : options.policy ? 1 : 0, stdout: JSON.stringify(report) };
+    }
+    calls.checks.push(args);
+    return { status: options.memberFailure ? 1 : 0 };
+  };
+  const fakeProcess = { env, platform: 'linux', arch: 'x64', execPath: process.execPath, exitCode: 0, stdout: { write() {} } };
+  const errors = [];
+  const context = {
+    process: fakeProcess, Buffer, console: { error: (error) => errors.push(String(error)) },
+    require(name) {
+      if (name === 'node:fs') return memoryFs;
+      if (name === 'node:path') return path;
+      if (name === 'node:crypto') return crypto;
+      if (name === 'node:child_process') return { spawnSync };
+      if (name.endsWith('/run-local-vsix-smoke.js')) return local;
+      if (name.endsWith('/package-vsix.js')) return { validateProjectionManifest() {} };
+      if (name.endsWith('/check-vsix-inventory-transition.js')) return {
+        async collectArchiveInventory() {
+          calls.measured += 1;
+          return { archive_sha256: options.changedAfterPolicy ? 'd'.repeat(64) : vsixSha, inventory: { observed: true } };
+        },
+        canonicalJson: (value) => JSON.stringify(value), semanticInventorySha256: () => inventorySha,
+      };
+      throw new Error(`Unexpected workflow dependency: ${name}`);
+    },
+  };
+  try {
+    await vm.runInNewContext(manualNodeSource(name), context, { timeout: 1000 });
+  } catch (error) {
+    errors.push(String(error));
+    fakeProcess.exitCode = 1;
+  }
+  return { env, work, files, calls, errors, exitCode: fakeProcess.exitCode, vsixSha };
+}
+
+void test('manual Linux diagnostic preserves PR routing and uses genuine release inputs', () => {
+  const source = readWorkflow('vscode-current-source-linux-smoke.yml');
+  assert.match(source, /name: \$\{\{ github\.event_name == 'workflow_dispatch' && 'Manual Linux candidate pair \(stable\)' \|\| format\('Current-source Linux smoke \(\{0\}\)', matrix\.vscode_version\) \}\}/);
+  assert.match(source, /fromJSON\(github\.event_name == 'workflow_dispatch' && '\["stable"\]' \|\| '\["1\.125\.0", "stable"\]'\)/);
+  assert.match(currentSourceStep('Run exact current-source smoke under Xvfb'), /if: github\.event_name != 'workflow_dispatch'/);
+  const prepare = currentSourceStep('Prepare manual release build identity');
+  assert.match(prepare, /if: github\.event_name == 'workflow_dispatch'/);
+  assert.match(prepare, /generate_release_topology\.py[\s\S]*--schema-version 1/);
+  assert.match(prepare, /release_build_identity\.py prepare/);
+  assert.doesNotMatch(prepare, /--github-env/);
+  const build = currentSourceStep('Build current Rust server');
+  assert.match(build, /release_build_identity\.py build/);
+  assert.match(build, /CARGO_TARGET_DIR="\$GITHUB_WORKSPACE\/target"/);
+  assert.match(build, /cargo build -p perllsp --bin perllsp -p perl-dap --bin perl-dap --release --locked/);
+  assert.match(currentSourceStep('Prepare manual release-shaped archive'), /release_package_evidence\.py/);
+  const payload = currentSourceStep('Prepare canonical manual v1 payload');
+  assert.match(payload, /prepare_vsix_prebuilt_payload\.py/);
+  assert.match(payload, /--inventory-sha256 "\$\(cat "\$SOURCE_SMOKE_WORK\/semantic-inventory.sha256"\)"/);
+  assert.doesNotMatch(source, /continue-on-error: true|--update-baseline|git push/);
+});
+
+void test('manual Linux host resolves a concrete official version before native work', () => {
+  const source = readWorkflow('vscode-current-source-linux-smoke.yml');
+  const host = currentSourceStep('Resolve official manual editor host');
+  assert.match(host, /https:\/\/update\.code\.visualstudio\.com\/api\/update\/linux-x64\/stable\/latest/);
+  assert.match(host, /downloadAndUnzipVSCode\(/);
+  assert.match(host, /version: metadata\.name/);
+  assert.match(host, /product\.commit !== metadata\.version/);
+  assert.ok(source.indexOf('- name: Resolve official manual editor host') < source.indexOf('- name: Build current Rust server'));
+});
+
+void test('manual packaging retains one measured VSIX and the real accepted-base decision', async () => {
+  const result = await executeManualNode('Package one manual VSIX and measure its inventory');
+  assert.equal(result.exitCode, 0, result.errors.join('\n'));
+  assert.equal(result.calls.package.length, 1);
+  assert.equal(result.calls.measured, 1);
+  assert.equal(result.calls.restored, 1);
+  assert.equal(result.calls.package[0].args.at(-1), result.env.SOURCE_SMOKE_VSIX);
+  assert.ok(result.calls.transition[0].args.includes(result.env.SOURCE_SMOKE_BASE_SHA));
+  assert.equal(result.files.get(`${result.work}/vsix.sha256`).toString().trim(), result.vsixSha);
+  assert.equal(result.files.get(`${result.work}/inventory-transition.exit-code`).toString().trim(), '0');
+  assert.equal(result.calls.package[0].env.PERL_LSP_RELEASE_TOPOLOGY, undefined);
+});
+
+void test('manual behavior-safe inventory failure remains terminally nonzero after both legs', async () => {
+  const packed = await executeManualNode('Package one manual VSIX and measure its inventory', { policy: 'size_only' });
+  assert.equal(packed.exitCode, 0, packed.errors.join('\n'));
+  assert.equal(packed.files.get(`${packed.work}/inventory-transition.exit-code`).toString().trim(), '1');
+  const installed = await executeManualNode('Run manual candidate formatting pair under Xvfb', { inventoryExit: 1 });
+  assert.equal(installed.calls.legs.length, 2, installed.errors.join('\n'));
+  assert.equal(installed.exitCode, 1);
+});
+
+for (const policy of ['structural', 'instrument']) {
+  void test(`manual ${policy} inventory result blocks artifact consumption`, async () => {
+    const result = await executeManualNode('Package one manual VSIX and measure its inventory', { policy });
+    assert.notEqual(result.exitCode, 0);
+    assert.equal(result.calls.measured, 0);
+    assert.equal(result.calls.restored, 1);
+    assert.equal(result.files.has(`${result.work}/inventory-transition.exit-code`), false);
+  });
+}
+
+void test('manual inventory rejects a VSIX changed after the policy observation', async () => {
+  const result = await executeManualNode('Package one manual VSIX and measure its inventory', { changedAfterPolicy: true });
+  assert.notEqual(result.exitCode, 0);
+  assert.equal(result.calls.restored, 1);
+  assert.equal(result.files.has(`${result.work}/vsix.sha256`), false);
+});
+
+void test('manual pair supplies v1 sidecars and one VSIX to two fresh existing runner legs', async () => {
+  const result = await executeManualNode('Run manual candidate formatting pair under Xvfb');
+  assert.equal(result.exitCode, 0, result.errors.join('\n'));
+  assert.equal(result.calls.checks.length, 3);
+  assert.deepEqual(result.calls.legs.map((env) => env.PERL_LSP_PACKAGED_FORMATTING_LEG), ['default', 'disabled']);
+  for (const env of result.calls.legs) {
+    assert.equal(env.PERL_LSP_PUBLISHED_VSIX_PATH, result.env.SOURCE_SMOKE_VSIX);
+    assert.equal(env.PERL_LSP_CURRENT_SOURCE_SHA, result.env.PERL_LSP_SMOKE_SUBJECT_SHA);
+    assert.equal(env.PERL_LSP_CANDIDATE_PAYLOAD_MANIFEST, `${result.env.SOURCE_SMOKE_PAYLOAD}/vsix-candidate-payload.json`);
+    assert.equal(env.PERL_LSP_VSIX_PROJECTION_INPUT, result.env.SOURCE_SMOKE_PROJECTION);
+    assert.equal(env.PERL_LSP_PACKAGED_DAP_BREAKPOINT, '1');
+    assert.equal(env.PERL_LSP_VSCODE_VERSION, '1.148.0');
+    for (const forbidden of ['PERL_LSP_RELEASE_TOPOLOGY', 'PERL_LSP_FIRST_HOUR_SERVER_PATH', 'PERL_LSP_SMOKE_USER_DATA_DIR', 'PERL_LSP_TEST_EXPLORER_SMOKE']) {
+      assert.equal(env[forbidden], undefined, forbidden);
+    }
+    const envelope = JSON.parse(env.PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST);
+    assert.equal(envelope.frozen_product_sha, result.env.PERL_LSP_SMOKE_SUBJECT_SHA);
+    assert.equal(envelope.vsix_sha256, result.vsixSha);
+  }
+});
+
+void test('manual member failure prevents either installed leg', async () => {
+  const result = await executeManualNode('Run manual candidate formatting pair under Xvfb', { memberFailure: true });
+  assert.notEqual(result.exitCode, 0);
+  assert.equal(result.calls.checks.length, 1, 'The actual member checker must be reached before rejection');
+  assert.equal(result.calls.legs.length, 0);
+});
+
+void test('manual pair refuses a VSIX changed between legs', async () => {
+  const result = await executeManualNode('Run manual candidate formatting pair under Xvfb', { changeBetweenLegs: true });
+  assert.notEqual(result.exitCode, 0);
+  assert.equal(result.calls.legs.length, 1);
+});
 
 void test('extension workflows use the repository-owned setup action', () => {
   for (const name of extensionWorkflows) {
@@ -94,8 +344,11 @@ void test('Linux first-hour byte leaf uses one standalone stable leg and retains
   const step = source.slice(start, end);
   assert.match(step, /matrix\.vscode_version == 'stable'/);
   assert.match(step, /steps\.build\.outcome == 'success'/);
-  assert.match(step, /PERL_LSP_FIRST_HOUR_SERVER_PATH:.*\/release\/perllsp/);
-  assert.match(step, /PERL_LSP_DAP_PATH:.*\/release\/perl-dap/);
+  assert.match(step, /PERL_LSP_FIRST_HOUR_SERVER_PATH: \$\{\{ steps\.build\.outputs\.server_path \}\}/);
+  assert.match(step, /PERL_LSP_DAP_PATH: \$\{\{ steps\.build\.outputs\.dap_path \}\}/);
+  const build = currentSourceStep('Build current Rust server');
+  assert.match(build, /server_path=\$CARGO_TARGET_DIR\/release\/perllsp/);
+  assert.match(build, /dap_path=\$CARGO_TARGET_DIR\/release\/perl-dap/);
   assert.match(step, /PERL_LSP_SERVER_SOURCE_SHA: \$\{\{ env\.PERL_LSP_SMOKE_SUBJECT_SHA \}\}/);
   assert.match(
     step,
