@@ -374,14 +374,15 @@ mod tests {
             "first_named must return an Identifier",
         );
         let pragma_map: &[(std::ops::Range<usize>, PragmaState)] = &[];
-        let context = AnalysisContext::new(&ast, code, pragma_map);
+        let scope = Scope::new();
+        let context = AnalysisContext::new(&ast, code, pragma_map, &scope);
         let pragma_state = PragmaState::default();
         let mut issues = Vec::new();
         handle_identifier(
             &analyzer,
             node,
             name,
-            &Scope::new(),
+            &scope,
             &mut issues,
             &context,
             &ancestors,

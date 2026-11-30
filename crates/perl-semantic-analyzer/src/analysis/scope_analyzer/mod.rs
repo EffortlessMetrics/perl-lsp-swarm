@@ -439,7 +439,7 @@ impl Scope {
     }
 
     /// Record a compile-time sub declaration in the existing `&` binding slot.
-    /// Package subs survive lexical blocks; `my`/`state` subs do not.
+    /// Package subs survive lexical blocks; lexical subs and `our` aliases do not.
     fn declare_subroutine(&self, name: &str, offset: usize, lexical: bool) {
         let mut declaration_scope = self;
         if !lexical {
@@ -464,7 +464,9 @@ impl Scope {
                 .as_ref()
                 .and_then(|bindings| bindings.get(name))
                 .is_some_and(|bindings| {
-                    bindings.iter().any(|binding| binding.declaration_offset < offset)
+                    // Lexical aliases record the declaration's exclusive end;
+                    // an immediately adjacent call is already after that declaration.
+                    bindings.iter().any(|binding| binding.declaration_offset <= offset)
                 })
             {
                 return true;
@@ -689,13 +691,18 @@ pub(super) struct AnalysisContext<'a> {
 }
 
 impl<'a> AnalysisContext<'a> {
-    fn new(ast: &Node, code: &'a str, pragma_map: &'a [(Range<usize>, PragmaState)]) -> Self {
+    fn new(
+        ast: &Node,
+        code: &'a str,
+        pragma_map: &'a [(Range<usize>, PragmaState)],
+        root_scope: &Scope,
+    ) -> Self {
         Self {
             code,
             pragma_map,
             pragma_cursor: RefCell::new(PragmaQueryCursor::new()),
             imported_barewords: collect_imported_barewords(ast),
-            defined_subs: collect_defined_subs(ast),
+            defined_subs: collect_defined_subs(ast, root_scope),
             defined_packages: collect_defined_packages(ast),
             has_declared_version: has_declared_perl_version(ast),
             line_starts: RefCell::new(None),
@@ -926,7 +933,7 @@ impl ScopeAnalyzer {
         // Use a vector as a stack for ancestors to avoid O(N) HashMap allocation
         let mut ancestors: Vec<&Node> = Vec::new();
 
-        let context = AnalysisContext::new(ast, code, pragma_map);
+        let context = AnalysisContext::new(ast, code, pragma_map, &root_scope);
 
         self.analyze_node(ast, &root_scope, &mut ancestors, &mut issues, &context);
 
@@ -1231,15 +1238,6 @@ impl ScopeAnalyzer {
             }
 
             NodeKind::Subroutine { name, declarator, signature, body, .. } => {
-                if let Some(name) = name {
-                    let lexical = matches!(declarator.as_deref(), Some("my" | "state"));
-                    let binding_name = if lexical {
-                        name.clone()
-                    } else {
-                        self.qualified_subroutine_name(name, context)
-                    };
-                    scope.declare_subroutine(&binding_name, node.location.start, lexical);
-                }
                 scope_constructs::handle_subroutine(
                     self,
                     node,
@@ -1250,6 +1248,14 @@ impl ScopeAnalyzer {
                     issues,
                     context,
                 );
+                // Package declarations are collected in source order before this
+                // runtime-order walk. Lexical names and `our` aliases become visible
+                // only after the declaration, including its body, has completed.
+                if let Some(name) = name
+                    && matches!(declarator.as_deref(), Some("my" | "state" | "our"))
+                {
+                    scope.declare_subroutine(name, node.location.end, true);
+                }
             }
 
             // Perl 5.38+ `use feature 'class'` method declarations.
@@ -2252,7 +2258,7 @@ fn collect_imported_barewords(ast: &Node) -> HashSet<String> {
 /// Used to suppress the feature-gate diagnostic when a user has defined their
 /// own sub with the same name as a feature-gated keyword (e.g. `sub say { ... }`),
 /// in which case `say(...)` is a call to the user sub, not the builtin.
-fn collect_defined_subs(ast: &Node) -> HashSet<String> {
+fn collect_defined_subs(ast: &Node, root_scope: &Scope) -> HashSet<String> {
     // Store each sub as a **package-qualified** name (`main::foo`, `Foo::bar`) so
     // an unqualified call in package P is only suppressed by P's own `sub`, not by
     // a same-named sub in a different package of the same file (review #4892): e.g.
@@ -2272,40 +2278,76 @@ fn collect_defined_subs(ast: &Node) -> HashSet<String> {
             stmt
         }
     }
-    fn visit(node: &Node, current_pkg: &str, subs: &mut HashSet<String>) {
+    fn visit(
+        node: &Node,
+        current_pkg: &str,
+        subs: &mut HashSet<String>,
+        lexical_scope: &Rc<Scope>,
+        root_scope: &Scope,
+    ) {
         match &node.kind {
             // A statement list threads the active package across siblings: a
             // statement-form `package Foo;` rebinds it for everything that follows,
             // matching Perl's file-scoped package semantics.
             NodeKind::Program { statements } | NodeKind::Block { statements } => {
+                let local_scope = if matches!(&node.kind, NodeKind::Block { .. }) {
+                    Rc::new(Scope::with_parent(lexical_scope.clone()))
+                } else {
+                    lexical_scope.clone()
+                };
                 let mut pkg = current_pkg.to_string();
                 for stmt in statements {
                     if let NodeKind::Package { name, block: None, .. } = &inner(stmt).kind {
                         pkg = name.clone();
                     }
-                    visit(stmt, &pkg, subs);
+                    visit(stmt, &pkg, subs, &local_scope, root_scope);
                 }
             }
             // Block-form `package Foo { ... }` scopes the package to its block only.
             NodeKind::Package { name, block: Some(block), .. } => {
-                visit(block, name, subs);
+                visit(block, name, subs, lexical_scope, root_scope);
             }
-            NodeKind::Subroutine { name: Some(name), .. } => {
-                subs.insert(qualify(current_pkg, name));
+            NodeKind::Subroutine { name: Some(name), declarator, .. } => {
+                let qualified_name = qualify(current_pkg, name);
+                // Preserve the existing inventory for feature/qualified-call checks.
+                // Bareword visibility instead uses the scoped bindings below.
+                subs.insert(qualified_name.clone());
+
+                let lexical = matches!(declarator.as_deref(), Some("my" | "state"));
+                let our_alias = declarator.as_deref() == Some("our");
+                // A plain definition can complete an earlier lexical declaration;
+                // it must not also create a package sub that escapes that scope.
+                let defines_lexical =
+                    !name.contains("::") && lexical_scope.has_variable_parts("&", name);
+                if !lexical && (our_alias || !defines_lexical) {
+                    let package_name = if qualified_name.starts_with("::") {
+                        format!("main{qualified_name}")
+                    } else {
+                        qualified_name
+                    };
+                    root_scope.declare_subroutine(&package_name, node.location.start, false);
+                }
                 for child in node.children() {
-                    visit(child, current_pkg, subs);
+                    visit(child, current_pkg, subs, lexical_scope, root_scope);
+                }
+                if lexical || our_alias {
+                    lexical_scope.declare_subroutine(name, node.location.end, true);
                 }
             }
             _ => {
                 for child in node.children() {
-                    visit(child, current_pkg, subs);
+                    visit(child, current_pkg, subs, lexical_scope, root_scope);
                 }
             }
         }
     }
     let mut subs = HashSet::new();
+    // Temporary source-order lexical context distinguishes plain definitions of
+    // lexical forwards. The lasting package bindings use the analyzer's existing
+    // root Scope; this is not another name-resolution inventory.
+    let lexical_scope = Rc::new(Scope::new());
     // A file with no `package` statement is in `main`.
-    visit(ast, "main", &mut subs);
+    visit(ast, "main", &mut subs, &lexical_scope, root_scope);
     subs
 }
 
