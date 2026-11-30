@@ -1676,14 +1676,26 @@ fn merge_client_settings_patch(base: &mut Value, patch: &Value) {
     }
 }
 
+/// Client notification state used when rebuilding project configuration.
+#[derive(Default)]
+pub(super) struct ClientSettings {
+    /// Accumulated notification payload for existing configuration consumers.
+    pub(super) merged: Option<Value>,
+    /// Only a validated client value overrides an owning project's native tab style.
+    pub(super) formatting_tabs: Option<bool>,
+}
+
 /// Record one tier-3 notification patch in the replay cache, accumulating
 /// across notifications so a later patch cannot erase earlier accepted
 /// fields (#15715).
-fn record_client_settings(cache: &Arc<Mutex<Option<Value>>>, perl: &Value) {
+fn record_client_settings(cache: &Arc<Mutex<ClientSettings>>, perl: &Value) {
     let mut guard = cache.lock();
-    match guard.as_mut() {
+    if let Some(tabs) = perl.pointer("/formatting/tabs").and_then(Value::as_bool) {
+        guard.formatting_tabs = Some(tabs);
+    }
+    match guard.merged.as_mut() {
         Some(existing) => merge_client_settings_patch(existing, perl),
-        None => *guard = Some(perl.clone()),
+        None => guard.merged = Some(perl.clone()),
     }
 }
 
@@ -1911,7 +1923,7 @@ impl LspServer {
                     // just as the global config's in-place update does. Clone
                     // before taking folder locks; the replay cache is already
                     // advanced above.
-                    let client_settings = self.last_client_settings.lock().clone();
+                    let client_settings = self.last_client_settings.lock().merged.clone();
                     // Apply global client settings to each folder's effective config immediately.
                     // The async workspace/configuration pull that follows will refine per-folder
                     // settings once the client responds, but we update now so the window between
@@ -7921,10 +7933,10 @@ mod tests {
     fn record_client_settings_accumulates_across_notifications() {
         // #15715: a later patch that omits an earlier field must not erase
         // it from the replay cache.
-        let cache = Arc::new(Mutex::new(None));
+        let cache = Default::default();
         super::record_client_settings(&cache, &json!({ "critic": { "severity": 4 } }));
         super::record_client_settings(&cache, &json!({ "diagnostics": { "limit": 10 } }));
-        let cached = cache.lock().clone().expect("cache must hold accumulated settings");
+        let cached = cache.lock().merged.clone().expect("cache must hold accumulated settings");
         assert_eq!(
             cached,
             json!({ "critic": { "severity": 4 }, "diagnostics": { "limit": 10 } }),

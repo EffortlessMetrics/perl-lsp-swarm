@@ -291,13 +291,35 @@ impl LspServer {
         Err(crate::protocol::method_not_advertised())
     }
 
-    fn effective_formatting_config(&self) -> Result<EffectiveConfig, JsonRpcError> {
+    /// The shared config includes the first folder's TOML. Only single-file
+    /// mode uses that value directly. In folder mode, resolve this field from
+    /// the accepted client override, the owning project, and the pre-project
+    /// baseline. An unset preference lets the editor choose the indentation.
+    fn native_project_tabs(&self, uri: &str, shared_tabs: Option<bool>) -> Option<bool> {
+        let folders = self.workspace_folders.lock();
+        if folders.is_empty() {
+            return shared_tabs;
+        }
+        let project_tabs = super::super::best_workspace_folder_for_doc(&folders, uri)
+            .and_then(|folder| folder.project_config.as_ref())
+            .and_then(|project| project.formatting.perltidy_tabs);
+        drop(folders);
+        let client_tabs = self.last_client_settings.lock().formatting_tabs;
+        client_tabs.or(project_tabs).or_else(|| {
+            self.server_config_baseline
+                .lock()
+                .as_ref()
+                .map_or(shared_tabs, |base| base.perltidy_tabs)
+        })
+    }
+
+    fn effective_formatting_config(&self, uri: &str) -> Result<EffectiveConfig, JsonRpcError> {
         let discovered_profile = self.discovered_perltidy_profile.lock().clone();
         let config = self.config.lock();
         let configured_enabled = config.perltidy_enabled;
         let configured_mode = config.formatting_engine;
         let mode = if configured_enabled { configured_mode } else { FormatterMode::Off };
-        let perltidy = PerlTidyConfig {
+        let mut perltidy = PerlTidyConfig {
             maximum_line_length: config.perltidy_maximum_line_length,
             indent_columns: config.perltidy_indent_columns,
             tabs: config.perltidy_tabs,
@@ -311,6 +333,10 @@ impl LspServer {
             extra_args: config.perltidy_extra_args.clone(),
             timeout_secs: config.perltidy_timeout_secs,
         };
+        drop(config);
+        if mode == FormatterMode::Native {
+            perltidy.tabs = self.native_project_tabs(uri, perltidy.tabs);
+        }
         let identity = serde_json::to_string(&ConfigIdentity {
             configured_enabled,
             configured_mode,
@@ -349,6 +375,7 @@ impl LspServer {
                 u64::from(document.current_generation()),
             )
         };
+        let config = self.effective_formatting_config(&uri)?;
         let Some(text) = text else {
             let snapshot = Snapshot {
                 surface,
@@ -358,7 +385,7 @@ impl LspServer {
                 version,
                 generation,
                 options: options(params)?,
-                config: self.effective_formatting_config()?,
+                config,
             };
             return Err(self.stale_error(
                 &snapshot,
@@ -374,7 +401,7 @@ impl LspServer {
             version,
             generation,
             options: options(params)?,
-            config: self.effective_formatting_config()?,
+            config,
         };
 
         if request_version(params).is_some_and(|requested| requested != snapshot.version) {
@@ -411,7 +438,9 @@ impl LspServer {
                 actual_engine,
             ));
         }
-        if self.effective_formatting_config()?.fingerprint != snapshot.config.fingerprint {
+        if self.effective_formatting_config(&snapshot.uri)?.fingerprint
+            != snapshot.config.fingerprint
+        {
             return Err(self.stale_error_with_engine(
                 snapshot,
                 "stale_configuration",

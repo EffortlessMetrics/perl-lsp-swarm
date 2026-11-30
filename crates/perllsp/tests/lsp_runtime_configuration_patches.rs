@@ -214,3 +214,92 @@ fn partial_workspace_patch_retains_module_roots_and_matches_fresh_server() -> Re
     ensure!(definition(&mut live, &uri, "recovered-definition")? == configured_definition);
     finish(&mut live)
 }
+
+#[test]
+fn native_formatting_uses_the_owning_projects_tabs_setting() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let outer = fixture.path().join("outer");
+    let inner = outer.join("inner");
+    std::fs::create_dir_all(&inner)?;
+    // Bound both discovery channels to the fixture, including the outside document.
+    std::fs::write(fixture.path().join(".perl-lsp.toml"), "")?;
+    std::fs::write(outer.join(".perltidyrc"), "# No profile tab setting.\n")?;
+    std::fs::write(outer.join(".perl-lsp.toml"), "[formatting]\nperltidy_tabs = false\n")?;
+    std::fs::write(inner.join(".perl-lsp.toml"), "[formatting]\nperltidy_tabs = true\n")?;
+    let outer_uri = file_uri(&outer)?;
+    let inner_uri = file_uri(&inner)?;
+    let mut client = RealProcessClient::spawn_exact()?;
+    let result = request(
+        &mut client,
+        "initialize",
+        "initialize",
+        json!({
+            "processId": null, "capabilities": {},
+            "workspaceFolders": [
+                {"uri": outer_uri, "name": "outer"}, {"uri": inner_uri, "name": "inner"}
+            ]
+        }),
+    )?;
+    ensure!(
+        result["capabilities"]["documentFormattingProvider"] == true,
+        "manual formatting unavailable: {result}"
+    );
+    client.notify("initialized", json!({}))?;
+    // Oppose each configured folder's setting, then exercise both editor
+    // preferences on a document outside every workspace folder.
+    check_native_indent(&mut client, 11, &inner, true, "\t")?;
+    check_native_indent(&mut client, 12, &outer, false, "   ")?;
+    check_native_indent(&mut client, 13, fixture.path(), true, "   ")?;
+    check_native_indent(&mut client, 14, fixture.path(), false, "\t")?;
+
+    // After the nested folder is removed, its document belongs to outer.
+    let inner_folder = json!({"uri": inner_uri, "name": "inner"});
+    client.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({"event": {"removed": [inner_folder], "added": []}}),
+    )?;
+    check_native_indent(&mut client, 15, &inner, false, "   ")?;
+
+    // A valid client preference wins and a malformed patch cannot displace it.
+    patch(&mut client, json!({"formatting": {"tabs": true}}))?;
+    check_native_indent(&mut client, 16, &outer, true, "\t")?;
+    patch(&mut client, json!({"formatting": {"tabs": "invalid"}}))?;
+    check_native_indent(&mut client, 17, &outer, true, "\t")?;
+
+    finish(&mut client)
+}
+
+/// Check the actual replacement the client would apply to its complete buffer.
+fn check_native_indent(
+    client: &mut RealProcessClient,
+    id: i64,
+    directory: &Path,
+    insert_spaces: bool,
+    indent: &str,
+) -> Result<()> {
+    let uri = file_uri(&directory.join(format!("format-{id}.pl")))?;
+    client.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {
+            "uri": uri, "languageId": "perl", "version": 1, "text": "sub test{return 2;}\n"
+        }}),
+    )?;
+    let result = request(
+        client,
+        &format!("format-{id}"),
+        "textDocument/formatting",
+        json!({
+            "textDocument": {"uri": uri}, "options": {"tabSize": 3, "insertSpaces": insert_spaces}
+        }),
+    )?;
+    let edits = result.as_array().context("formatting must return an edit array")?;
+    assert_eq!(
+        edits.as_slice(),
+        &[json!({
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
+            "newText": format!("sub test {{\n{indent}return 2;\n}}\n")
+        })],
+        "{uri}"
+    );
+    Ok(())
+}

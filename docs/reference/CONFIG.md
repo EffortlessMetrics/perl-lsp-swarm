@@ -114,10 +114,14 @@ scoping tiers:
   different include paths without interacting.
 - **Server-global** — `[diagnostics]`, `[critic]`, `[features]`, `[formatting]`,
   and `[ai_completion]`. These target the single shared
-  `ServerConfig`, so they are inherently server-wide rather than per-folder.
+  `ServerConfig`. Native document formatting resolves `perltidy_tabs` from
+  the most specific folder containing the document. An explicit client
+  `formatting.tabs` notification overrides that project setting. Outside all
+  folders, or when the owning project omits the setting, the pre-project
+  preference applies. If it is unset, the editor's `insertSpaces` wins.
 
-Because the server-global sections are shared, two folders that set the **same**
-key to **different** values would conflict. perl-lsp resolves this with
+For keys that remain server-global, two folders that set the **same** key to
+**different** values would conflict. perl-lsp resolves this with
 **first-folder-wins** semantics: each key takes the value from the first folder
 (in workspace-folder iteration order) that sets it, and a later folder's
 conflicting value is ignored. Non-conflicting keys from different folders all

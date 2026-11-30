@@ -225,7 +225,7 @@ impl LspServer {
         };
         // Snapshot accumulated notification patches before locking folders.
         // Rebuilding the project layer must not erase accepted client settings.
-        let client_settings = self.last_client_settings.lock().clone();
+        let client_settings = self.last_client_settings.lock().merged.clone();
         let mut complete = true;
         let mut folders = self.workspace_folders.lock();
 
@@ -475,26 +475,28 @@ impl LspServer {
         // using first-folder-wins per field, then apply the merged result to the
         // shared ServerConfig exactly once. This replaces the former per-folder
         // `apply_to_server_config` loop, which silently let the last folder win.
+        let mut global_conflicts = Vec::new();
         if !global_configs.is_empty() {
             let merge_inputs: Vec<(&str, &perl_lsp_rs_core::config::ProjectConfig)> =
                 global_configs.iter().map(|(name, cfg)| (name.as_str(), cfg)).collect();
             let (merged, conflicts) =
                 perl_lsp_rs_core::config::merge_project_configs_for_server(&merge_inputs);
 
-            {
-                let mut config = self.config.lock();
-                merged.apply_to_server_config(&mut config);
-            }
-
-            if !conflicts.is_empty() {
-                self.emit_multi_root_config_conflict_warning(&conflicts);
-            }
+            merged.apply_to_server_config(&mut self.config.lock());
+            global_conflicts = conflicts;
         }
 
         // Replay cached tier-3 (client) settings so they win over the merged
         // project config on fields they both touch, and so client-only fields
         // survive a folder removal (#15715).
         self.replay_last_client_settings_on_server_config();
+        if self.formatter_mode() == perl_lsp_rs_core::config::FormatterMode::Native {
+            // These differing TOML values are intentional in native mode.
+            global_conflicts.retain(|conflict| conflict.key != "formatting.perltidy_tabs");
+        }
+        if !global_conflicts.is_empty() {
+            self.emit_multi_root_config_conflict_warning(&global_conflicts);
+        }
 
         // A reload that moved critic-relevant fields must not keep
         // suppressing warnings retained under the removed settings.
@@ -534,7 +536,7 @@ impl LspServer {
     /// per-call reset that clears stale values contributed by a removed
     /// folder (#15715).
     fn replay_last_client_settings_on_server_config(&self) {
-        let Some(perl) = self.last_client_settings.lock().clone() else {
+        let Some(perl) = self.last_client_settings.lock().merged.clone() else {
             return;
         };
         let mut config = self.config.lock();
@@ -1489,7 +1491,7 @@ perlcritic_severity = 2
         // not depend on the request/notification plumbing. The cache stores
         // the extracted perl settings object (no outer "perl" wrapper) so it
         // matches what `handle_did_change_configuration` would have written.
-        *server.last_client_settings.lock() =
+        server.last_client_settings.lock().merged =
             Some(serde_json::json!({ "critic": { "severity": 4 } }));
 
         server.load_and_apply_project_config();

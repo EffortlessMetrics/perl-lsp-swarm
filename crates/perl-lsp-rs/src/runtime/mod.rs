@@ -329,7 +329,7 @@ pub struct LspServer {
     /// removal when the remaining folders have no `.perl-lsp.toml` to re-apply
     /// them, and so that project-owned fields are reset back to defaults before
     /// the merged TOML is applied (issue #15715).
-    last_client_settings: Arc<Mutex<Option<Value>>>,
+    last_client_settings: Arc<Mutex<workspace::ClientSettings>>,
     /// Snapshot of `ServerConfig` captured after tier-1 (`initializationOptions`)
     /// is applied in [`super::workspace::handle_initialize`] and updated whenever
     /// tier-3 (`didChangeConfiguration`) arrives. Represents the
