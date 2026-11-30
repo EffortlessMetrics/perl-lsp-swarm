@@ -551,15 +551,21 @@ mod tests {
             BudgetTracker::new(),
             Some(cause),
         );
-        match output.completion() {
-            ParseCompletion::BudgetExhausted {
-                dimension: ParseBudgetExhaustionDimension::Core(ParseCoreDimension::TokensConsumed),
-                limit: Some(4),
-                usage: Some(4),
-                ..
-            } => {}
-            other => panic!("expected core budget exhaustion, got {other:?}"),
-        }
+        let completion = output.completion();
+        assert!(
+            matches!(
+                completion,
+                ParseCompletion::BudgetExhausted {
+                    dimension: ParseBudgetExhaustionDimension::Core(
+                        ParseCoreDimension::TokensConsumed
+                    ),
+                    limit: Some(4),
+                    usage: Some(4),
+                    ..
+                }
+            ),
+            "expected core budget exhaustion, got {completion:?}"
+        );
     }
 
     #[test]
