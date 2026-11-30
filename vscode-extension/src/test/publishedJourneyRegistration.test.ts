@@ -23,6 +23,10 @@ type ProviderAnswerControl =
   | 'wrong_subject'
   | 'wrong_sigil'
   | 'wrong_range'
+  | 'wrong_selection'
+  | 'wrong_kind'
+  | 'wrong_uri'
+  | 'unexpected_children'
   | 'malformed'
   | 'duplicate'
   | 'missing_use'
@@ -32,6 +36,7 @@ type ProviderAnswerControl =
 interface ProviderAnswerControls {
   hover?: ProviderAnswerControl;
   references?: ProviderAnswerControl;
+  symbols?: ProviderAnswerControl;
 }
 
 function mockJourneySupportPath(
@@ -266,6 +271,7 @@ function fakeVscode(
     activeDiagnosticListeners: () => diagnosticHandlers.size,
     stopCalls: () => stopCallCount,
     ConfigurationTarget: { Global: 1 },
+    SymbolKind: { Variable: 12, Function: 11 },
     WorkspaceEdit,
     Position,
     Location,
@@ -516,6 +522,35 @@ function fakeVscode(
           if (control === 'reversed') return [use, declaration];
           return [declaration, use];
         }
+        if (command === 'vscode.executeDocumentSymbolProvider') {
+          if (!sameDocumentUri(args[0] as Parameters<typeof sameDocumentUri>[0])) {
+            throw new Error('symbols must query the owned daily-driver fixture');
+          }
+          const control = providerControls.symbols;
+          if (control === 'empty') return [];
+          if (control === 'missing') return undefined;
+          const range = {
+            start: { line: 3, character: 3 },
+            end: { line: control === 'wrong_range' ? 4 : 3, character: 9 },
+          };
+          const symbol = {
+            name: control === 'wrong_subject' ? '$unrelated' : '$value',
+            kind: control === 'wrong_kind' ? 11 : 12,
+            range: control === 'malformed' ? null : range,
+            selectionRange: {
+              start: { line: 3, character: control === 'wrong_selection' ? 3 : 4 },
+              end: { line: 3, character: 9 },
+            },
+            children: control === 'unexpected_children' ? [{ name: '$nested' }] : [],
+            location: new Location(
+              control === 'wrong_uri'
+                ? { ...document.uri, toString: () => 'file:///workspace/unrelated.pl' }
+                : document.uri,
+              range,
+            ),
+          };
+          return control === 'extra' ? [symbol, { ...symbol, name: '$extra' }] : [symbol];
+        }
         return [];
       },
     },
@@ -754,6 +789,16 @@ describe('registered packaged journey readiness contract', () => {
     ['references', 'duplicate'],
     ['references', 'missing_use'],
     ['references', 'extra'],
+    ['symbols', 'empty'],
+    ['symbols', 'missing'],
+    ['symbols', 'wrong_subject'],
+    ['symbols', 'wrong_kind'],
+    ['symbols', 'wrong_range'],
+    ['symbols', 'wrong_selection'],
+    ['symbols', 'wrong_uri'],
+    ['symbols', 'unexpected_children'],
+    ['symbols', 'extra'],
+    ['symbols', 'malformed'],
   ] as const)(
     'fixture-specific %s rejects %s through the registered callback',
     async (provider, control) => {
@@ -828,6 +873,18 @@ describe('registered packaged journey readiness contract', () => {
               end: 12,
             },
           ],
+        });
+        expect(immediate.symbols).toMatchObject({
+          status: 'ok',
+          subject: 'file:///workspace/packaged_daily_driver.pl',
+          source_sha256: fixtureHash,
+          expected: {
+            name: '$value',
+            kind: 12,
+            range: { line: 3, start: 3, end_line: 3, end: 9 },
+            selection_range: { line: 3, start: 4, end_line: 3, end: 9 },
+            child_count: 0,
+          },
         });
         expect(harness.calls).toContain('vscode.executeHoverProvider');
         expect(harness.calls).toContain('vscode.executeReferenceProvider');

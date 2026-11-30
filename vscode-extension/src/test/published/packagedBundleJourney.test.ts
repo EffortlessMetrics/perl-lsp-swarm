@@ -372,6 +372,77 @@ async function expectedReferences(document: vscode.TextDocument): Promise<Receip
   }
 }
 
+async function expectedDocumentSymbols(document: vscode.TextDocument): Promise<ReceiptValue> {
+  const subject = document.uri.toString();
+  const source = document.getText();
+  const sourceSha256 = createHash('sha256').update(source, 'utf8').digest('hex');
+  // The scalar's full span includes its sigil; its selection span names only
+  // `value`. This fixture declares one root leaf and contains no containers.
+  const expected = {
+    uri: subject,
+    name: '$value',
+    kind: vscode.SymbolKind.Variable,
+    range: { line: 3, start: 3, end_line: 3, end: 9 },
+    selection_range: { line: 3, start: 4, end_line: 3, end: 9 },
+    child_count: 0,
+  };
+  const started = performance.now();
+  try {
+    assert.equal(source.split('\n')[3], 'my $value = 42;', 'symbol declaration fixture changed');
+    const answer = await withTimeout(
+      `document symbols for ${subject}`,
+      vscode.commands.executeCommand<vscode.DocumentSymbol[]>(
+        'vscode.executeDocumentSymbolProvider',
+        document.uri,
+      ),
+      15_000,
+    );
+    const coordinates = (range: vscode.Range | undefined) =>
+      range
+        ? {
+            line: range.start?.line ?? null,
+            start: range.start?.character ?? null,
+            end_line: range.end?.line ?? null,
+            end: range.end?.character ?? null,
+          }
+        : null;
+    const observed = (Array.isArray(answer) ? answer : []).map((symbol) => {
+      // VS Code's command returns merged SymbolInformation/DocumentSymbol
+      // objects. Retain and check the supplied URI when that location exists.
+      const location = (symbol as vscode.DocumentSymbol & Partial<vscode.SymbolInformation>)
+        ?.location;
+      return {
+        uri: location?.uri?.toString() ?? subject,
+        name: symbol?.name ?? null,
+        kind: symbol?.kind ?? null,
+        range: coordinates(symbol?.range),
+        selection_range: coordinates(symbol?.selectionRange),
+        child_count: Array.isArray(symbol?.children) ? symbol.children.length : null,
+      };
+    });
+    return {
+      status:
+        observed.length === 1 && JSON.stringify(observed[0]) === JSON.stringify(expected)
+          ? 'ok'
+          : 'wrong_answer',
+      subject,
+      source_sha256: sourceSha256,
+      expected,
+      observed,
+      duration_ms: Math.round(performance.now() - started),
+    };
+  } catch (error: unknown) {
+    return {
+      status: 'error',
+      subject,
+      source_sha256: sourceSha256,
+      expected,
+      message: error instanceof Error ? error.message : String(error),
+      duration_ms: Math.round(performance.now() - started),
+    };
+  }
+}
+
 async function waitForDiagnostic(
   uri: vscode.Uri,
   predicate: (diagnostics: readonly vscode.Diagnostic[]) => boolean,
@@ -845,11 +916,7 @@ suite('Packaged VSIX bundled-server journey', function () {
             hover: await expectedHover(document),
             definition: await expectedDefinition(document),
             references: await expectedReferences(document),
-            symbols: await providerResult(
-              'bundled symbols',
-              'vscode.executeDocumentSymbolProvider',
-              document.uri,
-            ),
+            symbols: await expectedDocumentSymbols(document),
           }
         : {
             completion: readinessDeferredProvider('bundled completion', readinessReason),
@@ -1135,6 +1202,7 @@ suite('Packaged VSIX bundled-server journey', function () {
           'DAP preview is not exercised by this slice.',
           'The public VS Code API does not expose server index generation or semantic exactness.',
           'Hover and references cover the named scalar and its two occurrences in this fixture only; cross-file references and post-edit/restart freshness are not proven.',
+          'Document symbols cover one scalar leaf with its name, kind, source ranges and empty children; nested and package outlines are not proven.',
           ...(readinessReady
             ? []
             : [
@@ -1192,7 +1260,8 @@ suite('Packaged VSIX bundled-server journey', function () {
           ((label === 'completion' ||
             label === 'hover' ||
             label === 'definition' ||
-            label === 'references') &&
+            label === 'references' ||
+            label === 'symbols') &&
             result.status !== 'ok') ||
           (label === 'rename' &&
             (result.status === 'unsafe_refusal' ||
