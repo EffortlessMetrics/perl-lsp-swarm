@@ -759,14 +759,15 @@ async function expectedCodeAction(document: vscode.TextDocument): Promise<Receip
       );
     const answer = await query();
     const fixes = (Array.isArray(answer) ? answer : []).filter(
-      (action): action is vscode.CodeAction =>
-        action.title === 'Add closing brace' && 'edit' in action,
+      (action) => action.title === 'Add closing brace',
     );
     evidence.offered_fix_count = fixes.length;
     const fix = fixes[0];
     if (
       fixes.length !== 1 ||
       !fix ||
+      !('edit' in fix) ||
+      !fix.edit ||
       fix.disabled ||
       fix.command ||
       fix.kind?.value !== 'quickfix' ||
@@ -787,7 +788,7 @@ async function expectedCodeAction(document: vscode.TextDocument): Promise<Receip
           'expected one enabled quickfix with a checked text projection associated with the observed PL002',
       };
     }
-    const entries = fix.edit?.entries() ?? [];
+    const entries = fix.edit.entries();
     const entry = entries[0];
     const edits = entry?.[1];
     const eof = document.positionAt(source.length);

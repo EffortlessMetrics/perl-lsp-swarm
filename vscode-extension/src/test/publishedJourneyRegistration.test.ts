@@ -50,6 +50,10 @@ type ProviderAnswerControl =
   | 'command'
   | 'disabled'
   | 'wrong_diagnostic'
+  | 'wrong_diagnostic_range'
+  | 'editless_competitor'
+  | 'editless_only'
+  | 'editless_requery'
   | 'stale_requery'
   | 'stale_diagnostics'
   | 'empty_diagnostics'
@@ -658,14 +662,24 @@ function fakeVscode(
           )
             throw new Error('code actions must query the owned PL002 fixture and quickfix kind');
           const control = providerControls.code_action;
+          const editless = { title: 'Add closing brace', command: 'fixture.editless' };
           if (control === 'empty') return [];
           if (control === 'missing') return undefined;
+          if (opened.text !== brokenText && control === 'editless_requery') return [editless];
           if (opened.text !== brokenText && control !== 'stale_requery') return [];
+          if (control === 'editless_only') return [editless];
           const result = {
             title: 'Add closing brace',
             kind: { value: control === 'wrong_kind' ? 'refactor' : 'quickfix' },
             diagnostics: [
-              { ...parseDiagnostic, code: control === 'wrong_diagnostic' ? 'PL100' : 'PL002' },
+              {
+                ...parseDiagnostic,
+                code: control === 'wrong_diagnostic' ? 'PL100' : 'PL002',
+                range:
+                  control === 'wrong_diagnostic_range'
+                    ? strictDiagnostic.range
+                    : parseDiagnostic.range,
+              },
             ],
             ...(control === 'disabled' ? { disabled: { reason: 'not available' } } : {}),
             ...(control === 'command'
@@ -688,6 +702,7 @@ function fakeVscode(
               ],
             },
           };
+          if (control === 'editless_competitor') return [result, editless];
           return control === 'duplicate' ? [result, result] : [result];
         }
         if (command === 'vscode.executeDocumentRenameProvider') {
@@ -1536,7 +1551,11 @@ describe('registered packaged journey readiness contract', () => {
     ['code_action', 'wrong_range'],
     ['code_action', 'wrong_text'],
     ['code_action', 'wrong_diagnostic'],
+    ['code_action', 'wrong_diagnostic_range'],
     ['code_action', 'duplicate'],
+    ['code_action', 'editless_competitor'],
+    ['code_action', 'editless_only'],
+    ['code_action', 'editless_requery'],
     ['code_action', 'command'],
     ['code_action', 'disabled'],
     ['code_action', 'reject_apply'],
@@ -1577,6 +1596,18 @@ describe('registered packaged journey readiness contract', () => {
             }),
           }),
         ]);
+        if (provider === 'code_action') {
+          const action = (receipt.requests as Record<string, unknown>).code_action;
+          if (control === 'duplicate' || control === 'editless_competitor') {
+            expect(action).toMatchObject({ offered_fix_count: 2 });
+          }
+          if (control === 'editless_only' || control === 'wrong_diagnostic_range') {
+            expect(action).toMatchObject({ offered_fix_count: 1 });
+          }
+          if (control === 'editless_requery') {
+            expect(action).toMatchObject({ offered_fix_count: 1, requery_fix_count: 1 });
+          }
+        }
         expect(harness.stopCalls()).toBe(1);
         expect(harness.activeDiagnosticListeners()).toBe(0);
       } finally {
