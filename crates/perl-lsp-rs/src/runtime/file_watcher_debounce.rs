@@ -1140,11 +1140,8 @@ mod tests {
         }
 
         fn wait_for(&self, predicate: impl Fn() -> bool, label: &str) {
-            if let Err(diagnostic) =
-                self.try_wait_for_with_deadline(predicate, label, Duration::from_secs(10))
-            {
-                panic!("{diagnostic}");
-            }
+            let result = self.try_wait_for_with_deadline(predicate, label, Duration::from_secs(10));
+            assert_eq!(result, Ok(()), "waiting for {label}");
         }
 
         fn workers_joined(&self) -> bool {

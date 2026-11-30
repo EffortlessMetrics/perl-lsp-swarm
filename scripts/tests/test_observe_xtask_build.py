@@ -637,11 +637,24 @@ DIAGNOSTIC
         self.assertIn("produced-fresh head=", marker.read_text())
         self.assertTrue((self.state / "args").exists())
 
-    def test_exact_hit_does_not_publish_a_freshness_marker(self):
+    def test_exact_hit_is_checked_without_publishing_a_freshness_marker(self):
         result, marker = self.receipt_path(exact=True)
         self.assertEqual(result.returncode, 0, result.stderr[-1000:])
         self.assertFalse(marker.exists())
-        self.assertFalse((self.state / "args").exists())
+        self.assertTrue((self.state / "args").is_file(), "restored receipts still require validation")
+        self.assertEqual((self.state / "args").read_bytes().decode().split("\0")[:-1],
+                         ["xtask", "ripr-plus", "--receipt", "target/receipts/quality/ripr-plus.json",
+                          "--check", "--checkpoint", "handoff/ripr-plus-checkpoint.json"])
+        self.assertFalse((self.work / "handoff/xtask-builds").exists())
+        self.assertEqual(marker.with_name("ripr-plus.json").read_text(), "cached other-head receipt\n")
+
+    def test_failed_exact_hit_validation_does_not_publish_a_freshness_marker(self):
+        result, marker = self.receipt_path(exact=True, fail=True)
+        self.assertEqual(result.returncode, 37, result.stderr[-1000:])
+        self.assertFalse(marker.exists())
+        self.assertTrue((self.state / "args").is_file(), "validation must execute before refusal")
+        self.assertIn("--check", (self.state / "args").read_bytes().decode().split("\0")[:-1])
+        self.assertFalse((self.work / "handoff/xtask-builds").exists())
 
     def test_failed_fresh_generation_does_not_publish_a_marker(self):
         result, marker = self.receipt_path(exact=False, fail=True)
