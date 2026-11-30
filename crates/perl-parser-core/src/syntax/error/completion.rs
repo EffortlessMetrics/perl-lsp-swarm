@@ -727,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn every_cancellation_stage_is_constructible() {
+    fn every_cancellation_stage_is_constructible() -> Result<(), String> {
         for stage in [
             ParseCompletionStage::Unspecified,
             ParseCompletionStage::BeforeParse,
@@ -738,11 +738,12 @@ mod tests {
             let completion =
                 ParseCompletion::cancelled(stage, ParseCancellationIdentity::CooperativeToken);
             assert_eq!(completion.class(), ParseCompletionClass::Cancelled);
-            match completion {
-                ParseCompletion::Cancelled { stage: observed, .. } => assert_eq!(observed, stage),
-                other => panic!("expected cancelled, got {other:?}"),
-            }
+            let ParseCompletion::Cancelled { stage: observed, .. } = completion else {
+                return Err(format!("expected cancelled, got {completion:?}"));
+            };
+            assert_eq!(observed, stage);
         }
+        Ok(())
     }
 
     #[test]
