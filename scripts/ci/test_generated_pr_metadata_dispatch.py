@@ -3,6 +3,7 @@
 No network, credentials, product builds or hosted dispatch are used. YAML is read
 with the installed PyYAML loader; production catalog authority remains unchanged.
 """
+from functools import cached_property
 from pathlib import Path
 import json
 import os
@@ -46,10 +47,11 @@ def dispatch_step(path):
 
 
 class GeneratedMetadataDispatchTests(unittest.TestCase):
-    def setUp(self):
+    @cached_property
+    def root(self):
         # Exercise the unapplied coordinated leaf, preserving today's required
         # product dispatches in tracked workflows until native cutover is ready.
-        self.root = self.enterContext(staged_tree())
+        return self.enterContext(staged_tree())
 
     def run_step(self, workflow, *, source_root=None, **overrides):
         step = dispatch_step((source_root or self.root) / '.github/workflows' / workflow)
@@ -70,7 +72,11 @@ class GeneratedMetadataDispatchTests(unittest.TestCase):
             return run, calls
 
     def test_installed_generation_retains_required_dispatch_and_exact_ci_inputs(self):
-        for workflow, (_, metadata) in WORKFLOWS.items():
+        installed_metadata = {
+            'post-merge-status.yml': ['pr-title-check.yml'],
+            'aggregate-ci-lane-history.yml': WORKFLOWS['aggregate-ci-lane-history.yml'][1],
+        }
+        for workflow, metadata in installed_metadata.items():
             with self.subTest(workflow=workflow):
                 run, calls = self.run_step(workflow, source_root=ROOT)
                 self.assertEqual(run.returncode, 0, run.stderr)

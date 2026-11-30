@@ -407,7 +407,7 @@ index f6b41b4..0000000
 -              return;
 -            }
 diff --git a/.github/workflows/post-merge-status.yml b/.github/workflows/post-merge-status.yml
-index 6666ca9a68..2a4b61d191 100644
+index 1d90f229ab..dcded572a7 100644
 --- a/.github/workflows/post-merge-status.yml
 +++ b/.github/workflows/post-merge-status.yml
 @@ -542,11 +542,4 @@ jobs:
@@ -445,7 +445,7 @@ index 6666ca9a68..2a4b61d191 100644
 -          # failure cannot strand the later required checks. The final status
 -          # remains failing when any dispatch failed.
 @@ -576,8 +555,2 @@ jobs:
--          for workflow in ci.yml em-ci-routed-rust.yml ripr.yml pr-title-check.yml gate-enforcement-contract.yml; do
+-          for workflow in ci.yml em-ci-routed-rust.yml ripr.yml pr-title-check.yml; do
 -            if [ "$workflow" = ci.yml ] || [ "$workflow" = ripr.yml ]; then
 -              if gh workflow run "$workflow" --ref "$BRANCH" \
 -                -f "base_sha=$BASE_SHA" \
@@ -653,7 +653,7 @@ index 9209c8c..e8deee2 100644
 -    }
  }
 diff --git a/xtask/tests/post_merge_status_regen_tests.rs b/xtask/tests/post_merge_status_regen_tests.rs
-index 820b222..acb2000 100644
+index b9c415d..dd20b3e 100644
 --- a/xtask/tests/post_merge_status_regen_tests.rs
 +++ b/xtask/tests/post_merge_status_regen_tests.rs
 @@ -80,8 +80,6 @@ fn assert_dispatch_loop_behavior(

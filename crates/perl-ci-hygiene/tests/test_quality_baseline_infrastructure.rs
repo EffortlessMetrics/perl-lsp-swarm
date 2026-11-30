@@ -43,7 +43,11 @@ fn cargo_toml_has_dev_dep(crate_name: &str, dep: &str) -> TestResult<bool> {
     let content = fs::read_to_string(&manifest)?;
     let value: toml::Value =
         toml::from_str(&content).map_err(|err| format!("parsing {}: {err}", manifest.display()))?;
-    Ok(value.get("dev-dependencies").and_then(|table| table.get(dep)).is_some())
+    let Some(dev_deps) = value.get("dev-dependencies") else { return Ok(false) };
+    let table = dev_deps
+        .as_table()
+        .ok_or_else(|| format!("{}: dev-dependencies must be a table", manifest.display()))?;
+    Ok(table.contains_key(dep))
 }
 
 fn rust_files_under(path: &Path) -> TestResult<Vec<PathBuf>> {

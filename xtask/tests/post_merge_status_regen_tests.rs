@@ -22,10 +22,12 @@ mod external_command;
 
 fn required_workflows(policy: &TomlValue) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
     let mut workflows = BTreeSet::new();
-    for check in ["check", "checks"]
-        .into_iter()
-        .filter_map(|table| policy.get(table).and_then(TomlValue::as_array))
-        .flatten()
+    let checks = policy
+        .get("checks")
+        .and_then(TomlValue::as_array)
+        .ok_or("required-checks.toml must declare a checks array")?;
+    for check in checks
+        .iter()
         .filter(|check| check.get("required").and_then(TomlValue::as_bool) == Some(true))
     {
         let name =
@@ -1089,5 +1091,23 @@ fn test_status_marker_parser_contract() -> Result<(), Box<dyn std::error::Error>
         assert_marker_count(&parser, target_file, marker, 1, "END", &end);
     }
 
+    Ok(())
+}
+
+/// Trigger-shape contracts and emitted status contexts are distinct inventories.
+#[test]
+fn test_required_dispatch_uses_only_emitted_context_registrations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let policy = toml::from_str(
+        r#"
+        check = [{ workflow = "shape-only.yml", required = true, events = ["workflow_dispatch"] }]
+        checks = [
+            { workflow = "advisory.yml", required = false, events = ["workflow_dispatch"] },
+            { workflow = "queue-only.yml", required = true, events = ["merge_group"] },
+            { workflow = "required.yml", required = true, events = ["workflow_dispatch"] },
+        ]
+        "#,
+    )?;
+    assert_eq!(required_workflows(&policy)?, BTreeSet::from(["required.yml".to_owned()]));
     Ok(())
 }
