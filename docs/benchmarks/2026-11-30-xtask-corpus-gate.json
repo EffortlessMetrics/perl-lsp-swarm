@@ -1,0 +1,785 @@
+{
+  "cost_seconds": {
+    "fresh_checkout": {
+      "consumer_components": {
+        "build": 387.240162642,
+        "checkout": 2.0436512590000575,
+        "corpus_shard": 2.2342976350000754,
+        "restore": 5.283159157
+      },
+      "producer_components": {
+        "build": 522.273449286,
+        "save": 4.742968173999998
+      },
+      "total_seconds": 923.8176881530001
+    },
+    "same_checkout_warm": {
+      "consumer_components": {
+        "corpus_shard": 2.472698838000042,
+        "install": 0.5189985570000317
+      },
+      "producer_components": {
+        "build": 522.273449286,
+        "pack": 0.47416594799983613
+      },
+      "total_seconds": 525.7393126289999
+    }
+  },
+  "helper_blob": "9730d280489cf2bbc123fa644a99b2213eeaddcb",
+  "local_fixture_transport": {
+    "pack": {
+      "exit": 0,
+      "seconds": 0.47416594799983613
+    },
+    "same-path": {
+      "exit": 0,
+      "seconds": 0.5189985570000317
+    },
+    "uncompressed_bytes": 131491320,
+    "wrong-path": {
+      "exit": 1,
+      "seconds": 0.08295096500000909
+    },
+    "wrong-subject": {
+      "exit": 1,
+      "seconds": 0.03523319500004618
+    }
+  },
+  "observation_date": "2026-11-30",
+  "observations": {
+    "matching-subject": {
+      "cargo_jsonl_sha256": "faf6c1f13c7ffe3fc6555259de745714fff250cf7bfea49b65740d3e01891d40",
+      "corpus_receipt": {
+        "clean_files": 10,
+        "commit": "8cd793e",
+        "corpus_profile": "common",
+        "corpus_roots": [
+          ".ci/common-corpus-manifest.txt"
+        ],
+        "elapsed_secs": 0.013424301,
+        "files_unreadable": 0,
+        "files_with_catastrophic_parse_failure": 0,
+        "files_with_error_nodes": 0,
+        "files_with_errors": 0,
+        "files_with_structured_recovery_only": 0,
+        "first_error_buckets": {},
+        "first_unrecovered_error_node_buckets": {},
+        "perl_version": "5.040001",
+        "phase_timings": {
+          "discovery_ms": 11,
+          "file_io_ms": 0,
+          "parse_ms": 1,
+          "total_ms": 13
+        },
+        "recovered_node_count": 0,
+        "resolved_roots_count": 10,
+        "schema_version": 1,
+        "slowest_files": [
+          {
+            "line_count": 110,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/Config.pm"
+          },
+          {
+            "line_count": 28,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/File/Spec.pm"
+          },
+          {
+            "line_count": 18,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/bytes.pm"
+          },
+          {
+            "line_count": 15,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/integer.pm"
+          },
+          {
+            "line_count": 27,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/utf8.pm"
+          },
+          {
+            "line_count": 356,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl/5.40/Encode/Encoding.pm"
+          },
+          {
+            "line_count": 521,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl/5.40/I18N/Langinfo.pm"
+          },
+          {
+            "line_count": 188,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl/5.40/MIME/Base64.pm"
+          },
+          {
+            "line_count": 164,
+            "parse_duration_ms": 0,
+            "path": "Tie/Scalar.pm"
+          },
+          {
+            "line_count": 43,
+            "parse_duration_ms": 0,
+            "path": "subs.pm"
+          }
+        ],
+        "timestamp": "2026-11-30T20:36:37.408416793+00:00",
+        "total_dirty_files": 0,
+        "total_error_nodes": 0,
+        "total_files": 10
+      },
+      "freshness": {
+        "fresh": 335
+      },
+      "gate_receipt": {
+        "agent_receipt": {
+          "failures": [],
+          "is_latest": true,
+          "plan": {
+            "base": "HEAD",
+            "fallback_used": false,
+            "package_args": [],
+            "scope_ok": true,
+            "selected": [
+              {
+                "name": "common_corpus_clean",
+                "reason": "selected by static policy filter",
+                "role": "static"
+              }
+            ],
+            "skipped": []
+          },
+          "scope": {
+            "direct_crates": [],
+            "reverse_deps": [],
+            "risk_tags": []
+          },
+          "selected_lanes": [],
+          "sha": "8cd793ecb1ff7f0aafd4e88062a7953c3cf7709e",
+          "suggested_next_actions": [
+            "No blocking failures detected. Proceed with review or merge flow."
+          ],
+          "tier": "merge_gate"
+        },
+        "gates": [
+          {
+            "command": "cargo run --locked -p xtask -- parser-corpus-sweep --manifest .ci/common-corpus-manifest.txt --enforce --receipt",
+            "duration_ms": 601,
+            "exit_code": 0,
+            "gate_name": "common_corpus_clean",
+            "log_path": "logs/common_corpus_clean.log",
+            "output_summary": "Receipt written to: /workspace/scratch/proof19367/consumer checkout; fresh/target/receipts/common-corpus-sweep.json\n      0 ms  (    18 LOC)  x86_64-linux-gnu/perl-base/bytes.pm\n      0 ms  (    15 LOC)  x86_64-linux-gnu/perl-base/integer.pm\n      0 ms  (    27 LOC)  x86_64-linux-gnu/perl-base/utf8.pm\n      0 ms  (   356 LOC)  x86_64-linux-gnu/perl/5.40/Encode/Encoding.pm\n      0 ms  (   521 LOC)  x86_64-linux-gnu/perl/5.40/I18N/Langinfo.pm\n      0 ms  (   188 LOC)  x86_64-linux-gnu/perl/5.40/MIME/Base64.pm\n      0 ms  (   164 LOC)  Tie/Scalar.pm\n      0 ms  (    43 LOC)  subs.pm\nStrict clean: all 10 files parse without errors",
+            "required": true,
+            "status": "pass",
+            "tier": "merge_gate"
+          }
+        ],
+        "metadata": {
+          "environment": {
+            "nix_shell": false,
+            "type": "local"
+          },
+          "git_branch": "HEAD",
+          "git_dirty": false,
+          "git_sha": "8cd793ecb1ff7f0aafd4e88062a7953c3cf7709e",
+          "git_sha_short": "8cd793e",
+          "platform": {
+            "arch": "x86_64",
+            "cpu_cores": 4,
+            "is_wsl": false,
+            "memory_gb": 17.58584976196289,
+            "os": "linux",
+            "os_version": "6.18.57"
+          },
+          "timestamp": "2026-11-30T20:36:36Z",
+          "toolchain": {
+            "cargo_version": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+            "rustc_semver": "1.95.0",
+            "rustc_version": "rustc 1.95.0 (59807616e 2026-04-14)"
+          },
+          "trigger": "manual"
+        },
+        "schema_version": "gates.v1",
+        "summary": {
+          "failed": 0,
+          "overall_status": "pass",
+          "passed": 1,
+          "skipped": 0,
+          "tier_results": {
+            "merge_gate": {
+              "duration_ms": 601,
+              "failed": 0,
+              "passed": 1,
+              "skipped": 0,
+              "total": 1
+            }
+          },
+          "total_duration_ms": 690,
+          "total_gates": 1
+        }
+      },
+      "nested": {
+        "exit": 0,
+        "seconds": 0.56774236199999
+      },
+      "nested_command": {
+        "argv": [
+          "run",
+          "--locked",
+          "-p",
+          "xtask",
+          "--",
+          "parser-corpus-sweep",
+          "--manifest",
+          ".ci/common-corpus-manifest.txt",
+          "--enforce",
+          "--receipt"
+        ],
+        "cwd": "/workspace/scratch/proof19367/consumer checkout; fresh"
+      },
+      "nested_executable": "/workspace/scratch/proof19367/devplane/f647ab34a0a8-linux-aab5b9d906668387/worktrees/1f236582c21e1e4a0abf7c5c9c31859a3f27fbf82c5a703fcb20352debc7a98d/target/debug/xtask",
+      "settlement": {
+        "lease_released": true,
+        "proof": "kernel ECHILD (__WALL)",
+        "tree_settled": true
+      },
+      "shard_exit": 0,
+      "shard_summary": {
+        "gates": [
+          {
+            "blocked_by": [],
+            "command": [
+              "/workspace/scratch/proof19367/producer-xtask",
+              "--worktree-root",
+              "/workspace/scratch/proof19367/consumer checkout; fresh",
+              "gates",
+              "--gate",
+              "common_corpus_clean",
+              "--gate-policy",
+              "/workspace/scratch/proof19367/consumer checkout; fresh/.ci/gate-policy.yaml",
+              "--receipt",
+              "--receipt-path",
+              "/workspace/scratch/proof19367/consumer checkout; fresh/target/receipts/shards/common_corpus_clean.json"
+            ],
+            "duration_ms": 2037,
+            "exit_code": 0,
+            "gate_name": "common_corpus_clean",
+            "message": null,
+            "receipt_path": "/workspace/scratch/proof19367/consumer checkout; fresh/target/receipts/shards/common_corpus_clean.json",
+            "receipt_status": "pass",
+            "reproduce": "/workspace/scratch/proof19367/producer-xtask --worktree-root '/workspace/scratch/proof19367/consumer checkout; fresh' gates --gate common_corpus_clean --gate-policy '/workspace/scratch/proof19367/consumer checkout; fresh/.ci/gate-policy.yaml' --receipt --receipt-path '/workspace/scratch/proof19367/consumer checkout; fresh/target/receipts/shards/common_corpus_clean.json'",
+            "result": "success"
+          }
+        ],
+        "schema_version": "ci_gate_shard.v1",
+        "selected_gates": [
+          "common_corpus_clean"
+        ],
+        "subject_sha": "8cd793ecb1ff7f0aafd4e88062a7953c3cf7709e",
+        "summary": {
+          "non_success": 0,
+          "non_success_gates": [],
+          "overall_status": "passed",
+          "success": 1,
+          "total": 1
+        }
+      },
+      "wall_seconds": 2.2342976350000754
+    },
+    "mismatched-subject": {
+      "cargo_jsonl_sha256": "646ac6f85d26dea7d9b3fb3e473ab7bbb87e7119ebaf401664213827154ad0ec",
+      "corpus_receipt": {
+        "clean_files": 10,
+        "commit": "8cd793e",
+        "corpus_profile": "common",
+        "corpus_roots": [
+          ".ci/common-corpus-manifest.txt"
+        ],
+        "elapsed_secs": 0.013773208,
+        "files_unreadable": 0,
+        "files_with_catastrophic_parse_failure": 0,
+        "files_with_error_nodes": 0,
+        "files_with_errors": 0,
+        "files_with_structured_recovery_only": 0,
+        "first_error_buckets": {},
+        "first_unrecovered_error_node_buckets": {},
+        "perl_version": "5.040001",
+        "phase_timings": {
+          "discovery_ms": 12,
+          "file_io_ms": 0,
+          "parse_ms": 1,
+          "total_ms": 13
+        },
+        "recovered_node_count": 0,
+        "resolved_roots_count": 10,
+        "schema_version": 1,
+        "slowest_files": [
+          {
+            "line_count": 110,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/Config.pm"
+          },
+          {
+            "line_count": 28,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/File/Spec.pm"
+          },
+          {
+            "line_count": 18,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/bytes.pm"
+          },
+          {
+            "line_count": 15,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/integer.pm"
+          },
+          {
+            "line_count": 27,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/utf8.pm"
+          },
+          {
+            "line_count": 356,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl/5.40/Encode/Encoding.pm"
+          },
+          {
+            "line_count": 521,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl/5.40/I18N/Langinfo.pm"
+          },
+          {
+            "line_count": 188,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl/5.40/MIME/Base64.pm"
+          },
+          {
+            "line_count": 164,
+            "parse_duration_ms": 0,
+            "path": "Tie/Scalar.pm"
+          },
+          {
+            "line_count": 43,
+            "parse_duration_ms": 0,
+            "path": "subs.pm"
+          }
+        ],
+        "timestamp": "2026-11-30T20:36:39.352489992+00:00",
+        "total_dirty_files": 0,
+        "total_error_nodes": 0,
+        "total_files": 10
+      },
+      "freshness": {
+        "fresh": 335
+      },
+      "gate_receipt": {
+        "agent_receipt": {
+          "failures": [],
+          "is_latest": true,
+          "plan": {
+            "base": "HEAD",
+            "fallback_used": false,
+            "package_args": [],
+            "scope_ok": true,
+            "selected": [
+              {
+                "name": "common_corpus_clean",
+                "reason": "selected by static policy filter",
+                "role": "static"
+              }
+            ],
+            "skipped": []
+          },
+          "scope": {
+            "direct_crates": [],
+            "reverse_deps": [],
+            "risk_tags": []
+          },
+          "selected_lanes": [],
+          "sha": "8cd793ecb1ff7f0aafd4e88062a7953c3cf7709e",
+          "suggested_next_actions": [
+            "No blocking failures detected. Proceed with review or merge flow."
+          ],
+          "tier": "merge_gate"
+        },
+        "gates": [
+          {
+            "command": "cargo run --locked -p xtask -- parser-corpus-sweep --manifest .ci/common-corpus-manifest.txt --enforce --receipt",
+            "duration_ms": 300,
+            "exit_code": 0,
+            "gate_name": "common_corpus_clean",
+            "log_path": "logs/common_corpus_clean.log",
+            "output_summary": "      0 ms  (    18 LOC)  x86_64-linux-gnu/perl-base/bytes.pm\n      0 ms  (    15 LOC)  x86_64-linux-gnu/perl-base/integer.pm\n      0 ms  (    27 LOC)  x86_64-linux-gnu/perl-base/utf8.pm\n      0 ms  (   356 LOC)  x86_64-linux-gnu/perl/5.40/Encode/Encoding.pm\n      0 ms  (   521 LOC)  x86_64-linux-gnu/perl/5.40/I18N/Langinfo.pm\n      0 ms  (   188 LOC)  x86_64-linux-gnu/perl/5.40/MIME/Base64.pm\n      0 ms  (   164 LOC)  Tie/Scalar.pm\n      0 ms  (    43 LOC)  subs.pm\nStrict clean: all 10 files parse without errors\nReceipt written to: /workspace/scratch/proof19367/consumer checkout; fresh/target/receipts/common-corpus-sweep.json",
+            "required": true,
+            "status": "pass",
+            "tier": "merge_gate"
+          }
+        ],
+        "metadata": {
+          "environment": {
+            "nix_shell": false,
+            "type": "local"
+          },
+          "git_branch": "HEAD",
+          "git_dirty": false,
+          "git_sha": "8cd793ecb1ff7f0aafd4e88062a7953c3cf7709e",
+          "git_sha_short": "8cd793e",
+          "platform": {
+            "arch": "x86_64",
+            "cpu_cores": 4,
+            "is_wsl": false,
+            "memory_gb": 17.58584976196289,
+            "os": "linux",
+            "os_version": "6.18.57"
+          },
+          "timestamp": "2026-11-30T20:36:39Z",
+          "toolchain": {
+            "cargo_version": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+            "rustc_semver": "1.95.0",
+            "rustc_version": "rustc 1.95.0 (59807616e 2026-04-14)"
+          },
+          "trigger": "manual"
+        },
+        "schema_version": "gates.v1",
+        "summary": {
+          "failed": 0,
+          "overall_status": "pass",
+          "passed": 1,
+          "skipped": 0,
+          "tier_results": {
+            "merge_gate": {
+              "duration_ms": 300,
+              "failed": 0,
+              "passed": 1,
+              "skipped": 0,
+              "total": 1
+            }
+          },
+          "total_duration_ms": 361,
+          "total_gates": 1
+        }
+      },
+      "nested": {
+        "exit": 0,
+        "seconds": 0.270840102999955
+      },
+      "nested_command": {
+        "argv": [
+          "run",
+          "--locked",
+          "-p",
+          "xtask",
+          "--",
+          "parser-corpus-sweep",
+          "--manifest",
+          ".ci/common-corpus-manifest.txt",
+          "--enforce",
+          "--receipt"
+        ],
+        "cwd": "/workspace/scratch/proof19367/consumer checkout; fresh"
+      },
+      "nested_executable": "/workspace/scratch/proof19367/devplane/f647ab34a0a8-linux-aab5b9d906668387/worktrees/1f236582c21e1e4a0abf7c5c9c31859a3f27fbf82c5a703fcb20352debc7a98d/target/debug/xtask",
+      "settlement": {
+        "lease_released": true,
+        "proof": "kernel ECHILD (__WALL)",
+        "tree_settled": true
+      },
+      "shard_exit": 1,
+      "shard_summary": {
+        "gates": [
+          {
+            "blocked_by": [],
+            "command": [
+              "/workspace/scratch/proof19367/producer-xtask",
+              "--worktree-root",
+              "/workspace/scratch/proof19367/consumer checkout; fresh",
+              "gates",
+              "--gate",
+              "common_corpus_clean",
+              "--gate-policy",
+              "/workspace/scratch/proof19367/consumer checkout; fresh/.ci/gate-policy.yaml",
+              "--receipt",
+              "--receipt-path",
+              "/workspace/scratch/proof19367/consumer checkout; fresh/target/receipts/shards/common_corpus_clean.json"
+            ],
+            "duration_ms": 1183,
+            "exit_code": 0,
+            "gate_name": "common_corpus_clean",
+            "message": "receipt subject '8cd793ecb1ff7f0aafd4e88062a7953c3cf7709e' does not match '0000000000000000000000000000000000000000'",
+            "receipt_path": "/workspace/scratch/proof19367/consumer checkout; fresh/target/receipts/shards/common_corpus_clean.json",
+            "receipt_status": null,
+            "reproduce": "/workspace/scratch/proof19367/producer-xtask --worktree-root '/workspace/scratch/proof19367/consumer checkout; fresh' gates --gate common_corpus_clean --gate-policy '/workspace/scratch/proof19367/consumer checkout; fresh/.ci/gate-policy.yaml' --receipt --receipt-path '/workspace/scratch/proof19367/consumer checkout; fresh/target/receipts/shards/common_corpus_clean.json'",
+            "result": "instrument_failure"
+          }
+        ],
+        "schema_version": "ci_gate_shard.v1",
+        "selected_gates": [
+          "common_corpus_clean"
+        ],
+        "subject_sha": "0000000000000000000000000000000000000000",
+        "summary": {
+          "non_success": 1,
+          "non_success_gates": [
+            "common_corpus_clean"
+          ],
+          "overall_status": "failed",
+          "success": 0,
+          "total": 1
+        }
+      },
+      "wall_seconds": 1.3170714679999946
+    },
+    "verified-same-path": {
+      "cargo_jsonl_sha256": "53b310799797b6fd4aca31cc532fa65f1f70572090de3f6245879b82eb6d6d2d",
+      "corpus_receipt": {
+        "clean_files": 10,
+        "commit": "8cd793e",
+        "corpus_profile": "common",
+        "corpus_roots": [
+          ".ci/common-corpus-manifest.txt"
+        ],
+        "elapsed_secs": 0.033984176,
+        "files_unreadable": 0,
+        "files_with_catastrophic_parse_failure": 0,
+        "files_with_error_nodes": 0,
+        "files_with_errors": 0,
+        "files_with_structured_recovery_only": 0,
+        "first_error_buckets": {},
+        "first_unrecovered_error_node_buckets": {},
+        "perl_version": "5.040001",
+        "phase_timings": {
+          "discovery_ms": 32,
+          "file_io_ms": 0,
+          "parse_ms": 1,
+          "total_ms": 33
+        },
+        "recovered_node_count": 0,
+        "resolved_roots_count": 10,
+        "schema_version": 1,
+        "slowest_files": [
+          {
+            "line_count": 110,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/Config.pm"
+          },
+          {
+            "line_count": 28,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/File/Spec.pm"
+          },
+          {
+            "line_count": 18,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/bytes.pm"
+          },
+          {
+            "line_count": 15,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/integer.pm"
+          },
+          {
+            "line_count": 27,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl-base/utf8.pm"
+          },
+          {
+            "line_count": 356,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl/5.40/Encode/Encoding.pm"
+          },
+          {
+            "line_count": 521,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl/5.40/I18N/Langinfo.pm"
+          },
+          {
+            "line_count": 188,
+            "parse_duration_ms": 0,
+            "path": "x86_64-linux-gnu/perl/5.40/MIME/Base64.pm"
+          },
+          {
+            "line_count": 164,
+            "parse_duration_ms": 0,
+            "path": "Tie/Scalar.pm"
+          },
+          {
+            "line_count": 43,
+            "parse_duration_ms": 0,
+            "path": "subs.pm"
+          }
+        ],
+        "timestamp": "2026-11-30T20:38:41.861664890+00:00",
+        "total_dirty_files": 0,
+        "total_error_nodes": 0,
+        "total_files": 10
+      },
+      "freshness": {
+        "fresh": 335
+      },
+      "gate_receipt": {
+        "agent_receipt": {
+          "failures": [],
+          "is_latest": true,
+          "plan": {
+            "base": "HEAD",
+            "fallback_used": false,
+            "package_args": [],
+            "scope_ok": true,
+            "selected": [
+              {
+                "name": "common_corpus_clean",
+                "reason": "selected by static policy filter",
+                "role": "static"
+              }
+            ],
+            "skipped": []
+          },
+          "scope": {
+            "direct_crates": [],
+            "reverse_deps": [],
+            "risk_tags": []
+          },
+          "selected_lanes": [],
+          "sha": "8cd793ecb1ff7f0aafd4e88062a7953c3cf7709e",
+          "suggested_next_actions": [
+            "No blocking failures detected. Proceed with review or merge flow."
+          ],
+          "tier": "merge_gate"
+        },
+        "gates": [
+          {
+            "command": "cargo run --locked -p xtask -- parser-corpus-sweep --manifest .ci/common-corpus-manifest.txt --enforce --receipt",
+            "duration_ms": 1001,
+            "exit_code": 0,
+            "gate_name": "common_corpus_clean",
+            "log_path": "logs/common_corpus_clean.log",
+            "output_summary": "      0 ms  (    18 LOC)  x86_64-linux-gnu/perl-base/bytes.pm\n      0 ms  (    15 LOC)  x86_64-linux-gnu/perl-base/integer.pm\n      0 ms  (    27 LOC)  x86_64-linux-gnu/perl-base/utf8.pm\n      0 ms  (   356 LOC)  x86_64-linux-gnu/perl/5.40/Encode/Encoding.pm\n      0 ms  (   521 LOC)  x86_64-linux-gnu/perl/5.40/I18N/Langinfo.pm\n      0 ms  (   188 LOC)  x86_64-linux-gnu/perl/5.40/MIME/Base64.pm\n      0 ms  (   164 LOC)  Tie/Scalar.pm\n      0 ms  (    43 LOC)  subs.pm\nStrict clean: all 10 files parse without errors\nReceipt written to: /workspace/scratch/proof19367/source/target/receipts/common-corpus-sweep.json",
+            "required": true,
+            "status": "pass",
+            "tier": "merge_gate"
+          }
+        ],
+        "metadata": {
+          "environment": {
+            "nix_shell": false,
+            "type": "local"
+          },
+          "git_branch": "HEAD",
+          "git_dirty": false,
+          "git_sha": "8cd793ecb1ff7f0aafd4e88062a7953c3cf7709e",
+          "git_sha_short": "8cd793e",
+          "platform": {
+            "arch": "x86_64",
+            "cpu_cores": 4,
+            "is_wsl": false,
+            "memory_gb": 17.58584976196289,
+            "os": "linux",
+            "os_version": "6.18.57"
+          },
+          "timestamp": "2026-11-30T20:38:40Z",
+          "toolchain": {
+            "cargo_version": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+            "rustc_semver": "1.95.0",
+            "rustc_version": "rustc 1.95.0 (59807616e 2026-04-14)"
+          },
+          "trigger": "manual"
+        },
+        "schema_version": "gates.v1",
+        "summary": {
+          "failed": 0,
+          "overall_status": "pass",
+          "passed": 1,
+          "skipped": 0,
+          "tier_results": {
+            "merge_gate": {
+              "duration_ms": 1001,
+              "failed": 0,
+              "passed": 1,
+              "skipped": 0,
+              "total": 1
+            }
+          },
+          "total_duration_ms": 1093,
+          "total_gates": 1
+        }
+      },
+      "nested": {
+        "exit": 0,
+        "seconds": 0.9658030269999927
+      },
+      "nested_command": {
+        "argv": [
+          "run",
+          "--locked",
+          "-p",
+          "xtask",
+          "--",
+          "parser-corpus-sweep",
+          "--manifest",
+          ".ci/common-corpus-manifest.txt",
+          "--enforce",
+          "--receipt"
+        ],
+        "cwd": "/workspace/scratch/proof19367/source"
+      },
+      "nested_executable": "/workspace/scratch/proof19367/devplane/f647ab34a0a8-linux-43b35bfaeb204004/worktrees/db08bba99af241b23d724e1c82e2ff59ccc6dab274b0b88887a010d996beac33/target/debug/xtask",
+      "settlement": {
+        "lease_released": true,
+        "proof": "kernel ECHILD (__WALL)",
+        "tree_settled": true
+      },
+      "shard_exit": 0,
+      "shard_summary": {
+        "gates": [
+          {
+            "blocked_by": [],
+            "command": [
+              "/workspace/scratch/proof19367/corpus-continuation/installed-same-path/xtask",
+              "--worktree-root",
+              "/workspace/scratch/proof19367/source",
+              "gates",
+              "--gate",
+              "common_corpus_clean",
+              "--gate-policy",
+              "/workspace/scratch/proof19367/source/.ci/gate-policy.yaml",
+              "--receipt",
+              "--receipt-path",
+              "/workspace/scratch/proof19367/source/target/receipts/shards/common_corpus_clean.json"
+            ],
+            "duration_ms": 2308,
+            "exit_code": 0,
+            "gate_name": "common_corpus_clean",
+            "message": null,
+            "receipt_path": "/workspace/scratch/proof19367/source/target/receipts/shards/common_corpus_clean.json",
+            "receipt_status": "pass",
+            "reproduce": "/workspace/scratch/proof19367/corpus-continuation/installed-same-path/xtask --worktree-root /workspace/scratch/proof19367/source gates --gate common_corpus_clean --gate-policy /workspace/scratch/proof19367/source/.ci/gate-policy.yaml --receipt --receipt-path /workspace/scratch/proof19367/source/target/receipts/shards/common_corpus_clean.json",
+            "result": "success"
+          }
+        ],
+        "schema_version": "ci_gate_shard.v1",
+        "selected_gates": [
+          "common_corpus_clean"
+        ],
+        "subject_sha": "8cd793ecb1ff7f0aafd4e88062a7953c3cf7709e",
+        "summary": {
+          "non_success": 0,
+          "non_success_gates": [],
+          "overall_status": "passed",
+          "success": 1,
+          "total": 1
+        }
+      },
+      "wall_seconds": 2.472698838000042
+    }
+  },
+  "previous_source_receipt": "fa7c3b28ba3b934dcc90863050ee53d1519a26a5",
+  "producer_xtask_sha256": "b827d034680ce294bc03d23e1967fefafb4dcd69d6980007e6e199628b178d68",
+  "source_sha": "8cd793ecb1ff7f0aafd4e88062a7953c3cf7709e",
+  "source_tree": "7731be6e3c5f010cb0b3630aea95956d400f6613",
+  "transport_helper_source": "057132a079f865eae4bd4f2fd8a9bfae485f9935:scripts/ci/xtask_artifact.py",
+  "warm_consumer_xtask_sha256": "c6cf6b8efb4aa42562501d38bbeb287aa9532da43ab7959c4bda308c63919422"
+}

@@ -34,3 +34,34 @@ The checked-in `common_corpus_clean` gate also reached `cargo run --locked -p xt
 ## Owner action
 
 Keep #19370 scoped to selecting the validated consumer checkout. For #9178, record this full workspace-generation/native-timestamp option as reusing dependencies only for this workload. Take the executable comparison to the existing #19502 owner. Price one producer, artifact upload and all shard downloads, complete gate execution including the `common_corpus_clean` nested Cargo path on this candidate, and any cold fallback or partial-rerun cost. Verify dispatch on #19502's own source and toolchain. This pair completed the real README gate and exercised the corpus gate up to its nested Cargo invocation. Protected qualification on #17900 / #19326, strategy selection across lanes and release remain separate.
+
+## Full corpus gate follow-up
+
+The local #19370 shard reached the real nested Cargo invocation and passed. The earlier tripwire result above identified the invocation. The [native receipts, Cargo counts and cost components](2026-11-30-xtask-corpus-gate.json) record the subsequent end-to-end exercise on the same binaries and checkouts.
+
+From the nested directory in the validated consumer, the unchanged shard entry point launched the retained producer executable for `common_corpus_clean`. Its checked-in policy requested `cargo run --locked -p xtask -- parser-corpus-sweep --manifest .ci/common-corpus-manifest.txt --enforce --receipt`. A fixture launcher admitted exactly this nested request through the repository's `scripts/cargo-admitted` using the same private, already-built consumer outputs. It added Cargo JSON diagnostics, ran offline, separated the diagnostic stream from the program output and guarded against fresh compilation. The program, policy arguments, gate watchdog, exit checks and receipt validation ran normally. Admission overhead is included.
+
+| Observation | Shard wall | Nested invocation | Cargo fresh / rebuilt | Corpus | Shard exit |
+|---|---:|---:|---:|---|---:|
+| Fresh-checkout consumer after its previously measured rebuild | 2.234 s | 0.568 s | 335 / 0 | 10 of 10 clean, 0 error nodes | 0 |
+| Same consumer, deliberately wrong expected SHA | 1.317 s | 0.271 s | 335 / 0 | 10 of 10 clean, child exit 0 | 1 |
+| Same-path install in the retained warm producer checkout | 2.473 s | 0.966 s | 335 / 0 | 10 of 10 clean, 0 error nodes | 0 |
+
+In the first row the outer executable was the saved producer binary at `b827d034…`. Cargo selected its consumer-local main binary at `c6cf6b8e…`. The wrong-subject row produced a valid native gate receipt for `8cd793ec…` and the shard rejected it against the supplied all-zero SHA. All three nested leases settled and released.
+
+For the third row, the exact Python artifact helper from #19502 packed the #19370 producer bytes with a local fixture identity and installed them at the permitted checkout path. The file bundle totaled 131,491,320 bytes. Pack took 0.474 s and install took 0.519 s. The installed path was passed to the shard and exposed as `CI_XTASK` by the real helper. The #19370 executable still launched Cargo. Cargo ran its own warm binary, byte-identical to the installed copy at a different inode. Separate install attempts rejected the relocated checkout (`identity mismatch: workspace`) and a wrong source SHA before creating either destination. These observations exercise the helper on #19370 bytes. The native #19502 direct-dispatch executable requires its own matching build.
+
+### Local producer and consumer cost
+
+| Measured components for one corpus shard | Producer | Consumer | Sum |
+|---|---:|---:|---:|
+| Full output generation, independent fresh checkout | 527.02 s build + save | 396.80 s clone + restore + rebuild + shard | 923.82 s |
+| Standalone pack/install, same original checkout with warm private Cargo outputs | 522.75 s build + pack | 2.99 s install + shard | 525.74 s |
+
+Both sums reuse the original 522.27 s producer observation. The second row already had every nested Cargo artifact at the original path. Its 525.74 s cannot price a separate cold runner. The first row includes the original 387.24 s workspace rebuild. The sums cover the listed local stages. Hosted upload, download, scheduling, additional shards, cold fallback and partial reruns remain unpriced.
+
+### Test for the #19502 owner
+
+#19370 sends the declared command into the shell executor. #19502 adds a Linux dispatch hook just before shell launch. Its exact `common_corpus_clean` mapping executes the active verified binary with the literal parser arguments. The artifact manifest also binds the checkout path. The native parser writes its receipt beneath `project_root()`. [#19370 policy](https://github.com/EffortlessMetrics/perl-lsp-swarm/blob/8cd793ecb1ff7f0aafd4e88062a7953c3cf7709e/.ci/gate-policy.yaml#L1685) · [#19370 executor](https://github.com/EffortlessMetrics/perl-lsp-swarm/blob/8cd793ecb1ff7f0aafd4e88062a7953c3cf7709e/xtask/src/tasks/gates.rs#L2379) · [#19502 dispatch](https://github.com/EffortlessMetrics/perl-lsp-swarm/blob/057132a079f865eae4bd4f2fd8a9bfae485f9935/xtask/src/tasks/gates.rs#L2736) · [corpus mapping](https://github.com/EffortlessMetrics/perl-lsp-swarm/blob/057132a079f865eae4bd4f2fd8a9bfae485f9935/xtask/src/tasks/gates/shared_xtask.rs#L19) · [receipt writer](https://github.com/EffortlessMetrics/perl-lsp-swarm/blob/057132a079f865eae4bd4f2fd8a9bfae485f9935/xtask/src/tasks/parser_corpus_sweep.rs#L995)
+
+Use the incumbent's exact `057132a0`/Rust 1.100.0 binary, a verifier-approved matching checkout path and empty private consumer Cargo outputs. Run only the real corpus shard with a recorder that fails on any Cargo build/run and permits version queries. Require zero nested Cargo launches, 10/10 clean, child and shard exits 0, both receipts under the consumer root, and shard exit 1 for a wrong expected SHA. Keep the artifact helper's wrong-path refusal. That gives a comparable local direct-dispatch measurement without extending #19370's root-binding change. The current pair establishes local execution. Protected qualification and release remain outstanding.
