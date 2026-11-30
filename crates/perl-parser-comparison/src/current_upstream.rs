@@ -15,7 +15,7 @@ const MAX_ROOT_SEXP_BYTES: usize = 4_096;
 const MAX_ADAPTER_DIAGNOSTIC_BYTES: usize = 1_024;
 
 /// Checked-in machine-readable projection of [`CURRENT_UPSTREAM_SUBJECT`].
-pub const SUBJECT_MANIFEST_TOML: &str = include_str!("../upstream/ts-parser-perl-2.0.0.toml");
+pub const SUBJECT_MANIFEST_TOML: &str = include_str!("../upstream/ts-parser-perl-2.0.3.toml");
 
 /// One canonical exact manifest for the maintained-current upstream subject.
 pub const CURRENT_UPSTREAM_SUBJECT: CurrentUpstreamSubjectManifest =
@@ -23,17 +23,17 @@ pub const CURRENT_UPSTREAM_SUBJECT: CurrentUpstreamSubjectManifest =
         schema_version: "parser-comparison-subject.v1",
         subject_role: "current_upstream_tree_sitter",
         package_name: "ts-parser-perl",
-        package_version: "2.0.0",
-        package_requirement: "=2.0.0",
-        package_checksum: "db3cd8574afc19af4d3db44fe0cf94a5e8fc3f4056c0326baf5ba01a29666129",
+        package_version: "2.0.3",
+        package_requirement: "=2.0.3",
+        package_checksum: "668b3649f53eeb75113d9a758eaf7c0b92c949a3753ca16a68033933bd228792",
         upstream_repository: "https://github.com/tree-sitter-perl/tree-sitter-perl",
-        upstream_tag: "v2.0.0",
-        upstream_commit: "50904961d6a87c5191e611276aa2ecb9d66ca4ff",
+        upstream_tag: "v2.0.3",
+        upstream_commit: "d0a9590e3150543032a3b1703fd082b3f4656e45",
         tree_sitter_runtime_version: "0.26.13",
         tree_sitter_language_version: "0.1.9",
-        upstream_rust_version: "1.90",
-        semantic_digest: "sha256:04d53ad66db65863fd28f4f72d1dcb699a10cd43839c235e236f2b3d1b03d71e",
-        reviewed_on: "2026-09-23",
+        upstream_rust_version: "undeclared",
+        semantic_digest: "sha256:0f26d63e61767396566d6f0c1ab3d4219da10ddfbe454e99cbf5949f104f0aa3",
+        reviewed_on: "2026-11-30",
         refresh_owner: "#7255",
         claim_boundary: "exact current-upstream comparison subject; no consumer migration or superiority claim",
     };
@@ -115,7 +115,7 @@ impl CurrentUpstreamSubjectManifest {
         self.tree_sitter_language_version
     }
 
-    /// Minimum Rust version declared by the upstream package.
+    /// The upstream package's `rust-version`, or `"undeclared"` when it omits the field.
     pub const fn upstream_rust_version(&self) -> &'static str {
         self.upstream_rust_version
     }

@@ -26,10 +26,17 @@ tree-sitter-perl-c = { workspace = true, optional = true }
 tree-sitter = { workspace = true }
 walkdir = { workspace = true }
 
+[dev-dependencies]
+toml = "1.1.2"
+
 [[bin]]
 name = "corpus_differential"
 path = "src/bin/corpus_differential.rs"
 required-features = ["historical"]
+
+[[test]]
+name = "current_upstream_subject"
+required-features = ["current-upstream"]
 
 [[test]]
 name = "differential"

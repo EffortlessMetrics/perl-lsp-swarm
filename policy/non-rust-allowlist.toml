@@ -2758,19 +2758,19 @@ review_after = "2026-12-02"
 
 [[allow]]
 id = "non-rust-current-upstream-subject-manifest"
-path = "crates/perl-parser-comparison/upstream/ts-parser-perl-2.0.0.toml"
+path = "crates/perl-parser-comparison/upstream/ts-parser-perl-2.0.3.toml"
 kind = "config"
 language = "toml"
 surface = "source"
 classification = "generated"
 owner = "parser-comparison/#7255"
-reason = "Generated projection of CURRENT_UPSTREAM_SUBJECT — the exact maintained-current ts-parser-perl comparison subject manifest (#7255). Never edited independently; drift from the typed manifest authority fails the byte-exact contract test."
+reason = "Generated projection of CURRENT_UPSTREAM_SUBJECT — the exact maintained-current ts-parser-perl comparison subject manifest (#7255). The on-demand contract checks the rendered bytes and the Cargo pin when invoked."
 generated_by = "CurrentUpstreamSubjectManifest::render_toml (perl-parser-comparison)"
 covered_by = [
-  "cargo test -p perl-parser-comparison --no-default-features --features current-upstream --test current_upstream_subject --locked",
+  "just test-current-upstream-subject",
 ]
 created = "2026-08-17"
-review_after = "2026-11-17"
+review_after = "2027-02-28"
 
 [[allow]]
 id = "non-rust-Default-commands"

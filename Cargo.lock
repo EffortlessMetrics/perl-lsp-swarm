@@ -2092,6 +2092,7 @@ dependencies = [
  "perl-parser-pest",
  "serde_json",
  "sha2",
+ "toml",
  "tree-sitter",
  "tree-sitter-perl-c",
  "ts-parser-perl",

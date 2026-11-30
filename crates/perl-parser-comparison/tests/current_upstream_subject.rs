@@ -1,4 +1,3 @@
-#![cfg(feature = "current-upstream")]
 #![expect(
     clippy::expect_used,
     reason = "expect_err keeps negative-pin assertions compact in this integration test"
@@ -27,20 +26,20 @@ fn exact_subject_manifest_is_one_complete_authority() {
     assert_eq!(subject.schema_version(), "parser-comparison-subject.v1");
     assert_eq!(subject.subject_role(), "current_upstream_tree_sitter");
     assert_eq!(subject.package_name(), "ts-parser-perl");
-    assert_eq!(subject.package_version(), "2.0.0");
-    assert_eq!(subject.package_requirement(), "=2.0.0");
+    assert_eq!(subject.package_version(), "2.0.3");
+    assert_eq!(subject.package_requirement(), "=2.0.3");
     assert_eq!(
         subject.package_checksum(),
-        "db3cd8574afc19af4d3db44fe0cf94a5e8fc3f4056c0326baf5ba01a29666129"
+        "668b3649f53eeb75113d9a758eaf7c0b92c949a3753ca16a68033933bd228792"
     );
-    assert_eq!(subject.upstream_tag(), "v2.0.0");
-    assert_eq!(subject.upstream_commit(), "50904961d6a87c5191e611276aa2ecb9d66ca4ff");
+    assert_eq!(subject.upstream_tag(), "v2.0.3");
+    assert_eq!(subject.upstream_commit(), "d0a9590e3150543032a3b1703fd082b3f4656e45");
     assert_eq!(subject.tree_sitter_runtime_version(), "0.26.13");
     assert_eq!(subject.tree_sitter_language_version(), "0.1.9");
-    assert_eq!(subject.upstream_rust_version(), "1.90");
+    assert_eq!(subject.upstream_rust_version(), "undeclared");
     assert_eq!(
         subject.semantic_digest(),
-        "sha256:04d53ad66db65863fd28f4f72d1dcb699a10cd43839c235e236f2b3d1b03d71e"
+        "sha256:0f26d63e61767396566d6f0c1ab3d4219da10ddfbe454e99cbf5949f104f0aa3"
     );
     assert_eq!(
         subject.semantic_identity(),
@@ -71,12 +70,12 @@ fn semantic_digest_is_derived_from_canonical_semantic_json() {
 
 #[test]
 fn floating_or_compatible_requirements_are_rejected() {
-    assert!(validate_exact_package_requirement("=2.0.0").is_ok());
+    assert!(validate_exact_package_requirement("=2.0.3").is_ok());
 
-    for requirement in ["2.0.0", "^2.0.0", "~2.0.0", ">=2.0.0", "*"] {
+    for requirement in ["2.0.3", "^2.0.3", "~2.0.3", ">=2.0.3", "*"] {
         let error = validate_exact_package_requirement(requirement)
             .expect_err("non-exact requirement must fail");
-        assert_eq!(error.expected(), "=2.0.0");
+        assert_eq!(error.expected(), "=2.0.3");
         assert_eq!(error.actual(), requirement);
     }
 }
@@ -172,73 +171,75 @@ fn exposes_only_the_exact_pinned_query_and_node_type_surfaces() -> Result<(), Bo
     Ok(())
 }
 
+fn manifest_pins_subject(manifest: &toml::Table) -> bool {
+    let subject = &CURRENT_UPSTREAM_SUBJECT;
+    let Some(dependency) =
+        manifest.get("dependencies").and_then(|deps| deps.get(subject.package_name()))
+    else {
+        return false;
+    };
+    let package =
+        dependency.get("package").and_then(toml::Value::as_str).unwrap_or(subject.package_name());
+    package == subject.package_name()
+        && dependency.get("version").and_then(toml::Value::as_str)
+            == Some(subject.package_requirement())
+        && dependency.get("optional").and_then(toml::Value::as_bool) == Some(true)
+}
+
+#[test]
+fn commented_exact_pin_cannot_mask_a_floating_dependency() -> Result<(), Box<dyn Error>> {
+    let subject = &CURRENT_UPSTREAM_SUBJECT;
+    let manifest = format!(
+        r#"[dependencies]
+# ts-parser-perl = {{ version = "{}", optional = true }}
+ts-parser-perl = {{ optional = true, version = "^{}" }}
+"#,
+        subject.package_requirement(),
+        subject.package_version()
+    );
+    assert!(!manifest_pins_subject(&manifest.parse()?));
+    Ok(())
+}
+
 #[test]
 fn manifest_and_lock_bind_the_exact_crates_io_subject() -> Result<(), Box<dyn Error>> {
+    let subject = &CURRENT_UPSTREAM_SUBJECT;
     let manifest = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))?;
-    assert!(manifest.contains(&format!(
-        "ts-parser-perl = {{ version = \"{}\", optional = true }}",
-        CURRENT_UPSTREAM_SUBJECT.package_requirement()
-    )));
-    assert!(!manifest.contains("ts-parser-perl = \"2.0.0\""));
-
-    let lock = fs::read_to_string(workspace_root().join("Cargo.lock"))?;
-
-    // Bind every fact to the named [[package]] block, not to a substring
-    // anywhere in the lockfile: a workspace may resolve several versions of
-    // the same crate, and a bare `contains` cannot prove which package a
-    // version or checksum belongs to.
-    let subject_block = package_block(&lock, CURRENT_UPSTREAM_SUBJECT.package_name())
-        .ok_or("lockfile has no ts-parser-perl package block")?;
     assert!(
-        subject_block
-            .contains(&format!("version = \"{}\"", CURRENT_UPSTREAM_SUBJECT.package_version())),
-        "the ts-parser-perl package block must pin the exact manifest version"
-    );
-    assert!(
-        subject_block
-            .contains("source = \"registry+https://github.com/rust-lang/crates.io-index\""),
-        "the ts-parser-perl package block must come from crates.io"
-    );
-    assert!(
-        subject_block
-            .contains(&format!("checksum = \"{}\"", CURRENT_UPSTREAM_SUBJECT.package_checksum())),
-        "the ts-parser-perl package block must carry the manifest checksum"
+        manifest_pins_subject(&manifest.parse()?),
+        "the active dependency must pin {}",
+        subject.package_requirement()
     );
 
-    // The runtime/bridge binding is only unambiguous when the lockfile
-    // resolves exactly one version of each; reject a split resolution instead
-    // of silently matching one of several.
-    for (package, expected_version) in [
-        ("tree-sitter", CURRENT_UPSTREAM_SUBJECT.tree_sitter_runtime_version()),
-        ("tree-sitter-language", CURRENT_UPSTREAM_SUBJECT.tree_sitter_language_version()),
+    let lock = fs::read_to_string(workspace_root().join("Cargo.lock"))?.parse::<toml::Table>()?;
+    let packages =
+        lock.get("package").and_then(toml::Value::as_array).ok_or("missing lockfile packages")?;
+    let upstream = unique_package(packages, subject.package_name())?;
+    assert_eq!(upstream["version"].as_str(), Some(subject.package_version()));
+    assert_eq!(
+        upstream["source"].as_str(),
+        Some("registry+https://github.com/rust-lang/crates.io-index")
+    );
+    assert_eq!(upstream["checksum"].as_str(), Some(subject.package_checksum()));
+
+    for (name, version) in [
+        ("tree-sitter", subject.tree_sitter_runtime_version()),
+        ("tree-sitter-language", subject.tree_sitter_language_version()),
     ] {
-        let blocks = package_blocks(&lock, package);
-        assert_eq!(
-            blocks.len(),
-            1,
-            "lockfile must resolve exactly one {package} version for the manifest binding to be \
-             unambiguous"
-        );
-        assert!(
-            blocks[0].contains(&format!("version = \"{expected_version}\"")),
-            "the single {package} resolution must match the manifest"
-        );
+        assert_eq!(unique_package(packages, name)?["version"].as_str(), Some(version));
     }
     Ok(())
 }
 
-/// All `[[package]]` blocks in a lockfile whose package name is exactly `name`.
-fn package_blocks<'a>(lock: &'a str, name: &str) -> Vec<&'a str> {
-    lock.split("[[package]]")
-        .map(str::trim_start)
-        .filter(|block| block.starts_with(&format!("name = \"{name}\"\n")))
-        .collect()
-}
-
-/// The unique `[[package]]` block for `name`, when exactly one exists.
-fn package_block<'a>(lock: &'a str, name: &str) -> Option<&'a str> {
-    let blocks = package_blocks(lock, name);
-    (blocks.len() == 1).then_some(blocks[0])
+/// Refuse a missing or split resolution before binding any version or checksum.
+fn unique_package<'a>(packages: &'a [toml::Value], name: &str) -> Result<&'a toml::Value, String> {
+    let mut matches =
+        packages.iter().filter(|p| p.get("name").and_then(toml::Value::as_str) == Some(name));
+    let package = matches.next().ok_or_else(|| format!("lockfile has no {name} package"))?;
+    if matches.next().is_some() {
+        return Err(format!("lockfile has multiple {name} packages"));
+    }
+    Ok(package)
 }
 
 #[test]

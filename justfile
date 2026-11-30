@@ -58,6 +58,9 @@ agent-test package selector *args:
     esac
     exec ./scripts/cargo-admitted test -p "$1" --profile agent --locked "${@:2}"
 
+# Exercise the exact upstream pin and its parser adapter after dependency or subject changes.
+test-current-upstream-subject: (agent-test "perl-parser-comparison" "--test" "current_upstream_subject" "--no-default-features" "--features" "current-upstream")
+
 # Legacy cargo-safe compatibility lint; not host admission. See docs/agents/CARGO_STORAGE.md#staged-native-clippy for the separately qualified route.
 agent-clippy:
     {{cargo_safe}} clippy --workspace --all-targets --profile agent --locked -- -D warnings -A missing_docs

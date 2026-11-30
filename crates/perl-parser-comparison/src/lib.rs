@@ -41,6 +41,10 @@
 //!     --no-default-features --features current-upstream
 //! ```
 //!
+//! Run `just test-current-upstream-subject` when changing the upstream pin,
+//! its lockfile resolution, or the subject manifest. It selects the full
+//! `current_upstream_subject` integration target with only the upstream grammar.
+//!
 //! Grammar exclusivity is enforced by per-binary feature selection: every
 //! linking build (tests, bins, CI lanes) enables exactly one grammar feature,
 //! and the historical-only targets are gated with `required-features`. The
