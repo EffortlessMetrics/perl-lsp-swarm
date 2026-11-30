@@ -48,11 +48,19 @@ type WireRange = (u64, u64, u64, u64);
 /// The oracle names individual source lines, rather than searching for every
 /// occurrence of the callee name (which would include all negative controls).
 fn expected_token(source: &str, marker: &str) -> Result<(usize, WireRange), Box<dyn Error>> {
+    marked_token(source, marker, NAME)
+}
+
+fn marked_token(
+    source: &str,
+    marker: &str,
+    name: &str,
+) -> Result<(usize, WireRange), Box<dyn Error>> {
     let mut line_start = 0;
     for (line_number, line) in source.split_inclusive('\n').enumerate() {
         if line.contains(marker) {
-            let column = line.find(NAME).ok_or("marked line has no callee token")?;
-            let end = column + NAME.len();
+            let column = line.find(name).ok_or("marked line has no callee token")?;
+            let end = column + name.len();
             return Ok((
                 line_start + column,
                 (
@@ -78,8 +86,13 @@ struct UsageFixture {
 
 impl UsageFixture {
     fn indexed(source: &str) -> Result<Self, Box<dyn Error>> {
+        Self::indexed_named("bareword_usage.pl", source)
+    }
+
+    fn indexed_named(name: &str, source: &str) -> Result<Self, Box<dyn Error>> {
         let directory = tempdir()?;
-        let path = directory.path().join("bareword_usage.pl");
+        let path = directory.path().join(name);
+        fs::create_dir_all(path.parent().ok_or("missing parent directory")?)?;
         fs::write(&path, source)?;
         let uri = Url::from_file_path(&path).map_err(|()| "invalid file URI")?.to_string();
         let root_uri =
@@ -119,6 +132,18 @@ impl UsageFixture {
         Ok(fixture)
     }
 
+    fn add_indexed_file(&self, name: &str, source: &str) -> Result<(String, u32), Box<dyn Error>> {
+        let path = self._directory.path().join(name);
+        fs::write(&path, source)?;
+        let uri = Url::from_file_path(&path).map_err(|()| "invalid file URI")?.to_string();
+        self.server.test_apply_did_open(&uri, source, 1)?;
+        self.server.test_replace_document_without_index(&uri, source, 1)?;
+        let generation = self.server.test_document_generation(&uri).ok_or("missing document")?;
+        self.server.test_index_live_file(&uri, source, generation)?;
+        self.server.test_simulate_indexing_complete();
+        Ok((uri, generation))
+    }
+
     fn request(&self, method: &str, params: Value) -> Result<Value, Box<dyn Error>> {
         let id = self.request_id.get();
         self.request_id.set(id + 1);
@@ -150,6 +175,67 @@ impl UsageFixture {
             assert_eq!(current, self.indexed_generation);
         }
         assert_eq!(self.server.workspace_index_stale_for_any_open_document(), stale);
+        Ok(())
+    }
+
+    fn assert_bound_index(&self, source: &str) -> Result<(), Box<dyn Error>> {
+        use perl_workspace::semantic::queries::{QueryContext, SemanticQueries};
+        let index = self.server.coordinator().ok_or("missing coordinator")?.index();
+        for (declaration, call) in [
+            (MAIN_DECLARATION, "# first call"),
+            (LEXICAL_DECLARATION, "# lexical call"),
+            (OTHER_DECLARATION, "# other call"),
+        ] {
+            let (decl_start, _) = expected_token(source, declaration)?;
+            let (call_start, _) = expected_token(source, call)?;
+            let matched = index.with_semantic_queries_for_uri(&self.uri, |file_id, queries| {
+                let (entity, occurrence) = queries.symbol_at(file_id, call_start as u32)?;
+                assert_eq!(occurrence.kind, perl_semantic_facts::OccurrenceKind::Call);
+                let span = queries.anchor_source_span(entity.anchor_id?)?;
+                assert_eq!(
+                    (span.start_byte as usize, span.end_byte as usize),
+                    (decl_start, decl_start + NAME.len()),
+                    "{call} selected the wrong declaration"
+                );
+                let ctx = QueryContext::new(file_id, None, Some(decl_start as u32));
+                let matching = queries
+                    .definitions(NAME, &ctx)
+                    .into_iter()
+                    .filter(|candidate| candidate.entity_id == entity.id)
+                    .count();
+                assert_eq!(matching, 1);
+                Some(())
+            });
+            assert_eq!(matched, Some(Some(())), "missing canonical indexed call fact for {call}");
+        }
+        Ok(())
+    }
+
+    fn assert_noncall_queries(&self, source: &str) -> Result<(), Box<dyn Error>> {
+        for marker in [
+            "# before declaration",
+            "# hash key",
+            "# hash subscript",
+            "# module operand",
+            "# wrong package before declaration",
+        ] {
+            let (_, query) = expected_token(source, marker)?;
+            for include in [false, true] {
+                let result = self.request(
+                    "textDocument/references",
+                    json!({
+                        "textDocument": {"uri": self.uri},
+                        "position": {"line": query.0, "character": query.1},
+                        "context": {"includeDeclaration": include}
+                    }),
+                )?;
+                assert_eq!(
+                    result,
+                    json!([]),
+                    "negative query {marker}, includeDeclaration={include}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -198,6 +284,14 @@ impl UsageFixture {
             .collect::<Result<_, _>>()?;
         if include_declaration {
             expected.push(expected_token(source, declaration_marker)?.1);
+        }
+        if !self.server.workspace_index_stale_for_any_open_document() {
+            let traces = self.server.provider_decision_traces.lock();
+            let trace = traces.get("references").ok_or("missing references decision trace")?;
+            assert_eq!(
+                trace["answering_tier"], "semantic_source_backed",
+                "fresh request must consume the unified index: {trace}"
+            );
         }
         actual.sort_unstable();
         expected.sort_unstable();
@@ -283,12 +377,15 @@ fn bareword_references_have_exact_scoped_ranges_across_unsaved_edits() -> Result
 {
     let source = scoped_source(FIRST_CALL);
     let fixture = UsageFixture::indexed(&source)?;
+    fixture.assert_bound_index(&source)?;
+    fixture.assert_noncall_queries(&source)?;
     assert_scoped_references(&fixture, &source, &["# first call"])?;
     fixture.assert_index_generation(false)?;
 
     for (version, calls, markers) in edits() {
         let source = scoped_source(&calls);
         fixture.replace_unsaved(&source, version)?;
+        fixture.assert_noncall_queries(&source)?;
         assert_scoped_references(&fixture, &source, &markers)?;
         fixture.assert_index_generation(true)?;
     }
@@ -339,6 +436,19 @@ fn same_file_semantic_references_bind_the_visible_bareword_declaration()
             assert_eq!(actual, vec![(call_start, call_start + NAME.len())], "query {query}");
         }
     }
+    for marker in [
+        "# before declaration",
+        "# hash key",
+        "# hash subscript",
+        "# module operand",
+        "# wrong package before declaration",
+    ] {
+        let (offset, _) = expected_token(&source, marker)?;
+        assert!(
+            analyzer.find_all_references(offset, false).is_empty(),
+            "negative semantic query {marker}"
+        );
+    }
     Ok(())
 }
 
@@ -358,5 +468,331 @@ fn parenthesized_public_requests_have_a_working_positive_control() -> Result<(),
     }
     fixture.assert_code_lens(source, MAIN_DECLARATION, 1)?;
     fixture.assert_index_generation(false)?;
+    Ok(())
+}
+
+fn request_references(
+    fixture: &UsageFixture,
+    uri: &str,
+    line: u64,
+    column: u64,
+    include_declaration: bool,
+) -> Result<Vec<(String, WireRange)>, Box<dyn Error>> {
+    let result = fixture.request(
+        "textDocument/references",
+        json!({"textDocument":{"uri":uri},"position":{"line":line,"character":column},
+            "context":{"includeDeclaration":include_declaration}}),
+    )?;
+    let mut locations = Vec::new();
+    for row in result.as_array().ok_or("references must be an array")? {
+        locations.push((
+            row["uri"].as_str().ok_or("missing reference URI")?.to_owned(),
+            (
+                row["range"]["start"]["line"].as_u64().ok_or("missing start line")?,
+                row["range"]["start"]["character"].as_u64().ok_or("missing start column")?,
+                row["range"]["end"]["line"].as_u64().ok_or("missing end line")?,
+                row["range"]["end"]["character"].as_u64().ok_or("missing end column")?,
+            ),
+        ));
+    }
+    locations.sort_unstable();
+    Ok(locations)
+}
+
+fn reference_lens(fixture: &UsageFixture, name: &str, line: u64) -> Result<Value, Box<dyn Error>> {
+    let result =
+        fixture.request("textDocument/codeLens", json!({"textDocument":{"uri":fixture.uri}}))?;
+    result
+        .as_array()
+        .ok_or("codeLens must be an array")?
+        .iter()
+        .find(|lens| {
+            lens["data"]["kind"] == "subroutine"
+                && lens["data"]["name"] == name
+                && lens["range"]["start"]["line"] == line
+        })
+        .cloned()
+        .ok_or_else(|| "missing reference lens".into())
+}
+
+#[test]
+fn qualified_cross_file_references_and_lens_follow_the_current_caller() -> Result<(), Box<dyn Error>>
+{
+    let source = "package Parity;\nsub calc { return 1; }\n";
+    let caller = "use Parity;\nParity::calc();\nParity::calc();\n";
+    let fixture = UsageFixture::indexed_named("lib/Parity.pm", source)?;
+    let (caller_uri, caller_generation) = fixture.add_indexed_file("app.pl", caller)?;
+    fixture.add_indexed_file(
+        "other.pl",
+        "use v5.28; package Other; sub calc { 2 } calc(); { my sub calc { 3 } calc(); }",
+    )?;
+    fixture.assert_index_generation(false)?;
+
+    for (version, current_caller, expected_lines) in [
+        (1, caller.to_owned(), vec![1, 2]),
+        (2, format!("{caller}Parity::calc();\n"), vec![1, 2, 3]),
+        (3, format!("{caller}Other::calc();\n"), vec![1, 2]),
+        (4, "use Parity;\n".to_owned(), vec![]),
+    ] {
+        if version > 1 {
+            fixture.server.test_replace_document_without_index(
+                &caller_uri,
+                &current_caller,
+                version,
+            )?;
+        }
+        for include in [false, true] {
+            let mut expected: Vec<_> = expected_lines
+                .iter()
+                .map(|line| (caller_uri.clone(), (*line, 8, *line, 12)))
+                .collect();
+            if include {
+                expected.push((fixture.uri.clone(), (1, 4, 1, 8)));
+            }
+            expected.sort_unstable();
+            assert_eq!(
+                request_references(&fixture, &fixture.uri, 1, 4, include)?,
+                expected,
+                "caller version {version}"
+            );
+        }
+        let lens = reference_lens(&fixture, "calc", 1)?;
+        let resolved = fixture.request("codeLens/resolve", lens)?;
+        assert_eq!(
+            resolved["command"]["title"],
+            format!("{} references", expected_lines.len()),
+            "caller version {version}: {resolved}"
+        );
+        let index = fixture.server.coordinator().ok_or("missing coordinator")?.index();
+        assert_eq!(
+            index.indexed_generation(&caller_uri),
+            Some(caller_generation),
+            "the current caller must not be reindexed by requests"
+        );
+        if version == 1 {
+            let traces = fixture.server.provider_decision_traces.lock();
+            assert_eq!(
+                traces.get("references").ok_or("missing trace")?["answering_tier"],
+                "workspace_exact"
+            );
+        } else {
+            assert!(fixture.server.workspace_index_stale_for_any_open_document());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn coderef_argument_calls_keep_canonical_package_and_lexical_entities() -> Result<(), Box<dyn Error>>
+{
+    use perl_workspace::semantic::queries::SemanticQueries;
+    let source = "use v5.28;\nsub f { 1 } # package declaration\n{\nmy sub f { 2 } # lexical declaration\nmy $x = \\&f(1); # lexical call\n}\nmy $y = \\&f(1); # package call\n";
+    let fixture = UsageFixture::indexed(source)?;
+    let index = fixture.server.coordinator().ok_or("missing coordinator")?.index();
+    for (declaration, call) in
+        [("# package declaration", "# package call"), ("# lexical declaration", "# lexical call")]
+    {
+        let (decl_start, decl_range) = marked_token(source, declaration, "f")?;
+        let (call_start, call_range) = marked_token(source, call, "f")?;
+        let matched = index.with_semantic_queries_for_uri(&fixture.uri, |file_id, queries| {
+            let (entity, occurrence) = queries.symbol_at(file_id, call_start as u32)?;
+            assert_eq!(occurrence.kind, perl_semantic_facts::OccurrenceKind::Call);
+            let anchor = queries.anchor_source_span(entity.anchor_id?)?;
+            assert_eq!(
+                (anchor.start_byte as usize, anchor.end_byte as usize),
+                (decl_start, decl_start + 1),
+                "{call} must select its declaration, not the last same-named entry"
+            );
+            Some(())
+        });
+        assert_eq!(matched, Some(Some(())), "missing canonical identity for {call}");
+        assert_eq!(
+            request_references(&fixture, &fixture.uri, decl_range.0, decl_range.1, false)?,
+            [(fixture.uri.clone(), call_range)]
+        );
+        let lens = reference_lens(&fixture, "f", decl_range.0)?;
+        assert_eq!(fixture.request("codeLens/resolve", lens)?["command"]["title"], "1 reference");
+    }
+    Ok(())
+}
+
+#[test]
+fn forward_declaration_aliases_match_fresh_and_stale_requests() -> Result<(), Box<dyn Error>> {
+    let source = "use v5.28;\nmy sub f;\nsub f { 1 }\nmy $value = f;\n";
+    let fixture = UsageFixture::indexed(source)?;
+    let old_lens = reference_lens(&fixture, "f", 2)?;
+    for stale in [false, true] {
+        if stale {
+            fixture.replace_unsaved(&format!("{source}# unsaved edit\n"), 2)?;
+        }
+        for query in [(1, 7), (2, 4), (3, 12)] {
+            for include in [false, true] {
+                let mut expected = vec![(fixture.uri.clone(), (3, 12, 3, 13))];
+                if include {
+                    expected.extend([
+                        (fixture.uri.clone(), (1, 7, 1, 8)),
+                        (fixture.uri.clone(), (2, 4, 2, 5)),
+                    ]);
+                }
+                expected.sort_unstable();
+                assert_eq!(
+                    request_references(&fixture, &fixture.uri, query.0, query.1, include)?,
+                    expected,
+                    "stale={stale}, query={query:?}"
+                );
+            }
+        }
+    }
+    let resolved = fixture.request("codeLens/resolve", old_lens)?;
+    assert!(
+        resolved.get("command").is_none(),
+        "a lens from an earlier document generation must not acquire a new count"
+    );
+    Ok(())
+}
+
+#[test]
+fn selected_qualified_call_preserves_the_wire_token_and_prefix_boundary()
+-> Result<(), Box<dyn Error>> {
+    let source = "package Foo;\nsub f {}\nFoo::f();\n";
+    let fixture = UsageFixture::indexed(source)?;
+    for query in [(1, 4), (2, 5)] {
+        assert_eq!(
+            request_references(&fixture, &fixture.uri, query.0, query.1, false)?,
+            [(fixture.uri.clone(), (2, 5, 2, 6))]
+        );
+    }
+    assert!(request_references(&fixture, &fixture.uri, 2, 0, false)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn mixed_bareword_and_dynamic_requests_preserve_proven_calls_and_lexical_isolation()
+-> Result<(), Box<dyn Error>> {
+    let source_for = |calls: &str| {
+        format!(
+            "use v5.28;\nsub myConst () {{ 1 }} # main declaration\n{calls}my $object = bless {{}}, 'main';\n$object->myConst(); # dynamic call\n{{\nmy sub myConst () {{ 2 }} # lexical declaration\nmy $inside = myConst(); # lexical call\n}}\n"
+        )
+    };
+    let source = source_for(FIRST_CALL);
+    let fixture = UsageFixture::indexed(&source)?;
+    let mut versions = vec![(1, FIRST_CALL.to_owned(), vec!["# first call"])];
+    versions.extend(edits());
+    for (version, calls, markers) in versions {
+        let source = source_for(&calls);
+        if version > 1 {
+            fixture.replace_unsaved(&source, version)?;
+        }
+        let (_, declaration) = expected_token(&source, MAIN_DECLARATION)?;
+        let mut query_markers = vec![MAIN_DECLARATION];
+        if let Some(marker) = markers.first() {
+            query_markers.push(marker);
+        }
+        for query_marker in query_markers {
+            let (_, query) = expected_token(&source, query_marker)?;
+            for include in [false, true] {
+                let mut expected: Vec<_> = markers
+                    .iter()
+                    .chain(std::iter::once(&"# dynamic call"))
+                    .map(|marker| {
+                        expected_token(&source, marker)
+                            .map(|(_, range)| (fixture.uri.clone(), range))
+                    })
+                    .collect::<Result<_, _>>()?;
+                if include {
+                    expected.push((fixture.uri.clone(), declaration));
+                }
+                expected.sort_unstable();
+                assert_eq!(
+                    request_references(&fixture, &fixture.uri, query.0, query.1, include)?,
+                    expected,
+                    "version {version}, query {query_marker}"
+                );
+                let traces = fixture.server.provider_decision_traces.lock();
+                assert_eq!(
+                    traces.get("references").ok_or("missing trace")?["answering_tier"],
+                    "semantic_analyzer",
+                    "an unknown-method compatibility answer must not claim exact source-backed identity"
+                );
+            }
+        }
+        let (_, lexical) = expected_token(&source, LEXICAL_DECLARATION)?;
+        let (_, lexical_call) = expected_token(&source, "# lexical call")?;
+        assert_eq!(
+            request_references(&fixture, &fixture.uri, lexical.0, lexical.1, false)?,
+            [(fixture.uri.clone(), lexical_call)]
+        );
+        let lens = reference_lens(&fixture, NAME, declaration.0)?;
+        let resolved = fixture.request("codeLens/resolve", lens)?;
+        assert!(
+            resolved.get("command").is_none(),
+            "unknown method binding must not receive an exact count"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn closed_import_candidates_decline_exact_counts_without_hiding_known_calls()
+-> Result<(), Box<dyn Error>> {
+    let source = "package Parity;\nsub calc { return 1; }\nmy $known = calc;\n";
+    let fixture = UsageFixture::indexed_named("lib/Parity.pm", source)?;
+    let (qualified_uri, _) =
+        fixture.add_indexed_file("qualified.pl", "use Parity;\nParity::calc();\n")?;
+    fixture.server.test_apply_did_close(&qualified_uri)?;
+    assert!(
+        fixture.server.test_document_generation(&qualified_uri).is_none(),
+        "qualified caller must actually be closed"
+    );
+    let known = (fixture.uri.clone(), (2, 12, 2, 16));
+    let qualified = (qualified_uri.clone(), (1, 8, 1, 12));
+    for include in [false, true] {
+        let mut expected = vec![known.clone(), qualified.clone()];
+        if include {
+            expected.push((fixture.uri.clone(), (1, 4, 1, 8)));
+        }
+        expected.sort_unstable();
+        assert_eq!(
+            request_references(&fixture, &fixture.uri, 1, 4, include)?,
+            expected,
+            "closed qualified positive"
+        );
+    }
+    let lens = reference_lens(&fixture, "calc", 1)?;
+    assert_eq!(fixture.request("codeLens/resolve", lens)?["command"]["title"], "2 references");
+
+    let (imported_uri, _) = fixture.add_indexed_file("imported.pl", "use Parity;\ncalc();\n")?;
+    fixture.server.test_apply_did_close(&imported_uri)?;
+    assert!(
+        fixture.server.test_document_generation(&imported_uri).is_none(),
+        "imported caller must actually be closed"
+    );
+    let index = fixture.server.coordinator().ok_or("missing coordinator")?.index();
+    assert!(
+        index.find_references("calc").iter().any(|location| location.uri == imported_uri),
+        "typed bare-name candidates must retain the closed import"
+    );
+    assert!(
+        !index.find_references("Parity::calc").iter().any(|location| location.uri == imported_uri),
+        "qualified lookup alone cannot establish completeness"
+    );
+    for include in [false, true] {
+        let locations = request_references(&fixture, &fixture.uri, 1, 4, include)?;
+        assert!(
+            locations.contains(&known),
+            "declining external completeness must preserve the proved local call: {locations:?}"
+        );
+        let traces = fixture.server.provider_decision_traces.lock();
+        assert_ne!(
+            traces.get("references").ok_or("missing trace")?["answering_tier"],
+            "semantic_source_backed",
+            "unknown external import must not re-enter the exact canonical tier"
+        );
+    }
+    let lens = reference_lens(&fixture, "calc", 1)?;
+    assert!(
+        fixture.request("codeLens/resolve", lens)?.get("command").is_none(),
+        "closed unknown import must not receive an exact count"
+    );
     Ok(())
 }

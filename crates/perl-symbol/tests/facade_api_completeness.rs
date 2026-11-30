@@ -153,3 +153,12 @@ fn canonical_adapter_path_is_unique() {
     let _: fn(SymbolDeclSemanticFacts) -> perl_symbol::surface::SymbolDeclSemanticFacts =
         std::convert::identity;
 }
+
+#[test]
+fn resolved_subroutine_surface_keeps_the_declaration_inventory() {
+    use perl_symbol::surface::{ResolvedSubroutineCall, SubroutineCalls};
+    let _: fn(&perl_ast::Node, &str) -> SubroutineCalls = SubroutineCalls::with_source;
+    let _: fn(&perl_ast::Node, Vec<SymbolDecl>, &str) -> SubroutineCalls =
+        SubroutineCalls::with_declarations_and_source;
+    let _: Option<ResolvedSubroutineCall> = None;
+}

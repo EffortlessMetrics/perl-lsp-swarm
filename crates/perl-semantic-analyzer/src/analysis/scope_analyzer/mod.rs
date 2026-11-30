@@ -613,6 +613,7 @@ pub(super) struct AnalysisContext<'a> {
     pragma_map: &'a [(Range<usize>, PragmaState)],
     pragma_cursor: RefCell<PragmaQueryCursor>,
     imported_barewords: HashSet<String>,
+    resolved_calls: perl_symbol::surface::SubroutineCalls,
     /// Names of subroutines defined anywhere in this file. Used to suppress the
     /// feature-gate diagnostic when a user has shadowed a feature-gated keyword
     /// with their own `sub` (e.g. `sub say { ... } say(...)`).
@@ -656,6 +657,7 @@ impl<'a> AnalysisContext<'a> {
             pragma_map,
             pragma_cursor: RefCell::new(PragmaQueryCursor::new()),
             imported_barewords: collect_imported_barewords(ast),
+            resolved_calls: perl_symbol::surface::SubroutineCalls::with_source(ast, code),
             defined_subs: collect_defined_subs(ast),
             defined_packages: collect_defined_packages(ast),
             has_declared_version: has_declared_perl_version(ast),

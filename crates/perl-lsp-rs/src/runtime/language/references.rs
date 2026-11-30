@@ -580,6 +580,77 @@ fn p8_lexical_binding_scope_admits<Q: perl_workspace::semantic::queries::Semanti
 }
 
 impl LspServer {
+    /// Join statically qualified external calls using the same lower callable
+    /// relation as the local file. The existing typed index narrows closed-file
+    /// candidates; current open buffers override those snapshots after edits.
+    #[cfg(feature = "workspace")]
+    pub(super) fn foreign_subroutine_reference_locations(
+        &self,
+        uri: &str,
+        calls: &perl_symbol::surface::SubroutineCalls,
+        binding: usize,
+        start: Instant,
+        deadline: std::time::Duration,
+    ) -> Option<Vec<Value>> {
+        let Some(qualified) = calls.package_binding_name(binding) else {
+            return Some(Vec::new());
+        };
+        let index = self.workspace_index();
+        let write_version = index.as_ref().map(|index| index.write_version());
+        let subject_key = self.normalize_uri_key(uri);
+        let mut uris = std::collections::BTreeSet::new();
+        if let Some(index) = &index {
+            // The bare spelling only discovers candidate files. A qualified
+            // lookup filters imported aliases out before the lower relation
+            // can report Unknown. Only that relation admits result locations.
+            let name = qualified.rsplit("::").next().unwrap_or(&qualified);
+            uris.extend(index.find_references(name).into_iter().map(|location| location.uri));
+        }
+        uris.extend(self.documents_guard().keys().cloned());
+        uris.retain(|candidate| self.normalize_uri_key(candidate) != subject_key);
+        if uris.len() > REFERENCE_TEXT_FALLBACK_MAX_DOCUMENTS {
+            return None;
+        }
+        let mut bytes = 0;
+        let mut locations = Vec::new();
+        let mut generations = Vec::new();
+        for candidate in uris {
+            if start.elapsed() >= deadline {
+                return None;
+            }
+            let source = match self.lookup_user_answer_text(&candidate) {
+                crate::runtime::document_access::UserAnswerTextLookup::Current(snapshot) => {
+                    generations.push((candidate.clone(), snapshot.generation));
+                    snapshot.text
+                }
+                crate::runtime::document_access::UserAnswerTextLookup::Unavailable => return None,
+                crate::runtime::document_access::UserAnswerTextLookup::NotOpen => {
+                    index.as_ref()?.document_store().get_text(&candidate)?
+                }
+            };
+            bytes += source.len();
+            if bytes > REFERENCE_TEXT_FALLBACK_MAX_BYTES {
+                return None;
+            }
+            let ast = crate::Parser::new(&source).parse().ok()?;
+            let foreign = perl_symbol::surface::SubroutineCalls::with_source(&ast, &source);
+            for (start_byte, end_byte) in foreign.external_package_references(&qualified)? {
+                let bare_name = qualified.rsplit("::").next()?;
+                let start_byte = end_byte.checked_sub(bare_name.len())?.max(start_byte);
+                locations.push(json!({"uri":candidate,"range":perl_position_tracking::WireRange::from_byte_offsets(&source,start_byte,end_byte)}));
+            }
+        }
+        if start.elapsed() >= deadline
+            || index.as_ref().map(|index| index.write_version()) != write_version
+            || generations
+                .iter()
+                .any(|(uri, generation)| !self.user_answer_text_is_current(uri, *generation))
+        {
+            return None;
+        }
+        Some(locations)
+    }
+
     fn check_references_cancellation(
         &self,
         request_id: Option<&JsonRpcId>,
@@ -1013,6 +1084,156 @@ impl LspServer {
                         // Carry the observed state out to the terminal no-result
                         // return, which is below this block's scope.
                         observed_index_state = index_state;
+
+                        // Resolve the occurrence once, before spelling-based fallbacks.
+                        // This is also the stale-buffer route: current AST identity
+                        // must not be replaced by the index's old declaration offsets.
+                        let calls =
+                            perl_symbol::surface::SubroutineCalls::with_source(ast, &doc.text);
+                        let selected_binding = calls.binding_at(offset);
+                        let foreign_locations = selected_binding.and_then(|binding| {
+                            self.foreign_subroutine_reference_locations(
+                                uri, &calls, binding, start, deadline,
+                            )
+                        });
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let selected_callable_has_unknown_external =
+                            selected_binding.is_some() && foreign_locations.is_none();
+                        if let (Some(binding), Some(foreign_locations)) =
+                            (selected_binding, foreign_locations)
+                        {
+                            let declaration = &calls.declarations[binding];
+                            let bare_name =
+                                declaration.name.rsplit("::").next().unwrap_or(&declaration.name);
+                            if super::navigation::cursor_is_off_named_symbol(
+                                &doc.text,
+                                offset,
+                                Some(bare_name),
+                            ) {
+                                return Ok((
+                                    Some(json!([])),
+                                    ReferencesAnsweringTier::Empty,
+                                    index_state,
+                                    0,
+                                    0,
+                                    start.elapsed().as_micros(),
+                                    source_backed_attempt.clone(),
+                                    fallback_receipt.clone(),
+                                ));
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if !calls.has_unknown_references(binding)
+                                && matches!(&access_mode, IndexAccessMode::Full(_))
+                                && let Some(anchor) = declaration.anchor_span
+                            {
+                                let attempt = self.live_source_backed_reference_locations(
+                                    uri,
+                                    declaration
+                                        .name
+                                        .rsplit("::")
+                                        .next()
+                                        .unwrap_or(&declaration.name),
+                                    &doc.text,
+                                    None,
+                                    offset,
+                                    include_declaration,
+                                    Some(anchor),
+                                );
+                                if let SourceBackedReferenceAttempt::Exact(mut locations) = attempt
+                                {
+                                    if include_declaration {
+                                        // Forward and completing declarations are
+                                        // aliases of one binding in both tiers.
+                                        for (index, declaration) in
+                                            calls.declarations.iter().enumerate()
+                                        {
+                                            if calls.bindings[index] == Some(binding)
+                                                && let Some((begin, end)) = declaration.anchor_span
+                                            {
+                                                let (sl, sc) = self.offset_to_pos16(doc, begin);
+                                                let (el, ec) = self.offset_to_pos16(doc, end);
+                                                let location = json!({"uri":uri,"range":{"start":{"line":sl,"character":sc},"end":{"line":el,"character":ec}}});
+                                                if !locations.contains(&location) {
+                                                    locations.push(location);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let tier = if foreign_locations.is_empty() {
+                                        ReferencesAnsweringTier::SemanticSourceBacked
+                                    } else {
+                                        ReferencesAnsweringTier::WorkspaceExact
+                                    };
+                                    locations.extend(foreign_locations);
+                                    let locations = finalize_named_reference_locations(
+                                        locations,
+                                        cap,
+                                        &[(uri.to_owned(), doc.text.to_string())],
+                                        bare_name,
+                                        None,
+                                    );
+                                    let count = locations.len();
+                                    return Ok((
+                                        Some(Value::Array(locations)),
+                                        tier,
+                                        index_state,
+                                        count,
+                                        0,
+                                        start.elapsed().as_micros(),
+                                        Some(SourceBackedReferenceAttempt::Exact(Vec::new())),
+                                        fallback_receipt.clone(),
+                                    ));
+                                }
+                                source_backed_attempt = Some(attempt);
+                            }
+                            let spans = if calls.has_unknown_references(binding) {
+                                crate::semantic::SemanticAnalyzer::analyze_with_source(
+                                    ast, &doc.text,
+                                )
+                                .find_all_references(offset, include_declaration)
+                                .into_iter()
+                                .map(|location| (location.start, location.end))
+                                .collect()
+                            } else {
+                                calls.references(binding, include_declaration)
+                            };
+                            let mut locations: Vec<_> = spans
+                                .into_iter().take(cap).map(|(start_byte, end_byte)| {
+                                    let (sl, sc) = self.offset_to_pos16(doc, start_byte);
+                                    let (el, ec) = self.offset_to_pos16(doc, end_byte);
+                                    json!({"uri": uri, "range": {"start": {"line": sl, "character": sc}, "end": {"line": el, "character": ec}}})
+                                }).collect();
+                            locations.extend(foreign_locations);
+                            let locations = finalize_named_reference_locations(
+                                locations,
+                                cap,
+                                &[(uri.to_owned(), doc.text.to_string())],
+                                bare_name,
+                                None,
+                            );
+                            return Ok((
+                                Some(Value::Array(locations)),
+                                ReferencesAnsweringTier::SemanticAnalyzer,
+                                index_state,
+                                0,
+                                0,
+                                start.elapsed().as_micros(),
+                                source_backed_attempt.clone(),
+                                fallback_receipt.clone(),
+                            ));
+                        }
+                        if calls.rejects_callable_at(offset) {
+                            return Ok((
+                                Some(json!([])),
+                                ReferencesAnsweringTier::Empty,
+                                index_state,
+                                0,
+                                0,
+                                start.elapsed().as_micros(),
+                                source_backed_attempt.clone(),
+                                fallback_receipt.clone(),
+                            ));
+                        }
                         let workspace_symbol_key =
                             symbol_key.as_ref().map(super::to_workspace_symbol_key);
                         // A fallback caller package is not an import origin or a
@@ -1115,10 +1336,12 @@ impl LspServer {
                                     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
                                     let symbol_is_variable = symbol_key.sigil.is_some();
                                     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-                                    if may_use_source_backed_references(
-                                        symbol_is_variable,
-                                        include_declaration,
-                                    ) {
+                                    if !selected_callable_has_unknown_external
+                                        && may_use_source_backed_references(
+                                            symbol_is_variable,
+                                            include_declaration,
+                                        )
+                                    {
                                         let live_attempt = self
                                             .live_source_backed_reference_locations(
                                                 uri,
@@ -1127,6 +1350,7 @@ impl LspServer {
                                                 symbol_key.sigil,
                                                 offset,
                                                 include_declaration,
+                                                None,
                                             );
                                         match live_attempt {
                                             SourceBackedReferenceAttempt::Exact(
@@ -2131,7 +2355,7 @@ impl LspServer {
     }
 
     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-    fn live_source_backed_reference_locations(
+    pub(super) fn live_source_backed_reference_locations(
         &self,
         uri: &str,
         symbol: &str,
@@ -2139,6 +2363,7 @@ impl LspServer {
         sigil: Option<char>,
         byte_offset: usize,
         include_declaration: bool,
+        bound_declaration: Option<(usize, usize)>,
     ) -> SourceBackedReferenceAttempt {
         let byte_offset = match u32::try_from(byte_offset) {
             Ok(byte_offset) => byte_offset,
@@ -2206,7 +2431,20 @@ impl LspServer {
                             false,
                         );
                         let symbol_at_found = resolved_at_cursor.occurrence_was_published();
-                        let entity_id = match resolved_at_cursor.bound_entity_id() {
+                        let bound_candidate = bound_declaration.and_then(|expected| {
+                            queries.definitions(symbol, &ctx).into_iter().find(|candidate| {
+                                candidate.kind == perl_semantic_facts::EntityKind::Subroutine
+                                    && candidate.confidence == perl_semantic_facts::Confidence::High
+                                    && queries.anchor_source_span(candidate.anchor_id).is_some_and(|span| {
+                                        span.source_uri == uri && (span.start_byte as usize, span.end_byte as usize) == expected
+                                    })
+                            })
+                        });
+                        if bound_declaration.is_some() && bound_candidate.is_none() {
+                            return Some(Err(SourceBackedReferenceDecline::DeclarationAnchorUnavailable));
+                        }
+                        let entity_id = match bound_candidate.as_ref().map(|candidate| candidate.entity_id)
+                            .or_else(|| resolved_at_cursor.bound_entity_id()) {
                             Some(entity_id) => entity_id,
                             None => {
                                 let exact_candidates: Vec<_> = queries
@@ -2252,7 +2490,8 @@ impl LspServer {
                                     .published_occurrence()
                                     .filter(|resolved| resolved.role == OccurrenceKind::Definition)
                                     .map(|resolved| resolved.occurrence_anchor_id);
-                                from_resolved_cursor.or_else(|| {
+                                bound_candidate.as_ref().map(|candidate| candidate.anchor_id)
+                                    .or(from_resolved_cursor).or_else(|| {
                                     queries
                                         .definitions(symbol, &ctx)
                                         .into_iter()
@@ -2268,12 +2507,17 @@ impl LspServer {
                                 None
                             };
 
-                        let outcome = find_references_live_source_backed(
+                        let mut outcome = find_references_live_source_backed(
                             legacy_locations.clone(),
                             &queries,
                             symbol,
                             entity_id,
                         );
+                        // A declaration-bound empty set is a real zero; it must
+                        // not fall through to same-spelling text in other scopes.
+                        if bound_candidate.is_some() && queries.references(entity_id).is_empty() {
+                            outcome.result = ReferencesCutoverResult::Exact(Vec::new());
+                        }
                         let mut foreign_scope_proof = Vec::new();
                         if let Some(sigil) = sigil
                             && let perl_lsp_rs_core::providers::navigation::references_shadow::ReferencesCutoverResult::Exact(ref occurrences) =
@@ -2436,7 +2680,7 @@ impl LspServer {
             }
         }
 
-        if locations.is_empty() {
+        if locations.is_empty() && bound_declaration.is_none() {
             SourceBackedReferenceAttempt::Declined(SourceBackedReferenceDecline::EmptyExactResult)
         } else {
             SourceBackedReferenceAttempt::Exact(locations)

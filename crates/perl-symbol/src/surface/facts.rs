@@ -67,6 +67,58 @@ pub fn symbol_refs_to_semantic_facts(
     entity_ids_by_qualified_name: &BTreeMap<String, EntityId>,
     dispatch_only_entity_ids: &BTreeMap<String, EntityId>,
 ) -> SymbolRefSemanticFacts {
+    symbol_refs_to_semantic_facts_with_bindings(
+        refs,
+        file_id,
+        entity_ids_by_qualified_name,
+        dispatch_only_entity_ids,
+        &BTreeMap::new(),
+    )
+}
+
+/// Project references while retaining the exact declaration selected by the
+/// source-ordered callable resolver. Name-based resolution remains the fallback
+/// only for reference kinds and external calls outside this relation.
+pub fn symbol_refs_to_semantic_facts_with_calls(
+    refs: &[SymbolRef],
+    file_id: FileId,
+    entity_ids_by_qualified_name: &BTreeMap<String, EntityId>,
+    dispatch_only_entity_ids: &BTreeMap<String, EntityId>,
+    calls: &super::SubroutineCalls,
+) -> SymbolRefSemanticFacts {
+    let bindings = calls
+        .calls
+        .iter()
+        .filter_map(|call| {
+            let decl = calls.declarations.get(call.declaration)?;
+            Some((
+                call.full_span,
+                EntityId(stable_id(
+                    "entity",
+                    &decl.qualified_name,
+                    decl.full_span.0,
+                    decl.full_span.1,
+                    file_id,
+                )),
+            ))
+        })
+        .collect();
+    symbol_refs_to_semantic_facts_with_bindings(
+        refs,
+        file_id,
+        entity_ids_by_qualified_name,
+        dispatch_only_entity_ids,
+        &bindings,
+    )
+}
+
+fn symbol_refs_to_semantic_facts_with_bindings(
+    refs: &[SymbolRef],
+    file_id: FileId,
+    entity_ids_by_qualified_name: &BTreeMap<String, EntityId>,
+    dispatch_only_entity_ids: &BTreeMap<String, EntityId>,
+    call_bindings: &BTreeMap<(usize, usize), EntityId>,
+) -> SymbolRefSemanticFacts {
     let mut anchors = Vec::with_capacity(refs.len());
     let mut occurrences = Vec::with_capacity(refs.len());
     let mut reference_edges = Vec::new();
@@ -93,8 +145,16 @@ pub fn symbol_refs_to_semantic_facts(
             confidence,
         });
 
-        let entity_id = entity_ids_by_qualified_name
-            .get(&symbol_ref.qualified_name)
+        let resolved_call = matches!(
+            symbol_ref.kind,
+            SymbolRefKind::SubroutineCall
+                | SymbolRefKind::StaticMethodCall
+                | SymbolRefKind::CoderefReference
+        )
+        .then(|| call_bindings.get(&symbol_ref.full_span))
+        .flatten();
+        let entity_id = resolved_call
+            .or_else(|| entity_ids_by_qualified_name.get(&symbol_ref.qualified_name))
             .or_else(|| {
                 matches!(
                     symbol_ref.kind,
@@ -140,8 +200,16 @@ pub fn symbol_refs_to_semantic_facts(
                 from_entity_id,
                 to_entity_id,
                 via_occurrence_id: Some(occurrence_id),
-                provenance: Provenance::NameHeuristic,
-                confidence: Confidence::Low,
+                provenance: if resolved_call.is_some() {
+                    Provenance::ExactAst
+                } else {
+                    Provenance::NameHeuristic
+                },
+                confidence: if resolved_call.is_some() {
+                    Confidence::High
+                } else {
+                    Confidence::Low
+                },
             });
         }
     }
