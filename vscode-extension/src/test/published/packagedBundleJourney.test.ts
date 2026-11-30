@@ -505,18 +505,70 @@ function textAfterFixtureEdits(
   return result;
 }
 
-async function expectedFormatting(document: vscode.TextDocument): Promise<ReceiptValue> {
+function formattingStartupConfiguration(workspacePath: string): ReceiptValue | undefined {
+  const leg = process.env.PERL_LSP_PACKAGED_FORMATTING_LEG?.trim();
+  if (!leg) return undefined;
+  assert.ok(
+    leg === 'default' || leg === 'disabled',
+    'formatting startup configuration requires a default or disabled leg',
+  );
+  for (const name of [
+    'PERL_LSP_CANDIDATE_ID',
+    'PERL_LSP_ARTIFACT_SET_ID',
+    'PERL_LSP_CURRENT_SOURCE_SHA',
+    'PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST',
+    'PERL_LSP_SMOKE_USER_DATA_DIR',
+    'PERL_LSP_SMOKE_EXTENSIONS_DIR',
+  ])
+    assert.ok(process.env[name]?.trim(), `formatting startup configuration requires ${name}`);
+  const configPath = path.join(workspacePath, '.perl-lsp.toml');
+  const present = fs.existsSync(configPath);
+  assert.equal(
+    present,
+    leg === 'disabled',
+    'formatting startup configuration file presence disagrees with the selected leg',
+  );
+  const bytes = present ? fs.readFileSync(configPath) : null;
+  if (bytes)
+    assert.equal(
+      bytes.toString('utf8'),
+      '[formatting]\nenabled = false\n',
+      'formatting startup configuration must be the exact disabled TOML',
+    );
+  return {
+    leg,
+    path: configPath,
+    present,
+    sha256: bytes ? createHash('sha256').update(bytes).digest('hex') : null,
+    checked_before_activation: true,
+    workspace: workspacePath,
+    user_data: process.env.PERL_LSP_SMOKE_USER_DATA_DIR,
+    extensions: process.env.PERL_LSP_SMOKE_EXTENSIONS_DIR,
+    candidate_id: process.env.PERL_LSP_CANDIDATE_ID,
+    artifact_set_id: process.env.PERL_LSP_ARTIFACT_SET_ID,
+    source_sha: process.env.PERL_LSP_CURRENT_SOURCE_SHA,
+  };
+}
+
+async function expectedFormatting(
+  document: vscode.TextDocument,
+  startupConfiguration?: ReceiptValue,
+): Promise<ReceiptValue> {
   const source = 'my $x=1;\nour @y;\nstate %z;\n';
-  const expected = 'my $x = 1;\nour @y;\nstate %z;\n';
+  const disabled = startupConfiguration?.leg === 'disabled';
+  const expected = disabled ? source : 'my $x = 1;\nour @y;\nstate %z;\n';
   const options = { tabSize: 4, insertSpaces: true };
   const started = performance.now();
   const evidence: ReceiptValue = {
+    leg: disabled ? 'disabled' : 'default',
+    ...(startupConfiguration ? { startup_configuration: startupConfiguration } : {}),
     subject: document.uri.toString(),
     source_sha256: createHash('sha256').update(source).digest('hex'),
     expected_sha256: createHash('sha256').update(expected).digest('hex'),
     options,
-    oracle:
-      'perl-lsp-perltidy/native_formatter_layout_tests::native_formatter_formats_simple_lexical_declarations',
+    oracle: disabled
+      ? 'startup .perl-lsp.toml [formatting] enabled=false requires zero edits'
+      : 'perl-lsp-perltidy/native_formatter_layout_tests::native_formatter_formats_simple_lexical_declarations',
   };
   try {
     assert.equal(document.getText(), source, 'formatting fixture changed before query');
@@ -531,6 +583,17 @@ async function expectedFormatting(document: vscode.TextDocument): Promise<Receip
       15_000,
     );
     evidence.edit_count = Array.isArray(edits) ? edits.length : null;
+    if (disabled) {
+      const unchanged = document.version === beforeVersion && document.getText() === source;
+      return {
+        ...evidence,
+        status: Array.isArray(edits) && edits.length === 0 && unchanged ? 'ok' : 'wrong_answer',
+        before_version: beforeVersion,
+        after_version: document.version,
+        unchanged_sha256: createHash('sha256').update(document.getText()).digest('hex'),
+        duration_ms: Math.round(performance.now() - started),
+      };
+    }
     if (!Array.isArray(edits) || textAfterFixtureEdits(source, edits) !== expected) {
       return {
         ...evidence,
@@ -1428,6 +1491,7 @@ suite('Packaged VSIX bundled-server journey', function () {
     let activationStopped = false;
 
     try {
+      const formattingStartup = formattingStartupConfiguration(workspacePath);
       fs.writeFileSync(workspaceFile, fixtureText, { flag: 'wx' });
       fs.writeFileSync(diagnosticFile, "use warnings;\nprint 'probe';\n", { flag: 'wx' });
       fs.writeFileSync(formattingFile, 'my $x=1;\nour @y;\nstate %z;\n', { flag: 'wx' });
@@ -1729,10 +1793,8 @@ suite('Packaged VSIX bundled-server journey', function () {
           return { status: 'not_proven', label, subject: owned.uri.toString(), readiness: ready };
         return await observe(owned);
       };
-      const formatting = await observeSemanticFixture(
-        formattingFile,
-        'formatting',
-        expectedFormatting,
+      const formatting = await observeSemanticFixture(formattingFile, 'formatting', (owned) =>
+        expectedFormatting(owned, formattingStartup),
       );
       const workspaceSymbols = await observeSemanticFixture(
         workspaceSymbolFile,
@@ -1844,7 +1906,9 @@ suite('Packaged VSIX bundled-server journey', function () {
           'Hover and references cover the named scalar and its two occurrences in this fixture only; cross-file references and post-edit/restart freshness are not proven.',
           'Document symbols cover one scalar leaf with its name, kind, source ranges and empty children; nested and package outlines are not proven.',
           'Workspace symbols cover one unique source subroutine and its full range; workspace-wide completeness and answering tier are not proven.',
-          'Formatting covers the complete native-layout golden fixture, application and idempotent requery; engine identity and general formatting coverage require the exact server artifact.',
+          formattingStartup?.leg === 'disabled'
+            ? 'Formatting covers exactly zero edits on the unchanged unformatted fixture with disabled project TOML checked before activation; the paired default launch remains separate evidence.'
+            : 'Formatting covers the complete native-layout golden fixture, application and idempotent requery; engine identity and general formatting coverage require the exact server artifact.',
           'The retained PL002 action covers a single unclosed block, checked text projection and EOF insertion, a separate named-diagnostic freshness edit and requery. Public diagnostics events expose no report version, and WorkspaceEdit.entries exposes no resource operations; the original action as a whole and general code actions are not proven.',
           ...(readinessReady
             ? []

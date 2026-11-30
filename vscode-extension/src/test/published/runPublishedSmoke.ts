@@ -513,6 +513,39 @@ async function main(): Promise<void> {
   const source = publishedSource();
   const version = envValue('PERL_LSP_PUBLISHED_EXTENSION_VERSION');
   const candidateBound = hasCompleteCandidateIdentity(process.env);
+  const formattingLeg = envValue('PERL_LSP_PACKAGED_FORMATTING_LEG');
+  if (formattingLeg && formattingLeg !== 'default' && formattingLeg !== 'disabled') {
+    throw new Error('PERL_LSP_PACKAGED_FORMATTING_LEG must be default or disabled.');
+  }
+  if (formattingLeg) {
+    if (!candidateBound || process.env.PERL_LSP_PACKAGED_BUNDLE_SMOKE !== '1') {
+      throw new Error('A formatting leg requires candidate-bound packaged-bundle smoke.');
+    }
+    const incompatible = [
+      'PERL_LSP_CURRENT_SOURCE_SMOKE',
+      'PERL_LSP_ACTIVATION_FAILURE_SMOKE',
+      'PERL_LSP_CRASH_RECOVERY_SMOKE',
+      'PERL_LSP_UPDATE_CLOSURE_SMOKE',
+      'PERL_LSP_TEST_EXPLORER_SMOKE',
+      'PERL_LSP_HEALTH_CHECK_FAILURE_SMOKE',
+    ].filter((name) => process.env[name] === '1');
+    if (incompatible.length > 0) {
+      throw new Error(
+        `A formatting leg has incompatible smoke selectors: ${incompatible.join(', ')}.`,
+      );
+    }
+    if (
+      [
+        'PERL_LSP_SMOKE_WORKSPACE',
+        'PERL_LSP_SMOKE_USER_DATA_DIR',
+        'PERL_LSP_SMOKE_EXTENSIONS_DIR',
+      ].some((name) => envValue(name))
+    ) {
+      throw new Error(
+        'A formatting leg requires fresh runner-owned workspace and profile directories.',
+      );
+    }
+  }
   assertCandidateBoundPlatform(
     process.platform === 'linux' ? 'linux' : process.platform,
     candidateBound,
@@ -561,10 +594,13 @@ async function main(): Promise<void> {
   const harnessExtensionPath = path.resolve(process.cwd(), 'src/test/published/harness');
   const extensionTestsPath = path.resolve(__dirname, './suite');
   const repoRoot = path.resolve(__dirname, '../../../..');
-  const receiptsRoot =
+  const receiptsBase =
     process.env.PERL_LSP_SMOKE_RECEIPTS_DIR ||
     path.join(repoRoot, 'target', 'receipts', 'vscode-smoke');
-  fs.mkdirSync(receiptsRoot, { recursive: true });
+  const receiptsRoot = formattingLeg
+    ? path.join(receiptsBase, `formatting-${formattingLeg}`)
+    : receiptsBase;
+  fs.mkdirSync(receiptsBase, { recursive: true });
   if (process.env.PERL_LSP_UPDATE_CLOSURE_SMOKE === '1') {
     fs.rmSync(path.join(receiptsRoot, 'update-closure-stage.json'), { force: true });
     fs.rmSync(path.join(receiptsRoot, 'update-closure-result.json'), { force: true });
@@ -580,6 +616,18 @@ async function main(): Promise<void> {
   }
 
   try {
+    if (formattingLeg) {
+      // The caller runs the existing transport once per leg against the same
+      // artifact envelope. Refuse a stale leg directory instead of overwriting it.
+      fs.mkdirSync(receiptsRoot);
+      if (formattingLeg === 'disabled') {
+        fs.writeFileSync(
+          path.join(workspacePath, '.perl-lsp.toml'),
+          '[formatting]\nenabled = false\n',
+          { flag: 'wx' },
+        );
+      }
+    }
     const hostCachePath = envValue('PERL_LSP_VSCODE_CACHE_PATH');
     const { executablePath: vscodeExecutablePath } = await downloadVsCodeHostOrWriteFailureReceipt(
       receiptsRoot,
@@ -615,6 +663,12 @@ async function main(): Promise<void> {
       PERL_LSP_VSCODE_VERSION: vscodeVersion,
       PERL_LSP_UPDATE_CLOSURE_STAGE_FILE: path.join(receiptsRoot, 'update-closure-stage.json'),
     };
+    if (formattingLeg) {
+      // Existing path inputs describe this newly allocated launch to its receipt.
+      extensionTestsEnv.PERL_LSP_SMOKE_WORKSPACE = workspacePath;
+      extensionTestsEnv.PERL_LSP_SMOKE_USER_DATA_DIR = userDataDir;
+      extensionTestsEnv.PERL_LSP_SMOKE_EXTENSIONS_DIR = extensionsDir;
+    }
     if (
       process.env.PERL_LSP_TEST_EXPLORER_SMOKE !== '1' &&
       process.env.PERL_LSP_UPDATE_CLOSURE_SMOKE !== '1'

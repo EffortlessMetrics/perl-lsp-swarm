@@ -21,6 +21,8 @@ interface Harness {
   stopCalls: () => number;
   receiptDirectory: string;
   workspaceFiles: () => string[];
+  startupConfigurations: () => Array<string | null>;
+  formattingStates: () => Array<{ text: string; version: number }>;
   cleanup: () => void;
 }
 
@@ -51,7 +53,9 @@ type ProviderAnswerControl =
   | 'stale_requery'
   | 'stale_diagnostics'
   | 'empty_diagnostics'
-  | 'missing_event';
+  | 'missing_event'
+  | 'unexpected_edits'
+  | 'error';
 
 interface ProviderAnswerControls {
   hover?: ProviderAnswerControl;
@@ -76,6 +80,11 @@ interface PackagedIdentityControls {
     | 'wrong_candidate'
     | 'wrong_server_hash'
     | 'embedded_mismatch';
+}
+
+interface FormattingLaunchControls {
+  leg: 'default' | 'disabled';
+  config?: 'missing' | 'wrong';
 }
 
 function mockJourneySupportPath(
@@ -139,6 +148,8 @@ function fakeVscode(
   let stopCallCount = 0;
   let diagnosticPath: string | undefined;
   let diagnosticEdited = false;
+  let formattingDisabled = false;
+  const startupConfigurations: Array<string | null> = [];
   const diagnosticHandlers = new Set<(event: { uris: readonly unknown[] }) => void>();
   const extraDocuments = new Map<
     string,
@@ -336,6 +347,11 @@ function fakeVscode(
   return {
     activeDiagnosticListeners: () => diagnosticHandlers.size,
     stopCalls: () => stopCallCount,
+    startupConfigurations: () => startupConfigurations,
+    formattingStates: () =>
+      [...extraDocuments.values()]
+        .filter((item) => path.basename(item.uri.fsPath).startsWith('packaged_formatting_'))
+        .map((item) => ({ text: item.text, version: item.version })),
     ConfigurationTarget: { Global: 1 },
     SymbolKind: { Variable: 12, Function: 11 },
     WorkspaceEdit,
@@ -551,7 +567,13 @@ function fakeVscode(
             ],
           },
         },
-        activate: async () => extensionApi,
+        activate: async () => {
+          const configPath = path.join(workspacePath, '.perl-lsp.toml');
+          const config = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : null;
+          startupConfigurations.push(config);
+          formattingDisabled = config === '[formatting]\nenabled = false\n';
+          return extensionApi;
+        },
       }),
     },
     commands: {
@@ -612,8 +634,11 @@ function fakeVscode(
             throw new Error('formatting must query the owned golden fixture with explicit options');
           }
           const control = providerControls.formatting;
+          if (control === 'error') throw new Error('fixture formatting provider error');
           if (control === 'empty') return [];
           if (control === 'missing') return undefined;
+          if (control === 'malformed') return { edits: [] };
+          if (formattingDisabled && control === undefined) return [];
           if (opened.text === formattedText && control !== 'requery_edits') return [];
           const result = {
             range: {
@@ -957,6 +982,7 @@ async function makeHarness(
   rejectDiagnosticEdit = false,
   providerControls: ProviderAnswerControls = {},
   identity: PackagedIdentityControls = {},
+  formatting?: FormattingLaunchControls,
 ): Promise<Harness> {
   const receiptDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-4346-receipts-'));
   const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-4346-workspace-'));
@@ -995,6 +1021,24 @@ async function makeHarness(
     identity,
   });
   const identityEnvironment = mappedIdentityEnvironment(extensionPath, identity);
+  if (formatting) {
+    const configPath = path.join(workspacePath, '.perl-lsp.toml');
+    if (formatting.config === 'wrong') {
+      fs.writeFileSync(configPath, '[formatting]\nenabled = true\n');
+    } else if (formatting.leg === 'disabled' && formatting.config !== 'missing') {
+      fs.writeFileSync(configPath, '[formatting]\nenabled = false\n');
+    }
+    const profile = path.join(receiptDirectory, 'profile');
+    const extensions = path.join(receiptDirectory, 'extensions');
+    fs.mkdirSync(profile);
+    fs.mkdirSync(extensions);
+    Object.assign(identityEnvironment, {
+      PERL_LSP_PACKAGED_FORMATTING_LEG: formatting.leg,
+      PERL_LSP_SMOKE_WORKSPACE: workspacePath,
+      PERL_LSP_SMOKE_USER_DATA_DIR: profile,
+      PERL_LSP_SMOKE_EXTENSIONS_DIR: extensions,
+    });
+  }
   const journey: RegisteredJourney = async function (this: unknown) {
     const prior = Object.fromEntries(
       Object.keys(identityEnvironment).map((key) => [key, process.env[key]]),
@@ -1022,6 +1066,8 @@ async function makeHarness(
     stopCalls: vscode.stopCalls as () => number,
     receiptDirectory,
     workspaceFiles: () => fs.readdirSync(workspacePath),
+    startupConfigurations: vscode.startupConfigurations as () => Array<string | null>,
+    formattingStates: vscode.formattingStates as () => Array<{ text: string; version: number }>,
     cleanup: () => {
       fs.rmSync(receiptDirectory, { recursive: true, force: true });
       fs.rmSync(workspacePath, { recursive: true, force: true });
@@ -1168,6 +1214,148 @@ describe('registered packaged journey readiness contract', () => {
   const transpileTimeoutMs = 120_000;
 
   const mappedRelease = '0.18.0-rc.1';
+
+  function formattingHarness(
+    formatting: FormattingLaunchControls,
+    control?: ProviderAnswerControl,
+  ): Promise<Harness> {
+    return makeHarness(
+      journeySource(),
+      Promise.resolve(),
+      true,
+      0,
+      1,
+      false,
+      control === undefined ? {} : { formatting: control },
+      { mappedRelease, bundledVersion: mappedRelease, initializedVersion: mappedRelease },
+      formatting,
+    );
+  }
+
+  test(
+    'registered formatting pair binds identical unformatted bytes and artifacts to startup config',
+    async () => {
+      const receipts: Array<Record<string, unknown>> = [];
+      const directories: string[] = [];
+      const sourceHash = '21e9a2415dd20a598490a1c9fc62135d9a875e4567b71492168f2b4d49a9f3ba';
+      for (const leg of ['default', 'disabled'] as const) {
+        const harness = await formattingHarness({ leg });
+        try {
+          await harness.journey.call({ timeout: () => undefined });
+          const receipt = readReceipt(harness.receiptDirectory);
+          const formatting = (receipt.requests as Record<string, unknown>).formatting;
+          expect(receipt.product_blockers).toEqual([]);
+          expect(formatting).toMatchObject({
+            status: 'ok',
+            leg,
+            source_sha256: sourceHash,
+            edit_count: leg === 'disabled' ? 0 : 1,
+            before_version: 1,
+            after_version: leg === 'disabled' ? 1 : 2,
+            startup_configuration: {
+              leg,
+              present: leg === 'disabled',
+              checked_before_activation: true,
+            },
+          });
+          if (leg === 'disabled')
+            expect(formatting).toMatchObject({ unchanged_sha256: sourceHash });
+          expect(harness.startupConfigurations()).toEqual([
+            leg === 'disabled' ? '[formatting]\nenabled = false\n' : null,
+          ]);
+          expect(harness.formattingStates()).toEqual([
+            {
+              text:
+                leg === 'disabled'
+                  ? 'my $x=1;\nour @y;\nstate %z;\n'
+                  : 'my $x = 1;\nour @y;\nstate %z;\n',
+              version: leg === 'disabled' ? 1 : 2,
+            },
+          ]);
+          expect(harness.workspaceFiles()).toEqual(leg === 'disabled' ? ['.perl-lsp.toml'] : []);
+          expect(harness.stopCalls()).toBe(1);
+          receipts.push(receipt);
+          directories.push(harness.receiptDirectory);
+        } finally {
+          harness.cleanup();
+        }
+      }
+      expect(directories[0]).not.toBe(directories[1]);
+      expect(receipts[0]?.artifact_hashes).toEqual(receipts[1]?.artifact_hashes);
+      expect(receipts[0]?.repository_sha).toEqual(receipts[1]?.repository_sha);
+      expect(receipts[0]?.version_expectation).toMatchObject({
+        candidate: { id: 'registered-mapped-rc', release: mappedRelease },
+      });
+      expect(receipts[1]?.version_expectation).toMatchObject({
+        candidate: { id: 'registered-mapped-rc', release: mappedRelease },
+      });
+      const startup = receipts.map(
+        (receipt) =>
+          ((receipt.requests as Record<string, unknown>).formatting as Record<string, unknown>)
+            .startup_configuration as Record<string, unknown>,
+      );
+      for (const field of ['workspace', 'user_data', 'extensions'])
+        expect(startup[0]?.[field]).not.toBe(startup[1]?.[field]);
+    },
+    transpileTimeoutMs,
+  );
+
+  test.each([
+    ['default', 'empty'],
+    ['default', 'wrong_text'],
+    ['default', 'missing'],
+    ['default', 'error'],
+    ['disabled', 'unexpected_edits'],
+    ['disabled', 'missing'],
+    ['disabled', 'malformed'],
+    ['disabled', 'error'],
+  ] as const)(
+    'registered formatting %s leg rejects %s',
+    async (leg, control) => {
+      const harness = await formattingHarness({ leg }, control);
+      try {
+        await expect(harness.journey.call({ timeout: () => undefined })).rejects.toThrow(
+          'formatting',
+        );
+        const receipt = readReceipt(harness.receiptDirectory);
+        expect(receipt.product_blockers).toEqual([
+          expect.objectContaining({ label: 'formatting' }),
+        ]);
+        expect((receipt.requests as Record<string, unknown>).formatting).toMatchObject({
+          leg,
+          status: control === 'error' ? 'error' : 'wrong_answer',
+          startup_configuration: { leg, checked_before_activation: true },
+        });
+        expect(harness.formattingStates()).toEqual([
+          { text: 'my $x=1;\nour @y;\nstate %z;\n', version: 1 },
+        ]);
+        expect(harness.stopCalls()).toBe(1);
+        expect(harness.activeDiagnosticListeners()).toBe(0);
+      } finally {
+        harness.cleanup();
+      }
+    },
+    transpileTimeoutMs,
+  );
+
+  test.each(['missing', 'wrong'] as const)(
+    'registered disabled formatting rejects %s startup configuration before activation',
+    async (config) => {
+      const harness = await formattingHarness({ leg: 'disabled', config });
+      try {
+        await expect(harness.journey.call({ timeout: () => undefined })).rejects.toThrow(
+          'formatting startup configuration',
+        );
+        expect(harness.startupConfigurations()).toEqual([]);
+        expect(harness.stopCalls()).toBe(0);
+        expect(harness.activeDiagnosticListeners()).toBe(0);
+      } finally {
+        harness.cleanup();
+      }
+    },
+    transpileTimeoutMs,
+  );
+
   test.each([
     ['accepts matching RC', {}, []],
     ['accepts matching embedded RC', { embeddedPayload: true }, []],

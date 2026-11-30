@@ -6,6 +6,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { test } from 'node:test';
 import Mocha from 'mocha';
+import { CURRENT_ACCESSIBILITY_INVENTORY } from '../../accessibilityInventory';
 import {
   assertCandidateBoundInstallSource,
   assertCandidateBoundPlatform,
@@ -34,6 +35,17 @@ interface PublishedChildObservation {
     observedVsix?: { path: string; sha256: string; size: number };
   };
   waits: number[];
+  formattingLaunches?: Array<{
+    leg: string;
+    workspace: string;
+    userData: string;
+    extensions: string;
+    receipts: string;
+    config: string | null;
+    candidate: string;
+    artifactSet: string;
+    sourceSha: string;
+  }>;
 }
 
 // Exercise private main and its real retry callback, rather than an exported
@@ -44,16 +56,24 @@ function withPublishedChild(
   check: (
     result: ReturnType<typeof spawnSync>,
     observation: PublishedChildObservation,
-    paths: { original: string; profile: string; extensions: string; workspace: string },
+    paths: {
+      original: string;
+      profile: string;
+      extensions: string;
+      workspace: string;
+      receipts: string;
+    },
   ) => void,
   source: 'vsix' | 'open-vsx' | 'marketplace' = 'vsix',
   firstHour = false,
+  formattingLeg?: string,
 ): void {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'published-vsix-attribution-'));
   const original = path.join(root, 'candidate.vsix');
   const profile = path.join(root, 'shared-profile');
   const extensions = path.join(root, 'shared-extensions');
   const workspace = path.join(root, 'caller-workspace');
+  const receipts = path.join(root, 'receipts');
   const observationPath = path.join(root, 'observation.json');
   const preload = path.join(root, 'preload.cjs');
   const consumerPreload = path.join(root, 'first-hour-preload.cjs');
@@ -64,7 +84,24 @@ function withPublishedChild(
     fs.writeFileSync(path.join(directory, 'caller-owned'), 'preserve');
   }
   fs.writeFileSync(original, 'archive A');
+  if (scenario.endsWith('-selector')) {
+    const priorLeg = path.join(receipts, 'formatting-disabled');
+    fs.mkdirSync(priorLeg, { recursive: true });
+    for (const marker of [
+      'update-closure-stage.json',
+      'update-closure-reload-dispatched',
+      'update-closure-reload-failed',
+    ])
+      fs.writeFileSync(path.join(priorLeg, marker), `preserve ${marker}`);
+  }
   if (firstHour) {
+    // Reach the byte-observer boundary after the consumer's command-registration
+    // barrier using the current inventory owner, without a duplicate command list.
+    const commandRoutes = CURRENT_ACCESSIBILITY_INVENTORY.surfaces.flatMap((surface) =>
+      surface.keyboard_route !== null && surface.keyboard_route.startsWith('perl-lsp.')
+        ? [surface.keyboard_route]
+        : [],
+    );
     fs.writeFileSync(server, 'server bytes');
     fs.writeFileSync(path.join(workspace, 'smoke.pl'), 'print "ok";');
     const installedExtension = path.join(extensions, 'installed-extension');
@@ -93,7 +130,7 @@ Module._load = function(request, ...args) {
     },
     window: { showTextDocument: async () => {} },
     commands: {
-      getCommands: async () => ['perl-lsp.runHealthCheck'],
+      getCommands: async () => ${JSON.stringify(commandRoutes)},
       executeCommand: async (_command, file) => ({ ok: file === process.env.PERL_LSP_FIRST_HOUR_SERVER_PATH, checks: [{ label: 'LSP binary', status: 'error' }] }),
     },
     extensions: { getExtension: () => ({
@@ -183,6 +220,23 @@ require('node:child_process').spawnSync = (_command, args) => {
 const runner = kind => async options => {
   observation.runners.push({ kind, digest: options.extensionTestsEnv.PERL_LSP_VSIX_SHA256 });
   observation.childVsixPath = options.extensionTestsEnv.PERL_LSP_PUBLISHED_VSIX_PATH;
+  if (process.env.TEST_FORMATTING_LEG) {
+    const args = options.launchArgs;
+    const workspace = args[0];
+    const configPath = path.join(workspace, '.perl-lsp.toml');
+    observation.formattingLaunches ??= [];
+    observation.formattingLaunches.push({
+      leg: options.extensionTestsEnv.PERL_LSP_PACKAGED_FORMATTING_LEG,
+      workspace,
+      userData: args.find(value => value.startsWith('--user-data-dir=')).slice('--user-data-dir='.length),
+      extensions: args.find(value => value.startsWith('--extensions-dir=')).slice('--extensions-dir='.length),
+      receipts: options.extensionTestsEnv.PERL_LSP_SMOKE_RECEIPTS_DIR,
+      config: fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : null,
+      candidate: options.extensionTestsEnv.PERL_LSP_CANDIDATE_ID,
+      artifactSet: options.extensionTestsEnv.PERL_LSP_ARTIFACT_SET_ID,
+      sourceSha: options.extensionTestsEnv.PERL_LSP_CURRENT_SOURCE_SHA,
+    });
+  }
   if (process.env.TEST_FIRST_HOUR === '1') {
     const result = spawnSync(process.execPath, ['--require', process.env.TEST_CONSUMER_PRELOAD, process.env.TEST_CONSUMER], {
       env: { ...process.env, ...options.extensionTestsEnv }, encoding: 'utf8', timeout: 5_000,
@@ -243,7 +297,7 @@ process.once('exit', () => write(process.env.TEST_OBSERVATION, JSON.stringify(ob
       PERL_LSP_SMOKE_WORKSPACE: workspace,
       PERL_LSP_SMOKE_USER_DATA_DIR: profile,
       PERL_LSP_SMOKE_EXTENSIONS_DIR: extensions,
-      PERL_LSP_SMOKE_RECEIPTS_DIR: path.join(root, 'receipts'),
+      PERL_LSP_SMOKE_RECEIPTS_DIR: receipts,
       PERL_LSP_SMOKE_WORKSPACE_TRUST: trust,
       npm_config_user_agent: 'npm/11.18.0',
       // A stale ambient digest must be replaced or removed by main.
@@ -253,16 +307,52 @@ process.once('exit', () => write(process.env.TEST_OBSERVATION, JSON.stringify(ob
       env.PERL_LSP_CURRENT_SOURCE_SMOKE = '1';
       env.PERL_LSP_FIRST_HOUR_SERVER_PATH = server;
     }
+    if (formattingLeg) {
+      env.TEST_FORMATTING_LEG = formattingLeg;
+      env.PERL_LSP_PACKAGED_BUNDLE_SMOKE = '1';
+      env.PERL_LSP_PACKAGED_FORMATTING_LEG = formattingLeg;
+      env.PERL_LSP_CANDIDATE_ID = 'formatting-pair-candidate';
+      env.PERL_LSP_ARTIFACT_SET_ID = 'formatting-pair-artifacts';
+      env.PERL_LSP_CURRENT_SOURCE_SHA = 'b'.repeat(40);
+      env.PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST = '{}';
+      delete env.PERL_LSP_SMOKE_WORKSPACE;
+      delete env.PERL_LSP_SMOKE_USER_DATA_DIR;
+      delete env.PERL_LSP_SMOKE_EXTENSIONS_DIR;
+      if (scenario === 'formatting-caller-workspace') env.PERL_LSP_SMOKE_WORKSPACE = workspace;
+      if (scenario === 'formatting-shared-profile') {
+        env.PERL_LSP_SMOKE_USER_DATA_DIR = profile;
+        env.PERL_LSP_SMOKE_EXTENSIONS_DIR = extensions;
+      }
+      if (scenario === 'formatting-unbound') {
+        delete env.PERL_LSP_CANDIDATE_ID;
+        delete env.PERL_LSP_ARTIFACT_SET_ID;
+        delete env.PERL_LSP_CURRENT_SOURCE_SHA;
+        delete env.PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST;
+      }
+      if (scenario === 'formatting-crash-selector') {
+        env.PERL_LSP_CRASH_RECOVERY_SMOKE = '1';
+        env.PERL_LSP_CRASH_RECOVERY_LEG = 'transient';
+      }
+      if (scenario === 'formatting-activation-selector') {
+        env.PERL_LSP_ACTIVATION_FAILURE_SMOKE = '1';
+        env.PERL_LSP_ACTIVATION_FAILURE_LEG = 'failure';
+      }
+      if (scenario === 'formatting-update-selector') env.PERL_LSP_UPDATE_CLOSURE_SMOKE = '1';
+    }
     const result = spawnSync(
       process.execPath,
-      ['--require', preload, path.join(__dirname, 'runPublishedSmoke.js')],
+      [
+        '--require',
+        preload,
+        process.env.PERL_LSP_REGISTERED_RUNNER_PATH || path.join(__dirname, 'runPublishedSmoke.js'),
+      ],
       { cwd: path.resolve(__dirname, '../../..'), env, encoding: 'utf8', timeout: 10_000 },
     );
     assert.ifError(result.error);
     const observation = JSON.parse(
       fs.readFileSync(observationPath, 'utf8'),
     ) as PublishedChildObservation;
-    check(result, observation, { original, profile, extensions, workspace });
+    check(result, observation, { original, profile, extensions, workspace, receipts });
     if (observation.snapshotPath) {
       assert.equal(observation.snapshotExclusive, true);
       assert.ok(observation.ownedDirectories.includes(path.dirname(observation.snapshotPath)));
@@ -281,6 +371,106 @@ process.once('exit', () => write(process.env.TEST_OBSERVATION, JSON.stringify(ob
 }
 
 const archiveADigest = createHash('sha256').update('archive A').digest('hex');
+
+void test('compiled formatting pair prepares startup TOML and fresh profiles for identical artifacts', () => {
+  const launches: NonNullable<PublishedChildObservation['formattingLaunches']> = [];
+  for (const leg of ['default', 'disabled']) {
+    withPublishedChild(
+      'unchanged',
+      'disabled',
+      (result, observation) => {
+        assert.equal(result.status, 0, String(result.stderr));
+        assert.equal(observation.formattingLaunches?.length, 1);
+        const launch = observation.formattingLaunches?.[0];
+        assert.ok(launch);
+        assert.equal(launch.leg, leg);
+        assert.equal(launch.config, leg === 'disabled' ? '[formatting]\nenabled = false\n' : null);
+        assert.equal(path.basename(launch.receipts), `formatting-${leg}`);
+        for (const directory of [launch.workspace, launch.userData, launch.extensions])
+          assert.ok(observation.ownedDirectories.includes(directory));
+        assert.equal(launch.candidate, 'formatting-pair-candidate');
+        assert.equal(launch.artifactSet, 'formatting-pair-artifacts');
+        assert.equal(launch.sourceSha, 'b'.repeat(40));
+        assert.deepEqual(observation.installedBytes, ['archive A']);
+        assert.equal(observation.runners[0]?.digest, archiveADigest);
+        launches.push(launch);
+      },
+      'vsix',
+      false,
+      leg,
+    );
+  }
+  assert.equal(launches.length, 2);
+  for (const field of ['workspace', 'userData', 'extensions', 'receipts'] as const)
+    assert.notEqual(launches[0]?.[field], launches[1]?.[field]);
+});
+
+for (const scenario of [
+  'formatting-caller-workspace',
+  'formatting-shared-profile',
+  'formatting-unbound',
+]) {
+  void test(`compiled formatting pair refuses ${scenario}`, () => {
+    withPublishedChild(
+      scenario,
+      'disabled',
+      (result, observation) => {
+        assert.equal(result.status, 1, String(result.stderr));
+        assert.match(String(result.stderr), /formatting leg/i);
+        assert.deepEqual(observation.installTargets, []);
+        assert.deepEqual(observation.runners, []);
+      },
+      'vsix',
+      false,
+      'disabled',
+    );
+  });
+}
+
+void test('compiled formatting pair refuses an unknown leg before host acquisition', () => {
+  withPublishedChild(
+    'unchanged',
+    'disabled',
+    (result, observation) => {
+      assert.equal(result.status, 1, String(result.stderr));
+      assert.match(String(result.stderr), /default or disabled/);
+      assert.deepEqual(observation.installTargets, []);
+      assert.deepEqual(observation.runners, []);
+    },
+    'vsix',
+    false,
+    'unexpected',
+  );
+});
+
+for (const selector of ['crash', 'activation', 'update']) {
+  void test(`compiled formatting pair rejects ${selector} selector before allocation or marker cleanup`, () => {
+    withPublishedChild(
+      `formatting-${selector}-selector`,
+      'disabled',
+      (result, observation, { receipts }) => {
+        assert.equal(result.status, 1, String(result.stderr));
+        assert.match(String(result.stderr), /formatting leg.*incompatible/i);
+        assert.deepEqual(observation.ownedDirectories, []);
+        assert.deepEqual(observation.installTargets, []);
+        assert.deepEqual(observation.runners, []);
+        for (const marker of [
+          'update-closure-stage.json',
+          'update-closure-reload-dispatched',
+          'update-closure-reload-failed',
+        ])
+          assert.equal(
+            fs.readFileSync(path.join(receipts, 'formatting-disabled', marker), 'utf8'),
+            `preserve ${marker}`,
+          );
+      },
+      'vsix',
+      false,
+      'disabled',
+    );
+  });
+}
+
 for (const trust of ['disabled', 'untrusted'] as const) {
   for (const source of ['vsix', 'open-vsx'] as const) {
     for (const scenario of ['unchanged', 'replace-original', 'delete-original']) {

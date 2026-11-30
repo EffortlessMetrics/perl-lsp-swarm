@@ -123,6 +123,47 @@ fn packaged_formatting_fixture_has_exact_applied_bytes_and_empty_requery() -> Te
 }
 
 #[test]
+fn packaged_formatting_startup_toml_pair_uses_identical_unformatted_bytes() -> TestResult {
+    assert!(std::env::var_os("LSP_TEST_FALLBACKS").is_none());
+    // Each iteration owns a new workspace and a new server. Configuration is
+    // on disk before initialize; no didChangeConfiguration or feature suppression.
+    for disabled in [false, true] {
+        let workspace = TempWorkspace::new()?;
+        workspace.write("formatting.pl", FORMAT_SOURCE)?;
+        if disabled {
+            workspace.write(".perl-lsp.toml", "[formatting]\nenabled = false\n")?;
+        }
+        let mut harness = LspHarness::new_without_initialize();
+        let initialized = harness.initialize_with_root_and_init_options(
+            &workspace.root_uri,
+            None,
+            json!({ "perl": { "critic": { "enabled": false } } }),
+        )?;
+        assert_eq!(
+            initialized["capabilities"]["documentFormattingProvider"],
+            json!(true),
+            "startup policy must preserve the advertised formatting provider"
+        );
+        let uri = workspace.uri("formatting.pl");
+        harness.open(&uri, FORMAT_SOURCE)?;
+        let response = harness.request(
+            "textDocument/formatting",
+            json!({ "textDocument": { "uri": uri },
+                    "options": { "tabSize": 4, "insertSpaces": true } }),
+        )?;
+        let edits = response.as_array().ok_or("startup formatting result must be an array")?;
+        if disabled {
+            assert_eq!(response, json!([]), "startup-disabled formatting must return zero edits");
+            assert_eq!(apply_text_edits(FORMAT_SOURCE, edits), FORMAT_SOURCE);
+        } else {
+            assert!(!edits.is_empty(), "default formatting must edit the unformatted fixture");
+            assert_eq!(apply_text_edits(FORMAT_SOURCE, edits), FORMAT_EXPECTED);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn packaged_workspace_symbol_has_exact_name_kind_uri_and_full_span() -> TestResult {
     let query = "packaged_workspace_probe_0123456789abcdef0123456789abcdef";
     let source = format!("sub {query} {{ 1; }}\n");
