@@ -279,6 +279,23 @@ export function buildPackagedDapFixture(): { bytes: Buffer; breakpointLine: numb
   return { bytes, breakpointLine: index + 1 };
 }
 
+/** Read only a live identity published to this journey's unique marker. */
+export async function observePublishedDebuggee<T>(
+  pidFile: string,
+  observe: (pid: number) => Promise<T | null>,
+): Promise<T | undefined> {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(pidFile, 'utf8').trim();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  const pid = /^\d+$/.test(raw) ? Number(raw) : 0;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  return (await observe(pid)) ?? undefined;
+}
+
 type TrackedBreakpoint = { id?: number; verified?: boolean };
 
 type BreakpointMessage = {

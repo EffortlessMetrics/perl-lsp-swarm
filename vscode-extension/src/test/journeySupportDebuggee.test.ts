@@ -1,8 +1,11 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import {
   buildPackagedDapFixture,
   debuggeeCreationTimeFromProbe,
+  observePublishedDebuggee,
   requirePackagedBreakpointStop,
 } from './published/journeySupport';
 import type { BoundedProcessResult } from '../testAdapter';
@@ -112,6 +115,31 @@ describe('installed editor breakpoint trace', () => {
       requirePackagedBreakpointStop([incoming(set), outgoing(installed), outgoing(stop)], program, line),
       { breakpoint_id: 7, thread_id: 1 },
     );
+  });
+
+  it('captures the creation identity of a debuggee that wrote its marker before a wrong stop', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-dap-stop-'));
+    try {
+      const marker = path.join(root, 'debuggee.pid');
+      const observations: number[] = [];
+      const observe = async (pid: number) => {
+        observations.push(pid);
+        return { pid, creationIdentity: 'boot-id:42' };
+      };
+      assert.equal(await observePublishedDebuggee(marker, observe), undefined);
+      fs.writeFileSync(marker, 'completed-without-stop');
+      assert.equal(await observePublishedDebuggee(marker, observe), undefined);
+      assert.deepEqual(observations, []);
+      fs.writeFileSync(marker, '237');
+      const identity = await observePublishedDebuggee(marker, observe);
+      const entryStop = outgoing({ ...stop, body: { ...stop.body, reason: 'entry' } });
+      assert.throws(() => requirePackagedBreakpointStop([entryStop, ...trace], program, line), /first DAP stop/);
+      assert.deepEqual(identity, { pid: 237, creationIdentity: 'boot-id:42' });
+      assert.deepEqual(observations, [237]);
+      assert.equal(await observePublishedDebuggee(marker, async () => null), undefined);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('rejects an entry stop even when the correct breakpoint stop follows', () => {

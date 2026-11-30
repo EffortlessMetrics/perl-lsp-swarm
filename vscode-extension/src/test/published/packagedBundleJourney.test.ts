@@ -13,6 +13,7 @@ import {
   bundledServerVersion,
   buildPackagedDapFixture,
   pathsEquivalent,
+  observePublishedDebuggee,
   platformLabel,
   providerPosition,
   providerResult,
@@ -537,13 +538,8 @@ async function observeDebuggee(pid: number): Promise<OwnedDebuggee | null> {
 async function waitForDebuggee(pidFile: string): Promise<OwnedDebuggee> {
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
-    if (fs.existsSync(pidFile)) {
-      const raw = fs.readFileSync(pidFile, 'utf8').trim();
-      if (/^\d+$/.test(raw)) {
-        const observed = await observeDebuggee(Number(raw));
-        if (observed) return observed;
-      }
-    }
+    const observed = await observePublishedDebuggee(pidFile, observeDebuggee);
+    if (observed) return observed;
     await new Promise<void>((resolve) => setTimeout(resolve, 100));
   }
   throw new Error('debuggee did not publish a live process identity');
@@ -1525,7 +1521,16 @@ suite('Packaged VSIX bundled-server journey', function () {
       );
       if (requireBreakpoint) {
         await withTimeout('packaged DAP first source breakpoint stop', firstStop, 30_000);
+        // The fixture writes its PID before the expected stop. Preserve the
+        // live creation identity before an untrusted stop/frame can fail.
+        // An entry stop before the marker must still fail as an entry stop.
+        try {
+          debuggee = await observePublishedDebuggee(pidFile, observeDebuggee);
+        } catch (error) {
+          protocolTrace.push({ direction: 'instrument', message: String(error) });
+        }
         const hit = requirePackagedBreakpointStop(protocolTrace, program, breakpointLine);
+        debuggee ??= await waitForDebuggee(pidFile);
         const stack: { stackFrames?: Array<{ source?: { path?: string }; line?: number }> } =
           await withTimeout(
             'packaged DAP stopped thread stack',
@@ -1546,7 +1551,7 @@ suite('Packaged VSIX bundled-server journey', function () {
           fixture_sha256: fixtureSha256,
         };
       }
-      debuggee = await waitForDebuggee(pidFile);
+      debuggee ??= await waitForDebuggee(pidFile);
       const childEnvironment = fs.readFileSync(environmentFile, 'utf8');
       assert.match(childEnvironment, /^PERL_RL=Perl$/m);
       if (process.platform === 'win32') {
@@ -1612,6 +1617,16 @@ suite('Packaged VSIX bundled-server journey', function () {
       primaryFailure = error;
     } finally {
       const cleanupErrors: unknown[] = [];
+      // A failed/late control can have written the unique marker before the
+      // normal acquisition point. Probe before releasing the fixture or
+      // requesting Stop. Never replace an identity we already captured.
+      if (requireBreakpoint && !debuggee && startedSession) {
+        try {
+          debuggee = await observePublishedDebuggee(pidFile, observeDebuggee);
+        } catch (error) {
+          cleanupErrors.push(error);
+        }
+      }
       if (fs.existsSync(program)) {
         try {
           fs.writeFileSync(releaseFile, 'release', { flag: 'wx' });
