@@ -240,6 +240,15 @@ never infer success from emptiness.
   clean. Other adapter-unavailable limitations still block. Fallback
   suggested-proof text is generic, not analyzer-derived, and the advisory receipt
   warning says so.
+- The raw count remains authoritative in both `enforce-new-ripr` and `enforce`.
+  Guidance declaring no changed production files cannot override a positive raw
+  count: production exclusions belong to the counted producer basis. Current,
+  auditable `static_limitation` cards remain advisory and appear as unspent
+  identities in JSON and Markdown. Matching head/base, file/line, or the number
+  of guidance cards does not prove that they identify the counted raw findings.
+  Until a producer-backed per-finding join exists, the gate grants no
+  static-limitation clearing credit (#18412). The full hosted-16619 regression
+  retains all three raw blockers and reports zero cleared findings.
 - Emits non-blocking warning annotations from `comments[]` only.
 - Produces mutation-routing evidence under
   `target/xtask/impacted-evidence/`.
