@@ -1,4 +1,4 @@
-//! `cargo xtask perl-kwalitee` — Perl distribution Kwalitee evaluation.
+//! Historical release-readiness evaluator shared by both xtask spellings.
 //!
 //! This is the repo-local wrapper around the [`perl_release_readiness`] crate.
 //! The crate owns the indicator model, scoring, profiles, and receipt schema

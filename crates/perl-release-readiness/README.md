@@ -44,8 +44,11 @@ The explicit compatibility surfaces are:
   `1`;
 - `render_legacy_migration_markdown()` — deterministic generated reference.
 
-The xtask command remains `cargo xtask perl-kwalitee`. Receipt paths stay under
-`target/receipts/kwalitee/`.
+Use `cargo xtask release-readiness check|report|explain` to run the historical
+evaluator. By default, `report` writes JSON and Markdown under
+`target/receipts/release-readiness/`. The deprecated `cargo xtask perl-kwalitee`
+alias keeps its original defaults under `target/receipts/kwalitee/`. Both
+spellings accept explicit output paths and produce the same historical receipt.
 
 ## Migration sequence
 

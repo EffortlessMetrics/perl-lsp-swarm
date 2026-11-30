@@ -339,6 +339,17 @@ fn assert_artifact(actual: &str, artifact: &Artifact, label: &str) {
     assert_eq!(actual, expected, "{label}: command artifact bytes drifted");
 }
 
+fn historical_stderr<'a>(surface: &str, stderr: &'a [u8]) -> &'a [u8] {
+    let warning = b"perl-kwalitee is deprecated; use release-readiness. The alias will be removed once callers migrate and the native distribution CLI is ready.\n";
+    if surface == "perl-kwalitee" {
+        let rest = stderr.strip_prefix(warning.as_slice()).expect("alias deprecation notice");
+        assert!(!rest.starts_with(warning), "duplicate alias notice");
+        rest
+    } else {
+        stderr
+    }
+}
+
 fn exit_code(output: &std::process::Output) -> i32 {
     output.status.code().unwrap_or(-1)
 }
@@ -462,7 +473,100 @@ fn required_parity_wiring_rejects_missing_or_advisory_controls() {
 }
 
 #[test]
-fn report_replays_non_strict_json_markdown_and_summary() {
+fn check_help_and_parse_errors_on_both_surfaces() {
+    for surface in ["release-readiness", "perl-kwalitee"] {
+        let help = Command::cargo_bin("xtask")
+            .expect("xtask binary")
+            .args([surface, "check", "--help"])
+            .output()
+            .expect("read check help");
+        assert!(help.status.success(), "{surface}: {help:?}");
+        let stdout = String::from_utf8(help.stdout).expect("help is UTF-8");
+        let prose = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(prose.contains("Exit zero records the historical verdict only."), "{prose}");
+        assert!(
+            prose.contains("It does not establish release eligibility or authorize publication"),
+            "{prose}"
+        );
+
+        for (args, needle) in [
+            (&["unknown-subcommand"][..], "unknown-subcommand"),
+            (&["report", "--json"][..], "--json"),
+            (&["report", "--markdown"][..], "--markdown"),
+        ] {
+            let invalid = Command::cargo_bin("xtask")
+                .expect("xtask binary")
+                .arg(surface)
+                .args(args)
+                .output()
+                .expect("run malformed command");
+            assert_eq!(invalid.status.code(), Some(2), "{surface}: {invalid:?}");
+            assert!(String::from_utf8_lossy(&invalid.stderr).contains(needle));
+        }
+    }
+}
+
+#[test]
+fn report_propagates_each_output_write_error_on_both_surfaces() {
+    for surface in ["release-readiness", "perl-kwalitee"] {
+        for blocked_option in ["--json", "--markdown"] {
+            let fixture = materialize_inputs(&load_manifest());
+            let outputs = tempfile::tempdir().expect("create output directory");
+            let file = outputs.path().join("receipt");
+            // A write to the directory itself fails even when running as root.
+            let (json, markdown) = if blocked_option == "--json" {
+                (outputs.path(), file.as_path())
+            } else {
+                (file.as_path(), outputs.path())
+            };
+            let output = Command::cargo_bin("xtask")
+                .expect("xtask binary")
+                .args([surface, "report", "--repo-root"])
+                .arg(fixture.path())
+                .arg("--json")
+                .arg(json)
+                .arg("--markdown")
+                .arg(markdown)
+                .output()
+                .expect("run report with blocked output");
+            assert!(!output.status.success(), "{surface} {blocked_option}: {output:?}");
+            assert!(!historical_stderr(surface, &output.stderr).is_empty());
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("report written"));
+            assert_eq!(file.is_file(), blocked_option == "--markdown");
+        }
+    }
+}
+
+#[test]
+fn report_defaults_follow_the_selected_surface() {
+    for (surface, expected, other) in [
+        ("release-readiness", "release-readiness/release-readiness", "kwalitee"),
+        ("perl-kwalitee", "kwalitee/perl-kwalitee", "release-readiness"),
+    ] {
+        let fixture = materialize_inputs(&load_manifest());
+        let receipts = fixture.path().join("target/receipts");
+        let output = Command::cargo_bin("xtask")
+            .expect("xtask binary")
+            .args([surface, "report", "--repo-root"])
+            .arg(fixture.path())
+            .output()
+            .expect("run report with default paths");
+        assert!(output.status.success(), "{surface}: {output:?}");
+        assert!(historical_stderr(surface, &output.stderr).is_empty());
+        assert!(receipts.join(expected).with_extension("json").is_file());
+        assert!(receipts.join(expected).with_extension("md").is_file());
+        assert!(!receipts.join(other).exists());
+    }
+}
+
+#[test]
+fn both_surfaces_replay_report() {
+    for surface in ["release-readiness", "perl-kwalitee"] {
+        report_replays_non_strict_json_markdown_and_summary(surface);
+    }
+}
+
+fn report_replays_non_strict_json_markdown_and_summary(surface: &str) {
     let manifest = load_manifest();
     assert_eq!(manifest.schema_version, 1);
     assert_eq!(manifest.subject, "perl_kwalitee.v1");
@@ -477,7 +581,7 @@ fn report_replays_non_strict_json_markdown_and_summary() {
 
         let output = Command::cargo_bin("xtask")
             .expect("xtask binary")
-            .args(["perl-kwalitee", "report", "--profile", &case.profile, "--repo-root"])
+            .args([surface, "report", "--profile", &case.profile, "--repo-root"])
             .arg(fixture.path())
             .arg("--json")
             .arg(&json_path)
@@ -488,7 +592,7 @@ fn report_replays_non_strict_json_markdown_and_summary() {
 
         assert_eq!(exit_code(&output), report.exit_code, "{} report exit", case.id);
         assert!(
-            output.stderr.is_empty(),
+            historical_stderr(surface, &output.stderr).is_empty(),
             "{} report stderr: {}",
             case.id,
             String::from_utf8_lossy(&output.stderr)
@@ -539,14 +643,20 @@ fn report_replays_non_strict_json_markdown_and_summary() {
 }
 
 #[test]
-fn check_replays_all_profile_strictness_exit_and_stdout_cases() {
+fn both_surfaces_replay_check() {
+    for surface in ["release-readiness", "perl-kwalitee"] {
+        check_replays_all_profile_strictness_exit_and_stdout_cases(surface);
+    }
+}
+
+fn check_replays_all_profile_strictness_exit_and_stdout_cases(surface: &str) {
     let manifest = load_manifest();
     let fixture = materialize_inputs(&manifest);
 
     for case in &manifest.cases {
         let mut command = Command::cargo_bin("xtask").expect("xtask binary");
         command
-            .args(["perl-kwalitee", "check", "--profile", &case.profile, "--repo-root"])
+            .args([surface, "check", "--profile", &case.profile, "--repo-root"])
             .arg(fixture.path());
         if case.strict {
             command.arg("--strict");
@@ -579,7 +689,7 @@ fn check_replays_all_profile_strictness_exit_and_stdout_cases() {
         );
         assert_eq!(normalized_stdout, expected_stdout, "{} check stdout bytes", case.id);
 
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = String::from_utf8_lossy(historical_stderr(surface, &output.stderr));
         match &case.check.stderr_contains {
             Some(expected) => assert!(
                 stderr.contains(expected),
@@ -592,14 +702,20 @@ fn check_replays_all_profile_strictness_exit_and_stdout_cases() {
 }
 
 #[test]
-fn explain_replays_every_frozen_indicator() {
+fn both_surfaces_replay_explain() {
+    for surface in ["release-readiness", "perl-kwalitee"] {
+        explain_replays_every_frozen_indicator(surface);
+    }
+}
+
+fn explain_replays_every_frozen_indicator(surface: &str) {
     let manifest = load_manifest();
     let mut actual = String::new();
 
     for id in &manifest.catalog_ids {
         let output = Command::cargo_bin("xtask")
             .expect("xtask binary")
-            .args(["perl-kwalitee", "explain", id])
+            .args([surface, "explain", id])
             .output()
             .expect("run explain");
         assert!(
@@ -609,7 +725,7 @@ fn explain_replays_every_frozen_indicator() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
-            output.stderr.is_empty(),
+            historical_stderr(surface, &output.stderr).is_empty(),
             "explain {id} wrote stderr: {}",
             String::from_utf8_lossy(&output.stderr)
         );

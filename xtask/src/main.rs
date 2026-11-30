@@ -1870,8 +1870,13 @@ enum Commands {
         command: NativeToolingCommand,
     },
 
-    /// Evaluate Perl distribution Kwalitee indicators (measurable
-    /// distribution quality) and emit a scored receipt.
+    /// Evaluate and report the historical release-readiness indicators.
+    ReleaseReadiness {
+        #[command(subcommand)]
+        command: PerlKwaliteeCommand,
+    },
+
+    /// Deprecated compatibility spelling for release-readiness.
     PerlKwalitee {
         #[command(subcommand)]
         command: PerlKwaliteeCommand,
@@ -4415,7 +4420,8 @@ enum ReleaseCommand {
 
 #[derive(Subcommand)]
 enum PerlKwaliteeCommand {
-    /// Evaluate the indicators and fail on a non-clean verdict.
+    /// Evaluate the historical indicators. Exit zero records the historical verdict only.
+    /// It does not establish release eligibility or authorize publication.
     Check {
         /// Evaluation profile.
         #[arg(long, value_enum, default_value = "pr")]
@@ -4457,6 +4463,37 @@ enum PerlKwaliteeCommand {
         /// The indicator id, e.g. `release.no_external_tooling`.
         indicator: String,
     },
+}
+
+impl PerlKwaliteeCommand {
+    fn run(self, legacy_paths: bool) -> Result<()> {
+        match self {
+            Self::Check { profile, dist, strict, repo_root } => {
+                perl_kwalitee::check(profile, dist, strict, repo_root)
+            }
+            Self::Report { profile, dist, json, markdown, repo_root } => {
+                // Default receipt paths anchor to the tree being evaluated:
+                // the override root when given, else the live workspace root.
+                let anchor = match &repo_root {
+                    Some(r) => r.clone(),
+                    None => utils::project_root()?,
+                };
+                let (default_json, default_markdown) = if legacy_paths {
+                    (
+                        perl_kwalitee::default_json_path(&anchor),
+                        perl_kwalitee::default_markdown_path(&anchor),
+                    )
+                } else {
+                    let dir = anchor.join("target/receipts/release-readiness");
+                    (dir.join("release-readiness.json"), dir.join("release-readiness.md"))
+                };
+                let json = json.unwrap_or(default_json);
+                let markdown = markdown.unwrap_or(default_markdown);
+                perl_kwalitee::report(profile, dist, json, markdown, repo_root)
+            }
+            Self::Explain { indicator } => perl_kwalitee::explain(&indicator),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -6970,24 +7007,13 @@ fn run_cli(cli: Cli) -> Result<()> {
                 })
             }
         },
-        Commands::PerlKwalitee { command } => match command {
-            PerlKwaliteeCommand::Check { profile, dist, strict, repo_root } => {
-                perl_kwalitee::check(profile, dist, strict, repo_root)
-            }
-            PerlKwaliteeCommand::Report { profile, dist, json, markdown, repo_root } => {
-                // Default receipt paths anchor to the tree being evaluated:
-                // the override root when given, else the live workspace root.
-                let anchor = match &repo_root {
-                    Some(r) => r.clone(),
-                    None => utils::project_root()?,
-                };
-                let json = json.unwrap_or_else(|| perl_kwalitee::default_json_path(&anchor));
-                let markdown =
-                    markdown.unwrap_or_else(|| perl_kwalitee::default_markdown_path(&anchor));
-                perl_kwalitee::report(profile, dist, json, markdown, repo_root)
-            }
-            PerlKwaliteeCommand::Explain { indicator } => perl_kwalitee::explain(&indicator),
-        },
+        Commands::ReleaseReadiness { command } => command.run(false),
+        Commands::PerlKwalitee { command } => {
+            eprintln!(
+                "perl-kwalitee is deprecated; use release-readiness. The alias will be removed once callers migrate and the native distribution CLI is ready."
+            );
+            command.run(true)
+        }
         Commands::SecurityHardening => hardening::security_hardening(),
         Commands::PerformanceHardening => hardening::performance_hardening(),
         Commands::ProductionGatesValidation => hardening::production_gates_validation(),
