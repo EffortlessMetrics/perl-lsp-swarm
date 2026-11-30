@@ -2,6 +2,7 @@
 """Read bounded GitHub CI observations without gh or additional credentials."""
 from __future__ import annotations
 import argparse
+from copy import deepcopy
 import json
 import os
 import re
@@ -13,6 +14,60 @@ import urllib.request
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         raise ValueError('GitHub redirect refused')
+
+
+def collect_pages(path: str, *, key: str | None, fetch):
+    """Collect one bounded native inventory without choosing its transport.
+
+    Counted check/workflow objects must reach a stable exact total. Legacy
+    status arrays have no count, so a short (possibly empty) terminal page is
+    required. Returned pages retain their order and values for a closing read.
+    This is sampled completeness, not an atomic GitHub snapshot.
+    """
+    if key not in {'check_runs', 'workflow_runs', None}:
+        raise ValueError('unsupported pagination')
+    parts = urllib.parse.urlsplit(path)
+    pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True, strict_parsing=True)
+    query = dict(pairs)
+    if (parts.scheme or parts.netloc or parts.fragment or len(query) != len(pairs)
+            or 'page' in query or query.get('per_page', '100') != '100'):
+        raise ValueError('ambiguous or caller-selected pagination refused')
+    query['per_page'] = '100'
+    pages, seen, total = [], set(), None
+    # An uncounted 10,000-row inventory needs one final empty page.
+    for page in range(1, 102):
+        query['page'] = str(page)
+        data = deepcopy(fetch(parts.path + '?' + urllib.parse.urlencode(query)))
+        if key is None:
+            rows = data
+        else:
+            if not isinstance(data, dict):
+                raise ValueError('invalid page')
+            count, rows = data.get('total_count'), data.get(key)
+            if type(count) is not int or not 0 <= count <= 10000:
+                raise ValueError('invalid page')
+            if total is not None and count != total:
+                raise ValueError('pagination changed')
+            total = count
+        if not isinstance(rows, list) or len(rows) > 100:
+            raise ValueError('invalid page')
+        for row in rows:
+            identifier = row.get('id') if isinstance(row, dict) else None
+            if type(identifier) is not int or identifier <= 0 or identifier in seen:
+                raise ValueError('duplicate or invalid observation')
+            seen.add(identifier)
+        if len(seen) > 10000:
+            raise ValueError('pagination bound exceeded')
+        pages.append(data)
+        if key is None:
+            if len(rows) < 100:
+                return pages
+        else:
+            if len(seen) == total:
+                return pages
+            if len(seen) > total or len(rows) != 100:
+                raise ValueError('incomplete pagination')
+    raise ValueError('pagination bound exceeded')
 
 
 def read(path: str, *, paginate: bool = False, fetch=None):
@@ -43,33 +98,7 @@ def read(path: str, *, paginate: bool = False, fetch=None):
     key = 'check_runs' if suffix.endswith('/check-runs') else 'workflow_runs' if suffix.endswith('/runs') else None
     if key is None:
         raise ValueError('unsupported pagination')
-    parts = urllib.parse.urlsplit(path)
-    query = dict(urllib.parse.parse_qsl(parts.query, strict_parsing=True))
-    if 'page' in query:
-        raise ValueError('caller-selected pagination refused')
-    query['per_page'] = '100'
-    pages, seen, total = [], set(), None
-    for page in range(1, 101):
-        query['page'] = str(page)
-        data = fetch(parts.path + '?' + urllib.parse.urlencode(query))
-        count = data.get('total_count')
-        rows = data.get(key)
-        if type(count) is not int or not 0 <= count <= 10000 or not isinstance(rows, list):
-            raise ValueError('invalid page')
-        if total is not None and count != total:
-            raise ValueError('pagination changed')
-        total = count
-        for row in rows:
-            identifier = row.get('id') if isinstance(row, dict) else None
-            if type(identifier) is not int or identifier <= 0 or identifier in seen:
-                raise ValueError('duplicate or invalid observation')
-            seen.add(identifier)
-        pages.append(data)
-        if len(seen) == total:
-            return pages
-        if len(seen) > total or len(rows) != 100:
-            raise ValueError('incomplete pagination')
-    raise ValueError('pagination bound exceeded')
+    return collect_pages(path, key=key, fetch=fetch)
 
 
 def main():

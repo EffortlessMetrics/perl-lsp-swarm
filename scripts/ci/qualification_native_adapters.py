@@ -14,6 +14,7 @@ import tomllib
 
 from .candidate_readiness import CommittedProof, IntegrationFinding, Selection
 from .export_rust_small_receipt import MAX_RECEIPT_BYTES, regular_bytes
+from .github_read import collect_pages
 from .request_qualification import Refused, decode, positive
 from .rust_small_canonical_owner import custody
 
@@ -193,18 +194,19 @@ class NativeEntryOwners:
 
     def applicability(self, plan):
         """Observe H results, retaining a known failure through pending replacement."""
-        self.current(plan)
+        self.selection(plan)
         required = self.required(plan)
-        response = self.adapter.api.get(f'{self.adapter.root}/commits/{plan["head"]}/check-runs?filter=all&per_page=100')
-        rows = response.get('check_runs')
-        if not isinstance(rows, list) or response.get('total_count') != len(rows) or len(rows) >= 100:
-            raise Refused('native H check inventory incomplete')
+        check_path = f'{self.adapter.root}/commits/{plan["head"]}/check-runs?filter=all&per_page=100'
+        check_pages = collect_pages(check_path, key='check_runs', fetch=self.adapter.api.get)
+        rows = [row for page in check_pages for row in page['check_runs']]
         groups = {}
         for row in rows:
+            app = row.get('app')
             if (row.get('head_sha') != plan['head'] or not positive(row.get('id'))
-                    or not isinstance(row.get('name'), str) or not row.get('html_url')):
+                    or not isinstance(row.get('name'), str) or not row['name'] or not row.get('html_url')
+                    or not isinstance(app, dict) or not positive(app.get('id'))):
                 raise Refused('native H check identity unavailable')
-            app = row.get('app', {}).get('id')
+            app = app['id']
             if row['name'] in required and app != required[row['name']]:
                 raise Refused('native required result has wrong source app')
             groups.setdefault((row['name'], app), []).append(row)
@@ -231,24 +233,30 @@ class NativeEntryOwners:
         for name in sorted(set(required) - {key[0] for key in groups}):
             findings.append(IntegrationFinding(plan['request_key'], 'absent',
                 f'https://github.com/{plan["repository"]}/commit/{plan["head"]}'))
-        legacy = decode(self.adapter.api.get_bytes(f'{self.adapter.root}/commits/{plan["head"]}/statuses?per_page=100'))
-        if not isinstance(legacy, list) or len(legacy) >= 100:
-            raise Refused('native legacy status history incomplete')
+        legacy_path = f'{self.adapter.root}/commits/{plan["head"]}/statuses?per_page=100'
+        def legacy_page(path):
+            return decode(self.adapter.api.get_bytes(path))
+        legacy_pages = collect_pages(legacy_path, key=None, fetch=legacy_page)
+        legacy = [row for page in legacy_pages for row in page]
         history = {}
         for row in legacy:
-            creator = row.get('creator', {}).get('id')
+            creator = row.get('creator')
             if (row.get('state') not in {'success', 'failure', 'error', 'pending'}
                     or not row.get('context') or not row.get('url')
-                    or not positive(row.get('id')) or not positive(creator)):
+                    or not positive(row.get('id')) or not isinstance(creator, dict)
+                    or not positive(creator.get('id'))):
                 raise Refused('native legacy result identity/state unknown')
-            history.setdefault((row['context'], creator), []).append(row)
+            history.setdefault((row['context'], creator['id']), []).append(row)
         for rows in history.values():
             rows.sort(key=lambda row: row['id'], reverse=True)
             decisive = next((row for row in rows if row['state'] != 'pending'), None)
             adverse = decisive and decisive['state'] in {'failure', 'error'}
             state = 'unresolved_failure' if adverse else 'repaired' if rows[0]['state'] == 'success' else 'pending'
             findings.append(IntegrationFinding(plan['request_key'], state, (decisive if adverse else rows[0])['url']))
-        self.current(plan)
+        if (collect_pages(check_path, key='check_runs', fetch=self.adapter.api.get) != check_pages
+                or collect_pages(legacy_path, key=None, fetch=legacy_page) != legacy_pages):
+            raise Refused('native result history changed during applicability observation')
+        self.selection(plan)
         return tuple(findings)
 
 

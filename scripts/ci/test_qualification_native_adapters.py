@@ -1,16 +1,20 @@
 """Real adapter/process joins; native transport and installed xtask are synthetic."""
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 from scripts.ci import qualification_native_adapters as native
+from scripts.ci import github_read
 from scripts.ci import test_qualification_runtime as runtime
 from scripts.ci.rust_small_canonical_owner import CanonicalOwner
 
@@ -59,7 +63,8 @@ class NativeOwnersTests(unittest.TestCase):
         self.legacy = []
         self.original_get = self.fixture.api.get
         self.patch = mock.patch.object(self.fixture.api,'get',side_effect=self.get)
-        self.bytes_patch = mock.patch.object(self.fixture.api,'get_bytes',create=True,side_effect=lambda path:json.dumps(self.legacy).encode())
+        self.bytes_patch = mock.patch.object(self.fixture.api,'get_bytes',create=True,
+            side_effect=lambda path:json.dumps(self.page(self.legacy, path)).encode())
         self.bytes_patch.start()
         self.addCleanup(self.bytes_patch.stop)
         self.patch.start()
@@ -90,8 +95,19 @@ class NativeOwnersTests(unittest.TestCase):
         if path.endswith('/check-runs/200'): return dict(self.check)
         if '/attempts/1/jobs?' in path: return {'total_count':len(self.jobs),'jobs':self.jobs}
         if '/status?per_page' in path: return {'sha':self.plan['head'],'total_count':len(self.legacy),'statuses':self.legacy}
-        if '/check-runs?filter=all' in path: return {'total_count':len(self.checks),'check_runs':self.checks}
+        if '/check-runs?filter=all' in path:
+            return {'total_count':len(self.checks),'check_runs':self.page(self.checks, path)}
         return self.original_get(path)
+
+    @staticmethod
+    def page(rows, path):
+        query = parse_qs(urlsplit(path).query)
+        page = int(query.get('page', ['1'])[0])
+        return deepcopy(rows[(page - 1) * 100:page * 100])
+
+    def legacy_row(self, identifier, state='pending', creator=7):
+        return {'id':identifier,'creator':{'id':creator},'state':state,'context':'external',
+                'url':f'https://api.github.com/status/{identifier}'}
 
     def row(self,id=1,conclusion='failure',status='completed',name='required',app=15368):
         return dict(id=id,name=name,head_sha=self.plan['head'],app={'id':app},status=status,
@@ -194,7 +210,154 @@ class NativeOwnersTests(unittest.TestCase):
         self.checks=[self.row(app=9)]
         with self.assertRaises(ValueError): self.owners.applicability(self.plan)
         self.checks=[self.row(id=i) for i in range(1,101)]
-        with self.assertRaises(ValueError): self.owners.applicability(self.plan)
+        def truncated(path):
+            response = self.get(path)
+            if '/check-runs?filter=all' in path:
+                response['total_count'] = 101
+            return response
+        with mock.patch.object(self.fixture.api, 'get', side_effect=truncated), self.assertRaises(ValueError):
+            self.owners.applicability(self.plan)
+
+    def test_complete_hundred_and_later_check_pages_preserve_adverse_history(self):
+        for count in (100, 139, 200):
+            with self.subTest(count=count):
+                self.checks = [self.row(i, None, 'in_progress') for i in range(count, 1, -1)] + [self.row()]
+                try:
+                    rows = self.owners.applicability(self.plan)
+                except ValueError as error:
+                    self.fail(f'complete native inventory was refused: {error}')
+                self.assertEqual(rows[0].disposition, 'unresolved_failure')
+                self.assertEqual(rows[0].reference, 'https://github.com/example/job/1')
+                self.checks.insert(0, self.row(count + 1, 'success'))
+                self.assertEqual(self.owners.applicability(self.plan)[0].disposition, 'repaired')
+
+    def test_later_legacy_failure_survives_pending_and_other_creator_success(self):
+        self.legacy = [self.legacy_row(i) for i in range(250, 1, -1)] + [self.legacy_row(1, 'error')]
+        self.legacy.insert(0, self.legacy_row(251, 'success', creator=8))
+        try:
+            findings = self.owners.applicability(self.plan)
+        except ValueError as error:
+            self.fail(f'complete legacy history was refused: {error}')
+        self.assertIn(('unresolved_failure', 'https://api.github.com/status/1'),
+                      [(row.disposition, row.reference) for row in findings])
+        self.legacy.insert(0, self.legacy_row(252, 'success'))
+        self.assertNotIn('unresolved_failure', [row.disposition for row in self.owners.applicability(self.plan)])
+
+    def test_duplicate_or_invalid_native_identity_refuses(self):
+        for fault in ('check-duplicate', 'legacy-duplicate', 'app-missing', 'app-bool',
+                      'app-null', 'creator-missing', 'creator-bool', 'creator-null'):
+            with self.subTest(fault=fault):
+                self.checks = [self.row(name='advisory')]
+                self.legacy = [self.legacy_row(1)]
+                if fault == 'check-duplicate':
+                    self.checks *= 2
+                elif fault == 'legacy-duplicate':
+                    self.legacy *= 2
+                elif fault.startswith('app-'):
+                    self.checks[0]['app'] = {} if fault.endswith('missing') else {'id': True if fault.endswith('bool') else None}
+                else:
+                    self.legacy[0]['creator'] = {} if fault.endswith('missing') else {'id': True if fault.endswith('bool') else None}
+                with self.assertRaises(ValueError):
+                    self.owners.applicability(self.plan)
+
+    def test_changed_native_pages_refuse_before_findings_return(self):
+        for kind in ('check', 'legacy'):
+            with self.subTest(kind=kind):
+                self.checks = [self.row(conclusion='success')]
+                self.legacy = [self.legacy_row(1, 'success')]
+                reads = {'check': 0, 'legacy': 0}
+                def get(path):
+                    result = self.get(path)
+                    if '/check-runs?filter=all' in path:
+                        reads['check'] += 1
+                        if kind == 'check' and reads['check'] > 1:
+                            result['check_runs'][0]['conclusion'] = 'failure'
+                    return result
+                def get_bytes(path):
+                    rows = self.page(self.legacy, path)
+                    if kind == 'legacy':
+                        reads['legacy'] += 1
+                        if reads['legacy'] > 1:
+                            rows[0]['state'] = 'error'
+                    return json.dumps(rows).encode()
+                with mock.patch.object(self.fixture.api, 'get', side_effect=get), \
+                     mock.patch.object(self.fixture.api, 'get_bytes', side_effect=get_bytes), \
+                     self.assertRaises(ValueError):
+                    self.owners.applicability(self.plan)
+
+    def test_actual_selected_portfolio_must_be_current_before_native_result_reads(self):
+        actual = native.invoke
+        for fault in ('prepush', 'scope', 'warm', 'policy'):
+            with self.subTest(fault=fault):
+                raw = (self.packet / 'rust-small-proof.json').read_bytes()
+                policy = self.control / '.ci/policies/required-checks.toml'
+                result_reads = []
+                def get(path):
+                    if '/check-runs?filter=all' in path:
+                        result_reads.append(path)
+                    return self.get(path)
+                def invoke(owner, *arguments):
+                    result = actual(owner, *arguments)
+                    if fault == 'prepush' and arguments[0] == 'pre-push-plan':
+                        value = json.loads(result)
+                        value['deferred'].append({'command':'new obligation'})
+                        return json.dumps(value).encode()
+                    if fault == 'scope' and arguments[0] == 'ci-scope':
+                        value = json.loads(result)
+                        value['selected_lanes'].append('new lane')
+                        return json.dumps(value).encode()
+                    return result
+                if fault == 'warm':
+                    self.receipt['steps'][0]['name'] = 'changed-canonical-name'
+                    self.write_packet()
+                elif fault == 'policy':
+                    policy.write_bytes(self.policy + b'# changed\n')
+                try:
+                    with mock.patch.object(native, 'invoke', side_effect=invoke), \
+                         mock.patch.object(self.fixture.api, 'get', side_effect=get), self.assertRaises(ValueError):
+                        self.owners.applicability(self.plan)
+                    self.assertEqual(result_reads, [], 'stale selection reached native result acquisition')
+                finally:
+                    (self.packet / 'rust-small-proof.json').write_bytes(raw)
+                    self.receipt = json.loads(raw)
+                    policy.write_bytes(self.policy)
+
+    def test_actual_selected_portfolio_movement_during_results_refuses(self):
+        actual = native.invoke
+        for fault in ('prepush', 'scope', 'warm', 'policy'):
+            with self.subTest(fault=fault):
+                changed = [False]
+                raw = (self.packet / 'rust-small-proof.json').read_bytes()
+                policy = self.control / '.ci/policies/required-checks.toml'
+                def get(path):
+                    result = self.get(path)
+                    if '/check-runs?filter=all' in path:
+                        changed[0] = True
+                        if fault == 'warm':
+                            document = json.loads(raw)
+                            document['steps'][0]['name'] = 'changed-canonical-name'
+                            (self.packet / 'rust-small-proof.json').write_text(json.dumps(document))
+                        elif fault == 'policy':
+                            policy.write_bytes(self.policy + b'# changed\n')
+                    return result
+                def invoke(owner, *arguments):
+                    result = actual(owner, *arguments)
+                    if changed[0] and fault == 'prepush' and arguments[0] == 'pre-push-plan':
+                        value = json.loads(result)
+                        value['deferred'].append({'command':'new obligation'})
+                        return json.dumps(value).encode()
+                    if changed[0] and fault == 'scope' and arguments[0] == 'ci-scope':
+                        value = json.loads(result)
+                        value['selected_lanes'].append('new lane')
+                        return json.dumps(value).encode()
+                    return result
+                try:
+                    with mock.patch.object(native, 'invoke', side_effect=invoke), \
+                         mock.patch.object(self.fixture.api, 'get', side_effect=get), self.assertRaises(ValueError):
+                        self.owners.applicability(self.plan)
+                finally:
+                    (self.packet / 'rust-small-proof.json').write_bytes(raw)
+                    policy.write_bytes(self.policy)
 
     def test_actual_runtime_one_shot_capture_and_execution_within_lease(self):
         fixture=runtime.RuntimeCompositionTests();fixture.setUp()
@@ -249,6 +412,86 @@ class NativeOwnersTests(unittest.TestCase):
             native.allocate_and_execute(owners,{},lambda:None,allocation_owner=allocation,proof_owner=lambda:None)
         self.assertEqual(trace[-2:],['acquire','release'])
         self.assertEqual(owners.execute_proof.call_count,1)
+
+
+class NativeInventoryPageTests(unittest.TestCase):
+    def test_existing_direct_reader_preserves_native_filters_and_order(self):
+        for key, suffix, filters in (
+            ('check_runs', 'commits/' + 'a' * 40 + '/check-runs', {'filter':'all'}),
+            ('workflow_runs', 'actions/workflows/ci.yml/runs', {'head_sha':'a' * 40, 'event':'push'}),
+        ):
+            with self.subTest(key=key):
+                paths = []
+                def fetch(path):
+                    paths.append(path)
+                    query = parse_qs(urlsplit(path).query)
+                    for name, value in filters.items():
+                        self.assertEqual(query[name], [value])
+                    self.assertEqual(query['per_page'], ['100'])
+                    offset = (int(query['page'][0]) - 1) * 100
+                    return {'total_count':139, key:[{'id':i} for i in range(offset + 1, min(offset + 100, 139) + 1)]}
+                path = 'repos/owner/repo/' + suffix + '?' + '&'.join(f'{name}={value}' for name,value in filters.items())
+                with mock.patch.dict(os.environ, {'GITHUB_REPOSITORY':'owner/repo'}, clear=True):
+                    pages = github_read.read(path, paginate=True, fetch=fetch)
+                self.assertEqual([row['id'] for page in pages for row in page[key]], list(range(1, 140)))
+                self.assertEqual(len(paths), 2)
+
+    def test_legacy_exact_bound_needs_its_empty_terminal_page(self):
+        for count, expected_pages in ((0, 1), (100, 2), (10000, 101)):
+            with self.subTest(count=count):
+                calls = []
+                def fetch(path):
+                    page = int(parse_qs(urlsplit(path).query)['page'][0])
+                    calls.append(page)
+                    offset = (page - 1) * 100
+                    return [{'id':i} for i in range(offset + 1, min(offset + 100, count) + 1)]
+                pages = github_read.collect_pages('repos/owner/repo/statuses', key=None, fetch=fetch)
+                self.assertEqual(sum(map(len, pages)), count)
+                self.assertEqual(pages[-1], [])
+                self.assertEqual(calls, list(range(1, expected_pages + 1)))
+
+    def test_overflow_duplicates_total_drift_and_malformed_pages_refuse(self):
+        bad = (
+            ('check_runs', [{'total_count':True, 'check_runs':[]}]),
+            ('check_runs', [{'total_count':10001, 'check_runs':[]}]),
+            ('check_runs', [{'total_count':101, 'check_runs':[{'id':i} for i in range(1, 102)]}]),
+            ('check_runs', [{'total_count':101, 'check_runs':[{'id':i} for i in range(1, 101)]},
+                            {'total_count':101, 'check_runs':[{'id':1}]}]),
+            ('check_runs', [{'total_count':101, 'check_runs':[{'id':i} for i in range(1, 101)]},
+                            {'total_count':102, 'check_runs':[{'id':101}]}]),
+            ('check_runs', [{'total_count':2, 'check_runs':[{'id':1}]}]),
+            ('check_runs', [{'total_count':1, 'check_runs':[{'id':True}]}]),
+            (None, [{'unexpected':'object'}]),
+        )
+        for key, responses in bad:
+            with self.subTest(key=key, responses=responses):
+                values = iter(responses)
+                with self.assertRaises(ValueError):
+                    github_read.collect_pages('repos/owner/repo/inventory', key=key, fetch=lambda _:next(values))
+        def overflow(path):
+            offset = (int(parse_qs(urlsplit(path).query)['page'][0]) - 1) * 100
+            return [{'id':i} for i in range(offset + 1, min(offset + 100, 10001) + 1)]
+        with self.assertRaisesRegex(ValueError, 'bound'):
+            github_read.collect_pages('repos/owner/repo/statuses', key=None, fetch=overflow)
+
+    def test_ambiguous_pagination_cannot_rewrite_caller_filters(self):
+        for query in ('page=1', '%70age=1', 'filter=all&filter=latest',
+                      'per_page=100&per_page=1', 'per_page=99', 'filter'):
+            with self.subTest(query=query), self.assertRaises(ValueError):
+                github_read.collect_pages('repos/owner/repo/check-runs?' + query, key='check_runs',
+                    fetch=lambda _:self.fail('ambiguous query reached transport'))
+
+    def test_transport_failure_propagates_without_an_empty_success(self):
+        def failed(_):
+            raise OSError('transport unavailable')
+        with self.assertRaises(OSError):
+            github_read.collect_pages('repos/owner/repo/check-runs', key='check_runs', fetch=failed)
+
+    def test_returned_pages_do_not_alias_mutable_transport_objects(self):
+        response = {'total_count':1, 'check_runs':[{'id':1, 'conclusion':'success'}]}
+        pages = github_read.collect_pages('repos/owner/repo/check-runs', key='check_runs', fetch=lambda _:response)
+        response['check_runs'][0]['conclusion'] = 'failure'
+        self.assertEqual(pages[0]['check_runs'][0]['conclusion'], 'success')
 
 
 if __name__=='__main__':unittest.main()
