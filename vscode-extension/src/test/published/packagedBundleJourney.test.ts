@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import * as vscode from 'vscode';
 import { runBoundedProcess } from '../../testAdapter';
 import {
@@ -234,6 +234,137 @@ async function expectedDefinition(document: vscode.TextDocument): Promise<Receip
     return {
       status: 'error',
       subject: document.uri.toString(),
+      expected,
+      message: error instanceof Error ? error.message : String(error),
+      duration_ms: Math.round(performance.now() - started),
+    };
+  }
+}
+
+async function expectedHover(document: vscode.TextDocument): Promise<ReceiptValue> {
+  const expectedSymbol = '$value';
+  const position = { line: 3, character: 3 };
+  const source = document.getText();
+  const sourceSha256 = createHash('sha256').update(source, 'utf8').digest('hex');
+  const started = performance.now();
+  try {
+    assert.equal(source.split('\n')[3], 'my $value = 42;', 'hover fixture changed');
+    const answer = await withTimeout(
+      `hover ${expectedSymbol} for ${document.uri.toString()}`,
+      vscode.commands.executeCommand<vscode.Hover[]>(
+        'vscode.executeHoverProvider',
+        document.uri,
+        new vscode.Position(position.line, position.character),
+      ),
+      15_000,
+    );
+    const observed = (answer ?? []).map((hover) => {
+      const contents = (hover.contents ?? []).map((content) =>
+        typeof content === 'string'
+          ? content
+          : typeof content?.value === 'string'
+            ? content.value
+            : null,
+      );
+      const range = hover.range;
+      const validRange =
+        range === undefined ||
+        ([range.start.line, range.start.character, range.end.line, range.end.character].every(
+          (coordinate) => Number.isSafeInteger(coordinate) && coordinate >= 0,
+        ) &&
+          (range.start.line < position.line ||
+            (range.start.line === position.line && range.start.character <= position.character)) &&
+          (range.end.line > position.line ||
+            (range.end.line === position.line && range.end.character > position.character)));
+      return {
+        text: contents.filter((content) => content !== null).join('\n'),
+        valid_contents: contents.length > 0 && contents.every((content) => content !== null),
+        valid_range: validRange,
+        range: range
+          ? {
+              start: { line: range.start.line, character: range.start.character },
+              end: { line: range.end.line, character: range.end.character },
+            }
+          : null,
+      };
+    });
+    return {
+      status:
+        observed.length > 0 &&
+        observed.every((hover) => hover.valid_contents && hover.valid_range) &&
+        observed.some((hover) => /(?<![\p{L}\p{N}_:$])\$value(?![\p{L}\p{N}_:])/u.test(hover.text))
+          ? 'ok'
+          : 'wrong_answer',
+      subject: document.uri.toString(),
+      source_sha256: sourceSha256,
+      expected_symbol: expectedSymbol,
+      position,
+      observed,
+      duration_ms: Math.round(performance.now() - started),
+    };
+  } catch (error: unknown) {
+    return {
+      status: 'error',
+      subject: document.uri.toString(),
+      source_sha256: sourceSha256,
+      expected_symbol: expectedSymbol,
+      message: error instanceof Error ? error.message : String(error),
+      duration_ms: Math.round(performance.now() - started),
+    };
+  }
+}
+
+async function expectedReferences(document: vscode.TextDocument): Promise<ReceiptValue> {
+  const subject = document.uri.toString();
+  const source = document.getText();
+  const sourceSha256 = createHash('sha256').update(source, 'utf8').digest('hex');
+  const expected = [
+    { uri: subject, line: 3, start: 3, end_line: 3, end: 9 },
+    { uri: subject, line: 4, start: 6, end_line: 4, end: 12 },
+  ];
+  const started = performance.now();
+  try {
+    const lines = source.split('\n');
+    assert.equal(lines[3], 'my $value = 42;', 'reference declaration fixture changed');
+    assert.equal(lines[4], 'print $value;', 'reference use fixture changed');
+    // VS Code's executeReferenceProvider requests includeDeclaration=true.
+    // Its public arguments are URI and Position; it returns Location[], not links.
+    // This isolated lexical fixture has exactly one declaration and one use.
+    const answer = await withTimeout(
+      `references $value for ${subject}`,
+      vscode.commands.executeCommand<vscode.Location[]>(
+        'vscode.executeReferenceProvider',
+        document.uri,
+        new vscode.Position(3, 3),
+      ),
+      15_000,
+    );
+    const locations = (answer ?? []).map((location) => ({
+      uri: location.uri.toString(),
+      line: location.range.start.line,
+      start: location.range.start.character,
+      end_line: location.range.end.line,
+      end: location.range.end.character,
+    }));
+    return {
+      status:
+        locations.length === expected.length &&
+        expected.every((target) =>
+          locations.some((location) => JSON.stringify(location) === JSON.stringify(target)),
+        )
+          ? 'ok'
+          : 'wrong_answer',
+      subject,
+      source_sha256: sourceSha256,
+      expected,
+      locations,
+      duration_ms: Math.round(performance.now() - started),
+    };
+  } catch (error: unknown) {
+    return {
+      status: 'error',
+      subject,
+      source_sha256: sourceSha256,
       expected,
       message: error instanceof Error ? error.message : String(error),
       duration_ms: Math.round(performance.now() - started),
@@ -711,20 +842,9 @@ suite('Packaged VSIX bundled-server journey', function () {
       const readyProviders = readinessReady
         ? {
             completion: await expectedCompletion(document),
-            hover: await providerResult(
-              'bundled hover',
-              'vscode.executeHoverProvider',
-              document.uri,
-              position,
-            ),
+            hover: await expectedHover(document),
             definition: await expectedDefinition(document),
-            references: await providerResult(
-              'bundled references',
-              'vscode.executeReferenceProvider',
-              document.uri,
-              position,
-              { includeDeclaration: true },
-            ),
+            references: await expectedReferences(document),
             symbols: await providerResult(
               'bundled symbols',
               'vscode.executeDocumentSymbolProvider',
@@ -1014,6 +1134,7 @@ suite('Packaged VSIX bundled-server journey', function () {
         known_limitations: [
           'DAP preview is not exercised by this slice.',
           'The public VS Code API does not expose server index generation or semantic exactness.',
+          'Hover and references cover the named scalar and its two occurrences in this fixture only; cross-file references and post-edit/restart freshness are not proven.',
           ...(readinessReady
             ? []
             : [
@@ -1068,7 +1189,11 @@ suite('Packaged VSIX bundled-server journey', function () {
       const providerFailures = providerResults.filter(
         ([label, result]) =>
           result.status === 'error' ||
-          ((label === 'completion' || label === 'definition') && result.status !== 'ok') ||
+          ((label === 'completion' ||
+            label === 'hover' ||
+            label === 'definition' ||
+            label === 'references') &&
+            result.status !== 'ok') ||
           (label === 'rename' &&
             (result.status === 'unsafe_refusal' ||
               (readinessReady && result.status !== 'applied_text_edits_verified'))),
@@ -1543,7 +1668,11 @@ suite('Packaged VSIX bundled-server journey', function () {
           'breakpoint top frame has the wrong source',
         );
         assert.equal(frame?.line, breakpointLine, 'breakpoint top frame has the wrong line');
-        assert.equal(sha256(program), fixtureSha256, 'breakpoint fixture bytes changed during launch');
+        assert.equal(
+          sha256(program),
+          fixtureSha256,
+          'breakpoint fixture bytes changed during launch',
+        );
         breakpointEvidence = {
           ...hit,
           source: program,

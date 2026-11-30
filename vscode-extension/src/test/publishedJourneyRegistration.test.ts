@@ -17,6 +17,23 @@ interface Harness {
   cleanup: () => void;
 }
 
+type ProviderAnswerControl =
+  | 'empty'
+  | 'missing'
+  | 'wrong_subject'
+  | 'wrong_sigil'
+  | 'wrong_range'
+  | 'malformed'
+  | 'duplicate'
+  | 'missing_use'
+  | 'extra'
+  | 'reversed';
+
+interface ProviderAnswerControls {
+  hover?: ProviderAnswerControl;
+  references?: ProviderAnswerControl;
+}
+
 function mockJourneySupportPath(
   directory: string,
   receiptDirectory: string,
@@ -70,6 +87,7 @@ function fakeVscode(
   generationStartDelayMs: number,
   initialGeneration: number,
   rejectDiagnosticEdit: boolean,
+  providerControls: ProviderAnswerControls,
 ): Record<string, unknown> {
   let generation = initialGeneration;
   let stopCallCount = 0;
@@ -281,6 +299,7 @@ function fakeVscode(
           return diagnosticDocument;
         }
         document.uri.fsPath = filePath;
+        documentText = fs.readFileSync(filePath, 'utf8');
         if (generation === 0) {
           setTimeout(() => {
             generation = 1;
@@ -440,6 +459,63 @@ function fakeVscode(
             }),
           ];
         }
+        if (command === 'vscode.executeHoverProvider') {
+          const [uri, position] = args as [
+            { toString?: () => string },
+            { line?: number; character?: number },
+          ];
+          if (!sameDocumentUri(uri) || position?.line !== 3 || position?.character !== 3) {
+            throw new Error('hover must query the fixture declaration at 3:3');
+          }
+          const control = providerControls.hover;
+          if (control === 'empty') return [];
+          if (control === 'missing') return undefined;
+          const symbol =
+            control === 'wrong_subject'
+              ? '$value_other'
+              : control === 'wrong_sigil'
+                ? '$$value'
+                : '$value';
+          return [
+            {
+              contents: [
+                { value: control === 'malformed' ? 17 : `**Scalar Variable**\n\n\`${symbol}\`` },
+              ],
+              ...(control === 'wrong_range'
+                ? { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } } }
+                : {}),
+            },
+          ];
+        }
+        if (command === 'vscode.executeReferenceProvider') {
+          const [queryUri, position] = args as [
+            { toString?: () => string },
+            { line?: number; character?: number },
+          ];
+          if (!sameDocumentUri(queryUri) || position?.line !== 3 || position?.character !== 3) {
+            throw new Error('references must query the fixture declaration at 3:3');
+          }
+          const control = providerControls.references;
+          if (control === 'empty') return [];
+          if (control === 'missing') return null;
+          const uri =
+            control === 'wrong_subject'
+              ? { ...document.uri, toString: () => 'file:///workspace/unrelated.pl' }
+              : document.uri;
+          const declaration = new Location(uri, {
+            start: { line: 3, character: 3 },
+            end: { line: control === 'wrong_range' ? 4 : 3, character: 9 },
+          });
+          const use = new Location(document.uri, {
+            start: { line: 4, character: 6 },
+            end: { line: 4, character: 12 },
+          });
+          if (control === 'duplicate') return [declaration, declaration];
+          if (control === 'missing_use') return [declaration];
+          if (control === 'extra') return [declaration, use, use];
+          if (control === 'reversed') return [use, declaration];
+          return [declaration, use];
+        }
         return [];
       },
     },
@@ -574,6 +650,7 @@ async function makeHarness(
   generationStartDelayMs = 0,
   initialGeneration = 0,
   rejectDiagnosticEdit = false,
+  providerControls: ProviderAnswerControls = {},
 ): Promise<Harness> {
   const receiptDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-4346-receipts-'));
   const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-4346-workspace-'));
@@ -602,6 +679,7 @@ async function makeHarness(
     generationStartDelayMs,
     initialGeneration,
     rejectDiagnosticEdit,
+    providerControls,
   );
   const journey = loadRegisteredJourney(source, { calls, receiptDirectory, vscode });
   return {
@@ -661,6 +739,105 @@ describe('registered packaged journey readiness contract', () => {
   // just the assertions. The readiness timing assertions below keep their own
   // 1s watchdogs; this bound only covers the transpile + execution envelope.
   const transpileTimeoutMs = 120_000;
+
+  test.each([
+    ['hover', 'empty'],
+    ['hover', 'missing'],
+    ['hover', 'wrong_subject'],
+    ['hover', 'wrong_sigil'],
+    ['hover', 'wrong_range'],
+    ['hover', 'malformed'],
+    ['references', 'empty'],
+    ['references', 'missing'],
+    ['references', 'wrong_subject'],
+    ['references', 'wrong_range'],
+    ['references', 'duplicate'],
+    ['references', 'missing_use'],
+    ['references', 'extra'],
+  ] as const)(
+    'fixture-specific %s rejects %s through the registered callback',
+    async (provider, control) => {
+      const controls: ProviderAnswerControls = { [provider]: control };
+      const harness = await makeHarness(
+        journeySource(),
+        Promise.resolve(),
+        true,
+        0,
+        1,
+        false,
+        controls,
+      );
+      try {
+        await expect(harness.journey.call({ timeout: () => undefined })).rejects.toThrow(provider);
+        const receipt = readReceipt(harness.receiptDirectory);
+        expect(receipt.startup).toMatchObject({
+          binary_resolution_source: 'bundled',
+          server_start_status: 'ok',
+          initialize_status: 'ok',
+        });
+        expect(receipt.outcome).toBe('failed');
+        expect(receipt.product_blockers).toEqual([
+          expect.objectContaining({
+            label: provider,
+            result: expect.objectContaining({ status: 'wrong_answer' }),
+          }),
+        ]);
+        expect(harness.stopCalls()).toBe(1);
+        expect(harness.activeDiagnosticListeners()).toBe(0);
+      } finally {
+        harness.cleanup();
+      }
+    },
+    transpileTimeoutMs,
+  );
+
+  test(
+    'fixture-specific answers accept the named hover and unordered complete references',
+    async () => {
+      const harness = await makeHarness(journeySource(), Promise.resolve(), true, 0, 1, false, {
+        references: 'reversed',
+      });
+      try {
+        await harness.journey.call({ timeout: () => undefined });
+        const receipt = readReceipt(harness.receiptDirectory);
+        expect(receipt.product_blockers).toEqual([]);
+        const immediate = (receipt.requests as { immediate: Record<string, unknown> }).immediate;
+        const fixtureHash = '6131a59c55e6d91d6c293ed4fbfef73525eb2db490b8dcc0384c31ff0fe98929';
+        expect(immediate.hover).toMatchObject({
+          status: 'ok',
+          expected_symbol: '$value',
+          position: { line: 3, character: 3 },
+          source_sha256: fixtureHash,
+        });
+        expect(immediate.references).toMatchObject({
+          status: 'ok',
+          source_sha256: fixtureHash,
+          expected: [
+            {
+              uri: 'file:///workspace/packaged_daily_driver.pl',
+              line: 3,
+              start: 3,
+              end_line: 3,
+              end: 9,
+            },
+            {
+              uri: 'file:///workspace/packaged_daily_driver.pl',
+              line: 4,
+              start: 6,
+              end_line: 4,
+              end: 12,
+            },
+          ],
+        });
+        expect(harness.calls).toContain('vscode.executeHoverProvider');
+        expect(harness.calls).toContain('vscode.executeReferenceProvider');
+        expect(harness.stopCalls()).toBe(1);
+      } finally {
+        harness.cleanup();
+      }
+    },
+    transpileTimeoutMs,
+  );
 
   test(
     'candidate registered callback withholds providers until readiness resolves',
@@ -841,6 +1018,7 @@ describe('registered packaged journey readiness contract', () => {
         0,
         1,
         false,
+        {},
       );
       expect(shape.Uri).toBeDefined();
       const uri = shape.Uri as {
