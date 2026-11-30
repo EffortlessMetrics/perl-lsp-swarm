@@ -10,8 +10,37 @@ use super::{
 use crate::tasks::change_set::{self, ArtifactIdentity, DiffMode};
 use crate::tasks::git_context::git_stdout_with_worktree_fallback as git;
 
+// The compiled publication role consumes these existing checks. Policy tags
+// select them but cannot silently shrink, duplicate, or substitute the role.
+const REQUIRED_CHECKS: [&str; 8] = [
+    "conflict_markers_staged",
+    "forbidden_machine_paths",
+    "from_raw_staged",
+    "rustfmt_staged",
+    "staged_config_syntax",
+    "staged_exec_mode_policy",
+    "staged_oversized_or_binary",
+    "whitespace_check",
+];
+
 pub(super) fn is_mechanical_gate(gate: &GateDefinition) -> bool {
     gate.tier == "commit" && gate.tags.iter().any(|tag| tag == "publication-consistency")
+}
+
+pub(super) fn load_policy(root: &Path, head: &str) -> Result<GatePolicy> {
+    let tree = git(root, &["rev-parse", "--verify", &format!("{head}^{{tree}}")])?;
+    let content = match crate::tasks::staged::read_staged_path_text(
+        root,
+        ".ci/gate-policy.yaml",
+        Some(&tree),
+    )? {
+        crate::tasks::staged::StagedPathText::Present(content) => content,
+        _ => bail!("publication requires the pushed commit's canonical text gate policy"),
+    };
+    let policy = serde_yaml_ng::from_str(&content)
+        .context("failed to parse the committed publication gate policy")?;
+    super::validate_retry_policy(&policy)?;
+    Ok(policy)
 }
 
 /// A clean, matching checkout binds the policy and rustfmt/config readers too.
@@ -76,6 +105,9 @@ pub(super) fn bind_outcome(
     match outcome {
         CommitCheckOutcome::Flagged(mut report) => {
             report.rerun = rerun_command(base, head);
+            if let Some(fix) = &mut report.fix {
+                fix.push_str("; commit the repair and retry publication for the new pushed head");
+            }
             CommitCheckOutcome::Flagged(report)
         }
         pass => pass,
@@ -91,7 +123,26 @@ pub(super) fn plan(
     let base =
         config.base_ref.as_deref().context("publication requires --base <remote-sha|auto>")?;
     let head = config.head_ref.as_deref().context("publication requires --head")?;
-    let identity = ArtifactIdentity::CommitRange { base: base.to_string(), head: head.to_string() };
+    // Generic change-set auto-resolution permits HEAD~1. That convenience is
+    // not evidence of a new branch's cumulative publication baseline.
+    let automatic_refs = if base == "auto" {
+        git(
+            root,
+            &["for-each-ref", "--format=%(refname)", "refs/remotes/origin/main", "refs/heads/main"],
+        )?
+    } else {
+        String::new()
+    };
+    let base_ref = if base == "auto" {
+        ["refs/remotes/origin/main", "refs/heads/main"]
+            .into_iter()
+            .find(|reference| automatic_refs.lines().any(|line| line == *reference))
+            .context("automatic publication base requires origin/main or main; HEAD~1 is not a branch baseline")?
+    } else {
+        base
+    };
+    let identity =
+        ArtifactIdentity::CommitRange { base: base_ref.to_string(), head: head.to_string() };
     let resolved = change_set::resolve_change_set_with_mode(
         identity,
         root,
@@ -110,8 +161,12 @@ pub(super) fn plan(
                 "automatic publication base equals pushed head; establish the real branch baseline"
             );
         }
-        git(root, &["merge-base", &resolved_base, &head])
-            .context("automatic publication merge-base is unavailable")?
+        let bases = git(root, &["merge-base", "--all", &resolved_base, &head])
+            .context("automatic publication merge-base is unavailable")?;
+        if bases.lines().count() != 1 {
+            bail!("automatic publication merge-base is ambiguous");
+        }
+        bases
     } else {
         resolved_base
     };
@@ -127,7 +182,7 @@ pub(super) fn plan(
         if is_mechanical_gate(gate) {
             if !gate.required
                 || gate.quarantine
-                || !gate.command.starts_with("cargo xtask commit-check ")
+                || gate.command != format!("cargo xtask commit-check {}", gate.name)
             {
                 bail!(
                     "publication consistency gate {} has unsupported execution/enforcement",
@@ -143,8 +198,12 @@ pub(super) fn plan(
                 reason: format!("DEFERRED: affected candidate/late qualification retains `{}`; not passed or inapplicable", gate.command) });
         }
     }
-    if selected.is_empty() {
-        bail!("publication policy selected no consistency checks");
+    let mut selected_names: Vec<_> = selected.iter().map(|gate| gate.gate.name.as_str()).collect();
+    selected_names.sort_unstable();
+    if selected_names != REQUIRED_CHECKS {
+        bail!(
+            "publication policy must select the complete consistency role {REQUIRED_CHECKS:?}; selected {selected_names:?}"
+        );
     }
     Ok(GatePlan {
         tier: GateTier::Publication,
@@ -391,6 +450,109 @@ mod tests {
             .context("mechanical gate present")?
             .required = false;
         assert!(plan(dir.path(), &policy, &config(&base, &head)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn publication_rejects_incomplete_or_substituted_consistency_role() -> Result<()> {
+        let (dir, base, head) = fixture()?;
+        let policy = load_policy(dir.path(), &head)?;
+        assert_eq!(plan(dir.path(), &policy, &config(&base, &head))?.selected.len(), 8);
+        for name in REQUIRED_CHECKS {
+            let mut missing_tag = policy.clone();
+            missing_tag
+                .gates
+                .iter_mut()
+                .find(|gate| gate.name == name)
+                .context("required check present")?
+                .tags
+                .retain(|tag| tag != "publication-consistency");
+            assert!(
+                plan(dir.path(), &missing_tag, &config(&base, &head)).is_err(),
+                "untagged {name}"
+            );
+            let mut missing_row = policy.clone();
+            missing_row.gates.retain(|gate| gate.name != name);
+            assert!(
+                plan(dir.path(), &missing_row, &config(&base, &head)).is_err(),
+                "missing {name}"
+            );
+        }
+        let mut duplicate = policy.clone();
+        let check = duplicate
+            .gates
+            .iter()
+            .find(|gate| is_mechanical_gate(gate))
+            .context("required check present")?
+            .clone();
+        duplicate.gates.push(check);
+        assert!(plan(dir.path(), &duplicate, &config(&base, &head)).is_err());
+        let mut substituted = policy;
+        substituted
+            .gates
+            .iter_mut()
+            .find(|gate| gate.name == "whitespace_check")
+            .context("whitespace check present")?
+            .command = "cargo xtask commit-check staged_tree_identity".into();
+        assert!(plan(dir.path(), &substituted, &config(&base, &head)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn publication_policy_load_uses_committed_object_despite_worktree_change() -> Result<()> {
+        let (dir, _base, head) = fixture()?;
+        let committed = load_policy(dir.path(), &head)?;
+        fs::write(dir.path().join(".ci/gate-policy.yaml"), "not: [valid yaml\n")?;
+        let loaded = load_policy(dir.path(), &head)?;
+        assert_eq!(loaded.gates.len(), committed.gates.len());
+        assert_eq!(loaded.gates.iter().filter(|gate| is_mechanical_gate(gate)).count(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn publication_auto_base_never_uses_last_commit_fallback() -> Result<()> {
+        let (dir, base, _head) = fixture()?;
+        fixture_git(dir.path(), &["checkout", "-b", "feature"])?;
+        fs::write(dir.path().join("last.rs"), "fn last() {}\n")?;
+        fixture_git(dir.path(), &["add", "."])?;
+        fixture_git(dir.path(), &["commit", "-m", "last"])?;
+        let head = fixture_git(dir.path(), &["rev-parse", "HEAD"])?;
+        fixture_git(dir.path(), &["branch", "-D", "main"])?;
+        fixture_git(dir.path(), &["update-ref", "-d", "refs/remotes/origin/main"])?;
+        assert_eq!(fixture_git(dir.path(), &["diff", "--name-only", "HEAD~1", &head])?, "last.rs");
+        assert_eq!(
+            fixture_git(dir.path(), &["diff", "--name-only", &base, &head])?,
+            "file.rs\nlast.rs"
+        );
+        let policy = load_policy(dir.path(), &head)?;
+        assert!(plan(dir.path(), &policy, &config("auto", &head)).is_err());
+        assert_eq!(plan(dir.path(), &policy, &config(&base, &head))?.base, base);
+        assert!(plan(dir.path(), &policy, &config("unavailable-explicit-base", &head)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn publication_auto_base_rejects_ambiguous_merge_bases() -> Result<()> {
+        let (dir, base, head) = fixture()?;
+        let tree = fixture_git(dir.path(), &["rev-parse", &format!("{head}^{{tree}}")])?;
+        let left = fixture_git(dir.path(), &["commit-tree", &tree, "-p", &base, "-m", "left"])?;
+        let right = fixture_git(dir.path(), &["commit-tree", &tree, "-p", &base, "-m", "right"])?;
+        let main = fixture_git(
+            dir.path(),
+            &["commit-tree", &tree, "-p", &left, "-p", &right, "-m", "main"],
+        )?;
+        let subject = fixture_git(
+            dir.path(),
+            &["commit-tree", &tree, "-p", &right, "-p", &left, "-m", "subject"],
+        )?;
+        assert_eq!(
+            fixture_git(dir.path(), &["merge-base", "--all", &main, &subject])?.lines().count(),
+            2
+        );
+        fixture_git(dir.path(), &["update-ref", "refs/remotes/origin/main", &main])?;
+        fixture_git(dir.path(), &["checkout", "--detach", &subject])?;
+        let policy = load_policy(dir.path(), &subject)?;
+        assert!(plan(dir.path(), &policy, &config("auto", &subject)).is_err());
         Ok(())
     }
 }

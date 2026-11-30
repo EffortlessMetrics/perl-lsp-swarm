@@ -13,7 +13,7 @@ cargo-allow-cadence executable sha256 as_of root output_dir:
     python3 scripts/cargo_allow_cadence.py --executable {{quote(executable)}} --expected-sha256 {{quote(sha256)}} --as-of {{quote(as_of)}} --root {{quote(root)}} --output-dir {{quote(output_dir)}}
 
 
-# Initialize bounded build/cache directories.
+# Plan admitted build paths without allocating directories or assessing capacity.
 devplane-init:
     ./scripts/devplane-init
 
@@ -29,20 +29,41 @@ agent-preflight: storage-doctor
     @echo "storage layout preflight ok; Cargo build capacity was not assessed"
     @echo "For build admission: scripts/cargo-admitted --preflight <exact Cargo command>"
 
-# Legacy cargo-safe compatibility check; not host admission. New agent work: scripts/cargo-admitted after host admission.
-agent-check:
-    {{cargo_safe}} check --workspace --all-targets --profile agent --locked
+# Check one package through cargo-admitted (agent profile, locked); preflight the same request first.
+[positional-arguments]
+agent-check package *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec ./scripts/cargo-admitted check -p "$1" --profile agent --locked "${@:2}"
 
-# Legacy cargo-safe compatibility test; not host admission. New agent work: scripts/cargo-admitted after host admission.
-agent-test:
-    {{cargo_safe}} test --workspace --all-targets --profile agent --locked
+# Test explicit targets through cargo-admitted; put the selector after package and preflight the same request.
+[positional-arguments]
+agent-test package selector *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    invalid_scope() {
+        printf '%s\n' \
+            'agent-test: put a Cargo target selector immediately after PACKAGE.' \
+            'Use --lib/--doc, --test NAME (also --bin/--example/--bench), or an explicit plural selector.' \
+            'Named selectors require a nonempty value; use --test=NAME when NAME starts with a dash.' >&2
+        exit 2
+    }
+    case "$2" in
+        --lib|--doc|--bins|--tests|--examples|--benches|--all-targets) ;;
+        --bin|--test|--example|--bench)
+            [[ -n "${3:-}" && "${3:-}" != -* ]] || invalid_scope
+            ;;
+        --bin=?*|--test=?*|--example=?*|--bench=?*) ;;
+        *) invalid_scope ;;
+    esac
+    exec ./scripts/cargo-admitted test -p "$1" --profile agent --locked "${@:2}"
 
 # Legacy cargo-safe compatibility lint; not host admission. See docs/agents/CARGO_STORAGE.md#staged-native-clippy for the separately qualified route.
 agent-clippy:
     {{cargo_safe}} clippy --workspace --all-targets --profile agent --locked -- -D warnings -A missing_docs
 
 # Nextest's runner profile and Cargo's build profile are separate selectors.
-# Match agent-test's build profile so switching runners reuses its test binaries.
+# The agent build profile does not give this legacy route admitted output ownership.
 # Legacy cargo-safe compatibility nextest; not host admission. External nextest is not admitted; requires a separately admitted route.
 agent-nextest:
     {{cargo_safe}} nextest run --workspace --profile agent --cargo-profile agent
@@ -904,8 +925,8 @@ _check-tools-nextest:
 # CI Validation Commands (Issue #211)
 # ============================================================================
 
-# MSRV: Rust 1.95 (for OpenAI Codex compatibility)
-# The rust-toolchain.toml pins to 1.95.0, so standard commands use MSRV by default.
+# MSRV: Rust 1.100 (product compiler and source-build floor)
+# The rust-toolchain.toml pins to 1.100.0, so standard commands use MSRV by default.
 # Use these recipes to explicitly verify MSRV compliance:
 
 # Phase 0: publish receipts to review/receipts/YYYY-MM-DD/
@@ -928,10 +949,10 @@ ci-measure:
 # UX Regression Tests (first-5-minutes user experience)
 # ============================================================================
 
-# Fast merge gate on MSRV (~2-5 min) - proves 1.95 compatibility
+# Fast merge gate on MSRV (~2-5 min) - proves 1.100 compatibility
 ci-gate-msrv:
-    @echo "🚪 Running fast merge gate on MSRV (Rust 1.95)..."
-    @RUSTUP_TOOLCHAIN=1.95.0 just ci-gate
+    @echo "🚪 Running fast merge gate on MSRV (Rust 1.100)..."
+    @RUSTUP_TOOLCHAIN=1.100.0 just ci-gate
 
 # Low-memory merge gate - for constrained environments (WSL, CI runners, low-RAM)
 # Forces single-threaded builds/tests to prevent OOM crashes
@@ -957,10 +978,10 @@ ci-gate-low-mem:
         just ci-features-invariants'
     @echo "✅ Low-memory merge gate passed!"
 
-# Full CI on MSRV (~10-20 min) - proves 1.95 compatibility for releases
+# Full CI on MSRV (~10-20 min) - proves 1.100 compatibility for releases
 ci-full-msrv:
-    @echo "🚀 Running full CI on MSRV (Rust 1.95)..."
-    @RUSTUP_TOOLCHAIN=1.95.0 just ci-full
+    @echo "🚀 Running full CI on MSRV (Rust 1.100)..."
+    @RUSTUP_TOOLCHAIN=1.100.0 just ci-full
 
 # Check for nested Cargo.lock files (footgun prevention)
 ci-check-no-nested-lock:
@@ -2451,7 +2472,7 @@ semver-diff package='perl-parser':
 _semver-check-install:
     @if ! command -v cargo-semver-checks >/dev/null 2>&1; then \
         echo "📦 Installing cargo-semver-checks..."; \
-        cargo install cargo-semver-checks --version 0.47.0 --locked; \
+        cargo install cargo-semver-checks --version 0.51.0 --locked; \
     fi
 
 # Private helper: install cargo-public-api if not present

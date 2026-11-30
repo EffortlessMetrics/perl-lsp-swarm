@@ -434,14 +434,7 @@ fn conflict_markers_staged_against(
 ) -> Result<CommitCheckOutcome> {
     let tree_oid = resolve_tree_oid(root, tree_oid)?;
     let paths = snapshot_diff_paths(root, &tree_oid, base)?;
-    let mut files = Vec::new();
-    for path in &paths {
-        if let StagedPathText::Present(text) =
-            staged::read_staged_path_text(root, path, Some(&tree_oid))?
-        {
-            files.push((path.clone(), text));
-        }
-    }
+    let files = staged::read_staged_text_batch(root, &tree_oid, &paths)?;
     let affected =
         evaluate_conflict_markers(files.iter().map(|(path, text)| (path.as_str(), text.as_str())));
 
@@ -936,6 +929,22 @@ fn load_staged_rustfmt_config(root: &Path, tree_oid: &str) -> Result<Option<Stri
     }
 }
 
+/// Publication binds both recognized root config names to the frozen tree.
+/// The dotfile has rustfmt's normal precedence. An empty explicit config keeps
+/// a config-less commit independent of the working directory and user config.
+fn load_publication_rustfmt_config(root: &Path, tree_oid: &str) -> Result<String> {
+    for name in [".rustfmt.toml", RUSTFMT_CONFIG_FILE] {
+        if staged::staged_path_exists(root, tree_oid, name)? {
+            return match staged::read_staged_path_text(root, name, Some(tree_oid))? {
+                StagedPathText::Present(text) => Ok(text),
+                StagedPathText::Binary => bail!("committed {name} is not valid UTF-8"),
+                StagedPathText::Absent => bail!("committed {name} could not be read"),
+            };
+        }
+    }
+    Ok(String::new())
+}
+
 #[cfg(test)]
 fn rustfmt_staged_at(root: &Path, tree_oid: Option<&str>) -> Result<CommitCheckOutcome> {
     rustfmt_staged_against(root, tree_oid, None)
@@ -971,7 +980,11 @@ fn rustfmt_staged_against(
         }));
     }
 
-    let config_text = load_staged_rustfmt_config(root, &tree_oid)?;
+    let config_text = if base.is_some() {
+        Some(load_publication_rustfmt_config(root, &tree_oid)?)
+    } else {
+        load_staged_rustfmt_config(root, &tree_oid)?
+    };
     let mut affected = Vec::new();
     for path in &paths {
         let StagedPathText::Present(text) =
@@ -1405,6 +1418,84 @@ mod tests {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" });
         command
+    }
+
+    #[test]
+    fn conflict_markers_staged_batch_matches_single_reads_on_large_snapshot() -> Result<()> {
+        // Scope Git tracing to this test process, without mutating the
+        // environment of other test threads.
+        const TRACE: &str = "XTASK_STAGED_BATCH_TRACE";
+        let Some(trace) = std::env::var_os(TRACE) else {
+            let dir = tempfile::tempdir()?;
+            let trace = dir.path().join("git-events");
+            let status = Command::new(std::env::current_exe()?)
+                .args([
+                    "conflict_markers_staged_batch_matches_single_reads_on_large_snapshot",
+                    "--nocapture",
+                ])
+                .env(TRACE, &trace)
+                .env("GIT_TRACE2_EVENT", &trace)
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        };
+        let repo = TempRepo::init()?;
+        for number in 0..500 {
+            repo.write(&format!("nested/file-{number}"), &format!("<<<<<<< staged {number}\n"))?;
+        }
+        repo.write("name with spaces", "=======\n")?;
+        #[cfg(unix)]
+        repo.write(":literal[*]\nname", ">>>>>>> staged\n")?;
+        std::fs::write(repo.root().join("binary"), [0xff])?;
+        repo.add(".")?;
+        let tree = staged::staged_tree_oid(repo.root())?;
+        let paths = staged::staged_diff_paths(repo.root(), Some(&tree))?;
+        repo.write("nested/file-1", "new index content")?;
+        repo.add("nested/file-1")?;
+
+        std::fs::write(&trace, "")?;
+        let start = std::time::Instant::now();
+        let CommitCheckOutcome::Flagged(report) =
+            conflict_markers_staged_at(repo.root(), Some(&tree))?
+        else {
+            bail!("marker fixture should be flagged");
+        };
+        let batch_time = start.elapsed();
+        let events = std::fs::read_to_string(trace)?;
+        let starts = events
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|event| event["event"] == "start")
+            .count();
+        assert!((1..=8).contains(&starts), "{starts} Git processes for {} paths", paths.len());
+        let locations: Vec<_> = paths
+            .iter()
+            .filter(|path| path.as_str() != "binary")
+            .map(|path| format!("{path}:1"))
+            .collect();
+        assert_eq!(report.affected, locations);
+        eprintln!("{} paths: batch {batch_time:?}, {starts} Git processes", paths.len());
+        // Enable the expensive reference measurement for deliberate comparisons.
+        if std::env::var_os("XTASK_COMPARE_STAGED_SINGLE_READS").is_some() {
+            let start = std::time::Instant::now();
+            let mut expected = Vec::new();
+            for path in &paths {
+                if let StagedPathText::Present(text) =
+                    staged::read_staged_path_text(repo.root(), path, Some(&tree))?
+                {
+                    expected.push((path.clone(), text));
+                }
+            }
+            assert_eq!(
+                report.affected,
+                evaluate_conflict_markers(expected.iter().map(|(p, t)| (p.as_str(), t.as_str())))
+            );
+            eprintln!("single reads {:?}", start.elapsed());
+        }
+        assert!(batch_time < std::time::Duration::from_secs(60));
+        Ok(())
     }
 
     struct TempRepo {
@@ -2085,6 +2176,64 @@ mod tests {
         assert!(
             staged_config_syntax_against(repo.root(), Some(&tree), Some("missing-base")).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn publication_rustfmt_config_uses_frozen_dotfile_precedence() -> Result<()> {
+        let repo = TempRepo::init()?;
+        repo.write("rustfmt.toml", "max_width = 80\n")?;
+        repo.write(".rustfmt.toml", "max_width = 1\n")?;
+        repo.add(".")?;
+        let tree = staged::staged_tree_oid(repo.root())?;
+        repo.write(".rustfmt.toml", "max_width = 120\n")?;
+        repo.add(".rustfmt.toml")?;
+        assert_eq!(load_publication_rustfmt_config(repo.root(), &tree)?, "max_width = 1\n");
+        // Removing the dotfile in a later tree must select the committed
+        // ordinary file, not its untracked or working-copy replacement.
+        repo.remove_cached(".rustfmt.toml")?;
+        let tree = staged::staged_tree_oid(repo.root())?;
+        repo.write("rustfmt.toml", "max_width = 120\n")?;
+        assert_eq!(load_publication_rustfmt_config(repo.root(), &tree)?, "max_width = 80\n");
+        Ok(())
+    }
+
+    #[test]
+    fn publication_rustfmt_without_config_ignores_ambient_configuration() -> Result<()> {
+        const CHILD: &str = "XTASK_PUBLICATION_RUSTFMT_CONFIG_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir()?;
+            std::fs::write(dir.path().join("rustfmt.toml"), "max_width = 1\n")?;
+            let status = Command::new(std::env::current_exe()?)
+                .args([
+                    "publication_rustfmt_without_config_ignores_ambient_configuration",
+                    "--nocapture",
+                ])
+                .current_dir(dir.path())
+                .env(CHILD, "1")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let repo = TempRepo::init()?;
+        repo.write("README.md", "base\n")?;
+        repo.add(".")?;
+        repo.commit("base")?;
+        let base = staged::diff_base(repo.root())?;
+        let formatted = "fn call() {\n    long_named_function(argument_one, argument_two, argument_three);\n}\n";
+        repo.write("file.rs", formatted)?;
+        repo.add("file.rs")?;
+        let tree = staged::staged_tree_oid(repo.root())?;
+        assert!(
+            rustfmt_would_reformat(Some("max_width = 1\n"), formatted)?,
+            "the ambient config would change this fixture"
+        );
+        match rustfmt_staged_against(repo.root(), Some(&tree), Some(&base))? {
+            CommitCheckOutcome::Pass(_) => {}
+            CommitCheckOutcome::Flagged(report) => {
+                bail!("ambient config affected publication: {report:?}")
+            }
+        }
         Ok(())
     }
 }

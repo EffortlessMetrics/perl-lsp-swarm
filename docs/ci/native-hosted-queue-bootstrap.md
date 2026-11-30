@@ -28,6 +28,14 @@ Candidate code or fixtures cannot authorize themselves. Unchanged v10 acceptance
 is limited to the exact compiled-in reviewed-current contract; versions 10 and
 above cannot fall back to the legacy shape scanner.
 
+Publication requires all eight existing consistency checks, each once with its
+matching native command. A missing policy row or tag cannot reduce that role.
+The policy and root rustfmt configuration are read from the pushed tree, with an
+explicit empty formatter configuration when that tree has none. Automatic base
+selection requires `origin/main` or `main` and a unique cumulative merge base;
+it never substitutes `HEAD~1`. A frozen rerun reproduces the original finding.
+After a repair is committed, retry the push to check the new pushed head.
+
 The later workflow cutover must deploy those exact approved v10 bytes and retain
 reviewed-current-v10 acceptance while retargeting next preapproval to v11. A
 subsequent v11 landing must explicitly promote reviewed-current-v11 acceptance
@@ -60,6 +68,12 @@ independent trigger and no caller is installed by this subset. It reuses the
 existing scripts/ci/check-pr-semantic-review-currentness.py from its pinned source.
 That dependency must be present and reviewed in the first landing's real commit.
 Its closure path inventory is explicit in source, not read from a future policy.
+Admission captures the live PR base commit and exact H, independently computes
+their unique merge base, and requires the canonical review's digest range to
+start there. A valid last-commit-only marker is insufficient. Missing objects,
+ambiguous ancestry, or Git failure refuse admission; the live base and H are
+rechecked before the receipt is issued. The base tip itself need not be the
+merge base when main has advanced independently.
 The first landing need not qualify or execute product tests on an H by this
 new route; it must satisfy the repository's existing landing requirements.
 An isolated source test is not permission to bypass those requirements.

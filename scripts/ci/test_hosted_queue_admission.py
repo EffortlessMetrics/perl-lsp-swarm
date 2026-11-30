@@ -1,10 +1,12 @@
 import copy
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import importlib.util
+from unittest import mock
 from pathlib import Path
 import unittest
 import hosted_queue_admission as q
@@ -15,7 +17,7 @@ class Fake:
     def __init__(self):
         self.repo = {"id": 12, "node_id":"R_12", "full_name":q.REPO,"default_branch":"main"}
         self.pr = {"number":3,"state":"open","draft":False,"head":{"sha":H},
-                   "base":{"ref":"main","repo":{"id":12}},"user":{"login":"author"}}
+                   "base":{"ref":"main","sha":T,"repo":{"id":12}},"user":{"login":"author"}}
         self.branch = {"name":"main","protected":True,"commit":{"sha":T}}
         self.ref = {"ref":"refs/heads/main","object":{"sha":T,"type":"commit"}}
         self.reviews = [{"state":"COMMENTED","body":"fixture"}]
@@ -67,6 +69,20 @@ class Admission(unittest.TestCase):
     def test_moved_head_refuses(self):
         self.api.move=True
         with self.assertRaisesRegex(RuntimeError,'moved'):self.run_admission()
+    def test_missing_or_invalid_live_base_refuses(self):
+        for base in [None, '', 'main', '0'*40]:
+            with self.subTest(base=base):
+                self.api.pr['base']['sha']=base
+                with self.assertRaisesRegex(RuntimeError,'base'):self.run_admission()
+    def test_moved_live_base_refuses(self):
+        original=self.api.get
+        def get(path):
+            value=original(path)
+            if path.endswith('/pulls/3') and self.api.calls.count(path)>1:
+                value['base']['sha']='c'*40
+            return value
+        self.api.get=get
+        with self.assertRaisesRegex(RuntimeError,'base'):self.run_admission()
     def test_draft_closed_wrong_base_refuse(self):
         for field,value in [('draft',True),('state','closed'),('base',{'ref':'other','repo':{'id':12}})]:
             with self.subTest(field=field):
@@ -134,6 +150,7 @@ class CanonicalSharedPublisher(unittest.TestCase):
         (self.root/'subject.txt').write_text('material change\n')
         self.git('add','subject.txt');self.git('commit','-qm','head');self.head=self.git('rev-parse','HEAD')
         self.api=Fake();self.api.pr['head']['sha']=self.head
+        self.api.pr['base']['sha']=self.base
         self.api.pr['user']['login']='publisher'
         self.api.reviews=[self.review(self.head,self.base)]
         self.event={'action':'labeled','label':{'name':'queue-admission'},'repository':self.api.repo,
@@ -143,7 +160,8 @@ class CanonicalSharedPublisher(unittest.TestCase):
                   'GITHUB_ACTOR':'requester','GITHUB_TRIGGERING_ACTOR':'requester','ADMISSION_SOURCE_SHA':T,
                   'GITHUB_RUN_ID':'41','GITHUB_RUN_ATTEMPT':'1'}
     def git(self,*args):
-        return subprocess.check_output(['git','-C',str(self.root),*args],stderr=subprocess.STDOUT,text=True).strip()
+        # Fixture object creation must not depend on the caller's signing key.
+        return subprocess.check_output(['git','-c','commit.gpgsign=false','-C',str(self.root),*args],stderr=subprocess.STDOUT,text=True).strip()
     def review(self,head,base):
         raw=subprocess.check_output(['git','-C',str(self.root),'diff','--binary','--full-index','--no-ext-diff',base,head,'--'])
         marker={'pr':3,'head':head,'merge_base':base,'subject_sha256':hashlib.sha256(raw).hexdigest(),'result':'REVIEW_CURRENT'}
@@ -161,6 +179,52 @@ class CanonicalSharedPublisher(unittest.TestCase):
         self.assertEqual(receipt['review']['reviewed_head'],self.head)
         self.assertEqual(receipt['review']['reviewer'],self.api.pr['user']['login'])
         self.assertFalse(receipt['product_tests_executed'])
+    def test_last_commit_only_review_refuses(self):
+        # B -> A -> H: a valid A..H marker must not omit the earlier B..A change.
+        prior=self.head
+        (self.root/'last.txt').write_text('last commit\n')
+        self.git('add','last.txt');self.git('commit','--no-gpg-sign','-qm','last')
+        self.head=self.git('rev-parse','HEAD')
+        self.api.pr['head']['sha']=self.head
+        self.event['pull_request']['head']['sha']=self.head
+        self.api.reviews=[self.review(self.head,prior)]
+        with self.assertRaisesRegex(RuntimeError,'cumulative PR merge-base'):self.observe()
+        self.api.reviews=[self.review(self.head,self.base)]
+        self.assertEqual(self.observe()['review']['merge_base'],self.base)
+    def test_live_base_tip_is_not_the_cumulative_merge_base(self):
+        # Main advanced independently; its live tip B2 is not merge-base(B2,H).
+        self.git('checkout','--detach',self.base)
+        (self.root/'main.txt').write_text('main advanced\n')
+        self.git('add','main.txt');self.git('commit','--no-gpg-sign','-qm','main')
+        self.api.pr['base']['sha']=self.git('rev-parse','HEAD')
+        self.assertNotEqual(self.api.pr['base']['sha'],self.base)
+        self.git('checkout','--detach',self.head)
+        self.assertEqual(self.observe()['review']['merge_base'],self.base)
+    def test_unavailable_live_base_refuses(self):
+        self.api.pr['base']['sha']='d'*40
+        with self.assertRaisesRegex(RuntimeError,'cumulative PR merge-base'):self.observe()
+    def test_git_merge_base_failure_refuses(self):
+        original=subprocess.run
+        def run(args,*pos,**kwargs):
+            if args[:3]==['git','merge-base','--all']:
+                return subprocess.CompletedProcess(args,128,stdout='',stderr='instrument failed')
+            return original(args,*pos,**kwargs)
+        with mock.patch.object(subprocess,'run',side_effect=run):
+            with self.assertRaisesRegex(RuntimeError,'cumulative PR merge-base'):self.observe()
+    def test_ambiguous_merge_base_refuses(self):
+        # Criss-cross merges have two best common ancestors, neither a unique
+        # cumulative PR scope. Use real objects, not a mocked ancestry answer.
+        tree=self.git('rev-parse',self.base+'^{tree}')
+        left=self.git('commit-tree',tree,'-p',self.base,'-m','left')
+        right=self.git('commit-tree',tree,'-p',self.base,'-m','right')
+        main=self.git('commit-tree',tree,'-p',left,'-p',right,'-m','main merge')
+        self.head=self.git('commit-tree',tree,'-p',right,'-p',left,'-m','subject merge')
+        self.assertEqual(set(self.git('merge-base','--all',main,self.head).splitlines()),{left,right})
+        self.api.pr['base']['sha']=main
+        self.api.pr['head']['sha']=self.head
+        self.event['pull_request']['head']['sha']=self.head
+        self.api.reviews=[self.review(self.head,left)]
+        with self.assertRaisesRegex(RuntimeError,'cumulative PR merge-base'):self.observe()
     def test_missing_review_refuses(self):
         self.api.reviews=[]
         with self.assertRaisesRegex(RuntimeError,'exact-H substantive review'):self.observe()
@@ -182,5 +246,18 @@ class CanonicalSharedPublisher(unittest.TestCase):
     def test_adverse_review_still_refuses(self):
         self.api.reviews[0]['state']='CHANGES_REQUESTED'
         with self.assertRaisesRegex(RuntimeError,'change request'):self.observe()
+
+class FixtureSigning(unittest.TestCase):
+    def test_fixture_ignores_inherited_signing(self):
+        inherited={'GIT_CONFIG_COUNT':'2','GIT_CONFIG_KEY_0':'commit.gpgsign',
+                   'GIT_CONFIG_VALUE_0':'true','GIT_CONFIG_KEY_1':'gpg.program',
+                   'GIT_CONFIG_VALUE_1':'/nonexistent-admission-fixture-signer'}
+        fixture=CanonicalSharedPublisher()
+        try:
+            with mock.patch.dict(os.environ,inherited):
+                fixture.setUp()
+                self.assertEqual(fixture.observe()['review']['classification'],'REVIEW_CURRENT')
+        finally:
+            fixture.doCleanups()
 
 if __name__=='__main__':unittest.main()

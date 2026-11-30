@@ -93,16 +93,30 @@ class API:
         raise RuntimeError("NOT_PROVEN: thread pagination bound exceeded")
 
 
-def canonical_review(root, number, head, reviews):
+def canonical_review(root, number, head, base, reviews):
     spec = importlib.util.spec_from_file_location("semantic_review", root / "scripts/ci/check-pr-semantic-review-currentness.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # The marker proves its own digest, not that its author chose the complete
+    # PR range. Derive that range independently from the observed live base and
+    # exact H, using the canonical review owner's Git acquisition/instrument.
+    try:
+        mod.ensure_commit(root, base)
+        mod.ensure_commit(root, head)
+        merge = mod._run(["git", "merge-base", "--all", base, head], cwd=root, check=False)
+    except (mod.CurrentnessError, subprocess.SubprocessError, OSError, UnicodeError):
+        raise RuntimeError("NOT_PROVEN: cumulative PR merge-base unavailable") from None
+    bases = merge.stdout.splitlines()
+    require(merge.returncode == 0 and len(bases) == 1 and OID.fullmatch(bases[0]),
+            "unique cumulative PR merge-base unavailable")
     rows = [mod.Review(r["user"]["login"], r["user"]["type"], r["state"],
                        r.get("body") or "", r["commit_id"], r["submitted_at"]) for r in reviews]
     result = mod.evaluate(root, pr=number, current_head=head, reviews=rows)
     require(result.get("classification") == "REVIEW_CURRENT" and
             result.get("reviewed_head") == head and result.get("carried_forward") is False,
             "exact-H substantive review required")
+    require(result.get("merge_base") == bases[0],
+            "review does not cover cumulative PR merge-base..H")
     return result
 
 
@@ -130,12 +144,16 @@ def observe(api, event, env, root=ROOT, review=canonical_review):
                 and ref.get("ref") == "refs/heads/main" and ref.get("object", {}).get("type") == "commit"
                 and ref.get("object", {}).get("sha") == source,
                 "protected evaluator moved or unavailable")
-    def current():
+    def current(expected_base=None):
         value = api.get(prefix + f"/pulls/{number}")
         require(value.get("number") == number and value.get("state") == "open" and value.get("draft") is False
                 and value.get("head", {}).get("sha") == head
                 and value.get("base", {}).get("ref") == "main"
                 and value.get("base", {}).get("repo", {}).get("id") == repository.get("id"), "PR moved/draft/closed/wrong base")
+        base = value.get("base", {}).get("sha")
+        require(isinstance(base, str) and OID.fullmatch(base) and base != "0"*40,
+                "live PR base identity unavailable")
+        require(expected_base is None or base == expected_base, "live PR base moved during admission")
         return value
     def permission(login):
         require(isinstance(login, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login), "actor identity")
@@ -143,7 +161,7 @@ def observe(api, event, env, root=ROOT, review=canonical_review):
         require(value.get("user", {}).get("login", "").lower() == login.lower()
                 and value.get("permission") in {"write", "maintain", "admin"}, "actor lacks current write authority")
     source_current()
-    current()
+    base = current()["base"]["sha"]
     sender = event.get("sender", {})
     require(sender.get("type") == "User" and sender.get("login") == env.get("GITHUB_ACTOR")
             and env.get("GITHUB_TRIGGERING_ACTOR") == env.get("GITHUB_ACTOR"), "request/rerun actor mismatch")
@@ -152,14 +170,14 @@ def observe(api, event, env, root=ROOT, review=canonical_review):
     reviews = api.pages(prefix + f"/pulls/{number}/reviews")
     require(all(t.get("isResolved") is True for t in api.threads(number)), "unresolved review threads")
     require(review_converged(reviews), "current change request remains")
-    result = review(root, number, head, reviews)
+    result = review(root, number, head, base, reviews)
     permission(result["reviewer"])
     # The canonical review process owns independent authorship and root publication.
     # A shared GitHub publishing login is neither proof nor disproof of that review.
     # Equal observations fail closed on any concurrent review edit/withdrawal.
     require(api.pages(prefix + f"/pulls/{number}/reviews") == reviews, "review changed during admission")
     require(all(t.get("isResolved") is True for t in api.threads(number)), "thread changed during admission")
-    current()
+    current(base)
     source_current()
     permission(sender.get("login"))
     permission(result["reviewer"])
