@@ -56,6 +56,15 @@ continue
 
 This is separate from policy role. An advisory context may propagate failure and show red while remaining non-blocking because GitHub does not protect it. The `Gate Enforcement Contract` itself uses that shape.
 
+Its singular `[[check]]` row still requests the required-workflow **trigger-shape**
+contract. That lint input is separate from the plural `[[checks]]` emitted-context
+row and does not assert protection. The observed main ruleset generation has five
+required context names; this contract's promotion remains part of #19326 (#19612).
+The offline reconciler tests cover both the current generation and a proposed
+promotion, but fixture success is not an authenticated live observation. Use
+#17195's existing observer/reconciler at the protected source/settings transition;
+unreadable or incomplete protection remains `NOT_PROVEN`.
+
 ## Static contract
 
 `scripts/ci/validate_gate_enforcement_contract.py` rejects:

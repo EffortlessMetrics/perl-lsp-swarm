@@ -7,6 +7,7 @@ import copy
 import importlib.util
 import json
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -755,6 +756,95 @@ class EnforcementSnapshotTests(unittest.TestCase):
         receipt = reconcile(snapshot(), auth=auth)
         self.assertEqual("NOT_PROVEN", receipt["status"])
         self.assertEqual("invalid_input", receipt["limitations"][0]["code"])
+
+
+class DeployedPolicyGenerationTests(unittest.TestCase):
+    """The current ledger and the planned promotion are different generations.
+
+    These are offline fixtures for ruleset 16664791's five-context generation
+    observed in #19612, not an authenticated observation of today's protection.
+    A deliberate #19326 source/settings promotion must update them together.
+    """
+
+    REQUIRED = (
+        "Compile All Targets (bit-rot guard)",
+        "Conflict marker check",
+        "Perl LSP Rust Small Result",
+        "ripr+ New Gap Gate",
+        "validate-title",
+    )
+
+    def setUp(self) -> None:
+        from scripts.ci.validate_gate_enforcement_contract import _canonical_context
+
+        root = Path(__file__).resolve().parents[2]
+        policy = tomllib.loads(
+            (root / ".ci/policies/required-checks.toml").read_text(encoding="utf-8")
+        )
+        self.static = static_receipt()
+        self.static["subjects"]["contexts"] = [
+            _canonical_context(row) for row in policy["checks"]
+        ]
+        self.observation = snapshot()
+        self.observation["classic_branch_protection"]["required_status_checks"] = []
+        self.observation["rulesets"]["items"] = [
+            ruleset(16664791, *(check(name) for name in self.REQUIRED), bypass_actors=[])
+        ]
+
+    def test_checked_in_policy_matches_observed_five_context_generation(self) -> None:
+        result = reconcile(self.observation, self.static)
+        self.assertEqual("MATCH", result["status"], result)
+        self.assertEqual([], result["differences"])
+
+    def test_static_success_cannot_promote_contract_without_matching_settings(self) -> None:
+        planned = copy.deepcopy(self.static)
+        row = next(
+            row for row in planned["subjects"]["contexts"]
+            if row["name"] == "Gate Enforcement Contract"
+        )
+        row.update(required=True, policy_role="required", enforcement="github-ruleset",
+                   ruleset_integration_id=15368)
+        result = reconcile(self.observation, planned)
+        self.assertEqual("DRIFT", result["status"], result)
+        self.assertEqual(
+            [("policy_context_missing_live", "Gate Enforcement Contract")],
+            [(item["code"], item["context"]) for item in result["differences"]],
+        )
+        self.observation["rulesets"]["items"][0]["required_status_checks"].append(
+            check("Gate Enforcement Contract")
+        )
+        self.assertEqual("MATCH", reconcile(self.observation, planned)["status"])
+        self.assertEqual("DRIFT", reconcile(self.observation, self.static)["status"])
+
+    def test_current_generation_still_refuses_unproven_observations(self) -> None:
+        for fault in ("fixture", "classic-unreadable", "partial", "stale"):
+            with self.subTest(fault=fault):
+                observed = copy.deepcopy(self.observation)
+                if fault == "fixture":
+                    observed["observation"]["source"] = "fixture"
+                elif fault == "classic-unreadable":
+                    observed["classic_branch_protection"].update(
+                        instrument_state="unreadable", response_sha256=None, strict=None
+                    )
+                elif fault == "partial":
+                    observed["observation"]["permission"] = "partial"
+                else:
+                    observed["repository"]["observed_at"] = "2026-08-15T00:00:00Z"
+                result = reconcile(observed, self.static)
+                self.assertEqual("NOT_PROVEN", result["status"], result)
+                self.assertTrue(result["limitations"])
+
+    def test_current_generation_detects_wrong_app_and_changed_context(self) -> None:
+        for field, value, expected in (
+            ("app_id", 999, "ruleset_integration_identity_mismatch"),
+            ("context", "Unregistered replacement", "policy_context_missing_live"),
+        ):
+            with self.subTest(field=field):
+                observed = copy.deepcopy(self.observation)
+                observed["rulesets"]["items"][0]["required_status_checks"][0][field] = value
+                result = reconcile(observed, self.static)
+                self.assertEqual("DRIFT", result["status"], result)
+                self.assertIn(expected, {row["code"] for row in result["differences"]})
 
 
 if __name__ == "__main__":

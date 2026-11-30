@@ -93,6 +93,8 @@ contract_role = "advisory-workflow-shape"
 [[check]]
 name = "Gate Enforcement Contract"
 workflow = ".github/workflows/gate-enforcement-contract.yml"
+# Retain the trigger-shape contract; this bit does not claim live enforcement.
+# The emitted context below remains advisory pending #19326's settings cutover.
 required = true
 contract_role = "required-workflow-shape"
 
@@ -303,12 +305,11 @@ workflow = ".github/workflows/gate-enforcement-contract.yml"
 job = "contract"
 workflow_result = "propagate"
 events = ["pull_request", "merge_group", "push", "workflow_dispatch"]
-required = true
-policy_role = "required"
+required = false
+policy_role = "advisory"
 applicability = "always-or-scoped-noop"
-enforcement = "github-ruleset"
-ruleset_integration_id = 15368
-reason = "The static contract is the authority on whether the checked-in policy and the workflow emitters agree. While it was advisory, a PR could be offered for acceptance with the contract red, so a contract violation reached a human instead of blocking the merge. It is deterministic, offline, and always reported on every PR and merge-group ref."
+enforcement = "neither"
+reason = "Advisory static consistency check. Main ruleset 16664791's observed five-context generation does not require this context (#19612). Intended promotion belongs to the coordinated source/settings cutover in #19326. Static success does not establish live enforcement; #17195's authenticated observer and reconciler own that readback."
 
 [[checks]]
 name = "Trusted-base workflow security ratchet"
