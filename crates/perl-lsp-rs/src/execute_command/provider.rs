@@ -13,6 +13,7 @@ use perl_lsp_rs_core::providers::{
     ProviderDecisionOutcome, ProviderDecisionProvider, ProviderDecisionReason,
     ProviderDecisionRequestPosition, format_provider_decision_explanation,
 };
+use perl_lsp_rs_core::tooling::perl_critic::NativeCriticRunCompleteness;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -1070,28 +1071,36 @@ impl ExecuteCommandProvider {
             ));
         }
 
-        if !run.is_publishable() {
+        Ok(Self::native_critic_command_result(run.completeness(), formatted_violations))
+    }
+
+    /// Project the service disposition and formatted findings onto the command response.
+    fn native_critic_command_result(
+        completeness: &NativeCriticRunCompleteness,
+        formatted_violations: Vec<Value>,
+    ) -> Value {
+        if !completeness.is_publishable() {
             // The subject is an accepted snapshot and both gates are open,
             // so this is unreachable today; if the service ever judges an
             // evaluation incomplete or cancelled, report it the way the
             // open-document route reports stale (empty violation list,
             // no findings dressed up as a successful result) instead of
             // publishing partial findings as plain success.
-            return Ok(json!({
+            return json!({
                 "status": "stale",
                 "staleReason": "critic evaluation did not complete",
                 "violations": Vec::<Value>::new(),
                 "violationCount": 0,
                 "analyzerUsed": "native"
-            }));
+            });
         }
 
-        Ok(json!({
+        json!({
             "status": "success",
             "violations": formatted_violations,
             "violationCount": formatted_violations.len(),
             "analyzerUsed": "native"
-        }))
+        })
     }
 
     pub(crate) fn run_builtin_critic(&self, file_path: &Path) -> Result<Value, String> {
@@ -2243,6 +2252,8 @@ pub fn get_supported_commands() -> Vec<String> {
 
 #[cfg(test)]
 mod command_exists_cache_tests;
+#[cfg(test)]
+mod critic_subject_tests;
 #[cfg(test)]
 mod normalize_path_tests;
 #[cfg(test)]
