@@ -268,6 +268,7 @@ pub(super) fn handle_identifier(
     analyzer: &ScopeAnalyzer,
     node: &Node,
     name: &str,
+    scope: &Scope,
     issues: &mut Vec<ScopeIssue>,
     context: &AnalysisContext<'_>,
     ancestors: &[&Node],
@@ -290,15 +291,15 @@ pub(super) fn handle_identifier(
     {
         return;
     }
-    // A bareword that resolves to a `sub` declared in the package the call
-    // would resolve against is a call to that sub, not a strict-subs bareword
-    // (#19641). `sub myConst () {0.1234}` then `my $v = myConst;` is valid
-    // Perl; only a name with no declaration behind it is the strict-subs
-    // error. This mirrors the feature-gate suppression already applied to
-    // `say` and friends in `calls_and_exprs.rs`, and reuses the same
-    // package-qualified lookup so a same-named sub in another package of
-    // the same file does not suppress the diagnostic here (#4892).
-    if context.has_defined_sub(name) {
+    // Bareword calls require a declaration already visible at this position
+    // (#19641). The file-wide feature-gate set cannot establish source order
+    // or lexical visibility; use the existing scoped `&` bindings instead.
+    if scope.has_subroutine_before(name, node.location.start)
+        || scope.has_subroutine_before(
+            &analyzer.qualified_subroutine_name(name, context),
+            node.location.start,
+        )
+    {
         return;
     }
     issues.push(ScopeIssue {
@@ -320,7 +321,9 @@ pub(super) fn handle_identifier(
 #[cfg(test)]
 mod tests {
     use super::super::IssueKind;
-    use super::{AnalysisContext, PragmaState, ScopeAnalyzer, ScopeIssue, handle_identifier};
+    use super::{
+        AnalysisContext, PragmaState, Scope, ScopeAnalyzer, ScopeIssue, handle_identifier,
+    };
     use crate::Parser;
     use crate::ast::{Node, NodeKind};
     use perl_tdd_support::{must, must_some_with};
@@ -378,6 +381,7 @@ mod tests {
             &analyzer,
             node,
             name,
+            &Scope::new(),
             &mut issues,
             &context,
             &ancestors,

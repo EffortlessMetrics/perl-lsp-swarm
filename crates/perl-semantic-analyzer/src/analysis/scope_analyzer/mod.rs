@@ -438,6 +438,45 @@ impl Scope {
         }
     }
 
+    /// Record a compile-time sub declaration in the existing `&` binding slot.
+    /// Package subs survive lexical blocks; `my`/`state` subs do not.
+    fn declare_subroutine(&self, name: &str, offset: usize, lexical: bool) {
+        let mut declaration_scope = self;
+        if !lexical {
+            while let Some(parent) = &declaration_scope.parent {
+                declaration_scope = parent;
+            }
+        }
+        let _ = declaration_scope.declare_variable_parts("&", name, offset, !lexical, true);
+        // This analyzer reports unused variables, not unused subroutines.
+        // Keep the sub binding initialized/used without changing those diagnostics.
+        let _ = declaration_scope.use_variable_parts("&", name);
+    }
+
+    /// A bareword needs a declaration known at its source position. Traversal
+    /// can visit a later modifier condition first, so consult binding history
+    /// instead of treating the most recently visited name as already visible.
+    fn has_subroutine_before(&self, name: &str, offset: usize) -> bool {
+        let idx = sigil_to_index("&");
+        let mut scope = self;
+        loop {
+            if scope.binding_history.borrow()[idx]
+                .as_ref()
+                .and_then(|bindings| bindings.get(name))
+                .is_some_and(|bindings| {
+                    bindings.iter().any(|binding| binding.declaration_offset < offset)
+                })
+            {
+                return true;
+            }
+            if let Some(parent) = &scope.parent {
+                scope = parent;
+            } else {
+                return false;
+            }
+        }
+    }
+
     fn use_variable_parts(&self, sigil: &str, name: &str) -> (bool, bool) {
         let idx = sigil_to_index(sigil);
         let mut current_scope = self;
@@ -774,6 +813,14 @@ impl ScopeAnalyzer {
 
         let current_package = context.current_package.borrow();
         Some(format!("{}::{}", current_package.as_str(), name))
+    }
+
+    fn qualified_subroutine_name(&self, name: &str, context: &AnalysisContext<'_>) -> String {
+        if name.starts_with("::") {
+            format!("main{name}")
+        } else {
+            self.package_variable_name(name, context).unwrap_or_else(|| name.to_string())
+        }
     }
 
     pub(super) fn declare_variable_parts_in_context(
@@ -1117,6 +1164,7 @@ impl ScopeAnalyzer {
                     self,
                     node,
                     name,
+                    scope,
                     issues,
                     context,
                     ancestors,
@@ -1182,7 +1230,16 @@ impl ScopeAnalyzer {
                 );
             }
 
-            NodeKind::Subroutine { signature, body, .. } => {
+            NodeKind::Subroutine { name, declarator, signature, body, .. } => {
+                if let Some(name) = name {
+                    let lexical = matches!(declarator.as_deref(), Some("my" | "state"));
+                    let binding_name = if lexical {
+                        name.clone()
+                    } else {
+                        self.qualified_subroutine_name(name, context)
+                    };
+                    scope.declare_subroutine(&binding_name, node.location.start, lexical);
+                }
                 scope_constructs::handle_subroutine(
                     self,
                     node,

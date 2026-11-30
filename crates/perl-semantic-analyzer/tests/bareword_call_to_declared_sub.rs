@@ -273,3 +273,142 @@ my $value = f;
 "#;
     assert_unquoted_f_calls(code, &[]);
 }
+
+#[test]
+fn later_modifier_declaration_does_not_retroactively_resolve_a_call() {
+    let code = r#"use strict;
+my $before = f if do { sub f () { 1 } 1 };
+my $after = f;
+"#;
+    let issues = scope_issues_strict(code);
+    let call_start = must_some_with(code.find("f if"), "fixture has the earlier modifier call");
+    let actual: Vec<_> = issues
+        .iter()
+        .filter(|issue| issue.kind == IssueKind::UnquotedBareword)
+        .map(|issue| (issue.variable_name.as_str(), issue.range))
+        .collect();
+    assert_eq!(actual, vec![("f", (call_start, call_start + 1))]);
+}
+
+#[test]
+fn earlier_declaration_survives_a_later_modifier_redeclaration() {
+    let code = r#"use strict;
+sub f () { 1 }
+my $known = f if do { sub f () { 2 } 1 };
+"#;
+    assert_unquoted_f_calls(code, &[]);
+}
+
+#[test]
+fn sub_bindings_preserve_real_variable_warnings_without_new_sub_warnings() {
+    let code = r#"use strict; use feature 'lexical_subs';
+sub package_sub () { 1 }
+{ my sub lexical_sub () { 1 } }
+my $unused = 1;
+my $uninitialized;
+print $uninitialized;
+"#;
+    let issues = scope_issues_strict(code);
+    assert_eq!(issues.len(), 2, "only the two real variable warnings are expected: {issues:?}");
+    assert!(issues.iter().any(|issue| {
+        issue.kind == IssueKind::UnusedVariable && issue.variable_name == "$unused"
+    }));
+    assert!(issues.iter().any(|issue| {
+        issue.kind == IssueKind::UninitializedVariable && issue.variable_name == "$uninitialized"
+    }));
+}
+
+#[test]
+fn statement_sub_declaration_is_visible_in_a_later_modifier_condition() {
+    let code = r#"use strict;
+do { sub f () { 1 } } if f;
+"#;
+    assert_unquoted_f_calls(code, &[]);
+}
+
+#[test]
+fn our_sub_alias_remains_visible_across_a_package_change() {
+    let code = r#"use strict; use feature 'lexical_subs';
+package A;
+our sub f () { 1 }
+package B;
+my $value = f;
+"#;
+    assert_unquoted_f_calls(code, &[]);
+
+    // A package declaration without `our` introduces no lexical alias.
+    let ordinary_code = r#"use strict; use feature 'lexical_subs';
+package A;
+sub f () { 1 }
+package B;
+my $value = f;
+"#;
+    assert_unquoted_f_calls(ordinary_code, &["my $value = f;"]);
+}
+
+#[test]
+fn our_sub_alias_does_not_escape_its_declaring_block() {
+    let code = r#"use strict; use feature 'lexical_subs';
+package A;
+{
+    our sub f () { 1 }
+    package B;
+    my $inside = f;
+}
+package B;
+my $outside = f;
+"#;
+    assert_unquoted_f_calls(code, &["my $outside = f;"]);
+}
+
+#[test]
+fn my_sub_name_is_visible_after_its_declaration_but_not_inside_its_own_body() {
+    let code = r#"use strict; use feature 'lexical_subs';
+my sub f () {
+    my $inside = f;
+    1
+}
+my $after = f;
+"#;
+    assert_unquoted_f_calls(code, &["my $inside = f;"]);
+}
+
+#[test]
+fn state_sub_name_is_visible_after_its_declaration_but_not_inside_its_own_body() {
+    let code = r#"use strict; use feature 'lexical_subs'; use feature 'state';
+state sub f () {
+    my $inside = f;
+    1
+}
+my $after = f;
+"#;
+    assert_unquoted_f_calls(code, &["my $inside = f;"]);
+}
+
+#[test]
+fn our_sub_alias_becomes_visible_only_after_its_declaration_body() {
+    let code = r#"use strict; use feature 'lexical_subs';
+package A;
+our sub f () {
+    package B;
+    my $inside = f;
+    1
+}
+package B;
+my $after = f;
+"#;
+    assert_unquoted_f_calls(code, &["my $inside = f;"]);
+}
+
+#[test]
+fn plain_definition_of_a_forward_lexical_sub_does_not_create_a_package_sub() {
+    let code = r#"use strict; use feature 'lexical_subs';
+{
+    my sub f;
+    sub f { my $body = f; 1 }
+    my $inside = f;
+}
+my $outside = f;
+"#;
+    assert_unquoted_f_calls(code, &["my $outside = f;"]);
+}

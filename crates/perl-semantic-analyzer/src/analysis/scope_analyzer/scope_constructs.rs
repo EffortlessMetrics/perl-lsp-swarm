@@ -19,11 +19,14 @@ pub(super) fn handle_block<'a>(
     context: &AnalysisContext<'a>,
 ) {
     let block_scope = Rc::new(Scope::with_parent(scope.clone()));
+    let saved_package = context.current_package.borrow().clone();
     ancestors.push(node);
     for stmt in statements {
         analyzer.analyze_node(stmt, &block_scope, ancestors, issues, context);
     }
     ancestors.pop();
+    // A statement-form `package` ends with its enclosing lexical block.
+    *context.current_package.borrow_mut() = saved_package;
     analyzer.collect_unused_variables(&block_scope, issues, context);
 }
 
