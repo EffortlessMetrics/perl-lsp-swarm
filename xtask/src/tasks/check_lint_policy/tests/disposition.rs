@@ -1,6 +1,5 @@
 use super::super::validate::{
-    REQUIRED_DISPOSITIONS, validate_cadence_sources, validate_required_dispositions,
-    validate_workspace_lints,
+    validate_cadence_sources, validate_required_dispositions, validate_workspace_lints,
 };
 use super::{deferred_lint, empty_cargo, ledger_with, lint_entry, planned_lint};
 use super::{empty_debt, test_root};
@@ -62,8 +61,14 @@ fn fixture_covers_every_required_disposition_identity() {
     // the two drift apart, every fixture-backed test fails on the missing
     // identity before it reaches the behaviour it was written to check — which
     // is what #18916's async-discipline rows did to this fixture.
-    let authority: BTreeSet<&str> =
-        REQUIRED_DISPOSITIONS.iter().map(|(name, _, _)| *name).collect();
+    //
+    // The authority is read through `required_disposition_identities()`, the
+    // accessor `main` already owns (#19480), rather than through a second
+    // re-export of the constant itself. One named path to the required set
+    // means the fixture is compared against the live authority instead of
+    // against a copy nobody re-verifies.
+    let identities = super::super::required_disposition_identities();
+    let authority: BTreeSet<&str> = identities.into_iter().collect();
     let fixture: BTreeSet<&str> = REQUIRED.iter().copied().collect();
     assert_eq!(
         fixture, authority,
