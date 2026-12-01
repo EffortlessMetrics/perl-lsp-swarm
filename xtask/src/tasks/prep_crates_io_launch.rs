@@ -80,6 +80,14 @@ pub fn run(all: bool) -> Result<()> {
         launch_crates.len()
     );
 
+    let measured = if all {
+        let dir = tempfile::tempdir().context("creating staging directory for measured archives")?;
+        prepare_archives(&root, Some(dir.path()))?;
+        Some(dir)
+    } else {
+        None
+    };
+
     for crate_name in launch_crates {
         println!();
         println!("==> {crate_name}");
@@ -89,12 +97,28 @@ pub fn run(all: bool) -> Result<()> {
             metadata.packages.iter().find(|package| package.name == crate_name).ok_or_else(
                 || color_eyre::eyre::eyre!("missing cargo metadata for {crate_name}"),
             )?;
-        run_cargo_package_check(&root, &metadata.target_directory, package, &patch_args)?;
+        if let Some(dir) = &measured {
+            check_packaged_manifest(dir.path(), package, &patch_args)?;
+        } else {
+            run_cargo_package_check(&root, &metadata.target_directory, package, &patch_args)?;
+        }
     }
 
     println!();
     println!("✅ crates.io launch prep completed ({})", if all { "all" } else { "core" });
 
+    Ok(())
+}
+
+pub(super) fn prepare_archives(root: &Path, staging: Option<&Path>) -> Result<()> {
+    let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
+    command.current_dir(root).args(["scripts/crate_archives.py", "prepare"]);
+    if let Some(path) = staging {
+        command.arg("--archive-dir").arg(path);
+    }
+    if !command.status().context("running crates.io package rehearsal")?.success() {
+        bail!("crates.io archive size and identity verification failed");
+    }
     Ok(())
 }
 
@@ -239,6 +263,14 @@ fn run_cargo_package_check(
         }
     }
 
+    check_packaged_manifest(target_directory, package, patch_args)
+}
+
+fn check_packaged_manifest(
+    target_directory: &Path,
+    package: &MetadataPackage,
+    patch_args: &[String],
+) -> Result<()> {
     let unpack_dir = unpack_crate_archive(target_directory, package)?;
     let packaged_dir = unpack_dir.path().join(format!("{}-{}", package.name, package.version));
     let packaged_manifest = packaged_dir.join("Cargo.toml");

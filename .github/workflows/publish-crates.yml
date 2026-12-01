@@ -49,10 +49,12 @@ jobs:
       contents: read
     outputs:
       crates: ${{ steps.topo.outputs.crates }}
+      archive_receipt_sha256: ${{ steps.handoff.outputs.archive_receipt_sha256 }}
       version: ${{ steps.release-version.outputs.version }}
 
     steps:
       - name: Verify release eligibility handoff
+        id: handoff
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_SHA: ${{ github.event.inputs.expected_sha }}
@@ -96,6 +98,11 @@ jobs:
           # source_sha matches. The digest binding above already pins schema
           # and status.
           test "$(jq -r '.tag' release-candidate/dist/release-terminal-manifest.json)" = "v$VERSION"
+          gh run download "$CANDIDATE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "crate-archives-$MANIFEST_SHA256" --dir "$RUNNER_TEMP/reviewed"
+          test -s "$RUNNER_TEMP/reviewed/crate-archives.json"
+          digest="$(sha256sum "$RUNNER_TEMP/reviewed/crate-archives.json" | cut -d' ' -f1)"
+          printf 'archive_receipt_sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           echo "Accepted release eligibility handoff for $EXPECTED_SHA from run $CANDIDATE_RUN_ID."
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -196,11 +203,19 @@ jobs:
       - name: Test publish package guard
         run: python3 scripts/ci/test_check_publish_package_contents.py
 
+      - name: Verify every compressed archive against the reviewed candidate
+        env:
+          SOURCE_SHA: ${{ github.event.inputs.expected_sha }}
+          RECEIPT_SHA256: ${{ needs.compute-order.outputs.archive_receipt_sha256 }}
+        run: |
+          python3 scripts/crate_archives.py prepare --expected-sha "$SOURCE_SHA" \
+            --reviewed-sha256 "$RECEIPT_SHA256" --receipt "$RUNNER_TEMP/crate-archives.json"
+
       - name: Publish all crates
+        if: inputs.dry_run != true
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           CRATES_JSON: ${{ needs.compute-order.outputs.crates }}
-          DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
           set -euo pipefail
 
@@ -310,44 +325,12 @@ jobs:
                   print("{} {}".format(pkg["name"], pkg["manifest_path"]))
           ' > "$MANIFEST_MAP"
 
-          # Strip the top-level [dev-dependencies] section for packaging. Cargo
-          # resolves dev-deps while preparing a publish even with --no-verify;
-          # workspace dev-dependency cycles therefore require this temporary,
-          # explicitly verified manifest-only edit.
-          STRIP_SCRIPT="$(mktemp --suffix=.py)"
-          cat > "$STRIP_SCRIPT" << 'STRIP_SCRIPT_EOF'
-          import pathlib
-          import re
-          import sys
-
-          # Match every dev-dependency table form TOML allows, not just the bare
-          # header: `[dev-dependencies]`, the dotted per-crate form
-          # `[dev-dependencies.foo]`, and the target-scoped forms
-          # `[target.'cfg(unix)'.dev-dependencies]` and its dotted variant.
-          # The bare-header-only pattern left dotted tables behind, which would
-          # reach cargo as unresolvable dev-dep edges during packaging.
-          DEV_DEP_TABLE = re.compile(
-              r"^\[(?:"
-              r"dev-dependencies(?:\.[^\]\r\n]+)?"
-              r"|target\.[^\]\r\n]+\.dev-dependencies(?:\.[^\]\r\n]+)?"
-              r")\].*?(?=^\[|\Z)",
-              flags=re.MULTILINE | re.DOTALL,
-          )
-
-          path = pathlib.Path(sys.argv[1])
-          text = path.read_text(encoding="utf-8")
-          new_text = DEV_DEP_TABLE.sub("", text)
-          path.write_text(new_text, encoding="utf-8")
-          STRIP_SCRIPT_EOF
-
           FAILED_CRATES=()
           PUBLISHED_COUNT=0
           CRATES_LIST="$(mktemp)"
           printf '%s\n' "$CRATES_JSON" | python3 -c 'import json,sys; [print("{} {}".format(c["name"], c["version"])) for c in json.load(sys.stdin)]' > "$CRATES_LIST"
 
-          if [ "$DRY_RUN" != "true" ]; then
-            assert_clean_workspace "before the publish loop"
-          fi
+          assert_clean_workspace "before the publish loop"
 
           while read -r CRATE VERSION; do
             echo ""
@@ -359,16 +342,6 @@ jobs:
             if [ -z "$MANIFEST_PATH" ]; then
               echo "::error::Could not find manifest path for $CRATE in cargo metadata"
               exit 1
-            fi
-
-            if [ "$DRY_RUN" = "true" ]; then
-              TARGET_DIR="${RUNNER_TEMP}/cargo-package-${CRATE//\//-}"
-              rm -rf "$TARGET_DIR"
-              python3 scripts/ci/check_publish_package_contents.py \
-                --crate "$CRATE" --manifest "$MANIFEST_PATH"
-              printf 'Dry run: scripts/cargo-package-workspace-dry-run.sh %s (CARGO_TARGET_DIR=%s)\n' "$CRATE" "$TARGET_DIR"
-              CARGO_TARGET_DIR="$TARGET_DIR" CARGO_PACKAGE_NO_VERIFY=1 bash scripts/cargo-package-workspace-dry-run.sh "$CRATE"
-              continue
             fi
 
             assert_clean_workspace "before processing $CRATE@$VERSION"
@@ -404,7 +377,7 @@ jobs:
             trap 'cp "$MANIFEST_BACKUP" "$MANIFEST_PATH"; rm -f "$MANIFEST_BACKUP"' EXIT
 
             printf 'Stripping [dev-dependencies] from %s before publish\n' "$MANIFEST_REL"
-            python3 "$STRIP_SCRIPT" "$MANIFEST_PATH"
+            python3 scripts/crate_archives.py strip "$MANIFEST_PATH"
             # `--allow-dirty` is bounded by re-validating immediately before every
             # publish attempt: zero changes or exactly the selected manifest edit,
             # with no staged/untracked files. Validating once before the loop was
@@ -419,6 +392,8 @@ jobs:
               # new packaged file between the first check and a retry.
               python3 scripts/ci/check_publish_package_contents.py \
                 --crate "$CRATE" --manifest "$MANIFEST_PATH"
+              env -u CARGO_REGISTRY_TOKEN python3 scripts/crate_archives.py verify-publish-input "$CRATE" "$VERSION" \
+                --receipt "$RUNNER_TEMP/crate-archives.json"
               assert_only_manifest_dirty "$MANIFEST_REL" "before publish attempt $attempt/3 for $CRATE@$VERSION"
               printf 'Attempt %s/3: cargo publish -p %s --no-verify --allow-dirty\n' "$attempt" "$CRATE"
               PUBLISH_LOG="$(mktemp)"
@@ -488,12 +463,6 @@ jobs:
 
             PUBLISHED_COUNT=$((PUBLISHED_COUNT + 1))
           done < "$CRATES_LIST"
-
-          if [ "$DRY_RUN" = "true" ]; then
-            echo ""
-            printf 'DRY RUN complete: %s crates packaged (no actual publish).\n' "$TOTAL"
-            exit 0
-          fi
 
           echo ""
           printf 'PUBLISHED: %s/%s\n' "$PUBLISHED_COUNT" "$TOTAL"

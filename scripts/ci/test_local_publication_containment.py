@@ -48,10 +48,9 @@ def violations(sources: dict[str, str]) -> list[str]:
         errors.append("crates: public mode must refuse before metadata or commands")
     if not all(value in crates for value in ("#13768 / #6055", "release-orchestration.yml", "does not establish release readiness")):
         errors.append("crates: canonical transaction/rehearsal guidance missing")
-    for command in re.findall(r'Command::new\("cargo"\).*?\.output\(\)', crates, re.S):
-        args = re.search(r'\.args\(\[([^]]*)\]\)', command)
-        if not args or re.findall(r'"([^"]+)"', args.group(1)) != ["publish", "--no-verify", "--dry-run"]:
-            errors.append("crates: only the fixed non-publishing rehearsal is admitted")
+    if ('super::prep_crates_io_launch::prepare_archives(&project_root()?, None)' not in crates
+        or 'Command::' in crates):
+        errors.append("crates: only the shared non-publishing package rehearsal is admitted")
     vscode = function_body(sources[PUBLISH], "publish_vscode")
     if not vscode.lstrip().startswith("bail!(") or any(value in vscode for value in ("Command::", "VSCE_PAT", "OVSX_PAT", "std::env", "return Ok(")):
         errors.append("vscode: direct route must unconditionally refuse without credentials or subprocesses")
@@ -97,7 +96,7 @@ class ContainmentPolicyTests(unittest.TestCase):
         for replacement in ('if false {', 'if !dry_run { return Ok(());'):
             sources = self.sources | {PUBLISH: self.sources[PUBLISH].replace('if !dry_run {', replacement, 1)}
             self.assertTrue(violations(sources))
-        sources = self.sources | {PUBLISH: self.sources[PUBLISH].replace('["publish", "--no-verify", "--dry-run"]', '["publish", "--no-verify"]')}
+        sources = self.sources | {PUBLISH: self.sources[PUBLISH].replace('super::prep_crates_io_launch::prepare_archives(&project_root()?, None)', 'Command::new("cargo").arg("publish").status()?')}
         self.assertTrue(violations(sources))
 
     def test_reintroduced_token_and_ambient_pat_routes_are_rejected(self):

@@ -1,10 +1,7 @@
 //! Publishing functionality for crates and VSCode extension
 
-use crate::utils::{project_root, run_cargo_metadata};
-use color_eyre::eyre::{Result, bail, eyre};
-use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use crate::utils::project_root;
+use color_eyre::eyre::{Result, bail};
 use std::process::Command;
 
 /// Non-publishing package rehearsal over the publish allowlist.
@@ -25,106 +22,7 @@ pub fn publish_crates(dry_run: bool) -> Result<()> {
 
     println!("📦 Package rehearsal only (dry run; no publication or release-readiness claim)");
 
-    let publish_targets = load_publish_targets()?;
-
-    for target in &publish_targets {
-        println!("Verifying {}...", target.name);
-        let crate_dir = target.manifest_path.parent().ok_or_else(|| {
-            eyre!(
-                "Invalid manifest path for publish target '{}': {:?}",
-                target.name,
-                target.manifest_path
-            )
-        })?;
-
-        let output = Command::new("cargo")
-            .current_dir(crate_dir)
-            .args(["publish", "--no-verify", "--dry-run"])
-            .output()?;
-        if !output.status.success() {
-            bail!(
-                "Dry-run packaging failed for {}: {}",
-                target.name,
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        println!("✅ {} packaged", target.name);
-    }
-    println!();
-    println!("✅ Package rehearsal completed; no publication or release readiness established.");
-
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct CargoMetadata {
-    metadata: Option<WorkspaceMetadata>,
-    packages: Vec<MetadataPackage>,
-}
-
-#[derive(Deserialize)]
-struct WorkspaceMetadata {
-    publish: Option<PublishMetadata>,
-}
-
-#[derive(Deserialize)]
-struct PublishMetadata {
-    allow: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
-struct MetadataPackage {
-    name: String,
-    manifest_path: PathBuf,
-}
-
-struct PublishTarget {
-    name: String,
-    manifest_path: PathBuf,
-}
-
-fn load_publish_targets() -> Result<Vec<PublishTarget>> {
-    let bytes = run_cargo_metadata(true)?;
-    let metadata: CargoMetadata = serde_json::from_slice(&bytes)?;
-
-    let allowlist = metadata
-        .metadata
-        .and_then(|workspace| workspace.publish)
-        .and_then(|publish| publish.allow)
-        .ok_or_else(|| {
-            eyre!(
-                "Publish allowlist missing. Add [workspace.metadata.publish.allow] in the workspace Cargo.toml."
-            )
-        })?;
-
-    if allowlist.is_empty() {
-        bail!("Publish allowlist is empty. Add crates to [workspace.metadata.publish.allow].");
-    }
-
-    let mut package_map = HashMap::new();
-    for package in metadata.packages {
-        package_map.insert(package.name, package.manifest_path);
-    }
-
-    let mut seen = HashSet::new();
-    let mut targets = Vec::new();
-
-    for crate_name in allowlist {
-        if !seen.insert(crate_name.clone()) {
-            continue;
-        }
-
-        let manifest_path = package_map.get(&crate_name).ok_or_else(|| {
-            eyre!(
-                "Crate '{}' listed in [workspace.metadata.publish.allow] is not a workspace member.",
-                crate_name
-            )
-        })?;
-
-        targets.push(PublishTarget { name: crate_name, manifest_path: manifest_path.clone() });
-    }
-
-    Ok(targets)
+    super::prep_crates_io_launch::prepare_archives(&project_root()?, None)
 }
 
 /// Direct marketplace publication is disabled (#15393): an ambient local

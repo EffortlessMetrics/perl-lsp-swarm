@@ -100,9 +100,24 @@ print('OK')
 just publish-dry-run
 ```
 
-This packages every allowlisted crate in topological order (stripping dev-deps,
-mirroring the actual publish workflow) without touching crates.io. This gate runs
-automatically in CI on PRs that touch `Cargo.toml`.
+Run from a clean, committed checkout. The rehearsal applies the publisher's manifest
+transform and packages the full publish order with Cargo's temporary registry for
+unpublished siblings. It reports the five largest compressed archives. The full
+`target/receipts/crate-archives.json` records the source SHA, Cargo and lockfile
+identity, package names, versions, paths, archive digests, byte counts and headroom.
+A missing archive or failed producer blocks admission. Exactly 10,485,760 bytes is
+admissible. No workspace crate has a documented registry exception.
+[Registry default](https://github.com/rust-lang/crates.io/blob/ec22221e20da77820913cbe9479dbc01a411012c/src/config/publish_limits.rs#L31-L48)
+· [Registry size check](https://github.com/rust-lang/crates.io/blob/ec22221e20da77820913cbe9479dbc01a411012c/src/controllers/krate/publish.rs#L825-L845).
+
+When crates.io is selected, the release eligibility job checks the sealed topology
+and retains the receipt as `crate-archives-<terminal manifest SHA-256>` in the
+exact Release run. The publisher repeats the whole measurement before its registry
+token step and checks the selected unpatched package again before each upload attempt.
+Cargo repackages for upload. Registry checksum observation and occupied-version
+reconciliation remain with [#9099](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/9099).
+The [release controller](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768)
+owns candidate selection and publication authority.
 
 ### 8. Full release gate
 

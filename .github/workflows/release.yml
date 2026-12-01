@@ -539,6 +539,24 @@ jobs:
           printf 'Publisher eligibility sealed for %s at run %s (manifest sha256:%s).\n' \
             "$SOURCE_SHA" "$CANDIDATE_RUN_ID" "$manifest_sha256"
 
+      - name: Rehearse exact crates.io archive subjects
+        if: inputs.skip_crates != true
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          mv candidate "$RUNNER_TEMP/terminal-candidate"
+          python3 scripts/crate_archives.py prepare --expected-sha "$SOURCE_SHA" \
+            --candidate "$RUNNER_TEMP/terminal-candidate" --receipt "$RUNNER_TEMP/crate-archives.json"
+
+      - name: Retain candidate crate archive receipt
+        if: inputs.skip_crates != true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: crate-archives-${{ steps.bind.outputs.manifest_sha256 }}
+          path: ${{ runner.temp }}/crate-archives.json
+          if-no-files-found: error
+          retention-days: 7
+
   publish-release:
     name: Publish terminal GitHub Release candidate
     needs: [candidate, publisher-eligibility, release-metadata]
