@@ -5,6 +5,8 @@
 
 ## What's True Right Now
 
+**Release objective** (2026-12-01): work toward the first publicly verified v0.18 public-beta RC under [#13768](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768). Stable publication requires separate authorization.
+
 - **Release posture**: `v0.17.0` is the current workspace version and shipped public-beta release (2026-06-28); `v0.18.0` is the next public-beta train, not a maturity promotion or version bump in this tree. The published crate surface is 34 crates. See [release.md](release.md) for channel receipts.
 - **Status discipline**: this file is for narrative, subsystem files are for evidence, and `just status-update` plus `just status-check` are the anti-drift workflow
 - **LSP server**: `features.toml` is the canonical capability catalog; evidence-backed feature state is owned by the generated [lsp.md](lsp.md) — defer to it for current numbers
@@ -39,9 +41,9 @@
 | Coverage and RIPR enforcement | [coverage_and_ripr_enforcement.md](coverage_and_ripr_enforcement.md) | Human | Proof-lane policy or transition-exception changes |
 | Command-line (one-liner) capability matrix | [oneliner_capability_matrix.md](oneliner_capability_matrix.md) | Generator | Command-line corpus or capability-claim changes |
 
-## What's Next
+## Distribution receipts and engineering follow-up
 
-**Now (active milestone: v0.17.0 shipped public beta)**
+**Distribution (v0.17.0 shipped public beta)**
 - `v0.17.0` shipped: unified LSP/DAP Perl toolchain profile, automatic `.perltidyrc` discovery, first-run `--doctor` report, workspace method signature help, framework-aware inline completions, quality hardening
 - Keep public-beta wording consistent: package versions use normal SemVer, but the product posture is not stable/GA
 - Keep the three parser verification lanes explicit and green: `just corpus-sweep-check`, `just cpan-corpus-check`, and `just parser-audit`, with `just common-corpus-check` covering the pinned strict-clean subset
@@ -52,7 +54,7 @@
 **Next (v0.18.0 public-beta train)**
 - Keep all three parser corpus lanes current: Ubuntu system Perl, the cached CPAN top 1000 install, and the repo-owned corpus audit
 - Fold internal torture and edge-case suites into routine verification receipts
-- Resume parser, corpus, semantic, and DAP hardening after the release-channel receipts are closed
+- Track parser, corpus, semantic, and DAP hardening alongside the release-channel receipts
 - Track the post-parser semantic build-out through the [compiler-backed LSP roadmap](../COMPILER_BACKED_LSP_ROADMAP.md), keeping generated metrics in subsystem files rather than duplicating them here
 
 **Later**
@@ -76,11 +78,11 @@ See [ROADMAP.md](../ROADMAP.md) for milestone details.
 2. Run `just status-update parser` to regenerate only the parser subsystem (post-merge)
 3. Run `just status-check` to verify generated sections are current
 4. Run `just ci-gate` to verify the repo-level receipt still passes
-5. Edit narrative sections (this file, `release.md`) only after the evidence is current
+5. When the controllers change the release objective, update its dated line in [release.md](release.md). Run `cargo xtask sync-release-docs --write` to refresh its projections and `cargo xtask sync-release-docs` to check them.
 
 **Historical archives**: see [reference archive](../../reference/archive/) for retained historical docs and completion history.
 
 ---
 
-*Last Updated: 2026-07-17 (narrative sections only; run `just status-update` to refresh subsystem metrics)*
+*The release objective carries its own observation date. For subsystem freshness, use the linked evidence.*
 *Canonical docs: [ROADMAP.md](../ROADMAP.md), [features.toml](../../../features.toml)*

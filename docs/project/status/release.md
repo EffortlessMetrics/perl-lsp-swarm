@@ -1,24 +1,26 @@
 # Release Readiness
 
-> Human-owned. Edit this file to update release call and blocker status.
-> Do **not** add `<!-- BEGIN: -->` markers — this file is narrative only.
+> Human-owned release status projection. The live controllers below decide RC scope and freeze.
+> Workspace version and crate count are checked by `cargo xtask sync-release-docs`.
 
 ## Current Release Call
 
+**Release objective** (2026-12-01): work toward the first publicly verified v0.18 public-beta RC under [#13768](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768). Stable publication requires separate authorization.
+
+On December 1, 2026, swarm [`main@da02a99b`](https://github.com/EffortlessMetrics/perl-lsp-swarm/commit/da02a99ba8eb3c5eedebadc9ab14bf49e6be0070) was the development subject. The [public GitHub release record](https://github.com/EffortlessMetrics/perl-lsp/releases) on the `EffortlessMetrics/perl-lsp/master` publication lineage still ended at [v0.17.0](https://github.com/EffortlessMetrics/perl-lsp/releases/tag/v0.17.0).
+
+### Workspace and distribution
+
 **Current release train**: `v0.17.0` — shipped 2026-06-28 as public beta
-**Release track**: Public beta; this is not a stable/GA claim
 **Workspace version line**: `v0.17.0`
 **Published crate surface**: 34 crates
-**Release target**: `v0.18.0` is the next public-beta train. A product-inert `0.18.0-rc.1` preparation exists on `release/0.18` at [`f4e32500b639f858470499ae6104c04e92a3cd3d`](https://github.com/EffortlessMetrics/perl-lsp-swarm/commit/f4e32500b639f858470499ae6104c04e92a3cd3d) from [PR #12426](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/12426), but that prepared branch subject is historical and non-promotable under [#13768](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768) (`old_preparation_disposition: invalidated_non_promotable`): it is not projected, qualified or publishable, tagged, or published, and it decides no public version
-**Authority**: development `perl-lsp-swarm/main`; release lineage and publication `perl-lsp/master`
 
-## Active Blockers
+### RC execution and freeze
 
-- v0.18 work is the bounded first-RC transaction governed by [#13768](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768): standing named-human authorization (recorded on [#4343](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/4343#issuecomment-5462128627)) carries through terminal `rc_published_verified`; public RC version selection is an occupancy-checked Gate 4 decision; stable `0.18.0` is expressly excluded and remains unauthorized. #6230's proposed second human approval is not part of this policy. Stage authorities for the bounded RC (candidate, freeze, preparation, publication-sync, public verification) live in #13768's gates.
-- [#12876](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/12876) is the current product-policy blocker: the prepared subject retains a selectable external Perl::Critic runtime path, so it cannot feed release actions. An accepted repair requires a new freeze and preparation identity.
-- #12230, #12232, #12233, and #12234 are closed exact-subject history for the old `rc.1` projection/sync/candidate/publication transactions; they receive no new identities and own no current projection. Preparation alone does not establish a qualified or publishable candidate.
-- The [release controller #4343](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/4343) `NO-GO` required explicit human approval; that approval now stands recorded for the bounded first RC only (see above). No `v0.18` tag, artifact, installed behavior, public-channel publication, or release approval beyond the bounded RC is claimed here.
-- The bounded v0.18 first-RC work remains in convergence under [#13768](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768). [#5888](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/5888) owns the final live-PR observation and product freeze; [#16399](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/16399) owns the landed-main release reconciliation. Feature intake remains open, required blocker and installed/publication evidence is incomplete or `NOT_PROVEN`, and no frozen product SHA has been recorded. Current gate state must be read from those controllers.
+- [#4343](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/4343) records standing authorization through `rc_published_verified`. The November 29 execution plan in [#13768](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768) selects the public RC version at Gate 4 after occupancy checks. [#16464](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/16464) tracks the current work and its owners.
+- On the December 1 check, [#5888](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/5888) still recorded open feature intake (`feature_intake_closed: false`) and no frozen product SHA (`frozen_product_sha: null`). [#16399](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/16399) reconciles work landed on swarm main. [#16465](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/16465) supplies the final live-PR observation and [#16466](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/16466) the CI receipt for the exact source under consideration.
+- [#12876](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/12876) tracks the installed native-only Critic proof required for the retained RC claim.
+- The `0.18.0-rc.1` preparation at [`f4e32500`](https://github.com/EffortlessMetrics/perl-lsp-swarm/commit/f4e32500b639f858470499ae6104c04e92a3cd3d) from [PR #12426](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/12426) is historical. [#13768](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768) records it as invalidated and non-promotable. The July [scope snapshot](../../releases/v0.18.0-scope.json) records the July 18 admission decision at `16711130210e` with `frozen_swarm_sha: null`. The final freeze decision belongs to [#5888](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/5888).
 
 ## Shipped v0.17.0 Closeout
 
@@ -125,4 +127,4 @@ Native + Bridge remain preview within the overall public-beta distribution. Hard
 
 ---
 
-*Last Updated: 2026-09-26*
+*Earlier receipts retain their own observation dates. The RC projection was checked December 1, 2026.*

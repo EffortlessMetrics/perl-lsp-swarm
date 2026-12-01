@@ -26,12 +26,16 @@ struct ReleaseSurface {
 pub fn run(write: bool) -> Result<()> {
     let root = project_root()?;
     let surface = collect_release_surface(&root)?;
+    // The release controller can advance independently of the workspace version.
+    let status_path = root.join("docs/project/status/release.md");
+    let status = fs::read_to_string(&status_path)?;
+    let objective = reviewed_release_objective(&status)?;
 
     let mut changed_files: Vec<(PathBuf, String)> = Vec::new();
 
     apply_sync(
         &root.join("README.md"),
-        |content| sync_readme(content, &surface),
+        |content| sync_readme(&project_release_objective(content, objective)?, &surface),
         &mut changed_files,
     )?;
     apply_sync(
@@ -41,19 +45,15 @@ pub fn run(write: bool) -> Result<()> {
     )?;
     apply_sync(
         &root.join("docs/project/ROADMAP.md"),
-        |content| sync_roadmap(content, &surface),
+        |content| sync_roadmap(&project_release_objective(content, objective)?, &surface),
         &mut changed_files,
     )?;
     apply_sync(
         &root.join("docs/project/status/index.md"),
-        |content| sync_status_index(content, &surface),
+        |content| sync_status_index(&project_release_objective(content, objective)?, &surface),
         &mut changed_files,
     )?;
-    apply_sync(
-        &root.join("docs/project/status/release.md"),
-        |content| sync_release_notes(content, &surface),
-        &mut changed_files,
-    )?;
+    apply_sync(&status_path, |content| sync_release_notes(content, &surface), &mut changed_files)?;
 
     if changed_files.is_empty() {
         println!("Release docs are in sync.");
@@ -76,13 +76,52 @@ pub fn run(write: bool) -> Result<()> {
     bail!("{} release doc file(s) out of date; rerun with --write", changed_files.len());
 }
 
+/// The dated, human-reviewed call is copied verbatim, including its live authority link.
+fn release_objective(content: &str) -> Result<&str> {
+    let mut matches = content.lines().filter(|line| line.starts_with("**Release objective**"));
+    match (matches.next(), matches.next()) {
+        (Some(line), None) => Ok(line),
+        _ => bail!("expected exactly one dated **Release objective** line"),
+    }
+}
+
+fn reviewed_release_objective(status: &str) -> Result<&str> {
+    let objective = release_objective(status)?;
+    let (date, _) = objective
+        .strip_prefix("**Release objective** (")
+        .and_then(|line| line.split_once("): "))
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "status/release.md: release objective requires an observation date"
+            )
+        })?;
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .context("status/release.md: invalid objective date")?;
+    let link = regex::Regex::new(
+        r"\[#([1-9][0-9]*)\]\(https://github\.com/EffortlessMetrics/perl-lsp-swarm/issues/([1-9][0-9]*)\)",
+    )?;
+    if !link.captures_iter(objective).any(|id| id[1] == id[2]) {
+        bail!("status/release.md: release objective requires a numbered swarm controller link");
+    }
+    Ok(objective)
+}
+
+fn project_release_objective(content: &str, objective: &str) -> Result<String> {
+    let previous = release_objective(content)?;
+    let lines = content
+        .lines()
+        .map(|line| if line == previous { objective } else { line }.to_string())
+        .collect::<Vec<_>>();
+    Ok(restore_trailing_newline(content, &lines))
+}
+
 fn apply_sync<F>(path: &Path, mut sync: F, changed_files: &mut Vec<(PathBuf, String)>) -> Result<()>
 where
     F: FnMut(&str) -> Result<String>,
 {
     let current =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let updated = sync(&current)?;
+    let updated = sync(&current).with_context(|| format!("checking {}", path.display()))?;
     if updated != current {
         changed_files.push((path.to_path_buf(), updated));
     }
@@ -288,21 +327,8 @@ fn sync_current_status(content: &str, surface: &ReleaseSurface) -> Result<String
                 surface.published_crate_count
             ));
             count_seen = true;
-        } else if line.starts_with("| **Active milestone** | `") {
-            let milestone = if surface.shipped_date.is_some() {
-                format!(
-                    "`v{}` shipped public beta; `v{}` next public-beta train",
-                    surface.version, surface.next_version
-                )
-            } else {
-                format!(
-                    "`v{}` release preparation; `v{}` next public-beta train",
-                    surface.version, surface.next_version
-                )
-            };
-            lines.push(format!(
-                "| **Active milestone** | {milestone} | [status/index.md](status/index.md) |"
-            ));
+        } else if line.starts_with("| **Active milestone** | ") {
+            lines.push("| **Active milestone** | See the dated release objective and freeze decision | [release status](status/release.md) |".to_string());
             milestone_seen = true;
         } else {
             lines.push(line.to_string());
@@ -324,7 +350,33 @@ fn sync_current_status(content: &str, surface: &ReleaseSurface) -> Result<String
     Ok(restore_trailing_newline(content, &lines))
 }
 
+fn is_distribution_heading(line: &str) -> bool {
+    [
+        "## Public-beta distribution (v",
+        "## Public-beta distribution preparation (v",
+        "## Active: Public-Alpha Release Prep (v",
+        "## Active: Public-Beta Release (v",
+        "## Active: Public-Beta Release Preparation (v",
+        "## Active: Public-Alpha Channel Closeout (v",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+}
+
 fn sync_roadmap(content: &str, surface: &ReleaseSurface) -> Result<String> {
+    // These were present-tense assertions in the superseded roadmap (#18242).
+    // Keep its release hold in the linked, dated plan, outside the current call.
+    let prose = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    for stale in [
+        "release-lineage work explicitly parked",
+        "Release work is intentionally held.",
+        "no release cut is planned from this roadmap phase",
+    ] {
+        if prose.contains(stale) {
+            bail!("ROADMAP.md: obsolete release hold: {stale}; reconcile with status/release.md");
+        }
+    }
+
     let mut workspace_version_seen = false;
     let mut current_release_seen = false;
     let mut published_surface_seen = false;
@@ -342,10 +394,7 @@ fn sync_roadmap(content: &str, surface: &ReleaseSurface) -> Result<String> {
         .lines()
         .enumerate()
         .filter_map(|(index, line)| {
-            let is_release_heading = line.starts_with("## Active: Public-Alpha Release Prep (v")
-                || line.starts_with("## Active: Public-Beta Release (v")
-                || line.starts_with("## Active: Public-Beta Release Preparation (v")
-                || line.starts_with("## Active: Public-Alpha Channel Closeout (v");
+            let is_release_heading = is_distribution_heading(line);
             is_release_heading.then_some(index)
         })
         .collect();
@@ -363,10 +412,7 @@ fn sync_roadmap(content: &str, surface: &ReleaseSurface) -> Result<String> {
     let mut lines: Vec<String> = Vec::new();
     for (line_index, line) in content.lines().enumerate() {
         if line.starts_with("## ") {
-            let is_release_heading = line.starts_with("## Active: Public-Alpha Release Prep (v")
-                || line.starts_with("## Active: Public-Beta Release (v")
-                || line.starts_with("## Active: Public-Beta Release Preparation (v")
-                || line.starts_with("## Active: Public-Alpha Channel Closeout (v");
+            let is_release_heading = is_distribution_heading(line);
             in_active_release = (is_release_heading
                 && Some(line_index) == active_heading_index
                 && !active_section_seen)
@@ -412,14 +458,11 @@ fn sync_roadmap(content: &str, surface: &ReleaseSurface) -> Result<String> {
         } else if in_active_release
             && !active_section_seen
             && Some(line_index) == active_heading_index
-            && (line.starts_with("## Active: Public-Alpha Release Prep (v")
-                || line.starts_with("## Active: Public-Beta Release (v")
-                || line.starts_with("## Active: Public-Beta Release Preparation (v")
-                || line.starts_with("## Active: Public-Alpha Channel Closeout (v"))
+            && is_distribution_heading(line)
         {
             lines.push(format!(
-                "## Active: Public-Beta Release{} (v{})",
-                if surface.shipped_date.is_some() { "" } else { " Preparation" },
+                "## Public-beta distribution{} (v{})",
+                if surface.shipped_date.is_some() { "" } else { " preparation" },
                 surface.version
             ));
             active_section_seen = true;
@@ -588,6 +631,7 @@ fn sync_status_index(content: &str, surface: &ReleaseSurface) -> Result<String> 
         .or_else(|| {
             let active_now_index = status_lines.iter().position(|line| {
                 line.starts_with(&format!("**Now (active milestone: v{}", surface.version))
+                    || line.starts_with(&format!("**Distribution (v{}", surface.version))
             });
             active_now_index.and_then(|now_index| {
                 next_heading_indices.iter().copied().find(|next_index| *next_index > now_index)
@@ -621,13 +665,15 @@ fn sync_status_index(content: &str, surface: &ReleaseSurface) -> Result<String> 
                 surface.next_version, surface.published_crate_count
             ));
             release_posture_seen = true;
-        } else if line.starts_with("**Now (active milestone: v") {
+        } else if line.starts_with("**Now (active milestone: v")
+            || line.starts_with("**Distribution (v")
+        {
             let milestone = if surface.shipped_date.is_some() {
                 "shipped public beta"
             } else {
                 "release preparation"
             };
-            lines.push(format!("**Now (active milestone: v{} {milestone})**", surface.version));
+            lines.push(format!("**Distribution (v{} {milestone})**", surface.version));
             now_section_seen = true;
         } else if (line.starts_with("- Run the `v")
             && line.contains(" release-prep checks before dispatching release orchestration"))
@@ -786,7 +832,7 @@ mod tests {
         let expected = "| **Workspace version line** | `v0.17.0` | [`Cargo.toml`](../../Cargo.toml) |\n\
 | **Current release train** | `v0.17.0` latest public beta (2026-06-28); prior `v0.16.0` (2026-06-06) | [CHANGELOG.md](../../CHANGELOG.md) |\n\
 | **Published crate surface** | 32 crates | [`[workspace.metadata.publish.allow]`](../../Cargo.toml) |\n\
-| **Active milestone** | `v0.17.0` shipped public beta; `v0.18.0` next public-beta train | [status/index.md](status/index.md) |\n";
+| **Active milestone** | See the dated release objective and freeze decision | [release status](status/release.md) |\n";
 
         let first = sync_current_status(input, &release_surface())?;
         if first != expected {
@@ -850,7 +896,7 @@ Publication discipline: `v0.18.0` uses a normal SemVer package version for relea
 "#;
 
         let first = sync_roadmap(input, &preparation_release_surface())?;
-        assert!(first.contains("## Active: Public-Beta Release Preparation (v0.18.0)"));
+        assert!(first.contains("## Public-beta distribution preparation (v0.18.0)"));
         assert!(first.contains("### Now (v0.18.0 release preparation)"));
         assert!(first.contains("v0.18.0` is in release preparation"));
         assert_eq!(sync_roadmap(&first, &preparation_release_surface())?, first);
@@ -893,6 +939,48 @@ channels remain independently versioned and must be verified before editor use.\
         if synced.contains("| Published crate surface |") {
             bail!("README sync must not reinsert the removed crate-count row");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn current_roadmap_rejects_the_old_hold_alongside_the_rc_objective() -> Result<()> {
+        let current = include_str!("../../../docs/project/ROADMAP.md");
+        sync_roadmap(current, &release_surface())?;
+        for hold in [
+            "while keeping\nrelease-lineage work explicitly parked.",
+            "Release work is intentionally held. A future release candidate may be selected",
+            "Current state: **no release cut is planned from this roadmap phase.**",
+        ] {
+            let error = sync_roadmap(&format!("{current}\n{hold}\n"), &release_surface())
+                .expect_err("the superseded present-tense hold must be rejected");
+            assert!(error.to_string().contains("obsolete release hold"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn objective_source_requires_a_date_and_numbered_controller() -> Result<()> {
+        let status = "**Release objective** (2026-12-01): first RC under [#13768](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768).";
+        assert_eq!(reviewed_release_objective(status)?, status);
+        for (from, to) in [
+            ("2026-12-01", "2026-02-30"),
+            ("issues/13768", "issues/"),
+            ("issues/13768", "issues/5888"),
+        ] {
+            assert!(reviewed_release_objective(&status.replace(from, to)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn release_objective_projects_the_reviewed_line_and_requires_a_unique_anchor() -> Result<()> {
+        let source = "**Release objective** (2026-12-01): first public-beta RC";
+        let stale = "**Release objective** (2026-12-01): v0.18 shipped";
+        let current = project_release_objective(stale, source)?;
+        assert_eq!(current, source);
+        assert_eq!(project_release_objective(&current, source)?, current);
+        assert!(project_release_objective("no objective", source).is_err());
+        assert!(project_release_objective(&format!("{source}\n{stale}"), source).is_err());
         Ok(())
     }
 
@@ -993,7 +1081,7 @@ Narrative remains human-owned.\n";
 - Keep the top-level README and status docs aligned with the 31-crate published surface\n\
 **Next (post v0.16.0 release preparation)**\n";
         let expected = "- **Release posture**: `v0.17.0` is the current workspace version and shipped public-beta release (2026-06-28); `v0.18.0` is the next public-beta train, not a maturity promotion or version bump in this tree. The published crate surface is 32 crates. See [release.md](release.md) for channel receipts.\n\
-**Now (active milestone: v0.17.0 shipped public beta)**\n\
+**Distribution (v0.17.0 shipped public beta)**\n\
 - Verify the existing `v0.17.0` release receipt and close the remaining channel receipts; do not dispatch release orchestration for an already-shipped train\n\
 - Keep the top-level README, status docs, and release runbooks aligned with the actual `perllsp` asset line, the `perl-lsp-rs` extension package, and the 32-crate published surface\n\
 **Next (v0.18.0 public-beta train)**\n";
@@ -1012,7 +1100,7 @@ Narrative remains human-owned.\n";
     #[test]
     fn sync_status_index_preserves_preparation_milestone() -> Result<()> {
         let input = "- **Release posture**: `v0.17.0` shipped public beta\n\
-**Now (active milestone: v0.17.0 shipped public beta)**\n\
+**Distribution (v0.17.0 shipped public beta)**\n\
 - Run the `v0.17.0` release-prep checks before dispatching release orchestration\n\
 - Keep the top-level README and status docs aligned with the 31-crate published surface\n\
 **Next (post v0.17.0 release preparation)**\n";
@@ -1023,7 +1111,7 @@ Narrative remains human-owned.\n";
                 "`v0.18.0` is the current workspace version and release-preparation train"
             )
         );
-        assert!(first.contains("**Now (active milestone: v0.18.0 release preparation)**"));
+        assert!(first.contains("**Distribution (v0.18.0 release preparation)**"));
         assert!(!first.contains("v0.18.0 shipped public beta"));
         assert_eq!(sync_status_index(&first, &preparation_release_surface())?, first);
         Ok(())
@@ -1078,7 +1166,7 @@ Publication discipline: `v0.14.0` uses a normal SemVer package version for relea
 - Current release train: `v0.17.0` shipped public beta; channel receipts remain independently verified\n\
 - Published crate surface target: 32 crates from `[workspace.metadata.publish.allow]`\n\
 Publication discipline: `v0.17.0` uses a normal SemVer package version while the human-facing product posture remains public beta, not stable/GA. See [RELEASE_HISTORY.md](../../RELEASE_HISTORY.md) for independently verified channel receipts.\n\
-## Active: Public-Beta Release (v0.17.0)\n\
+## Public-beta distribution (v0.17.0)\n\
 ### Now (v0.17.0 shipped public beta)\n\
 - `v0.17.0` is shipped public beta; keep each distribution channel pending until its receipt is verified\n\
 ### Next (post v0.17.0)\n";
@@ -1154,7 +1242,7 @@ Publication discipline: `v0.17.0` uses a normal SemVer package version while the
             "v0.13.0` is in release preparation; run the release-prep checks before dispatching the train"
         ));
         assert!(synced.contains("### Next (post v0.13.0)"));
-        assert!(synced.contains("## Active: Public-Beta Release (v0.17.0)"));
+        assert!(synced.contains("## Public-beta distribution (v0.17.0)"));
         Ok(())
     }
 }

@@ -42,6 +42,8 @@ Perl has decades of real production code, but editor tooling still struggles wit
 
 ## Status at a glance
 
+**Release objective** (2026-12-01): work toward the first publicly verified v0.18 public-beta RC under [#13768](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768). Stable publication requires separate authorization.
+
 The README is a front door, not the metric source of truth. Current release posture, corpus counts, LSP coverage, workspace receipts, and native-tooling readiness live in the status docs so the numbers can be regenerated and reviewed in one place.
 
 | Area | Source |

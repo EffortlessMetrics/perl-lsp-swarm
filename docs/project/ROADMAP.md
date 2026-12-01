@@ -1,6 +1,6 @@
 # perl-lsp Roadmap
 
-> Canonical planning document.
+> Project planning guide. Release execution follows the live controllers linked below.
 > Evidence and computed metrics belong in [CURRENT_STATUS.md](CURRENT_STATUS.md).
 > Current workspace version is taken from [../../Cargo.toml](../../Cargo.toml);
 > published release state must be verified against GitHub Releases;
@@ -9,19 +9,14 @@
 > and `plans/2026-06-convergence-to-release.md`) are `historical` per
 > `docs/agents/authority_status.toml`; do not treat them as active plans.
 
-## Current Focus (2026-08-10): Multi-Lane Trust Hardening
+## Current release work
 
-The repository is in an active swarm execution phase. The current objective is
-to improve parser, semantic, LSP, DAP, editor-trust, reliability, and
-documentation surfaces through small, evidence-backed changes while keeping
-release-lineage work explicitly parked.
+**Release objective** (2026-12-01): work toward the first publicly verified v0.18 public-beta RC under [#13768](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768). Stable publication requires separate authorization.
 
-This section is intentionally a routing summary, not a second status ledger.
-The active lanes, their boundaries, and their exit conditions are defined below.
-Current release and channel truth belongs in
-[status/release.md](status/release.md) and
-[RELEASE_HISTORY.md](../../RELEASE_HISTORY.md); current capability truth belongs
-in [features.toml](../../features.toml).
+The [release status](status/release.md) records the freeze decision and published
+GitHub release separately. The August 10 trust-hardening plan parked release work
+for its own lanes. Its scope and exit criteria are preserved in the
+[August roadmap](https://github.com/EffortlessMetrics/perl-lsp-swarm/blob/4266974e02d25d18ca2af6dbb451db1b2807043c/docs/project/ROADMAP.md).
 
 ## Release Surface
 
@@ -58,51 +53,12 @@ This cleanup is documentation/control-plane work until a packet explicitly
 changes runtime behavior. Keep PRs packet-sized and cite the policy/spec in PR
 bodies so parallel agents do not reintroduce legacy wording into native surfaces.
 
-## Current Framing
+## Trust-hardening lanes (August 10, 2026 snapshot)
 
-## Active Swarm Roadmap: Multi-Lane Trust Hardening
+The following lane assignments describe the [August plan](https://github.com/EffortlessMetrics/perl-lsp-swarm/blob/4266974e02d25d18ca2af6dbb451db1b2807043c/docs/project/ROADMAP.md).
+For current RC assignments and the disposition of landed work, see [#13768](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768) and [#16399](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/16399).
 
-This is not a release plan.
-
-`perl-lsp-swarm` is currently in a multi-lane execution phase. The goal is to
-review, improve, merge, and stabilize trustworthy work across parallel lanes
-without cutting a release, changing public release posture, or moving routine
-development back to the release-lineage repository.
-
-Release work is intentionally held. A future release candidate may be selected
-after the lanes below produce enough stable, evidence-backed behavior, but no
-current lane should treat release, packaging, publishing, marketplace upload,
-Homebrew update, signing, or announcement work as in scope unless explicitly
-assigned.
-
-### Release Hold
-
-Current state: **no release cut is planned from this roadmap phase.**
-
-During this phase, agents must not:
-
-- bump workspace/package/extension versions for release purposes;
-- prepare release notes as if a release is imminent;
-- publish crates, containers, extensions, Homebrew formulae, or GitHub releases;
-- change signing, release, marketplace, or package-lineage automation;
-- claim release readiness from merged swarm PRs alone;
-- move routine development back to `perl-lsp`.
-
-Allowed release-adjacent work:
-
-- documenting what would be needed for a future release candidate;
-- preserving changelog fragments as unreleased notes;
-- keeping install docs accurate if they are already wrong;
-- recording release blockers discovered during normal work;
-- curated lineage-sync planning only when explicitly assigned.
-
-Done when:
-
-- roadmap readers can distinguish active swarm execution from release work;
-- release-lineage work remains parked unless explicitly assigned;
-- merged swarm PRs improve future release confidence without implying a release.
-
-### Active Lanes
+### Lanes in that plan
 
 | Lane | Purpose | Allowed work | Not allowed |
 | --- | --- | --- | --- |
@@ -153,17 +109,14 @@ and release notes. It is not the current planning surface. Use
 [RELEASE_HISTORY.md](../../RELEASE_HISTORY.md) for the append-only shipped
 ledger and the [release notes](../releases/) for version-specific detail.
 
-The current roadmap does not repeat prepared scopes from old release trains:
-those scopes are easy to misread as active work after later releases ship.
-Open future release work is recorded in the release-lineage parking lot below
-and in explicitly assigned issues.
+The release-lineage parking lot below records earlier planning. Current RC work is tracked in the [release status](status/release.md).
 
-## Active: Public-Beta Release (v0.17.0)
+## Public-beta distribution (v0.17.0)
 
 - GitHub Release assets for `v0.17.0` are verified; crates.io, Docker, VS Code Marketplace, Open VSX, and Homebrew remain pending/not proven until their receipts are verified
 - The owned Homebrew path is `brew install effortlessmetrics/tap/perllsp`
 - Public install language must say public beta and avoid stable/GA claims
-- Follow-on quality cleanup resumes after the remaining release-channel receipts are closed or explicitly deferred
+- Track outstanding channel receipts in [release history](../../RELEASE_HISTORY.md).
 
 ### Release Exit Criteria
 
@@ -177,7 +130,9 @@ The release train is complete only when each criterion has an evidence link in t
 | Local gate | The canonical merge receipt is fresh for the branch being released or the post-release closeout branch | [protocols/verification.md](protocols/verification.md) |
 | Public wording | User-facing docs call the release public beta and avoid stable/GA promises | [docs/releases/v0.17.0.md](../releases/v0.17.0.md), [CURRENT_STATUS.md](CURRENT_STATUS.md) |
 
-### Tracks
+## Trust-hardening tracks (August 10, 2026 snapshot)
+
+The goals, lane capacities and hold checklist below describe the August plan.
 
 ### Track A — Queue Stabilization
 
@@ -302,7 +257,7 @@ Exit criteria:
 - fact classes remain unpromoted until the trust lane promotes them;
 - parser confidence improves without inventing release claims.
 
-### Track G — Release-Lineage Parking Lot
+### Track G — Release-Lineage Parking Lot (August snapshot)
 
 Goal: record future release/sync requirements without doing release work now.
 
@@ -343,7 +298,7 @@ Exit criteria:
 Exceeding a cap is not forbidden, but PRs should explain why the extra
 parallelism is safe.
 
-### Release-Hold Checklist for Active PRs
+### Historical release-hold checklist
 
 Every active PR should answer:
 
@@ -371,9 +326,9 @@ The following are explicitly not progress in this phase:
 - broad CI rewrites;
 - release notes that imply shipped support before a release candidate is chosen.
 
-## Future Release Candidate Selection Criteria
+## Historical candidate-selection criteria (August 10, 2026)
 
-This section is parking-lot guidance only. It does not authorize a release.
+The August plan proposed these criteria. The current gates are recorded in [#13768](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768).
 
 A future release candidate can be considered only after:
 
@@ -402,6 +357,8 @@ dedicated release-lineage plan.
 | Release-lineage | Park future sync requirements | Blocker notes, future candidate criteria | Any release cut or publish work |
 
 ## Now / Next / Later
+
+The sequencing below comes from the v0.17 closeout plans. Consult [release status](status/release.md) for the current RC gates.
 
 ### Now (v0.17.0 shipped public beta)
 
@@ -458,7 +415,7 @@ dedicated release-lineage plan.
 - **Security and supply chain:** tighten subprocess environment seams, publish/install verification, SBOM/signature posture, and dependency freshness policy.
 - **Distribution maturity:** make Homebrew, Docker, crates.io, VS Code Marketplace, Open VSX, and GitHub Releases behave like one coherent public-beta install story.
 
-## Milestone Ladder
+## Historical milestone ladder
 
 ### v0.11.0
 
@@ -542,9 +499,9 @@ For live capability posture, run `just status-check` or read [CURRENT_STATUS.md]
 | Evidence-backed metrics | [CURRENT_STATUS.md](CURRENT_STATUS.md) |
 | Top-level summary docs | [../../ROADMAP.md](../../ROADMAP.md), [../../NOW_NEXT_LATER.md](../../NOW_NEXT_LATER.md) |
 
-## Current Arc (2026-06)
+## Historical convergence plan (June 2026)
 
-The active execution arc is the convergence-to-release program, documented in
+The June plan described the convergence-to-release program in
 [docs/project/plans/2026-06-convergence-to-release.md](plans/2026-06-convergence-to-release.md).
 
 The umbrella issue is [#1209](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/1209),
@@ -552,4 +509,4 @@ which defines the four-milestone ladder (M1 trust floor → M2 daily repair loop
 M3 semantic help → M4 release confidence) and the eight post-convergence product
 lanes in order.
 
-<!-- Last Updated: 2026-06-07 -->
+<!-- June convergence plan last updated: 2026-06-07 -->
