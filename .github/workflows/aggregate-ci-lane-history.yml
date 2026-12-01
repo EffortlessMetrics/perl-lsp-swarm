@@ -247,6 +247,12 @@ jobs:
           history = json.loads(
               Path(".ci/metrics/ci-lane-history.json").read_text(encoding="utf-8")
           )
+          if not isinstance(history, dict):
+              raise SystemExit("lane-history summary requires a JSON object")
+          version = history.get("schema_version")
+          # This summary reads v1 fields. JSON true and 1.0 also compare equal to 1.
+          if type(version) is not int or version != 1:
+              raise SystemExit("unsupported lane-history schema_version: expected integer 1")
           validation = history.get("validation", {})
           rejected = validation.get("rejected", {})
           summary = Path(os.environ["GITHUB_STEP_SUMMARY"])

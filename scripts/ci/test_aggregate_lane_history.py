@@ -8,8 +8,10 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -148,6 +150,52 @@ class AggregateLaneHistoryTests(unittest.TestCase):
                 with self.subTest(path=path.name):
                     with self.assertRaises(ValueError):
                         aggregate_lane_history.static_floors(path)
+
+    def test_workflow_summary_reads_only_v1_envelopes(self) -> None:
+        # Execute the workflow's Python body, keeping this suite stdlib-only.
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        step = workflow.split("      - name: Summarize accepted and rejected evidence\n", 1)[1]
+        step = step.split("\n      - name:", 1)[0]
+        body = step.split("python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0]
+        program = textwrap.dedent(body)
+        history_path = Path(".ci/metrics/ci-lane-history.json")
+        current = json.loads((WORKFLOW_PATH.parents[2] / history_path).read_text(encoding="utf-8"))
+        current["validation"]["rejected"] = {"unknown_lane": 3, "bad_receipt": 2}
+
+        cases = (
+            (json.dumps(current), None),
+            (None, "FileNotFoundError"),
+            ("{", "JSONDecodeError"),
+            ("[]", "JSON object"),
+            ("{}", "schema_version"),
+            ('{"schema_version": 2, "validation_v2": {}}', "schema_version"),
+            ('{"schema_version": null}', "schema_version"),
+            ('{"schema_version": "1"}', "schema_version"),
+            ('{"schema_version": true}', "schema_version"),
+            ('{"schema_version": 1.0}', "schema_version"),
+        )
+        for payload, error in cases:
+            with self.subTest(payload=payload if error else "v1"), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / history_path
+                path.parent.mkdir(parents=True)
+                if payload is not None:
+                    path.write_text(payload, encoding="utf-8")
+                summary = Path(tmp) / "summary.md"
+                result = subprocess.run(
+                    [sys.executable, "-c", program],
+                    cwd=tmp, env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary)},
+                    capture_output=True, text=True, timeout=10,
+                )
+                if error is not None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                    self.assertFalse(summary.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = summary.read_text(encoding="utf-8")
+                    self.assertIn(f"- Source runs: {current['validation']['source_run_count']}\n", report)
+                    self.assertIn("- Samples/files rejected: 5\n", report)
+                    self.assertIn("| `bad_receipt` | 2 |\n| `unknown_lane` | 3 |", report)
 
     def test_trusted_marker_schema_version_envelope(self) -> None:
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
