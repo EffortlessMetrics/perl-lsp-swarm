@@ -27,7 +27,7 @@ class Preparation(unittest.TestCase):
         self.temp = Path(tmp.name)
         self.repo = self.temp / "workspace"
         self.repo.mkdir()
-        self.receipt = self.temp / "receipt.json"
+        self.receipt = self.temp / "crate-archives.json"
         self.env = {**os.environ, "CARGO_NET_OFFLINE": "true"}
         for name in ["justfile", "scripts/crate_archives.py", ".github/workflows/publish-crates.yml",
                      "scripts/ci/check_publish_package_contents.py", "scripts/tests/test-publish-topo.py", "scripts/bash_binary.py",
@@ -124,6 +124,7 @@ class Preparation(unittest.TestCase):
     def test_real_just_preparation_and_unpatched_publisher_subject(self):
         self.call("just", "publish-dry-run")
         receipt = self.repo / "target/receipts/crate-archives.json"
+        shutil.copyfile(receipt, self.receipt)
         self.assertEqual([row["status"] for row in json.loads(receipt.read_bytes())["crates"]], ["pass", "pass"])
         # Exercise Cargo's single-package upload inputs without any network.
         # The local registry contains precisely the sibling bytes Cargo rehearsed.
@@ -139,8 +140,14 @@ class Preparation(unittest.TestCase):
         for name in ("lib", "tool"):
             manifest = name + "/Cargo.toml"
             self.call(sys.executable, "scripts/crate_archives.py", "strip", manifest)
-            self.call(sys.executable, "scripts/crate_archives.py", "verify-publish-input", name,
-                      "1.0.0", "--receipt", receipt)
+            # Execute the workflow's literal transformed listing and verification
+            # commands together. An unlocked listing rewrites the tracked lock.
+            job = yaml.safe_load((self.repo / ".github/workflows/publish-crates.yml").read_text())["jobs"]["publish"]
+            body = next(step["run"] for step in job["steps"] if step["name"] == "Publish all crates")
+            prelude = body[body.index('cp Cargo.lock "$attempt_lock"'):body.index('  assert_only_manifest_dirty "$MANIFEST_REL"')]
+            self.env.update(CRATE=name, VERSION="1.0.0", MANIFEST_PATH=str(self.repo / manifest),
+                            RUNNER_TEMP=str(self.temp), attempt_lock=str(self.temp / "Cargo.lock"))
+            self.call("bash", "-eu", "-c", prelude)
             if name == "lib":
                 source = self.repo / "lib/src/lib.rs"
                 clean = source.read_bytes()
@@ -223,6 +230,7 @@ class PublisherWiring(unittest.TestCase):
         (publish,) = [s for s in steps if "secrets.CARGO_REGISTRY_TOKEN" in str(s)]
         self.assertLess(steps.index(verify), steps.index(publish))
         self.assertEqual(publish["if"], "inputs.dry_run != true")
+        self.assertIn('CARGO_RESOLVER_LOCKFILE_PATH="$attempt_lock" cargo publish -p', publish["run"])
         self.assertLess(publish["run"].index(" verify-publish-input "), publish["run"].index('cargo publish -p "$CRATE"'))
 
 

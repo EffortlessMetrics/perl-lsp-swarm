@@ -323,6 +323,9 @@ jobs:
                   print("{} {}".format(pkg["name"], pkg["manifest_path"]))
           ' > "$MANIFEST_MAP"
 
+          # A stripped manifest can change workspace resolution. Seed a private
+          # lock from the candidate for each listing and each actual upload attempt.
+          attempt_lock="$(mktemp -d)/Cargo.lock"
           FAILED_CRATES=()
           PUBLISHED_COUNT=0
           CRATES_LIST="$(mktemp)"
@@ -388,7 +391,8 @@ jobs:
               # Re-check immediately before every publish attempt. A failed
               # cargo invocation or a future pre-publish step must not create a
               # new packaged file between the first check and a retry.
-              python3 scripts/ci/check_publish_package_contents.py \
+              cp Cargo.lock "$attempt_lock"
+              CARGO_RESOLVER_LOCKFILE_PATH="$attempt_lock" python3 scripts/ci/check_publish_package_contents.py \
                 --crate "$CRATE" --manifest "$MANIFEST_PATH"
               env -u CARGO_REGISTRY_TOKEN python3 scripts/crate_archives.py verify-publish-input "$CRATE" "$VERSION" \
                 --receipt "$RUNNER_TEMP/crate-archives.json"
@@ -396,7 +400,8 @@ jobs:
               printf 'Attempt %s/3: cargo publish -p %s --no-verify --allow-dirty\n' "$attempt" "$CRATE"
               PUBLISH_LOG="$(mktemp)"
               PUBLISH_EXIT=0
-              cargo publish -p "$CRATE" --no-verify --allow-dirty 2>&1 | tee "$PUBLISH_LOG" || PUBLISH_EXIT=${PIPESTATUS[0]}
+              cp Cargo.lock "$attempt_lock"
+              CARGO_RESOLVER_LOCKFILE_PATH="$attempt_lock" cargo publish -p "$CRATE" --no-verify --allow-dirty 2>&1 | tee "$PUBLISH_LOG" || PUBLISH_EXIT=${PIPESTATUS[0]}
 
               ALREADY_EXISTS=false
               if grep -q "crate ${CRATE}@${VERSION} already exists on crates.io index" "$PUBLISH_LOG"; then
