@@ -159,6 +159,26 @@ class ArtifactTests(unittest.TestCase):
         binary.unlink()
         self.assert_refused("exactly")
 
+    def test_same_length_executable_corruption_refuses(self) -> None:
+        self.pack()
+        binary = self.artifact / "xtask"
+        original = binary.read_bytes()
+        changed = original.replace(b"fixture executable ran", b"foreign executable ran", 1)
+        self.assertNotEqual(original, changed)
+        self.assertEqual(len(original), len(changed), "size checks must not detect this corruption")
+        binary.write_bytes(changed)
+        self.assert_refused("digest or size")
+
+    def test_wrong_sha256_with_valid_length_refuses(self) -> None:
+        self.pack()
+        manifest = json.loads((self.artifact / "manifest.json").read_text())
+        digest = manifest["binary_sha256"]
+        changed = ("0" if digest[0] != "0" else "1") + digest[1:]
+        self.assertNotEqual(digest, changed)
+        self.assertRegex(changed, r"\A[0-9a-f]{64}\Z")
+        self.mutate_manifest("binary_sha256", changed)
+        self.assert_refused("digest or size")
+
     def test_malformed_manifest_and_extra_artifact_member_refuse(self) -> None:
         self.pack()
         manifest = self.artifact / "manifest.json"
