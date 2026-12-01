@@ -121,7 +121,9 @@ def candidate(root: Path) -> Path:
         },
     )
     topology = root / "evidence" / TARGET / "release-topology.json"
-    write_json(topology, {"schema": 1, "release": "0.18.0-rc.1"})
+    write_json(topology, {"schema": 1, "release": "0.18.0-rc.1", "published_crates": [
+        {"name": "sample", "version": VERSION, "package_path": "crates/sample", "publish_order": 1}
+    ]})
     identity = {
         "schema_version": "perl_lsp.release_build_identity.v1",
         "repository": "EffortlessMetrics/perl-lsp-swarm",
@@ -183,6 +185,29 @@ def candidate(root: Path) -> Path:
 
 
 class ReleaseTerminalManifestTests(unittest.TestCase):
+    def test_terminal_manifest_seals_crate_receipt_and_rejects_same_version_substitution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = candidate(Path(directory))
+            path = root / "evidence/crate-archives.json"
+            row = dict(name="sample", version=VERSION, package_path="crates/sample", sha256="2"*64,
+                       compressed_bytes=100, limit_bytes=10485760, headroom_bytes=10485660, status="pass")
+            receipt = dict(schema_version=1, producer_exit=0, source_sha=SOURCE, crates=[row],
+                           cargo="cargo 1.100.0", lock_sha256="1"*64)
+            write_json(path, receipt)
+            output, _ = subject.write_outputs(root, SOURCE, TAG)
+            sealed = json.loads(output.read_bytes())
+            self.assertIn({"path": "evidence/crate-archives.json", "sha256": sha256(path)},
+                          sealed["build_evidence"]["subjects"])
+            self.assertIn("evidence/crate-archives.json", sealed["attestation_subject_paths"])
+            subject.check_outputs(root, SOURCE, TAG)
+            row["sha256"] = "3"*64
+            write_json(path, receipt)
+            with self.assertRaisesRegex(subject.ManifestError, "stale"):
+                subject.check_outputs(root, SOURCE, TAG)
+            path.unlink()
+            with self.assertRaisesRegex(subject.ManifestError, "stale"):
+                subject.check_outputs(root, SOURCE, TAG)
+
     def test_subject_extraction_preserves_terminal_and_inventory_bytes(self) -> None:
         def previous_subjects(archives, evidence, release_notes):
             paths = list(archives) + list(evidence)

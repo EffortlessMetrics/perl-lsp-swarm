@@ -13,6 +13,8 @@ import tarfile
 import tempfile
 import unittest
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import crate_archives as guard
@@ -50,6 +52,7 @@ class Preparation(unittest.TestCase):
             out.write('[dependencies]\nlib={path="../lib",version="1.0.0"}\n')
         with (self.repo / "lib/Cargo.toml").open("a") as out:
             out.write('[target.\'cfg(unix)\'.dev-dependencies.tool]\npath="../tool"\nversion="1.0.0"\n')
+        (self.repo / ".gitattributes").write_text("*.rs text eol=lf\n")
         fixture_version = self.call("cargo", "--version").stdout.split()[1]
         (self.repo / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel="{fixture_version}"\n')
         self.call("git", "init", "-q")
@@ -138,21 +141,57 @@ class Preparation(unittest.TestCase):
             self.call(sys.executable, "scripts/crate_archives.py", "strip", manifest)
             self.call(sys.executable, "scripts/crate_archives.py", "verify-publish-input", name,
                       "1.0.0", "--receipt", receipt)
+            if name == "lib":
+                source = self.repo / "lib/src/lib.rs"
+                clean = source.read_bytes()
+                source.write_bytes(clean.replace(b"\n", b"\r\n"))
+                self.assertEqual(self.call("git", "diff", "--quiet", "--", "lib/src/lib.rs").returncode, 0)
+                result = self.call(sys.executable, "scripts/crate_archives.py", "verify-publish-input",
+                                   name, "1.0.0", "--receipt", receipt, check=False)
+                self.assertIn("differs from reviewed archive bytes", result.stderr)
+                source.write_bytes(clean)
             self.assertNotIn("Cargo.lock", self.call("git", "diff", "--name-only").stdout.splitlines())
             self.call("git", "restore", "--", manifest, "Cargo.lock")
 
     def test_partial_sealed_topology_and_requested_override_refuse(self):
-        candidate = self.temp / "candidate"
-        (candidate / "evidence").mkdir(parents=True)
-        (candidate / "dist").mkdir()
-        topology = json.dumps({"published_crates": [
-            {"name":"lib", "version":"1.0.0", "package_path":"lib", "publish_order":1}
-        ]}).encode()
-        (candidate / "evidence/release-topology.json").write_bytes(topology)
-        (candidate / "dist/release-terminal-manifest.json").write_text(json.dumps({
-            "source_sha":self.sha, "release_topology_sha256":hashlib.sha256(topology).hexdigest()}))
-        self.assertIn("differs from the publish inventory", self.run_prep("--candidate", candidate, check=False).stderr)
+        self.run_prep()
+        receipt = json.loads(self.receipt.read_bytes())
+        topology = {"published_crates": [
+            {"name":name, "version":"1.0.0", "package_path":name, "publish_order":order}
+            for order, name in enumerate(("lib", "tool"), 1)
+        ]}
+        guard.check_reviewed_inventory(receipt, topology, self.sha)
+        with self.assertRaisesRegex(ValueError, "differs from release topology"):
+            guard.check_reviewed_inventory(receipt | {"crates": receipt["crates"][:1]}, topology, self.sha)
+        with self.assertRaisesRegex(ValueError, "invalid compressed"):
+            rows = [r | {"limit_bytes":99999999} for r in receipt["crates"]]
+            guard.check_reviewed_inventory(receipt | {"crates":rows}, topology, self.sha)
         self.assertIn("unrecognized arguments", self.run_prep("--limit", "99999999", check=False).stderr)
+
+    def test_filtered_source_bytes_refuse_before_credentials(self):
+        path = self.repo / "tool/src/lib.rs"
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+        self.call("git", "diff", "--quiet", "HEAD")
+        self.assertIn("package input differs from candidate bytes", self.run_prep(check=False).stderr)
+
+    def test_stale_lock_is_refused_without_changing_the_checkout(self):
+        lock = self.repo / "Cargo.lock"
+        lock.write_text("version = 4\n")
+        self.commit()
+        self.assertNotEqual(self.run_prep(check=False).returncode, 0)
+        self.assertEqual(lock.read_text(), "version = 4\n")
+
+    def test_cross_component_dev_edge_selects_canonical_order(self):
+        manifest = self.repo / "tool/Cargo.toml"
+        manifest.write_text(manifest.read_text().split("[dependencies]")[0])
+        self.call("cargo", "generate-lockfile", "--offline")
+        self.commit()
+        p = self.run_prep()
+        packaging = [line.split()[1] for line in p.stderr.splitlines() if line.strip().startswith("Packaging ")]
+        # The first selected product is tool. Cargo may additionally stage it as a
+        # dependency of the second selection, after the dev edge has been stripped.
+        self.assertEqual(packaging[0], "tool")
+        self.assertEqual([r["name"] for r in json.loads(self.receipt.read_bytes())["crates"]], ["tool","lib"])
 
     def test_source_only_oversize_is_in_complete_receipt(self):
         (self.repo / "tool/payload").write_bytes(random.Random(198).randbytes(guard.UPLOAD_LIMIT))
@@ -162,6 +201,29 @@ class Preparation(unittest.TestCase):
         self.assertEqual(first["status"], "pass")
         self.assertEqual(second["status"], "oversized")
         self.assertLess(second["headroom_bytes"], 0)
+
+
+class PublisherWiring(unittest.TestCase):
+    def test_reviewed_digest_and_full_rehearsal_precede_registry_token(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/publish-crates.yml").read_text())
+        compute = workflow["jobs"]["compute-order"]
+        (handoff,) = [s for s in compute["steps"] if s.get("id") == "handoff"]
+        self.assertIn('.build_evidence.subjects[] | select(.path == "evidence/crate-archives.json")', handoff["run"])
+        self.assertIn('test "$actual_manifest_sha256" = "$MANIFEST_SHA256"', handoff["run"])
+        self.assertIn('sha256sum release-candidate/evidence/crate-archives.json', handoff["run"])
+        self.assertEqual(compute["outputs"]["archive_receipt_sha256"], "${{ steps.handoff.outputs.archive_receipt_sha256 }}")
+        job = workflow["jobs"]["publish"]
+        self.assertEqual(job["needs"], "compute-order")
+        steps = job["steps"]
+        (verify,) = [s for s in steps if "scripts/crate_archives.py prepare" in s.get("run", "")]
+        self.assertNotIn("if", verify)
+        self.assertNotIn("continue-on-error", verify)
+        self.assertIn('--reviewed-sha256 "$RECEIPT_SHA256"', verify["run"])
+        self.assertEqual(verify["env"]["RECEIPT_SHA256"], "${{ needs.compute-order.outputs.archive_receipt_sha256 }}")
+        (publish,) = [s for s in steps if "secrets.CARGO_REGISTRY_TOKEN" in str(s)]
+        self.assertLess(steps.index(verify), steps.index(publish))
+        self.assertEqual(publish["if"], "inputs.dry_run != true")
+        self.assertLess(publish["run"].index(" verify-publish-input "), publish["run"].index('cargo publish -p "$CRATE"'))
 
 
 class Boundary(unittest.TestCase):

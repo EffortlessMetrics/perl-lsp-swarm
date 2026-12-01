@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import filecmp
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -78,7 +79,7 @@ def tracked_package_files(root: Path, package_root: Path) -> set[str]:
     return files
 
 
-def check_package(crate: str, manifest: Path, root: Path) -> int:
+def check_package(crate: str, manifest: Path, root: Path, *, candidate_root: Path | None = None) -> int:
     manifest = manifest.resolve()
     try:
         manifest.relative_to(root)
@@ -91,6 +92,7 @@ def check_package(crate: str, manifest: Path, root: Path) -> int:
             "cargo",
             "package",
             "--list",
+            *(["--locked"] if candidate_root is not None else []),
             "--no-verify",
             "--allow-dirty",
             "--manifest-path",
@@ -109,6 +111,18 @@ def check_package(crate: str, manifest: Path, root: Path) -> int:
         for path in unexpected:
             print(f"- {path}", file=sys.stderr)
         return 1
+
+    if candidate_root is not None:
+        # Git clean filters can hide literal byte differences from diff --quiet.
+        # Include the workspace lockfile supplied to Cargo for generated package locks.
+        sources = {package_root / name for name in package_files - GENERATED_PACKAGE_FILES}
+        sources.add(root / "Cargo.lock")
+        for live in sources:
+            if live.name == "Cargo.lock" and not live.exists():
+                continue  # Cargo-generated package lock sourced from the workspace lock above.
+            clean = candidate_root / live.relative_to(root)
+            if not filecmp.cmp(live, clean, shallow=False):
+                raise ValueError(f"package input differs from candidate bytes: {live.relative_to(root)}")
 
     print(f"OK: {crate} package contains no untracked files ({len(package_files)} files)")
     return 0

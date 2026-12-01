@@ -368,6 +368,12 @@ def checksum_candidate_steps(release_text: str) -> list[str]:
         with:
           toolchain: stable
 
+      - name: Prepare selected crates.io archive subjects
+        if: needs.release-metadata.outputs.prerelease == 'false' && inputs.skip_crates != true
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: python3 scripts/crate_archives.py prepare --expected-sha "$SOURCE_SHA" --receipt candidate/evidence/crate-archives.json
+
       - name: Download release archive artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -538,7 +544,7 @@ def derive_subject_projection(release_text: str, root: Path) -> dict[str, Any]:
     """
     expected_identities = {
         "release_subject_projection.py": "30d16c63d6ee4e9778c55bbd31a796749d32035cb089711aca8b813e7163952c",
-        "release_terminal_manifest.py": "88c0b127ffd227e8a2d44c2bc12c83fb5162006a53c31d0486f37ba126c250d5",
+        "release_terminal_manifest.py": "fee83c9eff2bd1c2c43f819064f58088e9e4170e634274e4335c065f2a5a68d4",
     }
     for name, expected_identity in expected_identities.items():
         for directory in (root / "scripts", Path(__file__).resolve().parent):
@@ -599,10 +605,12 @@ def derive_subject_projection(release_text: str, root: Path) -> dict[str, Any]:
 
       - name: Build terminal artifact manifest
         env:
+          CRATES_SELECTED: ${{ needs.release-metadata.outputs.prerelease == 'false' && inputs.skip_crates != true }}
           SOURCE_SHA: ${{ github.sha }}
           TAG: ${{ needs.release-metadata.outputs.tag }}
         run: |
           set -euo pipefail
+          if [ "$CRATES_SELECTED" = true ]; then test -s candidate/evidence/crate-archives.json; fi
           cp release_notes.md candidate/release_notes.md
           python3 scripts/release_terminal_manifest.py \
             --candidate candidate \

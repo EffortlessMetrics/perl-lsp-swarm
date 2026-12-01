@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from crate_archives import check_reviewed_inventory
 from release_archive_members import ArchiveMemberError, selected_member_digest
 from release_subject_projection import terminal_subject_paths
 
@@ -423,6 +424,14 @@ def evidence_rows(
         {"path": path.relative_to(evidence.parent).as_posix(), "sha256": digest(path)}
         for path in sorted([*identities, *receipts, *topologies, *packages])
     ]
+    archive_receipt = evidence / "crate-archives.json"
+    if archive_receipt.exists():
+        try:
+            check_reviewed_inventory(load_object(archive_receipt, "crate archive receipt"),
+                                    load_object(topologies[0], "release topology"), source_sha)
+        except (ValueError, TypeError, KeyError) as error:
+            raise ManifestError(f"invalid crate archive evidence: {error}") from error
+        subjects.append({"path": "evidence/crate-archives.json", "sha256": digest(archive_receipt)})
     return sorted(targets), next(iter(topology_digests)), subjects
 
 

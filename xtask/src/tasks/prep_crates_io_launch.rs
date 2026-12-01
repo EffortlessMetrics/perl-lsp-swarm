@@ -81,7 +81,8 @@ pub fn run(all: bool) -> Result<()> {
     );
 
     let measured = if all {
-        let dir = tempfile::tempdir().context("creating staging directory for measured archives")?;
+        let dir =
+            tempfile::tempdir().context("creating staging directory for measured archives")?;
         prepare_archives(&root, Some(dir.path()))?;
         Some(dir)
     } else {

@@ -2,7 +2,6 @@
 """Prepare and measure the complete crates.io rehearsal, without publishing."""
 
 import argparse
-from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -13,12 +12,10 @@ import sys
 import tarfile
 import tempfile
 import tomllib
-
 from pathlib import Path
 
 from ci.check_publish_package_contents import check_package
-
-from generate_release_topology import cargo_metadata, git_head
+from generate_release_topology import cargo_metadata, derive_crates, git_head
 
 # crates.io src/config/publish_limits.rs and controllers/krate/publish.rs.
 # No reviewed per-crate registry grants for this workspace (#19266).
@@ -79,22 +76,25 @@ def measure(path, name, version, source_sha, package_path, manifest):
     }
 
 
-def checked_topology(candidate, source_sha, subjects):
-    manifest = json.loads((candidate / "dist/release-terminal-manifest.json").read_bytes())
-    if manifest["source_sha"] != source_sha:
-        raise ValueError("terminal manifest is for a different candidate")
-    # The terminal producer verifies identical topology bytes for every platform.
-    paths = sorted((candidate / "evidence").rglob("release-topology.json"))
-    if not paths:
-        raise ValueError("missing release topology")
-    raw = paths[0].read_bytes()
-    if hashlib.sha256(raw).hexdigest() != manifest["release_topology_sha256"]:
-        raise ValueError("release topology does not match the terminal manifest")
-    topology = json.loads(raw)["published_crates"]
-    expected = [(i, r["name"], r["version"], r["package_path"]) for i, r in enumerate(subjects, 1)]
-    reviewed = [(r["publish_order"], r["name"], r["version"], r["package_path"]) for r in topology]
-    if reviewed != expected:
-        raise ValueError("release topology differs from the publish inventory")
+def check_reviewed_inventory(receipt, topology, source_sha):
+    """Bind the receipt to the subjects and order already verified by release topology."""
+    rows = receipt["crates"]
+    if (receipt["source_sha"] != source_sha or type(receipt["producer_exit"]) is not int
+            or receipt["producer_exit"] != 0 or not rows or type(receipt["schema_version"]) is not int
+            or receipt["schema_version"] != 1 or not re.fullmatch("[0-9a-f]{64}", receipt["lock_sha256"])
+            or not receipt["cargo"].startswith("cargo ")):
+        raise ValueError("incomplete or wrong-candidate crate archive receipt")
+    expected = [(r["publish_order"], r["name"], r["version"], r["package_path"])
+                for r in topology["published_crates"]]
+    measured = [(i, r["name"], r["version"], r["package_path"]) for i, r in enumerate(rows, 1)]
+    if measured != expected:
+        raise ValueError("crate archive receipt differs from release topology")
+    for row in rows:
+        size = row["compressed_bytes"]
+        if (row["status"] != "pass" or type(size) is not int or not 0 < size <= UPLOAD_LIMIT
+                or row["limit_bytes"] != UPLOAD_LIMIT or row["headroom_bytes"] != UPLOAD_LIMIT - size
+                or not re.fullmatch("[0-9a-f]{64}", row["sha256"])):
+            raise ValueError(f"invalid compressed archive measurement for {row['name']}")
 
 
 def record_subject(work, target, subject, head, staging):
@@ -110,15 +110,16 @@ def record_subject(work, target, subject, head, staging):
     return row
 
 
-@contextmanager
-def candidate_checkout(root, head):
-    # Cargo can rewrite the workspace lockfile after the dev-dependency edit.
-    # Keep the caller's source, package cache and lockfile outside this run.
-    with tempfile.TemporaryDirectory(prefix="crate-rehearsal-") as directory:
-        work = Path(directory) / "source"
-        subprocess.run(["git", "clone", "--quiet", "--shared", "--no-checkout", str(root), str(work)], check=True)
-        subprocess.run(["git", "checkout", "--quiet", "--detach", head], cwd=work, check=True)
-        yield work, Path(directory) / "out"
+def package(root, target, names):
+    # Cargo may update its lockfile after the manifest-only transformation. Seed its
+    # private lock from the exact candidate and keep the publisher's lock pristine.
+    lock = target / "Cargo.lock"
+    shutil.copyfile(root / "Cargo.lock", lock)
+    command = ["cargo", "package", "--no-verify", "--allow-dirty", "--target-dir",
+               str(target), "--config", f"resolver.lockfile-path={json.dumps(str(lock))}"]
+    for name in names:
+        command.extend(["-p", name])
+    subprocess.run(command, cwd=root, check=True)
 
 
 def prepare(args):
@@ -130,7 +131,7 @@ def prepare(args):
         if not args.receipt.is_file() or args.receipt.is_symlink():
             raise ValueError("receipt output must be a regular file")
         old = json.loads(args.receipt.read_bytes())
-        if old.get("schema_version") != 1 or "crates" not in old or "source_sha" not in old:
+        if not isinstance(old, dict) or old.get("schema_version") != 1 or "crates" not in old or "source_sha" not in old:
             raise ValueError("output already contains a different document")
         args.receipt.unlink()
     head = git_head(root)
@@ -139,7 +140,10 @@ def prepare(args):
     subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], check=True)
     if subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard"]):
         raise ValueError("untracked candidate inputs; commit or isolate the release checkout")
-    with candidate_checkout(root, head) as (work, target):
+    with tempfile.TemporaryDirectory(prefix="crate-rehearsal-") as directory:
+        work = Path(directory) / "source"
+        subprocess.run(["git", "clone", "--quiet", "--shared", "--no-checkout", str(root), str(work)], check=True)
+        subprocess.run(["git", "checkout", "--quiet", "--detach", head], cwd=work, check=True)
         cargo = subprocess.check_output(["cargo", "--version"], cwd=work, text=True).strip()
         pin = tomllib.loads((work / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
         if cargo.split()[1] != pin:
@@ -151,34 +155,46 @@ def prepare(args):
         paths = {p["name"]: Path(p["manifest_path"]) for p in metadata["packages"]
                  if p["id"] in metadata["workspace_members"]}
         subjects = [r | {"package_path": paths[r["name"]].parent.relative_to(work).as_posix()} for r in order]
-        if args.candidate:
-            checked_topology(args.candidate, head, subjects)
         # Cargo stages selected siblings in its own temporary registry, including their
         # real checksums in each downstream lockfile. A patch.path rehearsal changes
         # Cargo.lock inside the archive and cannot establish the publisher's identity.
-        command = ["cargo", "package", "--no-verify", "--allow-dirty", "--target-dir", str(target)]
+        dependencies = {r["name"]: r["internal_dependencies"] for r in derive_crates(metadata, work)}
         for subject in subjects:
             name = subject["name"]
-            # Preserve the publisher's tracked-files check, including ignored extras in
-            # the caller's checkout that would disappear in the private rehearsal.
-            if check_package(name, root / subject["package_path"] / "Cargo.toml", root):
+            if check_package(name, root / subject["package_path"] / "Cargo.toml", root, candidate_root=work):
                 raise ValueError(f"unexpected package contents for {name}")
             strip_dev_dependencies(paths[name])
-            command.extend(["-p", subject["name"]])
-        result = subprocess.run(command, cwd=work)
-        filenames = {f"{r['name']}-{r['version']}.crate" for r in subjects}
-        unexpected = sorted(p.name for p in (target / "package").glob("*.crate") if p.name not in filenames)
-        if unexpected:
-            raise ValueError(f"unexpected archives in fresh package inventory: {unexpected}")
         rows = []
+        # Select one subject per invocation in publish order. Cargo may sort multiple
+        # -p arguments differently after the dev-only ordering edges disappear.
+        # Include only its already-selected siblings to populate Cargo's staging registry.
+        staging_sets = {}
+        measured_siblings = {}
+        producer_exit = 0
         for subject in subjects:
+            name = subject["name"]
+            siblings = {name}
+            for dependency in dependencies[name]:
+                siblings.update(staging_sets[dependency])
+            staging_sets[name] = siblings
             try:
-                row = record_subject(work, target, subject, head, args.archive_dir)
-            except (ValueError, OSError, KeyError, tarfile.TarError) as error:
+                with tempfile.TemporaryDirectory(dir=directory) as output:
+                    package_target = Path(output)
+                    package(work, package_target, sorted(siblings))
+                    for sibling in siblings - {name}:
+                        filename, digest = measured_siblings[sibling]
+                        product = package_target / "package" / filename
+                        with product.open("rb") as data:
+                            if hashlib.file_digest(data, "sha256").hexdigest() != digest:
+                                raise ValueError(f"staged dependency differs from reviewed {sibling}")
+                    row = record_subject(work, package_target, subject, head, args.archive_dir)
+                    measured_siblings[name] = (f"{name}-{subject['version']}.crate", row["sha256"])
+            except (ValueError, OSError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
+                producer_exit = 1
                 row = subject | {"status": "not_proven", "reason": str(error)}
             rows.append(row)
     receipt = {"schema_version": 1, "source_sha": head, "cargo": cargo, "lock_sha256": lock_sha,
-               "producer_exit": result.returncode, "crates": rows}
+               "producer_exit": producer_exit, "crates": rows}
     raw = (json.dumps(receipt, indent=2) + "\n").encode()
     for row in sorted((r for r in rows if "compressed_bytes" in r),
                       key=lambda r: r["compressed_bytes"], reverse=True)[:5]:
@@ -191,7 +207,7 @@ def prepare(args):
         raise ValueError("fresh archive inventory differs from the reviewed candidate receipt")
     args.receipt.parent.mkdir(parents=True, exist_ok=True)
     args.receipt.write_bytes(raw)
-    if result.returncode or any(r["status"] != "pass" for r in rows):
+    if producer_exit or any(r["status"] != "pass" for r in rows):
         raise ValueError(f"archive inventory failed; see {args.receipt}")
 
 
@@ -204,14 +220,17 @@ def verify_publish_input(args):
     (row,) = [r for r in receipt["crates"] if r["name"] == args.name and r["version"] == args.version]
     relative = Path(row["package_path"]) / "Cargo.toml"
     subprocess.run(["git", "diff", "--quiet", "HEAD", "--", ".", ":(exclude)" + relative.as_posix()], check=True)
-    with candidate_checkout(root, head) as (work, target):
-        manifest = work / relative
-        strip_dev_dependencies(manifest)
-        if manifest.read_bytes() != (root / relative).read_bytes():
+    manifest = root / relative
+    original = subprocess.check_output(["git", "show", f"HEAD:{relative.as_posix()}"])
+    with tempfile.TemporaryDirectory(prefix="publish-input-") as directory:
+        target = Path(directory)
+        transformed = target / "Cargo.toml"
+        transformed.write_bytes(original)
+        strip_dev_dependencies(transformed)
+        if transformed.read_bytes() != manifest.read_bytes():
             raise ValueError(f"live publisher transform differs for {args.name}")
-        # Repeat the publisher's unpatched resolution once earlier siblings are available.
-        subprocess.run(["cargo", "package", "-p", args.name, "--no-verify", "--allow-dirty",
-                        "--target-dir", str(target)], cwd=work, check=True)
+        # Measure the literal live source (Git's eol filters can hide a byte change).
+        package(root, target, [args.name])
         archive = target / "package" / f"{args.name}-{args.version}.crate"
         current = measure(archive, args.name, args.version, head, row["package_path"], manifest)
         if current["status"] != "pass" or current != row:
@@ -224,7 +243,6 @@ def main():
     prod = sub.add_parser("prepare")
     prod.add_argument("--expected-sha")
     prod.add_argument("--receipt", type=Path, default=Path("target/receipts/crate-archives.json"))
-    prod.add_argument("--candidate", type=Path, help="verified terminal candidate directory")
     prod.add_argument("--reviewed-sha256", help="digest of the approved archive receipt")
     prod.add_argument("--archive-dir", type=Path, help="stage measured archives for offline install checks")
     strip = sub.add_parser("strip")
@@ -241,8 +259,8 @@ def main():
             strip_dev_dependencies(args.manifest)
         else:
             verify_publish_input(args)
-    except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
-        sys.exit(f"crate archive verification failed (not_proven): {error}")
+    except (OSError, ValueError, RuntimeError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        sys.exit(f"crate archive verification failed: {error}")
 
 
 if __name__ == "__main__":

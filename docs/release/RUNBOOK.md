@@ -110,10 +110,10 @@ admissible. No workspace crate has a documented registry exception.
 [Registry default](https://github.com/rust-lang/crates.io/blob/ec22221e20da77820913cbe9479dbc01a411012c/src/config/publish_limits.rs#L31-L48)
 · [Registry size check](https://github.com/rust-lang/crates.io/blob/ec22221e20da77820913cbe9479dbc01a411012c/src/controllers/krate/publish.rs#L825-L845).
 
-When crates.io is selected, the release eligibility job checks the sealed topology
-and retains the receipt as `crate-archives-<terminal manifest SHA-256>` in the
-exact Release run. The publisher repeats the whole measurement before its registry
-token step and checks the selected unpatched package again before each upload attempt.
+When crates.io is selected, the release candidate checks the receipt against its
+verified topology and seals the digest of `evidence/crate-archives.json` into its
+terminal manifest. The receipt is part of the exact Release run’s attested subjects.
+The publisher repeats the whole measurement before its registry token step and checks the selected unpatched package again before each upload attempt.
 Cargo repackages for upload. Registry checksum observation and occupied-version
 reconciliation remain with [#9099](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/9099).
 The [release controller](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/13768)

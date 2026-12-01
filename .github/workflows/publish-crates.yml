@@ -98,10 +98,8 @@ jobs:
           # source_sha matches. The digest binding above already pins schema
           # and status.
           test "$(jq -r '.tag' release-candidate/dist/release-terminal-manifest.json)" = "v$VERSION"
-          gh run download "$CANDIDATE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            --name "crate-archives-$MANIFEST_SHA256" --dir "$RUNNER_TEMP/reviewed"
-          test -s "$RUNNER_TEMP/reviewed/crate-archives.json"
-          digest="$(sha256sum "$RUNNER_TEMP/reviewed/crate-archives.json" | cut -d' ' -f1)"
+          digest="$(jq -er '[.build_evidence.subjects[] | select(.path == "evidence/crate-archives.json") | .sha256] | select(length == 1) | .[0]' release-candidate/dist/release-terminal-manifest.json)"
+          test "$(sha256sum release-candidate/evidence/crate-archives.json | cut -d' ' -f1)" = "$digest"
           printf 'archive_receipt_sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           echo "Accepted release eligibility handoff for $EXPECTED_SHA from run $CANDIDATE_RUN_ID."
       - name: Checkout
