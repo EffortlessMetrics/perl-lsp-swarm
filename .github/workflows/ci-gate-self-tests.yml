@@ -147,6 +147,12 @@ on:
       - '.ci/policies/required-checks.toml'
       - 'scripts/ci/test_staged_qualification_workflow_cutover.py'
       - 'scripts/ci/test_generated_pr_metadata_dispatch.py'
+      - 'scripts/ci/test_pr_title_admission.py'
+      - 'scripts/ci/test_merge_group_title_workflow.js'
+      - '.github/workflows/pr-title-check.yml'
+      - '.github/workflows/merge-group-title-check.yml'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - 'policy/ci-lane-whitelist.toml'
       - '.github/workflows/em-ci-routed-rust.yml'
       - '.github/workflows/post-merge-status.yml'
       - '.github/workflows/aggregate-ci-lane-history.yml'
@@ -531,6 +537,10 @@ jobs:
           scripts.ci.test_export_rust_small_receipt
           scripts.ci.test_staged_qualification_workflow_cutover
           scripts.ci.test_generated_pr_metadata_dispatch
+          scripts.ci.test_pr_title_admission
+
+      - name: Run native PR and queue title workflow scripts
+        run: node --test scripts/ci/test_merge_group_title_workflow.js
 
       - name: Run ci-gate evaluation oracle tests (#15400/A2)
         run: python3 -m unittest scripts.ci.test_evaluate_ci_gate

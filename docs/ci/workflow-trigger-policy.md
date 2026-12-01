@@ -89,16 +89,22 @@ For each `[[check]]` row with `required = true`, the workflow must:
 ## Exemptions
 
 Not every required context is produced by a workflow the clauses above suit.
-`validate-title` is a metadata-only check that must run on
-`pull_request_target` and never checks out candidate contents. Since #18255 it
-has one producer per event: the `pull_request_target` workflow retains comment
-and label writes, while `merge-group-title-check.yml` holds only read scopes.
-The queue producer matches the full native queue ref, re-reads the named PR's
-current metadata and title, and fails closed on absent, ambiguous, or
-contradictory identity. Cross-event context registration must not duplicate a
-producer on the same event. `ripr` keeps `cancel-in-progress: false` on
-purpose, because a cancelled run becomes a false red on a required context
-(#16087).
+`validate-title` is a small read-only native `pull_request` check. Its title,
+label, draft and head activities refresh the current predicate, with per-PR
+concurrency superseding older observations. The accepted concurrency and label
+exceptions in its governance row apply to this metadata job only; they do not
+permit broad product CI before queue entry. It performs no checkout or feedback
+writes. The separate `merge-group-title-check.yml` remains the G producer.
+Cross-event registration must not duplicate a producer on the same event.
+
+The current singleton G handler still reads the PR named by its queue ref; full
+group membership and terminal metadata freshness remain with #18255/#19326.
+Read-only token scope does not establish protected workflow-source provenance.
+See [PR title admission](pr-title-admission.md) for the retained predicate,
+generated-auth limitation and native installation acceptance.
+
+`ripr` keeps `cancel-in-progress: false` on purpose, because a cancelled run
+becomes a false red on a required context (#16087).
 
 A `[[check]]` row may record such a divergence per clause:
 

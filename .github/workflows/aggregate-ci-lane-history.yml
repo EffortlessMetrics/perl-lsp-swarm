@@ -372,9 +372,9 @@ jobs:
         # to loop prevention: dispatching each workflow on the branch attaches
         # its check runs to the PR head. The validator is dispatched too, so
         # the reader-side payload oracle actually runs on the refresh PR.
-        # Ruleset-required contexts still need PR-event runs at merge time —
-        # one run approval plus a reopen nudge; see #11731 for the open
-        # policy decision.
+        # validate-title is excluded: it requires a genuine PR event through
+        # the publication owner (#18255/#19326). These retained dispatches do
+        # not establish eligible PR-event required-check authority.
         if: steps.create-pr.outputs.pull-request-number != '0'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -394,7 +394,7 @@ jobs:
           # name an immutable subject, so the branch is re-resolved immediately
           # before the ci.yml dispatch and once more after the loop; a move in
           # either window fails the run instead of silently splitting subjects.
-          # The other four workflows declare no required dispatch inputs and
+          # The other retained workflows declare no required dispatch inputs and
           # stay bare. Keep attempting every workflow so one transient
           # failure cannot strand the later checks. The final status remains
           # failing when any lookup or dispatch failed.
@@ -419,7 +419,9 @@ jobs:
           else
             identity_ok=1
           fi
-          for workflow in ci.yml em-ci-routed-rust.yml ripr.yml pr-title-check.yml validate-ci-lane-history.yml gate-enforcement-contract.yml; do
+          # Title validation now requires a genuine pull_request event (#18255).
+          # Manual jobs cannot supply that required PR check.
+          for workflow in ci.yml em-ci-routed-rust.yml ripr.yml validate-ci-lane-history.yml gate-enforcement-contract.yml; do
             if [ "$workflow" = ci.yml ]; then
               if [ "$identity_ok" = 1 ] \
                 && resolve_identity \

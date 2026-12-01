@@ -1,7 +1,10 @@
-"""Exercise the unapplied trigger diff using the native workflow catalog.
+"""Exercise the historical unapplied trigger diff using the native catalog.
 
 This is source rehearsal. Neither patch application nor adapter metadata admits
 product execution or satisfies a native required context.
+The old manual-only generation is not the selected #19326 architecture, which
+keeps genuine PR admission and full actual-G qualification. Retain its refusal,
+source-compatibility and reversal controls without treating them as rollout proof.
 """
 from contextlib import contextmanager
 import copy
@@ -19,7 +22,6 @@ from scripts.ci import test_request_qualification as adapter_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 PATCH = ROOT / '.ci/staged/17903-root-triggers.patch'
-COMBINED_COMPAT_PATCH = ROOT / '.ci/staged/17903-root-triggers-combined.patch'
 ROOTS = ('.github/workflows/ci.yml', '.github/workflows/ripr.yml',
          '.github/workflows/em-ci-routed-rust.yml')
 POLICY = '.ci/policies/required-checks.toml'
@@ -54,7 +56,7 @@ def selected_patch(root):
 
 
 @contextmanager
-def staged_tree():
+def staged_tree(*, patch=PATCH):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         for name in (*[path.relative_to(ROOT).as_posix() for path in
@@ -68,23 +70,16 @@ def staged_tree():
         git(root, 'add', '.')
         git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
             'commit', '-qm', 'source rehearsal')
-        for patch in (PATCH, COMBINED_COMPAT_PATCH):
-            try:
-                git(root, 'apply', '--unidiff-zero', '--check', str(patch))
-            except subprocess.CalledProcessError:
-                continue
-            print(f'source rehearsal patch: {patch.name}')
-            root.joinpath('.staged-rehearsal-patch').write_text(str(patch), encoding='utf-8')
-            git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-                'add', '.staged-rehearsal-patch')
-            git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-                'commit', '-qm', 'record exact staged fixture')
-            git(root, 'apply', '--unidiff-zero', str(patch))
-            yield root
-            return
-        raise RuntimeError(
-            'neither staged patch matches the exact source; refusing fuzzy combined-tree proof'
-        )
+        # One explicit source projection. A mismatch must fail; selecting an
+        # older combined generation would hide source drift and change proof.
+        git(root, 'apply', '--unidiff-zero', '--check', str(patch))
+        print(f'historical source rehearsal patch: {patch.name}')
+        root.joinpath('.staged-rehearsal-patch').write_text(str(patch), encoding='utf-8')
+        git(root, 'add', '.staged-rehearsal-patch')
+        git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+            'commit', '-qm', 'record exact historical fixture')
+        git(root, 'apply', '--unidiff-zero', str(patch))
+        yield root
 
 
 class StagedTriggerCutoverTests(unittest.TestCase):
@@ -117,6 +112,31 @@ class StagedTriggerCutoverTests(unittest.TestCase):
             for path in (*ROOTS, POLICY, *DISPATCH_PATHS):
                 self.assertEqual((root / path).read_bytes(), (ROOT / path).read_bytes(), path)
             self.assertEqual(git(root, 'diff', '--exit-code'), '')
+
+    def test_mismatched_patch_refuses_instead_of_selecting_another_generation(self):
+        original = PATCH.read_text(encoding='utf-8')
+        self.assertIn('-name = "validate-title"', original)
+        with tempfile.TemporaryDirectory() as directory:
+            corrupt = Path(directory) / 'wrong-preimage.patch'
+            corrupt.write_text(original.replace('-name = "validate-title"',
+                '-name = "different-current-producer"', 1), encoding='utf-8')
+            with self.assertRaisesRegex(AssertionError, 'patch does not apply'):
+                with staged_tree(patch=corrupt):
+                    self.fail('a mismatched source projection must not yield a tree')
+
+    def test_historical_projection_preserves_native_pr_source_and_executes_its_tests(self):
+        with staged_tree() as root:
+            path = '.github/workflows/pr-title-check.yml'
+            self.assertEqual((root / path).read_bytes(), (ROOT / path).read_bytes())
+            result = subprocess.run(
+                ['node', '--test', '--test-reporter=tap',
+                 'scripts/ci/test_merge_group_title_workflow.js'],
+                cwd=root, text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            # The historical patch already retired its G scenarios. Current PR
+            # admission cases still execute; no new title predicate is projected.
+            self.assertIn('same-SHA', result.stdout)
+            self.assertIn('# fail 0', result.stdout)
 
     def test_reintroduced_ready_or_synchronize_outside_ci_is_detected(self):
         for path in ROOTS[1:]:

@@ -868,15 +868,15 @@ default_pr = true
 runner = "ubuntu_24_04"
 base_lem = 1
 owner = "ci"
-intent = "Enforce PR title convention with real issue ref."
-failure_mode = "PRs with placeholder issue refs land in master."
-proof_obligation = "Validate title format ends with (#NNNN) where NNNN is a real issue."
+intent = "Apply the installed title-format predicate to exact current PR metadata using read-only native PR checks."
+failure_mode = "Wrong-PR, stale-head or changed title/exemption metadata receives a passing title-format result."
+proof_obligation = "Read the exact event PR/head and re-read current metadata before success; preserve placeholders, warning-only issue lookup, exact Dependabot actor/author and label/release exemptions. This format result does not prove a real-issue merge backstop."
 evidence = ["job output"]
 allowed_triggers = ["pull_request"]
 expensive = false
 duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
+review_after = "2026-12-02"
+expires = "2026-12-31"
 
 [[lane]]
 id = "merge_group_title_check"

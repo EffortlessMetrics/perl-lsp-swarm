@@ -1,35 +1,37 @@
 name: PR Title Check
 
 on:
-  pull_request_target:
-    types: [opened, edited, reopened, synchronize]
-  workflow_dispatch: {}
+  pull_request:
+    types: [opened, edited, reopened, synchronize, labeled, unlabeled, ready_for_review, converted_to_draft]
 
 permissions:
-  pull-requests: write
-  checks: write
+  pull-requests: read
+  issues: read
+
+# Supersede older observations of this PR, including metadata-only edits at H.
+# Native result selection after completion still needs hosted proof (#18255).
+concurrency:
+  group: ${{ github.workflow }}-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   validate-title:
-    # One job, one static producer of the required `validate-title` context.
-    # The job is unconditional so the context is always reachable; the event
-    # split lives inside the script. This metadata-only check must remain
-    # available even when the optional self-hosted nano pool is offline. It
-    # never checks out or executes candidate contents, so a hosted runner
-    # preserves the trust boundary while making the required context live.
+    # One unconditional native PR producer. No checkout, repository script,
+    # comment, label mutation or custom check publisher. The pull_request
+    # workflow itself is PR-sourced; read permissions are not source attestation.
     name: validate-title
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Validate PR title
+        id: title
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
             'use strict';
 
-            // Shared title policy. Defined once here so the PR path and the
-            // queue path cannot drift. Pure: reads a PR-shaped object and
-            // returns a verdict; never mutates GitHub state.
+            // Preserve the installed title predicate. Feedback writes and the
+            // unresolved placeholder merge backstop are separate from this job.
             const RELEASE_STAMP = /^v?\d+\.\d+\.\d+$/;
             const ISSUE_REFERENCE = /\B#(\d+)\b/g;
 
@@ -75,183 +77,89 @@ jobs:
               return { ok: true, kind: 'issue', reason: `issue #${issueNumber}`, issueNumber };
             };
 
-            // ---------------------------------------------------------------
-            // PR and manual-dispatch path.
-            // ---------------------------------------------------------------
-            const actor = context.actor;
-            let pr = context.payload.pull_request;
-            if (!pr) {
-              // workflow_dispatch mode (post-merge-status raises this check on
-              // its generated branch, since GITHUB_TOKEN PRs fire no
-              // pull_request_target events): resolve the open PR from the
-              // dispatched ref instead of the absent payload.
-              const branch = context.ref.replace('refs/heads/', '');
-              const { data: pulls } = await github.rest.pulls.list({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                head: `${context.repo.owner}:${branch}`,
-                state: 'open',
-              });
-              if (pulls.length === 0) {
-                core.info(`No open PR found for ${branch}; nothing to validate.`);
+            const requireValue = (condition, message) => {
+              if (!condition) throw new Error(message);
+            };
+            const sha = (value) => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
+            const positive = (value) => Number.isSafeInteger(value) && value > 0;
+            const text = (value) => typeof value === 'string' && value.length > 0;
+
+            try {
+              requireValue(context.eventName === 'pull_request', 'a genuine pull_request event is required');
+              requireValue(text(context.actor), 'missing event actor');
+              const eventPr = context.payload.pull_request;
+              const repository = context.payload.repository;
+              const fullName = `${context.repo.owner}/${context.repo.repo}`;
+              requireValue(eventPr && positive(eventPr.number) &&
+                context.payload.number === eventPr.number && positive(eventPr.id) && text(eventPr.node_id),
+                'missing or contradictory event PR identity');
+              requireValue(sha(eventPr.head?.sha) && text(eventPr.base?.ref), 'missing event head or base');
+              requireValue(positive(repository?.id) &&
+                repository.full_name === `${context.repo.owner}/${context.repo.repo}`,
+                'missing or contradictory event repository');
+
+              const snapshot = (pr) => {
+                requireValue(pr && pr.number === eventPr.number && pr.id === eventPr.id &&
+                  pr.node_id === eventPr.node_id, 'current PR identity differs from event');
+                requireValue(pr.state === 'open' && pr.merged === false, 'current PR is not open and unmerged');
+                requireValue(sha(pr.head?.sha) && pr.head.sha === eventPr.head.sha,
+                  'current head differs from event');
+                requireValue(pr.base?.repo?.id === repository.id &&
+                  pr.base.repo.full_name === repository.full_name && pr.base.ref === eventPr.base.ref &&
+                  sha(pr.base.sha), 'current base or repository differs from event');
+                requireValue(typeof pr.title === 'string' && text(pr.user?.login) &&
+                  typeof pr.draft === 'boolean' && Array.isArray(pr.labels) &&
+                  pr.labels.every((label) => text(typeof label === 'string' ? label : label?.name)),
+                  'current title, author, draft or label metadata is incomplete');
+                // Only the exemption label affects the predicate. Unrelated label
+                // churn and the advisory needs-issue-link label are not authority.
+                return {
+                  repository: fullName, repository_id: repository.id,
+                  number: pr.number, id: pr.id, node_id: pr.node_id,
+                  head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref,
+                  title: pr.title, author: pr.user.login, draft: pr.draft,
+                  exempt_label: labelsOf(pr).includes('skip-title-check'),
+                };
+              };
+              const readCurrent = async () => {
+                const { data } = await github.rest.pulls.get({
+                  owner: context.repo.owner, repo: context.repo.repo, pull_number: eventPr.number,
+                });
+                return data;
+              };
+              const pr = await readCurrent();
+              const first = snapshot(pr);
+              // The installed PR path exempts either exact actor or exact author.
+              // Keep that distinction from the G producer's author-only policy.
+              const verdict = context.actor === 'dependabot[bot]'
+                ? { ok: true, kind: 'exempt', reason: 'dependabot actor' }
+                : validateTitle(pr);
+              if (verdict.kind === 'issue') {
+                try {
+                  await github.rest.issues.get({
+                    owner: context.repo.owner, repo: context.repo.repo, issue_number: verdict.issueNumber,
+                  });
+                } catch (error) {
+                  // Existing policy treats absent/private references as advisory.
+                  core.warning(`Referenced issue #${verdict.issueNumber} was not found. Please verify the issue number.`);
+                }
+              }
+              const closing = snapshot(await readCurrent());
+              requireValue(JSON.stringify(first) === JSON.stringify(closing),
+                'PR metadata changed during title validation');
+              if (!verdict.ok) {
+                core.setFailed('PR title must reference an issue (e.g. "feat: add thing (#42)").');
                 return;
               }
-              pr = pulls[0];
-            }
-            const title = pr.title;
-
-            if (actor === 'dependabot[bot]') {
-              core.info('Exempt: dependabot PR');
-              return;
-            }
-
-            const verdict = validateTitle(pr);
-            if (verdict.kind === 'exempt') {
-              core.info(`Exempt: ${verdict.reason}`);
-              return;
-            }
-
-            const BOT_MARKER = '<!-- pr-title-check-bot -->';
-            const issueGuidance = [
-              'For Codex or other agent-authored PRs: prefer filing the plan as a GitHub issue first, then reference it in the title (e.g. `(#1234)`).',
-              '',
-              'The issue should preserve the plan context: problem, scope, constraints, files or surfaces, validation, and explicit non-goals.',
-              '',
-              'If you genuinely cannot determine the issue number, use the placeholder `(#0000)` — do NOT guess a real issue number, because a wrong-but-real reference silently pollutes an unrelated issue. `(#0000)` passes this check (non-blocking) but flags the PR with `needs-issue-link`; a real issue must be linked before merge.',
-              '',
-              '`skip-title-check` is reserved for maintainer-owned exceptions.',
-            ].join('\n');
-            const upsertTitleCheckComment = async (commentBody) => {
-              // Deduplicate: find and update existing bot comment instead of posting a new one.
-              const { data: comments } = await github.rest.issues.listComments({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: pr.number,
-              });
-
-              const existing = comments.find(c =>
-                c.user.type === 'Bot' && c.body && c.body.includes(BOT_MARKER)
-              );
-
-              if (existing) {
-                await github.rest.issues.updateComment({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  comment_id: existing.id,
-                  body: commentBody,
-                });
-                core.info('Updated existing bot comment.');
-              } else {
-                await github.rest.issues.createComment({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: pr.number,
-                  body: commentBody,
-                });
-                core.info('Posted new bot comment.');
+              if (verdict.kind === 'placeholder') {
+                core.warning(`Placeholder ${verdict.placeholder} passes title format only; a real issue remains a merge-backstop obligation (#15351). No label or comment was written.`);
               }
-            };
-
-            if (verdict.kind === 'missing-issue') {
-              core.setFailed(
-                `PR title must reference an issue (e.g. "feat: add thing (#42)"). ` +
-                `Codex/agent PRs should file the plan as an issue first. Got: "${title}"`
-              );
-
-              const commentBody = [
-                '## \u26a0\ufe0f PR Title Check Failed',
-                '',
-                BOT_MARKER,
-                '',
-                'This PR\'s title does not include an **issue reference** (`#<number>` outside of version strings).',
-                '',
-                '**Expected format:** `type: description (#1234)`',
-                '',
-                issueGuidance,
-                '',
-                `Current title: \`${title}\``,
-              ].join('\n');
-
-              await upsertTitleCheckComment(commentBody);
-              return;
+              const digest = require('node:crypto').createHash('sha256').update(pr.title).digest('hex');
+              core.setOutput('pr_number', pr.number);
+              core.setOutput('head_sha', pr.head.sha);
+              core.setOutput('title_digest', digest);
+              core.setOutput('title_disposition', verdict.kind);
+              core.info(`PR #${pr.number} title validation passed: ${verdict.reason}.`);
+            } catch (error) {
+              core.setFailed(`PR title validation could not establish current metadata: ${error.message}`);
             }
-
-            // Zero-valued references (#0 / #0000) are the sanctioned placeholder
-            // for "issue number not yet known" (issue #724). They are NON-BLOCKING:
-            // the check passes, but the PR is flagged with `needs-issue-link` and a
-            // real issue must be linked before merge (ops is the backstop). This
-            // removes any incentive to guess a real issue number \u2014 a wrong-but-real
-            // reference silently pollutes an unrelated issue's thread.
-            if (verdict.kind === 'placeholder') {
-              core.info(
-                `Placeholder issue reference "${verdict.placeholder}" accepted (non-blocking). ` +
-                `Flagging needs-issue-link.`
-              );
-              const commentBody = [
-                '## \u2139\ufe0f PR Title \u2014 placeholder issue reference',
-                '',
-                BOT_MARKER,
-                '',
-                `This PR title uses the placeholder issue reference \`${verdict.placeholder}\`. The title check **passes** (non-blocking), but a **real issue must be linked before merge** \u2014 this PR is labeled \`needs-issue-link\`.`,
-                '',
-                'If you know the issue, update the title to reference it, e.g. `(#1234)`. Never guess a real issue number.',
-                '',
-                issueGuidance,
-                '',
-                `Current title: \`${title}\``,
-              ].join('\n');
-
-              await upsertTitleCheckComment(commentBody);
-              try {
-                await github.rest.issues.addLabels({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: pr.number,
-                  labels: ['needs-issue-link'],
-                });
-              } catch (e) {
-                core.warning(`Could not add needs-issue-link label: ${e.message}`);
-              }
-              core.info('PR title passes validation (placeholder reference).');
-              return;
-            }
-
-            // Validate the first real (non-placeholder) issue reference.
-            const issueNumber = verdict.issueNumber;
-            try {
-              await github.rest.issues.get({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: issueNumber,
-              });
-              core.info(`Referenced issue #${issueNumber} exists.`);
-            } catch (e) {
-              core.warning(
-                `Referenced issue #${issueNumber} was not found. Please verify the issue number.`
-              );
-              // Don't fail the check for this — it may be a private/internal reference
-            }
-
-            // Self-clearing needs-issue-link: this check re-runs on `edited` and
-            // `synchronize`, so once a PR's title carries a real (non-placeholder)
-            // issue reference, drop the label instead of leaving it for a manual
-            // clear at merge time. Per #3356: the title was fixed (a real issue
-            // ref added, this check went green) but `needs-issue-link` survived
-            // and blocked an ops merge under the "no needs-* label may merge"
-            // doctrine — the label-writer never reconciled its own label.
-            const labels = labelsOf(pr);
-            if (labels.includes('needs-issue-link')) {
-              try {
-                await github.rest.issues.removeLabel({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: pr.number,
-                  name: 'needs-issue-link',
-                });
-                core.info(`Removed needs-issue-link: title now references real issue #${issueNumber}.`);
-              } catch (e) {
-                core.warning(`Could not remove needs-issue-link label: ${e.message}`);
-              }
-            }
-
-            core.info('PR title passes validation.');

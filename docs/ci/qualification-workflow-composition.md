@@ -1,5 +1,10 @@
 # Staged workflow composition for explicit qualification
 
+**Historical source rehearsal.** The manual-only design below predates the
+current #19326 direction: genuine PR admission and full actual-G qualification.
+Its inactive patch remains a regression fixture, not a current activation plan.
+See [the fixture boundary](../../.ci/staged/README.md).
+
 This branch composes #18066's adapter, #18069's admission/publication source at
 `a2a0ab9a9c2ab16f0672eee3269efd7a09560683`, #18063's source perimeter, and
 the two generated-PR dispatch repairs. It imports the bounded H/S bridge dependency

@@ -352,10 +352,11 @@ fn test_post_merge_workflow_triggers_on_push_to_master() -> Result<(), Box<dyn s
     Ok(())
 }
 
-/// Required contexts raised on a generated PR must be represented as reachable
-/// through the workflow-dispatch route used by the post-merge writer (#11731).
+/// Retained dispatch contexts keep their declared route. Native title admission
+/// requires a genuine PR event; inventing dispatch authority cannot satisfy it.
 #[test]
-fn test_required_checks_record_workflow_dispatch_route() -> Result<(), Box<dyn std::error::Error>> {
+fn test_required_checks_record_their_supported_event_routes()
+-> Result<(), Box<dyn std::error::Error>> {
     let root = project_root();
     let policy_path = root.join(".ci/policies/required-checks.toml");
     let policy_text = fs::read_to_string(policy_path)?;
@@ -373,6 +374,42 @@ fn test_required_checks_record_workflow_dispatch_route() -> Result<(), Box<dyn s
         })
         .collect();
     for required_name in required_names {
+        if required_name == "validate-title" {
+            let pr_rows: Vec<_> = checks
+                .iter()
+                .filter(|check| {
+                    check.get("name").and_then(TomlValue::as_str) == Some(required_name)
+                })
+                .filter(|check| {
+                    check.get("workflow").and_then(TomlValue::as_str)
+                        == Some(".github/workflows/pr-title-check.yml")
+                })
+                .collect();
+            assert_eq!(pr_rows.len(), 1, "native title admission has exactly one PR producer");
+            assert_eq!(pr_rows[0].get("required").and_then(TomlValue::as_bool), Some(true));
+            let events = pr_rows[0]
+                .get("events")
+                .and_then(TomlValue::as_array)
+                .ok_or("native title producer must declare its event")?;
+            assert_eq!(
+                events.iter().filter_map(TomlValue::as_str).collect::<Vec<_>>(),
+                vec!["pull_request"],
+                "title requires a genuine PR event, never workflow_dispatch authority"
+            );
+            assert!(
+                checks
+                    .iter()
+                    .filter(|check| check.get("name").and_then(TomlValue::as_str)
+                        == Some(required_name))
+                    .all(|check| check.get("events").and_then(TomlValue::as_array).is_some_and(
+                        |events| {
+                            events.iter().all(|event| event.as_str() != Some("workflow_dispatch"))
+                        }
+                    )),
+                "no title producer may invent workflow_dispatch authority"
+            );
+            continue;
+        }
         let has_dispatch_route = checks
             .iter()
             .filter(|check| check.get("required").and_then(TomlValue::as_bool) == Some(true))

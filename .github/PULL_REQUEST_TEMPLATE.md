@@ -4,8 +4,10 @@ PR title convention: end with a real issue ref, e.g.
 
 Replace NNNN with the tracking issue number this PR addresses. If you cannot
 determine it, use (#0000). When the title contains only zero-valued references,
-validate-title passes and flags the PR with needs-issue-link. Before merge, replace
-the placeholder in the title with the real issue reference (see #15351).
+validate-title passes the format check and does not write labels or comments.
+Before merge, replace the placeholder in the title with the real issue reference
+(see #15351). The real-issue merge backstop remains unresolved under #18255/#19326;
+a green title-format check does not establish that backstop.
 Never guess an issue number.
 A nonzero reference such as (#9999) takes the ordinary issue lookup path.
 If the lookup fails, validate-title warns and still passes. For a non-exempt

@@ -1,5 +1,10 @@
 # Qualification activation and rollback
 
+**Historical procedure.** The manual-only design below is superseded by the
+current #19326 direction, which retains genuine PR admission and full actual-G
+qualification. Its source rehearsal is retained for compatibility and refusal
+controls; passing it does not establish or authorize the current cutover.
+
 Status: staged source; activation is **NOT_PROVEN**. Neither the root-trigger
 patch nor a publisher permission is enabled. This procedure does not authorize
 settings changes, a check writer, dispatch or cutover. Generated-PR product

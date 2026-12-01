@@ -6,8 +6,8 @@
 //! candidate contents, or mutate PR state.
 //!
 //! The required context has one static producer per event: the PR workflow
-//! preserves its comment/label writes, while the merge-group-only workflow is
-//! read-only and unconditionally reachable. A second producer on the same event
+//! and the merge-group-only workflow are both read-only and unconditionally
+//! reachable. A second producer on the same event
 //! violates `duplicate_emitted_context`; a required-job event guard would violate
 //! `always-or-scoped-noop` reachability.
 
@@ -172,11 +172,13 @@ fn queue_branch_never_mutates_pr_state() -> TestResult {
 }
 
 #[test]
-fn pr_path_keeps_its_write_boundary() -> TestResult {
+fn pr_path_is_read_only() -> TestResult {
     let workflow = pr_workflow()?;
     let perms = workflow.get("permissions").ok_or("workflow permissions")?;
-    assert_eq!(perms.get("pull-requests").and_then(Value::as_str), Some("write"));
-    assert_eq!(perms.get("checks").and_then(Value::as_str), Some("write"));
+    assert_eq!(perms.get("pull-requests").and_then(Value::as_str), Some("read"));
+    assert_eq!(perms.get("issues").and_then(Value::as_str), Some("read"));
+    assert!(perms.get("checks").is_none());
+    assert!(perms.get("contents").is_none());
     Ok(())
 }
 
@@ -201,8 +203,9 @@ fn pr_path_does_not_subscribe_to_merge_group() -> TestResult {
     let workflow = pr_workflow()?;
     let on = workflow.get("on").ok_or("on block")?;
     assert!(on.get("merge_group").is_none(), "merge_group has one dedicated producer");
-    assert!(on.get("pull_request_target").is_some());
-    assert!(on.get("workflow_dispatch").is_some());
+    assert!(on.get("pull_request").is_some());
+    assert!(on.get("pull_request_target").is_none());
+    assert!(on.get("workflow_dispatch").is_none());
     Ok(())
 }
 
