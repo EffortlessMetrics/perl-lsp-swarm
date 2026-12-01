@@ -311,10 +311,16 @@ check rather than no check.
 | Job | GitHub job timeout (minutes) | Runner watchdog (minutes) |
 | --- | ---: | ---: |
 | `pr-smoke` | 75 | 60 |
-| `pr-fast-unblocked` | 75 | 60 |
 | `merge-gate-shards` | 40 | 30 |
 
-Both PR-fast jobs wrap `xtask gates --tier pr-fast` with the runner watchdog.
+The single PR-fast job wraps `xtask gates --tier pr-fast` with the runner watchdog.
+It retains the execution route restored by #19229 under the stable `pr-smoke`
+job name and `pr-fast-receipt-*` artifact contract. The duplicate guarded
+comparison job is retired; its conservative disk-guard implementation and 90 GiB
+footprint-plus-reserve declaration remain unchanged under #18188. The surviving
+job's disk observation remains advisory telemetry, not disk-fit qualification.
+Its existing `pr-fast-unblocked` cache family is retained so consolidating job
+names does not discard the matching warm build artifacts.
 The longer job timeout leaves time for setup and receipt collection.
 Individual shell-backed gates still use their
 `.ci/gate-policy.yaml` `timeout_seconds` values. On Unix runners, xtask delegates those

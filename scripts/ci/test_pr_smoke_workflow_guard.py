@@ -92,7 +92,7 @@ class DocumentedTimeoutTests(unittest.TestCase):
     def test_timeout_classification_matches_installed_jobs(self) -> None:
         doc = (ROOT / "docs/reference/CI_ARCHITECTURE.md").read_text(encoding="utf-8")
         section = doc.split("### Timeout Classification\n", 1)[1].split("\n---", 1)[0]
-        for job in ("pr-smoke", "pr-fast-unblocked", "merge-gate-shards"):
+        for job in ("pr-smoke", "merge-gate-shards"):
             with self.subTest(job=job):
                 body = workflow_job(job)
                 job_minutes, = re.findall(r"^    timeout-minutes: (\d+)$", body, re.M)
@@ -106,6 +106,21 @@ class DocumentedTimeoutTests(unittest.TestCase):
                 outer, inner = map(int, rows[0])
                 self.assertEqual(outer, int(job_minutes), "GitHub job timeout (minutes)")
                 self.assertEqual(inner * 60, int(seconds), "runner watchdog (seconds)")
+
+
+class AdvisoryRunnerTests(unittest.TestCase):
+    def test_one_pr_fast_execution_keeps_the_stable_consumer_contract(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        command = "gates --tier pr-fast --subject target/receipts/ci-subject.json --receipt"
+        self.assertEqual(workflow.count(command), 1, "the advisory tier must execute once")
+        self.assertNotIn("\n  pr-fast-unblocked:\n", workflow)
+        body = workflow_job("pr-smoke")
+        self.assertIn("continue-on-error: true", body)
+        self.assertIn("name: PR Smoke (Fast Feedback, advisory)", body)
+        self.assertIn("shared-key: pr-fast-unblocked", body)
+        self.assertIn("name: pr-fast-receipt-${{ github.sha }}", body)
+        self.assertIn("name: pr-fast-missing-receipt-${{ github.sha }}", body)
+        self.assertIn("name: Upload PR-fast test results to Codecov", body)
 
 
 class WorkflowGuardTests(unittest.TestCase):
@@ -200,6 +215,15 @@ class WorkflowGuardTests(unittest.TestCase):
                 self.env[key] = value
         return result
 
+    def run_guard(self) -> subprocess.CompletedProcess[str]:
+        """The retained guard still refuses an unfitting workload (#18188)."""
+        return subprocess.run(
+            ["python3", self.env["PR_SMOKE_DISK_GUARD"], "preflight",
+             "--workspace-path", ".", "--target-dir", "target",
+             "--baseline-path", self.env["PR_SMOKE_BASELINE_PATH"]],
+            cwd=self.repo, env=self.env, text=True, capture_output=True,
+        )
+
     def assert_candidate_unchanged(self) -> None:
         self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.candidate_sha)
         self.assertEqual(self.git("diff", "--", HELPER).stdout, "")
@@ -217,11 +241,11 @@ class WorkflowGuardTests(unittest.TestCase):
         self.assertEqual(Path(self.env["PR_SMOKE_DISK_GUARD"]).read_text(), CURRENT_HELPER)
         for free in (86 * GIB, 90 * GIB - 1):
             self.env["TEST_FREE_BYTES"] = str(free)
-            refused = self.run_step("Pre-flight disk budget guard")
+            refused = self.run_guard()
             self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
             self.assertIn(f"budget {90 * GIB} bytes", refused.stdout)
         self.env["TEST_FREE_BYTES"] = str(90 * GIB)
-        accepted = self.run_step("Pre-flight disk budget guard")
+        accepted = self.run_guard()
         self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
         self.assertIn(str(90 * GIB), accepted.stdout)
         self.assert_candidate_unchanged()
@@ -230,7 +254,7 @@ class WorkflowGuardTests(unittest.TestCase):
         (self.repo / HELPER).unlink()
         result = self.materialize()
         self.assertEqual(result.returncode, 0, result.stderr)
-        result = self.run_step("Pre-flight disk budget guard")
+        result = self.run_guard()
         self.assertEqual(result.returncode, 0, result.stderr)
         logs = self.repo / "target/receipts/logs"
         (logs / "current.log").write_text("No space left on device\n", encoding="utf-8")
@@ -252,7 +276,7 @@ class WorkflowGuardTests(unittest.TestCase):
         self.git("checkout", "-q", "candidate")
         result = self.materialize()
         self.assertEqual(result.returncode, 0, result.stderr)
-        result = self.run_step("Pre-flight disk budget guard")
+        result = self.run_guard()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(f"budget {91 * GIB} bytes", result.stdout)
 
@@ -298,18 +322,31 @@ class WorkflowGuardTests(unittest.TestCase):
         self.assertIn("PR_SMOKE_WORKFLOW_SHA: ${{ github.workflow_sha }}", metadata)
         self.assertIn(".ci/pr-smoke-footprint-baseline.json", body)
         self.assertIn("PR_SMOKE_BASELINE_PATH", body)
-        _, preflight_body = smoke_step("Pre-flight disk budget guard")
+        preflight_metadata, preflight_body = smoke_step("Observe disk budget (telemetry only)")
         self.assertIn("--baseline-path", preflight_body)
-        preflight_metadata, _ = smoke_step("Pre-flight disk budget guard")
-        self.assertIn("id: pr-smoke-disk-preflight", preflight_metadata)
+        self.assertIn("id: pr-fast-disk-telemetry", preflight_metadata)
+        self.assertIn("continue-on-error: true", preflight_metadata)
         metadata, _ = smoke_step("Classify PR-fast disk exhaustion")
-        self.assertIn("steps.pr-smoke-disk-preflight.outcome == 'success'", metadata)
+        self.assertNotIn("steps.pr-smoke-disk-preflight", metadata)
         self.assertIn("steps.pr-smoke-gate-runner.outcome != 'skipped'", metadata)
         receipt_metadata, _ = smoke_step("Upload PR-fast receipt")
         self.assertIn("hashFiles('target/receipts/receipt.json') != ''", receipt_metadata)
         missing_metadata, _ = smoke_step("Upload PR-fast missing-receipt diagnostics")
         self.assertIn("hashFiles('target/receipts/receipt.json') == ''", missing_metadata)
         self.assertIn("pr-fast-missing-receipt-", missing_metadata)
+
+    def test_advisory_observation_does_not_change_the_retained_guard_verdict(self) -> None:
+        result = self.materialize()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.env["TEST_FREE_BYTES"] = str(86 * GIB)
+        refused = self.run_guard()
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        result = self.run_step("Observe disk budget (telemetry only)")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("::warning::telemetry-only:", result.stdout)
+        self.assertIn("budget 96636764160 bytes", result.stdout)
+        self.assertNotIn("::error::", result.stdout)
+        self.assert_candidate_unchanged()
 
 
 class ReceiptRetentionTests(unittest.TestCase):

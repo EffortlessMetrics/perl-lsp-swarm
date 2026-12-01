@@ -61,14 +61,12 @@ fn preparation_precedes_watchdog_and_has_separate_evidence()
     assert!(route_command.contains("preparation_preserves_runtime_command_and_budget"));
     assert!(route_command.contains("preparation_precedes_watchdog_and_has_separate_evidence"));
     assert_eq!(producer_step["continue-on-error"], Value::Null);
-    // The revival sibling (pr-fast-unblocked, #19045) copies the preparation
-    // and watchdog shape so the tier runs without the fatal disk floor.
-    // Assert both jobs stay in lockstep; a one-sided edit must fail here,
-    // not drift silently.
-    for (job_name, receipt_prefix, missing_prefix) in [
-        ("pr-smoke", "pr-fast-receipt-", "pr-fast-missing-receipt-"),
-        ("pr-fast-unblocked", "pr-fast-unblocked-receipt-", "pr-fast-unblocked-missing-receipt-"),
-    ] {
+    // #19229's restored execution route now has one stable consumer.
+    // A second full advisory tier would repeat the same preparation and tests.
+    assert!(workflow["jobs"]["pr-fast-unblocked"].is_null());
+    let (job_name, receipt_prefix, missing_prefix) =
+        ("pr-smoke", "pr-fast-receipt-", "pr-fast-missing-receipt-");
+    {
         let job = &workflow["jobs"][job_name];
         assert_eq!(job["timeout-minutes"].as_u64(), Some(75));
         let steps = job["steps"].as_sequence().ok_or("missing steps")?;
