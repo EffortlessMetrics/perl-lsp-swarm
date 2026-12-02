@@ -5,19 +5,27 @@ set -euo pipefail
 # executable emitted by this successful admitted build may be used by the lane.
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd -- "$repo_root"
+build_args=(build --locked -p perl-ci-hygiene --bin perl-ci-hygiene --message-format=json)
+proof_dir=$(mktemp -d)
+trap 'rm -rf -- "$proof_dir"' EXIT
+artifact_log="$proof_dir/artifact.jsonl"
 admission_args=()
-if [[ "${1:-}" == --budget-file && $# == 2 && -n "$2" ]]; then
+if [[ $# == 1 && "$1" == --linux-runner ]]; then
+  # Size only this locked Linux classifier. The scope includes the current
+  # checkout, Cargo arguments, effective settings and all output destinations.
+  export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0
+  status=0
+  "$repo_root/scripts/cargo-admitted" --preflight "${build_args[@]}" 2>"$proof_dir/preflight" || status=$?
+  python3 scripts/ci/selection_runner_budget.py "$status" "$proof_dir/preflight" "$proof_dir/budget.json"
+  admission_args=(--budget-file "$proof_dir/budget.json")
+elif [[ "${1:-}" == --budget-file && $# == 2 && -n "$2" ]]; then
   admission_args=(--budget-file "$2")
 elif [[ $# != 0 ]]; then
-  echo 'bootstrap-selection: expected no arguments or --budget-file PATH' >&2
+  echo 'bootstrap-selection: expected no arguments, --linux-runner or --budget-file PATH' >&2
   exit 2
 fi
-artifact_log=$(mktemp)
-trap 'rm -f -- "$artifact_log"' EXIT
-# Guarded expansion: Bash older than 4.4 treats an empty array as unbound
-# under `set -u` (#17624); same idiom as scripts/install.sh.
-"$repo_root/scripts/cargo-admitted" ${admission_args[@]+"${admission_args[@]}"} build --locked \
-  -p perl-ci-hygiene --bin perl-ci-hygiene --message-format=json > "$artifact_log"
+# Older Bash treats empty arrays as unbound under set -u.
+"$repo_root/scripts/cargo-admitted" ${admission_args[@]+"${admission_args[@]}"} "${build_args[@]}" > "$artifact_log"
 python3 - "$repo_root" "$artifact_log" <<'PY'
 import json
 import os

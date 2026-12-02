@@ -2,6 +2,8 @@
 import json
 import os
 from pathlib import Path
+import platform
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -78,6 +80,43 @@ class SelectionBootstrap(unittest.TestCase):
             self.assertNotEqual(self.run_fixture([self.artifact, self.finished]).returncode, 0)
         self.binary.unlink()
         self.assertNotEqual(self.run_fixture([self.artifact, self.finished]).returncode, 0)
+
+    @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64",
+                         "Linux runner-specific admission")
+    def test_linux_runner_binds_budget_and_preserves_admission_failures(self):
+        (self.root / "scripts/ci/selection_runner_budget.py").write_bytes(
+            (ROOT / "scripts/ci/selection_runner_budget.py").read_bytes())
+        scope = {"platform": "linux", "jobs": 2, "worktree": str(self.root)}
+        report = {"verdict": "DENY", "scope": scope,
+                  "observation": {"shortfall_bytes": 1}}
+        self.admitted.write_text("""#!/bin/sh
+if [ "$1" = --preflight ]; then
+    cat preflight >&2
+    exit 75
+fi
+[ "$1" = --budget-file ] || exit 2
+cp "$2" submitted-budget
+cat artifact.json
+exit "${FIXTURE_STATUS:-0}"
+""")
+        preflight = self.root / "preflight"
+        preflight.write_text("cargo-admitted preflight: " + json.dumps(report))
+        result = self.run_fixture([self.artifact, self.finished], args=("--linux-runner",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        budget = json.loads((self.root / "submitted-budget").read_text())
+        self.assertEqual(budget["scope"], scope)
+        self.assertEqual(budget["reserve_bytes"] + budget["expected_growth_bytes"], 12 * 1024**3)
+        refused = self.run_fixture([self.artifact, self.finished], status=75, args=("--linux-runner",))
+        self.assertEqual((refused.returncode, refused.stdout), (75, ""))
+
+        (self.root / "submitted-budget").unlink()
+        report.update(reason="occupied lease", observation=None)
+        preflight.write_text("cargo-admitted preflight: " + json.dumps(report))
+        refused = self.run_fixture([self.artifact, self.finished], args=("--linux-runner",))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stdout, "")
+        self.assertIn("occupied lease", refused.stderr)
+        self.assertFalse((self.root / "submitted-budget").exists())
 
     def test_budget_option_is_forwarded_and_extra_options_refuse(self):
         result = self.run_fixture([self.artifact, self.finished], args=("--budget-file", "scoped budget.json"))
