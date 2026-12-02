@@ -47,16 +47,14 @@ if ($ScoopManifestPath) {
   Update-File -Path $ScoopManifestPath -Transform {
     param($content)
 
-    $content = [regex]::Replace($content, '"version":\s*"[^"]+"', ('"version": "' + $Version + '"'), 1)
-    $content = [regex]::Replace(
-      $content,
-      '"url":\s*"https://github\.com/EffortlessMetrics/perl-lsp/releases/download/v[^"]+/perllsp-[^"]+-x86_64-pc-windows-msvc\.zip"',
-      ('"url": "' + $releaseZipUrl + '"'),
-      1
-    )
-    $content = [regex]::Replace($content, '"hash":\s*"[^"]+"', ('"hash": "' + $ReleaseSha256 + '"'), 1)
+    $manifest = ConvertFrom-Json -AsHashtable -InputObject $content
+    $architecture = $manifest.architecture['64bit']
+    $manifest.version = $Version
+    $architecture.url = $releaseZipUrl
+    $architecture.hash = $ReleaseSha256
+    $architecture['extract_dir'] = "perllsp-$Version-x86_64-pc-windows-msvc"
 
-    return $content
+    return (ConvertTo-Json -InputObject $manifest -Depth 100)
   }
 }
 
