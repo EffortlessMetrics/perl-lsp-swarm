@@ -40,17 +40,35 @@ fn package_name() -> String {
     format!("perllsp-{VERSION}-{TARGET}")
 }
 
-/// Build a throwaway repository root whose release directory holds two real,
-/// strippable executables. The test binary itself is the most convenient real
-/// ELF/Mach-O available on whichever host runs this suite.
-fn staged_root() -> Result<TempDir> {
+/// Seed just the product inputs the case needs. Copying the running xtask
+/// test executable scaled every strip, archive and extraction with its debug
+/// info, and identical inputs hid substitutions between the two products.
+fn staged_root(binaries: &[&str]) -> Result<TempDir> {
     let root = tempfile::tempdir()?;
     let build_dir = root.path().join("target").join(TARGET).join("release");
     fs::create_dir_all(&build_dir)?;
-    let source = std::env::current_exe().context("locating the test executable")?;
-    for binary in BINARIES {
-        fs::copy(&source, build_dir.join(binary))
-            .with_context(|| format!("seeding {binary} from {}", source.display()))?;
+    for &binary in binaries {
+        let source = build_dir.join("fixture.rs");
+        fs::write(&source, format!("fn main() {{ println!(\"{binary}\"); }}\n"))?;
+        let executable = build_dir.join(format!("{binary}{}", std::env::consts::EXE_SUFFIX));
+        let compile = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            // Keep the symbol table for the strip oracle, without pulling in
+            // the standard library's debug info. No Cargo build is needed.
+            .args(["--crate-name", "stage_fixture", "-C", "strip=debuginfo"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .context("compiling the staging fixture")?;
+        ensure!(
+            compile.status.success(),
+            "fixture build failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        if cfg!(windows) {
+            // The macOS-shaped package uses extensionless binary names.
+            fs::rename(executable, build_dir.join(binary))?;
+        }
     }
     for extra in ["README.md", "LICENSE-APACHE", "LICENSE-MIT"] {
         fs::write(root.path().join(extra), format!("{extra} placeholder\n"))?;
@@ -79,11 +97,7 @@ fn sha256(path: &Path) -> Result<String> {
 
 #[test]
 fn staging_packages_stripped_binaries_whose_archive_matches_the_directory() -> Result<()> {
-    let root = staged_root()?;
-    let unstripped =
-        fs::metadata(root.path().join("target").join(TARGET).join("release").join(BINARIES[0]))?
-            .len();
-
+    let root = staged_root(&BINARIES)?;
     let output = stage(root.path(), "baseline")?;
     ensure!(output.status.success(), "staging failed: {}", String::from_utf8_lossy(&output.stderr));
 
@@ -107,18 +121,30 @@ fn staging_packages_stripped_binaries_whose_archive_matches_the_directory() -> R
     for binary in BINARIES {
         let staged = package_dir.join(binary);
         ensure!(staged.is_file(), "`{binary}` was not staged");
+        let archived = extracted.path().join(package_name()).join(binary);
         ensure!(
-            sha256(&staged)? == sha256(&extracted.path().join(package_name()).join(binary))?,
+            sha256(&staged)? == sha256(&archived)?,
             "`{binary}` differs between the staged directory and the archive"
         );
+        let input = root.path().join("target").join(TARGET).join("release").join(binary);
+        ensure!(
+            fs::metadata(&staged)?.len() < fs::metadata(input)?.len(),
+            "`{binary}` was not stripped"
+        );
+
+        // Windows needs its native suffix to launch the extracted PE image.
+        #[cfg(windows)]
+        let archived = {
+            let runnable = archived.with_extension("exe");
+            fs::rename(archived, &runnable)?;
+            runnable
+        };
+        let probe = Command::new(archived).output().context("running the archived fixture")?;
+        ensure!(
+            probe.status.success() && String::from_utf8(probe.stdout)?.trim_end() == binary,
+            "archived `{binary}` did not run as the expected product"
+        );
     }
-    // Strictly smaller, not `<=`: `strip` can only shrink or leave a file
-    // alone, so `<=` would hold for an implementation that dropped the `strip`
-    // call entirely and could not discriminate one.
-    ensure!(
-        fs::metadata(package_dir.join(BINARIES[0]))?.len() < unstripped,
-        "the staged binary was not stripped, so the post-strip claim would be false"
-    );
 
     // A staging directory outside `target/` would dirty the checkout, and the
     // instrument records `subject_complete` only for a clean tree.
@@ -137,7 +163,7 @@ fn staging_packages_stripped_binaries_whose_archive_matches_the_directory() -> R
 
 #[test]
 fn staging_keeps_each_variant_in_its_own_directory() -> Result<()> {
-    let root = staged_root()?;
+    let root = staged_root(&BINARIES)?;
     for variant in ["baseline", "candidate"] {
         let output = stage(root.path(), variant)?;
         ensure!(
@@ -155,10 +181,11 @@ fn staging_keeps_each_variant_in_its_own_directory() -> Result<()> {
 
 #[test]
 fn staging_rejects_an_unknown_variant() -> Result<()> {
-    let root = staged_root()?;
+    let root = staged_root(&BINARIES)?;
     let output = stage(root.path(), "adopted")?;
     ensure!(
-        output.status.code() == Some(2),
+        output.status.code() == Some(2)
+            && String::from_utf8_lossy(&output.stderr).contains("unknown variant adopted"),
         "an unknown variant must be a usage error, not a silent third measurement"
     );
     Ok(())
@@ -166,8 +193,7 @@ fn staging_rejects_an_unknown_variant() -> Result<()> {
 
 #[test]
 fn staging_fails_closed_when_a_binary_was_not_built() -> Result<()> {
-    let root = staged_root()?;
-    fs::remove_file(root.path().join("target").join(TARGET).join("release").join(BINARIES[1]))?;
+    let root = staged_root(&BINARIES[..1])?;
 
     let output = stage(root.path(), "baseline")?;
     ensure!(
@@ -191,7 +217,7 @@ fn staging_fails_closed_when_a_binary_cannot_be_stripped() -> Result<()> {
         Command::new("strip").arg("--version").output().is_ok_and(|output| output.status.success());
     ensure!(has_strip, "this contract needs a working `strip` on the test host");
 
-    let root = staged_root()?;
+    let root = staged_root(&BINARIES[1..])?;
     // Unlike release.yml, which tolerates a failed strip, the measurement lane
     // must not compare an unstripped binary against a stripped one.
     fs::write(
