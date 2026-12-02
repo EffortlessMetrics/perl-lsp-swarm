@@ -47,52 +47,19 @@ def _resolve_explicit(
 
     if not resolved.is_file():
         raise DapPathError(f"Configured perl-dap executable was not found: {resolved}")
+    if not os.access(resolved, os.X_OK):
+        raise DapPathError(f"Configured perl-dap file is not executable: {resolved}")
     return resolved.resolve()
-
-
-def _sibling_candidates(server_path: str, which: Callable[[str], str | None]) -> Iterable[Path]:
-    expanded = os.path.expandvars(os.path.expanduser(server_path))
-    candidate = Path(expanded)
-    if candidate.is_absolute():
-        resolved = candidate
-    elif _contains_path_separator(expanded):
-        return ()
-    else:
-        found = which(expanded)
-        if not found:
-            return ()
-        resolved = Path(found)
-    return (resolved.resolve().with_name(DAP_EXECUTABLE),)
 
 
 def resolve_dap_path(
     configured: str,
     *,
-    server_path: str = AUTO,
     which: Callable[[str], str | None] = shutil.which,
 ) -> Path:
-    if not isinstance(configured, str) or not configured:
-        raise DapPathError("LSP-perllsp dap_path must be a non-empty string.")
-    if configured != AUTO:
-        return _resolve_explicit(configured, which)
-
-    candidates: list[Path] = []
-    if isinstance(server_path, str) and server_path and server_path != AUTO:
-        candidates.extend(_sibling_candidates(server_path, which))
-
-    path_candidate = which("perl-dap")
-    if path_candidate:
-        candidates.append(Path(path_candidate))
-
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate.resolve()
-
-    raise DapPathError(
-        "perl-dap is not available. Install a matching perl-dap binary on PATH or set "
-        "dap_path in Preferences: Package Settings: LSP-perllsp. The current managed "
-        "perllsp release does not contain a verified perl-dap artifact."
-    )
+    if not isinstance(configured, str) or not configured or configured == AUTO:
+        raise DapPathError("An explicit external perl-dap executable is required.")
+    return _resolve_explicit(configured, which)
 
 
 def dap_command(path: Path, trusted_root: Path | None = None) -> list[str]:

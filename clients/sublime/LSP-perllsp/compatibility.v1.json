@@ -30,7 +30,7 @@
     "version": "0.17.0",
     "release_tag": "v0.17.0",
     "manifest_path": "server-manifest.json",
-    "manifest_sha256": "36707195f6e7a9f665f7a28b16389f8789573d09e17675fdd667dba5c17449b9"
+    "manifest_sha256": "94dab899f487dffba642a08eac379f1764461ebfab58b441fe222f5767270698"
   },
   "compatibility": "not_proven",
   "currentness": "not_proven",

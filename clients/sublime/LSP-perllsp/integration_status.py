@@ -15,6 +15,10 @@ try:
     )
     from .dap_support import DapPathError, resolve_dap_path, sha256_file as dap_sha256_file
     from .release import (
+        dap_cache_is_current,
+        managed_dap_subject,
+        ManifestError,
+        UnsupportedPlatform,
         install_server,
         installed_binary_is_current,
         load_manifest,
@@ -31,6 +35,10 @@ except ImportError:
     )
     from dap_support import DapPathError, resolve_dap_path, sha256_file as dap_sha256_file  # type: ignore
     from release import (  # type: ignore
+        dap_cache_is_current,
+        managed_dap_subject,
+        ManifestError,
+        UnsupportedPlatform,
         install_server,
         installed_binary_is_current,
         load_manifest,
@@ -182,7 +190,9 @@ def _external_server_status(
 def _dap_status(
     configured: str,
     *,
-    server_path: str,
+    storage_path: Path,
+    platform: str,
+    arch: str,
     which: Callable[[str], str | None],
     debugger_registered: bool | None,
 ) -> dict[str, Any]:
@@ -192,8 +202,19 @@ def _dap_status(
         "support_disposition": "not_proven",
         "debugger_registered": debugger_registered,
     }
+    if configured == AUTO:
+        result["mode"] = "managed"
+        try:
+            _, asset, path = managed_dap_subject(storage_path, platform, arch)
+            if dap_cache_is_current(path, asset):
+                result.update(state="resolved", path=str(path), sha256=asset["dap_sha256"])
+            else:
+                result.update(state="unavailable", error="Verified debugger cache unavailable")
+        except (ManifestError, UnsupportedPlatform, OSError) as error:
+            result.update(state="unavailable", error=str(error))
+        return result
     try:
-        path = resolve_dap_path(configured, server_path=server_path, which=which)
+        path = resolve_dap_path(configured, which=which)
     except DapPathError as error:
         result.update({"state": "unavailable", "error": str(error)})
         return result
@@ -242,7 +263,7 @@ def collect_status(
         server = _external_server_status(server_path, which=which)
     dap = _dap_status(
         dap_path,
-        server_path=server_path,
+        storage_path=storage_path, platform=platform, arch=arch,
         which=which,
         debugger_registered=debugger_registered,
     )
@@ -268,7 +289,7 @@ def collect_status(
     if dap.get("state") != "resolved":
         reason_tokens.append("dap_unavailable")
     elif dap.get("support_disposition") == "not_proven":
-        reason_tokens.append("dap_external_not_proven")
+        reason_tokens.append("dap_managed_not_proven" if dap_path == AUTO else "dap_external_not_proven")
     if debugger_registered is False:
         reason_tokens.append("debugger_adapter_not_registered")
     reason_tokens.append("semantic_support_not_assessed")

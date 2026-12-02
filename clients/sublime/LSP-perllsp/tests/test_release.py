@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -79,6 +80,42 @@ class ReleaseContractTests(unittest.TestCase):
             self.assertEqual(asset["asset"], filename, key)
             self.assertEqual(asset["sha256"], digest, key)
             self.assertEqual(asset["binary"], binary, key)
+
+    def test_managed_dap_admits_exact_member_and_preserves_previous_install(self):
+        manifest = release.load_manifest()
+        asset = manifest["assets"]["linux-x64"]
+        member = asset["dap_member"]
+        self.assertEqual(member, "perllsp-0.17.0-x86_64-unknown-linux-gnu/perl-dap")
+        self.assertEqual(asset["dap_sha256"], "f0a0b4108c958b22aa090b3d15dc35dd35e23c9d2860e6cf0ae2198732208c2d")
+        content = b"fixture debugger"
+        asset["dap_sha256"] = hashlib.sha256(content).hexdigest()
+        def install(rows):
+            archive = io.BytesIO()
+            with tarfile.open(fileobj=archive, mode="w:gz") as package:
+                for name, data in rows:
+                    entry = tarfile.TarInfo(name)
+                    entry.size = len(data)
+                    package.addfile(entry, io.BytesIO(data))
+            asset["sha256"] = hashlib.sha256(archive.getvalue()).hexdigest()
+            return release.install_dap(storage, "linux", "x64", lambda *a, **kw: io.BytesIO(archive.getvalue()))
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            release, "load_manifest", return_value=manifest
+        ), mock.patch.object(os, "confstr", create=True, return_value="glibc 2.36"):
+            storage = Path(directory)
+            binary = install([(member, content)])
+            self.assertEqual(binary.read_bytes(), content)
+            self.assertEqual(release.install_dap(storage, "linux", "x64", self.fail), binary)
+            for rows, message in [
+                ([(member.replace("perl-dap", "perllsp"), content)], "found 0"),
+                ([("wrong/perl-dap", content)], "unexpected archive member"),
+                ([(member, content), ("extra/perl-dap", content)], "found 2"),
+                ([(member, b"wrong binary")], "SHA-256 mismatch"),
+            ]:
+                with self.subTest(message=message), self.assertRaisesRegex(release.ManifestError, message):
+                    install(rows)
+                self.assertEqual(binary.read_bytes(), content)
+                self.assertEqual(list(storage.rglob("perl-dap")), [binary])
 
     def test_unknown_platform_fails_closed(self) -> None:
         manifest = release.load_manifest(PACKAGE / "server-manifest.json")

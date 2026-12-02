@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import sublime
 
+from .release import ManifestError, UnsupportedPlatform, install_dap
 from .dap_support import DapPathError, dap_command, editor_workspace_root, resolve_dap_path
 
 _REGISTERED_CLASS: type | None = None
@@ -18,15 +20,19 @@ def _settings() -> sublime.Settings:
     return sublime.load_settings("LSP-perllsp.sublime-settings")
 
 
-def resolve_configured_dap_path():
+async def resolve_configured_dap_path():
     settings = _settings()
     configured = settings.get("dap_path", "auto")
-    server_path = settings.get("server_path", "auto")
     if not isinstance(configured, str) or not configured:
         raise DapPathError("LSP-perllsp dap_path must be a non-empty string.")
-    if not isinstance(server_path, str) or not server_path:
-        server_path = "auto"
-    return resolve_dap_path(configured, server_path=server_path)
+    if configured != "auto":
+        return resolve_dap_path(configured)
+    from Debugger.modules import core
+    from .plugin import PerllspPlugin
+
+    return await core.run_in_executor(install_dap)(
+        Path(PerllspPlugin.plugin_storage_path), sublime.platform(), sublime.arch()
+    )
 
 
 def _registry(AdapterBase: type) -> dict[str, Any] | None:
@@ -150,8 +156,8 @@ def register_debugger_adapter() -> bool:
 
         async def start(self, log: Any, configuration: Any):
             try:
-                binary = resolve_configured_dap_path()
-            except DapPathError as error:
+                binary = await resolve_configured_dap_path()
+            except (DapPathError, ManifestError, UnsupportedPlatform, OSError) as error:
                 core_error = getattr(dap, "Error", RuntimeError)
                 raise core_error(str(error)) from error
 

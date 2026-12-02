@@ -111,7 +111,7 @@ def _matching_archive_names(names: list[str], binary_name: str) -> list[str]:
     return [name for name in names if name == binary_name or name.endswith(suffix)]
 
 
-def extract_binary(archive: Path, binary_name: str, destination: Path) -> None:
+def extract_binary(archive: Path, binary_name: str, destination: Path, *, expected_member: str | None = None) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_suffix(destination.suffix + ".part")
     temporary.unlink(missing_ok=True)
@@ -123,6 +123,8 @@ def extract_binary(archive: Path, binary_name: str, destination: Path) -> None:
                     raise ManifestError(
                         f"expected exactly one {binary_name} in {archive.name}, found {len(matches)}"
                     )
+                if expected_member and matches[0] != expected_member:
+                    raise ManifestError(f"unexpected archive member: {matches[0]}")
                 with package.open(matches[0]) as source, temporary.open("wb") as output:
                     shutil.copyfileobj(source, output)
         elif archive.name.endswith(".tar.gz"):
@@ -130,13 +132,14 @@ def extract_binary(archive: Path, binary_name: str, destination: Path) -> None:
                 members = [
                     member
                     for member in package.getmembers()
-                    if member.isfile()
-                    and (member.name == binary_name or member.name.endswith("/" + binary_name))
+                    if member.name == binary_name or member.name.endswith("/" + binary_name)
                 ]
                 if len(members) != 1:
                     raise ManifestError(
                         f"expected exactly one {binary_name} in {archive.name}, found {len(members)}"
                     )
+                if not members[0].isfile() or (expected_member and members[0].name != expected_member):
+                    raise ManifestError(f"unexpected archive member: {members[0].name}")
                 source = package.extractfile(members[0])
                 if source is None:
                     raise ManifestError(f"could not read {binary_name} from {archive.name}")
@@ -213,3 +216,46 @@ def install_server(
         metadata_part.write_text(json.dumps(metadata, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(metadata_part, metadata_path)
     return binary_path
+
+
+def managed_dap_subject(storage_path: Path, platform: str, arch: str):
+    manifest = load_manifest()
+    asset = select_asset(manifest, platform, arch)
+    if not asset.get("dap_member") or not asset.get("dap_sha256"):
+        raise UnsupportedPlatform(f"No verified managed perl-dap for {platform_key(platform, arch)}")
+    try:
+        libc = os.confstr("CS_GNU_LIBC_VERSION")
+    except (AttributeError, ValueError, OSError):
+        libc = None
+    if not libc or not libc.startswith("glibc "):
+        raise UnsupportedPlatform("Managed Linux perl-dap requires GNU libc")
+    binary = storage_path / "debugger" / asset["sha256"] / "perl-dap"
+    return manifest, asset, binary
+
+
+def dap_cache_is_current(binary: Path, asset: Dict[str, str]) -> bool:
+    return (
+        binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK)
+        and sha256_file(binary) == asset["dap_sha256"]
+    )
+
+
+def install_dap(
+    storage_path: Path,
+    platform: str,
+    arch: str,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+) -> Path:
+    manifest, asset, binary = managed_dap_subject(storage_path, platform, arch)
+    if dap_cache_is_current(binary, asset):
+        return binary
+
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=str(binary.parent)) as temporary_dir:
+        archive = Path(temporary_dir) / asset["asset"]
+        staged = Path(temporary_dir) / binary.name
+        download_verified(release_url(manifest, asset), archive, asset["sha256"], opener)
+        extract_binary(archive, binary.name, staged, expected_member=asset["dap_member"])
+        verify_sha256(staged, asset["dap_sha256"])
+        os.replace(staged, binary)
+    return binary

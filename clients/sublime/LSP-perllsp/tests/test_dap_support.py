@@ -22,6 +22,7 @@ class DapSupportContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / support.DAP_EXECUTABLE
             binary.write_bytes(b"exact")
+            binary.chmod(0o755)
             resolved = support.resolve_dap_path(str(binary), which=lambda _: None)
             self.assertEqual(resolved, binary.resolve())
             self.assertEqual(support.dap_command(resolved), [str(binary.resolve()), "--stdio"])
@@ -61,6 +62,7 @@ class DapSupportContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / support.DAP_EXECUTABLE
             binary.write_bytes(b"exact")
+            binary.chmod(0o755)
             resolved = support.resolve_dap_path(
                 "company-perl-dap",
                 which=lambda name: str(binary) if name == "company-perl-dap" else None,
@@ -70,34 +72,9 @@ class DapSupportContractTests(unittest.TestCase):
         with self.assertRaisesRegex(support.DapPathError, "absolute path or a bare executable"):
             support.resolve_dap_path("tools/perl-dap", which=lambda _: None)
 
-    def test_auto_prefers_sibling_of_explicit_server_before_path(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            server = root / ("perllsp.exe" if os.name == "nt" else "perllsp")
-            sibling = root / support.DAP_EXECUTABLE
-            other = root / "path-perl-dap"
-            server.write_bytes(b"server")
-            sibling.write_bytes(b"sibling")
-            other.write_bytes(b"path")
-            resolved = support.resolve_dap_path(
-                "auto",
-                server_path=str(server),
-                which=lambda name: str(other) if name == "perl-dap" else None,
-            )
-            self.assertEqual(resolved, sibling.resolve())
-
-    def test_auto_uses_path_and_missing_binary_is_actionable(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            binary = Path(directory) / support.DAP_EXECUTABLE
-            binary.write_bytes(b"path")
-            resolved = support.resolve_dap_path(
-                "auto",
-                which=lambda name: str(binary) if name == "perl-dap" else None,
-            )
-            self.assertEqual(resolved, binary.resolve())
-
-        with self.assertRaisesRegex(support.DapPathError, "managed perllsp release"):
-            support.resolve_dap_path("auto", which=lambda _: None)
+    def test_external_resolver_rejects_auto(self):
+        with self.assertRaises(support.DapPathError):
+            support.resolve_dap_path("auto", which=lambda _: self.fail("unexpected PATH lookup"))
 
     def test_settings_and_project_example_define_the_bounded_contract(self) -> None:
         settings = json.loads((PACKAGE / "LSP-perllsp.sublime-settings").read_text(encoding="utf-8"))
@@ -107,7 +84,7 @@ class DapSupportContractTests(unittest.TestCase):
         self.assertEqual(settings["dap_path"], "auto")
         properties = schema["contributions"]["settings"][0]["schema"]["definitions"]["PluginConfig"]["properties"]
         self.assertEqual(properties["dap_path"]["default"], "auto")
-        self.assertIn("does not include a verified perl-dap artifact", properties["dap_path"]["markdownDescription"])
+        self.assertIn("verified Linux x64 GNU debugger", properties["dap_path"]["markdownDescription"])
 
         config = example["debugger_configurations"][0]
         self.assertEqual(config["type"], "perl")
@@ -125,7 +102,7 @@ class DapSupportContractTests(unittest.TestCase):
         self.assertIn("StdioTransport(command=command, cwd=cwd)", source)
         self.assertIn('command = [str(path.resolve()), "--stdio"]', (PACKAGE / "dap_support.py").read_text(encoding="utf-8"))
         self.assertIn('settings.get("dap_path", "auto")', source)
-        self.assertIn('settings.get("server_path", "auto")', source)
+        self.assertNotIn('settings.get("server_path"', source)
         self.assertNotIn('configuration.get("dap_path"', source)
         self.assertNotIn('configuration.get("adapterPath"', source)
         self.assertNotIn("SocketTransport", source)

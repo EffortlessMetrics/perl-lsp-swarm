@@ -28,7 +28,9 @@
       "target": "x86_64-unknown-linux-gnu",
       "asset": "perllsp-0.17.0-x86_64-unknown-linux-gnu.tar.gz",
       "sha256": "23e742925e8d517230c93ca0674772c6dfa480ad6a571c9b1fb2ab031bb97d88",
-      "binary": "perllsp"
+      "binary": "perllsp",
+      "dap_member": "perllsp-0.17.0-x86_64-unknown-linux-gnu/perl-dap",
+      "dap_sha256": "f0a0b4108c958b22aa090b3d15dc35dd35e23c9d2860e6cf0ae2198732208c2d"
     },
     "linux-arm64": {
       "target": "aarch64-unknown-linux-gnu",
