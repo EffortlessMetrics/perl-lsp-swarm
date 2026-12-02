@@ -54,13 +54,6 @@ fn buffer_only_open_change_close_reopen_preserves_disk_and_resets_version() -> R
 
 #[test]
 fn explicit_language_id_open_joins_version_ownership() -> Result<()> {
-    if !binary_available() {
-        eprintln!(
-            "SKIP explicit_language_id_open_joins_version_ownership: perl-lsp binary not found"
-        );
-        return Ok(());
-    }
-
     let harness = UxHarness::new(
         ScenarioConfig { timeout: Duration::from_secs(10), ..Default::default() }
             .with_file(FILE, DISK_SENTINEL),
