@@ -1958,6 +1958,8 @@ jobs:
             scripts/ci/test_scope_cache_key.py
             scripts/ci/test_candidate_meta_self_tests.py
             scripts/ci/test_local_publication_containment.py
+            scripts/tests/test_measure_cargo_storage.py
+            scripts/tests/test_measure_cargo_storage_boundaries.py
           )
           for self_test in "${meta_self_tests[@]}"; do
             if [[ ! -e "$self_test" && ! -L "$self_test" ]]; then
@@ -2001,7 +2003,11 @@ jobs:
                 exit 1
                 ;;
             esac
-            python3 -m unittest "$self_test"
+            case "$self_test" in
+              scripts/tests/test_measure_cargo_storage.py|scripts/tests/test_measure_cargo_storage_boundaries.py)
+                python3 -m scripts.ci.run_sampler_suite "$self_test" ;;
+              *) python3 -m unittest "$self_test" ;;
+            esac
           done
 
       - name: Verify candidate proof presence classification

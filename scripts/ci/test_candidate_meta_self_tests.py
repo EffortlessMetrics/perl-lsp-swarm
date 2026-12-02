@@ -19,11 +19,16 @@ EXPECTED_PR_BASE_BINDING = (
     "PR_BASE_SHA: ${{ github.event_name == 'pull_request' "
     "&& github.event.pull_request.base.sha || '' }}"
 )
+SAMPLER_TESTS = (
+    Path("scripts/tests/test_measure_cargo_storage.py"),
+    Path("scripts/tests/test_measure_cargo_storage_boundaries.py"),
+)
 SELF_TESTS = (
     Path("scripts/ci/test_run_gate_shard.py"),
     Path("scripts/ci/test_scope_cache_key.py"),
     Path("scripts/ci/test_candidate_meta_self_tests.py"),
     Path("scripts/ci/test_local_publication_containment.py"),
+    *SAMPLER_TESTS,
 )
 
 
@@ -90,7 +95,7 @@ def python_executable() -> str:
 def executable_workflow_script() -> str:
     """Adapt only the host interpreter name while preserving the workflow body."""
     script = candidate_self_test_script()
-    return script.replace("python3 -m unittest", f"{python_executable()} -m unittest")
+    return script.replace("python3 -m ", f"{python_executable()} -m ")
 
 
 def assert_pr_base_binding(step: str) -> None:
@@ -245,6 +250,10 @@ class CandidateMetaSelfTestContract(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(source, encoding="utf-8")
 
+            helper = Path("scripts/ci/run_sampler_suite.py")
+            (root / helper).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / helper, root / helper)
+
             summary = root / "summary.md"
             environment = os.environ.copy()
             environment["GITHUB_STEP_SUMMARY"] = str(summary)
@@ -357,6 +366,23 @@ class CandidateMetaSelfTestContract(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(summary, "")
         self.assertEqual(result.stderr.count("Ran 1 test"), len(SELF_TESTS))
+
+    def test_each_present_sampler_suite_requires_an_ordinary_success(self) -> None:
+        passing_files = {path: passing_test() for path in SELF_TESTS}
+        cases = (
+            ("empty", "pass", 5, 0),
+            ("skipped", "@unittest.skip('fixture')\ndef test_skip(self): pass", 5, 0),
+            ("expected failure", "@unittest.expectedFailure\ndef test_x(self): self.fail()", 5, 0),
+            ("expected exception", "def test_exception(self): self.assertRaises(ValueError, int, 'bad')", 0, 1),
+            ("failure after success", "def test_a(self): pass\ndef test_b(self): self.fail()", 1, 1),
+        )
+        for sampler in SAMPLER_TESTS:
+            for name, body, status, passed in cases:
+                with self.subTest(sampler=sampler, name=name):
+                    source = "import unittest\nclass Sampler(unittest.TestCase):\n" + textwrap.indent(body, "    ")
+                    result, _ = self.run_workflow_script(passing_files | {sampler: source})
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                    self.assertIn(f"{sampler.as_posix()}: passing cases={passed}", result.stderr)
 
     def test_present_failing_candidate_test_stays_red(self) -> None:
         failing = textwrap.dedent(

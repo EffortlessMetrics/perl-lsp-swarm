@@ -2243,16 +2243,12 @@ class IntegrationSubjectTests(unittest.TestCase):
             git("commit", "-qm", "candidate")
             candidate = git("rev-parse", "HEAD")
             git("checkout", "-qb", "base", ancestor)
-            tests = root / "scripts/ci"
-            tests.mkdir(parents=True)
+            from scripts.ci.test_candidate_meta_self_tests import SELF_TESTS
             # Every hosted meta invocation runs a base-introduced test.
-            for filename in (
-                "test_run_gate_shard.py",
-                "test_scope_cache_key.py",
-                "test_candidate_meta_self_tests.py",
-                "test_local_publication_containment.py",
-            ):
-                (tests / filename).write_text(
+            for relative in SELF_TESTS:
+                fixture = root / relative
+                fixture.parent.mkdir(parents=True, exist_ok=True)
+                fixture.write_text(
                     "import unittest\nfrom pathlib import Path\nPath('gate-script-executed').touch()\n"
                     "class Probe(unittest.TestCase):\n"
                     " def test_observed(self):\n"
@@ -2309,22 +2305,14 @@ class IntegrationSubjectTests(unittest.TestCase):
                 raise RuntimeError("produced receipts do not bind the integration tree")
             if not find_stale_artifacts([receipts], candidate):
                 raise RuntimeError("integration receipt accepted as candidate-only proof")
-            # The consolidated "Verify candidate meta self-tests" step runs one
-            # `python3 -m unittest <file>` per listed self-test; stale-head
-            # tolerance lives in the bash loop, not in this structural probe,
-            # so assert every listed file executes here and propagates failure.
+            # Check that each selected file loads on the integration tree and
+            # that its failure is observable. The workflow-loop fixture covers
+            # historical absence and the sampler-specific assertion verdict.
             block = job.split("      - name: Verify candidate meta self-tests\n", 1)[1].split(
                 "      - name:", 1
             )[0]
-            listed = re.findall(r"scripts/ci/test_\w+\.py", block)
-            for expected in (
-                "scripts/ci/test_run_gate_shard.py",
-                "scripts/ci/test_scope_cache_key.py",
-                "scripts/ci/test_candidate_meta_self_tests.py",
-                "scripts/ci/test_local_publication_containment.py",
-            ):
-                if expected not in listed:
-                    raise RuntimeError(f"consolidated meta step no longer runs {expected}")
+            listed = re.findall(r"^\s+(scripts/(?:ci|tests)/test_\w+\.py)$", block, re.M)
+            self.assertCountEqual(listed, [path.as_posix() for path in SELF_TESTS])
             for self_test in listed:
                 command = [sys.executable, "-m", "unittest", self_test]
                 result = subprocess.run(command, cwd=root, capture_output=True)
