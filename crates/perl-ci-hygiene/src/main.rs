@@ -73,8 +73,47 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<i32> {
     let cli = Cli::parse();
+    // Resolver commands can inspect an explicit fixture or current workspace
+    // without first selecting the hygiene scanner's nearest-manifest root.
+    let command = match cli.command {
+        CliCommand::CiSubject {
+            event_name,
+            event_path,
+            repository,
+            github_sha,
+            base_sha,
+            head_sha,
+            receipt,
+            root,
+        } => {
+            perl_ci_hygiene::ci_subject::run(perl_ci_hygiene::ci_subject::CiSubjectConfig {
+                event_name,
+                event_path,
+                repository,
+                github_sha,
+                base_sha,
+                head_sha,
+                receipt,
+                root,
+            })?;
+            return Ok(0);
+        }
+        CliCommand::CiScope { base, subject, root, format } => {
+            perl_ci_hygiene::ci_scope::run(perl_ci_hygiene::ci_scope::CiScopeConfig {
+                base,
+                subject,
+                root,
+                format,
+            })?;
+            return Ok(0);
+        }
+        command => command,
+    };
     let repo_root = find_repo_root()?;
-    let code = match cli.command {
+    let code = match command {
+        CliCommand::CiSubject { .. } | CliCommand::CiScope { .. } => {
+            return Err(color_eyre::eyre::eyre!("selection command was not dispatched"));
+        }
         CliCommand::CheckDocPaths { docs_dir } => {
             cmd_check_doc_paths(&repo_root, docs_dir.as_deref())?
         }

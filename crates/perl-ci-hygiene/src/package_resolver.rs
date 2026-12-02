@@ -30,7 +30,7 @@ pub(crate) fn normalize_metadata_path(path: &str) -> String {
     normalized
 }
 
-fn manifest_crate_directory<'a>(
+pub(crate) fn manifest_crate_directory<'a>(
     root_normalized: &str,
     manifest_normalized: &'a str,
 ) -> Option<&'a str> {

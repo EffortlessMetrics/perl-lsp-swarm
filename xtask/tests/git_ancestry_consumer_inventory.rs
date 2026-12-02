@@ -1,4 +1,4 @@
-//! Checked inventory of direct `git merge-base` consumers inside `xtask`.
+//! Checked inventory of direct `git merge-base` consumers in `xtask` and its shared CI subject implementation.
 //!
 //! Issue #10304 added the shared read-only ancestry authority
 //! (`xtask::git_ancestry`) because a failed or empty `git merge-base` is not
@@ -36,7 +36,7 @@ struct ConsumerRow {
     disposition: Disposition,
 }
 
-/// Every file under `xtask/src` that may invoke `git merge-base` directly.
+/// Every file in the surveyed xtask and shared CI subject sources that may invoke `git merge-base` directly.
 ///
 /// `xtask/src/tasks/ripr_evidence.rs` is deliberately absent: #10304 migrated it
 /// onto `xtask::git_ancestry`, so it no longer invokes `merge-base` at all. If it
@@ -48,7 +48,7 @@ const INVENTORY: &[ConsumerRow] = &[
     ConsumerRow { path: "src/authority_transfer_closeout.rs", disposition: Disposition::RangeOnly },
     ConsumerRow { path: "src/bin/action-pin-provenance.rs", disposition: Disposition::RangeOnly },
     ConsumerRow { path: "src/tasks/ci_contract.rs", disposition: Disposition::RangeOnly },
-    ConsumerRow { path: "src/tasks/ci_subject.rs", disposition: Disposition::RangeOnly },
+    ConsumerRow { path: SHARED_CI_SUBJECT, disposition: Disposition::RangeOnly },
     ConsumerRow { path: "src/tasks/file_policy.rs", disposition: Disposition::RangeOnly },
     ConsumerRow {
         path: "src/tasks/issue_controllers/tests.rs",
@@ -62,15 +62,18 @@ const INVENTORY: &[ConsumerRow] = &[
     ConsumerRow { path: "src/tasks/merge_ready.rs", disposition: Disposition::RangeOnly },
 ];
 
+const SHARED_CI_SUBJECT: &str = "../crates/perl-ci-hygiene/src/ci_subject.rs";
+
 fn xtask_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Files under `xtask/src` that pass `merge-base` to git as an argument.
+/// Files in the surveyed sources that pass `merge-base` to git as an argument.
 fn observed_consumers() -> Vec<String> {
     let root = xtask_root().join("src");
     let mut found = Vec::new();
     collect_rust_sources(&root, &mut found);
+    found.push(xtask_root().join(SHARED_CI_SUBJECT));
     let mut consumers = found
         .into_iter()
         .filter(|path| {

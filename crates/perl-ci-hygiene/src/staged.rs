@@ -37,12 +37,14 @@ use std::process::Command;
 pub struct StagedEntry {
     /// Octal mode string as recorded by git, e.g. `"100644"` or `"100755"`.
     pub mode: String,
+    /// Git object identity of this entry's blob.
     pub blob_oid: String,
     /// Repo-relative path, forward-slash separated (git's native form).
     pub path: String,
 }
 
 impl StagedEntry {
+    /// Whether the staged mode records executable permission.
     pub fn is_executable(&self) -> bool {
         self.mode == "100755"
     }
@@ -278,11 +280,11 @@ fn derive_empty_tree_oid(root: &Path) -> Result<String> {
 /// `HEAD`), matching what `git diff --cached` already handles implicitly
 /// for the live-index path.
 ///
-/// `pub(crate)`: also used directly by `commit_checks::whitespace_check_at`,
+/// Also used directly by `commit_checks::whitespace_check_at`,
 /// which needs the same base to run `git diff <base> <oid> --check` against
 /// the pinned tree object instead of `git diff --cached --check` (the live
 /// index) — see that function's doc comment for the TOCTOU this closes.
-pub(crate) fn diff_base(root: &Path) -> Result<String> {
+pub fn diff_base(root: &Path) -> Result<String> {
     let resolves = Command::new("git")
         .current_dir(root)
         .args(["rev-parse", "--verify", "--quiet", "HEAD"])
@@ -457,7 +459,7 @@ pub fn read_staged_text_batch(
             }
             let mut delimiter = [0];
             output.read_exact(&mut delimiter)?;
-            if delimiter != [b'\n'] {
+            if delimiter != *b"\n" {
                 bail!("invalid cat-file delimiter for {path}");
             }
             if let Ok(text) = String::from_utf8(data) {
@@ -582,7 +584,7 @@ mod tests {
                 // module docs).
                 vec!["config", "core.fileMode", "false"],
             ] {
-                let status = xtask::git_environment::isolate(Command::new("git"))
+                let status = crate::git_environment::isolate(Command::new("git"))
                     .current_dir(root)
                     .args(&args)
                     .status()
@@ -607,7 +609,7 @@ mod tests {
         }
 
         fn add(&self, rel_path: &str) -> Result<()> {
-            let status = xtask::git_environment::isolate(Command::new("git"))
+            let status = crate::git_environment::isolate(Command::new("git"))
                 .current_dir(self.root())
                 .args(["add", rel_path])
                 .status()
@@ -619,7 +621,7 @@ mod tests {
         }
 
         fn commit(&self, message: &str) -> Result<()> {
-            let status = xtask::git_environment::isolate(Command::new("git"))
+            let status = crate::git_environment::isolate(Command::new("git"))
                 .current_dir(self.root())
                 .args(["commit", "--quiet", "-m", message])
                 .status()
@@ -634,7 +636,7 @@ mod tests {
         /// — for proving item 5 (deletions must be part of the staged
         /// change-set) without also touching the working tree.
         fn remove_cached(&self, rel_path: &str) -> Result<()> {
-            let status = xtask::git_environment::isolate(Command::new("git"))
+            let status = crate::git_environment::isolate(Command::new("git"))
                 .current_dir(self.root())
                 .args(["rm", "--cached", "--quiet", rel_path])
                 .status()
@@ -656,7 +658,7 @@ mod tests {
             use std::io::Write;
             use std::process::Stdio;
 
-            let mut child = xtask::git_environment::isolate(Command::new("git"))
+            let mut child = crate::git_environment::isolate(Command::new("git"))
                 .current_dir(self.root())
                 .args(["hash-object", "-w", "--stdin"])
                 .stdin(Stdio::piped())
@@ -678,7 +680,7 @@ mod tests {
                 .trim()
                 .to_string();
             let spec = format!("{mode},{blob},{rel_path}");
-            let status = xtask::git_environment::isolate(Command::new("git"))
+            let status = crate::git_environment::isolate(Command::new("git"))
                 .current_dir(self.root())
                 .args(["update-index", "--add", "--cacheinfo", &spec])
                 .status()
@@ -700,7 +702,7 @@ mod tests {
             use std::io::Write;
             use std::process::Stdio;
 
-            let mut child = xtask::git_environment::isolate(Command::new("git"))
+            let mut child = crate::git_environment::isolate(Command::new("git"))
                 .current_dir(self.root())
                 .args(["hash-object", "-w", "--stdin"])
                 .stdin(Stdio::piped())
@@ -722,7 +724,7 @@ mod tests {
                 .trim()
                 .to_string();
             let record = format!("{mode} blob {blob}\t{rel_path}\n");
-            let mut child = xtask::git_environment::isolate(Command::new("git"))
+            let mut child = crate::git_environment::isolate(Command::new("git"))
                 .current_dir(self.root())
                 .args(["mktree"])
                 .stdin(Stdio::piped())
@@ -760,7 +762,7 @@ mod tests {
                 vec!["config", "user.email", "test@example.com"],
                 vec!["config", "user.name", "Test"],
             ] {
-                let status = xtask::git_environment::isolate(Command::new("git"))
+                let status = crate::git_environment::isolate(Command::new("git"))
                     .current_dir(root)
                     .args(&args)
                     .status()
@@ -953,7 +955,7 @@ mod tests {
         // With core.fileMode=false the filesystem's permission bit is not
         // what git records; force the STAGED mode via update-index, the
         // same class of divergence the R1 chmod defect hit.
-        let status = xtask::git_environment::isolate(Command::new("git"))
+        let status = crate::git_environment::isolate(Command::new("git"))
             .current_dir(repo.root())
             .args(["update-index", "--chmod=+x", "crates/foo/src/lib.rs"])
             .status()
@@ -1253,10 +1255,10 @@ mod tests {
     /// instrument failure, never a silently discarded entry: output drift
     /// must not be able to turn a staged path into a clean absence.
     #[test]
-    fn malformed_ls_tree_records_are_instrument_failures_not_absence() {
-        assert!(parse_ls_tree_paths("").unwrap().is_empty());
+    fn malformed_ls_tree_records_are_instrument_failures_not_absence() -> Result<()> {
+        assert!(parse_ls_tree_paths("")?.is_empty());
         let well_formed = "100644 blob 4f1c3f0d4bc31cf1a5e4d13d314a4a1c31d0225d\tok.rs\0";
-        assert_eq!(parse_ls_tree_paths(well_formed).unwrap(), vec!["ok.rs"]);
+        assert_eq!(parse_ls_tree_paths(well_formed)?, vec!["ok.rs"]);
 
         for malformed in [
             // No TAB separator at all.
@@ -1273,6 +1275,7 @@ mod tests {
                 "malformed record {malformed:?} must be rejected, not skipped"
             );
         }
+        Ok(())
     }
 
     /// A type-changed (symlink) entry is PRESENT for content reads — its
