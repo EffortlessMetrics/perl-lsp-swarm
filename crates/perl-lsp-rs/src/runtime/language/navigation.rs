@@ -2813,13 +2813,25 @@ impl LspServer {
                                     current_package,
                                     import_source.as_deref(),
                                 );
+                                let callable = workspace_symbol_key.kind
+                                    == crate::workspace_index::SymKind::Sub
+                                    && workspace_symbol_key.sigil.is_none();
+                                let bare_call = callable
+                                    && workspace_symbol_key.pkg.as_ref() == current_package
+                                    && cross_package_qualified_sub.is_none()
+                                    && token_under_cursor(
+                                        &doc.text,
+                                        line as usize,
+                                        character as usize,
+                                    )
+                                    .as_deref()
+                                        == Some(workspace_symbol_key.name.as_ref());
                                 if let Some(lsp_location) = self.live_exact_definition_location(
                                     uri,
                                     &semantic_symbol,
                                     offset,
-                                    workspace_symbol_key.kind
-                                        == crate::workspace_index::SymKind::Sub
-                                        && workspace_symbol_key.sigil.is_none(),
+                                    callable,
+                                    bare_call.then_some(workspace_symbol_key.name.as_ref()),
                                 ) {
                                     return Ok(Some(json!([lsp_location])));
                                 }
@@ -3426,6 +3438,7 @@ impl LspServer {
         symbol: &str,
         byte_offset: usize,
         require_callable: bool,
+        bare_call: Option<&str>,
     ) -> Option<Value> {
         let byte_offset = u32::try_from(byte_offset).ok()?;
         if self.workspace_index_stale_for_any_open_document() {
@@ -3439,8 +3452,21 @@ impl LspServer {
         let (outcome, constant_anchor) =
             workspace_index.with_semantic_queries_for_uri(uri, |file_id, queries| {
                 let ctx = QueryContext::new(file_id, None, Some(byte_offset));
-                let outcome =
+                let mut outcome =
                     goto_definition_live_exact_or_imported(legacy_location, &queries, symbol, &ctx);
+                // A bare call initially has a caller-package key. Preserve a local
+                // definition, then ask the canonical visibility query for a default export.
+                if !matches!(outcome.result, DefinitionCutoverResult::Exact(_))
+                    && let Some(name) = bare_call.filter(|name| *name != symbol)
+                {
+                    let imported =
+                        goto_definition_live_exact_or_imported(None, &queries, name, &ctx);
+                    if matches!(&imported.result, DefinitionCutoverResult::Exact(candidate)
+                        if candidate.rank == perl_semantic_facts::DefinitionRank::DefaultExport)
+                    {
+                        outcome = imported;
+                    }
+                }
                 let constant_anchor = match &outcome.result {
                     DefinitionCutoverResult::Exact(candidate)
                         if require_callable
@@ -4249,12 +4275,12 @@ mod tests {
                 .ok_or("source-backed anchor")?;
             let expected = serde_json::to_value(lsp_types::Location::try_from(anchor)?)?;
             assert_eq!(
-                server.live_exact_definition_location(&uri, query, offset, true),
+                server.live_exact_definition_location(&uri, query, offset, true, None),
                 callable.then_some(expected.clone()),
                 "{case}: direct consumer must retain callable anchors and refuse containers"
             );
             assert_eq!(
-                server.live_exact_definition_location(&uri, query, offset, false),
+                server.live_exact_definition_location(&uri, query, offset, false, None),
                 Some(expected.clone()),
                 "{case}: declaration navigation retains the same source anchor"
             );

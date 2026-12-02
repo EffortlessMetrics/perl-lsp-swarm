@@ -508,7 +508,7 @@ sub uppercase {
 use StringUtils;
 
 my $text = "  hello  ";
-tri
+trim($text);
 "#
                 }
             }
@@ -530,15 +530,56 @@ tri
     );
 
     let items = completion_items(&response);
-    let labels: Vec<String> =
-        items.iter().filter_map(|item| item["label"].as_str().map(String::from)).collect();
-
-    // Should suggest trim from the workspace index (bare name completion)
     assert!(
-        labels.iter().any(|l| l == "trim" || l.contains("trim")),
-        "Should suggest trim from workspace index. Got: {:?}",
-        labels
+        items.iter().any(|item| is_bare_completion_item(item, "trim")
+            && item["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("default export from StringUtils"))),
+        "Expected a bare default export from StringUtils: {items:?}"
     );
+
+    let params = json!({
+        "textDocument": { "uri": script_uri },
+        "position": { "line": 4, "character": 2 }
+    });
+    let hover = send_request(
+        &server,
+        json!({"jsonrpc": "2.0", "method": "textDocument/hover", "params": params}),
+    );
+    let description = hover
+        .pointer("/result/contents/value")
+        .and_then(|value| value.as_str())
+        .ok_or("missing hover text")?;
+    assert!(
+        description.contains("`trim`") && description.contains("Default export from `StringUtils`"),
+        "{description}"
+    );
+    let definition = send_request(
+        &server,
+        json!({"jsonrpc": "2.0", "method": "textDocument/definition", "params": params}),
+    );
+    assert_eq!(
+        definition["result"],
+        json!([{
+            "uri": module_uri,
+            "range": {"start": {"line": 6, "character": 4}, "end": {"line": 6, "character": 8}}
+        }])
+    );
+
+    let empty_uri = "file:///workspace/no_default.pl";
+    send_notification(
+        &server,
+        json!({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": empty_uri, "version": 1, "languageId": "perl",
+            "text": "use StringUtils ();\ntrim();\n"}}}),
+    );
+    await_document_indexed(&server, empty_uri);
+    let empty = send_request(
+        &server,
+        json!({"jsonrpc": "2.0", "method": "textDocument/definition",
+        "params": {"textDocument": {"uri": empty_uri}, "position": {"line": 1, "character": 2}}}),
+    );
+    assert_eq!(empty["result"], json!([]));
 
     Ok(())
 }
