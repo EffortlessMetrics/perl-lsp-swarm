@@ -1,33 +1,33 @@
 [package]
-name = "perl-ci-hygiene"
-default-run = "perl-ci-hygiene"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-authors.workspace = true
-license.workspace = true
-description = "Native Rust replacements for shell-based CI hygiene scripts"
-repository.workspace = true
-homepage.workspace = true
-publish = false
+  name = "perl-ci-hygiene"
+  default-run = "perl-ci-hygiene"
+  version.workspace = true
+  edition.workspace = true
+  rust-version.workspace = true
+  authors.workspace = true
+  license.workspace = true
+  description = "Native Rust replacements for shell-based CI hygiene scripts"
+  repository.workspace = true
+  homepage.workspace = true
+  publish = false
 
 [dependencies]
-duct = "1.1.1"
-clap = { workspace = true }
-color-eyre = "0.6.5"
-chrono = "0.4.42"
-proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
-regex.workspace = true
-serde.workspace = true
-sha2.workspace = true
-serde_json.workspace = true
-syn = { version = "3.0.2", features = ["full", "visit"] }
-walkdir.workspace = true
-toml = "1.1.2"
+  duct = "1.1.1"
+  clap = { workspace = true }
+  color-eyre = "0.6.5"
+  chrono = "0.4.42"
+  proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
+  regex.workspace = true
+  serde.workspace = true
+  sha2.workspace = true
+  serde_json.workspace = true
+  syn = { version = "3.0.2", features = ["full", "visit"] }
+  walkdir.workspace = true
+  toml = "1.1.2"
 
 [dev-dependencies]
-tempfile.workspace = true
-perl-test-must = { path = "../perl-test-must" }
+  tempfile.workspace = true
+  perl-test-must = { path = "../perl-test-must" }
 
 [lints]
-workspace = true
+  workspace = true

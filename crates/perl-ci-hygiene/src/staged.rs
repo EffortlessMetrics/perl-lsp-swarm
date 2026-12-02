@@ -1175,7 +1175,7 @@ mod tests {
 
     // -------------------------------------------------------------------
     // Issue #4092 gap 3: absence detection is exit-code-structured, never
-    // git-prose parsing — so it also cannot mis-answer through pathspec
+    // git-prose parsing — so it also cannot give a wrong answer through pathspec
     // pattern semantics.
     // -------------------------------------------------------------------
 
