@@ -6,7 +6,6 @@
 ;; packages, and it replaces `eglot-server-programs' with one manual row so
 ;; no ambient registration can answer instead of the exact candidate.
 
-(require 'cl-lib)
 (require 'eglot)
 (require 'json)
 (require 'lisp-mnt)
@@ -56,37 +55,6 @@ the digest relative to the raw bytes the plan verifies."
                        (error "version_unavailable"))))
         (list version digest)))))
 
-(defun perl-lsp-test-bundled-json-normalize (value)
-  "Normalize decoded JSON VALUE for `json-serialize'."
-  (cond
-   ((eq value :json-false) :false)
-   ((eq value :json-null) :null)
-   ((stringp value) value)
-   ((numberp value) value)
-   ((eq value t) t)
-   ((keywordp value) (substring (symbol-name value) 1))
-   ((symbolp value) (symbol-name value))
-   ((vectorp value)
-    (cl-map 'vector #'perl-lsp-test-bundled-json-normalize value))
-   ((hash-table-p value)
-    (let ((copy (make-hash-table :test #'equal)))
-      (maphash
-       (lambda (key item)
-         (puthash (if (stringp key) key (format "%s" key))
-                  (perl-lsp-test-bundled-json-normalize item)
-                  copy))
-       value)
-      copy))
-   ((and (listp value) (cl-every #'consp value) (listp (cdr (last value))))
-    (mapcar
-     (lambda (pair)
-       (cons (perl-lsp-test-bundled-json-normalize (car pair))
-             (perl-lsp-test-bundled-json-normalize (cdr pair))))
-     value))
-   ((listp value)
-    (mapcar #'perl-lsp-test-bundled-json-normalize value))
-   (t (format "%s" value))))
-
 (defun perl-lsp-test-bundled-write-snapshot (server snapshot-file)
   "Write SERVER's initialize capabilities to SNAPSHOT-FILE."
   (let ((capabilities (eglot--capabilities server)))
@@ -95,8 +63,8 @@ the digest relative to the raw bytes the plan verifies."
     (with-temp-file snapshot-file
       (insert
        (condition-case err
-           (json-serialize
-            (perl-lsp-test-bundled-json-normalize capabilities))
+           ;; Use the same plist and sentinel conventions as jsonrpc.el.
+           (json-serialize capabilities :false-object :json-false :null-object nil)
          (error
           (error "bundled Eglot capability snapshot serialization failed: %S"
                  err)))))))
