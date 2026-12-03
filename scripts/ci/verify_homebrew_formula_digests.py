@@ -10,7 +10,8 @@ users a valid-looking checksum for the wrong archive.
 
 This module pairs each ``url``/``sha256`` stanza in the formula and requires the
 mapping to agree exactly with the verified manifest: every expected asset
-present, each carrying its own digest, each appearing exactly once, and no
+present at the exact URL under the verified release, each carrying its own
+digest, each appearing exactly once, and no
 unverified archive carried alongside them.
 """
 
@@ -25,7 +26,7 @@ from pathlib import Path
 # line (see Formula/perllsp.rb). Anchoring the digest to the URL is the whole
 # point: a free-floating digest search is what this check exists to replace.
 STANZA_PATTERN = re.compile(
-    r'url\s+"[^"]*/(?P<asset>[^"/]+\.tar\.gz)"\s*\n\s*sha256\s+"(?P<digest>[0-9a-fA-F]{64})"'
+    r'url\s+"(?P<url>[^"]*/(?P<asset>[^"/]+\.tar\.gz))"\s*\n\s*sha256\s+"(?P<digest>[0-9a-fA-F]{64})"'
 )
 
 
@@ -33,15 +34,15 @@ class FormulaMismatch(ValueError):
     """Raised when the formula's digests do not match the verified manifest."""
 
 
-def parse_formula(text: str) -> dict[str, str]:
-    """Return ``{asset: digest}`` for each url/sha256 stanza in the formula."""
-    found: dict[str, str] = {}
+def parse_formula(text: str) -> dict[str, tuple[str, str]]:
+    """Return ``{asset: (url, digest)}`` for each url/sha256 stanza in the formula."""
+    found: dict[str, tuple[str, str]] = {}
     for match in STANZA_PATTERN.finditer(text):
         asset = match.group("asset")
         digest = match.group("digest").lower()
         if asset in found:
             raise FormulaMismatch(f"formula lists {asset} more than once")
-        found[asset] = digest
+        found[asset] = (match.group("url"), digest)
     return found
 
 
@@ -61,7 +62,7 @@ def parse_manifest(text: str) -> dict[str, str]:
     return expected
 
 
-def check(formula_text: str, manifest_text: str) -> int:
+def check(formula_text: str, manifest_text: str, release_url: str) -> int:
     """Verify the formula against the manifest. Returns the number bound."""
     found = parse_formula(formula_text)
     expected = parse_manifest(manifest_text)
@@ -70,7 +71,10 @@ def check(formula_text: str, manifest_text: str) -> int:
         actual = found.get(asset)
         if actual is None:
             raise FormulaMismatch(f"formula has no url/sha256 stanza for {asset}")
-        if actual != digest:
+        url, formula_digest = actual
+        if url != f"{release_url}/{asset}":
+            raise FormulaMismatch(f"formula URL for {asset} does not match the verified release")
+        if formula_digest != digest:
             raise FormulaMismatch(
                 f"formula digest for {asset} does not match the verified archive"
             )
@@ -88,12 +92,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--formula", required=True, help="Generated .rb formula")
     parser.add_argument("--manifest", required=True, help="Verified 'asset digest' lines")
+    parser.add_argument(
+        "--release-url", required=True, help="Download URL prefix for the verified tag"
+    )
     args = parser.parse_args(argv)
 
     try:
         bound = check(
             Path(args.formula).read_text(encoding="utf-8"),
             Path(args.manifest).read_text(encoding="utf-8"),
+            args.release_url,
         )
     except (FormulaMismatch, OSError) as error:
         print(f"::error::{error}", file=sys.stdout)

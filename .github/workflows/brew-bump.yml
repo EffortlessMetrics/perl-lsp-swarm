@@ -297,7 +297,8 @@ jobs:
           # valid-looking checksum for the wrong archive.
           python3 scripts/ci/verify_homebrew_formula_digests.py \
             --formula "$output" \
-            --manifest "$verified_checksums"
+            --manifest "$verified_checksums" \
+            --release-url "$GITHUB_SERVER_URL/$GH_REPO/releases/download/$TAG"
 
           # Published on the job-output channel so `publish` can content-bind the
           # artifact it downloads. Computed after every envelope and digest check
