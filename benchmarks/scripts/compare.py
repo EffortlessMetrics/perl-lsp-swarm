@@ -196,8 +196,8 @@ def compare_benchmarks(baseline_file: Path, current_file: Path,
     print("Benchmark Comparison")
     print(f"========================================{NC}")
     print()
-    print(f"Baseline: v{baseline_version} ({baseline_sha})")
-    print(f"Current:  {current_sha} @ {current_timestamp}")
+    print(f"Baseline: v{baseline_version} ({baseline_sha}) [{baseline_file.name}]")
+    print(f"Current:  {current_sha} @ {current_timestamp} [{current_file.name}]")
     print(f"Regression threshold: {REGRESSION_THRESHOLD}%")
     print()
 

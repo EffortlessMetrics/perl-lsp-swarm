@@ -11,6 +11,7 @@ and the simplified format (with results structure).
 """
 
 import json
+import re
 import sys
 import argparse
 from datetime import datetime
@@ -159,7 +160,102 @@ def print_markdown(data: dict) -> None:
         print()
 
 
-def print_receipt(data: dict) -> int:
+def comparison_evidence(outcome: str, report: Path, comparator: str, tee: str) -> str:
+    """Describe the published comparison without trusting the tee exit status."""
+    if outcome in ("skipped", "cancelled"):
+        return outcome
+    if comparator == "skipped" and outcome == "success" and not tee:
+        return "skipped (no baseline)"
+    if outcome != "success" or tee != "0":
+        return "infrastructure failure (comparison step or logger failed)"
+
+    if not nonempty_report(report):
+        return "infrastructure failure (no readable comparison report)"
+    try:
+        text = re.sub(r"\x1b\[[0-9;]*m", "", report.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return "infrastructure failure (no readable comparison report)"
+
+    # Bind every count to compare.py's final summary. A partial report or
+    # timing name earlier in the log cannot establish a measured verdict.
+    summary = re.search(
+        r"^Summary\n=+\n\n  Regressions:[ \t]+([0-9]+)\n"
+        r"  Improvements:[ \t]+([0-9]+)\n  Unchanged:[ \t]+([0-9]+)\n"
+        r"(?:  Missing:[ \t]+([0-9]+)\n)?\n(STATUS: [^\n]+)\n?\Z", text, re.MULTILINE,
+    )
+    if summary is None:
+        return "infrastructure failure (no complete comparison summary)"
+    regressions, improvements, unchanged, missing = (int(count or "0") for count in summary.groups()[:4])
+    footer = summary[5]
+    if comparator == "0" and not regressions and not missing and footer == "STATUS: PASS":
+        if improvements or unchanged:
+            return "clean"
+        return "inconclusive (no matched timings reported)"
+    if comparator == "1" and regressions and footer == "STATUS: REGRESSION DETECTED":
+        if missing:
+            return f"measured regression ({missing} expected benchmark(s) missing)"
+        return "measured regression"
+    if comparator == "1" and not regressions and missing and footer == f"STATUS: INCOMPLETE ({missing} expected benchmark(s) missing)":
+        return "incomplete (missing expected benchmarks)"
+    return "infrastructure failure (comparison exit and final status do not establish a verdict)"
+
+
+MEASURED_ALERTS = {"clean", "improved", "warning", "regression", "critical"}
+
+
+def nonempty_report(path: Path) -> bool:
+    try:
+        return not path.is_symlink() and path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def alert_evidence(outcome: str, verdict: str, has_report: bool) -> str:
+    if outcome in ("skipped", "cancelled"):
+        return outcome
+    if outcome == "failure" and verdict == "critical-gated" and has_report:
+        return "critical"
+    if outcome != "success":
+        return "infrastructure failure (alert step failed)"
+    if verdict == "skipped":
+        return "skipped (no baseline)"
+    if not has_report:
+        return "infrastructure failure (no alert report)"
+    if verdict == "inconclusive":
+        return "inconclusive (no eligible matched timings)"
+    if verdict in MEASURED_ALERTS:
+        return verdict
+    return "infrastructure failure (no alert verdict)"
+
+
+def print_nightly_evidence(nightly_evidence, nightly_alert) -> bool:
+    nightly_complete = True
+    if nightly_evidence is not None:
+        catalyst, compare_step, report, comparator, tee = nightly_evidence
+        comparison = comparison_evidence(compare_step, Path(report), comparator, tee)
+        print(f"  Catalyst gate:        {catalyst or 'unknown'}")
+        print(f"  Baseline comparison:  {comparison}")
+        if comparator and comparator != "skipped":
+            print(f"  Comparator exit:      {comparator}")
+        if tee:
+            print(f"  Logger exit:          {tee}")
+        if not nonempty_report(Path(report)):
+            print(f"  Missing artifact:     {Path(report).name or 'comparison.txt'}")
+        nightly_complete = catalyst == "success" and comparison in ("clean", "measured regression")
+
+    if nightly_alert is not None:
+        alert_step, verdict, report = nightly_alert
+        has_report = nonempty_report(Path(report))
+        alert = alert_evidence(alert_step, verdict, has_report)
+        print(f"  Performance alert:    {alert}")
+        if not has_report:
+            print(f"  Missing artifact:     {Path(report).name or 'alert.md'}")
+        nightly_complete = nightly_complete and alert in MEASURED_ALERTS
+
+    return nightly_complete
+
+
+def print_receipt(data: dict, nightly_evidence=None, nightly_alert=None) -> int:
     """Print benchmark results in receipt format.
 
     Returns the total benchmark count so callers can fail closed when it is
@@ -237,11 +333,15 @@ def print_receipt(data: dict) -> int:
         print(f"  Passed targets:    {passed}")
         print(f"  Failed targets:    {failed}")
     print()
+    nightly_complete = print_nightly_evidence(nightly_evidence, nightly_alert)
+
     if failures:
         names = ", ".join(sorted(failures))
         print(f"STATUS: INCOMPLETE ({len(failures)} categories failed: {names})")
     elif total_benchmarks == 0:
         print("STATUS: INVALID (0 benchmarks -- vacuous run, see #3979)")
+    elif not nightly_complete:
+        print("STATUS: INCOMPLETE (nightly performance evidence)")
     else:
         print("STATUS: COMPLETE")
     print("=" * 50)
@@ -258,20 +358,35 @@ def main():
                         help="Output as markdown")
     parser.add_argument("--receipt", "-r", action="store_true",
                         help="Output as receipt format")
+    parser.add_argument("--nightly-evidence", nargs=5,
+                        metavar=("CATALYST_OUTCOME", "COMPARE_OUTCOME", "COMPARISON_REPORT",
+                                 "COMPARATOR_EXIT", "TEE_EXIT"),
+                        help="Include nightly step outcomes and the comparison report in the receipt")
+    parser.add_argument("--nightly-alert", nargs=3, metavar=("ALERT_OUTCOME", "ALERT_VERDICT", "ALERT_REPORT"),
+                        help="Include the measured performance alert in the receipt")
     args = parser.parse_args()
+
+    if args.receipt and not args.markdown:
+        try:
+            data = load_results(args.file)
+            total_benchmarks = print_receipt(data, args.nightly_evidence, args.nightly_alert)
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError) as error:
+            print(f"Could not read benchmark measurements from {args.file}: {error}", file=sys.stderr)
+            if args.nightly_evidence:
+                print("SUMMARY:")
+                print("  Measurements:         unavailable")
+                print_nightly_evidence(args.nightly_evidence, args.nightly_alert)
+                print("STATUS: INCOMPLETE (unavailable measurements)")
+            sys.exit(1)
+        sys.exit(0 if total_benchmarks > 0 else 1)
 
     if not Path(args.file).exists():
         print(f"Error: File not found: {args.file}", file=sys.stderr)
         sys.exit(1)
 
     data = load_results(args.file)
-
     if args.markdown:
         print_markdown(data)
-    elif args.receipt:
-        total_benchmarks = print_receipt(data)
-        if total_benchmarks <= 0:
-            sys.exit(1)
     else:
         print_pretty(data)
 

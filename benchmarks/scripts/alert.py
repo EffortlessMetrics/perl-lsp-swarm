@@ -328,8 +328,8 @@ def generate_alert_terminal(baseline_file: Path, current_file: Path, config: dic
     return summary, exit_code
 
 
-def generate_alert_markdown(baseline_file: Path, current_file: Path, config: dict) -> str:
-    """Generate markdown alert for GitHub PR comments."""
+def generate_alert_markdown(baseline_file: Path, current_file: Path, config: dict) -> Tuple[str, str]:
+    """Render the markdown report and classify those same measured timings."""
     baseline_data = load_json(baseline_file)
     current_data = load_json(current_file)
 
@@ -340,6 +340,7 @@ def generate_alert_markdown(baseline_file: Path, current_file: Path, config: dic
     baseline_benchmarks = extract_benchmarks(baseline_data)
     current_benchmarks = extract_benchmarks(current_data)
 
+    matched = 0
     alerts = {
         'critical': [],
         'regressions': [],
@@ -370,6 +371,7 @@ def generate_alert_markdown(baseline_file: Path, current_file: Path, config: dic
             if base_ns is None or curr_ns is None:
                 continue
 
+            matched += 1
             pct_change = ((curr_ns - base_ns) * 100.0) / base_ns
             thresholds = get_threshold_for_benchmark(config, category, bench_name)
             status, _, emoji = classify_change(pct_change, thresholds)
@@ -401,8 +403,8 @@ def generate_alert_markdown(baseline_file: Path, current_file: Path, config: dic
     md = []
     md.append("## Performance Benchmark Results")
     md.append("")
-    md.append(f"**Baseline:** v{baseline_version} ({baseline_sha[:8]})")
-    md.append(f"**Current:**  {current_sha[:8]}")
+    md.append(f"**Baseline:** `{baseline_file.name}` v{baseline_version} ({baseline_sha[:8]})")
+    md.append(f"**Current:**  `{current_file.name}` {current_sha[:8]}")
     md.append("")
 
     if alerts['critical']:
@@ -445,7 +447,10 @@ def generate_alert_markdown(baseline_file: Path, current_file: Path, config: dic
                      f"{alert['pct_change']:.1f}% |")
         md.append("")
 
-    if not any([alerts['critical'], alerts['regressions'], alerts['warnings'], alerts['improvements']]):
+    if matched == 0:
+        md.append("No eligible matched timings. The alert verdict is inconclusive.")
+        md.append("")
+    elif not any(alerts.values()):
         md.append("✅ No significant performance changes detected.")
         md.append("")
 
@@ -456,7 +461,13 @@ def generate_alert_markdown(baseline_file: Path, current_file: Path, config: dic
     md.append("")
     md.append("<sub>Thresholds configured in `.ci/benchmark-thresholds.yaml`</sub>")
 
-    return "\n".join(md)
+    verdict = "clean" if matched else "inconclusive"
+    for group, severity in (("critical", "critical"), ("regressions", "regression"),
+                            ("warnings", "warning"), ("improvements", "improved")):
+        if alerts[group]:
+            verdict = severity
+            break
+    return "\n".join(md), verdict
 
 
 def _semver_key(path: Path) -> Tuple[int, ...]:
@@ -477,7 +488,11 @@ def main():
                        help="Output format (default: terminal)")
     parser.add_argument("--check", action="store_true",
                        help="Exit non-zero if critical regression detected")
+    parser.add_argument("--github-output", type=Path,
+                        help="Append the measured markdown report verdict to a GitHub step output file")
     args = parser.parse_args()
+    if args.github_output and args.format != "markdown":
+        parser.error("--github-output requires --format markdown")
 
     # Determine paths
     repo_root = Path(__file__).parent.parent.parent
@@ -512,9 +527,15 @@ def main():
 
     # Generate alert
     if args.format == "markdown":
-        md = generate_alert_markdown(baseline_file, current_file, config)
-        print(md)
-        sys.exit(0)
+        md, verdict = generate_alert_markdown(baseline_file, current_file, config)
+        print(md, flush=True)
+        gated = args.check and verdict == "critical" and config.get("alerting", {}).get("fail_on_critical", False)
+        if args.github_output:
+            with args.github_output.open("a", encoding="utf-8") as out:
+                # A policy exit is meaningful only after the report flushes.
+                output = "critical-gated" if gated else verdict
+                print(f"ALERT_VERDICT={output}", file=out)
+        sys.exit(1 if gated else 0)
     else:
         summary, exit_code = generate_alert_terminal(baseline_file, current_file, config)
         if args.check:

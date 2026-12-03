@@ -17,10 +17,13 @@ ever invoked by hand against an old/partial results file.
 """
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -99,6 +102,129 @@ class FormatResultsReceiptGuardTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("Total benchmarks:  1", proc.stdout)
             self.assertIn("STATUS: COMPLETE", proc.stdout)
+
+    def test_nightly_unavailable_measurements_keep_the_skipped_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            current = Path(tmp) / "latest.json"
+            comparison = Path(tmp) / "comparison.txt"
+            alert = Path(tmp) / "alert.md"
+            for contents in (None, "{", '{"results": [0]}'):
+                with self.subTest(contents=contents):
+                    if contents is not None:
+                        current.write_text(contents)
+                    receipt = _run(_FORMAT_RESULTS, [
+                        str(current), "--receipt", "--nightly-evidence", "cancelled", "skipped",
+                        str(comparison), "", "", "--nightly-alert", "skipped", "", str(alert),
+                    ])
+                    self.assertEqual(receipt.returncode, 1)
+                    self.assertIn("Measurements:         unavailable", receipt.stdout)
+                    self.assertIn("Baseline comparison:  skipped", receipt.stdout)
+                    self.assertIn("Performance alert:    skipped", receipt.stdout)
+                    self.assertIn("Missing artifact:     alert.md", receipt.stdout)
+                    self.assertIn("Missing artifact:     comparison.txt", receipt.stdout)
+                    self.assertIn("STATUS: INCOMPLETE (unavailable measurements)", receipt.stdout)
+
+    def test_nightly_receipt_requires_a_reported_comparison(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            current = Path(tmp) / "latest.json"
+            current.write_text(json.dumps({"results": {"index": {"lookup": {"mean_ns": 100}}}}))
+            report = Path(tmp) / "comparison.txt"
+            compared = _run(_COMPARE, [str(current), str(current), "--fail-on-regression"])
+            self.assertEqual(compared.returncode, 0, compared.stderr)
+            self.assertIn("STATUS: PASS", compared.stdout)
+
+            baseline = Path(tmp) / "baseline.json"
+            baseline.write_text(json.dumps({"results": {"index": {"lookup": {"mean_ns": 50}}}}))
+            regressed = _run(_COMPARE, [str(baseline), str(current), "--fail-on-regression"])
+            self.assertEqual(regressed.returncode, 1, regressed.stderr)
+            self.assertIn("STATUS: REGRESSION DETECTED", regressed.stdout)
+
+            timings = {"lookup": {"mean_ns": 50}, "absent": {"mean_ns": 100}}
+            baseline.write_text(json.dumps({"results": {"index": timings}}))
+            mixed = _run(_COMPARE, [str(baseline), str(current), "--fail-on-regression"])
+            self.assertEqual(mixed.returncode, 1, mixed.stderr)
+            timings["lookup"]["mean_ns"] = 100
+            baseline.write_text(json.dumps({"results": {"index": timings}}))
+            missing = _run(_COMPARE, [str(baseline), str(current), "--fail-on-regression"])
+            self.assertEqual(missing.returncode, 1, missing.stderr)
+
+            baseline.write_text(json.dumps({"results": {}}))
+            empty = _run(_COMPARE, [str(baseline), str(current), "--fail-on-regression"])
+            self.assertEqual(empty.returncode, 0, empty.stderr)
+            self.assertIn("STATUS: PASS", empty.stdout)
+
+            for gate, step, child, tee, log, evidence, status in (
+                ("cancelled", "skipped", "", "", None, "skipped", "INCOMPLETE"),
+                ("success", "success", "skipped", "", None, "skipped (no baseline)", "INCOMPLETE"),
+                ("success", "success", "0", "0", None, "infrastructure failure", "INCOMPLETE"),
+                ("success", "success", "1", "0", "tool error", "infrastructure failure", "INCOMPLETE"),
+                ("success", "success", "1", "0", "STATUS: REGRESSION DETECTED\n",
+                 "infrastructure failure", "INCOMPLETE"),
+                ("success", "success", "0", "0", "  Unchanged:    1\nSTATUS: PASS\n",
+                 "infrastructure failure", "INCOMPLETE"),
+                ("success", "success", "0", "0", "  Unchanged:    1\n" + empty.stdout,
+                 "inconclusive", "INCOMPLETE"),
+                ("cancelled", "skipped", "", "", compared.stdout, "skipped", "INCOMPLETE"),
+                ("success", "success", "0", "0", compared.stdout, "clean", "COMPLETE"),
+                ("success", "success", "0", "0", empty.stdout, "inconclusive", "INCOMPLETE"),
+                ("success", "success", "1", "0", regressed.stdout, "measured regression", "COMPLETE"),
+                ("success", "success", "1", "0", mixed.stdout,
+                 "measured regression (1 expected benchmark(s) missing)", "INCOMPLETE"),
+                ("success", "success", "1", "0", missing.stdout,
+                 "incomplete (missing expected benchmarks)", "INCOMPLETE"),
+                ("success", "success", "0", "0", regressed.stdout, "infrastructure failure", "INCOMPLETE"),
+                ("success", "failure", "1", "1", regressed.stdout, "infrastructure failure", "INCOMPLETE"),
+            ):
+                with self.subTest(gate=gate, step=step, child=child, tee=tee, evidence=evidence):
+                    if log is None:
+                        report.unlink(missing_ok=True)
+                    else:
+                        report.write_text(log)
+                    receipt = _run(_FORMAT_RESULTS, [
+                        str(current), "--receipt", "--nightly-evidence", gate, step, str(report),
+                        child, tee,
+                    ])
+                    # Preserve the measurement integrity exit code and advisory comparison.
+                    self.assertEqual(receipt.returncode, 0, receipt.stderr)
+                    self.assertIn("Total benchmarks:  1", receipt.stdout)
+                    self.assertIn(f"Catalyst gate:        {gate}", receipt.stdout)
+                    self.assertIn(f"Baseline comparison:  {evidence}", receipt.stdout)
+                    if child in ("0", "1"):
+                        self.assertIn(f"Comparator exit:      {child}", receipt.stdout)
+                    if tee:
+                        self.assertIn(f"Logger exit:          {tee}", receipt.stdout)
+                    self.assertRegex(receipt.stdout, rf"(?m)^STATUS: {status}\b")
+
+    @unittest.skipUnless(shutil.which("bash"), "nightly comparison runs under Bash")
+    def test_nightly_pipeline_exports_child_and_logger_exits(self) -> None:
+        workflow = _WORKFLOW.read_text(encoding="utf-8")
+        step = workflow.split("    - name: Compare against baseline\n", 1)[1].split("\n    - name:", 1)[0]
+        body = textwrap.dedent(step.split("      run: |\n", 1)[1])
+        for broken_logger in (False, True):
+            with self.subTest(broken_logger=broken_logger), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                # Use the real Python comparator at the shell launch path without
+                # requiring a build of its Rust forwarding binary.
+                command = root / "benchmarks/scripts/compare.sh"
+                command.parent.mkdir(parents=True)
+                shutil.copyfile(_COMPARE, command)
+                command.chmod(0o755)
+                for name, mean in (("baselines/v1.0.0.json", 100), ("results/latest.json", 150)):
+                    data = root / "benchmarks" / name
+                    data.parent.mkdir()
+                    data.write_text(json.dumps({"results": {"index": {"lookup": {"mean_ns": mean}}}}))
+                if broken_logger:
+                    (root / "comparison.txt").mkdir()
+                output = root / "outputs"
+                proc = subprocess.run(
+                    ["bash", "-e", "-c", body], cwd=root, capture_output=True, text=True,
+                    env={**os.environ, "GITHUB_OUTPUT": str(output)},
+                )
+                self.assertIn("REGRESSION DETECTED", proc.stdout)
+                self.assertEqual(proc.returncode != 0, broken_logger)
+                exits = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(exits["REGRESSION"], "1")
+                self.assertEqual(int(exits["TEE_EXIT"]) != 0, broken_logger)
 
     def test_partial_category_failure_is_incomplete_and_fails(self) -> None:
         """A failed category marker (#17218) must survive to the receipt.
