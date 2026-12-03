@@ -412,6 +412,28 @@ void test('ordinary packaging checks the exact VSIX it just produced', () => {
   ]);
 });
 
+void test('explicit prebuilt inputs require a manifest before touching the VSIX or running VSCE', () => {
+  for (const [key, value] of Object.entries({
+    PERL_LSP_PREBUILT_SERVER_PATH: 'server.bin',
+    PERL_LSP_PREBUILT_DAP_PATH: 'dap.bin',
+    PERL_LSP_VSIX_PROJECTION_INPUT: 'projection.json',
+    PERL_LSP_RUST_TARGET: 'x86_64-unknown-linux-gnu',
+    PERL_LSP_VSCODE_TARGET: 'linux-x64',
+  })) {
+    const env = { [key]: value, PERL_LSP_CANDIDATE_PAYLOAD_MANIFEST: '  ' };
+    /** @type {any} */
+    const fileSystem = {
+      existsSync: (file) => path.basename(file) === vsixName,
+      rmSync: () => assert.fail('removed prior VSIX'),
+    };
+    assert.throws(
+      () => packageVsix(() => assert.fail('VSCE invoked'), fileSystem, env),
+      /requires PERL_LSP_CANDIDATE_PAYLOAD_MANIFEST/,
+      key,
+    );
+  }
+});
+
 void test('ambient native payloads require the candidate manifest path', () => {
   /** @type {any} */
   const ambientFileSystem = {
@@ -419,7 +441,7 @@ void test('ambient native payloads require the candidate manifest path', () => {
     lstatSync: () => ({ isSymbolicLink: () => false }),
   };
   assert.throws(
-    () => preparePrebuiltPayload(ambientFileSystem, { PERL_LSP_VSCODE_TARGET: 'win32-x64' }),
+    () => preparePrebuiltPayload(ambientFileSystem, {}),
     /requires a candidate payload manifest/,
   );
   /** @type {any} */
@@ -428,7 +450,7 @@ void test('ambient native payloads require the candidate manifest path', () => {
     lstatSync: () => ({ isSymbolicLink: () => true }),
   };
   assert.throws(
-    () => preparePrebuiltPayload(danglingLinkFileSystem, { PERL_LSP_VSCODE_TARGET: 'win32-x64' }),
+    () => preparePrebuiltPayload(danglingLinkFileSystem, {}),
     /ambient native payload is a symbolic link/,
   );
 });

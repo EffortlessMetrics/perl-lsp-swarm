@@ -18,6 +18,13 @@ const vsixName = `perl-lsp-rs-${packageManifest.version}.vsix`;
 const vsixPath = path.join(extensionRoot, vsixName);
 const vsceEntry = path.join(extensionRoot, 'node_modules', '@vscode', 'vsce', 'vsce');
 
+const prebuiltInputKeys = [
+  'PERL_LSP_PREBUILT_SERVER_PATH',
+  'PERL_LSP_PREBUILT_DAP_PATH',
+  'PERL_LSP_RUST_TARGET',
+  'PERL_LSP_VSIX_PROJECTION_INPUT',
+];
+
 function sha256(bytes) {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
@@ -135,6 +142,13 @@ function preparePrebuiltPayload(fileSystem = fs, env = process.env, stagingRoot 
     `${process.platform}-${process.arch}`
   ).trim();
   if (!manifestPath) {
+    const explicitTarget = (env.PERL_LSP_VSCODE_TARGET || '').trim();
+    const input = prebuiltInputKeys.find((key) => (env[key] || '').trim());
+    if (input || (explicitTarget && explicitTarget !== 'universal')) {
+      throw new Error(
+        `${input || 'PERL_LSP_VSCODE_TARGET'} requires PERL_LSP_CANDIDATE_PAYLOAD_MANIFEST`,
+      );
+    }
     for (const ambientTarget of [
       'win32-x64',
       'win32-arm64',
@@ -401,12 +415,7 @@ async function packageMappedVsix(
   }
   if (
     topology.vsix.bundled_targets.length !== 0 ||
-    [
-      'PERL_LSP_PREBUILT_SERVER_PATH',
-      'PERL_LSP_PREBUILT_DAP_PATH',
-      'PERL_LSP_RUST_TARGET',
-      'PERL_LSP_VSIX_PROJECTION_INPUT',
-    ].some((key) => (env[key] || '').trim()) ||
+    prebuiltInputKeys.some((key) => (env[key] || '').trim()) ||
     (env.PERL_LSP_VSCODE_TARGET && env.PERL_LSP_VSCODE_TARGET !== 'universal')
   ) {
     throw new Error('Mapped universal packaging refuses native or competing package selection');

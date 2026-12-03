@@ -17,8 +17,10 @@ It is selected with these environment variables:
 The route stages only the validated target members, verifies their archive bytes
 and semantic inventory digest, rejects duplicate or non-regular ZIP payload
 members while streaming their bytes, then restores the worktree. Ordinary binaryless
-packaging remains available without a manifest. Any ambient native server or DAP
-member requires the manifest route.
+packaging remains available without a manifest. Supplying a prebuilt server or
+DAP path, projection input, Rust target, or non-universal VS Code target requires
+a manifest before packaging can replace an existing VSIX. Any ambient native
+server or DAP member also requires the manifest route.
 
 This route does not approve release baselines or publish artifacts. The existing
 inventory checker remains host-platform based, so cross-host and universal-managed
