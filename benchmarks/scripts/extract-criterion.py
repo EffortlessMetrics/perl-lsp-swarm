@@ -152,9 +152,12 @@ def find_criterion_results(base_path: Path) -> "tuple[dict, set]":
             print(f"Warning: Could not parse {estimates_path}: {e}", file=sys.stderr)
             continue
 
-        # Get mean value
-        mean = estimates.get("mean", {})
-        mean_ns = int(mean.get("point_estimate", 0))
+        # A current-run file only proves the benchmark ran if it contains a timing.
+        mean = estimates.get("mean") if isinstance(estimates, dict) else None
+        if not isinstance(mean, dict) or "point_estimate" not in mean:
+            print(f"Warning: Missing mean.point_estimate in {estimates_path}", file=sys.stderr)
+            continue
+        mean_ns = int(mean["point_estimate"])
 
         # Get confidence interval
         low_ns = int(mean.get("confidence_interval", {}).get("lower_bound", mean_ns))

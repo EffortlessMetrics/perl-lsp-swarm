@@ -284,6 +284,27 @@ class CliFailClosedTests(unittest.TestCase):
             strict = self._run(base, output, ["--strict"])
             self.assertNotEqual(strict.returncode, 0)
 
+    def test_missing_mean_cannot_satisfy_a_pinned_timing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "target" / "criterion"
+            group = "lsp_stdio_roundtrip"
+            _write_estimate(root, (group, "completion", "new"), mean_ns=5_100_000)
+            _write_estimate(root, (group, "hover", "base"))
+            fresh = root / group / "hover" / "new"
+            fresh.mkdir()
+            output = base / "latest.json"
+
+            for missing in ({}, {"mean": {}}):
+                with self.subTest(estimates=missing):
+                    (fresh / "estimates.json").write_text(json.dumps(missing))
+                    run = self._run(base, output, ["--strict", "--expect-id", group + "/hover"])
+                    self.assertEqual(run.returncode, 1, run.stderr)
+                    self.assertIn("  - lsp_stdio_roundtrip/hover", run.stderr)
+                    rows = json.loads(output.read_text())["results"]["lsp"]
+                    self.assertNotIn("hover", rows)
+                    self.assertEqual(rows["completion"]["mean_ns"], 5_100_000)
+
     def test_missing_expected_id_fails_closed_under_strict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
