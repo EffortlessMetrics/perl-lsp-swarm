@@ -1,0 +1,275 @@
+# All case IDs inherit this exact subject and transition policy.
+[subject]
+repository = "https://github.com/exodist/DBIx-QuickORM"
+commit = "99d7d6155933efd54ce7d66d8bfeb9e1ebda81a5"
+version = "0.000029"
+
+[transition]
+match = "exact_repository_commit_version"
+otherwise = "unsupported_version / not_proven"
+review = "Diff the pinned source and tests against the proposed commit, adjudicate changed case IDs and limitations, update fixtures and digests, and explicitly decide the supported range. One reviewed commit admits only that exact subject."
+
+[blobs] # Git blob OIDs at subject.commit
+"lib/DBIx/QuickORM.pm" = "8f3e459885c7907b4ba148b714b8c54980f00bbc"
+"lib/DBIx/QuickORM/Connection.pm" = "7ff6601b504c311ddd96fd0512bdbd491a93f2c1"
+"lib/DBIx/QuickORM/Handle.pm" = "fb8030c6bf798c8121f72b2a92238b5e9087acaa"
+"lib/DBIx/QuickORM/Iterator.pm" = "a08e45e37659ab11633b963c720dcfc8e6814262"
+"lib/DBIx/QuickORM/Manual/Schema.pm" = "553782d3fa3915ca5c1efae3b7028fe8d490b0b6"
+"lib/DBIx/QuickORM/ORM.pm" = "c4783b01b6c7d1862b76144af8dac8efcb923a77"
+"lib/DBIx/QuickORM/Role/Handle.pm" = "b68fa4eaf63581b2fb6ae138570eaf7c3415a661"
+"lib/DBIx/QuickORM/Role/Row.pm" = "4184a666fd9c27bc52923004feed10c9b4a3783d"
+"lib/DBIx/QuickORM/Role/Source.pm" = "c642bcb4d1de0ae6f253252195b21eb830131e33"
+"lib/DBIx/QuickORM/Row.pm" = "79cf6bcda6a6e731b2fc3bd0734bc80c7b6dc723"
+"lib/DBIx/QuickORM/Schema.pm" = "2c964f0fe978600a4556578d9ba697ad2295611b"
+"lib/DBIx/QuickORM/Schema/Autofill.pm" = "4f2f7b9e3f44b8795f538578c08c1d0bba1a349b"
+"t/AI/autoname_hook_threading.t" = "d7c2fb024d6796d15e8642de8b8a9b3c9b3a793e"
+"t/AI/autorow_collision_cross_pass.t" = "ab1027ab6fdb5d25fe8a6b54a905a7daaa87f868"
+"t/AI/autorow_column_collision.t" = "8a04de33da70388b7282fe298ca5eac2f44335a4"
+"t/AI/dsl_audit.t" = "c3e6e234391c465d3ccd53ed2ae894f1a9fa8f2c"
+"t/AI/dsl_correctness.t" = "6add3664c41d5c06fe31726a65c6adc9ae011077"
+"t/AI/dsl_import_options.t" = "7cb1a02e5c47f3001f03fb708688c2b3afe457d6"
+"t/AI/dsl_redefine_croak.t" = "d4f116f347bdd32c243621b899666c9fe99a99b0"
+"t/AI/dsl_two_orm_inline.t" = "ca62ab69880c5583409434e439f9b16e7b7819af"
+"t/AI/quick.t" = "11640da9bd521575c554f4f612360b09a1b8eaa6"
+"t/AI/schema_merge_db_name_alias.t" = "16a6f32f47379579767705ffad6e4f29c06dd4f1"
+"t/autorow.t" = "c07f3d5d345c11a6053982e01835ad4b1cee46f4"
+"t/interface.t" = "584200fc5b15fc4319e70cc8cf4c89898caa709f"
+
+[[cases]]
+case_id = "import.mode"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:84-107", "t/AI/dsl_import_options.t:8-26"]
+proposition = "An omitted or undefined type selects orm. Explicit table creates a table builder. Other defined type strings croak before installation."
+limitation = "Both modes wrap the DSL list. A table import does not itself install a downstream importer or remove one left by an earlier import."
+consumers = [13235, 13380, 13383, 13403]
+
+[[cases]]
+case_id = "import.filter"
+example = "use DBIx::QuickORM rename => { table => 't' }, only => ['table'], skip => { t => 1 };"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:118-134", "t/interface.t:100-109", "t/AI/dsl_import_options.t:28-40"]
+proposition = "Rename chooses the local name. Either the original or renamed name can select a DSL export in only or exclude it in skip. Skip is evaluated first."
+limitation = "Only is an array reference, skip and rename are hash references in this cohort. Perl truth and defined-or govern values. A skipped name does not erase an earlier binding."
+consumers = [13238, 13403, 13405, 13440]
+
+[[cases]]
+case_id = "import.machinery"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:97-107", "lib/DBIx/QuickORM.pm:118-134", "t/AI/dsl_import_options.t:8-19"]
+proposition = "Every import proposes a builder closure. ORM mode also proposes an import closure that forwards the downstream caller and arguments. Both bypass only and skip, including an empty only list."
+limitation = "Rename and same-local-name collisions still apply. A closure renamed away from import is not the ordinary downstream import entry point."
+consumers = [13235, 13238, 13239, 13403, 13410]
+
+[[cases]]
+case_id = "import.reinstall"
+example = "use DBIx::QuickORM type => 'table'; use DBIx::QuickORM; # builder now closes over the second instance"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:82-106", "lib/DBIx/QuickORM.pm:109-135"]
+proposition = "Each import creates a new package-scoped builder. Installing again into the same local CODE slot replaces its previous callable with the new wrapper."
+limitation = "Source-derived for successive completed imports with a unique winner per local name. Code references captured before replacement still refer to the old callable. #13407 owns process observations."
+consumers = [13238, 13405, 13407]
+
+[[cases]]
+case_id = "import.alias_survival"
+example = "use DBIx::QuickORM type => 'table', rename => { table => 't' }; use DBIx::QuickORM; # t still closes over the first instance"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:82-106", "lib/DBIx/QuickORM.pm:109-135", "lib/DBIx/QuickORM.pm:149-169"]
+proposition = "The package ledger accumulates installed local names. Importing again with different aliases, or following a table alias with an ORM import, leaves an untouched earlier alias bound to its original builder."
+limitation = "A later install into that alias or unimport changes this outcome. The latest import options alone do not describe package state. This is a source inference pending the #13407 process oracle."
+consumers = [13238, 13405, 13407, 13410]
+
+[[cases]]
+case_id = "import.collision"
+example = "use DBIx::QuickORM rename => { table => 'build', view => 'build' }; # build exists, target undetermined"
+basis = "hash_order"
+evidence = ["lib/DBIx/QuickORM.pm:118-134"]
+proposition = "Within one import only the first eligible export for each local name is installed. With one eligible source the owner is determinate. Two eligible distinct sources renamed to one local name compete in Perl hash iteration order."
+limitation = "The existence of the slot does not identify its winning closure. No winner or winner frequencies are asserted. Distinct sequential imports use the reinstall rule."
+consumers = [13238, 13403, 13405, 13407]
+
+[[cases]]
+case_id = "import.unimport"
+example = "use DBIx::QuickORM rename => { table => 't' }; no DBIx::QuickORM; # t's CODE slot is gone"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:149-181", "t/AI/dsl_import_options.t:28-40"]
+proposition = "Unimport uses the caller ledger when present. It removes the current CODE slot at each tracked local spelling, including renamed exports, and reinstalls the defined SCALAR, HASH, ARRAY, FORMAT and IO slots. The ledger persists."
+limitation = "No callable identity comparison protects a later foreign replacement at a tracked name. With no ledger it falls back to the DSL list plus builder. Other packages have separate ledgers."
+consumers = [13238, 13405, 13407, 13441]
+
+[[cases]]
+case_id = "import.downstream"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:105-107", "lib/DBIx/QuickORM.pm:383-404", "lib/DBIx/QuickORM.pm:2955-2962"]
+proposition = "With the generated import installed, zero downstream arguments installs qorm, one defined name installs the helper under that name, and extra arguments croak before assigning a slot. One undef also selects qorm."
+limitation = "The internal caller argument is required and excluded from that count. Helper invocation and its argument-dependent return types are a different operation."
+consumers = [13239, 13410, 13413, 13440]
+
+[[cases]]
+case_id = "import.explicit_empty"
+example = "use My::ORM (); # direct control: use My::ORM;"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:13-17", "lib/DBIx/QuickORM.pm:105-107", "lib/DBIx/QuickORM.pm:383-394"]
+proposition = "Perl use My::ORM () loads the module and suppresses import. With no call to the generated importer this statement installs no downstream helper. Bare use My::ORM invokes import with zero user arguments."
+limitation = "This is Perl call-site behavior. It says nothing about unrelated module initialization or an already-existing helper. QuickORM itself uses the empty-list idiom on dependencies."
+consumers = [13235, 13239, 13383, 13413]
+
+[[cases]]
+case_id = "table.one_shot"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:920-955", "lib/DBIx/QuickORM/Manual/Schema.pm:188-212"]
+proposition = "After a successful root table-mode build, table and view both call unimport_from on the builder package, consuming the tracked DSL slots including aliases."
+limitation = "Consumption acts on installed names. Saved callable references or explicit reimport are separate routes. Cleanup precedes row-base loading, so a later load failure can leave slots removed."
+consumers = [13238, 13243, 13405, 13415, 13441]
+
+[[cases]]
+case_id = "table.kind"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:920-940", "lib/DBIx/QuickORM.pm:946-955", "t/interface.t:835-854"]
+proposition = "Table and view declarations both build a TABLE frame. Its class marker is DBIx::QuickORM::Schema::Table or DBIx::QuickORM::Schema::View respectively."
+limitation = "The marker identifies the metadata class. It does not identify the effective row class or bless the returned frame."
+consumers = [13243, 13415, 13419]
+
+[[cases]]
+case_id = "table.row_base"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:941-953", "lib/DBIx/QuickORM.pm:1242-1251", "lib/DBIx/QuickORM/Manual/Schema.pm:188-192", "t/interface.t:835-851"]
+proposition = "A successful package build loads the declared row_class or defaults to DBIx::QuickORM::Row, writes the importing package into both row_class fields, and appends the loaded base to that package’s @ISA."
+limitation = "Existing parents are preserved. A literal class request alone cannot prove a successful module load."
+consumers = [13243, 13415, 13419]
+
+[[cases]]
+case_id = "table.qorm_table"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:908-918", "lib/DBIx/QuickORM.pm:943-955", "t/AI/dsl_audit.t:118-137", "t/interface.t:841-854"]
+proposition = "The installed qorm_table closure returns a fresh copy of the metadata frame. Plain hash and array contents are copied recursively, scalar references are copied and code references retained."
+limitation = "The immediate result is a frame hash, not an instance of the class named inside it. Other reference types pass through unchanged."
+consumers = [13243, 13247, 13258, 13419]
+
+[[cases]]
+case_id = "table.manual_field"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:949-953", "lib/DBIx/QuickORM.pm:1024-1040", "lib/DBIx/QuickORM/Row.pm:380-391", "lib/DBIx/QuickORM/Row.pm:436-440"]
+proposition = "A manually declared column contributes column metadata. Rows expose field/fields access. The table-package build installs qorm_table and does not manufacture a method per column."
+limitation = "Manually supplied methods, inherited methods and autorow accessors each need their own evidence."
+consumers = [13243, 13245, 13258, 13426]
+
+[[cases]]
+case_id = "schema.containment"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:1395-1411", "lib/DBIx/QuickORM.pm:824-842", "lib/DBIx/QuickORM.pm:958-959", "lib/DBIx/QuickORM.pm:997-999", "t/AI/dsl_two_orm_inline.t:15-54"]
+proposition = "An ORM can capture an inline schema by reference or fetch a named registry schema. Inline schemas in distinct ORMs can use the same name. Schema tables and views occupy its tables map."
+limitation = "A second schema in the same ORM croaks. Module discovery, callbacks and plugin effects cannot be enumerated from a literal containment declaration."
+consumers = [13245, 13421, 13426]
+
+[[cases]]
+case_id = "schema.names"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:997-999", "lib/DBIx/QuickORM.pm:1233-1251", "t/interface.t:1327-1358"]
+proposition = "db_name records the physical spelling on table, DB or column metadata. The logical declaration name remains separate. An inline table starts with the schema row_class and can specify its own."
+limitation = "A source spelling cannot establish database existence or successful runtime class loading."
+consumers = [13245, 13421, 13426]
+
+[[cases]]
+case_id = "schema.columns"
+example = "columns(qw(a b), {}); # define; columns(qw(a b)) alone looks up those names"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:1024-1045", "lib/DBIx/QuickORM.pm:1066-1094", "lib/DBIx/QuickORM.pm:1100-1121", "lib/DBIx/QuickORM.pm:1540-1554", "lib/DBIx/QuickORM.pm:2530-2543", "t/AI/dsl_correctness.t:34-50"]
+proposition = "column builds ordered field metadata when given a builder, metadata hash or defining options. columns delegates per scalar name with at most one shared hash and one callback. A truthy name alone takes the lookup branch and croaks if absent."
+limitation = "The POD convenience spelling columns(@names) alone does not prove new fields. Named callbacks, dynamically loaded types and affinity values have independent evidence requirements."
+consumers = [13245, 13259, 13426]
+
+[[cases]]
+case_id = "schema.conflict"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:1563-1595", "t/AI/dsl_redefine_croak.t:23-72"]
+proposition = "In a named hash registry a distinct new frame at an occupied name croaks. Reopening the same alt frame is allowed. Equal local names in different schema registries do not conflict."
+limitation = "The guard is specific to the hash-registry branch. Dynamic callbacks can change the frame before registration."
+consumers = [13245, 13259, 13421, 13443]
+
+[[cases]]
+case_id = "schema.table_class"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:873-881", "lib/DBIx/QuickORM.pm:961-991", "t/AI/dsl_correctness.t:99-130"]
+proposition = "The class convenience form loads the package, calls qorm_table, checks a present kind marker, and installs the returned frame under the explicit or returned name. A conflicting present marker croaks."
+limitation = "This direct slot assignment does not use the inline duplicate-frame guard. The class result and optional callback require execution."
+consumers = [13245, 13415, 13421]
+
+[[cases]]
+case_id = "schema.primary_key"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:1260-1293", "t/AI/dsl_correctness.t:68-96"]
+proposition = "The table form takes an ordered nonempty field list. The column form takes its containing field with no field arguments. Repeating a key croaks unless override is true."
+limitation = "These are declared fields and ordering, without proof of a matching live database key."
+consumers = [13245, 13259, 13427, 13443]
+
+[[cases]]
+case_id = "schema.index"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:1002-1022", "lib/DBIx/QuickORM.pm:1295-1322", "t/interface.t:630-636"]
+proposition = "unique stores the declared column list under a sorted-name key and appends a unique index. index returns a descriptor in value context and appends it to table metadata in void context."
+limitation = "Declaration context matters. Two identical unique declarations can append twice even when their map keys coincide."
+consumers = [13245, 13427]
+
+[[cases]]
+case_id = "schema.link"
+basis = "source_review"
+evidence = ["lib/DBIx/QuickORM.pm:1324-1392", "t/AI/dsl_correctness.t:52-66", "t/interface.t:643-651"]
+proposition = "A schema link requires exactly two endpoints. A column link supplies its own table and column plus one remote endpoint. Explicit aliases, endpoint columns and the declaration site are retained."
+limitation = "These are declared relationships. Neither cardinality discovered later nor a callable accessor follows from an endpoint spelling alone."
+consumers = [13245, 13259, 13428, 13443]
+
+[[cases]]
+case_id = "runtime.autofill"
+basis = "database"
+evidence = ["lib/DBIx/QuickORM/Connection.pm:227-253", "lib/DBIx/QuickORM/Schema.pm:178-185", "t/AI/schema_merge_db_name_alias.t:45-53"]
+proposition = "With autofill a connection introspects via the dialect. A declared schema merges into the introspected schema, rekeying aliased physical names. Without a declaration it clones the introspected schema. Without autofill it clones the declared schema."
+limitation = "An activation or source declaration cannot enumerate introspected columns, keys or final merged metadata."
+consumers = [13248, 13250, 13377, 13433]
+
+[[cases]]
+case_id = "runtime.autorow"
+basis = "runtime"
+evidence = ["lib/DBIx/QuickORM.pm:272-319", "lib/DBIx/QuickORM.pm:625-638", "t/autorow.t:16-49"]
+proposition = "autorow registers a post_table hook. It derives a package suffix from the table name or supplied callback, attempts to load the per-table class, supplies a parent for empty @ISA and marks the runtime table for accessor generation."
+limitation = "Generation needs runtime table data, class loading and hook results. A load error other than the expected missing-module case can propagate."
+consumers = [13248, 13377]
+
+[[cases]]
+case_id = "runtime.process_name"
+basis = "runtime"
+evidence = ["lib/DBIx/QuickORM.pm:199-210", "lib/DBIx/QuickORM.pm:248-254", "lib/DBIx/QuickORM.pm:265-270", "t/AI/quick.t:78-100"]
+proposition = "quick with autorow set to 1 chooses DBIx::QuickORM::Row::Auto followed by a process-local incrementing counter. A different true prefix is used directly. The default leaves autorow disabled."
+limitation = "The counter depends on previous calls. No exact generated name is portable across independent processes."
+consumers = [13248, 13377]
+
+[[cases]]
+case_id = "runtime.accessors"
+basis = "runtime"
+evidence = ["lib/DBIx/QuickORM/Schema.pm:92-99", "lib/DBIx/QuickORM/Schema/Autofill.pm:246-292", "t/autorow.t:16-49"]
+proposition = "For marked tables, generated field accessors call field. Relationship accessors call obtain for a unique link or follow otherwise. Without aliases the default is the target name or that name with s appended."
+limitation = "Resolved links, runtime table columns, naming hooks and collisions determine which accessors exist."
+consumers = [13245, 13248, 13258, 13377]
+
+[[cases]]
+case_id = "runtime.hooks"
+basis = "callback"
+evidence = ["lib/DBIx/QuickORM.pm:641-714", "lib/DBIx/QuickORM/Schema/Autofill.pm:130-145", "t/AI/autoname_hook_threading.t:59-86"]
+proposition = "autoname registers callbacks for table names, link aliases and field/link accessor names. Raw hooks run in registration order with the preceding result. A false link-alias result leaves later naming hooks a chance."
+limitation = "Callback return values and side effects are runtime boundaries. A declaration establishes configuration only."
+consumers = [13248, 13250, 13377]
+
+[[cases]]
+case_id = "runtime.collision"
+basis = "runtime"
+evidence = ["lib/DBIx/QuickORM/Schema/Autofill.pm:235-292", "t/AI/autorow_collision_cross_pass.t:33-75", "t/AI/autorow_column_collision.t:24-35"]
+proposition = "Generated column claims persist per autofill object and row class. Reinstalling the same column is skipped. Distinct columns mapping to one accessor, a link conflicting with a claimed column, or conflicting links claimed in the same pass croak. An existing local code slot is preserved when no earlier collision guard fires."
+limitation = "The explicit-slot guard inspects the row package itself. It does not establish precedence for inherited methods. Link claims are per pass."
+consumers = [13248, 13258, 13377]
+
+[[cases]]
+case_id = "api.return_registry"
+basis = "delegated"
+evidence = ["lib/DBIx/QuickORM.pm:383-405", "lib/DBIx/QuickORM/Connection.pm:861-862", "lib/DBIx/QuickORM/Handle.pm:1899-1900", "lib/DBIx/QuickORM/Iterator.pm:106-106", "lib/DBIx/QuickORM/ORM.pm:1-6", "lib/DBIx/QuickORM/Role/Handle.pm:107-107", "lib/DBIx/QuickORM/Role/Row.pm:183-183", "lib/DBIx/QuickORM/Role/Source.pm:97-97", "lib/DBIx/QuickORM/Row.pm:436-440"]
+proposition = "Use the dedicated #13374 registry quickorm.api-return.1.v1 and its receiver, arguments, context and limitation rows. Its nine upstream files are bound here to this same commit and version."
+limitation = "The references identify the file set. Method-level propositions and uncovered methods belong to the dedicated registry. No provider or type inference is admitted by this binding."
+consumers = [13247, 13250, 13374, 13429, 13430, 13431, 13432, 13447]
