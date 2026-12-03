@@ -846,9 +846,16 @@ impl CheckpointedIncrementalParser {
             self.token_cache.cache_tokens(start, end, newly_lexed_parser_tokens);
         }
 
-        // Drive the parse from the pre-assembled token stream — no re-lexing.
+        // A buffered stream cannot authorize a contextual angle scan. Rebuild
+        // both caches and the tree from the edited source on that typed refusal.
         let mut parser = Parser::from_tokens(parser_tokens, &self.source);
-        let tree = parser.parse()?;
+        let tree = match parser.parse() {
+            Err(ParseError::AngleContextFallback { .. }) => {
+                self.stats.cache_misses += 1;
+                self.parse_with_checkpoints()?
+            }
+            result => result?,
+        };
         self.tree = Some(tree.clone());
 
         Ok(tree)
@@ -1004,6 +1011,22 @@ mod tests {
         let mut full = CheckpointedIncrementalParser::new();
         let full_tree = must(full.parse(expected_source));
         assert_eq!(incremental_tree, full_tree, "incremental tree diverged from fresh full parse");
+    }
+
+    #[test]
+    fn checkpoint_edit_rebuilds_angle_from_live_source() {
+        let source = "my $value = <a b>; my $after = 7;";
+        let mut incremental = CheckpointedIncrementalParser::new();
+        must(incremental.parse(source.to_owned()));
+        let start = must_some(source.find('7'));
+        let edit = SimpleEdit { start, end: start + 1, new_text: "8".to_owned() };
+        let tree = must_with(incremental.apply_edit(&edit), "buffered angle needs live rebuild");
+        let stats = incremental.stats();
+        assert_eq!(stats.checkpoints_used, 1);
+        assert!(stats.tokens_reused > 0 && stats.tokens_relexed > 0, "{stats:?}");
+        let edited = source.replace('7', "8");
+        assert_eq!(tree, must(Parser::new(&edited).parse()));
+        assert_eq!(incremental.tree.as_ref(), Some(&tree));
     }
 
     #[test]
