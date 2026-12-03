@@ -5,13 +5,11 @@ Run from the perl-lsp repository: python3 scripts/ci/test2_target_slot_oracle.py
 """
 import argparse
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import tarfile
 import tempfile
 
 COMMIT = "9545e6eebffc1662d50414bf1ed6c09fb229206d"
@@ -89,7 +87,7 @@ if ($loaded) {
     }
 }
 my %modules;
-for my $file (qw(Test2/V0.pm Test2/Tools/Target.pm Test2/Util/Importer.pm Test/More.pm)) {
+for my $file (qw(Test2/V0.pm Test2/Util.pm Test2/Tools/Target.pm Test2/Util/Importer.pm Test/More.pm)) {
     next unless exists $INC{$file};
     (my $package = $file) =~ s/\.pm$//;
     $package =~ s{/}{::}g;
@@ -105,21 +103,24 @@ def digest(data):
 
 
 def git(checkout, *args):
-    return subprocess.check_output(["git", "-C", str(checkout), *args])
+    return subprocess.check_output(["git", "--no-replace-objects", "-C", str(checkout), *args],
+                                   env={"PATH": os.defpath, "LC_ALL": "C"})
 
 
 def materialize_library(checkout, root):
     tree = git(checkout, "rev-parse", f"{COMMIT}^{{tree}}").decode().strip()
     if tree != TREE:
         raise ValueError(f"unexpected upstream tree {tree}")
-    # Read committed bytes even if the caller's checkout has unrelated or modified modules.
-    archive = git(checkout, "archive", COMMIT, "lib")
-    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-        for member in tar:
-            if member.isfile():
-                dest = root / member.name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(tar.extractfile(member).read())
+    # Read blobs directly so local archive attributes cannot omit or rewrite modules.
+    entries = git(checkout, "ls-tree", "-r", "-z", COMMIT, "--", "lib")
+    for entry in entries.removesuffix(b"\0").split(b"\0"):
+        header, name = entry.split(b"\t", 1)
+        mode, kind, object_id = header.split()
+        if mode != b"100644" or kind != b"blob":
+            raise ValueError(f"unexpected pinned library entry {entry!r}")
+        path = root / os.fsdecode(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(git(checkout, "cat-file", "blob", object_id.decode("ascii")))
 
 
 def run(checkout, root, perl):
@@ -146,7 +147,7 @@ def run(checkout, root, perl):
             raise ValueError(f"{case}: unsupported Perl {observed['perl']} (expected 5.40.1)")
         required = set()
         if case.startswith("v0-"):
-            required.update(("Test2/V0.pm", "Test2/Tools/Target.pm", "Test2/Util/Importer.pm"))
+            required.update(("Test2/V0.pm", "Test2/Util.pm", "Test2/Tools/Target.pm", "Test2/Util/Importer.pm"))
         elif case == "test-more-todo":
             required.add("Test/More.pm")
         if not required.issubset(observed["modules"]):
@@ -167,7 +168,7 @@ def run(checkout, root, perl):
                      "disposition": "target_load_failure" if expected is None else "imported",
                      "slots": observed["slots"], "modules": sorted(observed["modules"])})
     return {"oracle": "test2-target-slots/v1", "upstream_commit": COMMIT, "upstream_tree": TREE,
-            "repository_head": git(Path.cwd(), "rev-parse", "HEAD").decode().strip(),
+            "repository_head": git(Path(__file__).resolve().parent, "rev-parse", "HEAD").decode().strip(),
             "harness_sha256": digest(Path(__file__).read_bytes()), "modules": modules,
             "fixture_sha256": {k: digest(v.encode()) for k, v in FIXTURES.items()},
             "perl": observed["perl"], "arch": observed["arch"], "perl_sha256": digest(Path(perl).read_bytes()),
