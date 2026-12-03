@@ -110,6 +110,7 @@ pub fn perl_lexer::CheckpointCache::is_empty(&self) -> bool
 pub fn perl_lexer::CheckpointCache::len(&self) -> usize
 pub fn perl_lexer::CheckpointCache::new(max_checkpoints: usize) -> perl_lexer::CheckpointCache
 pub struct perl_lexer::checkpoint::CheckpointDiff
+pub perl_lexer::checkpoint::CheckpointDiff::angle_budget_changed: bool
 pub perl_lexer::checkpoint::CheckpointDiff::context_changed: bool
 pub perl_lexer::checkpoint::CheckpointDiff::delimiter_stack_changed: bool
 pub perl_lexer::checkpoint::CheckpointDiff::eof_state_changed: bool
