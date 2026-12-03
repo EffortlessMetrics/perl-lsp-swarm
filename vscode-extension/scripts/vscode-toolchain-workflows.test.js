@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
+const yaml = require('js-yaml');
 const { constructCandidateArtifactManifest } = require('./run-local-vsix-smoke.js');
 
 const extensionRoot = path.resolve(__dirname, '..');
@@ -21,6 +22,31 @@ const extensionWorkflows = [
 function readWorkflow(name) {
   return fs.readFileSync(path.join(repositoryRoot, '.github', 'workflows', name), 'utf8');
 }
+
+void test('the ordinary Linux published smoke receives the complete dispatch identity', () => {
+  /** @typedef {Record<string, string>} Env */
+  /** @typedef {{env: Env, steps: {name: string, env?: Env}[]}} SmokeJob */
+  const workflow = /** @type {{jobs: Record<string, SmokeJob>}} */ (
+    yaml.load(readWorkflow('vscode-published-extension-smoke.yml'))
+  );
+  const job = workflow.jobs['published-extension-smoke'];
+  assert.ok(job, 'missing published extension smoke job');
+  const step = job.steps.find((step) => step.name === 'Run published extension smoke under Xvfb');
+  assert.ok(step, 'missing ordinary Linux published smoke');
+  const env = { ...job.env, ...step.env };
+  for (const [key, input] of Object.entries({
+    PERL_LSP_CANDIDATE_ID: 'candidate_id',
+    PERL_LSP_ARTIFACT_SET_ID: 'artifact_set_id',
+    PERL_LSP_CURRENT_SOURCE_SHA: 'frozen_product_sha',
+    PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST: 'candidate_artifact_manifest',
+  })) {
+    assert.equal(
+      env[key],
+      `\${{ matrix.os == 'ubuntu-latest' && github.event_name == 'workflow_dispatch' && inputs.${input} || '' }}`,
+      key,
+    );
+  }
+});
 
 void test('extension workflows use the repository-owned setup action', () => {
   for (const name of extensionWorkflows) {

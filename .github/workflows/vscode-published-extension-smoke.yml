@@ -66,6 +66,7 @@ jobs:
       # matrix entry instead (`matrix.os == 'ubuntu-latest'` is the Linux leg).
       PERL_LSP_CANDIDATE_ID: ${{ matrix.os == 'ubuntu-latest' && github.event_name == 'workflow_dispatch' && inputs.candidate_id || '' }}
       PERL_LSP_ARTIFACT_SET_ID: ${{ matrix.os == 'ubuntu-latest' && github.event_name == 'workflow_dispatch' && inputs.artifact_set_id || '' }}
+      PERL_LSP_CURRENT_SOURCE_SHA: ${{ matrix.os == 'ubuntu-latest' && github.event_name == 'workflow_dispatch' && inputs.frozen_product_sha || '' }}
       PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST: ${{ matrix.os == 'ubuntu-latest' && github.event_name == 'workflow_dispatch' && inputs.candidate_artifact_manifest || '' }}
 
     steps:
@@ -98,7 +99,6 @@ jobs:
         env:
           PERL_LSP_PACKAGED_BUNDLE_SMOKE: '1'
           PERL_LSP_SMOKE_SOURCE_LABEL: packaged-bundle
-          PERL_LSP_CURRENT_SOURCE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.frozen_product_sha || '' }}
         run: xvfb-run -a npm run test:published
 
       - name: Assemble and validate installed acceptance fan-in
