@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Schema-only contract checks for the #11470 standalone installer packet.
+"""Schema-only contract checks for standalone candidates and owned state.
 
-The three published JSON Schemas must reject, without the Rust example
+The three owned-state JSON Schemas must reject, without the Rust example
 validator, the structural contradictions that validate_manifest /
 validate_plan_against_current_manifest / validate_result reject. Committed
 positive fixtures stay schema-valid; every encoded law is probed with a minimal
@@ -12,6 +12,7 @@ import copy
 import importlib
 import json
 import unittest
+from itertools import product
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -62,6 +63,75 @@ def _validator(schema_path):
 
 def _load(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+class StandaloneCandidateProductUnitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        jsonschema = importlib.import_module("jsonschema")
+        referencing = importlib.import_module("referencing")
+        schema = _load(SCHEMA_DIR / "standalone_candidate.v1.schema.json")
+        jsonschema.Draft202012Validator.check_schema(schema)
+        cls.validator = jsonschema.Draft202012Validator(schema)
+        registry = referencing.Registry().with_resource(
+            schema["$id"], referencing.Resource.from_contents(schema)
+        )
+        cls.staged = jsonschema.Draft202012Validator(
+            {"$ref": schema["$id"] + "#staged_product_unit", "unevaluatedProperties": False},
+            registry=registry,
+        )
+        cls.fixtures = FIXTURE_DIR.parent / "standalone_candidate_selection"
+
+    def test_authored_candidates(self):
+        for name, accepted in (
+            ("01_complete_archive_pair", True),
+            ("02_historical_server_only", True),
+            ("03_exact_source_server_only", True),
+            ("13_source_mode_as_pair_rejected", False),
+            ("14_dap_preview_cannot_weaken_pair", False),
+            ("15_local_development_non_authoritative", False),
+        ):
+            with self.subTest(name=name):
+                (candidate,) = _load(self.fixtures / f"{name}.json")["candidates"]
+                self.assertEqual(self.validator.is_valid(candidate), accepted)
+
+    def test_only_exact_mode_disposition_and_role_sets_are_admitted(self):
+        (candidate,) = _load(self.fixtures / "01_complete_archive_pair.json")["candidates"]
+        server, dap = candidate["members"]
+        allowed = {
+            ("release_archive", "archive_pair_required", ("perl_dap_adapter", "perllsp_server")),
+            ("release_archive", "historical_server_only", ("perllsp_server",)),
+            ("exact_registry_source", "advanced_source_server_only", ("perllsp_server",)),
+        }
+        modes = ("release_archive", "exact_registry_source", "explicit_local_development")
+        units = ("archive_pair_required", "historical_server_only", "advanced_source_server_only")
+        member_sets = ([], [server], [dap], [server, dap], [dap, server],
+                       [dap, dap], [server, server], [server, dap, server])
+        for mode, unit, members in product(modes, units, member_sets):
+            roles = tuple(member["role"] for member in members)
+            with self.subTest(mode=mode, unit=unit, roles=roles):
+                staged = dict(source_mode=mode, product_unit_disposition=unit, members=members)
+                expected = (mode, unit, tuple(sorted(roles))) in allowed
+                self.assertEqual(self.validator.is_valid({**candidate, **staged}), expected)
+                self.assertEqual(self.staged.is_valid(staged), expected)
+
+    def test_staging_requires_the_complete_member_evidence_shape(self):
+        (candidate,) = _load(self.fixtures / "01_complete_archive_pair.json")["candidates"]
+        staged = {key: candidate[key] for key in ("source_mode", "product_unit_disposition", "members")}
+        for key in staged:
+            with self.subTest(missing=key):
+                self.assertFalse(self.staged.is_valid({k: v for k, v in staged.items() if k != key}))
+        for key in ("role", "artifact_sha256", "observation_packet_sha256", "subject_binding"):
+            with self.subTest(missing_member_field=key):
+                incomplete = copy.deepcopy(staged)
+                del incomplete["members"][1][key]
+                self.assertFalse(self.staged.is_valid(incomplete))
+        for key in ("artifact_sha256", "observation_packet_sha256", "subject_binding"):
+            with self.subTest(malformed_digest=key):
+                malformed = copy.deepcopy(staged)
+                malformed["members"][1][key] += "\n"
+                self.assertFalse(self.staged.is_valid(malformed))
+        self.assertFalse(self.validator.is_valid({**candidate, "complete": True}))
 
 
 class StandaloneContractSchemaTests(unittest.TestCase):
