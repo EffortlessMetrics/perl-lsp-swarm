@@ -1,7 +1,10 @@
 use perl_parser_core::error::{
     ParseCompletion, ParseCompletionClass, ParseCompletionValidationError, ParseOutput,
 };
+use perl_parser_core::{Parser, ParserConfigIdentity, ParserOperationId};
 use perl_source_identity::ContentDigest;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use thiserror::Error;
 
 use super::geometry_attachment::{
@@ -94,12 +97,12 @@ pub enum ParseSnapshotStrategy {
 /// This is the sole owned authority binding exact source identity, parser-state
 /// lifetime, generation, terminal disposition, production strategy, native
 /// parser output, and the source-geometry availability attachment. Construct it
-/// through [`ParseSnapshot::from_output`]; fields are private so no consumer can
-/// assemble an inconsistent `{source, instance, generation, output, geometry}`
-/// combination directly.
+/// by parsing the supplied source. A detached [`ParseOutput`] is a compatibility
+/// projection and cannot supply a snapshot's operation or source identity.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ParseSnapshot {
+    operation_id: ParserOperationId,
     generation: ParseGeneration,
     content_digest: ContentDigest,
     source_len: usize,
@@ -110,44 +113,81 @@ pub struct ParseSnapshot {
 }
 
 impl ParseSnapshot {
-    /// Build a snapshot for a new independent parser-state lifetime.
-    ///
-    /// The source identity is the canonical `source_identity.v1`
-    /// [`ContentDigest`] (SHA-256, domain-separated), so a collision cannot
-    /// authorize cross-source reuse. Current constructors retain an explicit
-    /// geometry-unavailable attachment until the canonical same-operation
-    /// producer in #13978/#13980 is available.
+    /// Parse the exact supplied source once with the native production defaults.
     #[must_use]
-    pub fn from_output(
-        source: &str,
-        generation: ParseGeneration,
-        strategy: ParseSnapshotStrategy,
-        parse_output: ParseOutput,
-    ) -> Self {
-        Self::from_output_with_subject(source, generation, strategy, parse_output, None)
+    pub fn parse_fresh(source: &str, generation: ParseGeneration) -> Self {
+        Self::parse_fresh_with_config(
+            source,
+            generation,
+            ParserConfigIdentity::production_default(),
+            None,
+        )
     }
 
-    pub(super) fn from_output_for_existing_instance(
+    /// Parse a fresh source with the selected native configuration and optional
+    /// cancellation flag. The parser result stays private until its producing
+    /// operation and source have been recorded together.
+    #[must_use]
+    pub fn parse_fresh_with_config(
+        source: &str,
+        generation: ParseGeneration,
+        config: ParserConfigIdentity,
+        cancellation: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let mut parser = match cancellation {
+            Some(flag) => Parser::with_production_config_and_cancellation(source, config, flag),
+            None => Parser::with_production_config(source, config),
+        };
+        Self::parse_with_subject(
+            source,
+            generation,
+            ParseSnapshotStrategy::Fresh,
+            &mut parser,
+            None,
+        )
+    }
+
+    pub(super) fn parse_for_existing_instance(
         source: &str,
         generation: ParseGeneration,
         strategy: ParseSnapshotStrategy,
-        parse_output: ParseOutput,
         previous_subject: &SourceGeometrySubject,
     ) -> Self {
-        Self::from_output_with_subject(
+        Self::parse_with_subject(
             source,
             generation,
             strategy,
-            parse_output,
+            &mut Parser::new(source),
             Some(previous_subject),
         )
     }
 
-    fn from_output_with_subject(
+    fn parse_with_subject(
+        source: &str,
+        generation: ParseGeneration,
+        strategy: ParseSnapshotStrategy,
+        parser: &mut Parser<'_>,
+        previous_subject: Option<&SourceGeometrySubject>,
+    ) -> Self {
+        let parse_output = parser.parse_with_recovery();
+        // parse_with_recovery starts an operation. The pre-parse ID belongs to
+        // initialization and cannot identify the returned output.
+        Self::capture(
+            source,
+            generation,
+            strategy,
+            parse_output,
+            parser.operation_id(),
+            previous_subject,
+        )
+    }
+
+    fn capture(
         source: &str,
         generation: ParseGeneration,
         strategy: ParseSnapshotStrategy,
         parse_output: ParseOutput,
+        operation_id: ParserOperationId,
         previous_subject: Option<&SourceGeometrySubject>,
     ) -> Self {
         let completion = parse_output.completion();
@@ -173,6 +213,7 @@ impl ParseSnapshot {
         };
         let source_geometry = SourceGeometryAttachment::unavailable(geometry_subject);
         Self {
+            operation_id,
             generation,
             content_digest,
             source_len,
@@ -206,6 +247,28 @@ impl ParseSnapshot {
             super::geometry_attachment::SourceGeometryInstrumentFailureReason::ProducerFailed,
         );
         self
+    }
+
+    /// Process-local ID of the parser invocation that returned this output.
+    #[must_use]
+    pub const fn operation_id(&self) -> ParserOperationId {
+        self.operation_id
+    }
+
+    /// Check evidence that names one particular parser invocation, including
+    /// when independent invocations consumed identical source bytes.
+    pub fn validate_for_operation(
+        &self,
+        source: &str,
+        expected: ParserOperationId,
+    ) -> Result<(), ParseSnapshotValidationError> {
+        if self.operation_id != expected {
+            return Err(ParseSnapshotValidationError::Operation {
+                recorded: self.operation_id,
+                expected,
+            });
+        }
+        self.validate_against(source)
     }
 
     /// Monotonic committed generation.
@@ -336,6 +399,14 @@ pub enum ParseSnapshotConstructionError {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ParseSnapshotValidationError {
+    /// Supplied evidence was produced by another parser invocation.
+    #[error("snapshot operation mismatch: recorded {recorded:?}, expected {expected:?}")]
+    Operation {
+        /// Operation that produced the snapshot.
+        recorded: ParserOperationId,
+        /// Operation required by the consumer.
+        expected: ParserOperationId,
+    },
     /// Recorded and observed source lengths differ.
     #[error("snapshot source length mismatch: recorded {recorded}, observed {observed}")]
     SourceLength {
@@ -378,21 +449,39 @@ mod tests {
         ParseBudgetExhaustionDimension, ParseCancellationIdentity, ParseCatastrophicCause,
         ParseCompletionStage, ParseCoreDimension, ParseError, ParseStopCause,
     };
-    use perl_parser_core::parser::Parser;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
 
     fn parse(source: &str) -> ParseOutput {
         Parser::new(source).parse_with_recovery()
     }
 
     fn make_snapshot(source: &str, output: ParseOutput) -> ParseSnapshot {
-        ParseSnapshot::from_output(
+        // Deliberately synthetic completions for terminal validation tests.
+        // Production callers cannot inject a detached output.
+        ParseSnapshot::capture(
             source,
             ParseGeneration::INITIAL,
             ParseSnapshotStrategy::Fresh,
             output,
+            Parser::new(source).operation_id(),
+            None,
         )
+    }
+
+    #[test]
+    fn records_the_native_operation_that_returned_the_output() {
+        let source = "my $x = 1;";
+        let mut parser = Parser::new(source);
+        let initial = parser.operation_id();
+        let snapshot = ParseSnapshot::parse_with_subject(
+            source,
+            ParseGeneration::INITIAL,
+            ParseSnapshotStrategy::Fresh,
+            &mut parser,
+            None,
+        );
+        assert_ne!(parser.operation_id(), initial);
+        assert_eq!(snapshot.operation_id(), parser.operation_id());
+        assert!(snapshot.validate_for_operation(source, initial).is_err());
     }
 
     #[test]
@@ -548,9 +637,12 @@ mod tests {
     #[test]
     fn live_cancellation_and_core_budget_use_typed_completion() {
         let flag = Arc::new(AtomicBool::new(true));
-        let mut parser = Parser::new_with_cancellation("my $x = 1;", flag);
-        let cancelled = parser.parse_with_recovery();
-        let snapshot = make_snapshot("my $x = 1;", cancelled);
+        let snapshot = ParseSnapshot::parse_fresh_with_config(
+            "my $x = 1;",
+            ParseGeneration::INITIAL,
+            ParserConfigIdentity::production_default(),
+            Some(flag),
+        );
         assert_eq!(snapshot.disposition(), ParseTerminalDisposition::Cancelled);
         assert!(snapshot.validate_against("my $x = 1;").is_ok());
 
@@ -587,24 +679,19 @@ mod tests {
     #[test]
     fn fresh_restart_and_fallback_share_the_terminal_constructor() {
         let source = "my $x = 1;";
-        let output = parse(source);
-        let fresh = ParseSnapshot::from_output(
-            source,
-            ParseGeneration::INITIAL,
-            ParseSnapshotStrategy::Fresh,
-            output.clone(),
-        );
-        let restart = ParseSnapshot::from_output(
+        let fresh = ParseSnapshot::parse_fresh(source, ParseGeneration::INITIAL);
+        let previous = fresh.source_geometry().subject();
+        let restart = ParseSnapshot::parse_for_existing_instance(
             source,
             ParseGeneration::INITIAL,
             ParseSnapshotStrategy::IncrementalTokenRestartThenFullParse,
-            output.clone(),
+            previous,
         );
-        let fallback = ParseSnapshot::from_output(
+        let fallback = ParseSnapshot::parse_for_existing_instance(
             source,
             ParseGeneration::INITIAL,
             ParseSnapshotStrategy::IncrementalFullFallback,
-            output,
+            previous,
         );
         assert_eq!(fresh.completion(), restart.completion());
         assert_eq!(restart.completion(), fallback.completion());

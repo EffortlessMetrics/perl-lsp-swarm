@@ -108,20 +108,13 @@ impl ReparseResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::incremental::{ParseGeneration, ParseSnapshotStrategy};
-    use perl_parser_core::parser::Parser;
+    use crate::incremental::ParseGeneration;
 
     #[test]
     fn native_snapshot_diagnostics_are_authoritative_over_legacy_lsp_slot() {
         let source = "my $x = ;";
-        let parse_output = Parser::new(source).parse_with_recovery();
-        assert!(!parse_output.diagnostics.is_empty());
-        let snapshot = ParseSnapshot::from_output(
-            source,
-            ParseGeneration::INITIAL,
-            ParseSnapshotStrategy::Fresh,
-            parse_output,
-        );
+        let snapshot = ParseSnapshot::parse_fresh(source, ParseGeneration::INITIAL);
+        assert!(!snapshot.parse_output().diagnostics.is_empty());
         let result = ReparseResult {
             changed_ranges: Vec::new(),
             snapshot,

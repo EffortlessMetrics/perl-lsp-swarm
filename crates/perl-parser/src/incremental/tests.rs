@@ -44,13 +44,7 @@ fn assert_incremental_matches_fresh(state: &IncrementalState) {
     assert_eq!(incremental_output.completion(), fresh_output.completion());
     assert_eq!(
         state.snapshot().disposition(),
-        ParseSnapshot::from_output(
-            state.source(),
-            state.generation(),
-            ParseSnapshotStrategy::Fresh,
-            fresh_output.clone(),
-        )
-        .disposition()
+        ParseTerminalDisposition::from_completion(fresh_output.completion())
     );
     assert_eq!(state.snapshot().completion(), fresh_output.completion());
     assert!(state.snapshot().validate_against(state.source()).is_ok());

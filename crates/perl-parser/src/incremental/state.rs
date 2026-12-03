@@ -5,7 +5,6 @@ use perl_lexer::Token;
 use perl_line_index::LineIndex;
 use perl_parser_core::ast::{Node, NodeKind};
 use perl_parser_core::error::ParseOutput;
-use perl_parser_core::parser::Parser;
 use ropey::Rope;
 use std::ops::Deref;
 
@@ -83,14 +82,7 @@ impl IncrementalState {
     pub fn new(source: String) -> Self {
         let rope = Rope::from_str(&source);
         let line_index = LineIndex::new(&source);
-        let mut parser = Parser::new(&source);
-        let parse_output = parser.parse_with_recovery();
-        let snapshot = ParseSnapshot::from_output(
-            &source,
-            ParseGeneration::INITIAL,
-            ParseSnapshotStrategy::Fresh,
-            parse_output,
-        );
+        let snapshot = ParseSnapshot::parse_fresh(&source, ParseGeneration::INITIAL);
         let lexed = lex_source_with_checkpoints(&source, &line_index);
         let parse_checkpoints = Self::create_parse_checkpoints(&snapshot.parse_output().ast);
 
@@ -234,13 +226,10 @@ impl IncrementalState {
             .checked_next()
             .ok_or_else(|| anyhow::anyhow!("parse generation counter exhausted"))?;
         let previous_geometry_subject = self.snapshot().source_geometry().subject().clone();
-        let mut parser = Parser::new(self.source());
-        let parse_output = parser.parse_with_recovery();
-        let snapshot = ParseSnapshot::from_output_for_existing_instance(
+        let snapshot = ParseSnapshot::parse_for_existing_instance(
             self.source(),
             generation,
             strategy,
-            parse_output,
             &previous_geometry_subject,
         );
         self.read_view.parse_checkpoints =

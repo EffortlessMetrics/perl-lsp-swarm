@@ -1,6 +1,7 @@
 use perl_parser::incremental::{
-    Edit, IncrementalState, ParseGeneration, ParseTerminalDisposition,
-    SourceGeometryAttachmentState, SourceGeometryUnavailableReason, apply_edits,
+    Edit, IncrementalState, ParseGeneration, ParseSnapshot, ParseSnapshotValidationError,
+    ParseTerminalDisposition, SourceGeometryAttachmentState, SourceGeometryUnavailableReason,
+    apply_edits,
 };
 
 fn assert_geometry_unavailable_for_current_snapshot(state: &IncrementalState) {
@@ -154,5 +155,44 @@ fn a_stale_generation_snapshot_is_rejected_against_the_committed_source() -> any
     // The committed snapshot still validates.
     state.snapshot().validate_against(state.source())?;
     assert_geometry_unavailable_for_current_snapshot(&state);
+    Ok(())
+}
+
+#[test]
+fn fresh_snapshot_binds_the_executed_source_and_operation() -> anyhow::Result<()> {
+    let full = "sub apple { 1 }\n__DATA__\ntrailing data\n";
+    let prefix = perl_parser::util::code_slice(full);
+    let other = "sub berry { 2 }\n";
+    assert_eq!(prefix, "sub apple { 1 }\n");
+    assert_eq!(prefix.len(), other.len());
+
+    let first = ParseSnapshot::parse_fresh(prefix, ParseGeneration::INITIAL);
+    let repeated = ParseSnapshot::parse_fresh(prefix, ParseGeneration::INITIAL);
+    let unrelated = ParseSnapshot::parse_fresh(other, ParseGeneration::INITIAL);
+    assert_ne!(first.parse_output().ast.to_sexp(), unrelated.parse_output().ast.to_sexp());
+    assert_eq!(first.parse_output().ast, repeated.parse_output().ast);
+    assert_eq!(first.content_digest(), repeated.content_digest());
+    first.validate_for_operation(prefix, first.operation_id())?;
+    repeated.validate_for_operation(prefix, repeated.operation_id())?;
+
+    assert!(matches!(
+        first.validate_against(full),
+        Err(ParseSnapshotValidationError::SourceLength { .. })
+    ));
+    assert!(matches!(
+        unrelated.validate_against(prefix),
+        Err(ParseSnapshotValidationError::ContentDigest { .. })
+    ));
+    assert!(matches!(
+        first.validate_for_operation(prefix, repeated.operation_id()),
+        Err(ParseSnapshotValidationError::Operation { .. })
+    ));
+
+    // A consumer can own and edit a legacy ParseOutput without changing the
+    // snapshot or making that copy a result of the original operation.
+    let mut detached = first.parse_output().clone();
+    detached.ast = unrelated.parse_output().ast.clone();
+    assert_ne!(first.parse_output().ast, detached.ast);
+    first.validate_for_operation(prefix, first.operation_id())?;
     Ok(())
 }
