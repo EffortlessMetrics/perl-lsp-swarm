@@ -15,7 +15,7 @@ Closed proof-class, composition-dimension, and campaign vocabulary for the curre
 - Composition dimensions: `35`
 - Campaigns: `7`
 - Retained dispositions: `0`
-- Policy digest: `236f9ab0697d9d8f078befca41fd4604341cf3632d9a01c7d01933d3a20a93d5`
+- Policy digest: `750383395b18caf4e56be31fba2cc84af83178b3a7197e7def29675718665510`
 - Concept projection digest: `584f5f690da3d80cd5ab8bec293a02474ea0facfd850833049c0a69c8762b90c`
 
 **Claim boundary:** This policy defines admissible proof shapes. It does not satisfy any concept obligation or authorize provider promotion.
@@ -31,7 +31,7 @@ Closed proof-class, composition-dimension, and campaign vocabulary for the curre
 | `hir_snapshot` | `compiler_snapshot` | `flat_hir`, `body_hir` | `true` | `blocks_stage` | #5214 |
 | `negative_gold` | `independent_gold` | `body_hir`, `pir_a`, `effects_world`, `eir`, `provider` | `false` | `blocks_claim` | #4760 |
 | `pir_snapshot` | `compiler_snapshot` | `pir_a` | `true` | `blocks_stage` | #2277 |
-| `positive_gold` | `independent_gold` | `body_hir`, `pir_a`, `effects_world`, `eir`, `provider` | `false` | `blocks_claim` | #4760 |
+| `positive_gold` | `independent_gold` | `flat_hir`, `body_hir`, `pir_a`, `effects_world`, `eir`, `provider` | `false` | `blocks_claim` | #4760 |
 | `real_perl_oracle` | `real_perl_oracle` | `effects_world`, `eir`, `provider` | `false` | `blocks_claim_when_observable` | #4767 |
 | `recovery_gold` | `independent_gold` | `parser`, `body_hir`, `provider` | `false` | `blocks_claim` | #5238 |
 | `verifier_mutation` | `mutation_fixture` | `pir_a`, `eir`, `provider` | `false` | `blocks_claim` | #2277 |
@@ -127,7 +127,7 @@ None. Every declared item is exercised, so the policy retains no unresolved obli
 | Proof classes applying to `body_hir` | 6 |
 | Proof classes applying to `effects_world` | 6 |
 | Proof classes applying to `eir` | 7 |
-| Proof classes applying to `flat_hir` | 1 |
+| Proof classes applying to `flat_hir` | 2 |
 | Proof classes applying to `parser` | 1 |
 | Proof classes applying to `pir_a` | 6 |
 | Proof classes applying to `provider` | 8 |

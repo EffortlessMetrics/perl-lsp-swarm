@@ -386,6 +386,7 @@ fn proof_class_contract(class_id: &str) -> Result<ProofClassContract> {
         "positive_gold" => ProofClassContract {
             authority: Authority::IndependentGold,
             claim_stages: &[
+                ClaimStage::FlatHir,
                 ClaimStage::BodyHir,
                 ClaimStage::PirA,
                 ClaimStage::EffectsWorld,
@@ -1533,15 +1534,19 @@ mod tests {
     }
 
     #[test]
-    fn positive_gold_stage_mutation_fails_closed() -> Result<()> {
+    fn positive_gold_requires_flat_hir_claim_stage() -> Result<()> {
         let mut policy = ProofPolicy::from_str(POLICY)?;
         let proof_class = policy
             .proof_classes
             .iter_mut()
             .find(|proof_class| proof_class.class_id == "positive_gold")
             .ok_or_else(|| anyhow!("committed policy has no positive gold class"))?;
-        proof_class.claim_stages = vec![ClaimStage::Provider];
-        assert!(policy.validate(&concepts()?).is_err());
+        proof_class.claim_stages.retain(|stage| *stage != ClaimStage::FlatHir);
+        let error = policy
+            .validate(&concepts()?)
+            .expect_err("removing flat HIR must invalidate the positive gold contract")
+            .to_string();
+        assert!(error.contains("positive_gold has claim stages"), "unexpected error: {error}");
         Ok(())
     }
 
