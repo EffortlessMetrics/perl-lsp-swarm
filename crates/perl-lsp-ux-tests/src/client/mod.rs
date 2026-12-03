@@ -1358,14 +1358,16 @@ fn invalid_params(message: &Value, method: &str, reason: &str) -> ServerRequestD
 }
 
 fn capability_is_advertised(capabilities: &Value, path: &str) -> bool {
-    if path == "workspace.diagnostics.refreshSupport"
-        && capability_is_advertised(capabilities, "workspace.diagnostic.refreshSupport")
-    {
-        return true;
-    }
-
     let pointer = format!("/{}", path.replace('.', "/"));
     let value = capabilities.pointer(&pointer);
+    // #9592: the singular compatibility spelling supplies an absent preferred
+    // field. A present false or malformed plural field still declines refresh.
+    if path == "workspace.diagnostics.refreshSupport" {
+        return value
+            .or_else(|| capabilities.pointer("/workspace/diagnostic/refreshSupport"))
+            .and_then(Value::as_bool)
+            == Some(true);
+    }
     if path == "window.showMessage" {
         value.is_some_and(Value::is_object)
     } else {
@@ -1957,6 +1959,9 @@ mod shutdown_response_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod server_request_profile_tests;
 
 #[cfg(test)]
 mod server_request_tests {

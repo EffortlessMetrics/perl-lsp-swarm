@@ -137,6 +137,10 @@ impl LspServer {
 }
 
 #[cfg(test)]
+#[path = "../../../../testdata/ux/server_request_profiles.rs"]
+mod profiles;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use parking_lot::Mutex;
@@ -194,6 +198,88 @@ mod tests {
         let (server, output) = uninitialized_server_with_output_capture();
         server.initialized.store(true, Ordering::Release);
         (server, output)
+    }
+
+    /// In-process production leg. Only frames emitted by the server are counted.
+    #[test]
+    fn server_request_profile_production_dispatch() -> TestResult {
+        use crate::runtime::outbound::WriterTerminalOutcome;
+        for profile in profiles::PROFILES {
+            let (server, output) = uninitialized_server_with_output_capture();
+            let capabilities: Value = serde_json::from_str(profile.capabilities)?;
+            let initialize = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "capabilities": capabilities }
+            });
+            let init = server
+                .handle_request(serde_json::from_value(initialize)?)
+                .and_then(|reply| reply.result)
+                .ok_or_else(|| format!("{}: initialize failed", profile.id))?;
+            let static_provider = init.pointer("/capabilities/inlineCompletionProvider");
+            assert_eq!(
+                static_provider,
+                (profile.inline == profiles::Inline::Static).then_some(&json!({})),
+                "{}",
+                profile.id
+            );
+
+            server.handle_request(serde_json::from_value(json!({
+                "jsonrpc": "2.0", "method": "initialized", "params": {}
+            }))?);
+            assert!(server.initialized.load(Ordering::Acquire), "{}", profile.id);
+            let generation = server.workspace_identity_generation.load(Ordering::Acquire);
+            server.handle_request(serde_json::from_value(json!({
+                "jsonrpc": "2.0", "method": "workspace/didChangeConfiguration",
+                "params": { "settings": { "perl": {} } }
+            }))?);
+            assert!(
+                server.workspace_identity_generation.load(Ordering::Acquire) > generation,
+                "{}: configuration change was not handled",
+                profile.id
+            );
+            // Both triggers enqueue synchronously. NormalClose drains the actual writer;
+            // a timeout or a sink failure cannot count as evidence of suppression.
+            assert_eq!(
+                server.outbound.close_and_wait(Duration::from_secs(5)),
+                Some(WriterTerminalOutcome::NormalClose),
+                "{}",
+                profile.id
+            );
+            let messages = output.messages()?;
+            let requests: Vec<_> = messages
+                .iter()
+                .filter(|message| {
+                    matches!(
+                        message["method"].as_str(),
+                        Some("workspace/diagnostic/refresh" | "client/registerCapability")
+                    )
+                })
+                .collect();
+            let mut expected = Vec::new();
+            if profile.inline == profiles::Inline::Dynamic {
+                expected.push((
+                    "client/registerCapability",
+                    json!({"registrations": [profiles::inline_registration()]}),
+                ));
+            }
+            if profile.diagnostic_refresh {
+                expected.push(("workspace/diagnostic/refresh", Value::Null));
+            }
+            assert_eq!(requests.len(), expected.len(), "{}: {requests:?}", profile.id);
+            for (request, (method, params)) in requests.iter().zip(expected) {
+                assert_eq!(request["jsonrpc"], "2.0", "{}", profile.id);
+                assert!(
+                    request["id"]
+                        .as_i64()
+                        .is_some_and(|id| (1..=i64::from(i32::MAX)).contains(&id)),
+                    "{}: {request}",
+                    profile.id
+                );
+                assert_eq!(request["method"], method, "{}", profile.id);
+                assert_eq!(request.get("params"), Some(&params), "{}", profile.id);
+            }
+        }
+        Ok(())
     }
 
     /// ripr discriminator: `!self.initialized` rejects server→client requests (#7708).
