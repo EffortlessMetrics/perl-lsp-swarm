@@ -2151,13 +2151,13 @@ fn offset_parse_error(error: ParseError, offset: usize) -> ParseError {
                 position: position.saturating_add(offset),
             },
         },
-        ParseError::AngleScan { error: perl_lexer::LexerError::UnterminatedString { position } } => {
-            ParseError::AngleScan {
-                error: perl_lexer::LexerError::UnterminatedString {
-                    position: position.saturating_add(offset),
-                },
-            }
-        }
+        ParseError::AngleScan {
+            error: perl_lexer::LexerError::UnterminatedString { position },
+        } => ParseError::AngleScan {
+            error: perl_lexer::LexerError::UnterminatedString {
+                position: position.saturating_add(offset),
+            },
+        },
         ParseError::AngleScan { error: perl_lexer::LexerError::UnterminatedRegex { position } } => {
             ParseError::AngleScan {
                 error: perl_lexer::LexerError::UnterminatedRegex {

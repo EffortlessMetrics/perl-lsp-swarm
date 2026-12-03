@@ -103,7 +103,7 @@ mod tests {
                 prototype_state_changed: false,
                 eof_state_changed: false,
                 context_changed: true,
-            angle_budget_changed: false,
+                angle_budget_changed: false,
             },
         ] {
             assert!(diff.has_state_changes());

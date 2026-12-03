@@ -95,7 +95,9 @@ impl<'a> Parser<'a> {
                         | ParseError::RecursionDepthExhausted { .. }
                         | ParseError::CoreBudgetExhausted { .. }
                         | ParseError::AngleContextFallback { .. }
-                        | ParseError::AngleScan { error: perl_lexer::LexerError::AngleBudgetExhausted { .. } }
+                        | ParseError::AngleScan {
+                            error: perl_lexer::LexerError::AngleBudgetExhausted { .. }
+                        }
                         | ParseError::NestingTooDeep { .. }
                         | ParseError::QualifiedLoopControlLabel { .. }
                 ) {
