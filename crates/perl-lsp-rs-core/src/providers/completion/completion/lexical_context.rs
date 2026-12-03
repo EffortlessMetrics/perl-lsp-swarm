@@ -5,8 +5,9 @@ use std::cmp::Ordering;
 ///
 /// Canonical broad boundary: any column-zero alphabetic `=command` directive
 /// enters POD, and a column-zero `=cut` returns the source to Perl code
-/// unless the next byte is alphabetic. Like perl (isALPHA rule), `=cut;`
-/// and `=cut1` resume code while `=cutlery` stays POD. `=end`
+/// after the command line unless the next byte continues an ASCII identifier.
+/// Perl 5.42's `isIDCONT_A` rule accepts `=cut;` but keeps `=cut1`,
+/// `=cut_extra`, and `=cutlery` in POD. `=end`
 /// and the blank line ending a `=for` paragraph close an inner POD construct
 /// only; they never resume executable code, and unknown alphabetic commands
 /// stay opaque POD.
@@ -1597,6 +1598,11 @@ pub(super) fn is_in_pod(source: &str, position: usize) -> bool {
         }
 
         if !matches!(state, PodState::Code) {
+            // Perl skips the entire =cut line. A cursor after the letters
+            // in `=cut|lery` must not make a partial line look like EOF.
+            if bytes[line_end - 1] != b'\n' {
+                return true;
+            }
             advance_pod_state(&mut state, line);
             line_start = line_end;
             continue;
@@ -1633,13 +1639,10 @@ pub(super) fn is_in_pod(source: &str, position: usize) -> bool {
 }
 
 fn is_pod_end_marker(line: &str) -> bool {
-    // perl exits POD at a column-zero `=cut` unless the next byte is
-    // alphabetic (isALPHA): `=cut;`, `=cut-lt`, `=cut1`, and `=cut_lt`
-    // resume code, while `=cutlery` stays a POD paragraph.
     let Some(after_cut) = line.strip_prefix("=cut") else {
         return false;
     };
-    after_cut.bytes().next().is_none_or(|byte| !byte.is_ascii_alphabetic())
+    after_cut.bytes().next().is_none_or(|byte| !is_identifier_byte(byte))
 }
 
 fn pod_directive(line: &str) -> Option<&str> {
@@ -2255,19 +2258,19 @@ my $after = "op"#;
     }
 
     #[test]
-    fn pod_exits_on_cut_followed_by_non_alphabetic_byte() {
-        // perl exits POD at column-zero `=cut` unless the next byte is
-        // alphabetic (isALPHA rule, measured on perl 5.34/5.38).
-        for line in ["=cut;", "=cut-lt", "=cut", "=cut ", "=cut1", "=cut_", "=cut_lt"] {
+    fn pod_exits_on_cut_followed_by_a_non_identifier_byte_or_eol() {
+        for line in ["=cut;", "=cut-lt", "=cut", "=cut ", "=cut\t", "=cuté"] {
+            assert!(is_pod_end_marker(line));
             let source = format!("=pod\ndocs\n{line}\nmy $code = 1;");
             assert!(!is_in_pod(&source, source.len()), "{line} must resume code");
         }
     }
 
     #[test]
-    fn pod_alphabetic_continuations_after_cut_stay_pod() {
-        for line in ["=cutlery", "=cutZ", "=cutz"] {
+    fn pod_identifier_continuations_after_cut_stay_pod() {
+        for line in ["=cutlery", "=cutZ", "=cutz", "=cut1", "=cut_", "=cut_extra"] {
             let source = format!("=pod\ndocs\n{line}\nmy $code = 1;");
+            assert!(is_in_pod(&source, "=pod\ndocs\n=cut".len()), "cursor within {line}");
             assert!(is_in_pod(&source, source.len()), "{line} must stay POD");
         }
     }

@@ -487,6 +487,23 @@ fn test_e2e_http_completion_respects_pod_and_heredoc_boundaries() -> TestResult 
         "file:///test/http-malformed-pod.pl",
         "use HTTP::Tiny;\nmy $http = HTTP::Tiny->new;\n=begin\nnot a valid POD region\n$http->po",
     )?;
+    for (case, marker) in [("digit", "=cut1"), ("underscore", "=cut_extra")] {
+        assert_no_post_completion(
+            &mut ctx,
+            &format!("file:///test/http-pod-cut-{case}.pl"),
+            &format!("use HTTP::Tiny;\nmy $http = HTTP::Tiny->new;\n=pod\n{marker}\n$http->po"),
+        )?;
+    }
+    assert_no_post_completion(
+        &mut ctx,
+        "file:///test/http-on-pod-cut-line.pl",
+        "use HTTP::Tiny;\nmy $http = HTTP::Tiny->new;\n=pod\n=cut; $http->po",
+    )?;
+    assert_post_completion(
+        &mut ctx,
+        "file:///test/http-after-punctuated-cut.pl",
+        "use HTTP::Tiny;\nmy $http = HTTP::Tiny->new;\n=pod\n=cut;\n$http->po",
+    )?;
     assert_no_post_completion(
         &mut ctx,
         "file:///test/http-pod-cutlery.pl",
