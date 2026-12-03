@@ -103,6 +103,7 @@ pub enum ParseSnapshotStrategy {
 #[non_exhaustive]
 pub struct ParseSnapshot {
     operation_id: ParserOperationId,
+    config: ParserConfigIdentity,
     generation: ParseGeneration,
     content_digest: ContentDigest,
     source_len: usize,
@@ -112,8 +113,44 @@ pub struct ParseSnapshot {
     parse_output: ParseOutput,
 }
 
+/// Captured only while the parser and the source used to construct it are
+/// exclusively owned by the snapshot producer.
+struct SourceParse<'a> {
+    source: &'a str,
+    output: ParseOutput,
+    operation_id: ParserOperationId,
+    config: ParserConfigIdentity,
+}
+
+impl<'a> SourceParse<'a> {
+    fn run(
+        source: &'a str,
+        config: ParserConfigIdentity,
+        cancellation: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let mut parser = match cancellation {
+            Some(flag) => Parser::with_production_config_and_cancellation(source, config, flag),
+            None => Parser::with_production_config(source, config),
+        };
+        let (output, operation_id) = Self::parse_and_identify(&mut parser);
+        Self { source, output, operation_id, config: parser.config_identity() }
+    }
+
+    fn parse_and_identify(parser: &mut Parser<'_>) -> (ParseOutput, ParserOperationId) {
+        let output = parser.parse_with_recovery();
+        // The parse starts a new operation. Reading the ID before the call
+        // would identify initialization rather than the returned result.
+        (output, parser.operation_id())
+    }
+}
+
 impl ParseSnapshot {
     /// Parse the exact supplied source once with the native production defaults.
+    ///
+    /// In place of parsing first and passing a detached output to the former
+    /// `from_output` constructor, call this method at the parse site and read
+    /// [`Self::parse_output`] from the result. Use [`Self::parse_fresh_with_config`]
+    /// for an explicit parser configuration or cancellation flag.
     #[must_use]
     pub fn parse_fresh(source: &str, generation: ParseGeneration) -> Self {
         Self::parse_fresh_with_config(
@@ -134,15 +171,10 @@ impl ParseSnapshot {
         config: ParserConfigIdentity,
         cancellation: Option<Arc<AtomicBool>>,
     ) -> Self {
-        let mut parser = match cancellation {
-            Some(flag) => Parser::with_production_config_and_cancellation(source, config, flag),
-            None => Parser::with_production_config(source, config),
-        };
-        Self::parse_with_subject(
-            source,
+        Self::from_parse(
+            SourceParse::run(source, config, cancellation),
             generation,
             ParseSnapshotStrategy::Fresh,
-            &mut parser,
             None,
         )
     }
@@ -153,43 +185,21 @@ impl ParseSnapshot {
         strategy: ParseSnapshotStrategy,
         previous_subject: &SourceGeometrySubject,
     ) -> Self {
-        Self::parse_with_subject(
-            source,
+        Self::from_parse(
+            SourceParse::run(source, ParserConfigIdentity::production_default(), None),
             generation,
             strategy,
-            &mut Parser::new(source),
             Some(previous_subject),
         )
     }
 
-    fn parse_with_subject(
-        source: &str,
+    fn from_parse(
+        parse: SourceParse<'_>,
         generation: ParseGeneration,
         strategy: ParseSnapshotStrategy,
-        parser: &mut Parser<'_>,
         previous_subject: Option<&SourceGeometrySubject>,
     ) -> Self {
-        let parse_output = parser.parse_with_recovery();
-        // parse_with_recovery starts an operation. The pre-parse ID belongs to
-        // initialization and cannot identify the returned output.
-        Self::capture(
-            source,
-            generation,
-            strategy,
-            parse_output,
-            parser.operation_id(),
-            previous_subject,
-        )
-    }
-
-    fn capture(
-        source: &str,
-        generation: ParseGeneration,
-        strategy: ParseSnapshotStrategy,
-        parse_output: ParseOutput,
-        operation_id: ParserOperationId,
-        previous_subject: Option<&SourceGeometrySubject>,
-    ) -> Self {
+        let SourceParse { source, output: parse_output, operation_id, config } = parse;
         let completion = parse_output.completion();
         let disposition = ParseTerminalDisposition::from_completion(completion);
         let content_digest = ContentDigest::of_bytes(source.as_bytes());
@@ -214,6 +224,7 @@ impl ParseSnapshot {
         let source_geometry = SourceGeometryAttachment::unavailable(geometry_subject);
         Self {
             operation_id,
+            config,
             generation,
             content_digest,
             source_len,
@@ -253,6 +264,12 @@ impl ParseSnapshot {
     #[must_use]
     pub const fn operation_id(&self) -> ParserOperationId {
         self.operation_id
+    }
+
+    /// Configuration used by the native parser that produced this snapshot.
+    #[must_use]
+    pub const fn config_identity(&self) -> ParserConfigIdentity {
+        self.config
     }
 
     /// Check evidence that names one particular parser invocation, including
@@ -455,14 +472,14 @@ mod tests {
     }
 
     fn make_snapshot(source: &str, output: ParseOutput) -> ParseSnapshot {
-        // Deliberately synthetic completions for terminal validation tests.
-        // Production callers cannot inject a detached output.
-        ParseSnapshot::capture(
-            source,
+        // Unit fixtures inject synthetic terminal states before construction.
+        // This capture type is private to the snapshot producer.
+        let mut parse = SourceParse::run(source, ParserConfigIdentity::production_default(), None);
+        parse.output = output;
+        ParseSnapshot::from_parse(
+            parse,
             ParseGeneration::INITIAL,
             ParseSnapshotStrategy::Fresh,
-            output,
-            Parser::new(source).operation_id(),
             None,
         )
     }
@@ -472,16 +489,9 @@ mod tests {
         let source = "my $x = 1;";
         let mut parser = Parser::new(source);
         let initial = parser.operation_id();
-        let snapshot = ParseSnapshot::parse_with_subject(
-            source,
-            ParseGeneration::INITIAL,
-            ParseSnapshotStrategy::Fresh,
-            &mut parser,
-            None,
-        );
+        let (_, observed) = SourceParse::parse_and_identify(&mut parser);
         assert_ne!(parser.operation_id(), initial);
-        assert_eq!(snapshot.operation_id(), parser.operation_id());
-        assert!(snapshot.validate_for_operation(source, initial).is_err());
+        assert_eq!(observed, parser.operation_id());
     }
 
     #[test]

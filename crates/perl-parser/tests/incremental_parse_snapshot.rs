@@ -172,6 +172,15 @@ fn fresh_snapshot_binds_the_executed_source_and_operation() -> anyhow::Result<()
     assert_ne!(first.parse_output().ast.to_sexp(), unrelated.parse_output().ast.to_sexp());
     assert_eq!(first.parse_output().ast, repeated.parse_output().ast);
     assert_eq!(first.content_digest(), repeated.content_digest());
+    let config = perl_parser_core::ParserConfigIdentity::production_default();
+    let mut budget = config.budget();
+    budget.max_errors = 1;
+    let explicit = config.with_budget(budget);
+    let configured =
+        ParseSnapshot::parse_fresh_with_config(prefix, ParseGeneration::INITIAL, explicit, None);
+    assert_eq!(first.config_identity(), config);
+    assert_eq!(configured.config_identity(), explicit);
+    assert_ne!(configured.config_identity(), first.config_identity());
     first.validate_for_operation(prefix, first.operation_id())?;
     repeated.validate_for_operation(prefix, repeated.operation_id())?;
 

@@ -18,7 +18,7 @@
 
 #![cfg(feature = "incremental")]
 
-use perl_parser::incremental::IncrementalState;
+use perl_parser::incremental::{IncrementalState, ParseSnapshot};
 use static_assertions::assert_not_impl_any;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -34,6 +34,16 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 // `state.tokens.clear()` one at a time, the absent impl denies every such call
 // at once.
 assert_not_impl_any!(IncrementalState: std::ops::DerefMut);
+
+// External API guard for the historical detached-output constructor. Rust
+// resolves an inherent method before a trait method of the same name. The
+// function item below can have type fn() only when the four-argument public
+// constructor is absent. Restoring it makes this gate fail to type-check.
+trait DetachedConstructorGuard {
+    fn from_output() {}
+}
+impl DetachedConstructorGuard for ParseSnapshot {}
+const _: fn() = ParseSnapshot::from_output;
 
 /// The legacy field reads the compatibility view exists for still agree with
 /// the accessors.
