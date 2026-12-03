@@ -57,7 +57,8 @@ must supply them or use `..LexerConfig::default()`. `LexerError`,
 must account for them. `ContextualOpResult` retains `Clone` but no longer implements
 `Copy`, because it can retain a typed lexer error. `ParseError` and `ParseStopCause`
 were already non-exhaustive; their new variants are additive, with changed runtime
-diagnostic behavior. Schema-1 checkpoints are deliberately refused.
+diagnostic behavior. Checkpoints and validated token subjects use schema 2.
+Schema 1 lacks the angle work or configuration identity and is refused.
 
 Focused proof lives in `perl-lexer/tests/angle_scan_contract.rs`,
 `perl-parser-core/tests/angle_scanner_contract.rs`, and the core parser's
@@ -74,7 +75,8 @@ The shared direct-primary classifier recognizes bare and simple scalar handles,
 including lowercase names, leading ASCII digits, paired `::` separators and Unicode
 identifier runs. Its branch order follows Perl 5.44 `S_scan_inputsymbol` and
 `parse_ident`: Unicode start/continuation runs precede the ASCII word fallback.
-The resolved `unicode-ident` Unicode 17 tables supply XID predicates. Perl intersects
+The resolved `unicode-ident` Unicode 18 tables supply XID predicates. Removing
+the Unicode 18 additions reproduces both Unicode 17 predicates. Perl intersects
 these with Word; private finite exclusions reproduce that intersection. A test pins
 the Unicode version so upgrades require regeneration. No Unicode 16 Word table is
 mixed into this calculation. The
@@ -107,9 +109,8 @@ files = {
     "extracted/DerivedGeneralCategory.txt": "d62e5bab70ca74f099343f71224fa051cb1fdd61a1ab45c0488c44cfc0b6102e",
     "PropList.txt": "130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd",
 }
-tables = []
-for path, digest in files.items():
-    data = urllib.request.urlopen("https://www.unicode.org/Public/17.0.0/ucd/" + path).read()
+def read_properties(version, path, digest):
+    data = urllib.request.urlopen(f"https://www.unicode.org/Public/{version}/ucd/{path}").read()
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("unexpected UCD input identity")
     table = {}
@@ -120,12 +121,21 @@ for path, digest in files.items():
         bounds = fields[0].strip().split("..")
         lo, hi = int(bounds[0], 16), int(bounds[-1], 16)
         table.setdefault(fields[1].strip(), set()).update(range(lo, hi + 1))
-    tables.append(table)
-d, g, p = tables
+    return table
+
+d, g, p = (read_properties("17.0.0", path, digest) for path, digest in files.items())
+new = read_properties("18.0.0", "DerivedCoreProperties.txt",
+                      "09c928886a178fcafd93c29e4bd59073a058e5a100b716d425cb563ab50f68c9")
+added = new["XID_Continue"] - d["XID_Continue"]
+from itertools import groupby
+for _, group in groupby(enumerate(sorted(added)), lambda pair: pair[1] - pair[0]):
+    codepoints = [cp for _, cp in group]
+    print(f"{codepoints[0]:04X}..{codepoints[-1]:04X}")
 word = d["Alphabetic"] | p["Join_Control"]
 for category in ("Mn", "Mc", "Me", "Nd", "Pc"):
     word |= g[category]
 for prop in ("XID_Start", "XID_Continue"):
+    assert new[prop] - added == d[prop]
     print(prop, " ".join(f"{cp:04X}" for cp in sorted(d[prop] - word)))
 ```
 

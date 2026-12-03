@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn direct_block_parse_propagates_angle_budget_with_zero_diagnostics()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = "if (1) { my $value = <abc>; }";
+    let tokens = TokenStream::with_lexer_config(
+        source,
+        perl_lexer::LexerConfig { max_angle_scan_bytes: 2, ..Default::default() },
+    );
+    let budget = crate::ParseBudget { max_errors: 0, ..Default::default() };
+    let config = ParserConfigIdentity::production_default().with_budget(budget);
+    let mut parser = Parser::assemble(tokens, source, config, None);
+    let refused = source.find('<').ok_or("fixture opener missing")? + 3;
+    if !matches!(parser.parse(), Err(ParseError::AngleScan {
+        error: perl_lexer::LexerError::AngleBudgetExhausted {
+            dimension: perl_lexer::AngleScanDimension::Bytes, limit: 2, usage: 2, position,
+        },
+    }) if position == refused)
+    {
+        return Err("ordinary block lost typed terminal angle refusal".into());
+    }
+    Ok(())
+}
+
+#[test]
 fn angle_resource_refusal_survives_nested_recoverers() -> Result<(), Box<dyn std::error::Error>> {
     for source in [
         "my %h = (key => <abc>);",

@@ -15,8 +15,29 @@ fn collect<'a>(node: &'a Node, predicate: &impl Fn(&NodeKind) -> bool, out: &mut
 #[test]
 fn closed_globs_preserve_source_content_and_following_declaration() -> R {
     for body in [
-        "a;b", "a,b", "a)b", "a b", r"a\>b", "λ.pm", "a#b", "a\rb", " STDIN ", " $fh ", "a.pm",
-        "a-b", "$$$", "℘", "℮", "a·b", "foo:bar", "$foo:bar", "\u{301}a", "🚀", "1\u{301}",
+        "a;b",
+        "a,b",
+        "a)b",
+        "a b",
+        r"a\>b",
+        "λ.pm",
+        "a#b",
+        "a\rb",
+        " STDIN ",
+        " $fh ",
+        "a.pm",
+        "a-b",
+        "$$$",
+        "℘",
+        "℮",
+        "a·b",
+        "foo:bar",
+        "$foo:bar",
+        "\u{301}a",
+        "🚀",
+        "\u{0558}",
+        "a\u{05c8}",
+        "1\u{301}",
     ] {
         let source = format!("# λ\nmy $value = <{body}>; my $after = 7;");
         let output = Parser::new(&source).parse_with_recovery();
@@ -77,16 +98,21 @@ fn require_after(ast: &Node, source: &str) -> R {
 
 #[test]
 fn proven_missing_closer_preserves_first_statement_boundary() -> R {
-    for ending in ["", "\n", "\r\n"] {
-        let source = format!("my $value = <STDIN; my $after = 7;{ending}");
-        let output = Parser::new(&source).parse_with_recovery();
+    for (source, delimiter) in [
+        ("my $value = <STDIN; my $after = 7;", ';'),
+        ("my $value = <STDIN; my $after = 7;\n", ';'),
+        ("my $value = <STDIN; my $after = 7;\r\n", ';'),
+        ("my $value = <STDIN\nmy $after = 7;", '\n'),
+        ("my $value = <STDIN\r\nmy $after = 7;", '\n'),
+    ] {
+        let output = Parser::new(source).parse_with_recovery();
         if output.stop_cause().is_some() || output.diagnostics.is_empty() {
             return Err(
                 format!("missing closer has wrong disposition: {:?}", output.diagnostics).into()
             );
         }
         let opener = source.find('<').ok_or("fixture opener missing")?;
-        let boundary = source.find(';').ok_or("fixture recovery missing")?;
+        let boundary = source.find(delimiter).ok_or("fixture recovery missing")?;
         if !output.diagnostics.iter().any(|error| {
             matches!(error, perl_parser_core::ParseError::AngleScan {
             error: perl_lexer::LexerError::UnterminatedAngle { position, recovery }
@@ -94,15 +120,17 @@ fn proven_missing_closer_preserves_first_statement_boundary() -> R {
         }) {
             return Err(format!("missing typed malformed range: {:?}", output.diagnostics).into());
         }
-        require_after(&output.ast, &source)?;
+        require_after(&output.ast, source)?;
     }
     Ok(())
 }
 
 #[test]
 fn bare_and_scalar_angle_handles_follow_perl_inputsymbol_classification() -> R {
-    if unicode_ident::UNICODE_VERSION != (17, 0, 0) {
-        return Err("regenerate Perl Word exclusions for new Unicode tables".into());
+    if unicode_ident::UNICODE_VERSION != (18, 0, 0) {
+        return Err(
+            "rederive the Perl 5.44 identifier predicates for the new Unicode tables".into()
+        );
     }
     for body in [
         "foo",

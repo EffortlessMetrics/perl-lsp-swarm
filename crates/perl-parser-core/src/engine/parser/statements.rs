@@ -1991,6 +1991,9 @@ impl<'a> Parser<'a> {
                                 | ParseError::RecursionDepthExhausted { .. }
                                 | ParseError::NestingTooDeep { .. }
                                 | ParseError::Cancelled
+                                | ParseError::AngleScan {
+                                    error: perl_lexer::LexerError::AngleBudgetExhausted { .. },
+                                }
                                 | ParseError::AngleContextFallback { .. }
                                 | ParseError::DoWhileTrailingBlock { .. }
                                 | ParseError::CStyleForContinueBlock { .. }

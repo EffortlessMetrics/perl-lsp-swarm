@@ -120,7 +120,7 @@ use crate::tokens::token_stream::{Token, TokenKind};
 ///
 /// A subject built under a different schema is not comparable to one built
 /// under this schema and is rejected as [`TokenSubjectError::WrongConfiguration`].
-pub const TOKEN_SUBJECT_SCHEMA_VERSION: u32 = 1;
+pub const TOKEN_SUBJECT_SCHEMA_VERSION: u32 = 2;
 
 // ── Provenance ────────────────────────────────────────────────────────────────
 
@@ -528,6 +528,8 @@ impl TokenSubjectIdentity {
              generation={generation}\n\
              lexer.parse_interpolation={parse_interpolation}\n\
              lexer.max_lookahead={max_lookahead}\n\
+             lexer.max_angle_scan_bytes={max_angle_scan_bytes}\n\
+             lexer.max_angle_scan_steps={max_angle_scan_steps}\n\
              lexer.symbol_table_bound={symbol_table_bound}\n\
              parser.max_recursion_depth={max_recursion_depth}\n\
              parser.max_block_nesting_depth={max_block_nesting_depth}\n\
@@ -542,6 +544,8 @@ impl TokenSubjectIdentity {
             generation = self.generation,
             parse_interpolation = self.lexer_config.parse_interpolation,
             max_lookahead = self.lexer_config.max_lookahead,
+            max_angle_scan_bytes = self.lexer_config.max_angle_scan_bytes,
+            max_angle_scan_steps = self.lexer_config.max_angle_scan_steps,
             symbol_table_bound = self.lexer_config.symbol_table_bound,
             max_recursion_depth = parser_config.max_recursion_depth(),
             max_block_nesting_depth = parser_config.max_block_nesting_depth(),

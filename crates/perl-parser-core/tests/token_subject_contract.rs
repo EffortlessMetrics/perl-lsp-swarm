@@ -383,16 +383,22 @@ fn fingerprint_separates_every_identity_field() -> R {
     // A non-default lexer configuration cannot go through `from_fresh_lex` (that
     // seam lexes under the default), so compare the identity fingerprint
     // directly — the field still has to separate the two.
-    let reconfigured = TokenSubjectIdentity::new(
-        ContentRevision::new(
-            logical_source("lib/Demo.pm"),
-            ContentDigest::of_bytes(source.as_bytes()),
-        ),
-        SourceGeneration::known("1"),
-        LexerConfigIdentity::of(&flipped_lexer_config()),
-        ParserConfigIdentity::production_default(),
-    );
-    assert_ne!(base, reconfigured.fingerprint());
+    for config in [
+        flipped_lexer_config(),
+        LexerConfig { max_angle_scan_bytes: 1, ..LexerConfig::default() },
+        LexerConfig { max_angle_scan_steps: 1, ..LexerConfig::default() },
+    ] {
+        let reconfigured = TokenSubjectIdentity::new(
+            ContentRevision::new(
+                logical_source("lib/Demo.pm"),
+                ContentDigest::of_bytes(source.as_bytes()),
+            ),
+            SourceGeneration::known("1"),
+            LexerConfigIdentity::of(&config),
+            ParserConfigIdentity::production_default(),
+        );
+        assert_ne!(base, reconfigured.fingerprint());
+    }
 
     // Same bytes, logical source, generation and lexer configuration, different
     // *parser* configuration. This case is why the test's name was previously
@@ -900,7 +906,7 @@ fn a_different_schema_fails_consumer_verification() -> R {
     let source = "my $x = 1;";
     let subject = fresh_subject(source)?;
 
-    let error = err_of(subject.verify_against(&identity(source).with_schema_version(2)))?;
+    let error = err_of(subject.verify_against(&identity(source).with_schema_version(1)))?;
 
     assert_rule(&error, "wrong_configuration", "schema v")?;
     Ok(())
