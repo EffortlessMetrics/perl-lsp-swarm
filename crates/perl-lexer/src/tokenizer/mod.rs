@@ -13,6 +13,7 @@
 //! preservation (comments/whitespace → AST) also lives in `perl-parser-core`,
 //! since it depends on `perl-ast-v2`.
 
+pub mod projection;
 pub mod token_wrapper;
 pub mod util;
 

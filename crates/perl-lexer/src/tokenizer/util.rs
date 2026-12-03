@@ -12,8 +12,7 @@ fn may_contain_data_section_marker(text: &str) -> bool {
 }
 
 fn marker_is_unindented_line_start(source: &str, marker_start: usize) -> bool {
-    let line_start = source[..marker_start].rfind(['\n', '\r']).map_or(0, |idx| idx + 1);
-    source[line_start..marker_start].is_empty()
+    marker_start == 0 || matches!(source.as_bytes().get(marker_start - 1), Some(b'\n' | b'\r'))
 }
 
 /// Find the byte offset of a __DATA__ or __END__ marker in the source text.
@@ -25,18 +24,153 @@ pub fn find_data_marker_byte_lexed(s: &str) -> Option<usize> {
         return None;
     }
 
-    use crate::{PerlLexer, TokenType};
-    let mut lx = PerlLexer::new(s);
-    while let Some(tok) = lx.next_token() {
-        match tok.token_type {
-            TokenType::DataMarker(_) if marker_is_unindented_line_start(s, tok.start) => {
-                return Some(tok.start);
+    scan_marker(s, MarkerScanMode::Compatibility)
+        .ok()
+        .and_then(|scan| scan.marker.map(|token| token.start))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MarkerScanMode {
+    Compatibility,
+    Strict,
+}
+
+pub(super) struct MarkerObservation {
+    pub marker: Option<crate::Token>,
+    pub tokens_examined: usize,
+}
+
+/// The same token and physical-column rule governs both entry points. Only
+/// the opt-in strict view requires evidence through the first marker or EOF.
+pub(super) fn scan_marker(
+    source: &str,
+    mode: MarkerScanMode,
+) -> Result<MarkerObservation, super::projection::ProjectionError> {
+    let mut lexer = match mode {
+        MarkerScanMode::Strict => crate::PerlLexer::with_body_tokens(source),
+        MarkerScanMode::Compatibility => crate::PerlLexer::new(source),
+    };
+    observe_marker(source, mode, std::iter::from_fn(|| lexer.next_token()))
+}
+
+fn observe_marker(
+    source: &str,
+    mode: MarkerScanMode,
+    tokens: impl Iterator<Item = crate::Token>,
+) -> Result<MarkerObservation, super::projection::ProjectionError> {
+    use super::projection::ProjectionError;
+    use crate::TokenType;
+
+    let mut strict = StrictMarkerState::default();
+    for (index, token) in tokens.enumerate() {
+        if mode == MarkerScanMode::Strict {
+            strict.observe(source, &token)?;
+        }
+        match token.token_type {
+            TokenType::DataMarker(_) if marker_is_unindented_line_start(source, token.start) => {
+                return Ok(MarkerObservation { marker: Some(token), tokens_examined: index + 1 });
             }
-            TokenType::EOF => break,
+            TokenType::EOF => {
+                return Ok(MarkerObservation { marker: None, tokens_examined: index + 1 });
+            }
             _ => {}
         }
     }
-    None
+    Err(ProjectionError::InstrumentFailure)
+}
+
+#[derive(Default)]
+struct StrictMarkerState {
+    open_heredocs: usize,
+    previous_bareword: bool,
+}
+
+impl StrictMarkerState {
+    fn observe(
+        &mut self,
+        source: &str,
+        token: &crate::Token,
+    ) -> Result<(), super::projection::ProjectionError> {
+        use super::projection::ProjectionError::{
+            AmbiguousLexicalState, InstrumentFailure, UnsupportedContext,
+        };
+        use crate::TokenType::*;
+
+        // The standalone lexer has no operation-bound symbol table. After a
+        // bareword, these tokens could instead start a regex or heredoc.
+        if self.previous_bareword && (token.text.starts_with('/') || token.text.starts_with("<<")) {
+            return Err(UnsupportedContext);
+        }
+        self.previous_bareword = false;
+        match &token.token_type {
+            Error(_) | UnknownRest => return Err(AmbiguousLexicalState),
+            // Once the native lexer has entered data mode for an indented
+            // marker, the remaining program can no longer be observed.
+            DataMarker(_) if !marker_is_unindented_line_start(source, token.start) => {
+                return Err(UnsupportedContext);
+            }
+            DataBody(_) => return Err(InstrumentFailure),
+            HeredocStart => self.open_heredocs += 1,
+            HeredocBody(_) | InterpolatedHeredocBody(_) => {
+                self.open_heredocs = self.open_heredocs.checked_sub(1).ok_or(InstrumentFailure)?;
+            }
+            EOF | DataMarker(_) if self.open_heredocs != 0 => return Err(AmbiguousLexicalState),
+            EOF if token.start != source.len() || token.end != source.len() => {
+                return Err(InstrumentFailure);
+            }
+            Identifier(name) | Keyword(name) => {
+                // The parser drives format-body mode. Qualified CORE words
+                // can also hide a quote operator inside an identifier token.
+                if &**name == "format" || name.starts_with("CORE::") || name.starts_with("CORE'") {
+                    return Err(UnsupportedContext);
+                }
+                self.previous_bareword = name.starts_with(crate::is_perl_identifier_start);
+            }
+            Operator(op)
+                if &**op == "="
+                    && marker_is_unindented_line_start(source, token.start)
+                    && source.as_bytes().get(token.end).is_some_and(u8::is_ascii_alphabetic) =>
+            {
+                // Generic POD openers without a later =cut can surface as
+                // assignment tokens. The lexer cannot disambiguate that case.
+                return Err(UnsupportedContext);
+            }
+            // Review new token kinds before permitting them in the v1 policy.
+            Division
+            | RegexMatch
+            | Substitution
+            | Transliteration
+            | QuoteRegex
+            | StringLiteral
+            | QuoteSingle
+            | QuoteDouble(_)
+            | QuoteWords
+            | QuoteCommand
+            | InterpolatedString(_)
+            | FormatBody(_)
+            | Version(_)
+            | Pod
+            | Number(_)
+            | Operator(_)
+            | LeftParen
+            | RightParen
+            | LeftBracket
+            | RightBracket
+            | LeftBrace
+            | RightBrace
+            | Semicolon
+            | Comma
+            | Colon
+            | Arrow
+            | FatComma
+            | Whitespace
+            | Newline
+            | Comment(_)
+            | DataMarker(_)
+            | EOF => {}
+        }
+        Ok(())
+    }
 }
 
 /// Find every stray `=cut` in `source` using the lexer's own amputation
@@ -99,6 +233,17 @@ pub fn find_data_marker_byte(s: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_marker_observation_requires_an_explicit_terminal() {
+        use super::super::projection::ProjectionError;
+        for tokens in [vec![], vec![crate::Token::new(crate::TokenType::EOF, "", 0, 0)]] {
+            assert!(matches!(
+                observe_marker("1;", MarkerScanMode::Strict, tokens.into_iter()),
+                Err(ProjectionError::InstrumentFailure)
+            ));
+        }
+    }
 
     #[test]
     fn test_find_data_marker_lexed() {
