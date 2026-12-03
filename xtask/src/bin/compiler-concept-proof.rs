@@ -8,12 +8,14 @@
 #![allow(clippy::print_stdout)]
 
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::Utc;
 use clap::Parser;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use xtask::compiler_contracts::{ClaimStage, EvidenceRole, ProofPolicyIndex};
 
 const MATRIX_SCHEMA: &str = "perl_compiler_concept_proof.v1";
 const DEFAULT_MATRIX: &str = "contracts/compiler/perl_compiler_concept_proof.v1.toml";
@@ -36,6 +38,16 @@ struct Cli {
 
     #[arg(long, default_value = DEFAULT_STATUS)]
     status: PathBuf,
+
+    /// Explain whether a validated policy class covers this stage and evidence role.
+    #[arg(long, requires_all = ["stage", "role"], conflicts_with_all = ["check", "write_status"])]
+    explain_class: Option<String>,
+
+    #[arg(long, requires = "explain_class")]
+    stage: Option<ClaimStage>,
+
+    #[arg(long, requires = "explain_class")]
+    role: Option<EvidenceRole>,
 
     #[arg(long)]
     check: bool,
@@ -180,23 +192,6 @@ const DEFERRABLE_PROOF_CLASS: &str = "eir_differential";
 /// they are structural evidence, not semantic proof.
 const MANDATORY_PROOF_CLASSES: [&str; 4] =
     ["positive_gold", "negative_gold", "boundary_gold", "composition_coverage"];
-
-#[derive(Debug, Clone, Deserialize)]
-struct ProofPolicyIndex {
-    schema_version: String,
-    proof_classes: Vec<ProofClassIndex>,
-    dimensions: Vec<DimensionIndex>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct ProofClassIndex {
-    class_id: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct DimensionIndex {
-    dimension_id: String,
-}
 
 impl ProofStatus {
     const fn ordered() -> [Self; 5] {
@@ -473,11 +468,11 @@ impl ProofMatrix {
                 concepts.schema_version
             );
         }
-        if self.proof_policy_schema != policy.schema_version {
+        if self.proof_policy_schema != policy.schema() {
             bail!(
                 "concept proof matrix expects proof policy {:?}, but policy uses {:?}",
                 self.proof_policy_schema,
-                policy.schema_version
+                policy.schema()
             );
         }
         for (name, value) in [
@@ -496,11 +491,7 @@ impl ProofMatrix {
         }
 
         let expected_classes = ProofCellSet::class_ids().into_iter().collect::<BTreeSet<_>>();
-        let policy_classes = policy
-            .proof_classes
-            .iter()
-            .map(|proof_class| proof_class.class_id.as_str())
-            .collect::<BTreeSet<_>>();
+        let policy_classes = policy.class_ids().collect::<BTreeSet<_>>();
         if policy_classes != expected_classes {
             bail!(
                 "proof policy classes do not match concept proof matrix vocabulary: expected {:?}, got {:?}",
@@ -509,11 +500,7 @@ impl ProofMatrix {
             );
         }
 
-        let dimensions = policy
-            .dimensions
-            .iter()
-            .map(|dimension| dimension.dimension_id.as_str())
-            .collect::<BTreeSet<_>>();
+        let dimensions = policy.dimension_ids().collect::<BTreeSet<_>>();
         let mut concepts_by_id = BTreeMap::new();
         for concept in &concepts.concepts {
             if concepts_by_id.insert(concept.concept_id.as_str(), concept).is_some() {
@@ -772,14 +759,36 @@ impl ProofMatrix {
 
 fn main() -> Result<()> {
     color_eyre::install().map_err(|error| anyhow!("install diagnostics: {error}"))?;
-    let cli = Cli::parse();
+    run(Cli::parse())
+}
+
+fn run(cli: Cli) -> Result<()> {
     if cli.check && cli.write_status {
         bail!("--check and --write-status are mutually exclusive");
     }
 
     let matrix = ProofMatrix::load(&cli.matrix)?;
-    let concepts = load_concepts(&cli.concept_ledger)?;
-    let policy = load_policy(&cli.proof_policy)?;
+    let ledger = fs::read_to_string(&cli.concept_ledger).with_context(|| {
+        format!("read compiler concept ledger {}", cli.concept_ledger.display())
+    })?;
+    let source = fs::read_to_string(&cli.proof_policy)
+        .with_context(|| format!("read compiler proof policy {}", cli.proof_policy.display()))?;
+    let policy = ProofPolicyIndex::parse(&source, &ledger, Utc::now().date_naive())?;
+    let concepts = toml::from_str(&ledger).context("parse compiler concept ledger")?;
+    if let (Some(class), Some(stage), Some(role)) = (&cli.explain_class, cli.stage, cli.role) {
+        matrix.validate(&concepts, &policy)?;
+        let ceilings = policy.check_class(class, stage, role)?;
+        println!(
+            "Class {class} covers the requested stage and evidence role. Package admission is unproven."
+        );
+        if let Some(ceiling) = ceilings.multi_role {
+            println!("Multi-role claim ceiling: {ceiling}");
+        }
+        if let Some(ceiling) = ceilings.disposition {
+            println!("Disposition claim ceiling: {ceiling}");
+        }
+        return Ok(());
+    }
     let rendered = matrix.render_markdown(&concepts, &policy)?;
 
     if cli.write_status {
@@ -805,20 +814,6 @@ fn main() -> Result<()> {
 
     print!("{rendered}");
     Ok(())
-}
-
-fn load_concepts(path: &Path) -> Result<ConceptLedgerIndex> {
-    let source = fs::read_to_string(path)
-        .with_context(|| format!("read compiler concept ledger {}", path.display()))?;
-    toml::from_str(&source)
-        .with_context(|| format!("parse compiler concept ledger {}", path.display()))
-}
-
-fn load_policy(path: &Path) -> Result<ProofPolicyIndex> {
-    let source = fs::read_to_string(path)
-        .with_context(|| format!("read compiler proof policy {}", path.display()))?;
-    toml::from_str(&source)
-        .with_context(|| format!("parse compiler proof policy {}", path.display()))
 }
 
 fn write_status(path: &Path, rendered: &str) -> Result<()> {
@@ -897,7 +892,7 @@ mod tests {
     }
 
     fn policy() -> Result<ProofPolicyIndex> {
-        toml::from_str(POLICY).context("parse committed proof policy")
+        ProofPolicyIndex::parse(POLICY, CONCEPTS, Utc::now().date_naive())
     }
 
     #[test]
@@ -1022,14 +1017,103 @@ mod tests {
 
     #[test]
     fn proof_class_vocabulary_drift_fails_closed() -> Result<()> {
-        let matrix = ProofMatrix::from_str(MATRIX)?;
-        let mut policy = policy()?;
-        policy.proof_classes.pop();
-        let error = matrix
-            .validate(&concepts()?, &policy)
-            .expect_err("proof-class vocabulary drift must fail closed")
-            .to_string();
-        assert!(error.contains("proof policy classes do not match"), "unexpected error: {error}");
+        let drift =
+            POLICY.replacen(r#"class_id = "hir_snapshot""#, r#"class_id = "unknown_snapshot""#, 1);
+        assert!(ProofPolicyIndex::parse(&drift, CONCEPTS, Utc::now().date_naive()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn command_rejects_cross_role_policy_before_writing_status() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let policy_path = dir.path().join("policy.toml");
+        let status = dir.path().join("status.md");
+        let cli = || Cli {
+            matrix: root.join(DEFAULT_MATRIX),
+            concept_ledger: root.join(DEFAULT_CONCEPT_LEDGER),
+            proof_policy: policy_path.clone(),
+            status: status.clone(),
+            check: false,
+            write_status: true,
+            explain_class: None,
+            stage: None,
+            role: None,
+        };
+        fs::write(&policy_path, POLICY)?;
+        run(cli())?;
+        assert_eq!(fs::read_to_string(&status)?, STATUS);
+        fs::write(&status, "preserve existing output")?;
+        let wrong_role = POLICY.replacen(
+            r#"evidence_roles = ["compiler_generated_snapshot"]"#,
+            r#"evidence_roles = ["independent_structural_expectation"]"#,
+            1,
+        );
+        fs::write(&policy_path, wrong_role)?;
+        let error = run(cli()).expect_err("a snapshot cannot produce independent gold");
+        assert!(error.to_string().contains("cannot produce"), "{error:#}");
+        assert_eq!(fs::read_to_string(status)?, "preserve existing output");
+        Ok(())
+    }
+
+    #[test]
+    fn explain_class_checks_stage_role_and_disposition() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let policy_path = dir.path().join("policy.toml");
+        fs::write(&policy_path, POLICY)?;
+        let explain = |class: &str, stage: &str, role: &str| -> Result<()> {
+            let mut cli = Cli::try_parse_from([
+                "compiler-concept-proof",
+                "--explain-class",
+                class,
+                "--stage",
+                stage,
+                "--role",
+                role,
+            ])?;
+            cli.matrix = root.join(DEFAULT_MATRIX);
+            cli.concept_ledger = root.join(DEFAULT_CONCEPT_LEDGER);
+            cli.proof_policy = policy_path.clone();
+            run(cli)
+        };
+        let gold = "independent_structural_expectation";
+        explain("positive_gold", "flat_hir", gold)?;
+        explain("positive_gold", "body_hir", gold)?;
+        explain("hir_snapshot", "flat_hir", "compiler_generated_snapshot")?;
+        for (class, stage, role) in [
+            ("negative_gold", "flat_hir", gold),
+            ("hir_snapshot", "flat_hir", gold),
+            ("positive_gold", "flat_hir", "execution_receipt"),
+        ] {
+            assert!(explain(class, stage, role).is_err());
+        }
+
+        let retained = POLICY.replace(r#""positive_gold", "#, "")
+            + r##"
+[[dispositions]]
+item_kind = "proof_class"
+item_id = "positive_gold"
+status = "sequencing_blocked"
+reason = "Awaiting an owning campaign."
+owner_issue = "#7658"
+basis = "sequencing"
+review_after = "2099-01-01"
+exit_condition = "A campaign exercises the class."
+claim_effect = "excluded_from_claims"
+"##;
+        fs::write(&policy_path, &retained)?;
+        let error = explain("positive_gold", "flat_hir", gold).expect_err("excluded class");
+        assert!(error.to_string().contains("excluded from claims"), "{error:#}");
+        let limited = retained.replace("excluded_from_claims", "claims_limited")
+            + "claims_limited_ceiling = \"source-authored shell only\"\n";
+        let policy = ProofPolicyIndex::parse(&limited, CONCEPTS, Utc::now().date_naive())?;
+        let ceilings = policy.check_class(
+            "positive_gold",
+            ClaimStage::FlatHir,
+            EvidenceRole::IndependentStructuralExpectation,
+        )?;
+        assert_eq!(ceilings.disposition, Some("source-authored shell only"));
         Ok(())
     }
 
