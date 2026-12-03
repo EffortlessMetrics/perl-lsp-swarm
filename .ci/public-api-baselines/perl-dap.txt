@@ -3785,6 +3785,7 @@ pub mod perl_dap::variables
 pub mod perl_dap::variables::lexical_snapshot
 pub enum perl_dap::variables::lexical_snapshot::NodeOutcome
 pub perl_dap::variables::lexical_snapshot::NodeOutcome::Complete
+pub perl_dap::variables::lexical_snapshot::NodeOutcome::Partial(perl_dap::variables::lexical_snapshot::UnavailableReason)
 pub perl_dap::variables::lexical_snapshot::NodeOutcome::Truncated(perl_dap::variables::lexical_snapshot::TruncationReason)
 pub perl_dap::variables::lexical_snapshot::NodeOutcome::Unavailable(perl_dap::variables::lexical_snapshot::UnavailableReason)
 pub fn perl_dap::variables::lexical_snapshot::NodeOutcome::clone(&self) -> perl_dap::variables::lexical_snapshot::NodeOutcome

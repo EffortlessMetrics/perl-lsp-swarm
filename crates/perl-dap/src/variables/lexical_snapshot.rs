@@ -78,6 +78,9 @@ pub enum UnavailableReason {
 pub enum NodeOutcome {
     /// The node and all of its children were captured within budget.
     Complete,
+    /// The container was enumerated, but a descendant could not be inspected.
+    /// Carries the first such reason in source order when no budget truncated the subtree.
+    Partial(UnavailableReason),
     /// The node exists but its representation was cut for this reason.
     Truncated(TruncationReason),
     /// Honest inspection was not possible; the value is rendered as
@@ -270,20 +273,27 @@ fn build_node(value: SourceValue<'_>, depth: usize, cursor: &mut BudgetCursor) -
     // excessive allocation for children that will never be visited.
     let capacity = admitted.min(cursor.budget.max_total_nodes.saturating_sub(cursor.visited));
     let mut snapshot_children = Vec::with_capacity(capacity);
-    let mut outcome = if admitted < source_children.len() {
+    let mut truncation = if admitted < source_children.len() {
         Some(TruncationReason::ContainerItemLimit)
     } else {
         None
     };
+    let mut first_unavailable = None;
     for child in &source_children[..admitted] {
         if cursor.visited >= cursor.budget.max_total_nodes {
             cursor.record_truncation(TruncationReason::NodeBudgetExhausted);
-            outcome.get_or_insert(TruncationReason::NodeBudgetExhausted);
+            truncation.get_or_insert(TruncationReason::NodeBudgetExhausted);
             break;
         }
         let node = build_node(*child, depth + 1, cursor);
-        if let NodeOutcome::Truncated(reason) = node.outcome {
-            outcome.get_or_insert(reason);
+        match node.outcome {
+            NodeOutcome::Truncated(reason) => {
+                truncation.get_or_insert(reason);
+            }
+            NodeOutcome::Unavailable(reason) | NodeOutcome::Partial(reason) => {
+                first_unavailable.get_or_insert(reason);
+            }
+            NodeOutcome::Complete => {}
         }
         snapshot_children.push(node);
     }
@@ -293,7 +303,10 @@ fn build_node(value: SourceValue<'_>, depth: usize, cursor: &mut BudgetCursor) -
         kind_label: value.kind_label.to_string(),
         rendered: None,
         children: snapshot_children,
-        outcome: outcome.map_or(NodeOutcome::Complete, NodeOutcome::Truncated),
+        outcome: truncation
+            .map(NodeOutcome::Truncated)
+            .or_else(|| first_unavailable.map(NodeOutcome::Partial))
+            .unwrap_or(NodeOutcome::Complete),
     }
 }
 
@@ -381,6 +394,43 @@ mod tests {
         assert_eq!(snapshot.truncation, None);
         assert_eq!(snapshot.total_nodes_visited, 3);
         assert_eq!(snapshot.total_retained_bytes, 28);
+    }
+
+    #[test]
+    fn unavailable_descendant_prevents_complete_ancestors() {
+        let hidden = SourceValue { scalar_text: None, ..scalar("hidden", "") };
+        let leaves = [hidden, scalar("visible", "ok")];
+        let middle = [SourceValue::container("inner", "array", &leaves)];
+        let root = SourceValue::container("root", "array", &middle);
+        let snapshot = capture_snapshot(root, SnapshotBudget::defaults());
+
+        assert_eq!(
+            snapshot.root.outcome,
+            NodeOutcome::Partial(UnavailableReason::InspectionFailed)
+        );
+        let inner = &snapshot.root.children[0];
+        assert_eq!(inner.outcome, NodeOutcome::Partial(UnavailableReason::InspectionFailed));
+        assert_eq!(
+            inner.children[0].outcome,
+            NodeOutcome::Unavailable(UnavailableReason::InspectionFailed)
+        );
+        assert_eq!(inner.children[1].rendered.as_deref(), Some("ok"));
+        assert_eq!(snapshot.truncation, None);
+    }
+
+    #[test]
+    fn budget_truncation_preserves_unavailable_child_reason() {
+        let unavailable = SourceValue { scalar_text: None, ..scalar("hidden", "") };
+        let kids = [unavailable, scalar("later", "123")];
+        let budget = SnapshotBudget { max_scalar_bytes: 2, ..SnapshotBudget::defaults() };
+        let snapshot = capture_snapshot(SourceValue::container("root", "array", &kids), budget);
+        let reason = TruncationReason::ScalarByteLimit;
+        assert_eq!(snapshot.truncation, Some(reason));
+        assert_eq!(snapshot.root.outcome, NodeOutcome::Truncated(reason));
+        assert_eq!(
+            snapshot.root.children[0].outcome,
+            NodeOutcome::Unavailable(UnavailableReason::InspectionFailed)
+        );
     }
 
     #[test]
