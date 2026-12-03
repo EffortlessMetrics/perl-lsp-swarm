@@ -328,7 +328,6 @@ fn buffered_angle_fallback_propagates_through_nested_block()
 }
 
 #[test]
-#[test]
 fn malformed_angle_error_node_respects_node_budget() -> Result<(), Box<dyn std::error::Error>> {
     let source = "<oops;";
     let mut budget = crate::ParseBudget::unlimited();
