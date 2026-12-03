@@ -336,9 +336,9 @@ class AgentRecipeTests(unittest.TestCase):
 class FrontdoorWiringTests(unittest.TestCase):
     def test_existing_ci_job_has_just_and_reaches_changed_entrypoints(self):
         workflow = (ROOT / ".github/workflows/ci-gate-self-tests.yml").read_text(encoding="utf-8")
-        filters = workflow.split("jobs:", 1)[0]
+        filters = (ROOT / ".ci/ci-gate-self-tests/group.paths").read_text().splitlines()
         for path in ("scripts/devplane-init", "scripts/tests/test_cargo_admitted_frontdoor.py", ".vscode/tasks.json"):
-            self.assertTrue("- '" + path + "'" in filters, "missing workflow path: " + path)
+            self.assertIn(path, filters, "missing group selection path: " + path)
         job = workflow.split("  cargo-admitted-storage-self-test:", 1)[1].split("\n  cargo-toolchain-guard-self-test:", 1)[0]
         self.assertIn("tool: just@", job)
         self.assertIn("fallback: none", job)

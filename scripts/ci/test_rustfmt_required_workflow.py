@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
+import json
 import re
 import sys
 import tomllib
@@ -15,13 +17,6 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-YAML_HELPER = ROOT / "scripts" / "ci" / "workflow_security_ratchet.py"
-SPEC = importlib.util.spec_from_file_location("workflow_security_ratchet", YAML_HELPER)
-assert SPEC and SPEC.loader
-yaml_structure = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = yaml_structure
-SPEC.loader.exec_module(yaml_structure)
-
 PRODUCER_PATH = ROOT / "scripts" / "ci" / "hosted_formatter_producers.py"
 PRODUCER_SPEC = importlib.util.spec_from_file_location(
     "hosted_formatter_producers", PRODUCER_PATH
@@ -125,56 +120,11 @@ def load_workflow(text: str | None = None) -> dict[str, Any]:
     real workflow source instead of from an already-parsed dictionary (#9564).
     """
     source = WORKFLOW_PATH.read_text(encoding="utf-8") if text is None else text
-    lines = source.splitlines()
     triggers = load_triggers(source)
-    job: dict[str, Any] = {"env": {}, "steps": []}
-    section = ""
-    current_step: dict[str, Any] | None = None
-    nested: dict[str, str] | None = None
-    index = 0
-    while index < len(lines):
-        parsed = yaml_structure._parse_key_line(lines[index])
-        if parsed and parsed.indent == 0:
-            # Any top-level key ends the previous section, so `concurrency`,
-            # `permissions`, and `env` children cannot be mistaken for jobs.
-            section = parsed.key if parsed.key == "jobs" else ""
-        elif section in {"jobs", "other-job"} and parsed and parsed.indent == 2:
-            section = "formatter" if parsed.key == JOB_ID else "other-job"
-        elif section == "formatter" and parsed:
-            value = yaml_structure._strip_scalar(parsed.value)
-            if parsed.list_item and parsed.indent == 8 and parsed.key == "name":
-                current_step = {"name": value}
-                job["steps"].append(current_step)
-                nested = None
-            elif parsed.indent == 4:
-                if parsed.key not in {"env", "steps"}:
-                    job[parsed.key] = value
-                current_step = None
-                nested = None
-            elif parsed.indent == 6 and current_step is None:
-                job["env"][parsed.key] = value
-            elif parsed.indent == 8 and current_step is not None:
-                if parsed.key in {"with"}:
-                    nested = {}
-                    current_step[parsed.key] = nested
-                elif parsed.key == "run" and value in {"|", ">"}:
-                    block: list[str] = []
-                    cursor = index + 1
-                    while cursor < len(lines):
-                        candidate = lines[cursor]
-                        if candidate.strip() and len(candidate) - len(candidate.lstrip()) <= 8:
-                            break
-                        block.append(candidate[10:] if len(candidate) >= 10 else "")
-                        cursor += 1
-                    current_step["run"] = "\n".join(block)
-                    index = cursor - 1
-                else:
-                    current_step[parsed.key] = value
-                    nested = None
-            elif parsed.indent == 10 and current_step is not None and nested is not None:
-                nested[parsed.key] = value
-        index += 1
-    return {"on": triggers, "jobs": {JOB_ID: job}}
+    # Keep scalar spellings for existing action/shell contracts, and let YAML
+    # resolve folded expressions and needs lists as the runner sees them.
+    jobs = yaml.load(source, Loader=yaml.BaseLoader).get("jobs", {})
+    return {"on": triggers, "jobs": {key: jobs.get(key, {}) for key in (JOB_ID, "draft-pr-check")}}
 
 
 def load_policy(text: str | None = None) -> dict[str, object]:
@@ -190,11 +140,43 @@ def named_step(job: dict[str, Any], name: str) -> dict[str, Any]:
     return matches[0]
 
 
-def validate_contract(workflow: dict[str, Any], policy: dict[str, object]) -> None:
+# The c0f15244 installation selector binds the named same-repository PR to
+# protected main, live H and live preview P. Pin the resolved job including
+# its guard, API read/body, output mapping and failure semantics. This single
+# temporary exception expires when the base advances.
+BOOTSTRAP_SELECTOR_SHA256 = "a86f45681215f8932fba1119a1d283357e580e3edbcb8f8514ee686b80422d3c"
+BOOTSTRAP_FORMATTER_IF = (
+    "always() && (github.event_name == 'workflow_dispatch' || "
+    "(needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.bootstrap == 'true'))"
+)
+
+
+def validate_formatter_scope(workflow: dict[str, Any], owner: str, job: dict[str, Any]) -> None:
+    if owner == producers.GROUP_WORKFLOW:
+        if "needs" in job or "if" in job:
+            raise AssertionError("group formatter must run terminally on every triggered subject")
+        return
+    pr = workflow["on"]["pull_request"]
+    if (set(pr) - {"branches", "types"} or "main" not in pr.get("branches", ["main"])
+            or not {"opened", "synchronize"} <= set(pr.get("types", ["opened", "synchronize"]))):
+        raise AssertionError("formatter must cover bootstrap main PR opened and synchronize")
+    if job.get("needs") != "draft-pr-check" or job.get("if") != BOOTSTRAP_FORMATTER_IF:
+        raise AssertionError("PR formatter must cover the exact bootstrap H and explicit dispatch")
+    selector = workflow["jobs"].get("draft-pr-check")
+    encoded = json.dumps(selector, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if hashlib.sha256(encoded).hexdigest() != BOOTSTRAP_SELECTOR_SHA256:
+        raise AssertionError("formatter bootstrap selector differs from the reviewed current B/H/P proof")
+
+
+def validate_contract(workflow: dict[str, Any], policy: dict[str, object], owner: str = producers.CI_WORKFLOW) -> None:
     triggers = workflow.get("on", {})
-    for event in ("pull_request", "merge_group", "push"):
+    for event in sorted(producers.FORMATTER_EVENTS[owner]):
         if event not in triggers:
             raise AssertionError(f"workflow must report on {event}")
+
+    group = triggers.get("merge_group", {})
+    if owner == producers.GROUP_WORKFLOW and group not in ({}, {"types": ["checks_requested"]}):
+        raise AssertionError("formatter must run on every requested group")
     pull_request = triggers.get("pull_request", {})
     if "paths" in pull_request or "paths-ignore" in pull_request:
         raise AssertionError("formatter context must remain terminal for docs-only PRs")
@@ -206,8 +188,7 @@ def validate_contract(workflow: dict[str, Any], policy: dict[str, object]) -> No
         raise AssertionError("formatter context name drifted")
     if job.get("continue-on-error") == "true":
         raise AssertionError("formatter job must fail on formatter or instrument failure")
-    if "needs" in job or "if" in job:
-        raise AssertionError("formatter context must run terminally on every triggered subject")
+    validate_formatter_scope(workflow, owner, job)
     if job.get("env", {}).get("SUBJECT_SHA") != "${{ " + SUBJECT_EXPRESSION + " }}":
         raise AssertionError("formatter subject must bind PR, merge-group, and push commits exactly")
 
@@ -264,38 +245,32 @@ def validate_contract(workflow: dict[str, Any], policy: dict[str, object]) -> No
     upload_with = upload.get("with", {})
     if upload.get("if") != "always()":
         raise AssertionError("formatter receipt upload must always run")
-    if upload_with.get("name") != "rustfmt-check-${{ env.SUBJECT_SHA }}":
+    artifact = "rustfmt-check-${{ env.SUBJECT_SHA }}"
+    if owner == producers.GROUP_WORKFLOW:
+        artifact += "-${{ github.run_id }}-${{ github.run_attempt }}"
+    if upload_with.get("name") != artifact:
         raise AssertionError("formatter artifact name must bind the exact subject")
     if upload_with.get("path") != "${{ env.RECEIPT_PATH }}":
         raise AssertionError("formatter artifact path must use the receipt path")
     if upload_with.get("if-no-files-found") != "error":
         raise AssertionError("missing formatter receipt must fail closed")
 
-    entries = [item for item in policy.get("checks", []) if item.get("name") == CONTEXT_NAME]
-    if len(entries) != 1:
-        raise AssertionError("policy must contain exactly one formatter context")
-    entry = entries[0]
-    if entry.get("workflow") != ".github/workflows/ci.yml":
-        raise AssertionError("formatter policy must name the owning workflow")
-    if entry.get("job") != JOB_ID:
-        raise AssertionError("formatter policy must name the owning job")
-    # Policy schema v2 separates merge-policy role from live GitHub enforcement.
-    # Dedicated `Rust formatting` stays advisory; live merge blocking is the
-    # required Perl LSP Rust Small Result path (#9127/#12320). #9959 retires
-    # duplicate meta-shard fmt without promoting this context.
-    if (
-        entry.get("required") is not False
-        or entry.get("policy_role") != "advisory"
-        or entry.get("enforcement") != "neither"
-    ):
-        raise AssertionError("formatter policy must remain advisory; live blocking stays on Rust Small")
-    reason = str(entry.get("reason", "")).lower()
-    if "advisory receipt-producing dedicated formatter" not in reason:
-        raise AssertionError("formatter policy must name the dedicated context as advisory")
-    if "perl lsp rust small result" not in reason:
-        raise AssertionError("formatter policy must declare Rust Small as the live blocker")
-    if "9959" not in reason:
-        raise AssertionError("formatter policy must record meta-shard fmt retirement")
+    expected_steps = [
+        "Checkout exact formatter subject", "Install pinned formatter toolchain",
+        "Bind formatter evidence to the checked-out tree", RUN_STEP, VERIFY_STEP, UPLOAD_STEP,
+    ]
+    if [step.get("name") for step in steps] != expected_steps:
+        raise AssertionError("formatter proof steps are missing or out of order")
+    if any("if" in step for step in steps[:-1]) or any("continue-on-error" in step for step in steps):
+        raise AssertionError("formatter proof and receipt steps must run and propagate failures")
+    binding = steps[2]["run"]
+    if ('test "$actual_sha" = "$SUBJECT_SHA"' not in binding
+            or 'echo "SUBJECT_TREE_SHA=$(git rev-parse HEAD^{tree})" >> "$GITHUB_ENV"' not in binding):
+        raise AssertionError("formatter evidence must bind the checkout commit and tree")
+    producers.validate_formatter_policy(policy)
+    entry = next(row for row in policy["checks"] if row.get("name") == CONTEXT_NAME and row.get("workflow") == owner)
+    if set(entry["events"]) != set(triggers):
+        raise AssertionError("formatter registration must match the owning workflow triggers")
 
 
 class RustfmtRequiredWorkflowTests(unittest.TestCase):
@@ -308,6 +283,52 @@ class RustfmtRequiredWorkflowTests(unittest.TestCase):
 
     def test_checked_in_workflow_and_policy_are_coherent(self) -> None:
         validate_contract(self.workflow, self.policy)
+
+    def test_bootstrap_subject_selection_and_group_terminal_refuse_regressions(self) -> None:
+        for field, wrong in (
+            ("needs", []), ("if", "always()"), ("if", "github.event_name == 'workflow_dispatch'"),
+            ("if", "needs.draft-pr-check.outputs.run_ci == 'true'"),
+            ("if", "always() && (github.event_name == 'workflow_dispatch' || "
+                   "needs.draft-pr-check.outputs.bootstrap == 'true')"),
+        ):
+            with self.subTest(field=field, wrong=wrong):
+                broken = copy.deepcopy(self.workflow)
+                self.job(broken)[field] = wrong
+                with self.assertRaisesRegex(AssertionError, "exact bootstrap H"):
+                    validate_contract(broken, self.policy)
+        for key in ("if", "outputs", "steps"):
+            with self.subTest(selector=key):
+                broken = copy.deepcopy(self.workflow)
+                selector = broken["jobs"]["draft-pr-check"]
+                if key == "if":
+                    selector[key] = "always()"
+                elif key == "outputs":
+                    selector[key]["bootstrap"] = "true"
+                else:
+                    next(s for s in selector[key] if s.get("id") == "pr-phase")["run"] = 'echo bootstrap=true >> "$GITHUB_OUTPUT"'
+                with self.assertRaisesRegex(AssertionError, "reviewed current B/H/P"):
+                    validate_contract(broken, self.policy)
+        group = load_workflow((ROOT / producers.GROUP_WORKFLOW).read_text())
+        for field, value in (("if", "false"), ("needs", "draft-pr-check")):
+            broken = copy.deepcopy(group)
+            self.job(broken)[field] = value
+            with self.assertRaisesRegex(AssertionError, "group formatter must run terminally"):
+                validate_contract(broken, self.policy, producers.GROUP_WORKFLOW)
+
+    def test_selected_formatter_cannot_skip_work_or_ignore_receipt_failure(self) -> None:
+        for name in (RUN_STEP, VERIFY_STEP):
+            broken = copy.deepcopy(self.workflow)
+            named_step(self.job(broken), name)["if"] = "false"
+            with self.assertRaisesRegex(AssertionError, "propagate failures"):
+                validate_contract(broken, self.policy)
+        broken = copy.deepcopy(self.workflow)
+        named_step(self.job(broken), UPLOAD_STEP)["continue-on-error"] = "true"
+        with self.assertRaisesRegex(AssertionError, "propagate failures"):
+            validate_contract(broken, self.policy)
+        broken = copy.deepcopy(self.workflow)
+        broken["on"]["pull_request"]["types"] = ["opened"]
+        with self.assertRaisesRegex(AssertionError, "opened and synchronize"):
+            validate_contract(broken, self.policy)
 
     def test_missing_merge_group_subject_fails_closed(self) -> None:
         broken = copy.deepcopy(self.workflow)
@@ -437,7 +458,7 @@ def drop_governed_job(workflow_text: str) -> str:
 
 def policy_entry_index(blocks: list[str], name: str) -> int:
     """Locate the single `[[checks]]` block declaring `name`, or fail closed."""
-    hits = [index for index, block in enumerate(blocks) if f'name = "{name}"' in block]
+    hits = [index for index, block in enumerate(blocks) if f'name = "{name}"' in block and f'workflow = "{producers.CI_WORKFLOW}"' in block]
     if len(hits) != 1:
         raise AssertionError(f"expected exactly one {name!r} policy entry, found {len(hits)}")
     return hits[0]
@@ -494,7 +515,7 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
         for leaked in ("group", "cancel-in-progress", "contents", "CARGO_TERM_COLOR"):
             self.assertNotIn(leaked, triggers)
         self.assertEqual(
-            set(triggers), {"pull_request", "merge_group", "push", "workflow_dispatch"}
+            set(triggers) - {"push"}, {"pull_request", "workflow_dispatch"}
         )
 
     # The next four tests are a deliberate 2x2: {paths, paths-ignore} x
@@ -578,8 +599,10 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
         # reordering `on:` moved it silently past `push:` and the mutation
         # expressed more than it said — the failure mode this suite exists to
         # catch, in the suite's own helper.
-        reordered = self.workflow_text.replace("  merge_group: {}\n", "", 1).replace(
-            "  workflow_dispatch:\n", "  merge_group: {}\n  workflow_dispatch:\n", 1
+        # An explicit syntax fixture keeps a following push sibling even when
+        # the current split carrier has no landed-commit producer.
+        reordered = self.workflow_text.replace(
+            "  workflow_dispatch:\n", "  push: {}\n  merge_group: {}\n  workflow_dispatch:\n", 1
         )
         self.assertNotEqual(reordered, self.workflow_text)
         swapped = replace_pull_request_trigger(
@@ -607,12 +630,46 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
         self.validate_source(quoted, self.policy_text)
 
     def test_dropping_a_required_trigger_from_source_fails_closed(self) -> None:
-        broken = self.workflow_text.replace(
-            "  push:\n    branches: [ main, master ]\n", "", 1
-        )
+        broken = replace_pull_request_trigger(self.workflow_text, "")
         self.assertNotEqual(broken, self.workflow_text)
-        with self.assertRaisesRegex(AssertionError, "must report on push"):
+        with self.assertRaisesRegex(AssertionError, "must report on pull_request"):
             self.validate_source(broken, self.policy_text)
+
+    def test_landed_formatter_remains_registered(self) -> None:
+        # The formatter is archived on the accepted G. M is associated by
+        # independent protected-update evidence in test_landed_rust_baselines.
+        rows = [row for row in load_policy()["checks"] if row["name"] == CONTEXT_NAME]
+        self.assertCountEqual([(row["workflow"], row["job"], set(row["events"])) for row in rows], [
+            (producers.CI_WORKFLOW, JOB_ID, {"pull_request", "workflow_dispatch"}),
+            (producers.GROUP_WORKFLOW, JOB_ID, {"merge_group"}),
+        ])
+        self.assertNotIn("push", load_triggers(self.workflow_text))
+        group = load_workflow((ROOT / producers.GROUP_WORKFLOW).read_text())
+        validate_contract(group, load_policy(), producers.GROUP_WORKFLOW)
+        jobs = yaml.safe_load((ROOT / producers.GROUP_WORKFLOW).read_text())["jobs"]
+        self.assertIn(JOB_ID, jobs["merge-gate"]["needs"])
+
+    def test_exact_group_formatter_registration(self) -> None:
+        source = (ROOT / producers.GROUP_WORKFLOW).read_text()
+        policy = load_policy()
+        validate_contract(load_workflow(source), policy, producers.GROUP_WORKFLOW)
+        with self.assertRaisesRegex(AssertionError, "formatter context name drifted"):
+            validate_contract(load_workflow(drop_governed_job(source)), policy, producers.GROUP_WORKFLOW)
+        for old, new, reason in [
+            ("  merge_group:", "  pull_request:", "must report on merge_group"),
+            ("types: [checks_requested]", "types: [destroyed]", "every requested group"),
+            ("--candidate-sha", "--wrong-sha", "invocation missing"),
+        ]:
+            broken = source.replace(old, new)
+            self.assertNotEqual(source, broken)
+            with self.assertRaisesRegex(AssertionError, reason):
+                validate_contract(load_workflow(broken), policy, producers.GROUP_WORKFLOW)
+        for key, value in [("events", ["workflow_dispatch"]), ("workflow", producers.CI_WORKFLOW)]:
+            broken = copy.deepcopy(policy)
+            entry = next(row for row in broken["checks"] if row["name"] == CONTEXT_NAME and row["workflow"] == producers.GROUP_WORKFLOW)
+            entry[key] = value
+            with self.assertRaises(AssertionError):
+                validate_contract(load_workflow(source), broken, producers.GROUP_WORKFLOW)
 
     def test_dropping_the_governed_job_from_workflow_source_fails_closed(self) -> None:
         broken = drop_governed_job(self.workflow_text)
@@ -634,7 +691,7 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
 
     def test_dropping_the_policy_entry_from_source_fails_closed(self) -> None:
         broken = drop_policy_entry(self.policy_text, CONTEXT_NAME)
-        self.assertNotIn(f'name = "{CONTEXT_NAME}"', broken)
+        self.assertEqual(broken.count(f'name = "{CONTEXT_NAME}"'), self.policy_text.count(f'name = "{CONTEXT_NAME}"') - 1)
         with self.assertRaisesRegex(AssertionError, "exactly one formatter context"):
             self.validate_source(self.workflow_text, broken)
 

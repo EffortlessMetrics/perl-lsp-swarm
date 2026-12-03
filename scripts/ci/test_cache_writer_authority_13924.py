@@ -14,7 +14,7 @@ TRUSTED_SAVE = (
     "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}"
 )
 ACTION = "Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6"
-EXPECTED_EVENTS = {"pull_request", "merge_group", "push", "workflow_dispatch"}
+EXPECTED_EVENTS = {"pull_request", "merge_group", "workflow_dispatch"}
 EXPECTED_CACHES = {
     "platform-overrides": {
         "shared-key": "ci-platform-scope-${{ hashFiles('Cargo.lock') }}",
@@ -45,24 +45,14 @@ EXPECTED_JOB_IF = {
         "needs.draft-pr-check.outputs.run_ci == 'true' && "
         "needs.preflight-latest-check.outputs.is_latest == 'true'"
     ),
-    "public-api-pr": (
-        "(github.event_name == 'pull_request' || "
-        "(github.event_name == 'push' && "
-        "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))) && "
-        "needs.draft-pr-check.outputs.run_ci == 'true' && "
-        "needs.preflight-latest-check.outputs.is_latest == 'true'"
-    ),
-    "semver-pr": (
-        "github.event_name == 'pull_request' && "
-        "needs.draft-pr-check.outputs.run_ci == 'true' && "
-        "needs.preflight-latest-check.outputs.is_latest == 'true'"
-    ),
+    "public-api-pr": "github.event_name == 'merge_group'",
+    "semver-pr": "github.event_name == 'merge_group'",
 }
 EXPECTED_STEP_IF = {
     "platform-overrides": None,
     "repository-contract": None,
-    "public-api-pr": "env.RUN_API_RATCHET == 'true'",
-    "semver-pr": "needs.draft-pr-check.outputs.api_scope == 'true'",
+    "public-api-pr": None,
+    "semver-pr": "steps.scope.outputs.selected == 'true'",
 }
 
 
@@ -198,7 +188,7 @@ class CacheWriterAuthorityTests(unittest.TestCase):
                 self.assertEqual(EXPECTED_STEP_IF[job_name], fields.get("if"))
 
     def test_public_api_pr_cache_writer_rejects_pr_only_api_scope_gate(self) -> None:
-        """#16815: a job-if-only push add with api_scope-gated cache steps is stale."""
+        """The group ratchet runs its cache step regardless of semver selection."""
         job = indented_block(self.lines, "public-api-pr", 2)
         job_if = scalar_field(job, "if", 4)
         stale_job_if = (
@@ -207,13 +197,13 @@ class CacheWriterAuthorityTests(unittest.TestCase):
             "needs.preflight-latest-check.outputs.is_latest == 'true'"
         )
         self.assertNotEqual(stale_job_if, job_if)
-        self.assertIn("github.event_name == 'push'", job_if)
+        self.assertEqual("github.event_name == 'merge_group'", job_if)
         _, fields = cache_step(
             job, ("key", EXPECTED_CACHES["public-api-pr"]["key"])
         )
-        self.assertEqual("env.RUN_API_RATCHET == 'true'", fields.get("if"))
+        self.assertIsNone(fields.get("if"))
         self.assertNotEqual(
-            "needs.draft-pr-check.outputs.api_scope == 'true'",
+            "steps.scope.outputs.selected == 'true'",
             fields.get("if"),
         )
 

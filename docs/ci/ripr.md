@@ -240,6 +240,15 @@ never infer success from emptiness.
   clean. Other adapter-unavailable limitations still block. Fallback
   suggested-proof text is generic, not analyzer-derived, and the advisory receipt
   warning says so.
+- The raw count remains authoritative in both `enforce-new-ripr` and `enforce`.
+  Guidance declaring no changed production files cannot override a positive raw
+  count: production exclusions belong to the counted producer basis. Current,
+  auditable `static_limitation` cards remain advisory and appear as unspent
+  identities in JSON and Markdown. Matching head/base, file/line, or the number
+  of guidance cards does not prove that they identify the counted raw findings.
+  Until a producer-backed per-finding join exists, the gate grants no
+  static-limitation clearing credit (#18412). The full hosted-16619 regression
+  retains all three raw blockers and reports zero cleared findings.
 - Emits non-blocking warning annotations from `comments[]` only.
 - Produces mutation-routing evidence under
   `target/xtask/impacted-evidence/`.
@@ -313,6 +322,47 @@ the current advisory version for this lane, built from
 `9b9143798615bbf1a14c2dbd23a2359a29942078`.
 
 ---
+
+## Same-run verification in CI
+
+Ordinary `ripr-plus --check` still recomputes both repo-wide sensors and compares
+the complete receipt. Linux CI uses an explicit same-run path to avoid running
+those two sensors again after a successful generation (#19326):
+
+```bash
+cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json --checkpoint "$RIPR_FRESHNESS_HANDOFF/ripr-plus-checkpoint.json"
+cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json --check-generated "$RIPR_FRESHNESS_HANDOFF/ripr-plus-checkpoint.json"
+```
+
+The producer verifies its written bytes against the packet it just computed and
+requires unchanged inputs before and after analysis. The later check compares the
+receipt digest and bindings for the run token, HEAD/tree/index, all checkout inputs
+outside root `.git` and `target`, suppression policy, and RIPR/xtask executables.
+Checkpoint production and verification must run from the repository root with an
+analysis root that resolves to that same directory. The canonical working
+directory is bound because RIPR inherits it when resolving `--root .`. Ordinary
+generation and `--check` retain their existing root behavior. The root and policy
+argument spellings written into the receipt are also bound, so equivalent paths
+with different receipt provenance still require their own matching verification.
+It also binds Cargo/Rust/Git environment selectors, ancestor and Cargo-home
+configuration, and the selected Git, Cargo and rustc helpers (including the actual
+toolchain binary behind a rustup proxy). The CI path requires an absolute,
+discoverable Cargo home. Primary hosted steps pin `CARGO_LOG` consistently even
+when the build observer is unavailable.
+Ignored and untracked inputs are included; source links escaping the checkout are
+refused. The bounded walk accepts at most 100,000 entries and 2 GiB of source bytes.
+The checkpoint must be a regular file outside the checkout and is never cached or
+uploaded. These are same-run checks, not cross-run analysis reuse.
+
+Dependency-cache integrity is an instrument premise inherited from pinned RIPR.
+The qualified producer-to-consumer window contains no dependency installation or
+cache restore, including commands after checkpoint creation in the producer
+step; workflow contracts enforce that order. The checkpoint does not
+claim hermeticity if another process changes the registry cache during that window.
+
+A restored receipt must first pass `--check --checkpoint` to recompute the current
+answer and compare every byte. Failure invalidates any earlier checkpoint and
+does not regenerate or retry. The normal new-gap and quality gates still run.
 
 ## Running locally
 

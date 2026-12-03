@@ -1,0 +1,7 @@
+vscode-extension/**
+crates/perl-lsp*/**
+crates/perllsp/**
+crates/perl-dap/**
+Cargo.toml
+Cargo.lock
+.github/workflows/vscode-current-source-linux-smoke.yml

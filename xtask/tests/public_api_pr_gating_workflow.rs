@@ -794,64 +794,24 @@ fn pull_request_public_api_gate_is_default_deny_with_named_bypasses() {
 }
 
 #[test]
-fn ci_yml_runs_both_compatibility_rails_on_pull_requests() -> Result<(), Box<dyn std::error::Error>>
-{
-    let root = project_root()?;
-    let workflow = read(&root, ".github/workflows/ci.yml")?;
-
-    let public_api = job_section(&workflow, "public-api-pr")
-        .ok_or("ci.yml must define the public-api-pr rail (#2266)")?;
-    let semver = job_section(&workflow, "semver-pr")
-        .ok_or("ci.yml must define the advisory semver-pr rail (#2266)")?;
-
-    for section in [public_api, semver] {
-        assert!(
-            section.contains("needs.draft-pr-check.outputs.api_scope"),
-            "both rails must consume the draft-pr-check api_scope selector"
+fn native_group_compatibility_rails_reuse_the_product_commands()
+-> Result<(), Box<dyn std::error::Error>> {
+    let workflow = read(&project_root()?, ".github/workflows/ci.yml")?;
+    for (id, command) in [
+        ("public-api-pr", "just public-api-check"),
+        ("semver-pr", "bash scripts/ci/semver_pr_check.sh"),
+    ] {
+        let job = job_section(&workflow, id).ok_or("missing group compatibility rail")?;
+        assert_eq!(
+            active_if_expression(job).as_deref(),
+            Some("github.event_name == 'merge_group'")
         );
-        assert!(
-            section.contains("github.event_name == 'pull_request'"),
-            "both rails keep the pull_request scoped-noop path; schedule/manual coverage stays on ci-nightly.yml"
-        );
-        assert!(
-            section.contains("needs.preflight-latest-check.outputs.is_latest == 'true'"),
-            "rails must respect superseded-SHA skipping like the other merge-gate jobs"
-        );
-        assert!(
-            section.contains(".ci/public-api-baselines"),
-            "baseline-set edits are part of the API surface",
-        );
+        assert!(job.contains(command) && job.contains("ref: ${{ github.sha }}"));
+        assert!(!job.contains("continue-on-error"));
     }
-
-    assert!(
-        public_api.contains("just public-api-check"),
-        "public-api-pr must reuse the canonical baseline ratchet recipe"
-    );
-    assert!(
-        !public_api.contains("continue-on-error"),
-        "public-api-pr is the hard ratchet and must propagate breakage"
-    );
-    assert!(
-        !semver.contains("continue-on-error: true"),
-        "semver-pr must propagate detected breaks for a truthful conclusion (#17208); merge posture stays advisory via required=false"
-    );
-    assert!(
-        semver.contains("bash scripts/ci/semver_pr_check.sh"),
-        "semver-pr must delegate to the shared check script exercised by scripts/ci/test_semver_pr_check.py"
-    );
-    assert!(
-        semver.contains("cargo-semver-checks --version 0.51.0 --locked"),
-        "semver-pr must pin the same cargo-semver-checks version as the nightly lane"
-    );
-    assert!(
-        public_api.contains("github.event_name == 'push'"),
-        "public-api-pr must admit push so landed SHAs are ratcheted (#16815)"
-    );
-    assert!(
-        !semver.contains("github.event_name == 'push'"),
-        "semver-pr stays PR-only; main-push ratchet is public-api-pr's claim"
-    );
-
+    let semver = job_section(&workflow, "semver-pr").ok_or("missing semver rail")?;
+    assert!(semver.contains("cargo-semver-checks --version 0.51.0 --locked"));
+    assert!(semver.contains("python3 -m scripts.ci.facade_group_scope"));
     Ok(())
 }
 
@@ -946,21 +906,7 @@ fn registry_records_the_new_advisory_contexts() -> Result<(), Box<dyn std::error
             row.contains("applicability = \"conditional\""),
             "{context} follows the prerequisite-selected applicability convention"
         );
-        if job == "public-api-pr" {
-            assert!(
-                row.contains("events = [\"pull_request\", \"push\"]"),
-                "{context} must be reachable on pull_request and push (#16815)"
-            );
-            assert!(
-                row.contains("#16815"),
-                "{context} policy reason must name the main-push ratchet claim"
-            );
-        } else {
-            assert!(
-                row.contains("events = [\"pull_request\"]") && !row.contains("\"push\""),
-                "{context} stays pull_request-only"
-            );
-        }
+        assert!(row.contains("events = [\"merge_group\"]"), "{context} must be reachable on G");
     }
 
     Ok(())
@@ -1126,67 +1072,25 @@ fn public_api_pr_event_matrix_rejects_pr_only_and_push_scoped_noop() -> Result<(
 }
 
 #[test]
-fn public_api_pr_live_workflow_covers_the_event_matrix() -> Result<(), Box<dyn std::error::Error>> {
-    let workflow = read(&project_root()?, ".github/workflows/ci.yml")?;
-    let public_api = job_section(&workflow, "public-api-pr")
-        .ok_or("ci.yml must define the public-api-pr rail")?;
-    matrix_ready_job(public_api)?;
-    if !job_binds_tested_candidate_sha(public_api) {
-        return Err(
-            "public-api-pr must checkout and verify the exact candidate SHA on the full-check path"
-                .into(),
-        );
-    }
-    for step in parse_job_steps(public_api) {
-        if let Some(expr) = step.if_expr.as_deref()
-            && !expr.contains("env.RUN_API_RATCHET")
-        {
-            return Err(format!(
-                "step {} must key off RUN_API_RATCHET, not a private copy of api_scope: {expr}",
-                step.name
-            )
-            .into());
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn public_api_pr_run_sources_pass_github_context_through_env()
+fn group_api_ratchet_propagates_result_and_subject_to_compile()
 -> Result<(), Box<dyn std::error::Error>> {
     let workflow = read(&project_root()?, ".github/workflows/ci.yml")?;
-    let public_api = job_section(&workflow, "public-api-pr")
-        .ok_or("ci.yml must define the public-api-pr rail")?;
-    let mut saw_scoped_noop = false;
-    let mut saw_identity = false;
-    for step in parse_job_steps(public_api) {
-        if step.name.contains("Scoped no-op") {
-            saw_scoped_noop = true;
-            if !step.run.contains("$EVENT_NAME") || !step.run.contains("$API_SCOPE") {
-                return Err(
-                    "scoped-noop summary must print EVENT_NAME and API_SCOPE from env".into()
-                );
-            }
-        }
-        if step.name.contains("Verify tested candidate identity") {
-            saw_identity = true;
-            if !step.run.contains("$EVENT_NAME") || !step.run.contains("$TESTED_SHA") {
-                return Err("identity summary must print EVENT_NAME and TESTED_SHA from env".into());
-            }
-        }
-    }
-    if !saw_scoped_noop {
-        return Err("public-api-pr must keep a scoped-noop summary step".into());
-    }
-    if !saw_identity {
-        return Err("public-api-pr must keep an exact-head identity step".into());
-    }
-    if !public_api.contains("EVENT_NAME: ${{ github.event_name }}") {
-        return Err("EVENT_NAME must bind github.event_name as env data".into());
-    }
-    if !public_api.contains("API_SCOPE: ${{ needs.draft-pr-check.outputs.api_scope }}") {
-        return Err("API_SCOPE must bind draft-pr-check.api_scope as env data".into());
-    }
+    let public_api = job_section(&workflow, "public-api-pr").ok_or("missing API ratchet")?;
+    reject_github_expressions_in_run_source(public_api)?;
+    assert!(public_api.contains("tested_sha: ${{ steps.ratchet.outputs.tested_sha }}"));
+    let ratchet = parse_job_steps(public_api)
+        .into_iter()
+        .find(|step| step.run.contains("just public-api-check"))
+        .ok_or("missing product step")?;
+    assert!(ratchet.if_expr.is_none());
+    assert!(ratchet.run.contains("set -euo pipefail"));
+    assert!(
+        ratchet.run.find("just public-api-check").ok_or("missing command")?
+            < ratchet.run.find("tested_sha=$GITHUB_SHA").ok_or("missing subject output")?
+    );
+    let compile = job_section(&workflow, "check-all-targets").ok_or("missing compile context")?;
+    assert!(compile.contains("API_RESULT: ${{ needs.public-api-pr.result }}"));
+    assert!(compile.contains("API_TESTED_SHA: ${{ needs.public-api-pr.outputs.tested_sha }}"));
     Ok(())
 }
 
@@ -1237,7 +1141,7 @@ fn nightly_public_api_label_is_governed_and_provisioned() -> Result<(), Box<dyn 
     let nightly = read(&root, ".github/workflows/ci-nightly.yml")?;
     let activities = pull_request_activity_types(&nightly)
         .ok_or("ci-nightly.yml must declare pull_request activity types")?;
-    let expected_activities = ["opened", "synchronize", "reopened", "ready_for_review", "labeled"];
+    let expected_activities = ["labeled"];
     if activities != expected_activities {
         return Err(format!(
             "public API label authorization must use the bounded activity set; got {activities:?}"
@@ -1270,7 +1174,7 @@ fn nightly_public_api_label_is_governed_and_provisioned() -> Result<(), Box<dyn 
     if job_has_effective_read_only_permissions(&workflow_write, "public-api-check") {
         return Err("a workflow-level write permission must fail the authority oracle".into());
     }
-    let without_labeled = nightly.replace(", labeled", "");
+    let without_labeled = nightly.replace("types: [labeled]", "types: [ready_for_review]");
     let without_labeled_activities = pull_request_activity_types(&without_labeled)
         .ok_or("labeled-removal fixture must retain a pull_request activity list")?;
     if without_labeled_activities.contains(&"labeled") {
@@ -1330,14 +1234,7 @@ fn nightly_public_api_label_is_governed_and_provisioned() -> Result<(), Box<dyn 
     assert!(!public_api_job_runs(public_api, "workflow_dispatch", false, None, None, &[]));
     assert!(public_api_job_runs(public_api, "schedule", false, None, None, &[]));
     for action in ["opened", "synchronize", "reopened", "ready_for_review"] {
-        assert!(public_api_job_runs(
-            public_api,
-            "pull_request",
-            false,
-            Some(action),
-            None,
-            &["ci:public-api"],
-        ));
+        assert!(!activities.contains(&action), "retaining the label must not select {action}");
     }
     assert!(public_api_job_runs(
         public_api,

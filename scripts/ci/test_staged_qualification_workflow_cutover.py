@@ -5,6 +5,7 @@ product execution or satisfies a native required context.
 """
 from contextlib import contextmanager
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,10 +15,16 @@ import tempfile
 import tomllib
 import unittest
 
+import yaml
+
 from scripts.ci import validate_gate_enforcement_contract as catalog
 from scripts.ci import test_request_qualification as adapter_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
+HISTORICAL_COMMIT = 'da02a99ba8eb3c5eedebadc9ab14bf49e6be0070'
+HISTORICAL_PATCH = '.ci/staged/17903-root-triggers.patch'
+HISTORICAL_SHA256 = 'c22fd7139702b36522094869d560077850d236f916c550ee136f102d15acbe55'
+
 PATCH = ROOT / '.ci/staged/17903-root-triggers.patch'
 COMBINED_COMPAT_PATCH = ROOT / '.ci/staged/17903-root-triggers-combined.patch'
 ROOTS = ('.github/workflows/ci.yml', '.github/workflows/ripr.yml',
@@ -29,62 +36,83 @@ DISPATCH_PATHS = ('.github/workflows/aggregate-ci-lane-history.yml',
                   'xtask/tests/lane_history_ci_dispatch_contract.rs',
                   'xtask/tests/merge_group_title_producer.rs',
                   'xtask/tests/post_merge_status_regen_tests.rs')
-REHEARSAL_PATHS = ('scripts/ci/test_staged_qualification_workflow_cutover.py',
-                   'scripts/ci/test_generated_pr_metadata_dispatch.py')
 ORDINARY = {'pull_request', 'pull_request_target', 'merge_group', 'push'}
 
 
-def git(root, *args):
+def git_result(root, *args, binary=False):
     env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
-    command = ['git', '-C', str(root), *args]
-    result = subprocess.run(command, env=env, check=False, capture_output=True, text=True)
-    if result.returncode != 0:
-        rendered = ' '.join(command)
-        raise AssertionError(
-            f"command failed ({result.returncode}): {rendered}\n"
-            f"stdout:\n{result.stdout}\n"
-            f"stderr:\n{result.stderr}"
-        )
+    env.update(GIT_ALLOW_PROTOCOL='', GIT_NO_LAZY_FETCH='1', GIT_NO_REPLACE_OBJECTS='1')
+    return subprocess.run(['git', '-C', str(root), *args], env=env,
+                          check=False, capture_output=True, text=not binary)
+
+
+def git(root, *args, binary=False):
+    result = git_result(root, *args, binary=binary)
+    if result.returncode:
+        raise AssertionError(f'git {args} failed ({result.returncode}): {result.stderr}')
     return result.stdout
 
 
 def selected_patch(root):
-    """Return the exact fixture patch admitted by this temporary tree."""
-    return Path(root.joinpath('.staged-rehearsal-patch').read_text(encoding='utf-8'))
+    return root / HISTORICAL_PATCH
+
+
+def historical_provider():
+    explicit = os.environ.get('PERL_LSP_17903_HISTORY')
+    provider = Path(explicit) if explicit else ROOT
+    if explicit and git(provider, 'rev-parse', 'HEAD').strip() != HISTORICAL_COMMIT:
+        raise AssertionError('historical checkout HEAD must be the reviewed #17903 commit')
+    found = git_result(provider, 'rev-parse', '--verify', HISTORICAL_COMMIT + '^{commit}')
+    if found.returncode or found.stdout.strip() != HISTORICAL_COMMIT:
+        raise AssertionError(f'missing {HISTORICAL_COMMIT}; supply a pinned PERL_LSP_17903_HISTORY checkout')
+    return provider
+
+
+def commit(root, message):
+    git(root, 'add', '.')
+    git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+        'commit', '-qm', message)
+
+
+@contextmanager
+def historical_tree():
+    """Read only Git blobs from the pin; never import code from the donor worktree."""
+    provider = historical_provider()
+    workflows = git(provider, 'ls-tree', '-r', '--name-only', HISTORICAL_COMMIT, '--', '.github/workflows').splitlines()
+    files = {p for p in workflows if p.endswith(('.yml', '.yaml'))}
+    files.update((POLICY, HISTORICAL_PATCH, *DISPATCH_PATHS))
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        for name in sorted(files):
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(git(provider, 'cat-file', 'blob', f'{HISTORICAL_COMMIT}:{name}', binary=True))
+        if hashlib.sha256(selected_patch(root).read_bytes()).hexdigest() != HISTORICAL_SHA256:
+            raise AssertionError('historical cutover patch differs from its reviewed bytes')
+        git(root, 'init', '-q', '--template=')
+        commit(root, 'pinned historical workflow catalog and cutover input')
+        yield root
+
+
+def applicable_patch(root, *patches):
+    """A mismatch admits the next known input; missing or unreadable evidence is fatal."""
+    for patch in patches:
+        result = git_result(root, 'apply', '--index', '--unidiff-zero', '--check', str(patch))
+        if result.returncode == 0:
+            return patch
+        if result.returncode != 1:
+            raise AssertionError(f'cannot inspect patch {patch.name}: {result.stderr}')
+    raise ValueError('no exact historical patch applies')
 
 
 @contextmanager
 def staged_tree():
-    with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-        for name in (*[path.relative_to(ROOT).as_posix() for path in
-                       sorted((ROOT / '.github/workflows').glob('*.y*ml'))], POLICY,
-                     *[path for path in (*DISPATCH_PATHS, *REHEARSAL_PATHS)
-                       if path.startswith(('xtask/', 'scripts/ci/'))]):
-            target = root / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, target)
-        git(root, 'init', '-q', '--template=')
-        git(root, 'add', '.')
-        git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-            'commit', '-qm', 'source rehearsal')
-        for patch in (PATCH, COMBINED_COMPAT_PATCH):
-            try:
-                git(root, 'apply', '--unidiff-zero', '--check', str(patch))
-            except subprocess.CalledProcessError:
-                continue
-            print(f'source rehearsal patch: {patch.name}')
-            root.joinpath('.staged-rehearsal-patch').write_text(str(patch), encoding='utf-8')
-            git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-                'add', '.staged-rehearsal-patch')
-            git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-                'commit', '-qm', 'record exact staged fixture')
-            git(root, 'apply', '--unidiff-zero', str(patch))
-            yield root
-            return
-        raise RuntimeError(
-            'neither staged patch matches the exact source; refusing fuzzy combined-tree proof'
-        )
+    with historical_tree() as root:
+        patch = selected_patch(root)
+        # --index also rejects a worktree that differs from the pinned input.
+        applicable_patch(root, patch)
+        git(root, 'apply', '--index', '--unidiff-zero', str(patch))
+        yield root
 
 
 class StagedTriggerCutoverTests(unittest.TestCase):
@@ -93,9 +121,9 @@ class StagedTriggerCutoverTests(unittest.TestCase):
             self.assertFalse(catalog.read_workflow(root, path).events & ORDINARY, path)
 
     def test_real_patch_closes_ordinary_roots_using_native_catalog(self):
-        with staged_tree() as root:
+        with historical_tree() as pinned, staged_tree() as root:
             for path in ROOTS:
-                before = catalog.read_workflow(ROOT, path)
+                before = catalog.read_workflow(pinned, path)
                 after = catalog.read_workflow(root, path)
                 self.assertTrue(before.events & ORDINARY, path)
                 self.assertFalse(after.events & ORDINARY, path)
@@ -103,7 +131,7 @@ class StagedTriggerCutoverTests(unittest.TestCase):
                 # No product command, result job, formatter, conflict marker or
                 # artifact obligation disappears under a trigger cleanup.
                 self.assertEqual(before.jobs, after.jobs, path)
-                self.assertEqual((ROOT / path).read_text(encoding='utf-8').split('jobs:\n', 1)[1],
+                self.assertEqual(git(root, 'show', 'HEAD:' + path).split('jobs:\n', 1)[1],
                                  (root / path).read_text(encoding='utf-8').split('jobs:\n', 1)[1])
             self.assertEqual(catalog.read_workflow(root, ROOTS[0]).events,
                              frozenset({'workflow_dispatch'}))
@@ -112,10 +140,10 @@ class StagedTriggerCutoverTests(unittest.TestCase):
 
     def test_root_policy_rollback_restores_exact_original_bytes(self):
         with staged_tree() as root:
-            git(root, 'apply', '--unidiff-zero', '--reverse', '--check', str(selected_patch(root)))
-            git(root, 'apply', '--unidiff-zero', '--reverse', str(selected_patch(root)))
+            git(root, 'apply', '--index', '--unidiff-zero', '--reverse', '--check', str(selected_patch(root)))
+            git(root, 'apply', '--index', '--unidiff-zero', '--reverse', str(selected_patch(root)))
             for path in (*ROOTS, POLICY, *DISPATCH_PATHS):
-                self.assertEqual((root / path).read_bytes(), (ROOT / path).read_bytes(), path)
+                self.assertEqual((root / path).read_bytes(), git(root, 'show', 'HEAD:' + path, binary=True), path)
             self.assertEqual(git(root, 'diff', '--exit-code'), '')
 
     def test_reintroduced_ready_or_synchronize_outside_ci_is_detected(self):
@@ -141,8 +169,8 @@ class StagedTriggerCutoverTests(unittest.TestCase):
             self.assertIn('qualification_automatic_entry', {finding.code for finding in findings})
 
     def test_policy_changes_only_event_projection_keeps_mandatory_producers(self):
-        before = tomllib.loads((ROOT / POLICY).read_text(encoding='utf-8'))
         with staged_tree() as root:
+            before = tomllib.loads(git(root, 'show', 'HEAD:' + POLICY))
             after = tomllib.loads((root / POLICY).read_text(encoding='utf-8'))
         self.assertEqual(before.keys(), after.keys())
         for key in before:
@@ -184,6 +212,119 @@ class StagedTriggerCutoverTests(unittest.TestCase):
             result = catalog.validate(root, root / POLICY)
             self.assertEqual(result['status'], 'SUCCESS', result['findings'])
             self.assertEqual(result['live_enforcement_status'], 'NOT_PROVEN')
+
+    def test_archived_and_current_staged_artifacts_are_distinct(self):
+        # These two tracked artifacts describe older transitions. Their presence
+        # cannot prove the split CI caller or either native leaf on HEAD.
+        self.assertEqual(hashlib.sha256(PATCH.read_bytes()).hexdigest(),
+                         '13d5e17a7011cdfef57791c389fbe8a57bbce0c0c7d454c38dd2b12c6dd0cc34')
+        self.assertEqual(hashlib.sha256(COMBINED_COMPAT_PATCH.read_bytes()).hexdigest(),
+                         '452ace78fa19edcda53896e9672f0a2aa12ebf3f5c91d1c9207bd6838b5bfb39')
+        with historical_tree() as historical:
+            primary = selected_patch(historical)
+            self.assertEqual(applicable_patch(historical, primary, PATCH), primary)
+            self.assertEqual(applicable_patch(historical, PATCH, primary), primary)
+            with self.assertRaisesRegex(ValueError, 'no exact historical patch'):
+                applicable_patch(historical, PATCH, COMBINED_COMPAT_PATCH)
+            with self.assertRaisesRegex(AssertionError, 'cannot inspect'):
+                applicable_patch(historical, historical / 'missing.patch', primary)
+            target = historical / '.github/workflows/post-merge-status.yml'
+            raw = target.read_bytes()
+            expected = b'for workflow in ci.yml em-ci-routed-rust.yml ripr.yml pr-title-check.yml gate-enforcement-contract.yml; do'
+            self.assertEqual(raw.count(expected), 1)
+            target.write_bytes(raw.replace(expected, expected.replace(b'pr-title-check', b'pr-title-checx')))
+            commit(historical, 'one-byte historical preimage fault')
+            with self.assertRaisesRegex(ValueError, 'no exact historical patch'):
+                applicable_patch(historical, primary)
+        # The probe reads the installed candidate's tracked index without
+        # changing it. New or modified unrelated files cannot earn a match.
+        with self.assertRaisesRegex(ValueError, 'no exact historical patch'):
+            applicable_patch(ROOT, PATCH, COMBINED_COMPAT_PATCH)
+
+    def test_installed_pr_phase_defers_product_work_and_group_retains_required_producers(self):
+        def workflow(file):
+            return yaml.safe_load((ROOT / '.github/workflows' / file).read_bytes())
+
+        pr = workflow('ci.yml')
+        group = workflow('ci-group.yml')
+        ripr = workflow('ripr.yml')
+        rust = workflow('em-ci-routed-rust.yml')
+        self.assertEqual(set(pr[True]), {'pull_request', 'workflow_dispatch'})
+        self.assertEqual(group[True], {'merge_group': {'types': ['checks_requested']}})
+        self.assertEqual(set(rust[True]), {'workflow_call', 'workflow_dispatch'})
+        self.assertEqual(set(ripr[True]), {'workflow_call', 'schedule', 'workflow_dispatch'})
+        self.assertIn('seed-cache', ripr['jobs'])
+
+        guard = pr['jobs']['draft-pr-check']
+        steps = {step.get('id'): step for step in guard['steps']}
+        phase = steps['pr-phase']
+        self.assertEqual(phase['if'], "github.event_name == 'pull_request'")
+        self.assertEqual(steps['guard']['if'], "github.event_name != 'pull_request'")
+        self.assertIn('steps.pr-phase.outputs.run_ci', guard['outputs']['run_ci'])
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            for action, draft, labels in [('opened', True, []), ('ready_for_review', False, []),
+                                          ('synchronize', False, [{'name': 'ci:ready'}])]:
+                event = path / 'event'
+                event.write_text(json.dumps({'action': action, 'pull_request': {'draft': draft, 'labels': labels}}))
+                output = path / 'output'
+                output.write_text('')
+                result = subprocess.run(['bash', '-eu', '-o', 'pipefail', '-c', phase['run']],
+                                        env={**os.environ, 'GITHUB_EVENT_NAME': 'pull_request',
+                                             'GITHUB_EVENT_PATH': str(event), 'GITHUB_OUTPUT': str(output),
+                                             'GITHUB_STEP_SUMMARY': str(path / 'summary')}, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text().splitlines(), ['run_ci=false'])
+
+        expected = {
+            'Compile All Targets (bit-rot guard)': ('ci-group.yml', 'integration-required'),
+            'Conflict marker check': ('ci-group.yml', 'conflict-markers'),
+            'validate-title': ('ci-group.yml', 'validate-title'),
+            'Perl LSP Rust Small Result': ('ci-group.yml', 'rust-small-result'),
+            'ripr+ New Gap Gate': ('ci-group.yml', 'ripr-group-result'),
+        }
+        rows = tomllib.loads((ROOT / POLICY).read_text())['checks']
+        def verify_required(rows):
+            active = [r for r in rows if r['required'] and 'merge_group' in r['events']]
+            self.assertCountEqual(
+                [(r['name'], r['workflow'], r['job'], r['workflow_result']) for r in active],
+                [(name, '.github/workflows/' + wf, job, 'propagate') for name, (wf, job) in expected.items()])
+            for name, (wf, job) in expected.items():
+                producer = workflow(wf)['jobs'][job]
+                self.assertEqual(producer['name'], name)
+                self.assertFalse(producer.get('continue-on-error', False))
+
+        verify_required(rows)
+        with self.assertRaises(AssertionError):
+            verify_required([r for r in rows if r.get('job') != 'integration-required'])
+        with self.assertRaises(AssertionError):
+            verify_required([dict(r, job='ripr') if r.get('job') == 'ripr-group-result' else r for r in rows])
+        jobs = group['jobs']
+        self.assertEqual(set(jobs['ci-result']['needs']), {'integration-required', 'ripr-group-result'})
+        self.assertEqual(set(jobs['ripr-group-result']['needs']), {'ripr-proof', 'ripr-recovery'})
+        for key in ('ripr-proof', 'ripr-recovery'):
+            self.assertEqual(jobs[key]['uses'], './.github/workflows/ripr.yml')
+            self.assertNotIn('secrets', jobs[key])
+        self.assertEqual(jobs['rust-small-proof']['uses'], './.github/workflows/em-ci-routed-rust.yml')
+        self.assertEqual(jobs['rust-small-result']['needs'], 'rust-small-proof')
+        self.assertIn('rust-small-result', jobs['merge-gate']['needs'])
+        self.assertIn('validate-title', jobs['merge-gate']['needs'])
+        terminal = jobs['integration-required']
+        self.assertIn('merge-gate', terminal['needs'])
+        check = next(step for step in terminal['steps'] if 'INTEGRATION_RESULT' in step.get('env', {}))
+        self.assertEqual(check['env']['INTEGRATION_RESULT'], '${{ needs.merge-gate.result }}')
+        self.assertEqual(check['env']['INTEGRATION_SUBJECT'], '${{ needs.merge-gate.outputs.subject }}')
+        subject = '1' * 40 + ':' + '2' * 40 + ':17:1'
+        env = {**os.environ, 'COMPILE_RESULT': 'success', 'INTEGRATION_RESULT': 'success',
+               'COMPILE_SUBJECT': subject, 'INTEGRATION_SUBJECT': subject, 'SEMVER_SUBJECT': subject,
+               'SUBJECT': subject}
+        for changes, succeeds in [({}, True), ({'COMPILE_RESULT': 'failure'}, False),
+                                  ({'INTEGRATION_RESULT': 'cancelled'}, False),
+                                  ({'INTEGRATION_RESULT': ''}, False),
+                                  ({'INTEGRATION_SUBJECT': subject[:-1] + '2'}, False)]:
+            result = subprocess.run(['bash', '-eu', '-o', 'pipefail', '-c', check['run']],
+                                    env=env | changes, capture_output=True)
+            self.assertEqual(result.returncode == 0, succeeds, (changes, result.stderr))
 
     def test_actual_adapter_refuses_product_admission_before_dispatch(self):
         api = adapter_fixture.GitHub()

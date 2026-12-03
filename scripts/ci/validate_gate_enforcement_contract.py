@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import stat
 import subprocess
@@ -63,6 +64,42 @@ EVENT_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_.-]+):\s*(?:#.*)?$")
 
 
+# This protected caller has two literal display names. Its ineligible branches
+# must never publish a skipped check under the name used for admission.
+READY_WORKFLOW = ".github/workflows/queue-admission-request.yml"
+READY_JOB = "ready-result"
+READY_EVENT = "pull_request_target"
+READY_RESULT = "Perl LSP CI Result"
+READY_INACTIVE = "Queue admission (inactive)"
+READY_GUARD = ("github.event_name == 'pull_request_target' && github.event.action == 'labeled' && "
+               "github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false")
+READY_NAME_EXPRESSION = "${{ " + READY_GUARD + " && '" + READY_RESULT + "' || '" + READY_INACTIVE + "' }}"
+
+
+# Temporary installation sources. The three reviewed generations allocate the
+# real PR jobs only on the fixed same-repo installer over c0f15244. A changed
+# checkout, executable step, selector, name, or trigger requires a new review.
+# Never infer protected check names by evaluating arbitrary workflow text.
+BOOTSTRAP_SOURCES = {
+    ".github/workflows/ci.yml": "8f4dc182d1d745bff0512df9eeab33f952d9102ca534d24fdf7a17c6354ccb36",
+    ".github/workflows/em-ci-routed-rust.yml": "bb7fc878ff59198f4f72aed0c0300fa393823e8a57d73448599de95bfdfe4228",
+    ".github/workflows/ripr.yml": "5caa3aee0ba6bca54f37fedd0ccc27359a7c8c1d7d751179c4aa5cf8c0600493",
+}
+BOOTSTRAP_NAMES = {
+    (".github/workflows/ci.yml", "check-all-targets"): ("Compile All Targets (bit-rot guard)", "Compile targets (bootstrap inactive)"),
+    (".github/workflows/ci.yml", "conflict-markers"): ("Conflict marker check", "Conflict scan (bootstrap inactive)"),
+    (".github/workflows/em-ci-routed-rust.yml", "rust-small-result"): ("Perl LSP Rust Small Result", "Rust Small (bootstrap inactive)"),
+    (".github/workflows/ripr.yml", "ripr"): ("ripr+ New Gap Gate", "RIPR (bootstrap inactive)"),
+}
+def _bootstrap_events(workflow_path: str) -> set[str]:
+    # Its existing scheduled cache maintenance may also emit the RIPR name.
+    # This is registration only. A schedule is never a PR or group verdict.
+    events = {"pull_request", "workflow_dispatch"}
+    if workflow_path == ".github/workflows/ripr.yml":
+        events.add("schedule")
+    return events
+
+
 class Finding(NamedTuple):
     code: str
     subject: str
@@ -79,6 +116,8 @@ class Job(NamedTuple):
     condition_class: str
     reusable_workflow: str | None = None
     source_shape_supported: bool = True
+    name_expression: str | None = None
+    direct_ready_guard: bool = False
 
 
 class Workflow(NamedTuple):
@@ -129,9 +168,9 @@ def _git(root: Path, *args: str) -> str:
         ["git", "-C", str(root), *args],
         check=True,
         capture_output=True,
-        text=True,
     )
-    return completed.stdout.strip()
+    # Preserve exact filename bytes in NUL-delimited output (no newline folding).
+    return os.fsdecode(completed.stdout).strip()
 
 
 def _repository_state(root: Path) -> tuple[str, bool]:
@@ -149,7 +188,7 @@ def _relative_repo_path(root: Path, path: Path) -> str:
         raise ValueError(f"path escapes repository root: {path}") from error
 
 
-def _safe_repo_path(root: Path, raw: str, *, subject: str) -> tuple[Path, str]:
+def _regular_repo_path(root: Path, raw: str, *, subject: str) -> tuple[Path, str]:
     if not isinstance(raw, str) or not raw:
         raise ValueError(f"{subject} path must be a non-empty repository-relative string")
     if "\\" in raw:
@@ -172,11 +211,16 @@ def _safe_repo_path(root: Path, raw: str, *, subject: str) -> tuple[Path, str]:
         raise ValueError(f"{subject} path is missing or outside the repository: {raw!r}") from error
     if not stat.S_ISREG(resolved.stat().st_mode):
         raise ValueError(f"{subject} path is not a regular file: {raw!r}")
+    return resolved, pure.as_posix()
+
+
+def _safe_repo_path(root: Path, raw: str, *, subject: str) -> tuple[Path, str]:
+    resolved, relative = _regular_repo_path(root, raw, subject=subject)
     try:
-        _git(root_resolved, "ls-files", "--error-unmatch", "--", pure.as_posix())
+        _git(root, "ls-files", "--error-unmatch", "--", relative)
     except subprocess.CalledProcessError as error:
         raise ValueError(f"{subject} path is not tracked by git: {raw!r}") from error
-    return resolved, pure.as_posix()
+    return resolved, relative
 
 
 def _sha256(path: Path) -> str:
@@ -292,6 +336,7 @@ def _read_job(lines: list[str], start: int, end: int, job_id: str) -> Job:
     # GitHub uses the job ID as the check name when a direct `name:` field is absent.
     name: str | None = job_id
     name_static = True
+    name_expression = None
     continue_on_error: bool | None = False
     continue_static = True
     condition: str | None = None
@@ -323,6 +368,7 @@ def _read_job(lines: list[str], start: int, end: int, job_id: str) -> Job:
             raw, index = _collect_block_value(lines, index, end, 4)
             name_static = bool(raw) and "${{" not in raw
             name = _unquote(raw) if name_static else None
+            name_expression = None if name_static else _unquote(raw)
             continue
         if key == "continue-on-error":
             raw, index = _collect_block_value(lines, index, end, 4)
@@ -351,6 +397,9 @@ def _read_job(lines: list[str], start: int, end: int, job_id: str) -> Job:
         condition_class=_condition_class(condition),
         reusable_workflow=reusable_workflow,
         source_shape_supported=source_shape_supported,
+        name_expression=name_expression,
+        direct_ready_guard=(condition == READY_GUARD and source_shape_supported and
+                            not seen_fields.intersection({"needs", "strategy", "uses", "<<", "environment"})),
     )
 
 
@@ -413,7 +462,10 @@ def _parse_events(lines: list[str]) -> tuple[frozenset[str], frozenset[str]]:
 
 
 def read_workflow(root: Path, raw_path: str) -> Workflow:
-    path, relative = _safe_repo_path(root, raw_path, subject="workflow")
+    return _parse_workflow(*_safe_repo_path(root, raw_path, subject="workflow"))
+
+
+def _parse_workflow(path: Path, relative: str) -> Workflow:
     lines = path.read_text(encoding="utf-8").splitlines()
     events, path_filtered_events = _parse_events(lines)
     jobs_index = next(
@@ -466,17 +518,52 @@ def read_workflow(root: Path, raw_path: str) -> Workflow:
     )
 
 
-def read_workflow_catalog(root: Path) -> dict[str, Workflow]:
+def read_workflow_catalog(root: Path, *, revision: str = "HEAD") -> dict[str, Workflow]:
     workflow_dir = root / ".github" / "workflows"
     if not workflow_dir.is_dir():
         raise ValueError("repository has no .github/workflows directory")
-    catalog: dict[str, Workflow] = {}
-    candidates = sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")])
-    for candidate in candidates:
-        relative = candidate.relative_to(root).as_posix()
-        workflow = read_workflow(root, relative)
-        catalog[relative] = workflow
-    return catalog
+    # A clean sparse checkout can omit committed workflow files. Inventory HEAD
+    # once instead of asking Git about each of the visible files in isolation.
+    prefix = ".github/workflows/"
+    names = _git(root, "ls-tree", "-rz", "--name-only", revision, "--", prefix)
+    tracked = {
+        path for path in names.split("\0")
+        if path.startswith(prefix)
+        and "/" not in path[len(prefix):]
+        and path.endswith((".yml", ".yaml"))
+    }
+    present = {
+        path.relative_to(root).as_posix()
+        for path in workflow_dir.iterdir() if path.name.endswith((".yml", ".yaml"))
+    }
+    if missing := tracked - present:
+        raise ValueError(f"workflow catalog missing tracked files: {sorted(missing)!r}")
+    if extra := present - tracked:
+        raise ValueError(f"workflow paths not tracked by git at HEAD: {sorted(extra)!r}")
+    return {
+        relative: _parse_workflow(*_regular_repo_path(root, relative, subject="workflow"))
+        for relative in sorted(tracked)
+    }
+
+
+def _ready_publisher(workflow: Workflow, job: Job) -> bool:
+    return (workflow.path == READY_WORKFLOW and job.job_id == READY_JOB
+            and workflow.events == {READY_EVENT} and not workflow.path_filtered_events
+            and workflow.source_shape_supported and job.direct_ready_guard
+            and not job.continue_on_error and job.continue_static
+            and job.name_expression == READY_NAME_EXPRESSION)
+
+
+def _bootstrap_publisher(workflow: Workflow, job: Job) -> bool:
+    names = BOOTSTRAP_NAMES.get((workflow.path, job.job_id))
+    if not names or not job.name_expression:
+        return False
+    canonical, inactive = names
+    suffix = f"&& '{canonical}' || '{inactive}' " + "}}"
+    return bool(job.name_expression.endswith(suffix) and workflow.sha256 == BOOTSTRAP_SOURCES[workflow.path]
+                and workflow.source_shape_supported and job.source_shape_supported
+                and not job.continue_on_error and job.continue_static
+                and job.condition_class == "conditional" and not workflow.path_filtered_events)
 
 
 def build_producer_index(
@@ -486,10 +573,19 @@ def build_producer_index(
     index: dict[str, dict[str, list[tuple[str, str]]]] = {}
     for workflow in workflows.values():
         for job in workflow.jobs.values():
-            if job.name_static and job.name:
-                for event in workflow.events:
-                    producers_for_event = index.setdefault(job.name, {}).setdefault(event, [])
-                    producers_for_event.append((workflow.path, job.job_id))
+            for event in workflow.events:
+                names = (job.name,) if job.name_static and job.name else ()
+                if job.name_expression == READY_NAME_EXPRESSION:
+                    # Even a misplaced copy or a skipped job can emit these
+                    # names. Include it in duplicate and ownership checks.
+                    names = (READY_INACTIVE, READY_RESULT) if event == READY_EVENT else (READY_INACTIVE,)
+                if (workflow.path, job.job_id) in BOOTSTRAP_NAMES and event in _bootstrap_events(workflow.path) and _bootstrap_publisher(workflow, job):
+                    # A reusable execution appears under its caller. ci-group
+                    # owns separate direct static checks on the real G.
+                    canonical, inactive = BOOTSTRAP_NAMES[(workflow.path, job.job_id)]
+                    names = (canonical, inactive) if event == "pull_request" else (canonical,)
+                for name in names:
+                    index.setdefault(name, {}).setdefault(event, []).append((workflow.path, job.job_id))
     for producers_by_event in index.values():
         for producers in producers_by_event.values():
             producers.sort()
@@ -675,7 +771,18 @@ def validate_context(
         findings.append(Finding("workflow_job_missing", name, f"{workflow}:{job_id}"))
         return findings, True
 
-    if not job.name_static or job.name is None:
+    if name == READY_RESULT and READY_EVENT in declared_events:
+        if declared_events != [READY_EVENT] or not _ready_publisher(workflow_data, job):
+            findings.append(Finding("invalid_ready_publisher", name,
+                                    "Ready admission requires the protected label caller, matching allocation "
+                                    "and display-name conditions, and a direct failure-propagating job"))
+    elif (workflow, job_id) in BOOTSTRAP_NAMES:
+        canonical, _ = BOOTSTRAP_NAMES[(workflow, job_id)]
+        if (name != canonical or not _bootstrap_publisher(workflow_data, job)
+                or set(declared_events) != _bootstrap_events(workflow) or applicability != "conditional"):
+            findings.append(Finding("invalid_bootstrap_publisher", name,
+                                    "expected the reviewed conditional producer generation and its direct event registrations"))
+    elif not job.name_static or job.name is None:
         findings.append(Finding("job_name_not_static", name, f"{workflow}:{job_id} must emit a static direct name"))
     elif job.name != name:
         findings.append(Finding("context_name_mismatch", name, f"workflow emits {job.name!r}"))
@@ -831,11 +938,20 @@ def validate(root: Path, policy_path: Path, *, qualification_sources: Iterable[s
     if not isinstance(contexts, list) or not contexts:
         raise ValueError("policy must contain at least one [[checks]] entry")
 
-    workflows = read_workflow_catalog(root)
+    workflows = read_workflow_catalog(root, revision=repository_sha)
     producer_index = build_producer_index(workflows)
 
     selected_sources = sorted(set(qualification_sources))
     findings = qualification_source_findings(workflows, selected_sources)
+    for flow in workflows.values():
+        for job in flow.jobs.values():
+            if job.name_expression and READY_RESULT in job.name_expression and not _ready_publisher(flow, job):
+                findings.append(Finding("unverified_ready_name_expression", f"{flow.path}:{job.job_id}",
+                                        "unrecognized expression can emit the protected phase name"))
+            if job.name_expression and any(canonical in job.name_expression for canonical, _ in BOOTSTRAP_NAMES.values()):
+                if not _bootstrap_publisher(flow, job):
+                    findings.append(Finding("unverified_bootstrap_name_expression", f"{flow.path}:{job.job_id}",
+                                            "unreviewed expression can emit an installation check name"))
     registered_names: set[str] = set()
     registered_events: set[tuple[str, str]] = set()
     registered_producers: dict[str, set[tuple[str, str]]] = {}

@@ -42,7 +42,7 @@ Flags:
 
 ## Workflow mode
 
-`.github/workflows/methodology-gate.yml` runs in **advisory mode** initially.
+PR open, reopen, and synchronize run methodology as a named step of `PR policy advisories` in `changelog-advisory.yml`. The job summary records the changelog and methodology step outcomes, and the methodology receipt retains its original artifact name. Push and merge-group events still use `methodology-gate.yml`. Both workflows run in **advisory mode**.
 Contradictions are reported in receipts, but CI does not fail until enforcement is explicitly enabled.
 
 ## merge_group behavior

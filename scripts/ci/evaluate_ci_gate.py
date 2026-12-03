@@ -10,14 +10,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-EXPECTED_DEPENDENCIES = (
-    "draft-pr-check",
-    "preflight-latest-check",
-    "conflict-markers",
-    "check-all-targets",
-    "ux-tests",
-    "merge-gate-shards",
-)
+# The aggregate observes these native same-run results. Adding a dependency
+# requires choosing its Ready disposition as well as its full integration role.
+READY_RESULTS = {
+    "draft-pr-check": "success",
+    "preflight-latest-check": "skipped",
+    "conflict-markers": "success",
+    "check-all-targets": "skipped",
+    "ux-tests": "skipped",
+    "merge-gate-shards": "skipped",
+    "rust-formatting": "success",
+}
+EXPECTED_DEPENDENCIES = tuple(READY_RESULTS)
 
 SCOPED_NOOP_ALLOWED_SKIPS = frozenset(EXPECTED_DEPENDENCIES) - {
     "draft-pr-check",
@@ -26,7 +30,7 @@ SCOPED_NOOP_ALLOWED_SKIPS = frozenset(EXPECTED_DEPENDENCIES) - {
 # The exit contract, named so it can be asserted against rather than
 # restated. An allowlist, not a denylist: a status added later cannot reach
 # exit 0 merely by existing. `main` is the only consumer.
-GREEN_STATUSES = frozenset({"success", "scoped_noop"})
+GREEN_STATUSES = frozenset({"success", "scoped_noop", "admission_passed"})
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,23 @@ def _scoped_noop_blockers(needs: Mapping[str, Any]) -> tuple[str, ...]:
     )
 
 
+def _ready_admission(
+    needs: Mapping[str, Any], ready_head: str, run_head: str, latest_head: str
+) -> Verdict:
+    if not _OBJECT_NAME.fullmatch(ready_head) or ready_head == "0" * 40:
+        return Verdict("failure", "current Ready subject was not confirmed")
+    if ready_head != run_head or ready_head != latest_head:
+        return Verdict("failure", "Ready subject changed before admission completed")
+    blockers = tuple(
+        f"{job}={_result(needs, job)}"
+        for job in _observed_dependencies(needs)
+        if job not in READY_RESULTS or _result(needs, job) != READY_RESULTS[job]
+    )
+    if blockers:
+        return Verdict("failure", "PR admission dependency mismatch", blockers)
+    return Verdict("admission_passed", "PR admission passed; full integration remains in queue")
+
+
 def evaluate(
     needs: Mapping[str, Any],
     *,
@@ -83,6 +104,7 @@ def evaluate(
     run_head: str = "",
     latest_head: str = "",
     replacement_run: str = "",
+    ready_head: str = "",
 ) -> Verdict:
     """Classify the aggregate without inferring success from absent evidence.
 
@@ -125,6 +147,17 @@ def evaluate(
     cancelled ripr lane never means supersession and its
     `cancelled-no-verdict` block stays correct unchanged.
     """
+    if event_name not in {"pull_request", "merge_group", "push", "workflow_dispatch"}:
+        return Verdict("failure", "unsupported CI event")
+
+    if event_name == "merge_group":
+        title = _result(needs, "validate-title")
+        if title != "success":
+            return Verdict("failure", "required group title decision did not succeed",
+                           (f"validate-title={title}",))
+    elif "validate-title" in needs:
+        return Verdict("failure", "group title decision outside its owning event")
+
     draft_result = _result(needs, "draft-pr-check")
     if draft_result != "success":
         return Verdict(
@@ -144,6 +177,8 @@ def evaluate(
                     blockers,
                 )
             return Verdict("scoped_noop", "draft pull request")
+        if event_name == "pull_request" and pull_request_draft == "false":
+            return _ready_admission(needs, ready_head, run_head, latest_head)
         return Verdict(
             "failure",
             "non-draft route was not selected",
@@ -226,6 +261,8 @@ def evaluate(
                 blockers,
             )
         return Verdict("failure", "applicable dependency did not succeed", blockers)
+    if event_name == "pull_request":
+        return Verdict("failure", "full integration results supplied for the PR admission phase")
     return Verdict("success", "all applicable dependencies succeeded")
 
 
@@ -338,6 +375,7 @@ def main() -> int:
             # step exports neither unless it is already 40 hex characters.
             run_head=os.environ.get("RUN_HEAD_SHA", "").strip(),
             latest_head=os.environ.get("LATEST_HEAD_SHA", "").strip(),
+            ready_head=os.environ.get("READY_HEAD_SHA", ""),
             replacement_run=os.environ.get("REPLACEMENT_RUN_ID", "").strip(),
         )
         summary = render_summary(raw_needs, verdict)
@@ -345,6 +383,10 @@ def main() -> int:
         verdict = Verdict("failure", f"aggregate input was malformed: {error}")
         summary = f"### CI Gate aggregate\n\nVerdict: **failure** — {verdict.reason}.\n"
 
+    if verdict.status == "admission_passed" and os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("phase=admission_passed", file=output)
+            print("head=" + os.environ["READY_HEAD_SHA"], file=output)
     if summary_path:
         Path(summary_path).write_text(summary, encoding="utf-8")
     print(summary, end="")
@@ -356,7 +398,7 @@ def main() -> int:
     green = verdict.status in GREEN_STATUSES
     if not green:
         print(annotation(verdict))
-    # Only a route that was never meant to run is green besides success.
+    # Ready admission and a deliberate scoped no-op have their own green verdicts.
     #
     # `superseded` and `no_verdict` are red, deliberately, and that is the
     # decision #16087 said was the real one: "my recommendation is exit 1

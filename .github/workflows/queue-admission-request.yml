@@ -1,0 +1,106 @@
+name: Queue Admission Request
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [labeled]
+
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  ready-result:
+    name: ${{ github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false && 'Perl LSP CI Result' || 'Queue admission (inactive)' }}
+    if: github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Authenticate protected caller generation
+        id: source
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const source = process.env.GITHUB_WORKFLOW_SHA;
+            const repository = owner + '/' + repo;
+            const target = context.payload.pull_request.base;
+            const request = '.github/workflows/queue-admission-request.yml@refs/heads/main';
+            if (repository !== 'EffortlessMetrics/perl-lsp-swarm' ||
+                context.payload.repository.id !== 1244101844 || target.repo.id !== 1244101844 ||
+                context.eventName !== 'pull_request_target' || context.payload.action !== 'labeled' ||
+                context.payload.label.name !== 'queue-admission' || context.payload.pull_request.draft !== false ||
+                process.env.GITHUB_WORKFLOW_REF !== repository + '/' + request || target.ref !== 'main' ||
+                !/^[0-9a-f]{40}$/.test(source) || /^0+$/.test(source) || target.sha !== source)
+              throw Error('Ready admission lacks an exact protected caller');
+            const {data: r} = await github.rest.repos.get({owner, repo});
+            const {data: b} = await github.rest.repos.getBranch({owner, repo, branch: 'main'});
+            const {data: ref} = await github.rest.git.getRef({owner, repo, ref: 'heads/main'});
+            if (r.id !== 1244101844 || r.default_branch !== 'main' || b.protected !== true ||
+                b.commit.sha !== source || ref.ref !== 'refs/heads/main' ||
+                ref.object.type !== 'commit' || ref.object.sha !== source)
+              throw Error('Protected caller moved or is unavailable');
+            core.setOutput('sha', source);
+
+      - name: Load only the authenticated admission source
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/workflows/pr-title-check.yml
+            /scripts/ci/queue_eligibility.py
+            /scripts/ci/ready_admission_result.py
+            /scripts/ci/ready_pr_obligation.py
+            /scripts/ci/hosted_queue_admission.py
+            /scripts/ci/check-pr-semantic-review-currentness.py
+
+      - name: Verify exact Ready admission and native check on H
+        id: admission
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ADMISSION_SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: python3 -IB scripts/ci/ready_admission_result.py
+
+      - name: Ready metadata eligibility v2 ${{ steps.admission.outputs.eligibility_digest }}
+        id: recording
+        shell: bash
+        env:
+          RECEIPT: ${{ steps.admission.outputs.eligibility_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$RECEIPT" =~ ^[0-9a-f]{64}$ ]]
+
+      - name: Require the completed current admission
+        if: always()
+        shell: bash
+        env:
+          RECORDING_OUTCOME: ${{ steps.recording.outcome }}
+          RECEIPT: ${{ steps.admission.outputs.eligibility_digest }}
+          SOURCE_OUTCOME: ${{ steps.source.outcome }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          ADMISSION_OUTCOME: ${{ steps.admission.outcome }}
+          PHASE: ${{ steps.admission.outputs.phase }}
+          SUBJECT: ${{ steps.admission.outputs.subject }}
+          CHECK_ID: ${{ steps.admission.outputs.check_id }}
+          PREVIEW_TREE: ${{ steps.admission.outputs.preview_tree }}
+          PREVIEW: ${{ steps.admission.outputs.preview }}
+          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          VERIFIED_SOURCE: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$RECORDING_OUTCOME" == success && "$RECEIPT" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$SOURCE_OUTCOME" == success && "$CHECKOUT_OUTCOME" == success && "$ADMISSION_OUTCOME" == success ]]
+          [[ "$PHASE" == ready_metadata_admission && "$CHECK_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$PREVIEW_TREE" =~ ^[0-9a-f]{40}$ && "$PREVIEW_TREE" != 0000000000000000000000000000000000000000 ]]
+          [[ "$PREVIEW" =~ ^[0-9a-f]{40}$ && "$PREVIEW" != "$EXPECTED_HEAD" && "$PREVIEW" != "$EXPECTED_BASE" && "$PREVIEW" != 0000000000000000000000000000000000000000 ]]
+          [[ "$VERIFIED_SOURCE" == "$EXPECTED_BASE" && "$VERIFIED_SOURCE" == "$GITHUB_WORKFLOW_SHA" ]]
+          [[ "$GITHUB_EVENT_NAME" == pull_request_target && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$SUBJECT" == "$EXPECTED_BASE:$EXPECTED_HEAD:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
+          printf 'Ready metadata on H `%s` passed (check %s, preview `%s`, tree `%s`). Product proof is required on the merge group.\n' "$EXPECTED_HEAD" "$CHECK_ID" "$PREVIEW" "$PREVIEW_TREE" >> "$GITHUB_STEP_SUMMARY"

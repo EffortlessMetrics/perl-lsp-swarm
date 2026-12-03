@@ -16,6 +16,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+#[path = "support/required_merge_surface.rs"]
+mod required_merge_surface;
+
 // Independent frozen parity ledger. Keep this separate from both the live
 // evaluator catalog and manifest.json so catalog drift cannot make both sides
 // move together.
@@ -344,33 +347,20 @@ fn exit_code(output: &std::process::Output) -> i32 {
 }
 
 fn required_parity_wiring_is_present(workflow: &str, shared_producer: &str) -> bool {
-    // The checked-in workflow is CRLF on Windows, while the contract must
-    // remain portable to the LF representation used by hosted CI.
-    let Some(start) = workflow.find("\n  check-all-targets:") else {
-        return false;
-    };
-    let section = &workflow[start..];
-    let end = section
-        .match_indices("\n  ")
-        .skip(1)
-        .find_map(|(offset, _)| {
-            (section.as_bytes().get(offset + 3) != Some(&b' ')).then_some(offset)
-        })
-        .unwrap_or(section.len());
-    let job = &section[..end];
-    (job.contains("name: Legacy parity library authority (required merge surface)")
-        && job.contains("name: Legacy parity CLI authority (required merge surface)")
-        || job.lines().any(|line| line == "      - name: Required merge surface")
-            && job.lines().any(|line| line == "        run: bash scripts/ci/required-merge-surface.sh"))
-        && shared_producer.lines().any(|line| {
-            line.trim_start()
-                == "cargo test -p perl-release-readiness --test legacy_parity --locked -- --nocapture"
-        })
-        && shared_producer.lines().any(|line| {
-            line.trim_start()
-                == "cargo test -p xtask --test perl_kwalitee_parity --locked -- --nocapture"
-        })
-        && !job.contains("continue-on-error: true")
+    required_merge_surface::commands_are_required(
+        workflow,
+        shared_producer,
+        &[
+            (
+                "Legacy parity library authority (required merge surface)",
+                "cargo test -p perl-release-readiness --test legacy_parity --locked -- --nocapture",
+            ),
+            (
+                "Legacy parity CLI authority (required merge surface)",
+                "cargo test -p xtask --test perl_kwalitee_parity --locked -- --nocapture",
+            ),
+        ],
+    )
 }
 
 #[test]
@@ -450,15 +440,42 @@ fn required_parity_wiring_rejects_missing_or_advisory_controls() {
         "commented-out producer wiring must fail closed"
     );
 
-    let advisory = workflow.replacen(
-        "run: bash scripts/ci/required-merge-surface.sh",
-        "continue-on-error: true\n        run: bash scripts/ci/required-merge-surface.sh",
+    for (anchor, indent) in [
+        ("  check-all-targets:", "    "),
+        ("      - name: Require cheap prerequisite proof", "        "),
+        (
+            "      - name: Compile all targets (catches integration-test + bench bit-rot)",
+            "        ",
+        ),
+        ("      - name: Required merge surface", "        "),
+    ] {
+        let changed = format!("{anchor}\n{indent}'continue-on-error': true");
+        let altered = workflow.replacen(anchor, &changed, 1);
+        assert!(altered != workflow, "missing mutation anchor: {anchor}");
+        assert!(!required_parity_wiring_is_present(&altered, &producer), "accepted: {changed}");
+    }
+
+    let renamed =
+        workflow.replacen("Upload required merge surface diagnostic receipt", "Other upload", 1);
+    assert!(renamed != workflow, "the diagnostic mutation must alter the upload step");
+    assert!(!required_parity_wiring_is_present(&renamed, &producer), "unrelated upload was exempt");
+
+    let conditional = workflow.replacen(
+        "      - name: Required merge surface",
+        "      - name: Required merge surface\n        if: false",
         1,
     );
-    assert!(
-        !required_parity_wiring_is_present(&advisory, &producer),
-        "advisory parity wiring must fail closed"
+    assert!(!required_parity_wiring_is_present(&conditional, &producer), "producer can be skipped");
+    let wrong_job = workflow.replacen("  check-all-targets:", "  advisory-targets:", 1);
+    assert!(!required_parity_wiring_is_present(&wrong_job, &producer), "producer in wrong job");
+
+    let upload = "      - name: Upload required merge surface diagnostic receipt";
+    let duplicate = workflow.replacen(
+        upload,
+        &format!("      - name: Required merge surface\n        run: echo duplicate\n{upload}"),
+        1,
     );
+    assert!(!required_parity_wiring_is_present(&duplicate, &producer), "ambiguous producer name");
 }
 
 #[test]

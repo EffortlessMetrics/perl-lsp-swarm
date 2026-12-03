@@ -2,23 +2,7 @@ name: Release History
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - ".github/workflows/release-history.yml"
-      - "rust-toolchain.toml"
-      - "RELEASE_HISTORY.md"
-      - "docs/releases/**"
-      - "policy/release-tag-provenance.toml"
-      - "scripts/check_release_history.sh"
-      - "scripts/check_release_tag_provenance.py"
-      - "scripts/git_environment.py"
-      - "scripts/tests/test_git_environment.py"
-      - "scripts/tests/test_release_tag_provenance.py"
-      - "scripts/tests/test_release_channel_actuals.py"
-      - "scripts/test_release_build_identity.py"
-      - "scripts/test_release_package_evidence.py"
-      - "scripts/test_release_tag_authority.py"
-      - "scripts/test_release_topology_json.py"
+  # The required group meta shard runs just ci-release-history against canonical release tags.
   push:
     branches: [main]
     paths:
@@ -42,8 +26,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release-history:

@@ -15,12 +15,11 @@ permissions:
   actions: read
   issues: write
 
-concurrency:
-  group: perf-nightly-alert
-  cancel-in-progress: false
-
 jobs:
   alert:
+    concurrency:
+      group: perf-nightly-alert
+      cancel-in-progress: false
     name: Perf Nightly Alert
     # Scheduled runs only: label-gated and manual runs are watched live by
     # their requester, and alerting on them would spam the rolling issue.

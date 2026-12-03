@@ -1,0 +1,3855 @@
+name: CI Group
+
+# Tiered CI for perl-lsp (see tests/TAXONOMY.md).
+# One automatic pr-fast lane retains scoped integration and all-target lint
+# proof. Its guarded comparison is manual-only. Hosted gate shards share one
+# same-run xtask executable without changing their selected proof.
+
+on:
+  merge_group:
+    types: [checks_requested]
+
+# Cancel in-progress runs for PR events on new pushes; let push/merge_group runs complete.
+# The preflight SHA-staleness check provides additional skip logic for superseded SHAs.
+# #16168: push runs group per commit SHA. Under the previous shared refs/heads/main
+# group with cancel-in-progress: false, each newly queued main-push run cancelled the
+# previously *pending* run in the group (76% of main-push runs were cancelled before
+# scheduling a job). Per-SHA groups give every landed commit its own baseline run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  draft-pr-check:
+    name: Draft PR guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    outputs:
+      run_ci: ${{ steps.guard.outputs.run_ci }}
+      api_scope: ${{ steps.guard.outputs.api_scope }}
+    steps:
+      - name: Verify group caller identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == merge_group ]]
+          [[ "$GITHUB_REPOSITORY" == EffortlessMetrics/perl-lsp-swarm && "$GITHUB_REPOSITORY_ID" == 1244101844 ]]
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/ci-group.yml@$GITHUB_REF" ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          jq -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" '
+            def oid: type == "string" and test("^[0-9a-f]{40}$") and . != ("0" * 40);
+            .action == "checks_requested" and (.merge_group | (
+              (.head_sha | oid) and (.base_sha | oid) and .base_sha != .head_sha
+              and .head_sha == $sha and .head_ref == $ref
+              and .base_ref == "refs/heads/main" and ($ref | startswith("refs/heads/gh-readonly-queue/main/"))
+            ))
+          ' "$GITHUB_EVENT_PATH" >/dev/null
+      - name: Verify native PR or queue subject
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Address forks by base repository and PR number, never by branch name.
+            number=$(jq -er '.number | numbers | select(. > 0 and . == floor)' "$GITHUB_EVENT_PATH")
+            gh api "repos/${GITHUB_REPOSITORY}/pulls/${number}" |
+              jq -e --slurpfile event "$GITHUB_EVENT_PATH" '
+                def oid: type == "string" and length == 40 and test("^[0-9a-f]{40}$") and . != ("0" * 40);
+                $event[0] as $e |
+                .number == $e.number and .state == "open" and
+                (.draft | type == "boolean") and .draft == $e.pull_request.draft and
+                (.head.sha | oid) and .head.sha == $e.pull_request.head.sha and
+                (.base.sha | oid) and .base.sha == $e.pull_request.base.sha and
+                (.base.ref | type == "string" and length > 0) and .base.ref == $e.pull_request.base.ref
+              ' >/dev/null || { echo "::error::Could not confirm the current PR subject"; exit 1; }
+          else
+            # This event carries the synthetic group commit, not an individual PR head.
+            jq -e --arg sha "$GITHUB_SHA" '
+              def oid: type == "string" and length == 40 and test("^[0-9a-f]{40}$") and . != ("0" * 40);
+              .action == "checks_requested" and
+              (.merge_group.head_sha | oid) and .merge_group.head_sha == $sha and
+              (.merge_group.base_sha | oid) and .merge_group.base_sha != $sha
+            ' "$GITHUB_EVENT_PATH" >/dev/null || { echo "::error::Invalid merge-group subject"; exit 1; }
+          fi
+
+      - name: Select full CI for the verified group
+        id: guard
+        shell: bash
+        run: |
+          echo "run_ci=true" >> "$GITHUB_OUTPUT"
+          echo "api_scope=false" >> "$GITHUB_OUTPUT"
+
+  # ── Preflight: skip superseded SHAs to save cost ─────────────────────
+  preflight-latest-check:
+    name: Preflight — is this SHA latest?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    needs: draft-pr-check
+    if: needs.draft-pr-check.outputs.run_ci == 'true'
+    outputs:
+      is_latest: ${{ steps.check.outputs.is_latest }}
+    steps:
+      - name: Check if this SHA is latest on the ref
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          CURRENT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # The freshness optimization (skip CI for superseded SHAs) is only
+          # safe for push events on same-repo refs. For pull_request and
+          # merge_group events, github.head_ref is attacker-controlled: a fork
+          # author can name their branch "main" so the ls-remote resolves the
+          # upstream branch, making every fork PR look "superseded" and
+          # silently skipping all gated jobs (#5981).
+          if [ "$EVENT_NAME" != "push" ]; then
+            echo "is_latest=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::PR/merge_group event — freshness optimization bypassed for safety ($CURRENT)"
+            exit 0
+          fi
+
+          LATEST=$(git ls-remote "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPOSITORY}.git" "refs/heads/${BRANCH}" 2>/dev/null | awk '{print $1}')
+          if [ -z "$LATEST" ] || [ "$LATEST" = "$CURRENT" ]; then
+            echo "is_latest=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::This SHA ($CURRENT) is latest on $BRANCH — running full CI"
+          else
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Superseded by $LATEST — skipping remaining jobs to save cost"
+          fi
+
+  # Resolve platform widening once on Linux so the Windows job is allocated
+  # only when ci-scope identifies a known portability seam.
+  platform-overrides:
+    name: CI scope platform overrides
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [draft-pr-check, preflight-latest-check]
+    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    outputs:
+      windows_runner: ${{ steps.scope.outputs.windows_runner }}
+      windows_test_crates: ${{ steps.scope.outputs.windows_test_crates }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          cache-on-failure: true
+          cache-all-crates: true
+          shared-key: ci-platform-scope-${{ hashFiles('Cargo.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+      - name: Classify platform overrides
+        id: scope
+        shell: bash
+        env:
+          SUBJECT_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          SUBJECT_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          cargo run -p xtask --locked -- ci-subject \
+            --base-sha "$SUBJECT_BASE_SHA" \
+            --head-sha "$SUBJECT_HEAD_SHA" \
+            --receipt "$RUNNER_TEMP/ci-subject.json"
+          cargo run -p xtask --locked -- ci-scope \
+            --subject "$RUNNER_TEMP/ci-subject.json" \
+            --format json > "$RUNNER_TEMP/ci-scope.json"
+          schema_version=$(jq -r '.schema_version' "$RUNNER_TEMP/ci-scope.json")
+          if [ "$schema_version" != "2" ]; then
+            echo "::error::ci-scope schema_version=$schema_version, expected 2 (producer/consumer out of sync)"
+            exit 1
+          fi
+          if ! windows_runner=$(jq -r 'if (.platform_overrides | has("windows_runner") | not) then error("missing field: .platform_overrides.windows_runner") elif .platform_overrides.windows_runner == null then error("null field: .platform_overrides.windows_runner") else .platform_overrides.windows_runner end' "$RUNNER_TEMP/ci-scope.json"); then
+            echo "::error::ci-scope is missing .platform_overrides.windows_runner (refusing null->true default)"
+            exit 1
+          fi
+          windows_test_crates=$(jq -r '.platform_overrides.windows_test_crates[]? | "-p \(.)"' "$RUNNER_TEMP/ci-scope.json" | paste -sd' ' -)
+          case "$windows_runner" in
+            true|false) ;;
+            *) echo "::error::ci-scope returned invalid windows_runner=$windows_runner"; exit 1 ;;
+          esac
+          echo "windows_runner=$windows_runner" >> "$GITHUB_OUTPUT"
+          echo "windows_test_crates=$windows_test_crates" >> "$GITHUB_OUTPUT"
+
+  windows-platform-smoke:
+    name: Windows platform smoke
+    runs-on: windows-2025
+    # Cold windows-2025 cargo build exceeds 20m — job 108830411767 killed during
+    # compilation ("The job has exceeded the maximum execution time of 20m0s");
+    # same signature on #16624's job 108862152161 at 20m15s.
+    timeout-minutes: 45
+    needs: [platform-overrides]
+    if: needs.platform-overrides.outputs.windows_runner == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+      # #2908: this lane builds only the ci-scope-selected crate subset
+      # ($WINDOWS_TEST_CRATES) directly into the cached target tree, so its
+      # cache key must carry the scope-crate-set hash, not Cargo.lock alone —
+      # otherwise a 2-crate seam build and a 5-crate seam build restore and
+      # churn one workspace-wide entry. The hash is derived before rust-cache
+      # runs from the upstream platform-overrides output, canonicalized by
+      # scripts/ci/scope_cache_key.py (sorted deduped crate names, SHA-256):
+      # force-pushes that move neither lockfile nor set keep a byte-identical
+      # key, and unrelated scopes never invalidate each other's entries.
+      # rust-cache's restore prefix keeps the explicit Cargo.lock and scope
+      # hashes together with its runner, Rust, and environment identity. Its
+      # automatic manifest digest is not part of that fallback prefix, so this
+      # does not claim identical Cargo.toml state. PRs restore only; main and
+      # master pushes may save the scoped entry. Ready-tier lanes keep their
+      # workspace-wide keys.
+      - name: Derive scope-aware cache key component
+        id: windows-scope-key
+        shell: bash
+        env:
+          WINDOWS_TEST_CRATES: ${{ needs.platform-overrides.outputs.windows_test_crates }}
+        run: |
+          set -euo pipefail
+          python_bin="$(command -v python3 || command -v python)"
+          scope_hash="$("$python_bin" scripts/ci/scope_cache_key.py --require-non-empty --package-args "$WINDOWS_TEST_CRATES")"
+          echo "scope-hash=$scope_hash" >> "$GITHUB_OUTPUT"
+          echo "windows scope crates: ${WINDOWS_TEST_CRATES:-<none>}"
+          echo "windows scope cache-key hash: $scope_hash"
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          cache-on-failure: true
+          cache-all-crates: true
+          shared-key: ci-windows-platform-${{ hashFiles('Cargo.lock') }}-${{ steps.windows-scope-key.outputs.scope-hash }}
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+      - name: Run Windows portability smoke
+        shell: bash
+        env:
+          WINDOWS_TEST_CRATES: ${{ needs.platform-overrides.outputs.windows_test_crates }}
+        # Keep the existing library smoke execution, then compile the
+        # Unix-only integration target on Windows so its cfg boundary cannot
+        # silently bit-rot. Unix remains the execution authority for the
+        # Bash/chmod smoke.
+        run: |
+          set -euo pipefail
+          # Execute the public completion target before library smoke so a
+          # separate library failure cannot suppress this Windows regression.
+          if [[ " $WINDOWS_TEST_CRATES " == *" -p perllsp "* ]]; then
+            cargo test -p perllsp --test powershell_completion --locked -- --exact generated_powershell_completion_works_without_profile_namespace_imports --test-threads=1
+          fi
+          cargo test $WINDOWS_TEST_CRATES --locked --lib
+          cargo test -p xtask --test release_artifact_size_smoke_script --locked --no-run
+          if [[ " $WINDOWS_TEST_CRATES " == *" -p perl-ci-hygiene "* ]]; then
+            python_bin="$(command -v python3 || command -v python)"
+            "$python_bin" scripts/ci/test_check_hygiene_process_tests.py
+            # Cargo also exits zero for --lib or a filter selecting no tests.
+            # Keep the one execution and require its intended pass records.
+            process_log="$RUNNER_TEMP/hygiene-process-tests.log"
+            cargo test -p perl-ci-hygiene --locked --bin perl-ci-hygiene process::tests:: -- --format pretty --color never | tee "$process_log"
+            "$python_bin" scripts/ci/check_hygiene_process_tests.py "$process_log"
+          fi
+
+  # ── Conflict-marker guard: <1s, no toolchain needed ─────────────────
+  # Prevents committed conflict markers reaching master (see #7183).
+  # Two incidents on 2026-04-28 each cost 1-3h of orchestrator + builder time.
+  # Repository-owned cheap exact-head contracts (#3987). Advisory in C1;
+  # existing required checks remain unchanged until parity is proven.
+  repository-contract:
+    name: Repository Contract (advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    needs: [draft-pr-check, preflight-latest-check]
+    if: >-
+      (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+      needs.draft-pr-check.outputs.run_ci == 'true' &&
+      needs.preflight-latest-check.outputs.is_latest == 'true'
+    env:
+      CONTRACT_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ env.CONTRACT_HEAD }}
+          fetch-depth: 0
+      - name: Install portable contract tools
+        continue-on-error: true
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/bin"
+          bash scripts/tools/install-aqua.sh --dest "$RUNNER_TEMP/bin"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          bash scripts/tools/aqua-doctor.sh
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          cache-on-failure: true
+          cache-all-crates: true
+          shared-key: ci-contract-${{ hashFiles('Cargo.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+      - name: Run Repository Contract
+        env:
+          SUBJECT_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          SUBJECT_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set +e
+          cargo run -p xtask --locked -- ci-subject \
+            --base-sha "$SUBJECT_BASE_SHA" \
+            --head-sha "$SUBJECT_HEAD_SHA" \
+            --receipt target/receipts/ci-subject.json
+          subject_status=$?
+          if [ "$subject_status" -ne 0 ]; then
+            exit "$subject_status"
+          fi
+          cargo run -p xtask --locked -- ci-contract \
+            --subject target/receipts/ci-subject.json \
+            --receipt target/receipts/ci-contract.json \
+            --summary target/receipts/ci-contract.md
+          status=$?
+          set -e
+          if [ "$status" -eq 1 ] && [ -f target/receipts/ci-contract.json ]; then
+            contract_status="$(jq -r '.status // empty' target/receipts/ci-contract.json 2>/dev/null || true)"
+            if [ "$contract_status" = "POLICY_FINDING" ]; then
+              echo "Repository Contract reported advisory policy findings; receipt is authoritative."
+              exit 0
+            fi
+          fi
+          exit "$status"
+      - name: Upload Repository Contract receipt
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: repository-contract-${{ env.CONTRACT_HEAD }}
+          path: |
+            target/receipts/ci-contract.json
+            target/receipts/ci-contract.md
+            target/receipts/ci-subject.json
+            target/receipts/repo-hygiene.json
+            target/receipts/repo-hygiene.md
+            target/ci-contract/changed-files.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+  conflict-markers:
+    name: Conflict marker check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    needs: [draft-pr-check, preflight-latest-check]
+    # PR feedback follows subject verification even when full preflight is skipped.
+    # The group and manual routes still require the latest-check output.
+    if: >-
+      always() &&
+      (
+        (github.event_name == 'pull_request' && needs.draft-pr-check.result == 'success') ||
+        (
+          needs.draft-pr-check.outputs.run_ci == 'true' &&
+          needs.preflight-latest-check.outputs.is_latest == 'true'
+        )
+      )
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref_name }}
+      - name: Check for conflict markers
+        run: |
+          matches=$(git ls-files -z | xargs -0 grep -lP '^(<{7} |>{7} |={7}$)' 2>/dev/null || true)
+          if [ -n "$matches" ]; then
+            echo "❌ Conflict markers found in committed files:"
+            echo "$matches"
+            echo ""
+            echo "Run: grep -rn -P '^(<{7} |>{7} |={7}\$)' \$(git ls-files)"
+            echo "to locate exact lines, then resolve and re-commit."
+            exit 1
+          fi
+          echo "✅ No conflict markers found"
+
+  # Native group API ratchet and scope-selected advisory semver comparison.
+  public-api-pr:
+    name: Public API Surface (facade PR)
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      tested_sha: ${{ steps.ratchet.outputs.tested_sha }}
+      editor_lanes: ${{ steps.editors.outputs.selected }}
+      sublime_host: ${{ steps.sublime.outputs.host }}
+      sublime_package: ${{ steps.sublime.outputs.package }}
+      self_tests: ${{ steps.self_test_scope.outputs.selected }}
+      cargo_security: ${{ steps.security_scope.outputs.selected }}
+      package_all: ${{ steps.package_scope.outputs.selected }}
+      cpan_bounded: ${{ steps.cpan_scope.outputs.selected }}
+      perimeter_subject: ${{ steps.security_scope.outcome == 'success' && steps.self_test_scope.outcome == 'success' && steps.package_scope.outcome == 'success' && steps.cpan_scope.outcome == 'success' && steps.editors.outcome == 'success' && steps.sublime.outcome == 'success' && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tested candidate identity
+        run: python3 -c 'from scripts.ci.facade_group_scope import group_commits; group_commits()'
+
+      - name: Select editor workflows on the checked-out group
+        id: editors
+        run: python3 -B -m scripts.ci.editor_group_scope
+
+      - name: Select CI gate self-tests for the checked-out group
+        id: self_test_scope
+        run: python3 -B -m scripts.ci.self_test_group_scope
+
+      - name: Select Cargo security scans on the checked-out group
+        id: security_scope
+        run: python3 -B -m scripts.ci.cargo_security_group
+
+      - name: Select the publish dry-run on the checked-out group
+        id: package_scope
+        run: python3 -B -m scripts.ci.package_group_scope
+
+      - name: Select bounded CPAN proof on the checked-out group
+        id: cpan_scope
+        run: python3 -B -m scripts.ci.cpan_bounded_group
+
+      - name: Select Sublime proofs on the checked-out group
+        id: sublime
+        run: python3 -B -m scripts.ci.sublime_group_scope
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+
+      # cargo-public-api builds rustdoc JSON and requires a nightly toolchain;
+      # without one the generation fails and (pre-#12861) the recipe silently
+      # diffed the empty surface as phantom API removals. The channel floats
+      # deliberately: the printing semantics live in the pinned cargo-public-api
+      # 0.50.1 (identical output verified across nightly 2026-07-20 and
+      # 2026-08-26), the recipe fails closed on instrument errors, and it now
+      # records rustc +nightly --version as run provenance. A hard pin would
+      # need rustup sysroot symlinks (official names are not linkable), which
+      # is more fragile than the slow drift risk it addresses (#12870 review).
+      - name: Install nightly toolchain (cargo-public-api rustdoc JSON)
+        run: rustup toolchain install nightly --profile minimal
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          key: public-api-${{ hashFiles('Cargo.lock') }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-public-api
+        run: cargo install cargo-public-api --locked --version 0.50.1
+
+      - name: Install just
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8  # v2.87.28
+        with:
+          tool: just
+
+      - name: Prove the surface filter folds (filter unit probes)
+        # The shared both-sides fold owns convergence; prove it before the
+        # comparison that depends on it. Needs only awk, no nightly.
+        run: python3 scripts/ci/test_public_api_filter.py
+
+      - name: Check public API surface (.ci/public-api-baselines/ratchet-crates.txt)
+        # Uses cargo public-api --simplified to omit blanket-impl noise; baselines in .ci/public-api-baselines/
+        id: ratchet
+        shell: bash
+        run: |
+          set -euo pipefail
+          just public-api-check
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "tested_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+  ux-regression-gate:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && fromJSON(needs.public-api-pr.outputs.editor_lanes)['ux-regression-gate'] == true
+    uses: ./.github/workflows/ux-regression-gate.yml
+
+  corpus-windows-reparse-proof:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && fromJSON(needs.public-api-pr.outputs.editor_lanes)['corpus-windows-reparse-proof'] == true
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: never
+    name: Windows reparse rejection
+    outputs:
+      group_subject: ${{ steps.windows_reparse.outcome == 'success' && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.merge_group.head_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Verify exact candidate checkout
+        shell: bash
+        env:
+          GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
+          GROUP_ACTION: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+          actual_sha="$(git rev-parse 'HEAD^{commit}')"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$actual_sha" == "$GITHUB_SHA" ]]
+          case "$GITHUB_EVENT_NAME" in
+            merge_group) [[ "$GROUP_ACTION" == checks_requested && "$GROUP_HEAD" == "$actual_sha" ]] ;;
+            workflow_dispatch) ;;
+            *) exit 1 ;;
+          esac
+          echo "Verified candidate SHA: $actual_sha"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable (master)
+        with:
+          toolchain: 1.100.0
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+          shared-key: corpus-windows-reparse-proof-${{ hashFiles('Cargo.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      - name: Run native Windows reparse proofs
+        id: windows_reparse
+        uses: ./.github/actions/corpus-windows-reparse-proof
+
+  vim-hermetic-host:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && fromJSON(needs.public-api-pr.outputs.editor_lanes)['vim-hermetic-host'] == true
+    uses: ./.github/workflows/vim-hermetic-host.yml
+
+  vscode-managed-binary-smoke:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && fromJSON(needs.public-api-pr.outputs.editor_lanes)['vscode-managed-binary-smoke'] == true
+    uses: ./.github/workflows/vscode-managed-binary-smoke.yml
+
+  vscode-current-source-linux-smoke:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && fromJSON(needs.public-api-pr.outputs.editor_lanes)['vscode-current-source-linux-smoke'] == true
+    uses: ./.github/workflows/vscode-current-source-linux-smoke.yml
+
+  vscode-installed-first-hour-windows:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && fromJSON(needs.public-api-pr.outputs.editor_lanes)['vscode-installed-first-hour-windows'] == true
+    uses: ./.github/workflows/vscode-installed-first-hour-windows.yml
+
+  dap-editor-transport:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && fromJSON(needs.public-api-pr.outputs.editor_lanes)['dap-editor-transport'] == true
+    uses: ./.github/workflows/dap-editor-transport.yml
+
+  dap-scorecard:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && fromJSON(needs.public-api-pr.outputs.editor_lanes)['dap-scorecard'] == true
+    uses: ./.github/workflows/dap-scorecard.yml
+
+  zed-integration-candidate:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && fromJSON(needs.public-api-pr.outputs.editor_lanes)['zed-integration-candidate'] == true
+    uses: ./.github/workflows/zed-integration-candidate.yml
+
+  emacs-train-context-contract:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && fromJSON(needs.public-api-pr.outputs.editor_lanes)['emacs-train-context-contract'] == true
+    uses: ./.github/workflows/emacs-train-context-contract.yml
+
+  emacs-train-packet-contract:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && fromJSON(needs.public-api-pr.outputs.editor_lanes)['emacs-train-packet-contract'] == true
+    uses: ./.github/workflows/emacs-train-packet-contract.yml
+
+  vscode-prebuilt-payload-adapter:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && fromJSON(needs.public-api-pr.outputs.editor_lanes)['vscode-prebuilt-payload-adapter'] == true
+    uses: ./.github/workflows/vscode-prebuilt-payload-adapter.yml
+
+  ci-gate-self-tests:
+    needs: public-api-pr
+    if: needs.public-api-pr.outputs.self_tests == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-gate-self-tests.yml
+    with:
+      group_subject: ${{ needs.public-api-pr.outputs.perimeter_subject }}
+
+  cargo-audit:
+    name: Cargo Audit (RustSec)
+    needs: public-api-pr
+    if: needs.public-api-pr.outputs.cargo_security == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      group_subject: ${{ steps.audit.outcome == 'success' && steps.report.outcome == 'success' && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
+    steps:
+      - name: Checkout group
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the checked-out group
+        env:
+          GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          test "$GITHUB_SHA" = "$GROUP_HEAD"
+          test "$(git rev-parse HEAD)" = "$GROUP_HEAD"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8
+        with:
+          tool: cargo-audit
+
+      - name: Audit locked dependencies against RustSec
+        id: audit
+        run: |
+          set +e
+          cargo audit --json > audit-results.json 2>&1
+          AUDIT_EXIT=$?
+          echo "exit_code=$AUDIT_EXIT" >> $GITHUB_OUTPUT
+
+          if [ $AUDIT_EXIT -ne 0 ]; then
+            echo "::warning::Security vulnerabilities detected by cargo-audit"
+            cat audit-results.json
+          else
+            echo "::notice::No security vulnerabilities found"
+          fi
+
+          exit $AUDIT_EXIT
+
+      - name: Upload Cargo audit results
+        id: report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: cargo-audit-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: audit-results.json
+          if-no-files-found: error
+          retention-days: 30
+
+  cargo-deny:
+    name: Cargo Deny (Policy Enforcement)
+    needs: public-api-pr
+    if: needs.public-api-pr.outputs.cargo_security == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      group_subject: ${{ steps.deny.outcome == 'success' && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
+    steps:
+      - name: Checkout group
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the checked-out group
+        env:
+          GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          test "$GITHUB_SHA" = "$GROUP_HEAD"
+          test "$(git rev-parse HEAD)" = "$GROUP_HEAD"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8
+        with:
+          tool: cargo-deny
+
+      - name: Check advisories, licenses, bans and sources
+        id: deny
+        run: bash scripts/ci/run-cargo-deny-check.sh
+
+  publish-dry-run:
+    name: Publish dry-run (packaging gate)
+    needs: public-api-pr
+    if: needs.public-api-pr.outputs.package_all == 'true'
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+    outputs:
+      group_subject: ${{ steps.program.outcome == 'success' && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: stable
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          cache-on-failure: true
+          cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      - name: Run complete publish dry-run
+        id: program
+        uses: ./.github/actions/publish-dry-run
+
+      - name: Summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CRATES_JSON: ${{ steps.program.outputs.crates }}
+        run: |
+          COUNT=$(echo "$CRATES_JSON" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))' 2>/dev/null || echo "?")
+          if [ "$JOB_STATUS" = "success" ]; then
+            echo "## Publish dry-run passed" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "- ${COUNT} crates packaged in topological order" >> "$GITHUB_STEP_SUMMARY"
+            echo "- dev-deps stripped before packaging (mirrors actual publish)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## Publish dry-run FAILED" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "One or more crates failed to package. This PR would break the publish workflow." >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "**How to debug locally:**" >> "$GITHUB_STEP_SUMMARY"
+            echo "\`\`\`bash" >> "$GITHUB_STEP_SUMMARY"
+            echo "just publish-dry-run" >> "$GITHUB_STEP_SUMMARY"
+            echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  cpan-corpus-bounded:
+    name: CPAN corpus (bounded — top 50)
+    needs: public-api-pr
+    if: needs.public-api-pr.outputs.cpan_bounded == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    outputs:
+      group_subject: ${{ steps.sweep.outcome == 'success' && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
+    steps:
+      - name: Checkout bounded analysis tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable (master)
+        with:
+          toolchain: 1.100.0
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          cache-on-failure: true
+          shared-key: post-merge-corpus-ratchet-${{ hashFiles('Cargo.lock') }}
+          # This analysis job only restores caches; publication belongs to #14002.
+          save-if: false
+
+      - name: Install just
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8  # v2.87.28
+        with:
+          tool: just
+
+      - name: Restore CPAN corpus cache (bounded)
+        id: cpan-bounded-cache-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: target/cpan-corpus-bounded
+          key: cpan-corpus-bounded-${{ runner.os }}-${{ hashFiles('.ci/cpan-top-50-distributions.txt') }}
+          restore-keys: |
+            cpan-corpus-bounded-${{ runner.os }}-
+
+      - name: Install CPAN corpus (bounded — top 50)
+        id: cpan-bounded-install
+        if: steps.cpan-bounded-cache-restore.outputs.cache-hit != 'true'
+        run: |
+          cargo xtask cpan-corpus install \
+            --dist-list .ci/cpan-top-50-distributions.txt \
+            --install-dir target/cpan-corpus-bounded
+
+      - name: Verify bounded corpus path
+        run: test -d "$GITHUB_WORKSPACE/target/cpan-corpus-bounded/lib/perl5"
+
+      - name: Sweep bounded corpus and emit receipt
+        id: sweep
+        run: |
+          set -euo pipefail
+          mkdir -p target/corpus-receipts
+          rm -f -- target/corpus-receipts/bounded-sweep.json
+          cargo xtask cpan-corpus sweep \
+            --install-dir target/cpan-corpus-bounded \
+            --output target/corpus-receipts/bounded-sweep.json
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report = json.loads(
+              Path('target/corpus-receipts/bounded-sweep.json').read_text(encoding='utf-8')
+          )
+          total = report.get('total_files', 0)
+          clean = report.get('clean_files', 0)
+          pct = (clean / total * 100) if total > 0 else 0
+          summary = Path(os.environ['GITHUB_STEP_SUMMARY'])
+          with summary.open('a', encoding='utf-8') as handle:
+              handle.write('### CPAN Corpus (Bounded — Top 50)\n')
+              handle.write('| Metric | Value |\n| --- | ---: |\n')
+              handle.write(f'| Total .pm files | {total} |\n')
+              handle.write(f'| Parse-clean | {clean} ({pct:.1f}%) |\n')
+              handle.write(f'| Parse failures | {total - clean} |\n')
+          PY
+
+      - name: Upload bounded corpus receipt
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cpan-corpus-bounded-receipt-${{ github.sha }}
+          path: target/corpus-receipts/bounded-sweep.json
+          retention-days: 14
+          if-no-files-found: warn
+
+  sublime-host:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && needs.public-api-pr.outputs.sublime_host == 'true'
+    uses: ./.github/workflows/sublime-real-host.yml
+
+  sublime-package:
+    needs: public-api-pr
+    if: github.event_name == 'merge_group' && needs.public-api-pr.outputs.sublime_package == 'true'
+    uses: ./.github/workflows/sublime-package-contract.yml
+
+  semver-pr:
+    name: Semver Compatibility (facade PR)
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      subject: ${{ steps.semver_result.outcome == 'success' && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select semver from base and group inventories
+        id: scope
+        run: python3 -m scripts.ci.facade_group_scope
+
+      - name: Require a semver scope decision
+        env:
+          SELECTED: ${{ steps.scope.outputs.selected }}
+        run: |
+          case "$SELECTED" in
+            true) echo "Running facade comparison" ;;
+            false) echo "No facade path changed between the native base and group" ;;
+            *) echo "::error::Missing or invalid facade scope"; exit 1 ;;
+          esac
+
+      - name: Install Rust
+        if: steps.scope.outputs.selected == 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: stable
+
+      - name: Cache cargo dependencies
+        if: steps.scope.outputs.selected == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          key: semver-${{ hashFiles('Cargo.lock') }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-semver-checks
+        if: steps.scope.outputs.selected == 'true'
+        run: cargo install cargo-semver-checks --version 0.51.0 --locked
+
+      - name: Compare API-ratcheted crates with the canonical release
+        id: comparison
+        if: steps.scope.outputs.selected == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --prune https://github.com/EffortlessMetrics/perl-lsp.git '+refs/tags/v*:refs/facade-releases/v*'
+          refs=$(git for-each-ref --sort=-version:refname --format='%(refname)' refs/facade-releases/)
+          baseline=
+          while IFS= read -r ref; do
+            if [[ "$ref" =~ ^refs/facade-releases/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              baseline=$(git rev-parse --verify "$ref^{commit}")
+              break
+            fi
+          done <<< "$refs"
+          if [[ -z "$baseline" ]]; then
+            echo "::error::Selected semver comparison has no canonical release baseline"
+            exit 1
+          fi
+          python3 -c 'from scripts.ci.facade_group_scope import group_commits; group_commits()'
+          SEMVER_BASELINE="$baseline" bash scripts/ci/semver_pr_check.sh
+
+      - name: Bind selected semver disposition
+        id: semver_result
+        shell: bash
+        env:
+          SELECTED: ${{ steps.scope.outputs.selected }}
+          COMPARISON: ${{ steps.comparison.outcome }}
+        run: |
+          [[ "$SELECTED/$COMPARISON" == true/success || "$SELECTED/$COMPARISON" == false/skipped ]]
+
+  # ── PR Smoke: explicit advisory rehearsal ───────────────────────────
+  # The automatic revival below runs the same `pr-fast` tier and retains its
+  # unique scoped integration/all-target lint proof plus test-result reporting.
+  # Keep this guarded sibling available only for explicit disk-policy comparison.
+  # Both jobs remain advisory and outside the CI Gate aggregate's dependencies.
+  pr-smoke:
+    # The manual job in ci.yml owns the PR Smoke advisory check. This group declaration is skipped.
+    name: PR Smoke (manual only, inactive on merge groups)
+    runs-on: ubuntu-24.04
+    # Leave setup headroom plus enough room for the inner 60m watchdog to return
+    # its status and for the always-run receipt/telemetry steps to finish.
+    # #15915: unit_routed_full alone budgets 1500s with one timeout retry
+    # (up to 50m worst case) plus 6-16m cold-cache compile and sibling pr-fast
+    # gates; the former 45m bound killed healthy runs (exit 124) with all
+    # sub-gates green. 60m covers the observed healthy upper bound with
+    # headroom while staying inside the 75m GitHub job envelope (15m left for
+    # setup plus always-run receipt/telemetry). unit_routed_full stays in the
+    # pr-fast envelope because the shard portfolio does not replace the
+    # scope-aware --tests proof. The automatic revival sibling below retains
+    # that execution when this guarded comparison is not requested.
+    timeout-minutes: 75
+    # Advisory: a pr-fast flake must not present as a hard red on an otherwise
+    # green PR. The deterministic base (CI Gate shards + the two required lanes)
+    # is the real gate.
+    continue-on-error: true
+    needs: [draft-pr-check, preflight-latest-check]
+    if: github.event_name == 'workflow_dispatch' && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    # #11943 bound arm: the tier's single CARGO_TARGET_DIR measured 83 GiB on
+    # cold-cache branches (runs 32697324730 / 32697144932) against ~83-84 GiB of
+    # starting headroom, filling /dev/root to 100% mid-link (ENOSPC -> ld
+    # SIGBUS); run 37195503421 measured 85 GiB after this trim (#17231). Full DWARF (dev-profile default debuginfo=2 across every routed
+    # integration-test binary) dominates that footprint; line-tables-only keeps
+    # file/line backtraces while cutting the bulk, matching the repo-blessed
+    # [profile.agent] footprint setting. Scoped to this advisory lane only:
+    # required merge-gate shards keep full debuginfo proof and no unit is
+    # skipped or weakened — identical tests run either way.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      # #17231: declared footprint bound for this lane, measured 85 GiB in
+      # run 37195503421 (2026-10-04) after the trim above. The preflight
+      # guard derives its floor from this bound plus a reserve; update it
+      # only with a fresh measured receipt, never to make a red lane pass.
+      # EXPIRED-UNVERIFIABLE (#19067): the originating run 37195503421's
+      # artifacts are expired (artifacts API total_count=0), so the 85 GiB
+      # value cannot be re-verified from that run. It is retained
+      # conservatively (85 GiB + 5 GiB reserve = 90 GiB floor unchanged).
+      # The committed provenance record is
+      # .ci/pr-smoke-footprint-baseline.json: the Resolve step below
+      # materializes it from the workflow SHA and the preflight guard
+      # reads it via --baseline-path, so this job carries no second
+      # literal copy of the bound.
+      # #15528: one stable, cache-aligned target dir. The former per-run
+      # `pr-smoke-${run_id}-${run_attempt}` path (unique per run and attempt)
+      # made every run a full cold build, so the 45m watchdog reliably killed
+      # the tier mid-compile. `target` is exactly the tree the rust-cache step
+      # below restores and saves, so the lane warms like every other ci.yml
+      # job. The #11943 arms: line-tables-only debuginfo above bounds the
+      # footprint (declared in the committed baseline below), and the
+      # preflight guard's floor is derived from that bound plus a reserve
+      # (#17231), plus the post-run disk guards, which probe this same
+      # filesystem (hosted `df` shows /mnt on /dev/root, so the old /mnt
+      # redirection was capacity-neutral; it only guaranteed a cold tree).
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
+          # Fetch full history so the immutable subject can validate exact event ancestry.
+          fetch-depth: 0
+          # release_history --verify-git resolves every release tag locally.
+          fetch-tags: true
+
+      # The workflow can be newer than the candidate checkout (#17835).
+      # Pair its CLI and disk policy with the exact workflow definition,
+      # without replacing candidate files or changing immutable-subject ancestry.
+      - name: Resolve workflow-bound PR Smoke disk guard
+        id: pr-smoke-disk-guard
+        shell: bash
+        env:
+          PR_SMOKE_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_SMOKE_WORKFLOW_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::PR Smoke requires an exact workflow commit SHA"
+            exit 1
+          fi
+          if ! git cat-file -e "${PR_SMOKE_WORKFLOW_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$PR_SMOKE_WORKFLOW_SHA"
+          fi
+          guard_path="${RUNNER_TEMP}/pr-smoke-disk-guard.py"
+          guard_tmp="$(mktemp "${RUNNER_TEMP}/pr-smoke-disk-guard.XXXXXX")"
+          baseline_path="${RUNNER_TEMP}/pr-smoke-footprint-baseline.json"
+          baseline_tmp="$(mktemp "${RUNNER_TEMP}/pr-smoke-footprint-baseline.XXXXXX")"
+          trap 'rm -f "$guard_tmp" "$baseline_tmp"' EXIT
+          git show "${PR_SMOKE_WORKFLOW_SHA}:scripts/ci/pr_smoke_disk_guard.py" > "$guard_tmp"
+          test -s "$guard_tmp"
+          mv "$guard_tmp" "$guard_path"
+          # #19067: materialize the committed footprint baseline from the
+          # same workflow SHA, so the preflight guard evaluates the
+          # committed record instead of a duplicated workflow literal.
+          git show "${PR_SMOKE_WORKFLOW_SHA}:.ci/pr-smoke-footprint-baseline.json" > "$baseline_tmp"
+          test -s "$baseline_tmp"
+          mv "$baseline_tmp" "$baseline_path"
+          echo "PR_SMOKE_DISK_GUARD=$guard_path" >> "$GITHUB_ENV"
+          echo "PR_SMOKE_BASELINE_PATH=$baseline_path" >> "$GITHUB_ENV"
+          echo "PR Smoke disk guard source: $PR_SMOKE_WORKFLOW_SHA"
+
+      - name: Fetch release tags from canonical repo
+        run: |
+          # Release tags live on EffortlessMetrics/perl-lsp; swarm origin has none.
+          git fetch --force --tags https://github.com/EffortlessMetrics/perl-lsp.git '+refs/tags/v*:refs/tags/v*'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+
+      - name: Install just
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8  # v2.87.28
+        with:
+          tool: just
+
+      # #15528: dedicated cache family for this lane. The shared `ci-gate-`
+      # entry is seeded by the merge-gate shards at full debuginfo, whose dep
+      # artifacts never fingerprint-match this lane's line-tables-only env, and
+      # both jobs saving under one key would nondeterministically overwrite
+      # each other's newest main entry. A stable shared key (no lockfile hash —
+      # rust-cache already folds the lockfile into its internal keying,
+      # docs/ci/cache-policy.md) lets a manual dispatch on main seed matching
+      # line-tables-only artifacts for later comparisons. Save authority is
+      # unchanged: candidate branches restore only.
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          cache-on-failure: true
+          cache-all-crates: true
+          shared-key: pr-smoke
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      # #15528 hardening: the dedicated cache family restores the whole
+      # target/ tree of the seeding main run, including receipts. Clear them so
+      # a run killed by the watchdog can never upload a stale receipt that
+      # reads as this run's verdict (same hygiene as the shard job's "Clear
+      # restored inventory evidence").
+      - name: Clear restored PR-fast receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf target/receipts
+          mkdir -p target/receipts/logs
+
+      # The digest step below runs under `always()`, so it must never find a
+      # receipt this run did not write. `target/` is restored from a shared
+      # rust-cache (#12085), and `xtask gates` writes `receipt.json` only after
+      # the whole plan returns -- so any failure before that point (a degraded
+      # runner caught by the guard below, a timeout, a failed warm build) would
+      # otherwise leave an unrelated SHA's receipt in place for the digest to
+      # publish as this run's failure, `first_failure` and all. Rendering the
+      # wrong test as the cause is worse than rendering nothing, which is the
+      # whole premise of the digest. Cleared here, ahead of everything that can
+      # fail, rather than inside the step that produces them.
+      - name: Clear cache-restored PR-fast receipt surfaces (#12085)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf target/receipts/receipt.json target/receipts/logs \
+            target/receipts/pr-fast-failure-digest.md \
+            || { echo "::error::cannot clear cache-restored PR-fast receipt surfaces (#12085); refusing to run over a possibly stale receipt"; exit 1; }
+          mkdir -p target/receipts
+
+      # #11943 visible arm (pre-build): refuse to start the tier on a runner
+      # whose free headroom is below the measured worst-case need, naming the
+      # path in an explicit resource-exhaustion diagnostic. A degraded runner
+      # must fail here in seconds instead of dying inside `ld` with SIGBUS
+      # disguised as a compile failure 40 minutes in.
+      - name: Pre-flight disk budget guard
+        id: pr-smoke-disk-preflight
+        shell: bash
+        run: |
+          python3 "$PR_SMOKE_DISK_GUARD" preflight \
+            --workspace-path . \
+            --target-dir "${CARGO_TARGET_DIR:-target}" \
+            --baseline-path "$PR_SMOKE_BASELINE_PATH"
+
+      - name: Warm xtask
+        run: cargo build -p xtask --locked
+
+      - name: Resolve immutable CI subject
+        env:
+          SUBJECT_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          SUBJECT_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          "$CARGO_TARGET_DIR/debug/xtask" ci-subject \
+            --base-sha "$SUBJECT_BASE_SHA" \
+            --head-sha "$SUBJECT_HEAD_SHA" \
+            --receipt target/receipts/ci-subject.json
+
+      - name: Determine inline-completion warm-up scope
+        id: inline-completion-scope
+        shell: bash
+        env:
+          PR_SMOKE_RUN_ID: ${{ github.run_id }}
+          PR_SMOKE_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          scope_json="${RUNNER_TEMP}/pr-smoke-ci-scope-${PR_SMOKE_RUN_ID}-${PR_SMOKE_RUN_ATTEMPT}.json"
+          warm_inline_completion=true
+
+          if ! "$CARGO_TARGET_DIR/debug/xtask" ci-scope --subject target/receipts/ci-subject.json --format json > "$scope_json"; then
+            echo "::warning::ci-scope failed; retaining inline-completion warm-up (fail-closed)"
+          elif ! diff_class="$(jq -er '
+            if type != "object" or (.diff_class | type) != "string" or
+               (.direct_crates | type) != "array" or
+               (any(.direct_crates[]?; type != "object" or (.name | type) != "string")) or
+               (.reverse_dep_closure | type) != "array" or
+               (any(.reverse_dep_closure[]?; type != "object" or (.name | type) != "string")) or
+               (.architecture_wideners | type) != "array" or
+               (any(.architecture_wideners[]?; type != "object" or (.name | type) != "string")) or
+               (.selected_lanes | type) != "array" or
+               (any(.selected_lanes[]?; type != "object" or (.scope | type) != "array" or any(.scope[]?; type != "string")))
+            then error("invalid ci-scope JSON")
+            else .diff_class
+            end
+          ' "$scope_json")"; then
+            echo "::warning::ci-scope returned invalid JSON; retaining inline-completion warm-up (fail-closed)"
+          else
+            case "$diff_class" in
+              prose_only|docs_as_code|ci_config)
+                warm_inline_completion=false
+                ;;
+              code|mixed)
+                if ! relevant="$(jq -r '
+                  [
+                    .direct_crates[]?.name,
+                    .reverse_dep_closure[]?.name,
+                    .architecture_wideners[]?.name,
+                    .selected_lanes[]?.scope[]?
+                  ]
+                  | any(. == "perl-lsp-rs" or . == "perl-lsp-rs-core")
+                ' "$scope_json")"; then
+                  echo "::warning::ci-scope package analysis failed; retaining inline-completion warm-up (fail-closed)"
+                elif [ "$relevant" = "false" ]; then
+                  warm_inline_completion=false
+                fi
+                ;;
+              *)
+                echo "::warning::ci-scope returned unknown diff_class '$diff_class'; retaining inline-completion warm-up (fail-closed)"
+                ;;
+            esac
+          fi
+
+          echo "diff_class=${diff_class:-unknown}"
+          echo "warm_inline_completion=$warm_inline_completion"
+          echo "warm_inline_completion=$warm_inline_completion" >> "$GITHUB_OUTPUT"
+
+      # Build the two cold inline-completion test targets before the independent
+      # pr-fast gates start when ci-scope identifies a relevant package change.
+      # The gates retain their separate 150s budgets and still execute the tests;
+      # scope failure intentionally keeps this warm-up enabled.
+      - name: Warm inline-completion test targets
+        if: steps.inline-completion-scope.outputs.warm_inline_completion == 'true'
+        run: |
+          cargo test -p perl-lsp-rs --locked --test lsp_inline_completion_registration_tests --no-run
+          cargo test -p perl-lsp-rs-core --locked --lib inline_completion --no-run
+
+      # #17459: the retained main run spent 21m45s compiling routed targets
+      # after earlier gates consumed most of the 60m runtime watchdog. Prepare
+      # the exact canonical scope first, with independent compile-only evidence.
+      # The 75m job envelope and all runtime assertions remain unchanged.
+      - name: Prepare routed integration-test targets
+        # Preserve the full tier's independent facts even if preparation fails.
+        # Its separate failed receipt remains evidence; runtime gates still own
+        # the verdict, including the required compilation row on their retry.
+        continue-on-error: true
+        # Bound preparation inside the 75m job envelope so a cold routed
+        # build cannot silently consume the runtime watchdog's hour.
+        timeout-minutes: 25
+        run: |
+          set +e
+          "$CARGO_TARGET_DIR/debug/xtask" gates --tier pr-fast \
+            --gate unit_routed_full_build --subject target/receipts/ci-subject.json \
+            --receipt --receipt-path target/receipts/routed-test-build/receipt.json
+          preparation_status=$?
+          # The full tier writes the same gate log again. Keep the original
+          # preparation log beside its independent receipt, including failures,
+          # and point the preparation receipt at the preserved copy.
+          if [ -f target/receipts/logs/unit_routed_full_build.log ]; then
+            mkdir -p target/receipts/routed-test-build/logs || exit 1
+            cp target/receipts/logs/unit_routed_full_build.log \
+              target/receipts/routed-test-build/logs/unit_routed_full_build.log || exit 1
+            python3 -c 'import json, pathlib; p = pathlib.Path("target/receipts/routed-test-build/receipt.json"); d = json.loads(p.read_text()); gates = d.get("gates", d if isinstance(d, list) else []); rows = gates if isinstance(gates, list) else []; [r.__setitem__("log_path", "routed-test-build/logs/unit_routed_full_build.log") for r in rows if isinstance(r, dict) and str(r.get("log_path", "")).endswith("logs/unit_routed_full_build.log")]; p.write_text(json.dumps(d, indent=2) + "\n")' || exit 1
+          fi
+          exit "$preparation_status"
+
+      - name: Run PR-fast via shared xtask gate runner
+        id: pr-smoke-gate-runner
+        env:
+          PR_SMOKE_NAVIGATION_PROOF: ${{ steps.inline-completion-scope.outputs.warm_inline_completion }}
+        run: |
+          set +e
+          # Gate commands reuse the shared CARGO_TARGET_DIR=target build warmed
+          # by "Warm xtask" and the cache restore above (#15528).
+          # Gate receipts intentionally stay at target/receipts for upload steps.
+          echo "PR-fast timeout policy: GitHub job 75m, outer runner watchdog 60m, per-gate timeouts recorded in target/receipts/receipt.json"
+          # Share the existing 60m watchdog: run two in-process server targets
+          # that unit_routed_full otherwise reaches after DAP.
+          # Both targets and the broader tier retain their independent failures.
+          timeout --signal=TERM --kill-after=60s 3600s bash <<'PR_FAST'
+          set -uo pipefail
+          navigation_status=0
+          if [ "$PR_SMOKE_NAVIGATION_PROOF" = 'true' ]; then
+            source_sha="$(git rev-parse --verify HEAD)"
+            source_status=$?
+            echo "NAVIGATION_PROOF source=$source_sha"
+            for target in cross_file_goto_definition_tests navigation_regression_tests; do
+              log="target/receipts/logs/navigation-${target}.log"
+              target_status=1
+              if ! printf 'NAVIGATION_PROOF source=%s target=%s\n' "$source_sha" "$target" | tee "$log"; then
+                navigation_status=1
+              fi
+              if [ "$source_status" -eq 0 ]; then
+                cargo test -p perl-lsp-rs --locked --test "$target" -- --test-threads=1 --color never 2>&1 | tee -a "$log"
+                result=("${PIPESTATUS[@]}")
+                target_status="${result[0]}"
+                if [ "${result[1]}" -ne 0 ] || ! grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$log"; then
+                  target_status=1
+                fi
+              else
+                echo 'NOT_PROVEN: current source identity prerequisite failed' | tee -a "$log"
+              fi
+              if ! printf 'NAVIGATION_PROOF source=%s target=%s exit=%s\n' "$source_sha" "$target" "$target_status" | tee -a "$log"; then
+                navigation_status=1
+              fi
+              if [ "$target_status" -ne 0 ]; then navigation_status=1; fi
+            done
+          fi
+          "$CARGO_TARGET_DIR/debug/xtask" gates --tier pr-fast --subject target/receipts/ci-subject.json --receipt
+          full_status=$?
+          if [ "$full_status" -ne 0 ]; then exit "$full_status"; fi
+          exit "$navigation_status"
+          PR_FAST
+          status=$?
+          case "$status" in
+            124)
+              echo "::error::PR-fast hit the 60m runner watchdog before xtask produced a final receipt"
+              ;;
+            137|143)
+              echo "::error::PR-fast was cancelled by the runner or process group (exit $status)"
+              ;;
+          esac
+          exit "$status"
+
+      - name: Capture PR-fast disk pressure
+        if: always()
+        shell: bash
+        run: |
+          # #11943: capture setup and gate failures, including ENOSPC -> ld SIGBUS,
+          # before the runner is discarded. This is advisory evidence only.
+          set +e
+          mkdir -p target/receipts/logs
+          {
+            echo "== $(date -u '+%Y-%m-%dT%H:%M:%SZ') PR-fast disk pressure snapshot =="
+            echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-<unset>}"
+            echo "GITHUB_SHA=${GITHUB_SHA:-<unset>}"
+            echo "GITHUB_RUN_ID=${GITHUB_RUN_ID:-<unset>}"
+            echo "GITHUB_RUN_ATTEMPT=${GITHUB_RUN_ATTEMPT:-<unset>}"
+            df -h . "${CARGO_TARGET_DIR:-target}" || true
+            timeout --signal=TERM --kill-after=5s 30s \
+              bash -c 'du -h --max-depth=1 -- "$1" 2>/dev/null | sort -rh | head -n 20' \
+              _ "${CARGO_TARGET_DIR:-target}" || true
+          } >> target/receipts/logs/pr-fast-disk-pressure.log || true
+
+      # #11943 visible arm (post-run): classify gate-log exhaustion signatures
+      # into an explicit annotation naming the filled path family. Advisory
+      # only — the original gate outcome is preserved; this step never exits
+      # non-zero.
+      - name: Classify PR-fast disk exhaustion
+        if: >-
+          always()
+          && steps.pr-smoke-disk-preflight.outcome == 'success'
+          && steps.pr-smoke-gate-runner.outcome != 'skipped'
+        shell: bash
+        run: |
+          python3 "$PR_SMOKE_DISK_GUARD" classify \
+            --logs-dir target/receipts/logs \
+            --target-dir "${CARGO_TARGET_DIR:-target}"
+
+      # PR Smoke is the lane a contributor reads first and it published no
+      # step summary at all: a red sent the reader straight to the job log.
+      # The receipt already carries each gate's command and first failure;
+      # this renders them. Advisory, and never changes the gate outcome.
+      - name: Explain PR-fast failures
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          # target/ is restored from a shared cache (#12085), so anything
+          # already at this path belongs to another run, not this one.
+          rm -f target/receipts/pr-fast-failure-digest.md
+          if [ ! -f target/receipts/receipt.json ]; then
+            echo "no PR-fast receipt; nothing to explain"
+            exit 0
+          fi
+          "$CARGO_TARGET_DIR/debug/xtask" gate-failure-digest \
+            --summary target/receipts/receipt.json \
+            --logs target/receipts/logs \
+            --out target/receipts/pr-fast-failure-digest.md
+          cat target/receipts/pr-fast-failure-digest.md >> "$GITHUB_STEP_SUMMARY"
+
+      # #19067: the PR Smoke receipt is the only durable record of what the
+      # runner actually offered (the free-bytes snapshot in
+      # pr-fast-disk-pressure.log) and of the tier's gate verdicts. At 7 days
+      # that record expires before anyone can review it, which made the guard's
+      # own rule -- update the footprint bound only with a fresh measured
+      # receipt (the committed footprint baseline above) -- unsatisfiable: the bound's
+      # originating run (37195503421) has no surviving artifact and no job
+      # log. Retain at least as long as both the CI Gate shard receipts
+      # ("Upload gate receipt") and derived telemetry ("Upload CI actuals"),
+      # so the related evidence cannot drift apart in lifetime.
+      - name: Upload PR-fast receipt
+        if: always() && hashFiles('target/receipts/receipt.json') != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: pr-fast-receipt-${{ github.sha }}
+          path: |
+            target/receipts/receipt.json
+            target/receipts/routed-test-build/receipt.json
+            target/receipts/routed-test-build/logs/*.log
+            target/receipts/ci-subject.json
+            target/receipts/logs/*.log
+          if-no-files-found: error
+          retention-days: 30
+
+      # When the tier never produced receipt.json, publish diagnostics under a
+      # name that does not impersonate a completed pr-fast run (#17915).
+      - name: Upload PR-fast missing-receipt diagnostics
+        if: always() && hashFiles('target/receipts/receipt.json') == ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: pr-fast-missing-receipt-${{ github.sha }}
+          path: |
+            target/receipts/logs/*.log
+            target/receipts/routed-test-build/receipt.json
+            target/receipts/routed-test-build/logs/*.log
+            target/receipts/ci-subject.json
+            target/receipts/pr-fast-failure-digest.md
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Summarize PR-fast gate failures
+        if: always()
+        shell: bash
+        # Renders the gate table into GITHUB_STEP_SUMMARY, mirrors it to stdout
+        # for the job-log tail, and publishes one `::error` annotation per
+        # failing gate so the check-runs API can name the gate without the
+        # artifact download (#15492). The logic lives in a script rather than
+        # inline here because four of its branches -- the `skip` exclusion, the
+        # workflow-command escaping, the `::stop-commands::` fence and the
+        # ten-annotation fold -- are only falsifiable from a test harness:
+        # scripts/ci/test_summarize_pr_fast_gates.py, run by
+        # .github/workflows/ci-gate-self-tests.yml.
+        # Existence guard (#16375): the workflow definition is loaded from
+        # `main` even when the PR checkout predates the script, so an unguarded
+        # `python3 scripts/ci/summarize_pr_fast_gates.py` exits with
+        # `No such file or directory` and turns this advisory step red. Skip
+        # with an explicit annotation instead; the missing summary is not a
+        # gate failure, and re-basing restores the full behaviour without any
+        # other change to this step.
+        run: |
+          if [ -f scripts/ci/summarize_pr_fast_gates.py ]; then
+            python3 scripts/ci/summarize_pr_fast_gates.py
+          else
+            echo "::warning title=pr-fast summary::summarize_pr_fast_gates.py is not present on this checkout; skipping PR-fast gate summary (rebase onto current main to restore it; issue #16375)."
+          fi
+
+      # Note: workspace-wide integration-test compilation is covered by the
+      # parallel check-all-targets job (just check-all-targets), which runs
+      # cargo check --workspace --all-targets --locked independently of pr-smoke.
+      # Adding a redundant fallback here would duplicate that work without gain.
+
+  # Automatic PR-fast retains the scoped integration and all-target lint
+  # obligations that the shard portfolio does not replace. The guarded
+  # PR Smoke sibling above is a manual disk-policy comparison only.
+  pr-fast-unblocked:
+    name: PR Fast (unblocked revival, advisory)
+    runs-on: ubuntu-24.04
+    # Same envelope as pr-smoke: 60m inner watchdog plus setup/receipt
+    # headroom for the routed-compile tail (#17459, #15915).
+    timeout-minutes: 75
+    # Advisory like pr-smoke: a pr-fast flake must not present as hard red.
+    continue-on-error: true
+    needs: [draft-pr-check, preflight-latest-check]
+    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    # #19045: sibling of pr-smoke that runs the pr_fast tier without the
+    # fatal pre-flight floor, so the tier emits verdicts again. pr-smoke
+    # keeps its fatal guard for explicit comparison. Retiring this automatic
+    # producer requires preserving its scoped runtime and lint obligations.
+    # No change to any required context; not in merge-gate needs.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # No explicit token: the default github.token applies. An explicit
+          # secrets.GITHUB_TOKEN reference in a PR-triggered job trips the
+          # workflow security ratchet (pr_secret_reference); default
+          # credentials already cover fetch-tags here (#19229).
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
+          # Fetch full history so the immutable subject can validate exact event ancestry.
+          fetch-depth: 0
+          # release_history --verify-git resolves every release tag locally.
+          fetch-tags: true
+
+      # The workflow can be newer than the candidate checkout (#17835).
+      # Pair its CLI and disk policy with the exact workflow definition,
+      # without replacing candidate files or changing immutable-subject ancestry.
+
+      - name: Resolve workflow-bound PR Smoke disk guard
+        id: pr-smoke-disk-guard
+        shell: bash
+        env:
+          PR_SMOKE_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_SMOKE_WORKFLOW_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::PR Smoke requires an exact workflow commit SHA"
+            exit 1
+          fi
+          if ! git cat-file -e "${PR_SMOKE_WORKFLOW_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$PR_SMOKE_WORKFLOW_SHA"
+          fi
+          guard_path="${RUNNER_TEMP}/pr-smoke-disk-guard.py"
+          guard_tmp="$(mktemp "${RUNNER_TEMP}/pr-smoke-disk-guard.XXXXXX")"
+          baseline_path="${RUNNER_TEMP}/pr-smoke-footprint-baseline.json"
+          baseline_tmp="$(mktemp "${RUNNER_TEMP}/pr-smoke-footprint-baseline.XXXXXX")"
+          trap 'rm -f "$guard_tmp" "$baseline_tmp"' EXIT
+          git show "${PR_SMOKE_WORKFLOW_SHA}:scripts/ci/pr_smoke_disk_guard.py" > "$guard_tmp"
+          test -s "$guard_tmp"
+          mv "$guard_tmp" "$guard_path"
+          # #19067: materialize the committed footprint baseline from the
+          # same workflow SHA, so the preflight guard evaluates the
+          # committed record instead of a duplicated workflow literal.
+          git show "${PR_SMOKE_WORKFLOW_SHA}:.ci/pr-smoke-footprint-baseline.json" > "$baseline_tmp"
+          test -s "$baseline_tmp"
+          mv "$baseline_tmp" "$baseline_path"
+          echo "PR_SMOKE_DISK_GUARD=$guard_path" >> "$GITHUB_ENV"
+          echo "PR_SMOKE_BASELINE_PATH=$baseline_path" >> "$GITHUB_ENV"
+          echo "PR Smoke disk guard source: $PR_SMOKE_WORKFLOW_SHA"
+
+      - name: Fetch release tags from canonical repo
+        run: |
+          # Release tags live on EffortlessMetrics/perl-lsp; swarm origin has none.
+          git fetch --force --tags https://github.com/EffortlessMetrics/perl-lsp.git '+refs/tags/v*:refs/tags/v*'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de  # stable (master)
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+
+      - name: Install just
+        uses: taiki-e/install-action@d438492cf8a250514fa2d34b30bc3c0dc37c65ff  # v2.87.8
+        with:
+          tool: just
+
+      # #15528: dedicated cache family for this lane. The shared `ci-gate-`
+      # entry is seeded by the merge-gate shards at full debuginfo, whose dep
+      # artifacts never fingerprint-match this lane's line-tables-only env, and
+      # both jobs saving under one key would nondeterministically overwrite
+      # each other's newest main entry. This lane uses its own shared key
+      # (same shape, separate family): the formerly automatic guarded pr-smoke
+      # could fail before compilation yet save first, pinning a shared key to a
+      # compile-free entry and starving this lane's seed (#19229 review).
+      # A stable shared key (no lockfile hash —
+      # rust-cache already folds the lockfile into its internal keying,
+      # docs/ci/cache-policy.md) lets the push-to-main run of this job seed
+      # matching line-tables-only artifacts that PR and merge-group runs
+      # restore. Save authority is unchanged: candidate events restore only.
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          cache-on-failure: true
+          cache-all-crates: true
+          shared-key: pr-fast-unblocked
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      # #15528 hardening: the dedicated cache family restores the whole
+      # target/ tree of the seeding main run, including receipts. Clear them so
+      # a run killed by the watchdog can never upload a stale receipt that
+      # reads as this run's verdict (same hygiene as the shard job's "Clear
+      # restored inventory evidence").
+
+      - name: Clear restored PR-fast receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf target/receipts
+          mkdir -p target/receipts/logs
+
+      # The digest step below runs under `always()`, so it must never find a
+      # receipt this run did not write. `target/` is restored from a shared
+      # rust-cache (#12085), and `xtask gates` writes `receipt.json` only after
+      # the whole plan returns -- so any failure before that point (a degraded
+      # runner caught by the guard below, a timeout, a failed warm build) would
+      # otherwise leave an unrelated SHA's receipt in place for the digest to
+      # publish as this run's failure, `first_failure` and all. Rendering the
+      # wrong test as the cause is worse than rendering nothing, which is the
+      # whole premise of the digest. Cleared here, ahead of everything that can
+      # fail, rather than inside the step that produces them.
+
+      - name: Clear cache-restored PR-fast receipt surfaces (#12085)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf target/receipts/receipt.json target/receipts/logs \
+            target/receipts/pr-fast-failure-digest.md \
+            || { echo "::error::cannot clear cache-restored PR-fast receipt surfaces (#12085); refusing to run over a possibly stale receipt"; exit 1; }
+          mkdir -p target/receipts
+
+      # Revival telemetry (#19045): observe the same floor without refusing
+      # to start. The guard's ::error:: verdict is relabeled warning-only:
+      # a breach is recorded, never fatal, and the tier proceeds so pr_fast
+      # emits verdicts again. Exoneration of ENOSPC stays with the advisory
+      # Classify step below; ground-truth df/du capture is unchanged.
+      - name: Observe disk budget (telemetry only)
+        id: pr-fast-disk-telemetry
+        continue-on-error: true
+        shell: bash
+        run: |
+          python3 "$PR_SMOKE_DISK_GUARD" preflight \
+            --workspace-path . \
+            --target-dir "${CARGO_TARGET_DIR:-target}" \
+            --baseline-path "$PR_SMOKE_BASELINE_PATH" 2>&1 \
+            | sed 's/^::error::/::warning::telemetry-only: /' || true
+          echo "::warning::disk observation is telemetry-only; the tier proceeds regardless (#19045)"
+          exit 0
+
+      - name: Warm xtask
+        run: cargo build -p xtask --locked
+
+      - name: Resolve immutable CI subject
+        env:
+          SUBJECT_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          SUBJECT_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          "$CARGO_TARGET_DIR/debug/xtask" ci-subject \
+            --base-sha "$SUBJECT_BASE_SHA" \
+            --head-sha "$SUBJECT_HEAD_SHA" \
+            --receipt target/receipts/ci-subject.json
+
+      - name: Determine inline-completion warm-up scope
+        id: inline-completion-scope
+        shell: bash
+        env:
+          PR_SMOKE_RUN_ID: ${{ github.run_id }}
+          PR_SMOKE_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          scope_json="${RUNNER_TEMP}/pr-smoke-ci-scope-${PR_SMOKE_RUN_ID}-${PR_SMOKE_RUN_ATTEMPT}.json"
+          warm_inline_completion=true
+
+          if ! "$CARGO_TARGET_DIR/debug/xtask" ci-scope --subject target/receipts/ci-subject.json --format json > "$scope_json"; then
+            echo "::warning::ci-scope failed; retaining inline-completion warm-up (fail-closed)"
+          elif ! diff_class="$(jq -er '
+            if type != "object" or (.diff_class | type) != "string" or
+               (.direct_crates | type) != "array" or
+               (any(.direct_crates[]?; type != "object" or (.name | type) != "string")) or
+               (.reverse_dep_closure | type) != "array" or
+               (any(.reverse_dep_closure[]?; type != "object" or (.name | type) != "string")) or
+               (.architecture_wideners | type) != "array" or
+               (any(.architecture_wideners[]?; type != "object" or (.name | type) != "string")) or
+               (.selected_lanes | type) != "array" or
+               (any(.selected_lanes[]?; type != "object" or (.scope | type) != "array" or any(.scope[]?; type != "string")))
+            then error("invalid ci-scope JSON")
+            else .diff_class
+            end
+          ' "$scope_json")"; then
+            echo "::warning::ci-scope returned invalid JSON; retaining inline-completion warm-up (fail-closed)"
+          else
+            case "$diff_class" in
+              prose_only|docs_as_code|ci_config)
+                warm_inline_completion=false
+                ;;
+              code|mixed)
+                if ! relevant="$(jq -r '
+                  [
+                    .direct_crates[]?.name,
+                    .reverse_dep_closure[]?.name,
+                    .architecture_wideners[]?.name,
+                    .selected_lanes[]?.scope[]?
+                  ]
+                  | any(. == "perl-lsp-rs" or . == "perl-lsp-rs-core")
+                ' "$scope_json")"; then
+                  echo "::warning::ci-scope package analysis failed; retaining inline-completion warm-up (fail-closed)"
+                elif [ "$relevant" = "false" ]; then
+                  warm_inline_completion=false
+                fi
+                ;;
+              *)
+                echo "::warning::ci-scope returned unknown diff_class '$diff_class'; retaining inline-completion warm-up (fail-closed)"
+                ;;
+            esac
+          fi
+
+          echo "diff_class=${diff_class:-unknown}"
+          echo "warm_inline_completion=$warm_inline_completion"
+          echo "warm_inline_completion=$warm_inline_completion" >> "$GITHUB_OUTPUT"
+
+      # Build the two cold inline-completion test targets before the independent
+      # pr-fast gates start when ci-scope identifies a relevant package change.
+      # The gates retain their separate 150s budgets and still execute the tests;
+      # scope failure intentionally keeps this warm-up enabled.
+
+      - name: Warm inline-completion test targets
+        if: steps.inline-completion-scope.outputs.warm_inline_completion == 'true'
+        run: |
+          cargo test -p perl-lsp-rs --locked --test lsp_inline_completion_registration_tests --no-run
+          cargo test -p perl-lsp-rs-core --locked --lib inline_completion --no-run
+
+      # #17459: the retained main run spent 21m45s compiling routed targets
+      # after earlier gates consumed most of the 60m runtime watchdog. Prepare
+      # the exact canonical scope first, with independent compile-only evidence.
+      # The 75m job envelope and all runtime assertions remain unchanged.
+
+      - name: Prepare routed integration-test targets
+        # Preserve the full tier's independent facts even if preparation fails.
+        # Its separate failed receipt remains evidence; runtime gates still own
+        # the verdict, including the required compilation row on their retry.
+        continue-on-error: true
+        # Bound preparation inside the 75m job envelope so a cold routed
+        # build cannot silently consume the runtime watchdog's hour.
+        timeout-minutes: 25
+        run: |
+          set +e
+          "$CARGO_TARGET_DIR/debug/xtask" gates --tier pr-fast \
+            --gate unit_routed_full_build --subject target/receipts/ci-subject.json \
+            --receipt --receipt-path target/receipts/routed-test-build/receipt.json
+          preparation_status=$?
+          # The full tier writes the same gate log again. Keep the original
+          # preparation log beside its independent receipt, including failures,
+          # and point the preparation receipt at the preserved copy.
+          if [ -f target/receipts/logs/unit_routed_full_build.log ]; then
+            mkdir -p target/receipts/routed-test-build/logs || exit 1
+            cp target/receipts/logs/unit_routed_full_build.log \
+              target/receipts/routed-test-build/logs/unit_routed_full_build.log || exit 1
+            python3 -c 'import json, pathlib; p = pathlib.Path("target/receipts/routed-test-build/receipt.json"); d = json.loads(p.read_text()); gates = d.get("gates", d if isinstance(d, list) else []); rows = gates if isinstance(gates, list) else []; [r.__setitem__("log_path", "routed-test-build/logs/unit_routed_full_build.log") for r in rows if isinstance(r, dict) and str(r.get("log_path", "")).endswith("logs/unit_routed_full_build.log")]; p.write_text(json.dumps(d, indent=2) + "\n")' || exit 1
+          fi
+          exit "$preparation_status"
+
+      - name: Run PR-fast via shared xtask gate runner
+        id: pr-smoke-gate-runner
+        env:
+          PR_SMOKE_NAVIGATION_PROOF: ${{ steps.inline-completion-scope.outputs.warm_inline_completion }}
+        run: |
+          set +e
+          # Gate commands reuse the shared CARGO_TARGET_DIR=target build warmed
+          # by "Warm xtask" and the cache restore above (#15528).
+          # Gate receipts intentionally stay at target/receipts for upload steps.
+          echo "PR-fast timeout policy: GitHub job 75m, outer runner watchdog 60m, per-gate timeouts recorded in target/receipts/receipt.json"
+          # Share the existing 60m watchdog: run two in-process server targets
+          # that unit_routed_full otherwise reaches after DAP.
+          # Both targets and the broader tier retain their independent failures.
+          timeout --signal=TERM --kill-after=60s 3600s bash <<'PR_FAST'
+          set -uo pipefail
+          navigation_status=0
+          if [ "$PR_SMOKE_NAVIGATION_PROOF" = 'true' ]; then
+            source_sha="$(git rev-parse --verify HEAD)"
+            source_status=$?
+            echo "NAVIGATION_PROOF source=$source_sha"
+            for target in cross_file_goto_definition_tests navigation_regression_tests; do
+              log="target/receipts/logs/navigation-${target}.log"
+              target_status=1
+              if ! printf 'NAVIGATION_PROOF source=%s target=%s\n' "$source_sha" "$target" | tee "$log"; then
+                navigation_status=1
+              fi
+              if [ "$source_status" -eq 0 ]; then
+                cargo test -p perl-lsp-rs --locked --test "$target" -- --test-threads=1 --color never 2>&1 | tee -a "$log"
+                result=("${PIPESTATUS[@]}")
+                target_status="${result[0]}"
+                if [ "${result[1]}" -ne 0 ] || ! grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$log"; then
+                  target_status=1
+                fi
+              else
+                echo 'NOT_PROVEN: current source identity prerequisite failed' | tee -a "$log"
+              fi
+              if ! printf 'NAVIGATION_PROOF source=%s target=%s exit=%s\n' "$source_sha" "$target" "$target_status" | tee -a "$log"; then
+                navigation_status=1
+              fi
+              if [ "$target_status" -ne 0 ]; then navigation_status=1; fi
+            done
+          fi
+          "$CARGO_TARGET_DIR/debug/xtask" gates --tier pr-fast --subject target/receipts/ci-subject.json --receipt
+          full_status=$?
+          if [ "$full_status" -ne 0 ]; then exit "$full_status"; fi
+          exit "$navigation_status"
+          PR_FAST
+          status=$?
+          case "$status" in
+            124)
+              echo "::error::PR-fast hit the 60m runner watchdog before xtask produced a final receipt"
+              ;;
+            137|143)
+              echo "::error::PR-fast was cancelled by the runner or process group (exit $status)"
+              ;;
+          esac
+          exit "$status"
+
+      - name: Capture PR-fast disk pressure
+        if: always()
+        shell: bash
+        run: |
+          # #11943: capture setup and gate failures, including ENOSPC -> ld SIGBUS,
+          # before the runner is discarded. This is advisory evidence only.
+          set +e
+          mkdir -p target/receipts/logs
+          {
+            echo "== $(date -u '+%Y-%m-%dT%H:%M:%SZ') PR-fast disk pressure snapshot =="
+            echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-<unset>}"
+            echo "GITHUB_SHA=${GITHUB_SHA:-<unset>}"
+            echo "GITHUB_RUN_ID=${GITHUB_RUN_ID:-<unset>}"
+            echo "GITHUB_RUN_ATTEMPT=${GITHUB_RUN_ATTEMPT:-<unset>}"
+            df -h . "${CARGO_TARGET_DIR:-target}" || true
+            timeout --signal=TERM --kill-after=5s 30s \
+              bash -c 'du -h --max-depth=1 -- "$1" 2>/dev/null | sort -rh | head -n 20' \
+              _ "${CARGO_TARGET_DIR:-target}" || true
+          } >> target/receipts/logs/pr-fast-disk-pressure.log || true
+
+      # #11943 visible arm (post-run): classify gate-log exhaustion signatures
+      # into an explicit annotation naming the filled path family. Advisory
+      # only — the original gate outcome is preserved; this step never exits
+      # non-zero.
+
+      - name: Classify PR-fast disk exhaustion
+        if: >-
+          always()
+          && steps.pr-smoke-gate-runner.outcome != 'skipped'
+        shell: bash
+        run: |
+          python3 "$PR_SMOKE_DISK_GUARD" classify \
+            --logs-dir target/receipts/logs \
+            --target-dir "${CARGO_TARGET_DIR:-target}"
+
+      # PR Smoke is the lane a contributor reads first and it published no
+      # step summary at all: a red sent the reader straight to the job log.
+      # The receipt already carries each gate's command and first failure;
+      # this renders them. Advisory, and never changes the gate outcome.
+
+      - name: Explain PR-fast failures
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          # target/ is restored from a shared cache (#12085), so anything
+          # already at this path belongs to another run, not this one.
+          rm -f target/receipts/pr-fast-failure-digest.md
+          if [ ! -f target/receipts/receipt.json ]; then
+            echo "no PR-fast receipt; nothing to explain"
+            exit 0
+          fi
+          "$CARGO_TARGET_DIR/debug/xtask" gate-failure-digest \
+            --summary target/receipts/receipt.json \
+            --logs target/receipts/logs \
+            --out target/receipts/pr-fast-failure-digest.md
+          cat target/receipts/pr-fast-failure-digest.md >> "$GITHUB_STEP_SUMMARY"
+
+      # #19067: the PR Smoke receipt is the only durable record of what the
+      # runner actually offered (the free-bytes snapshot in
+      # pr-fast-disk-pressure.log) and of the tier's gate verdicts. At 7 days
+      # that record expires before anyone can review it, which made the guard's
+      # own rule -- update the footprint bound only with a fresh measured
+      # receipt (the committed footprint baseline above) -- unsatisfiable: the bound's
+      # originating run (37195503421) has no surviving artifact and no job
+      # log. Retain at least as long as both the CI Gate shard receipts
+      # ("Upload gate receipt") and derived telemetry ("Upload CI actuals"),
+      # so the related evidence cannot drift apart in lifetime.
+
+      - name: Upload PR-fast receipt
+        if: always() && hashFiles('target/receipts/receipt.json') != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: pr-fast-unblocked-receipt-${{ github.sha }}
+          path: |
+            target/receipts/receipt.json
+            target/receipts/routed-test-build/receipt.json
+            target/receipts/routed-test-build/logs/*.log
+            target/receipts/ci-subject.json
+            target/receipts/logs/*.log
+          if-no-files-found: error
+          retention-days: 30
+
+      # When the tier never produced receipt.json, publish diagnostics under a
+      # name that does not impersonate a completed pr-fast run (#17915).
+
+      - name: Upload PR-fast missing-receipt diagnostics
+        if: always() && hashFiles('target/receipts/receipt.json') == ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: pr-fast-unblocked-missing-receipt-${{ github.sha }}
+          path: |
+            target/receipts/logs/*.log
+            target/receipts/routed-test-build/receipt.json
+            target/receipts/routed-test-build/logs/*.log
+            target/receipts/ci-subject.json
+            target/receipts/pr-fast-failure-digest.md
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Summarize PR-fast gate failures
+        if: always()
+        shell: bash
+        # Renders the gate table into GITHUB_STEP_SUMMARY, mirrors it to stdout
+        # for the job-log tail, and publishes one `::error` annotation per
+        # failing gate so the check-runs API can name the gate without the
+        # artifact download (#15492). The logic lives in a script rather than
+        # inline here because four of its branches -- the `skip` exclusion, the
+        # workflow-command escaping, the `::stop-commands::` fence and the
+        # ten-annotation fold -- are only falsifiable from a test harness:
+        # scripts/ci/test_summarize_pr_fast_gates.py, run by
+        # .github/workflows/ci-gate-self-tests.yml.
+        # Existence guard (#16375): the workflow definition is loaded from
+        # `main` even when the PR checkout predates the script, so an unguarded
+        # `python3 scripts/ci/summarize_pr_fast_gates.py` exits with
+        # `No such file or directory` and turns this advisory step red. Skip
+        # with an explicit annotation instead; the missing summary is not a
+        # gate failure, and re-basing restores the full behaviour without any
+        # other change to this step.
+        run: |
+          if [ -f scripts/ci/summarize_pr_fast_gates.py ]; then
+            python3 scripts/ci/summarize_pr_fast_gates.py
+          else
+            echo "::warning title=pr-fast summary::summarize_pr_fast_gates.py is not present on this checkout; skipping PR-fast gate summary (rebase onto current main to restore it; issue #16375)."
+          fi
+
+      - name: Convert PR-fast receipt to JUnit
+        if: always() && hashFiles('target/receipts/receipt.json') != ''
+        run: |
+          python3 scripts/ci/receipts-to-junit.py \
+            --input target/receipts/receipt.json \
+            --output target/test-results/pr-fast-junit.xml \
+            --suite-name pr-fast
+
+      - name: Upload PR-fast test results to Codecov
+        if: always() && hashFiles('target/receipts/receipt.json') != '' && env.CODECOV_TOKEN != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        with:
+          report_type: test_results
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: target/test-results/pr-fast-junit.xml
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  # ── Source-commit API ledger on the evaluated combined/landed tree (#15965)
+  # The meta shard already runs `source_commit_api_check`, but PR-head
+  # evaluation can stay green while the post-merge tree drifts the
+  # `compatibility_baseline` count (d7d4c5143 / #16011, #17212). This job
+  # reuses that same checker on merge_group (queue combined tree) and push
+  # to main/master (landed tree). It is not a new required GitHub context.
+  source-commit-api-ledger:
+    name: Source-commit API ledger (combined tree)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    if: >-
+      github.event_name == 'merge_group' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
+    steps:
+      - name: Checkout evaluated tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
+          fetch-depth: 1
+
+      - name: Recheck source-commit API ledger counts
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TREE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
+        run: |
+          set +e
+          python3 scripts/ci/check_source_commit_api.py
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "::error title=source_commit_api_check::source-commit API ledger check failed on the ${EVENT_NAME} tree (${TREE_SHA}); see checker output for the failure."
+            exit "$status"
+          fi
+
+  # Build only the runner once, on the same integration SHA as every shard.
+  # Each shard receives an immutable executable, not another job's Cargo
+  # target tree or receipts. Nested Cargo commands remain independent and may
+  # compile xtask again; this removes the eight unconditional warm-up builds.
+  ci-xtask:
+    name: Build shared CI xtask
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [draft-pr-check, conflict-markers, preflight-latest-check, rust-formatting]
+    # PR formatting proves head H; this producer proves the integration tree
+    # G. Only queue, push and dispatch share the formatter's exact subject.
+    # The explicit status function avoids default needs-success suppressing
+    # the PR integration build when that separate H formatter fails.
+    if: >-
+      !cancelled() &&
+      needs.draft-pr-check.result == 'success' &&
+      needs.preflight-latest-check.result == 'success' &&
+      needs.draft-pr-check.outputs.run_ci == 'true' &&
+      needs.preflight-latest-check.outputs.is_latest == 'true' &&
+      needs.conflict-markers.result == 'success' &&
+      (github.event_name == 'pull_request' || needs.rust-formatting.result == 'success')
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    permissions:
+      contents: read
+    outputs:
+      dap_selected: ${{ steps.dap_scope.outputs.selected }}
+      dap_subject: ${{ steps.dap_scope.outputs.subject }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify shared xtask handoff
+        run: python3 -m unittest scripts/ci/test_xtask_artifact.py
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          cache-on-failure: true
+          cache-all-crates: true
+          shared-key: ci-gate-${{ hashFiles('Cargo.lock') }}
+          # Shards own this cache family. A producer saving first would seed
+          # a smaller target tree and prevent their richer entries from saving.
+          save-if: false
+
+      - name: Warm xtask
+        run: cargo build -p xtask --bin xtask --locked
+
+      - name: Verify shared xtask execution
+        run: python3 scripts/ci/verify_shared_xtask_execution.py --xtask target/debug/xtask
+
+      - name: Verify native DAP execution controls
+        run: python3 -B -m unittest discover -s scripts/ci -p test_merge_group_dap_runtime.py
+
+      - name: Select native group DAP integration runtime
+        id: dap_scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof=$(mktemp -d "$RUNNER_TEMP/group-dap.XXXXXXXX")
+          trap 'rm -rf "$proof"' EXIT
+          for file in required_merge_group_suites merge_group_dap_runtime; do
+            git cat-file blob "$GITHUB_SHA:scripts/ci/$file.py" > "$proof/$file.py"
+          done
+          python3 -IB "$proof/merge_group_dap_runtime.py" --select
+
+      - name: Bind shared xtask
+        run: python3 scripts/ci/xtask_artifact.py pack --artifact-dir "$RUNNER_TEMP/ci-xtask-artifact"
+
+      - name: Upload shared xtask
+        id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: ci-xtask-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-xtask-artifact/
+          if-no-files-found: error
+          retention-days: 7
+
+  # ── Merge Gate shards: bounded validation lanes for every PR/push ────
+  merge-gate-shards:
+    name: CI Gate shard (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    # Outer runaway guard only — per-lane enforcement is gate-level
+    # timeout_seconds in .ci/gate-policy.yaml, which this does not relax.
+    # Raised 20 -> 30 with #5425. Measured job wall time on run 30622858284:
+    # lsp 18.6 min, meta 16.4 min. At 20 the busiest shards had 1.4 and 3.6 min
+    # of headroom, so a ~10% slower runner would kill the job outright — the
+    # same merge-blocking symptom the gate split fixes, one level up.
+    # Raised 30 -> 40 with #10023's watchdog-retry support: a retried
+    # unit_lsp_full consumes 2x its 420s budget (+7 min), which at lsp's
+    # measured wall time left under 2.5 min of slow-runner headroom.
+    #
+    # The inner `timeout ... 1800s` watchdog below was raised 1200 -> 1800 with
+    # #11933. It is a runaway bound sized against measured wall time, not the
+    # sum of child budgets (that sum is 35 min for lsp even without retries).
+    # The 1200s value predated the 30 -> 40 raise above and never absorbed the
+    # retried-unit_lsp_full case it was made for: lsp measured 18.6 min, +7 min
+    # for that retry is 25.6 min, already past 20. #11933 adds two more gates to
+    # the same shard, so the ordinary path moves to ~20.6 min and the 20m
+    # watchdog would kill a required shard whose gates are all healthy. 1800s
+    # covers 25.6 min with headroom and stays inside the 40 min outer guard,
+    # which remains the true runaway bound.
+    timeout-minutes: 40
+    # No functional dependency on pr-smoke output; run in parallel after preflight
+    # + conflict guard to reduce end-to-end merge-gate wall time.
+    needs: [draft-pr-check, conflict-markers, preflight-latest-check, ci-xtask]
+    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `fmt` retired from this hosted shard after protected rustfmt
+          # parity via required Rust Small (#9959). Rollback: restore `fmt`
+          # as the first meta gate and the matching
+          # `.ci/gate-shard-execution.json` row if the dedicated/required
+          # formatter path is reverted. Local pr-fast `fmt` remains.
+          # `compile_all_targets` retired from this hosted shard after
+          # #15638: the shard copy duplicated the required
+          # `Compile All Targets (bit-rot guard)` / `check-all-targets` job on
+          # the same tree and deterministically exceeded the shared shard
+          # budget (exit 124, ~19 min cold workspace compile) while the
+          # dedicated owner passed on the identical commit. The standalone
+          # job owns the bit-rot property; local pr-fast and advisory
+          # pr-smoke keep the gate for shift-left. Rollback: restore
+          # `compile_all_targets` to this gate list, the matching
+          # `.ci/gate-shard-execution.json` row, the
+          # `workflow_integration.job_mapping` list in `.ci/gate-policy.yaml`,
+          # and re-flip `ci_workflow_includes_compile_all_targets_in_matrix`
+          # if the dedicated job is ever reverted.
+          - name: meta
+            gates: ignored_tests_check_refs check_conflict_markers release_history readme_heading_check publish_closure publish_manifest_check layer_check published_crate_count_pr_fast serial_test_ratchet regex_static_ratchet release_history_check release_history_domain6_rerender source_commit_api_check perl_token_leaf_contract public_api_baseline_canonical clippy_full
+          - name: foundation
+            gates: unit_foundation_full
+          - name: parser_stack
+            gates: unit_parser_stack_full parser_integration parser_behavior_proof
+          - name: analysis
+            gates: unit_analysis_full
+          - name: lsp
+            gates: unit_lsp_core_full unit_lsp_full lsp_smoke pending_parse_freshness pull_diagnostics_freshness
+          - name: support
+            gates: unit_dap_support_full
+          - name: corpus
+            gates: common_corpus_clean
+          - name: policy
+            # The cheapest control remains first for fast diagnosis, but the
+            # shard runner now records every independent member before it
+            # returns the aggregate failure verdict.
+            gates: docs_agents_contract_workflows unsafe_prod_check msrv_authority_sync compiler_concept_ledger compiler_proof_policy compiler_concept_proof compiler_performance_receipt_contract kubernetes_dap_profiles postfix_capability_closure release_trust_invariants docs_build adr_link_check non_rust_inventory_check completion_candidate_ledger must_context_check lint_policy v2_bundle_sync nested_lock_check doctest_contract_proof doctest_enforcement version_sync agent_ledgers_validate code_action_generation_ledger
+    permissions:
+      contents: read
+    # Run on every PR push and on push to main/master
+    # Earlier gating > label-gated gating (see #4675)
+    # Frequent commits will queue; preflight skips superseded SHAs.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # Match the PR merge workflow's gate list to its commands and policy (#14946).
+          ref: ${{ github.sha }}
+          # Release-history verification compares every fetched release tag.
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Bind shard integration source
+        id: inventory-source
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse 'HEAD^{commit}')"
+          test "$source_sha" = "$EXPECTED_SOURCE_SHA"
+          echo "sha=$source_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Reject unsupported PR attributions in reference docs
+        if: matrix.name == 'meta'
+        run: |
+          if git grep -n -E 'PR #153|pull/153|PR #753|pull/753' -- docs/reference ':(exclude)docs/reference/archive/**'; then
+            echo "Reference documentation contains an unsupported numbered PR attribution."
+            echo "Use a source-backed implementation reference, or remove the PR attribution when the source is historical."
+            exit 1
+          fi
+
+      - name: Fetch release tags from canonical repo
+        run: |
+          # Release tags live on EffortlessMetrics/perl-lsp; swarm origin has none.
+          git fetch --force --tags https://github.com/EffortlessMetrics/perl-lsp.git '+refs/tags/v*:refs/tags/v*'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+
+      - name: Install just
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8  # v2.87.28
+        with:
+          tool: just
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          cache-on-failure: true
+          cache-all-crates: true
+          shared-key: ci-gate-${{ hashFiles('Cargo.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      # Same reasoning as the PR-fast clearance above: the `Explain gate
+      # failures` step runs under `always()`, while the sweep that clears these
+      # surfaces lives inside the shard-running step much further down. A
+      # failure during setup therefore skips that sweep and still reaches the
+      # digest, which would render cache-restored shard summaries and logs from
+      # an unrelated SHA. The in-step sweep stays as the authority for the
+      # uploaded artifact; this one exists so the digest cannot read a stale
+      # input when the run never got that far.
+      - name: Clear cache-restored shard receipt surfaces (#12085)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf target/receipts/shards target/receipts/shard-summaries \
+            target/receipts/logs target/receipts/gate-failure-digest.md \
+            || { echo "::error::cannot clear cache-restored shard receipt surfaces (#12085); refusing to run over possibly stale logs"; exit 1; }
+
+      - name: Clear restored inventory evidence
+        id: inventory-clean
+        if: matrix.name == 'policy'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f target/policy/non-rust-inventory.md \
+            target/policy/non-rust-inventory.json \
+            target/policy/non-rust-inventory-subject.json
+
+      # An empty artifact-ids input means download-all in the action. Refuse
+      # missing producer output before the action can broaden its selection.
+      - name: Validate shared xtask artifact ID
+        shell: bash
+        env:
+          XTASK_ARTIFACT_ID: ${{ needs.ci-xtask.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$XTASK_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::shared xtask producer did not return one exact artifact ID"
+            exit 1
+          fi
+
+      - name: Download shared xtask
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          artifact-ids: ${{ needs.ci-xtask.outputs.artifact_id }}
+          path: ${{ runner.temp }}/ci-xtask-download
+          merge-multiple: true
+
+      # Installation binds this run, integration SHA, workspace and toolchain.
+      # A failed-shard rerun may use its successful earlier producer's exact
+      # artifact ID; a future attempt or another run is never accepted.
+      - name: Warm xtask
+        run: python3 scripts/ci/xtask_artifact.py install --artifact-dir "$RUNNER_TEMP/ci-xtask-download" --destination "$RUNNER_TEMP/ci-xtask-verified"
+
+      - name: Verify candidate meta self-tests
+        if: matrix.name == 'meta'
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          checkout_root="$(realpath -e -- .)"
+          meta_self_tests=(
+            scripts/ci/test_run_gate_shard.py
+            scripts/ci/test_scope_cache_key.py
+            scripts/ci/test_candidate_meta_self_tests.py
+            scripts/ci/test_local_publication_containment.py
+          )
+          for self_test in "${meta_self_tests[@]}"; do
+            if [[ ! -e "$self_test" && ! -L "$self_test" ]]; then
+              if [[ ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "::error title=Unclassifiable missing candidate meta self-test::$self_test is absent without an immutable PR base SHA"
+                exit 1
+              fi
+              if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+                echo "::error title=Unclassifiable missing candidate meta self-test::PR base $PR_BASE_SHA is unavailable; refusing to classify $self_test as stale"
+                exit 1
+              fi
+              mapfile -t historical_base_shas < <(git merge-base --all HEAD "$PR_BASE_SHA")
+              if [[ "${#historical_base_shas[@]}" -ne 1 ]]; then
+                echo "::error title=Unclassifiable missing candidate meta self-test::Historical merge-base decision is ambiguous or unavailable for HEAD and PR base $PR_BASE_SHA"
+                exit 1
+              fi
+              historical_base_sha="${historical_base_shas[0]}"
+              if git cat-file -e "${historical_base_sha}:${self_test}" 2>/dev/null; then
+                echo "::error title=Candidate meta self-test removed::$self_test exists in historical PR base $historical_base_sha but is absent from the candidate"
+                exit 1
+              fi
+              disposition="STALE_HEAD_SCOPED_NOOP: candidate path $self_test is absent"
+              echo "::notice title=Authorized stale-head meta self-test no-op::$disposition"
+              if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+                printf -- '- `%s`: `STALE_HEAD_SCOPED_NOOP` (candidate path absent)\n' "$self_test" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              continue
+            fi
+            if [[ ! -f "$self_test" || -L "$self_test" ]]; then
+              echo "::error title=Invalid candidate meta self-test::$self_test is present but is not a regular non-symlink file"
+              exit 1
+            fi
+            resolved_self_test="$(realpath -e -- "$self_test")" || {
+              echo "::error title=Unresolvable candidate meta self-test::$self_test cannot be resolved safely"
+              exit 1
+            }
+            case "$resolved_self_test" in
+              "$checkout_root"/*) ;;
+              *)
+                echo "::error title=Candidate meta self-test escapes checkout::$self_test resolves outside the checkout"
+                exit 1
+                ;;
+            esac
+            python3 -m unittest "$self_test"
+          done
+
+      - name: Verify candidate proof presence classification
+        if: matrix.name == 'meta'
+        run: python3 -m unittest scripts/ci/test_candidate_proof_presence.py
+
+      - name: Install pinned release schema dependencies
+        if: matrix.name == 'meta'
+        run: python3 -m pip install -r scripts/requirements-release.txt
+
+      - name: Run merge-gate shard with receipts
+        shell: bash
+        env:
+          SHARD_NAME: ${{ matrix.name }}
+          SHARD_GATES: ${{ matrix.gates }}
+        run: |
+          set +e
+          (
+            while true; do
+              sleep 30
+              printf 'ci-gate shard %s still running at %s\n' "$SHARD_NAME" "$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            done
+          ) &
+          heartbeat_pid=$!
+          trap 'kill "$heartbeat_pid" 2>/dev/null || true' EXIT
+          subject_sha="$(git rev-parse 'HEAD^{commit}')"
+          # rust-cache restores the whole target/ tree, including receipts
+          # written by earlier runs of unrelated SHAs (#12085). Every surface
+          # uploaded below is cleared so the artifact can only contain outputs
+          # produced while proving this subject; run_gate_shard.py sweeps its
+          # own receipt dir again, and verify-gate-receipt-freshness
+          # independently re-checks every binding before anything is uploaded.
+          # The step runs under `set +e`, so a failed clearance must abort
+          # here: logs/*.log and artifacts/* carry no SHA binding for the
+          # verifier to reject, and the following mkdir would otherwise
+          # overwrite the failure status.
+          rm -rf target/receipts/shards target/receipts/shard-summaries \
+            target/receipts/logs target/receipts/artifacts \
+            target/receipts/gate-failure-digest.md \
+            target/policy/non-rust-inventory.md \
+            target/policy/non-rust-inventory.json \
+            || { echo "::error::cannot clear cache-restored target/receipts surfaces (#12085); refusing to run the shard over possibly stale logs/artifacts"; exit 1; }
+          mkdir -p target/receipts/shards target/receipts/shard-summaries
+          timeout --signal=TERM --kill-after=30s 1800s \
+            python3 scripts/ci/run_gate_shard.py \
+              --xtask "$CI_XTASK" \
+              --gate-policy .ci/gate-policy.yaml \
+              --receipt-dir target/receipts/shards \
+              --summary "target/receipts/shard-summaries/${SHARD_NAME}.json" \
+              --subject-sha "$subject_sha" \
+              --clean-restored-receipts \
+              $SHARD_GATES
+          status=$?
+          case "$status" in
+            124)
+              echo "::error::Shard hit the 30m inner watchdog; completed receipts and the partial shard summary remain available"
+              ;;
+            137|143)
+              echo "::error::Shard was cancelled by the runner or process group (exit $status)"
+              ;;
+          esac
+          exit "$status"
+
+      - name: Verify parser integration receipt subject
+        if: always() && matrix.name == 'parser_stack'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts/ci")
+          import run_parser_integration
+
+          run_parser_integration.validate_receipt_subject(
+              Path.cwd(),
+              Path("target/receipts/parser-integration.json"),
+              Path(".ci/parser-integration-targets.json"),
+              Path(".ci/parser-integration-targets.lock.json"),
+          )
+
+      - name: Verify gate receipt freshness
+        id: verify-receipt-freshness
+        if: always()
+        shell: bash
+        run: |
+          python3 scripts/ci/verify_gate_receipt_freshness.py \
+            --subject-sha "$(git rev-parse 'HEAD^{commit}')" \
+            --receipt-dir target/receipts/shards \
+            --summary-dir target/receipts/shard-summaries
+
+      - name: Upload gate receipt
+        if: always() && steps.verify-receipt-freshness.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: gate-receipt-${{ matrix.name }}-${{ github.sha }}
+          path: |
+            target/receipts/shards/*.json
+            target/receipts/shard-summaries/*.json
+            target/receipts/logs/*.log
+            target/receipts/artifacts/*
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Bind produced inventory evidence
+        id: inventory-evidence
+        if: always() && matrix.name == 'policy' && steps.inventory-source.outcome == 'success' && steps.inventory-clean.outcome == 'success'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.inventory-source.outputs.sha }}
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          source = subprocess.check_output(["git", "rev-parse", "HEAD^{commit}"], text=True).strip()
+          if source != os.environ["SOURCE_SHA"]:
+              raise SystemExit("inventory source changed during the shard")
+          paths = [Path("target/policy/non-rust-inventory." + ext) for ext in ("md", "json")]
+          if not any(path.exists() for path in paths):
+              raise SystemExit(0)  # The producer never emitted evidence.
+          files = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+          receipt = {"schema_version": 1, "source_sha": source, "sha256": files}
+          Path("target/policy/non-rust-inventory-subject.json").write_text(json.dumps(receipt) + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("ready=true\n")
+          PYTHON
+
+      - name: Upload non-Rust inventory evidence
+        if: always() && matrix.name == 'policy' && steps.inventory-evidence.outputs.ready == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: non-rust-inventory-${{ steps.inventory-source.outputs.sha }}
+          path: |
+            target/policy/non-rust-inventory.md
+            target/policy/non-rust-inventory.json
+            target/policy/non-rust-inventory-subject.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload parser integration receipt
+        if: always() && matrix.name == 'parser_stack'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: parser-integration-receipt-${{ github.sha }}
+          path: target/receipts/parser-integration.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Convert gate shard receipts to JUnit
+        if: always() && steps.verify-receipt-freshness.outcome == 'success'
+        env:
+          SHARD_NAME: ${{ matrix.name }}
+        run: |
+          python3 scripts/ci/receipts-to-junit.py \
+            --input target/receipts/shards \
+            --output "target/test-results/gate-shard-${SHARD_NAME}-junit.xml" \
+            --suite-name "gate-${SHARD_NAME}"
+
+      - name: Emit CI actuals (LEM telemetry)
+        # Reads gate receipts produced above and writes target/ci/ci-actuals.json
+        # for the calibration pipeline. See docs/ci/ci-actuals.md and
+        # docs/ci/learned-estimates.md. Tolerant of missing data.
+        if: always() && steps.verify-receipt-freshness.outcome == 'success'
+        continue-on-error: true
+        env:
+          SHARD_NAME: ${{ matrix.name }}
+        run: |
+          mkdir -p target/ci
+          python3 scripts/ci/emit_ci_actuals.py \
+            --receipts-dir target/receipts/shards \
+            --lane-id merge_gate_shards \
+            --workflow "$GITHUB_WORKFLOW" \
+            --sha "$GITHUB_SHA" \
+            --pr "0" \
+            --json-out "target/ci/ci-actuals-${SHARD_NAME}.json" || true
+
+      - name: Upload CI actuals
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: ci-actuals-${{ matrix.name }}-${{ github.sha }}
+          path: target/ci/ci-actuals-${{ matrix.name }}.json
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload gate shard test results to Codecov
+        if: always() && env.CODECOV_TOKEN != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        with:
+          report_type: test_results
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: target/test-results/gate-shard-${{ matrix.name }}-junit.xml
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Dump gate failures on error
+        if: failure()
+        run: |
+          echo "=== gate receipts (tail) ==="
+          find target/receipts/shards -name '*.json' -maxdepth 1 -print -exec tail -120 {} \; || true
+          echo "=== shard summary ==="
+          find target/receipts/shard-summaries -name '*.json' -maxdepth 1 -print -exec cat {} \; || true
+          echo "=== failed gates ==="
+          python3 - <<'PY' || true
+          import json, pathlib
+          for p in pathlib.Path("target/receipts/shards").glob("*.json"):
+              data = json.loads(p.read_text())
+              for g in data.get("gates", []):
+                  if str(g.get("status", "")).lower() not in ("passed", "pass", "skipped", "skip"):
+                      print(f"- {p.name}: {g.get('gate_name', g.get('name', '<unnamed>'))}: {g.get('status', '')} (exit {g.get('exit_code', '?')})")
+          PY
+
+      - name: Gate summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          shard_name = os.environ.get("SHARD_NAME", "")
+          shard_summary = Path("target/receipts/shard-summaries") / f"{shard_name}.json"
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+
+          if not summary_path:
+              raise SystemExit(0)
+
+          lines = [f"### CI Gate shard: {shard_name}", ""]
+          if not shard_summary.is_file():
+              lines.append("Shard summary not found.")
+              Path(summary_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+              raise SystemExit(0)
+
+          payload = json.loads(shard_summary.read_text(encoding="utf-8"))
+          lines.append("| Gate | Result | Receipt status | Exit | Duration (s) |")
+          lines.append("| --- | --- | --- | --- | --- |")
+          for gate in payload.get("gates", []):
+              dur_ms = gate.get("duration_ms")
+              dur_s = f"{dur_ms / 1000:.1f}" if isinstance(dur_ms, int) else ""
+              lines.append(
+                  f"| {gate.get('gate_name', '')} | {gate.get('result', '')} | "
+                  f"{gate.get('receipt_status') or ''} | {gate.get('exit_code') if gate.get('exit_code') is not None else ''} | {dur_s} |"
+              )
+          non_success = payload.get("summary", {}).get("non_success_gates", [])
+          if non_success:
+              # #15638: render each non-success gate with its shard result
+              # class so "the clock ran out" (timeout) is distinguishable from
+              # "the gate failed" (failure/instrument_failure) without a log
+              # dive. The bare name list in summary.non_success_gates stays
+              # machine-readable.
+              results = {
+                  gate.get("gate_name"): str(gate.get("result", ""))
+                  for gate in payload.get("gates", [])
+              }
+              rendered = ", ".join(
+                  f"{name} ({results[name]})" if results.get(name) else name
+                  for name in non_success
+              )
+              lines.extend(["", f"Non-success gates: {rendered}"])
+
+          Path(summary_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+        env:
+          SHARD_NAME: ${{ matrix.name }}
+
+      # The table above names which gate went red and nothing about why, so
+      # reading a failure costs a job-log dive — and the job log is not
+      # reliably reachable (the full-log archive redirects to blob storage,
+      # and the per-job logs API returns a bounded tail a noisy later step can
+      # exhaust). Render the failing test, its panic location and the repro
+      # command here instead, the way ux-regression-gate.yml already does.
+      # Advisory: appends to the summary and never changes a verdict.
+      - name: Explain gate failures
+        if: always()
+        continue-on-error: true
+        shell: bash
+        env:
+          SHARD_NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          summary="target/receipts/shard-summaries/${SHARD_NAME}.json"
+          if [ ! -f "$summary" ]; then
+            echo "no shard summary at $summary; nothing to explain"
+            exit 0
+          fi
+          "$CI_XTASK" gate-failure-digest \
+            --summary "$summary" \
+            --logs target/receipts/logs \
+            --out target/receipts/gate-failure-digest.md
+          cat target/receipts/gate-failure-digest.md >> "$GITHUB_STEP_SUMMARY"
+
+  # ── CI Gate aggregate: roll up the deterministic shard + guard lanes ──
+  # This established context is hardened under #12911 but remains advisory.
+  # Candidate-controlled pull-request workflow results are not trusted required
+  # authority, so do not register this context in ruleset 16664791. The trusted
+  # organization-ruleset workflow is a separate follow-up. Keep the exact
+  # historical name for continuity with existing advisory consumers.
+  # `.ci/policies/required-checks.toml` records this advisory truth.
+  # Both PR-fast jobs remain outside `needs`; their advisory runtime/lint
+  # evidence remains separate from this aggregate's shard and guard verdicts.
+  dap-integration-runtime:
+    name: Routed perl-dap integration tests
+    needs: ci-xtask
+    if: needs.ci-xtask.outputs.dap_selected == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    outputs:
+      subject: ${{ steps.runtime.outputs.subject }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.merge_group.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.100.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          shared-key: ci-gate-${{ hashFiles('Cargo.lock') }}
+          save-if: false
+      - name: Execute the selected package integration harnesses
+        id: runtime
+        env:
+          DAP_SELECTION_SUBJECT: ${{ needs.ci-xtask.outputs.dap_subject }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof=$(mktemp -d "$RUNNER_TEMP/group-dap.XXXXXXXX")
+          trap 'rm -rf "$proof"' EXIT
+          for file in required_merge_group_suites merge_group_dap_runtime; do
+            git cat-file blob "$GITHUB_SHA:scripts/ci/$file.py" > "$proof/$file.py"
+          done
+          python3 -IB "$proof/merge_group_dap_runtime.py" --execute
+
+  rust-small-proof:
+    name: Rust Small proof
+    needs: draft-pr-check
+    if: needs.draft-pr-check.outputs.run_ci == 'true'
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/em-ci-routed-rust.yml
+
+  rust-small-result:
+    name: Perl LSP Rust Small Result
+    needs: rust-small-proof
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    permissions: {}
+    outputs:
+      subject: ${{ steps.verify.outputs.subject }}
+    steps:
+      - name: Verify native Rust Small result
+        id: verify
+        shell: bash
+        env:
+          RUST_CALL: ${{ toJSON(needs.rust-small-proof) }}
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -euo pipefail
+          jq -e --arg subject "$SUBJECT" '
+            .result == "success" and .outputs.terminal == "success" and
+            ($subject | test("^[0-9a-f]{40}:[0-9a-f]{40}:[1-9][0-9]*:[1-9][0-9]*$")) and
+            .outputs.subject == $subject
+          ' <<< "$RUST_CALL" >/dev/null
+          printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"
+
+  merge-gate:
+    name: CI Gate (Advisory Aggregate)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    # Read-only, and narrower than it looks: `pull-requests` only to read the
+    # live head of the pull request this job is already running for, `actions`
+    # only to look up the replacement run on that head.
+    #
+    # `actions: read` is belt and braces. Run 35508361581 resolved both heads
+    # under `contents`/`pull-requests` alone, with no `Unresolved` notice, so
+    # `GET /actions/runs/{id}` needs no explicit scope. The *listing* endpoint
+    # this now also calls was not covered by that measurement, and a silently
+    # 403'd lookup would leave the feature inert rather than wrong — which is
+    # the failure mode this pull request already shipped once. Declaring the
+    # scope costs nothing and removes the guess.
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    needs:
+      - draft-pr-check
+      - preflight-latest-check
+      - conflict-markers
+      - check-all-targets
+      - ux-tests
+      - merge-gate-shards
+      - rust-formatting
+      - validate-title
+      - rust-small-result
+      - public-api-pr
+      - ux-regression-gate
+      - corpus-windows-reparse-proof
+      - vim-hermetic-host
+      - vscode-managed-binary-smoke
+      - vscode-current-source-linux-smoke
+      - vscode-installed-first-hour-windows
+      - dap-editor-transport
+      - dap-scorecard
+      - cpan-corpus-bounded
+      - cargo-audit
+      - cargo-deny
+      - publish-dry-run
+      - ci-gate-self-tests
+      - zed-integration-candidate
+      - emacs-train-context-contract
+      - emacs-train-packet-contract
+      - vscode-prebuilt-payload-adapter
+    # A required dependent job must always start: a skipped job is treated as
+    # successful by GitHub protection. The classifier emits explicit scoped
+    # no-ops for draft/superseded routes and fails closed otherwise.
+    if: always()
+    outputs:
+      subject: ${{ steps.group_result.outcome == 'success' && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      # Ready admission needs a terminal read of this run and the current PR.
+      # On a cancelled older run, the same reads identify a replacement when
+      # one exists; the replacement only explains the failure.
+      # This job used to gate that on `cancelled()`, and a live run falsified
+      # it. Run 35507473500 was concurrency-cancelled by a push, every
+      # dependency came back `cancelled`, this job still ran under
+      # `if: always()` — and its `if: cancelled()` steps were *skipped*.
+      # `cancelled()` is false here: the run was cancelled, this job was not.
+      # The marker those steps exported could therefore never be set in the one
+      # case #16087 is about, so anything resting on it was inert.
+      #
+      # Positive evidence replaces it, and needs no cancellation fact at all.
+      # Two facts together: the pull request's live head is no longer the head
+      # this run tested, *and* a run of this workflow exists for that live
+      # head. The first alone was the previous attempt, and review rejected it
+      # correctly — a moved head shows the candidate changed, not that
+      # anything exists to prove the new one, which is what #16087's accepted
+      # design asks for. The classifier still requires every blocker to be a
+      # cancelled lane, so a genuine failure alongside a cancellation is still
+      # a failure.
+      #
+      # The pull request is resolved by its number, not by branch name:
+      # `github.head_ref` is fork-controlled, which is how a branch called
+      # "main" once made every fork PR look superseded (#5981). Both SHAs come
+      # from the API rather than the event payload, because this job must not
+      # read candidate-controlled pull-request head data (#12911) — the run
+      # object's `head_sha` is the head this run actually tested.
+      #
+      # Fail closed: an unresolved head stays empty and leaves the gate red,
+      # which is the behaviour before this step existed.
+      - name: Resolve the tested head, the live head, and the replacement run
+        if: always() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          # `github.token` rather than `secrets.GITHUB_TOKEN`: the same
+          # installation token, reached without a secret reference in a
+          # PR-triggered workflow, which `workflow_security_ratchet.py` flags
+          # as `pr_secret_reference`. The job's own `permissions:` block is
+          # what bounds the authority, and it is read-only.
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          # One read supplies both this run's tested head and its workflow id.
+          # The workflow id keeps the replacement lookup below to *this*
+          # workflow, so a run of some other workflow on the newer head cannot
+          # be mistaken for the replacement.
+          run_json="$(gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}" 2>/dev/null)" || run_json=""
+          tested="$(printf '%s' "$run_json" | jq -r '.head_sha // empty' 2>/dev/null || true)"
+          workflow_id="$(printf '%s' "$run_json" | jq -r '.workflow_id // empty' 2>/dev/null || true)"
+          created="$(printf '%s' "$run_json" | jq -r '.created_at // empty' 2>/dev/null || true)"
+          current="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" 2>/dev/null)" || current=""
+          latest="$(jq -r '.head.sha // empty' <<<"$current")"
+          # Only a completed admission on the current open, ready H/B can use this
+          # evidence. A moved head still feeds the existing cancellation explanation.
+          ready_head=""
+          if jq -e --arg id "$RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" '
+              .event == "pull_request" and (.id | tostring) == $id and
+              (.run_attempt | tostring) == $attempt' <<<"$run_json" >/dev/null &&
+             jq -e --slurpfile events "$GITHUB_EVENT_PATH" '
+              $events[0] as $e | .number == $e.number and .state == "open" and
+              .draft == false and $e.pull_request.draft == false and
+              .head.sha == $e.pull_request.head.sha and .base.sha == $e.pull_request.base.sha and
+              .base.ref == $e.pull_request.base.ref' <<<"$current" >/dev/null &&
+             [[ "$latest" =~ ^[0-9a-f]{40}$ && "$tested" == "$latest" ]]; then
+            ready_head="$latest"
+          fi
+          echo "READY_HEAD_SHA=$ready_head" >> "$GITHUB_ENV"
+
+          # The replacement run's identity, not merely the fact that the head
+          # moved. A moved head shows the candidate changed; it does not show
+          # that anything is proving the new one. #16087 requires a
+          # demonstrable newer run, so it is looked up and its id bound.
+          # Queried only once the head has actually moved, so this run can
+          # never find itself.
+          #
+          # The endpoint constrains workflow and head SHA. Event, pull-request
+          # association and chronology it does not, and a review finding on
+          # #16186 named all three: without them "the evidence claim remains
+          # too strong". `scripts/ci/replacement_run_filter.jq` applies them,
+          # and `test_evaluate_ci_gate.py` runs that same file against
+          # response fixtures, so the two cannot drift.
+          replacement=""
+          if [[ "${latest}" =~ ^[0-9a-f]{40}$ ]] \
+            && [[ "${tested}" =~ ^[0-9a-f]{40}$ ]] \
+            && [[ "${latest}" != "${tested}" ]] \
+            && [[ "${workflow_id}" =~ ^[0-9]+$ ]] \
+            && [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]] \
+            && [[ "${created}" =~ ^[0-9T:Z-]+$ ]]; then
+            # Arguments are passed as jq arguments, never interpolated into the
+            # program text, so neither value can alter what the filter does.
+            replacement="$(gh api \
+              "repos/${REPOSITORY}/actions/workflows/${workflow_id}/runs?head_sha=${latest}&event=pull_request&per_page=30" \
+              2>/dev/null \
+              | jq -r --argjson pr "${PR_NUMBER}" --arg since "${created}" \
+                  -f scripts/ci/replacement_run_filter.jq 2>/dev/null || true)"
+          fi
+
+          # Only well-formed values are exported. `gh` writes nothing to stdout
+          # on failure, but a partial or unexpected value would still compare
+          # unequal to the other side and read as a supersession that did not
+          # happen, so every shape is checked rather than assumed. An
+          # unexported variable leaves the gate red, which is the safe
+          # direction for all three.
+          for pair in "RUN_HEAD_SHA=${tested}" "LATEST_HEAD_SHA=${latest}"; do
+            if [[ "${pair#*=}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "$pair" >> "$GITHUB_ENV"
+            else
+              echo "::notice::Unresolved ${pair%%=*}; the gate stays red."
+            fi
+          done
+          if [[ "${replacement}" =~ ^[0-9]+$ ]]; then
+            echo "REPLACEMENT_RUN_ID=${replacement}" >> "$GITHUB_ENV"
+          else
+            echo "::notice::No replacement run identified for the live head."
+          fi
+
+      - name: Verify selected editor workflow results on the checked-out group
+        id: editor_results
+        if: always()
+        env:
+          EDITOR_NEEDS: ${{ toJSON(needs) }}
+        run: python3 -B -m scripts.ci.editor_group_scope --verify
+
+      - name: Gate summary
+        id: group_result
+        if: always()
+        shell: bash
+        env:
+          NEEDS_JSON: ${{ steps.editor_results.outputs.remaining_needs }}
+          SELF_TEST_SELECTOR: ${{ toJSON(needs.public-api-pr) }}
+          SECURITY_SELECTOR: ${{ toJSON(needs.public-api-pr) }}
+          PACKAGE_SELECTOR: ${{ toJSON(needs.public-api-pr) }}
+          CPAN_SELECTOR: ${{ toJSON(needs.public-api-pr) }}
+          TITLE_SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+          EVENT_NAME: ${{ github.event_name }}
+          PULL_REQUEST_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          set -euo pipefail
+          if jq -e '.["validate-title"].result == "success"' <<< "$NEEDS_JSON" >/dev/null; then
+            if ! jq -e --arg expected "$TITLE_SUBJECT" '
+              ($expected | test("^[0-9a-f]{40}:[0-9a-f]{40}:[1-9][0-9]*:[1-9][0-9]*$")) and
+              .["validate-title"].outputs.subject == $expected
+            ' <<< "$NEEDS_JSON" >/dev/null; then
+              echo "::error::validate-title=missing or stale group attempt"
+              exit 1
+            fi
+          fi
+          if ! jq -e --arg expected "$TITLE_SUBJECT" '
+            .["rust-small-result"].result == "success" and
+            ($expected | test("^[0-9a-f]{40}:[0-9a-f]{40}:[1-9][0-9]*:[1-9][0-9]*$")) and
+            .["rust-small-result"].outputs.subject == $expected
+          ' <<< "$NEEDS_JSON" >/dev/null; then
+            echo "::error::Rust Small result missing, failed or from another group attempt"
+            exit 1
+          fi
+          NEEDS_JSON="$(python3 -B -m scripts.ci.cpan_bounded_group --verify)"
+          export NEEDS_JSON
+          NEEDS_JSON="$(python3 -B -m scripts.ci.cargo_security_group --verify)"
+          export NEEDS_JSON
+          NEEDS_JSON="$(python3 -B -m scripts.ci.package_group_scope --verify)"
+          export NEEDS_JSON
+          NEEDS_JSON="$(python3 -B -m scripts.ci.self_test_group_scope --verify)"
+          export NEEDS_JSON
+          python3 scripts/ci/evaluate_ci_gate.py
+      - name: Download native meta shard evidence
+        if: github.event_name == 'merge_group'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: gate-receipt-meta-${{ github.sha }}
+          path: ${{ runner.temp }}/perl-token-meta
+
+      - name: Verify native perl-token runtime coverage
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::Missing or incomplete perl_token_leaf_contract proof for $GROUP_HEAD (run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT)"' ERR
+          cd "$RUNNER_TEMP/perl-token-meta"
+          test "$GROUP_HEAD" = "$GITHUB_SHA"
+          receipt=shards/perl_token_leaf_contract.json
+          passed=$(jq -ers --arg sha "$GROUP_HEAD" --arg run "$GITHUB_RUN_ID" \
+            --argjson attempt "$GITHUB_RUN_ATTEMPT" '
+            select(length == 1) | .[0] |
+            select(.schema_version == "gates.v1" and .metadata.git_sha == $sha and
+              .metadata.environment.ci_provider == "github-actions" and
+              .metadata.environment.ci_run_id == $run and .metadata.environment.ci_run_attempt == $attempt and
+              .summary.overall_status == "pass" and .summary.total_gates == 1 and .summary.passed == 1 and
+              .summary.failed == 0 and .summary.skipped == 0 and (.summary.timeout // 0) == 0 and (.summary.error // 0) == 0 and
+              (.gates | length) == 1) | .gates[0] |
+            select(.gate_name == "perl_token_leaf_contract" and .tier == "pr_fast" and
+              .command == "cargo test -p perl-token --test conformance_guards --locked" and
+              .status == "pass" and .exit_code == 0 and .required == true) | .metrics |
+            select(.test_execution_reached == true and .tests_failed == 0 and .tests_ignored == 0 and
+              (.tests_passed | type) == "number" and .tests_passed >= 5 and .tests_passed == .tests_total) |
+            .tests_passed' "$receipt")
+          # The five named guards are the coverage being transferred. Additional tests may pass.
+          log=logs/perl_token_leaf_contract.log
+          for guard in runtime_dependencies_remain_empty token_and_token_kind_api_snapshot_is_stable \
+            tokenkind_metadata_is_complete_and_in_sync docs_track_leaf_contract_and_variant_count \
+            token_kind_all_has_no_duplicate_variants; do
+            grep -Fxq "test $guard ... ok" "$log"
+          done
+          test "$(grep -E '^test .+ \.\.\. ok$' "$log" | sort -u | wc -l)" -eq "$passed"
+          test "$(grep -c '^test result:' "$log")" -eq 1
+          grep -Eq "^test result: ok\. $passed passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$log"
+
+
+
+  # ── UX Tests: first-5-minutes scenario regression suite ──────────────
+  ux-tests:
+    name: UX Regression Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # UX suite does not consume pr-smoke artifacts/results; parallelize after preflight.
+    needs: [draft-pr-check, preflight-latest-check]
+    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    # Run on every PR push — advisory UX regression evidence (not branch-protection
+    # required; see .ci/policies/required-checks.toml for this job).
+    # Flakiness note: .ci/ux-flakes.json records quarantine/disposition state for
+    # known-flaky UX scenario tests; use its `summary` block for active/total counts
+    # (historical rows are mostly scenario_14 / @INC conformance). Any active row must
+    # carry the bounded review contract (issue, owner, expiry) enforced by
+    # quarantine_registry_contract.rs, but the registry is advisory only — it is NOT
+    # enforced here and does not skip tests in this job. A failing UX test fails this
+    # job, yet branch protection does not require it; failures surface in the advisory
+    # CI aggregate only. Quarantine enforcement (reading the registry to generate --skip
+    # flags) is a follow-up; see .ci/ux-flakes.json for per-row state.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+      - name: Verify tested candidate identity
+        env:
+          TESTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          actual_sha="$(git rev-parse 'HEAD^{commit}')"
+          if [ "$actual_sha" != "$TESTED_SHA" ]; then
+            printf '::error::Checked-out candidate %s does not match tested SHA %s\n' \
+              "$actual_sha" "$TESTED_SHA"
+            exit 1
+          fi
+          printf 'Testing exact candidate %s\n' "$TESTED_SHA"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+
+      - name: Install just
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8  # v2.87.28
+        with:
+          tool: just
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          cache-on-failure: true
+          cache-all-crates: true
+          shared-key: ci-ux-tests-${{ hashFiles('Cargo.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      - name: Build perllsp binary
+        run: cargo build -p perllsp --bin perllsp
+
+      - name: Run UX regression tests
+        id: ux_tests
+        continue-on-error: true
+        env:
+          PERL_LSP_BIN: ${{ github.workspace }}/target/debug/perllsp
+          RUST_TEST_THREADS: "1"
+          # #9616: golden-manifest error waivers carry calendar expiry dates, so
+          # enforcing a lapse on every branch makes the verdict depend on
+          # merge-base age rather than on the diff under test. A branch reports
+          # a lapse as a warning; a push to the default branch fails, which is
+          # where the waiver can actually be refreshed. Waiver *shape* stays
+          # enforced everywhere.
+          #
+          # merge_group stays on `warn` deliberately. A lapsed waiver is a
+          # property of the repository, not of the candidate being queued: it
+          # is equally true whether or not this candidate lands, so failing the
+          # candidate's queue run would attribute a repository problem to a
+          # change that did not cause it — the same misattribution this issue
+          # removes from branches. The push-to-main run below catches the lapse
+          # within one merge, and reports it against the commit that can fix it.
+          PERL_LSP_UX_WAIVER_EXPIRY: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) && 'enforce' || 'warn' }}
+        run: |
+          set -o pipefail
+          mkdir -p target/receipts
+          set +e
+          just ux-tests 2>&1 | tee target/receipts/ux-regression.log
+          pipeline_status=("${PIPESTATUS[@]}")
+          set -e
+          test_status="${pipeline_status[0]}"
+          tee_status="${pipeline_status[1]}"
+          printf '%s\n' "$test_status" > target/receipts/ux-regression.exit
+          if [ "$tee_status" -ne 0 ]; then
+            printf '%s\n' "$tee_status" > target/receipts/ux-regression.instrumentation.exit
+            printf '::error::UX regression tee failed with status %s\n' "$tee_status" >&2
+            exit "$tee_status"
+          fi
+          printf '0\n' > target/receipts/ux-regression.instrumentation.exit
+          exit "$test_status"
+
+      - name: Emit UX regression receipt
+        if: always()
+        env:
+          TESTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          cargo run -p perl-lsp-ux-tests --bin ux-regression-receipt --locked -- \
+            --input target/receipts/ux-regression.log \
+            --receipt target/receipts/ux-regression.json \
+            --exit-status-file target/receipts/ux-regression.exit \
+            --sha "$TESTED_SHA"
+
+      - name: Verify receipt subject identity
+        id: verify_receipt
+        if: always()
+        env:
+          TESTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          receipt_path = Path("target/receipts/ux-regression.json")
+          instrumentation_path = Path("target/receipts/ux-regression.instrumentation.exit")
+          if not instrumentation_path.is_file() or instrumentation_path.is_symlink():
+              raise SystemExit("UX receipt instrumentation status is missing or not a regular file")
+          if instrumentation_path.read_text(encoding="utf-8").strip() != "0":
+              raise SystemExit("UX receipt instrumentation failed")
+          if not receipt_path.is_file() or receipt_path.is_symlink():
+              raise SystemExit("UX receipt is missing or not a regular file")
+          receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+          if receipt.get("sha") != os.environ["TESTED_SHA"]:
+              raise SystemExit(
+                  f"UX receipt subject {receipt.get('sha')!r} does not match "
+                  f"{os.environ['TESTED_SHA']}"
+              )
+          PY
+
+      - name: Upload UX regression evidence
+        if: always() && steps.verify_receipt.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: ux-regression-receipt-${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          path: |
+            target/receipts/ux-regression.json
+            target/receipts/ux-regression.log
+            target/receipts/ux-regression.exit
+            target/receipts/ux-regression.instrumentation.exit
+            target/receipts/editor-ux/golden-editor-workload-v3.json
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload unverified UX diagnostics
+        if: always() && steps.verify_receipt.outcome != 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: ux-regression-unverified-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/receipts/ux-regression.json
+            target/receipts/ux-regression.log
+            target/receipts/ux-regression.exit
+            target/receipts/ux-regression.instrumentation.exit
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Convert UX regression receipt to JUnit
+        if: always()
+        run: |
+          python3 scripts/ci/receipts-to-junit.py \
+            --input target/receipts/ux-regression.json \
+            --output target/test-results/ux-regression-junit.xml \
+            --suite-name ux-regression
+
+      - name: Upload UX regression test results to Codecov
+        if: always() && env.CODECOV_TOKEN != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        with:
+          report_type: test_results
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: target/test-results/ux-regression-junit.xml
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: UX regression summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          receipt_path = Path("target/receipts/ux-regression.json")
+          log_path = Path("target/receipts/ux-regression.log")
+          lines = ["### UX Regression Receipt", ""]
+          lines.append(f"- Receipt: `{receipt_path}`")
+          lines.append(f"- Log: `{log_path}`")
+
+          if receipt_path.exists():
+              data = json.loads(receipt_path.read_text(encoding="utf-8"))
+              lines.append(f"- Result: `{data.get('result', 'unknown')}`")
+              # A passing run publishes only the neutral `unknown`/`triage`
+              # class and route (#16287); omitting them keeps the green summary
+              # from advertising a failure remedy.
+              if data.get("result") != "pass" and data.get("failure_class"):
+                  lines.append(f"- Failure class: `{data.get('failure_class')}`")
+              if data.get("result") != "pass" and data.get("route"):
+                  lines.append(f"- Route: `{data.get('route')}`")
+              if data.get("merge_action"):
+                  lines.append(f"- Merge action: `{data.get('merge_action')}`")
+              if data.get("first_failing_test"):
+                  lines.append(f"- First failing test: `{data.get('first_failing_test')}`")
+              if data.get("first_failing_line"):
+                  lines.append(f"- First failing line: `{data.get('first_failing_line')}`")
+              if data.get("canonical_repro"):
+                  lines.append(f"- Repro: `{data.get('canonical_repro')}`")
+              if data.get("human_summary"):
+                  lines.append(f"- Summary: {data.get('human_summary')}")
+          else:
+              lines.append("- Receipt unavailable.")
+
+          rendered = "\n".join(lines) + "\n"
+          summary.write_text(rendered, encoding="utf-8")
+          # Mirror the receipt summary into stdout so the fields appear in the
+          # job-log tail when GITHUB_STEP_SUMMARY or artifact downloads are
+          # inaccessible (#16026).
+          print(rendered)
+          PY
+
+      - name: Fail UX regression gate on test failures
+        if: steps.ux_tests.outcome == 'failure'
+        run: exit 1
+
+  # ── Compile All Targets: catch integration-test + bench bit-rot ───────
+  check-all-targets:
+    name: Compile All Targets execution
+    runs-on: ubuntu-24.04
+    # The default+all-features double workspace check now costs ~14m on this
+    # base (#12650/#12712 grew the compiled target surface), leaving the four
+    # xtask merge-surface contract tests no budget. Three consecutive runs
+    # cancelled inside the emacs docs contract step at the 15m ceiling with
+    # the compile step itself green (jobs 98281594104, 98291003739,
+    # 98300685210); 25m restores measured headroom for the contracts.
+    # 2026-09-19: job 105961871648 (#15953 head 474b2b5d4d) cancelled inside
+    # the Dead-code API ledger contract step at the 25m ceiling with the
+    # compile step itself green in 13m15s; 35m restores measured headroom
+    # for the grown contract tail.
+    # Same shape as #5425: raise the knob when runners/base outgrow it.
+    timeout-minutes: 35
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers, rust-formatting, public-api-pr]
+    # Keep the required context running when a cheap prerequisite fails:
+    # GitHub treats a skipped dependent job as successful for protection.
+    # Respect workflow cancellation so expensive compilation can still stop.
+    # Native groups must reach the refusing preflight even if admission failed.
+    if: ${{ !cancelled() && (github.event_name == 'merge_group' || (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')) }}
+    outputs:
+      subject: ${{ steps.core_suites.outcome == 'success' && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
+    steps:
+      - name: Require cheap prerequisite proof
+        shell: bash
+        env:
+          API_RESULT: ${{ needs.public-api-pr.result }}
+          API_TESTED_SHA: ${{ needs.public-api-pr.outputs.tested_sha }}
+          CONFLICT_RESULT: ${{ needs.conflict-markers.result }}
+          FORMAT_RESULT: ${{ needs.rust-formatting.result }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == merge_group ]]; then
+            if [[ "$API_RESULT" != success || ! "$API_TESTED_SHA" =~ ^[0-9a-f]{40}$ || "$API_TESTED_SHA" != "$GITHUB_SHA" ]]; then
+              echo "::error::Compile requires a successful API ratchet on this merge group"
+              exit 1
+            fi
+          fi
+          # The PR-head formatter is a separate subject from this merge tree.
+          # Other events use the same SHA for both jobs and may fail early.
+          if [[ "$CONFLICT_RESULT" != success || ( "$EVENT_NAME" != pull_request && "$FORMAT_RESULT" != success ) ]]; then
+            echo "::error::compile proof blocked by conflict guard=$CONFLICT_RESULT, rust-formatting=$FORMAT_RESULT"
+            exit 1
+          fi
+
+      # INTENTIONAL: no `ref:` override here — see #9594.
+      #
+      # For a pull_request event the workflow *definition* comes from the base
+      # branch, so pinning the head SHA runs base's step list against the
+      # candidate's tree. When one commit adds a required step and the file it
+      # depends on together (as d5064c4d did for the Emacs docs contract), every
+      # PR branched before it inherits the step without the file, and this
+      # required check fails on branch age rather than on content.
+      #
+      # Omitting `ref` checks out the event's own ref — the merge ref for a
+      # pull_request — so the definition and the tree stay one coherent
+      # integration subject. That is also what a bit-rot guard should measure:
+      # whether what would actually land still compiles. Other jobs in this
+      # workflow deliberately keep exact-head checkout for head-pinned receipts;
+      # this one is a merge-surface gate and must not.
+      # Full history: the non-Rust file policy contract below runs the real
+      # `non-rust inventory --check`, whose newly-added-path ratchet needs
+      # `origin/main` (or `HEAD^`) to resolve and fails closed in CI otherwise.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Verify required merge-group prerequisites before Cargo
+        if: github.event_name == 'merge_group'
+        env:
+          DRAFT_RESULT: ${{ needs.draft-pr-check.result }}
+          RUN_CI: ${{ needs.draft-pr-check.outputs.run_ci }}
+          PREFLIGHT_RESULT: ${{ needs.preflight-latest-check.result }}
+          IS_LATEST: ${{ needs.preflight-latest-check.outputs.is_latest }}
+        shell: bash
+        run: |
+          git cat-file blob "$GITHUB_SHA:scripts/ci/required_merge_group_suites.py" | python3 -IB - --preflight
+          python3 -B -m unittest discover -s scripts/ci -p test_required_merge_group_suites.py
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+
+      - name: Install just
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8  # v2.87.28
+        with:
+          tool: just
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          cache-on-failure: true
+          cache-all-crates: true
+          shared-key: ci-all-targets-${{ hashFiles('Cargo.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      - name: Compile all targets (catches integration-test + bench bit-rot)
+        run: just check-all-targets
+
+      # #17349: routed xtask library failures can prevent this integration
+      # target from executing. Run its 15 retained tests independently here;
+      # require the real workflow assertion and both positive/negative controls.
+      # #19262: the complete local admission target and this CI job share one producer.
+      - name: Required merge surface
+        id: required_surface
+        run: bash scripts/ci/required-merge-surface.sh
+
+      - name: Run required xtask library and core runner suites on the native merge group
+        id: core_suites
+        if: github.event_name == 'merge_group'
+        shell: bash
+        run: git cat-file blob "$GITHUB_SHA:scripts/ci/required_merge_group_suites.py" | python3 -IB -
+
+      # Preserve the exact attempted-group receipt when the complete job log
+      # is too large to retrieve. This diagnostic upload does not adjudicate proof.
+      - name: Upload required merge surface diagnostic receipt
+        if: ${{ !cancelled() && (steps.required_surface.outcome == 'success' || steps.required_surface.outcome == 'failure') }}
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: required-merge-surface-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: target/receipts/required-merge-surface.json
+          if-no-files-found: warn
+          retention-days: 7
+
+
+  lsp-memory-smoke:
+    name: LSP Memory Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [draft-pr-check, preflight-latest-check]
+    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref_name }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          cache-on-failure: true
+          cache-all-crates: true
+          shared-key: ci-lsp-memory-${{ hashFiles('Cargo.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      - name: Build perllsp release binary
+        run: cargo build --release -p perllsp --bin perllsp --locked
+
+      - name: Run document-churn memory smoke
+        run: |
+          mkdir -p target/memory
+          N_FILES=75 \
+          N_CHANGES=5 \
+          DO_WORKSPACE_SYMBOL=0 \
+          DELETE_AFTER_CLOSE=1 \
+          BINARY=./target/release/perllsp \
+          python3 scripts/repro_lsp_storm.py \
+            --json-out target/memory/pr-smoke-doc-churn.json \
+            --csv-out target/memory/pr-smoke-doc-churn.csv \
+            --settle-seconds 1 \
+            --server-stderr target/memory/pr-smoke-doc-churn.server.log
+          set +e
+          python3 scripts/assert_rss_plateau.py \
+            target/memory/pr-smoke-doc-churn.json \
+            --summary-out target/memory/pr-smoke-doc-churn.plateau.json \
+            --loose
+          PLATEAU_STATUS=$?
+          set -e
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) RECEIPT_EVENT=pull_request ;;
+            merge_group) RECEIPT_EVENT=merge_group ;;
+            *) RECEIPT_EVENT=push ;;
+          esac
+          cargo xtask metrics memory \
+            --workload-json target/memory/pr-smoke-doc-churn.json \
+            --plateau-json target/memory/pr-smoke-doc-churn.plateau.json \
+            --scenario lsp_doc_churn_delete_smoke \
+            --receipt target/memory/receipts/pr-smoke-doc-churn.receipt.json \
+            --commit "$GITHUB_SHA" \
+            --event "$RECEIPT_EVENT" \
+            --markdown >> "$GITHUB_STEP_SUMMARY"
+          cargo xtask gate-receipts validate target/memory/receipts/pr-smoke-doc-churn.receipt.json
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if not summary_path:
+              raise SystemExit(0)
+
+          plateau = json.loads(Path("target/memory/pr-smoke-doc-churn.plateau.json").read_text())
+          payload = json.loads(Path("target/memory/pr-smoke-doc-churn.json").read_text())
+          result = "passed" if plateau["passed"] else "failed"
+
+          with open(summary_path, "a", encoding="utf-8") as fh:
+              fh.write("## LSP memory smoke\n\n")
+              fh.write("| Workload | Files | Tail growth KB | Median tail slope KB/file | Result |\n")
+              fh.write("| --- | ---: | ---: | ---: | --- |\n")
+              fh.write(
+                  "| doc churn + delete "
+                  f"| {payload['n_files']} "
+                  f"| {plateau['tail_growth_kb']} "
+                  f"| {plateau['median_tail_slope_kb_per_file']} "
+                  f"| {result} |\n"
+              )
+          PY
+          exit "$PLATEAU_STATUS"
+
+      - name: Upload memory smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: lsp-memory-smoke-${{ github.sha }}
+          path: |
+            target/memory/pr-smoke-doc-churn.json
+            target/memory/pr-smoke-doc-churn.csv
+            target/memory/pr-smoke-doc-churn.plateau.json
+            target/memory/pr-smoke-doc-churn.server.log
+            target/memory/receipts/pr-smoke-doc-churn.receipt.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Standalone, candidate-bound formatter result. Live merge blocking is the
+  # required Perl LSP Rust Small Result path (#9127/#12320). This job remains
+  # the advisory receipt producer; duplicate meta-shard fmt execution is
+  # retired (#9959). Settings-app promotion of this context remains #7087.
+  rust-formatting:
+    name: Rust formatting
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SUBJECT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
+      RECEIPT_PATH: target/receipts/rustfmt/rustfmt-check.json
+    steps:
+      - name: Checkout exact formatter subject
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.SUBJECT_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install pinned formatter toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+          components: rustfmt
+
+      - name: Bind formatter evidence to the checked-out tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual_sha="$(git rev-parse HEAD^{commit})"
+          test "$actual_sha" = "$SUBJECT_SHA"
+          echo "SUBJECT_TREE_SHA=$(git rev-parse HEAD^{tree})" >> "$GITHUB_ENV"
+
+      - name: Run candidate-bound rustfmt check
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustfmt_bin="$(rustup which --toolchain 1.100.0 rustfmt)"
+          rustc_bin="$(rustup which --toolchain 1.100.0 rustc)"
+          python3 scripts/ci/rustfmt_check.py \
+            --root . \
+            --receipt "$RECEIPT_PATH" \
+            --cargo "$(command -v cargo)" \
+            --rustfmt "$rustfmt_bin" \
+            --rustc "$rustc_bin" \
+            --candidate-sha "$SUBJECT_SHA" \
+            --candidate-tree-sha "$SUBJECT_TREE_SHA"
+
+      - name: Verify candidate-bound rustfmt receipt
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustfmt_bin="$(rustup which --toolchain 1.100.0 rustfmt)"
+          rustc_bin="$(rustup which --toolchain 1.100.0 rustc)"
+          python3 scripts/ci/verify_rustfmt_receipt.py \
+            --root . \
+            --receipt "$RECEIPT_PATH" \
+            --producer scripts/ci/rustfmt_check.py \
+            --cargo "$(command -v cargo)" \
+            --rustfmt "$rustfmt_bin" \
+            --rustc "$rustc_bin" \
+            --candidate-sha "$SUBJECT_SHA" \
+            --candidate-tree-sha "$SUBJECT_TREE_SHA"
+
+      - name: Upload candidate-bound rustfmt receipt
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: rustfmt-check-${{ env.SUBJECT_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RECEIPT_PATH }}
+          if-no-files-found: error
+          retention-days: 7
+
+  validate-title:
+    # The merge-group ref carries candidate workflow steps, so this producer is
+    # deliberately read-only. It never checks out candidate contents or mutates
+    # GitHub state; the adjacent PR workflow owns comment/label reconciliation.
+    name: validate-title
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      subject: ${{ steps.subject.outputs.subject }}
+    steps:
+      - name: Validate merge-group title
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            'use strict';
+
+            // Shared title policy, byte-identical to pr-title-check.yml so the
+            // queue path and PR path cannot drift. Pure: never mutates state.
+            const RELEASE_STAMP = /^v?\d+\.\d+\.\d+$/;
+            const ISSUE_REFERENCE = /\B#(\d+)\b/g;
+
+            const labelsOf = (pr) => {
+              const labels = pr.labels || [];
+              return labels.map((label) => (typeof label === 'string' ? label : label.name));
+            };
+            const loginOf = (pr) =>
+              (pr.user && pr.user.login) || (pr.author && pr.author.login) || '';
+
+            const validateTitle = (pr) => {
+              const title = pr.title || '';
+              const login = loginOf(pr);
+              const labels = labelsOf(pr);
+
+              if (login === 'dependabot[bot]') {
+                return { ok: true, kind: 'exempt', reason: 'dependabot' };
+              }
+              if (labels.includes('skip-title-check')) {
+                return { ok: true, kind: 'exempt', reason: 'skip-title-check' };
+              }
+              if (RELEASE_STAMP.test(title.trim())) {
+                return { ok: true, kind: 'exempt', reason: 'release stamp' };
+              }
+
+              const matches = [...title.matchAll(ISSUE_REFERENCE)];
+              if (matches.length === 0) {
+                return { ok: false, kind: 'missing-issue', reason: 'no issue reference' };
+              }
+
+              const nonZero = matches.find((match) => parseInt(match[1], 10) !== 0);
+              if (!nonZero) {
+                const placeholder = matches.find((match) => parseInt(match[1], 10) === 0);
+                return {
+                  ok: true,
+                  kind: 'placeholder',
+                  reason: 'placeholder issue reference',
+                  placeholder: placeholder[0],
+                };
+              }
+
+              const issueNumber = parseInt(nonZero[1], 10);
+              return { ok: true, kind: 'issue', reason: `issue #${issueNumber}`, issueNumber };
+            };
+
+            // ---------------------------------------------------------------
+            // Queue path (#18255). A native squash group commit has no PR
+            // association, so the authoritative queue ref names the PR instead.
+            // Re-read that PR's CURRENT title and metadata. Malformed, absent,
+            // or contradictory identity fails closed. The event does not carry
+            // the admitted PR head or a complete member list, so this validates
+            // current named-PR metadata rather than claiming an exact-head or
+            // complete-group proof. This branch never mutates PR state.
+            // ---------------------------------------------------------------
+            if (context.eventName === 'merge_group') {
+              const mergeGroup = context.payload.merge_group || {};
+              const headSha = mergeGroup.head_sha;
+              const baseSha = mergeGroup.base_sha;
+              const headRef = mergeGroup.head_ref;
+              const baseRef = mergeGroup.base_ref;
+              const shaPattern = /^[0-9a-f]{40}$/;
+
+              if (
+                typeof headSha !== 'string' || !shaPattern.test(headSha) ||
+                typeof baseSha !== 'string' || !shaPattern.test(baseSha) ||
+                typeof headRef !== 'string' || typeof baseRef !== 'string'
+              ) {
+                core.setFailed(
+                  'merge_group payload is missing or has malformed head_ref, base_ref, head_sha, or base_sha'
+                );
+                return;
+              }
+
+              const groupBaseRef = baseRef.replace(/^refs\/heads\//, '');
+              const queueRef = headRef.replace(/^refs\/heads\//, '');
+              if (!groupBaseRef) {
+                core.setFailed('merge_group payload is missing base_ref');
+                return;
+              }
+
+              // Match the entire native ref. The suffix is the group BASE, not
+              // the PR head or synthetic group head. Escaping the base branch
+              // keeps its characters literal and prevents partial or multiple
+              // PR components from being accepted as a singleton identity.
+              const escapedBase = groupBaseRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const match = queueRef.match(
+                new RegExp(`^gh-readonly-queue/${escapedBase}/pr-([1-9]\\d*)-${baseSha}$`)
+              );
+              const member = match ? Number(match[1]) : NaN;
+              if (!Number.isSafeInteger(member) || member <= 0) {
+                core.setFailed(
+                  `merge_group head_ref ${headRef} does not name exactly one PR on ` +
+                  `base ${groupBaseRef} with base SHA ${baseSha}`
+                );
+                return;
+              }
+
+              let current;
+              try {
+                const { data } = await github.rest.pulls.get({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: member,
+                });
+                current = data;
+              } catch (e) {
+                core.setFailed(
+                  `merge group title validation failed: #${member}: ` +
+                  `could not re-read current title (${e.message})`
+                );
+                return;
+              }
+
+              // The group base may be an earlier synthetic commit. A PR's
+              // recorded base SHA is not required to equal that queue base.
+              if (
+                current.number !== member ||
+                current.state !== 'open' ||
+                current.base?.ref?.replace(/^refs\/heads\//, '') !== groupBaseRef ||
+                typeof current.head?.sha !== 'string' ||
+                !shaPattern.test(current.head.sha)
+              ) {
+                core.setFailed(
+                  `merge group title validation failed: #${member} changed state, base, ` +
+                  'or identity while queued; refusing to validate a different admission'
+                );
+                return;
+              }
+
+              const verdict = validateTitle(current);
+              if (!verdict.ok) {
+                core.setFailed(`merge group title validation failed: #${member}: ${verdict.reason}`);
+                return;
+              }
+              core.info(
+                `merge group title validation passed for PR #${member} named by ${headRef}`
+              );
+              return;
+            }
+
+      - name: Bind successful title validation to this group attempt
+        id: subject
+        shell: bash
+        env:
+          TITLE_SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -euo pipefail
+          printf 'subject=%s\n' "$TITLE_SUBJECT" >> "$GITHUB_OUTPUT"
+
+
+  ripr-proof:
+    name: RIPR proof
+    needs: draft-pr-check
+    if: github.event_name == 'merge_group' && needs.draft-pr-check.outputs.run_ci == 'true'
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ripr.yml
+    with:
+      proof_pass: primary
+
+  ripr-recovery:
+    name: RIPR recovery
+    needs: ripr-proof
+    if: >-
+      always() && !cancelled() && github.event_name == 'merge_group' && github.run_attempt == 1 &&
+      needs.ripr-proof.result == 'failure' && needs.ripr-proof.outputs.terminal == 'failure' &&
+      needs.ripr-proof.outputs.seed == 'skipped' && needs.ripr-proof.outputs.receipt == '' &&
+      needs.ripr-proof.outputs.recovery != '' &&
+      needs.ripr-proof.outputs.recovery_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ripr.yml
+    with:
+      proof_pass: recovery
+
+  ripr-group-result:
+    name: ripr+ New Gap Gate
+    if: always()
+    needs: [ripr-proof, ripr-recovery]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    outputs:
+      subject: ${{ steps.verified.outputs.subject }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify native RIPR decision
+        id: verified
+        env:
+          RIPR_NEEDS: ${{ toJSON(needs) }}
+        run: python3 -B -m scripts.ci.ripr_group_result verify
+
+  ci-result:
+    name: Perl LSP CI Result
+    needs: [integration-required, ripr-group-result]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require terminal integration and native RIPR on this group attempt
+        shell: bash
+        env:
+          TERMINALS: ${{ toJSON(needs) }}
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == merge_group ]]
+          jq -en --argjson jobs "$TERMINALS" --arg subject "$SUBJECT" '
+            ($subject | test("^[0-9a-f]{40}:[0-9a-f]{40}:[1-9][0-9]*:[1-9][0-9]*$")) and
+            ($jobs | keys == ["integration-required","ripr-group-result"]) and
+            all($jobs[]; .result == "success" and .outputs.subject == $subject)
+          ' >/dev/null
+
+  integration-required:
+    name: Compile All Targets (bit-rot guard)
+    outputs:
+      subject: ${{ steps.joined.outputs.subject }}
+    needs: [check-all-targets, merge-gate, semver-pr, ci-xtask, dap-integration-runtime, ripr-group-result, public-api-pr, sublime-host, sublime-package]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Require current-attempt compile and selected integration proof
+        id: compile
+        shell: bash
+        env:
+          COMPILE_RESULT: ${{ needs.check-all-targets.result }}
+          INTEGRATION_RESULT: ${{ needs.merge-gate.result }}
+          COMPILE_SUBJECT: ${{ needs.check-all-targets.outputs.subject }}
+          INTEGRATION_SUBJECT: ${{ needs.merge-gate.outputs.subject }}
+          SEMVER_SUBJECT: ${{ needs.semver-pr.outputs.subject }}
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -euo pipefail
+          # `needs` is scoped to this workflow run/attempt. No cross-run check
+          # lookup, main-history colour, or empty/skipped result supplies proof.
+          if [ "$COMPILE_RESULT" != success ] || [ "$INTEGRATION_RESULT" != success ]; then
+            printf '::error::Required integration proof incomplete: compile=%s integration=%s\n' \
+              "$COMPILE_RESULT" "$INTEGRATION_RESULT"
+            exit 1
+          fi
+          [[ -n "$SUBJECT" && "$COMPILE_SUBJECT" == "$SUBJECT" &&
+             "$INTEGRATION_SUBJECT" == "$SUBJECT" && "$SEMVER_SUBJECT" == "$SUBJECT" ]]
+          echo 'Compile and selected integration obligations succeeded in this native attempt.'
+      - name: Require both Sublime dispositions on this group attempt
+        id: sublime
+        shell: bash
+        env:
+          SELECTOR: ${{ toJSON(needs.public-api-pr) }}
+          HOST: ${{ toJSON(needs.sublime-host) }}
+          PACKAGE: ${{ toJSON(needs.sublime-package) }}
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == merge_group ]]
+          jq -en --argjson scope "$SELECTOR" --argjson host "$HOST" --argjson package "$PACKAGE" --arg subject "$SUBJECT" '
+            def matches($selected; $job):
+              if $selected == "true" then $job.result == "success" and $job.outputs.group_subject == $subject
+              elif $selected == "false" then $job.result == "skipped" and ($job.outputs.group_subject // "") == ""
+              else false end;
+            ($subject | test("^[0-9a-f]{40}:[0-9a-f]{40}:[1-9][0-9]*:[1-9][0-9]*$")) and
+            $scope.result == "success" and $scope.outputs.perimeter_subject == $subject and
+            matches($scope.outputs.sublime_host; $host) and matches($scope.outputs.sublime_package; $package)
+          ' >/dev/null
+      - name: Require the exact group DAP disposition
+        id: final
+        shell: bash
+        env:
+          SEMVER: ${{ needs.semver-pr.result }}
+          SELECTOR: ${{ toJSON(needs.ci-xtask) }}
+          DAP: ${{ toJSON(needs.dap-integration-runtime) }}
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -euo pipefail
+          [[ "$SEMVER" == success ]]
+          jq -en --argjson selector "$SELECTOR" --argjson dap "$DAP" --arg subject "$SUBJECT" '
+            ($subject | test("^[0-9a-f]{40}:[0-9a-f]{40}:[1-9][0-9]*:[1-9][0-9]*$")) and
+            $selector.result == "success" and $selector.outputs.dap_subject == $subject and
+            (($selector.outputs.dap_selected == "true" and $dap.result == "success" and
+              $dap.outputs.subject == $subject) or
+             ($selector.outputs.dap_selected == "false" and $dap.result == "skipped"))
+          ' >/dev/null
+          printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"
+      - name: Authenticate the protected group eligibility source
+        id: authority
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const event = context.payload;
+            const group = event.merge_group;
+            const path = '.github/workflows/ci-group.yml';
+            const oid = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value) && !/^0+$/.test(value);
+            if (context.eventName !== 'merge_group' || event.action !== 'checks_requested' ||
+                owner + '/' + repo !== 'EffortlessMetrics/perl-lsp-swarm' || event.repository.id !== 1244101844 ||
+                !group || !oid(group.base_sha) || !oid(group.head_sha) || group.base_sha === group.head_sha ||
+                group.base_ref !== 'refs/heads/main' || group.head_ref !== context.ref ||
+                group.head_sha !== context.sha || process.env.GITHUB_WORKFLOW_SHA !== context.sha ||
+                process.env.GITHUB_WORKFLOW_REF !== owner + '/' + repo + '/' + path + '@' + context.ref)
+              throw Error('Ineligible native group or caller');
+            const {data: branch} = await github.rest.repos.getBranch({owner, repo, branch: 'main'});
+            const {data: main} = await github.rest.git.getRef({owner, repo, ref: 'heads/main'});
+            if (branch.protected !== true || branch.name !== 'main' || branch.commit.sha !== group.base_sha ||
+                main.ref !== 'refs/heads/main' || main.object.type !== 'commit' || main.object.sha !== group.base_sha)
+              throw Error('Protected main has moved');
+            const blob = async ref => {
+              const {data} = await github.rest.repos.getContent({owner, repo, path, ref});
+              if (data.type !== 'file' || data.path !== path || !oid(data.sha)) throw Error('Missing group caller');
+              return data.sha;
+            };
+            if (await blob(group.base_sha) !== await blob(group.head_sha))
+              throw Error('Group workflow differs from its protected deployment');
+            core.setOutput('base', group.base_sha);
+      - name: Load the member verifier from protected main
+        id: source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.authority.outputs.base }}
+          path: member-authority
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/workflows/pr-title-check.yml
+            /scripts/ci/native_group_members.py
+            /scripts/ci/group_member_eligibility.py
+            /scripts/ci/verify_group_eligibility.py
+            /scripts/ci/queue_eligibility.py
+            /scripts/ci/ready_admission_result.py
+            /scripts/ci/ready_pr_obligation.py
+            /scripts/ci/hosted_queue_admission.py
+            /scripts/ci/check-pr-semantic-review-currentness.py
+      - name: Recheck each native group member against its current Ready proof
+        id: eligibility
+        working-directory: member-authority
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB scripts/ci/verify_group_eligibility.py
+      - name: Require the completed member proof before publishing the group subject
+        id: joined
+        if: always()
+        shell: bash
+        env:
+          COMPILE: ${{ steps.compile.outcome == 'success' && steps.sublime.outcome == 'success' && 'success' || 'failure' }}
+          DAP: ${{ steps.final.outcome }}
+          AUTHORITY: ${{ steps.authority.outcome }}
+          SOURCE: ${{ steps.source.outcome }}
+          ELIGIBILITY: ${{ steps.eligibility.outcome }}
+          DAP_SUBJECT: ${{ steps.final.outputs.subject }}
+          MEMBER_SUBJECT: ${{ steps.eligibility.outputs.subject }}
+          MEMBER_RECEIPT: ${{ steps.eligibility.outputs.receipt }}
+          MEMBER_COUNT: ${{ steps.eligibility.outputs.members }}
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == merge_group && "$COMPILE" == success && "$DAP" == success ]]
+          [[ "$AUTHORITY" == success && "$SOURCE" == success && "$ELIGIBILITY" == success ]]
+          [[ "$SUBJECT" =~ ^[0-9a-f]{40}:[0-9a-f]{40}:[1-9][0-9]*:[1-9][0-9]*$ ]]
+          [[ "$MEMBER_SUBJECT" == "$SUBJECT" && "$DAP_SUBJECT" == "$SUBJECT" ]]
+          [[ "$MEMBER_RECEIPT" =~ ^[0-9a-f]{64}$ && "$MEMBER_COUNT" =~ ^[1-9][0-9]*$ ]]
+          printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"

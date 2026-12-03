@@ -81,8 +81,10 @@ def load_payload(path: Path) -> tuple[list[dict[str, Any]], str | None]:
     return runs, None
 
 
-def workflow_run_ids(payload: Any, subject_sha: str) -> set[int]:
-    """Return canonical ``ci.yml`` run IDs for one exact subject SHA."""
+def workflow_run_ids(
+    payload: Any, subject_sha: str, *, path: str = "", event: str = "", branch: str = ""
+) -> set[int]:
+    """Return registered workflow run IDs for one exact subject SHA."""
     pages = payload if isinstance(payload, list) else [payload]
     run_ids: set[int] = set()
     for page in pages:
@@ -93,21 +95,28 @@ def workflow_run_ids(payload: Any, subject_sha: str) -> set[int]:
             if (
                 isinstance(run, dict)
                 and run.get("head_sha") == subject_sha
-                and isinstance(run.get("id"), int)
+                and (not path or run.get("path") == path)
+                and (not event or run.get("event") == event)
+                and (not branch or run.get("head_branch") == branch)
+                and type(run.get("id")) is int and run["id"] > 0
             ):
                 run_ids.add(run["id"])
     return run_ids
 
 
-def load_workflow_run_ids(path: Path, subject_sha: str) -> tuple[set[int], str | None]:
+def load_workflow_run_ids(
+    path: Path, subject_sha: str, *, owner: str = "", event: str = "", branch: str = ""
+) -> tuple[set[int], str | None]:
     """Load canonical workflow-run IDs, preserving probe failures for callers."""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         return set(), f"could not read workflow-run probe {path.name}: {error}"
-    run_ids = workflow_run_ids(payload, subject_sha)
+    run_ids = workflow_run_ids(payload, subject_sha, path=owner, event=event, branch=branch)
     if not run_ids:
-        return set(), f"workflow-run probe {path.name} contained no exact-SHA ci.yml run"
+        return set(), f"workflow-run probe {path.name} contained no matching exact-SHA producer run"
+    if event == "merge_group" and len(run_ids) != 1:
+        return set(), f"workflow-run probe {path.name} contains competing group producer runs"
     return run_ids, None
 
 
@@ -192,12 +201,12 @@ def candidate_workflow_comparability_warning(
     """Fail closed when the effective workflow tree is missing or untrusted."""
     if not candidate_workflow_sha:
         return (
-            "effective candidate ci.yml could not be read; "
+            "effective candidate workflow could not be read; "
             "candidate shard evidence is not comparable"
         )
     if candidate_workflow_sha != main_workflow_sha:
         return (
-            "candidate ci.yml differs from canonical main ci.yml; "
+            "candidate workflow differs from canonical main workflow; "
             "candidate shard evidence is not comparable"
         )
     return None
@@ -218,12 +227,14 @@ def evaluate(
     candidate_workflow_probe_warning: str | None = None,
     main_workflow_sha: str = "",
     candidate_workflow_sha: str = "",
+    reviewed_group_workflow_sha: str | None = None,
 ) -> Decision:
     """Apply the fail-closed refusal policy to already-fetched API data.
 
-    ``candidate_workflow_sha`` must be the ``ci.yml`` blob from
-    :func:`effective_workflow_tree_sha`, not from the PR head. Check-run
-    selection still uses ``candidate_sha`` as the exact subject.
+    Compare the executing workflow blob with its same-path protected generation.
+    An empty reviewed group blob means an unavailable generation. None preserves
+    the original single-workflow comparison for existing callers. The check-run
+    subject remains independent of the executing workflow tree.
     """
     decision = Decision()
     if main_probe_warning:
@@ -256,7 +267,7 @@ def evaluate(
 
     main_by_name = _latest_shards(main_runs, main_sha_before, main_workflow_run_ids)
     incomparable = candidate_workflow_comparability_warning(
-        main_workflow_sha=main_workflow_sha,
+        main_workflow_sha=main_workflow_sha if reviewed_group_workflow_sha is None else reviewed_group_workflow_sha,
         candidate_workflow_sha=candidate_workflow_sha,
     )
     if incomparable:
@@ -337,6 +348,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--candidate-sha", required=True)
     parser.add_argument("--main-workflow-sha", required=True)
     parser.add_argument("--candidate-workflow-sha", required=True)
+    parser.add_argument("--reviewed-group-workflow-sha", help="ci-group.yml blob on the observed protected main")
+    parser.add_argument("--group-ref", help="exact native merge group head branch")
     parser.add_argument(
         "--final",
         action="store_true",
@@ -347,15 +360,21 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    group = args.reviewed_group_workflow_sha is not None
+    if group and not (args.group_ref or "").startswith("gh-readonly-queue/main/"):
+        print("::error::missing native group branch")
+        return 1
     main_runs, main_warning = load_payload(args.main_runs)
     candidate_runs, candidate_warning = load_payload(args.candidate_runs)
     main_workflow_ids, main_workflow_warning = load_workflow_run_ids(
         args.main_workflow_runs,
-        args.main_sha_before,
+        args.main_sha_before, owner=".github/workflows/ci.yml" if group else "",
+        event="push" if group else "", branch="main" if group else "",
     )
     candidate_workflow_ids, candidate_workflow_warning = load_workflow_run_ids(
         args.candidate_workflow_runs,
-        args.candidate_sha,
+        args.candidate_sha, owner=".github/workflows/ci-group.yml" if group else "",
+        event="merge_group" if group else "", branch=args.group_ref if group else "",
     )
     decision = evaluate(
         main_runs=main_runs,
@@ -371,6 +390,7 @@ def main(argv: list[str] | None = None) -> int:
         candidate_workflow_probe_warning=candidate_workflow_warning,
         main_workflow_sha=args.main_workflow_sha,
         candidate_workflow_sha=args.candidate_workflow_sha,
+        reviewed_group_workflow_sha=args.reviewed_group_workflow_sha,
     )
     if args.final:
         finalize(decision)

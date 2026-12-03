@@ -1,22 +1,25 @@
-# PR Plan
-#
-# Advisory CI economics forecast. The authoritative plan runs from the exact
-# pull-request base SHA under pull_request_target. The candidate head is fetched
-# only as a Git object for diffing and is never checked out or executed.
-
 name: PR Plan
+run-name: "Forecast PR #${{ inputs.pr_number }} at ${{ inputs.head_sha }}"
 
 on:
-  # The workflow definition, planner, and policies all come from the protected
-  # base repository. Do not checkout or execute the PR head in this event.
-  pull_request_target:
-    branches: [master, main]
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open Ready pull request number
+        required: true
+        type: string
+      base_sha:
+        description: Exact current protected base commit
+        required: true
+        type: string
+      head_sha:
+        description: Exact current pull request head commit
+        required: true
+        type: string
 
 concurrency:
-  group: pr-plan-${{ github.event.pull_request.number }}
-  # Label changes rerun the authoritative plan without cancelling an active run.
-  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+  group: pr-plan-${{ inputs.pr_number }}-${{ inputs.base_sha }}-${{ inputs.head_sha }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -25,50 +28,41 @@ permissions:
 jobs:
   plan:
     name: Forecast LEM and lanes from trusted authority
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.draft != true
-    # PR head data is untrusted even though it is not executed. Keep this
-    # trusted-base evaluator off persistent self-hosted capacity.
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref_protected &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') &&
+      github.workflow_sha == inputs.base_sha && github.sha == inputs.base_sha
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
+    env:
+      PR_NUMBER: ${{ inputs.pr_number }}
+      BASE_SHA: ${{ inputs.base_sha }}
+      HEAD_SHA: ${{ inputs.head_sha }}
+      BASE_REF: ${{ github.ref_name }}
+      WORKFLOW_SHA: ${{ github.workflow_sha }}
     steps:
       - name: Checkout exact trusted base authority
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.workflow_sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Import exact PR head as inert Git data
+      - name: Read current protected subject and labels
+        id: subject
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          labels="$(bash scripts/ci/pr_plan_subject.sh)"
+          echo "labels=$labels" >> "$GITHUB_OUTPUT"
 
-          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Invalid base SHA identity"
-            exit 1
-          fi
-          if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Invalid head SHA identity"
-            exit 1
-          fi
-          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
-            echo "::error::Invalid pull-request number"
-            exit 1
-          fi
-
-          resolved_base="$(git rev-parse 'HEAD^{commit}')"
-          if [ "$resolved_base" != "$BASE_SHA" ]; then
-            printf '::error::Checked-out base %s does not match event base %s\n' \
-              "$resolved_base" "$BASE_SHA"
-            exit 1
-          fi
-
+      - name: Import exact PR head as inert Git data
+        run: |
+          set -euo pipefail
           # The base repository exposes this synthetic ref for same-repository
           # and fork pull requests. Import the object without a second checkout.
           git fetch --no-tags --force origin \
@@ -88,9 +82,7 @@ jobs:
         continue-on-error: true
         id: plan
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          LABELS_JSON: ${{ steps.subject.outputs.labels }}
         run: |
           set -euo pipefail
           mkdir -p target/ci
@@ -103,16 +95,31 @@ jobs:
             --risk-packs policy/ci-risk-packs.toml \
             --trust-lanes policy/trust-lanes.toml \
             --json-out target/ci/ci-plan.json \
-            --summary "$GITHUB_STEP_SUMMARY"
+            --summary "$RUNNER_TEMP/pr-plan-summary.md"
+
+      - name: Verify subject before publishing the forecast
+        id: publish
+        if: ${{ !cancelled() && (steps.plan.outcome == 'success' || steps.plan.outcome == 'failure') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLANNED_LABELS: ${{ steps.subject.outputs.labels }}
+        run: |
+          set -euo pipefail
+          current="$(bash scripts/ci/pr_plan_subject.sh)"
+          [[ "$current" == "$PLANNED_LABELS" ]]
+          test -s target/ci/ci-plan.json
+          test -s "$RUNNER_TEMP/pr-plan-summary.md"
+          printf 'PR #%s on %s at %s (base %s)\n\n' "$PR_NUMBER" "$BASE_REF" "$HEAD_SHA" "$BASE_SHA" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/pr-plan-summary.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload ci-plan.json
-        if: always()
+        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ci-plan
           path: target/ci/ci-plan.json
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Budget guard (hard ceiling)
         # Re-surface a non-zero planner exit so an unacknowledged hard-ceiling

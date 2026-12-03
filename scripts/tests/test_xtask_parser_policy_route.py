@@ -53,17 +53,18 @@ class ParserPolicyRoute(unittest.TestCase):
 
     def test_ci_runs_the_proof_directly_and_keeps_full_wrapper(self):
         workflow = (ROOT / ".github/workflows/ci-gate-self-tests.yml").read_text()
+        paths = (ROOT / ".ci/ci-gate-self-tests/group.paths").read_text().splitlines()
         match = re.search(r"^  parser-policy-self-test:\n(.*?)(?=^  [a-z][a-z0-9-]*:|\Z)", workflow, re.M | re.S)
         self.assertIsNotNone(match, "direct policy CI job missing")
         job = match.group(1)
         for script in ("test_xtask_parser_policy_route.py", "test_xtask_parser_dependencies.py"):
             self.assertIn("run: python3 scripts/tests/" + script, job)
-            self.assertIn("      - 'scripts/tests/" + script + "'", workflow)
+            self.assertIn("scripts/tests/" + script, paths)
         self.assertIn("run: cargo tree -p xtask --features parser-tasks --locked --edges normal,build", job)
         self.assertNotRegex(job, r"cargo\s+(?:build|test|run|xtask|check|clippy)\b")
         self.assertNotIn("continue-on-error", job)
         for path in ("xtask/Cargo.toml", "crates/**/Cargo.toml", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml"):
-            self.assertIn("      - '" + path + "'", workflow)
+            self.assertIn(path, paths)
         wrapper = (ROOT / "xtask/tests/parser_dependency_graph.rs").read_text()
         self.assertIn("test_xtask_parser_dependencies.py", wrapper)
         self.assertIn("output.status.success()", wrapper)

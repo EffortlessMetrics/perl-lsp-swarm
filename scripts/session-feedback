@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Run authoring feedback in this checkout, optionally pinned to a reviewed commit."""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).removesuffix("\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("base", help="base commit or ref for the cumulative diff")
+    parser.add_argument("--expect-head", help="require a clean checkout at this full commit ID")
+    parser.add_argument("--package", help="format and run a selected Rust package test")
+    parser.add_argument("--candidate-set", action="store_true",
+                        help="reconcile the candidate-set policy against live GitHub PR observations")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--lib", action="store_true")
+    target.add_argument("--test", metavar="NAME")
+    args = parser.parse_args()
+    if (args.package is not None) != (args.lib or args.test is not None):
+        parser.error("--package requires --lib or --test NAME, and vice versa")
+    if args.package is not None and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", args.package):
+        parser.error("--package requires one literal workspace package name")
+    if args.test is not None and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", args.test):
+        parser.error("--test requires one literal test target name")
+    if args.expect_head is not None and not re.fullmatch("[0-9a-f]{40}", args.expect_head):
+        parser.error("--expect-head requires a full lowercase GitHub commit ID")
+
+    os.chdir(git("rev-parse", "--show-toplevel"))
+
+    def subject():
+        head = git("rev-parse", "--verify", "HEAD^{commit}")
+        base = git("rev-parse", "--verify", "--end-of-options", args.base + "^{commit}")
+        if args.expect_head:
+            if head != args.expect_head:
+                sys.exit("session-feedback: HEAD differs from --expect-head")
+            flags = subprocess.check_output(["git", "ls-files", "-v", "-z"]).split(b"\0")
+            if any(entry[:1].islower() or entry.startswith(b"S ") for entry in flags):
+                sys.exit("session-feedback: pinned feedback requires fully visible index entries")
+            if git("-c", "core.fsmonitor=false", "status", "--porcelain=v1",
+                   "--ignore-submodules=none", "--untracked-files=all"):
+                sys.exit("session-feedback: pinned feedback requires a clean checkout")
+        return base, head
+
+    base, head = subject()
+    bases = git("merge-base", "--all", base, head).splitlines()
+    if len(bases) != 1:
+        sys.exit("session-feedback: require one cumulative merge base")
+    # Include staged and unstaged tracked edits. Inspect new, non-ignored files
+    # for markers too, before a developer adds them to the index.
+    if git("ls-files", "--unmerged"):
+        sys.exit("session-feedback: stage the resolution of each unmerged index entry")
+    subprocess.run(["git", "diff", "--cached", "--check", bases[0], "--"], check=True)
+    subprocess.run(["git", "diff", "--check", bases[0], "--"], check=True)
+    markers = subprocess.run([
+        "git", "grep", "--untracked", "--exclude-standard", "-I", "-n", "-E",
+        r"^(<{7} |>{7} |={7}$)", "--", ".",
+    ])
+    if markers.returncode != 1:  # git grep returns 1 for a successful empty search.
+        return markers.returncode or 1
+
+    admitted = str(Path("scripts/cargo-admitted").resolve())
+    if args.package:
+        selector = ["--lib"] if args.lib else ["--test", args.test]
+        argv = ["test", "-p", args.package, "--profile", "agent", "--locked", *selector]
+        subprocess.run([admitted, "--preflight", *argv], check=True)
+        subprocess.run(["cargo", "fmt", "--check", "-p", args.package], check=True,
+                       env=dict(os.environ, RUSTUP_AUTO_INSTALL="0", CARGO_NET_OFFLINE="true"))
+        subprocess.run([admitted, *argv], check=True)
+
+    if args.candidate_set:
+        argv = ["run", "-p", "xtask", "--bin", "pr-candidate-set", "--profile", "agent",
+                "--locked", "--", "--live"]
+        subprocess.run([admitted, "--preflight", *argv], check=True)
+        subprocess.run([admitted, *argv], check=True)
+
+    if subject() != (base, head):
+        sys.exit("session-feedback: base or HEAD moved during feedback")
+    print(f"Local session feedback passed ({'clean commit' if args.expect_head else 'working copy'}, "
+          f"head={head}, base={base}, merge-base={bases[0]}).")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as exc:
+        print(f"session-feedback: {exc}", file=sys.stderr)
+        sys.exit(exc.returncode if exc.returncode > 0 else 1)
+    except OSError as exc:
+        sys.exit(f"session-feedback: {exc}")

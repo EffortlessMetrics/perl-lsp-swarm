@@ -219,11 +219,35 @@ scripts/cargo-admitted --preflight check -p perl-token --profile agent --locked 
 just agent-check perl-token --lib
 ```
 
+Run live authoring feedback from the checkout you are editing:
+
+```bash
+scripts/session-feedback origin/main
+scripts/session-feedback origin/main --candidate-set
+scripts/session-feedback origin/main --package perl-token --lib
+scripts/session-feedback origin/main --package perl-lsp-rs --test cli_smoke
+```
+
+The first command checks the index and working copy against their cumulative
+merge base and scans tracked and new non-ignored text files for conflict
+markers. The package forms also preflight the exact locked test, check package
+formatting, and run that test through the repository's storage admission.
+Use `--candidate-set` to check the candidate policy against live PR heads and
+issue cross-references using your authenticated `gh` session. The same validator
+publishes a full receipt on Swarm merge groups targeting `main` and on manual runs. Every six
+hours a read-only job checks GitHub for changed observations, including new
+cross-references and stale open heads. Its findings appear in the job log.
+For review, add `--expect-head <full-reviewed-commit>` in a clean checkout.
+A rebased head needs fresh feedback even when its tree is identical.
+The command prints local results. GitHub's required checks come from Actions
+on the candidate GitHub evaluates.
+
 | Situation | Command |
 | --- | --- |
 | Tool or environment problem | `just devex` |
 | Repository health or generated drift | `just doctor` |
-| Fast inner loop | `just pr-fast` |
+| Live coding-session feedback | `scripts/session-feedback <base> [--package PACKAGE --lib]` |
+| Local PR Fast portfolio | `just pr-fast` |
 | Full local merge gate | `just ci-gate` |
 | Plan build storage | `just devplane-init` — prints admitted paths without allocating directories or assessing capacity |
 | New agent package check/test | `scripts/cargo-admitted check -p <package> --profile agent --locked` / `scripts/cargo-admitted test -p <package> --profile agent --locked`, after exact-command preflight |

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("validate_gate_enforcement_contract.py")
@@ -190,9 +191,7 @@ _LIVE_CATALOG: tuple[dict, dict] | None = None
 def _live_catalog() -> tuple[dict, dict]:
     """Build the real workflow catalog and producer index once per process.
 
-    ``read_workflow`` shells out to git per tracked workflow file, so
-    rebuilding the catalog in every test method multiplies into hundreds of
-    subprocesses on Windows runners.
+    The catalog parses each tracked workflow; share it across live tests.
     """
     global _LIVE_CATALOG
     if _LIVE_CATALOG is None:
@@ -238,6 +237,131 @@ def _job_direct_children(job_block_lines: list[str]) -> list[str]:
         if indent == 4 and ":" in line:
             children.append(line.strip().split(":", 1)[0].strip().strip("'\""))
     return children
+
+
+class WorkflowCatalogCheckoutTests(unittest.TestCase):
+
+    def test_split_workflows_reserve_each_check_name_for_its_executing_phase(self) -> None:
+        workflows = contract.read_workflow_catalog(SCRIPT.parents[2])
+        admission = workflows[".github/workflows/ci.yml"]
+        group = workflows[".github/workflows/ci-group.yml"]
+        self.assertEqual(admission.events, {"pull_request", "workflow_dispatch"})
+        self.assertEqual(group.events, {"merge_group"})
+        manual = ("github.event_name == 'workflow_dispatch' && inputs.run_pr_fast == true && "
+                  "needs.draft-pr-check.outputs.run_ci == 'true' && "
+                  "needs.preflight-latest-check.outputs.is_latest == 'true'")
+        # The group caller has no dispatch inputs. Its inactive PR Smoke job
+        # keeps the explicit manual event guard, which a group cannot satisfy.
+        inactive_manual = manual.replace("inputs.run_pr_fast == true && ", "")
+        on_group = "github.event_name == 'merge_group'"
+        for job_id, context, owner, inactive, guard in (
+            ("pr-smoke", "PR Smoke (Fast Feedback, advisory)", admission, group, manual),
+            ("public-api-pr", "Public API Surface (facade PR)", group, admission, on_group),
+            ("semver-pr", "Semver Compatibility (facade PR)", group, admission, on_group),
+        ):
+            with self.subTest(job=job_id):
+                active_job, skipped_job = owner.jobs[job_id], inactive.jobs[job_id]
+                self.assertEqual(active_job.name, context)
+                self.assertTrue(active_job.name_static and skipped_job.name_static)
+                self.assertNotEqual(skipped_job.name, context)
+                # A rename must never conceal a second runnable job or let a
+                # skipped declaration stand in for the executable producer.
+                self.assertEqual(active_job.condition, guard)
+                self.assertEqual(skipped_job.condition, inactive_manual if job_id == "pr-smoke" else guard)
+
+    def test_sparse_checkout_must_materialize_every_tracked_workflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = fixture(root, REQUIRED)
+            extra = ".github/workflows/maintenance.yaml"
+            (root / extra).write_text("on: schedule\njobs: {}\n", encoding="utf-8")
+            commit_all(root)
+            # A legitimate partial checkout is clean, but is not a complete catalog.
+            run_git(root, "sparse-checkout", "set", "--no-cone",
+                    "/.ci/", "/.github/workflows/ci.yml")
+            self.assertFalse((root / extra).exists())
+            self.assertEqual(run_git(root, "status", "--porcelain"), "")
+            with self.assertRaisesRegex(ValueError, r"missing.*maintenance\.yaml"):
+                contract.validate(root, policy)
+            run_git(root, "sparse-checkout", "disable")
+            self.assertEqual(contract.validate(root, policy)["status"], "SUCCESS")
+
+    def test_catalog_checks_membership_once_and_preserves_file_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture(root, REQUIRED)
+            workflows = root / ".github/workflows"
+            (workflows / "subdir").mkdir()
+            expected = ["ci.yml", "nightly report.yaml"]
+            if os.name == "posix":
+                # Git -z distinguishes line breaks in legal POSIX filenames.
+                expected.extend(["a\rb.yml", "a\nb.yml"])
+            for name in [*expected[1:], "subdir/not-a-workflow.yml", "README.md"]:
+                (workflows / name).write_text("on: schedule\njobs: {}\n", encoding="utf-8")
+            commit_all(root)
+            with mock.patch.object(contract, "_git", wraps=contract._git) as git:
+                catalog = contract.read_workflow_catalog(root)
+            self.assertEqual(set(catalog), {f".github/workflows/{name}" for name in expected})
+            self.assertEqual(git.call_count, 1)
+            (workflows / "scratch.yaml").write_text("on: push\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"not tracked by git.*scratch\.yaml"):
+                contract.read_workflow_catalog(root)
+
+
+class ReadyResultPublisherTests(unittest.TestCase):
+    """Exercise the real protected caller and both registered Result producers."""
+
+    def validate_source(self, edit, duplicate=False):
+        root = SCRIPT.parents[2]
+        ready = contract.READY_WORKFLOW
+        group = ".github/workflows/ci-group.yml"
+        text = (root / ready).read_text()
+        changed = edit(text)
+        policy = (root / ".ci/policies/required-checks.toml").read_text()
+        rows = [part for part in policy.split("[[checks]]")[1:]
+                if part.lstrip().startswith('name = "Perl LSP CI Result"')]
+        self.assertEqual(len(rows), 2)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            for path, body in [(group, (root / group).read_text()), (ready, changed)]:
+                dest = repo / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(body)
+            if duplicate:
+                (repo / ".github/workflows/duplicate.yml").write_text(changed)
+            dest = repo / "policy.toml"
+            dest.write_text(policy_text("".join("[[checks]]" + row for row in rows)))
+            commit_all(repo)
+            return contract.validate(repo, dest)
+
+    def test_allowed_pair_is_disjoint_on_actual_phase_events(self):
+        result = self.validate_source(lambda x: x)
+        self.assertEqual("SUCCESS", result["status"], result["findings"])
+        self.assertEqual(result["live_enforcement_status"], "NOT_PROVEN")
+
+    def test_registered_ready_job_cannot_expose_a_skipped_or_dispatched_result(self):
+        cases = [
+            ("name: " + contract.READY_NAME_EXPRESSION, "name: Perl LSP CI Result"),
+            ("'Queue admission (inactive)'", "'Perl LSP CI Result'"),
+            ("if: " + contract.READY_GUARD, "if: false"),
+            ("if: " + contract.READY_GUARD, "if: " + contract.READY_GUARD + " && false"),
+            ("if: " + contract.READY_GUARD, "needs: previous\n    if: " + contract.READY_GUARD),
+            ("if: " + contract.READY_GUARD, "continue-on-error: true\n    if: " + contract.READY_GUARD),
+            ("  pull_request_target:", "  workflow_dispatch: {}\n  pull_request_target:"),
+        ]
+        for before, after in cases:
+            with self.subTest(change=after):
+                def mutate(source):
+                    self.assertIn(before, source)
+                    return source.replace(before, after, 1)
+                result = self.validate_source(mutate)
+                self.assertIn("invalid_ready_publisher", [finding["code"] for finding in result["findings"]])
+
+    def test_similarly_named_job_elsewhere_cannot_share_the_context(self):
+        result = self.validate_source(lambda s: s, duplicate=True)
+        codes = {finding["code"] for finding in result["findings"]}
+        self.assertIn("duplicate_emitted_context", codes)
+        self.assertIn("unverified_ready_name_expression", codes)
 
 
 class TrustedBaseRatchetRequiredShapeTests(unittest.TestCase):
@@ -1345,6 +1469,32 @@ def load_tests(loader, standard_tests, pattern):
     spec.loader.exec_module(module)
     standard_tests.addTests(loader.loadTestsFromModule(module))
     return standard_tests
+
+
+class BootstrapPublisherTests(unittest.TestCase):
+    def test_reviewed_sources_and_scope_are_exact(self):
+        root = SCRIPT.parents[2]
+        for (path, job_id), (name, _) in contract.BOOTSTRAP_NAMES.items():
+            with self.subTest(path=path, job=job_id):
+                flow = contract._parse_workflow(root / path, path)
+                job = flow.jobs[job_id]
+                self.assertTrue(contract._bootstrap_publisher(flow, job))
+                index = contract.build_producer_index({path: flow})
+                self.assertEqual(index[name], {event: [(path, job_id)] for event in contract._bootstrap_events(path)})
+                self.assertFalse(contract._bootstrap_publisher(flow._replace(path="other.yml"), job))
+                self.assertFalse(contract._bootstrap_publisher(flow, job._replace(job_id="other")))
+                self.assertFalse(contract._bootstrap_publisher(flow, job._replace(name_expression="wrong")))
+                # Actual changed bytes must refuse even when the two terminal
+                # names and original workflow/job coordinates are unchanged.
+                text = (root / path).read_text()
+                old = "c0f1524410e458fc11ecfcec447d89f3155cb3bd"
+                self.assertIn(old, text)
+                with tempfile.TemporaryDirectory() as directory:
+                    changed = Path(directory) / "workflow.yml"
+                    changed.write_text(text.replace(old, "a" * 40))
+                    stale = contract._parse_workflow(changed, path)
+                    self.assertFalse(contract._bootstrap_publisher(stale, stale.jobs[job_id]))
+                    self.assertNotIn(name, contract.build_producer_index({path: stale}))
 
 
 if __name__ == "__main__":

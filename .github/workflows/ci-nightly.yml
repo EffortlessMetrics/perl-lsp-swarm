@@ -10,8 +10,8 @@ name: CI (Nightly)
 on:
   pull_request:
     branches: [ main, master ]
-    # Keep label-gated jobs alive after the label is applied.
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    # Only adding an explicit job label requests this work.
+    types: [labeled]
   schedule:
     # Run nightly at 3am UTC
     - cron: '0 3 * * *'
@@ -85,7 +85,7 @@ on:
 
 # Cancel in-flight runs on new pushes (saves minutes)
 concurrency:
-  group: ci-nightly-${{ github.event.pull_request.number || github.ref }}
+  group: ci-nightly-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name == 'queue-admission' && format('-admission-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
 
 permissions:
@@ -106,7 +106,8 @@ jobs:
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.run_mutation) ||
       (github.event_name == 'pull_request' &&
-       contains(github.event.pull_request.labels.*.name, 'ci:mutation'))
+       (contains(github.event.pull_request.labels.*.name, 'ci:mutation') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:mutation')))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -139,7 +140,8 @@ jobs:
     if: |
       (github.event_name == 'workflow_dispatch' && inputs.run_benchmarks) ||
       github.event_name == 'schedule' ||
-      contains(github.event.pull_request.labels.*.name, 'ci:bench')
+      (contains(github.event.pull_request.labels.*.name, 'ci:bench') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:bench'))
     runs-on: ubuntu-24.04
 
     steps:
@@ -455,8 +457,10 @@ jobs:
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.run_real_repo_latency) ||
       (github.event_name == 'pull_request' &&
-       (contains(github.event.pull_request.labels.*.name, 'ci:bench') ||
-        contains(github.event.pull_request.labels.*.name, 'ci:real-repo-latency')))
+       ((contains(github.event.pull_request.labels.*.name, 'ci:bench') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:bench')) ||
+        (contains(github.event.pull_request.labels.*.name, 'ci:real-repo-latency') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:real-repo-latency'))))
     runs-on: ubuntu-24.04
 
     steps:
@@ -500,7 +504,8 @@ jobs:
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.run_corpus_differential) ||
       (github.event_name == 'pull_request' &&
-       contains(github.event.pull_request.labels.*.name, 'ci:corpus-differential'))
+       (contains(github.event.pull_request.labels.*.name, 'ci:corpus-differential') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:corpus-differential')))
     runs-on: ubuntu-24.04
 
     steps:
@@ -545,7 +550,8 @@ jobs:
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.run_memory) ||
       (github.event_name == 'pull_request' &&
-       contains(github.event.pull_request.labels.*.name, 'ci:memory'))
+       (contains(github.event.pull_request.labels.*.name, 'ci:memory') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:memory')))
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -874,7 +880,8 @@ jobs:
     if: |
       (github.event_name == 'workflow_dispatch' && inputs.run_tautology) ||
       (github.event_name == 'pull_request' &&
-       contains(github.event.pull_request.labels.*.name, 'ci:strict'))
+       (contains(github.event.pull_request.labels.*.name, 'ci:strict') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:strict')))
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -905,7 +912,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.run_semver) ||
       github.event_name == 'schedule' ||
       (github.event_name == 'pull_request' &&
-       contains(github.event.pull_request.labels.*.name, 'ci:semver'))
+       (contains(github.event.pull_request.labels.*.name, 'ci:semver') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:semver')))
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -1065,7 +1073,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.run_scorecard) ||
       github.event_name == 'schedule' ||
       (github.event_name == 'pull_request' &&
-       contains(github.event.pull_request.labels.*.name, 'ci:metrics-ratchet'))
+       (contains(github.event.pull_request.labels.*.name, 'ci:metrics-ratchet') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:metrics-ratchet')))
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -1102,7 +1111,8 @@ jobs:
     if: |
       (github.event_name == 'workflow_dispatch' && inputs.run_clippy_strict) ||
       (github.event_name == 'pull_request' &&
-       contains(github.event.pull_request.labels.*.name, 'ci:strict'))
+       (contains(github.event.pull_request.labels.*.name, 'ci:strict') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:strict')))
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -1138,7 +1148,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.run_perl_kwalitee) ||
       github.event_name == 'schedule' ||
       (github.event_name == 'pull_request' &&
-       contains(github.event.pull_request.labels.*.name, 'ci:kwalitee'))
+       (contains(github.event.pull_request.labels.*.name, 'ci:kwalitee') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:kwalitee')))
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

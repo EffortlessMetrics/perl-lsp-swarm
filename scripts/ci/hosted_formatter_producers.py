@@ -36,6 +36,11 @@ PR_FAST_TIER = "pr_fast"
 PR_SMOKE_JOB = "pr-smoke"
 RUST_SMALL_WORKFLOW = ".github/workflows/em-ci-routed-rust.yml"
 CI_WORKFLOW = ".github/workflows/ci.yml"
+GROUP_WORKFLOW = ".github/workflows/ci-group.yml"
+FORMATTER_EVENTS = {
+    CI_WORKFLOW: {"pull_request", "workflow_dispatch"},
+    GROUP_WORKFLOW: {"merge_group"},
+}
 RUST_SMALL_LANE_JOBS = frozenset(
     {
         "rust-small-cx53",
@@ -268,9 +273,10 @@ def undeclared_hosted_formatter_sites(workflows: dict[str, str]) -> list[str]:
             ):
                 declared = True
             if (
-                path == CI_WORKFLOW
+                path in FORMATTER_EVENTS
                 and job_id == DEDICATED_JOB_ID
                 and has_receipt_producer
+                and not (has_cargo_fmt or has_xtask_fmt or rust_checks_runs_fmt(body) or workspace_rustfmt_check(body))
             ):
                 declared = True
             if path == CI_WORKFLOW and job_id == PR_SMOKE_JOB:
@@ -286,8 +292,18 @@ def validate_hosted_formatter_inventory(
     execution_policy: dict[str, Any],
     gate_policy: str,
     required_checks: dict[str, Any],
-    workflows: dict[str, str] | None = None,
+    workflows: dict[str, str],
 ) -> None:
+    if GROUP_WORKFLOW not in workflows:
+        raise AssertionError("group formatter workflow is missing")
+    for source in (ci_workflow, workflows[GROUP_WORKFLOW]):
+        validate_formatter_shards(source)
+        validate_dedicated_site(source)
+    validate_formatter_policy(required_checks)
+    check_common_inventory(workflows, execution_policy, gate_policy)
+
+
+def validate_formatter_shards(ci_workflow: str) -> None:
     lanes = merge_gate_shard_lanes(ci_workflow)
     if META_SHARD_NAME not in lanes:
         raise AssertionError("meta shard is missing from merge-gate-shards")
@@ -301,6 +317,8 @@ def validate_hosted_formatter_inventory(
                 f"{name} shard must not host a duplicate fmt producer (#9959)"
             )
 
+
+def check_common_inventory(workflows: dict[str, str], execution_policy: dict[str, Any], gate_policy: str) -> None:
     execution_gates = execution_policy.get("gates")
     if not isinstance(execution_gates, dict):
         raise AssertionError("gate-shard-execution policy is missing gates")
@@ -326,40 +344,52 @@ def validate_hosted_formatter_inventory(
     if "cargo xtask commit-check rustfmt_staged" not in staged_row:
         raise AssertionError("rustfmt_staged command drifted")
 
+    undeclared = undeclared_hosted_formatter_sites(workflows)
+    if undeclared:
+        raise AssertionError(
+            "undeclared hosted formatter producer: " + ", ".join(undeclared)
+        )
+
+
+def validate_dedicated_site(ci_workflow: str) -> None:
     dedicated_active = dedicated_job_active(ci_workflow)
     if "scripts/ci/rustfmt_check.py" not in dedicated_active:
         raise AssertionError("dedicated rust-formatting producer must keep rustfmt_check.py")
     if "scripts/ci/verify_rustfmt_receipt.py" not in dedicated_active:
         raise AssertionError("dedicated rust-formatting producer must keep receipt verification")
 
-    undeclared = undeclared_hosted_formatter_sites(
-        workflows
-        if workflows is not None
-        else {CI_WORKFLOW: ci_workflow}
-    )
-    if undeclared:
-        raise AssertionError(
-            "undeclared hosted formatter producer: " + ", ".join(undeclared)
-        )
-
     if "Keep the existing advisory `fmt` meta-shard during the parity window" in ci_workflow:
         raise AssertionError(
             "parity-window comment must not keep retired meta fmt as current authority"
         )
 
+
+def validate_formatter_policy(required_checks: dict[str, Any]) -> None:
     entries = [
         item
         for item in required_checks.get("checks", [])
         if isinstance(item, dict) and item.get("name") == DEDICATED_CONTEXT_NAME
     ]
-    if len(entries) != 1:
-        raise AssertionError("policy must contain exactly one dedicated formatter context")
-    entry = entries[0]
+    if (len(entries) != len(FORMATTER_EVENTS)
+            or {entry.get("workflow") for entry in entries} != FORMATTER_EVENTS.keys()):
+        raise AssertionError("policy must contain exactly one formatter context for each owning workflow")
+    for entry in entries:
+        events = entry.get("events", [])
+        registered = set(events)
+        required = FORMATTER_EVENTS[entry["workflow"]]
+        allowed = required | {"push"} if entry["workflow"] == CI_WORKFLOW else required
+        if len(events) != len(registered) or not required <= registered <= allowed:
+            raise AssertionError("formatter policy must match the owning workflow events")
+        validate_formatter_entry(entry)
+
+
+def validate_formatter_entry(entry: dict[str, Any]) -> None:
+    if entry.get("job") != DEDICATED_JOB_ID:
+        raise AssertionError("formatter policy must name the owning job")
     if (
         entry.get("required") is not False
         or entry.get("policy_role") != "advisory"
         or entry.get("enforcement") != "neither"
-        or entry.get("job") != DEDICATED_JOB_ID
     ):
         raise AssertionError(
             "dedicated formatter context must remain advisory; live blocking stays on Rust Small"
@@ -371,5 +401,7 @@ def validate_hosted_formatter_inventory(
             "dedicated formatter policy must declare the current parity relationship; "
             f"missing {missing!r}"
         )
+    if "9959" not in reason:
+        raise AssertionError("formatter policy must record meta-shard fmt retirement")
     if "synthesize" in reason and "pass" in reason:
         raise AssertionError("policy reason must not describe synthesizing a formatter pass")

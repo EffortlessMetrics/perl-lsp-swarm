@@ -2332,6 +2332,8 @@ class CancelledBeforeSchedulingTests(unittest.TestCase):
 
         def request(args, **kwargs):
             requests.append(args)
+            if "/workflows/ci-group.yml/runs?event=merge_group" in args[2]:
+                return SimpleNamespace(returncode=0, stdout='{"workflow_runs":[]}', stderr="")
             if args[-2:] == ["--jq", ".total_count"]:
                 return SimpleNamespace(returncode=count_returncode, stdout=count_stdout, stderr="")
             self.assertIn("/check-runs?", args[3])

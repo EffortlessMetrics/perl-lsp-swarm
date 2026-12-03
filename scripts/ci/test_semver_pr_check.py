@@ -29,6 +29,10 @@ def write_stub_cargo(bin_dir: Path, failing_crates: set[str]) -> None:
             f"""\
             #!/usr/bin/env bash
             set -euo pipefail
+            if [[ "$*" == "--version" ]]; then
+              echo "cargo 1.100.0"
+              exit 0
+            fi
             if [[ "${{1:-}}" != "semver-checks" ]]; then
               echo "stub cargo: unexpected argv $*" >&2
               exit 127

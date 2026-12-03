@@ -2679,7 +2679,7 @@ jobs:
         assert_eq!(
             row.save_authority_source,
             SaveAuthoritySource::EventAndRefGuard,
-            "pr-candidate-set.yml guards on schedule/dispatch AND the default-branch ref: {row:#?}"
+            "pr-candidate-set.yml guards on dispatch AND the default-branch ref: {row:#?}"
         );
         assert_eq!(row.writer_disposition, WriterDisposition::TrustedGuarded, "{row:#?}");
     }

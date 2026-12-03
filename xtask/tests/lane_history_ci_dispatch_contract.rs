@@ -5,11 +5,9 @@
 //! ci.yml's `workflow_dispatch` declares required `base_sha`/`head_sha`
 //! inputs (#13019). The lane-history producer dispatched it bare, every
 //! scheduled run failed with HTTP 422, and the generated refresh PR's
-//! required checks never populated. These tests pin the repaired contract:
-//! the step resolves the created PR's recorded base/head identity, refuses
-//! to prove a moved subject, passes both SHAs to ci.yml only, keeps the
-//! other dispatches bare and independent, and fails the step when any
-//! lookup or dispatch fails.
+//! required checks never populated. The #17903 staged cutover preserves
+//! metadata dispatch and freshness/failure behavior, while product qualification
+//! is requested separately for the selected candidate through #17900.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -165,10 +163,9 @@ fn test_dispatch_step_declares_subject_identity_env() -> Result<(), Box<dyn std:
     Ok(())
 }
 
-/// The step must resolve the PR's recorded base/head through gh, pass both
-/// to ci.yml, and refuse to dispatch ci.yml for a moved subject (#15100).
+/// Retain generated-subject freshness while forbidding implicit product proof.
 #[test]
-fn test_dispatch_step_binds_ci_subject_inputs() -> Result<(), Box<dyn std::error::Error>> {
+fn test_metadata_step_preserves_subject_identity() -> Result<(), Box<dyn std::error::Error>> {
     let step = dispatch_step()?;
     assert!(
         step.run.contains("gh pr view \"$PR_NUMBER\" --json baseRefOid,headRefOid"),
@@ -176,9 +173,9 @@ fn test_dispatch_step_binds_ci_subject_inputs() -> Result<(), Box<dyn std::error
         step.run
     );
     assert!(
-        step.run.contains("-f \"base_sha=$base_sha\"")
-            && step.run.contains("-f \"head_sha=$head_sha\""),
-        "ci.yml dispatch must pass the resolved base_sha/head_sha inputs (#13019):\n{}",
+        !step.run.contains("-f \"base_sha=$base_sha\"")
+            && !step.run.contains("-f \"head_sha=$head_sha\""),
+        "publication must not request product qualification (#17903):\n{}",
         step.run
     );
     assert!(
@@ -195,23 +192,33 @@ fn test_dispatch_step_binds_ci_subject_inputs() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-/// Every required dispatch registration's workflow must be raised on the
-/// generated PR, plus the lane-history validator. Merge-group-only producers
-/// are outside this event's scope and must not acquire a manual trigger merely
-/// to satisfy this inventory.
+/// Publication raises only title, payload and gate metadata.
 #[test]
-fn test_dispatch_set_covers_required_checks() -> Result<(), Box<dyn std::error::Error>> {
+fn test_dispatch_set_contains_only_metadata() -> Result<(), Box<dyn std::error::Error>> {
     let step = dispatch_step()?;
     let order = dispatch_order(&step.run)?;
     let dispatched: BTreeSet<String> = order.iter().cloned().collect();
 
     let policy_path = project_root().join(".ci/policies/required-checks.toml");
     let policy: TomlValue = toml::from_str(&fs::read_to_string(policy_path)?)?;
-    let required = required_workflows(&policy)?;
+    let mut required = required_workflows(&policy)?;
+    for product in ["ci.yml", "em-ci-routed-rust.yml", "ripr.yml"] {
+        required.remove(product);
+        assert!(!dispatched.contains(product), "publication cannot dispatch {product}");
+    }
     assert!(
         required.is_subset(&dispatched),
         "generated-PR dispatch set must cover every required-check workflow; missing: {:?}",
         required.difference(&dispatched).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        dispatched,
+        BTreeSet::from([
+            "pr-title-check.yml".to_string(),
+            "validate-ci-lane-history.yml".to_string(),
+            "gate-enforcement-contract.yml".to_string(),
+        ]),
+        "publication may dispatch only the retained metadata set"
     );
     assert!(
         dispatched.contains("validate-ci-lane-history.yml"),
@@ -255,14 +262,8 @@ mod simulation {
         if fail { spec.error("lookup failed") } else { spec.stdout(format!("{stdout}\n")) }
     }
 
-    fn workflow_run(workflow: &str, fail: bool, with_subject: bool) -> ExpectedExternalCommand {
-        let mut argv = strs(&["workflow", "run", workflow, "--ref", DISPATCH_BRANCH]);
-        if with_subject {
-            argv.push("-f".into());
-            argv.push(format!("base_sha={BASE_SHA}"));
-            argv.push("-f".into());
-            argv.push(format!("head_sha={HEAD_SHA}"));
-        }
+    fn workflow_run(workflow: &str, fail: bool) -> ExpectedExternalCommand {
+        let argv = strs(&["workflow", "run", workflow, "--ref", DISPATCH_BRANCH]);
         let spec = ExpectedExternalCommand::exact("gh", argv);
         if fail { spec.error("dispatch failed") } else { spec.stdout("") }
     }
@@ -288,9 +289,6 @@ mod simulation {
         let step = dispatch_step()?;
         let order = dispatch_order(&step.run)?;
         let mut fixture = ExternalCommandFixture::new();
-        let identity_ok =
-            !scenario.fail_pr_view && scenario.move_after_call.is_none_or(|(call, _)| call > 1);
-        let initial_head_ok = scenario.pr_json.contains(HEAD_SHA);
         if scenario.fail_pr_view {
             fixture = fixture.expect(pr_view(scenario.pr_json, 1, true));
         } else if let Some((after_call, after_json)) = scenario.move_after_call {
@@ -302,20 +300,9 @@ mod simulation {
         } else {
             fixture = fixture.expect(pr_view(scenario.pr_json, 3, false));
         }
-        let skip_ci = scenario.fail_pr_view
-            || !initial_head_ok
-            || scenario.move_after_call.is_some_and(|(call, _)| call == 2);
         for workflow in &order {
-            let is_ci = workflow == "ci.yml";
-            if is_ci && skip_ci {
-                continue;
-            }
             let fail = scenario.fail_workflow == Some(workflow.as_str());
-            fixture = fixture.expect(workflow_run(
-                workflow,
-                fail,
-                is_ci && identity_ok && initial_head_ok,
-            ));
+            fixture = fixture.expect(workflow_run(workflow, fail));
         }
         let env = HermeticCommandEnv::install("gh", &fixture)?;
         let output = env.run_bash(
@@ -339,20 +326,11 @@ mod simulation {
     fn expected_calls(order: &[String]) -> Vec<String> {
         order
             .iter()
-            .map(|workflow| {
-                if workflow == "ci.yml" {
-                    format!(
-                        "workflow run {workflow} --ref {DISPATCH_BRANCH} -f base_sha={BASE_SHA} -f head_sha={HEAD_SHA}"
-                    )
-                } else {
-                    format!("workflow run {workflow} --ref {DISPATCH_BRANCH}")
-                }
-            })
+            .map(|workflow| format!("workflow run {workflow} --ref {DISPATCH_BRANCH}"))
             .collect()
     }
 
-    /// A healthy run dispatches ci.yml with the resolved PR identity and the
-    /// remaining workflows bare, in loop order (#15100).
+    /// Healthy publication dispatches only metadata, in loop order.
     #[test]
     fn test_all_success_dispatch_passes_subject_identity() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -369,14 +347,13 @@ mod simulation {
             "all-success dispatch run failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(calls, expected_calls(&order), "ci.yml must receive the exact PR identity");
+        assert_eq!(calls, expected_calls(&order), "metadata dispatch must retain exact arguments");
         Ok(())
     }
 
-    /// A failed identity lookup must fail the step, skip the ci.yml
-    /// dispatch, and still attempt the other workflows (#15100).
+    /// Failed identity lookup stays red while metadata checks remain independent.
     #[test]
-    fn test_failed_identity_lookup_skips_ci_dispatch() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_failed_identity_lookup_stays_red() -> Result<(), Box<dyn std::error::Error>> {
         let step = dispatch_step()?;
         let order = dispatch_order(&step.run)?;
         let (output, calls) = run_scenario(DispatchScenario {
@@ -386,16 +363,7 @@ mod simulation {
             move_after_call: None,
         })?;
         assert!(!output.status.success(), "a failed identity lookup must fail the step");
-        assert!(
-            !calls.iter().any(|call| call.contains("ci.yml")),
-            "ci.yml must not be dispatched without a resolved subject: {calls:?}"
-        );
-        let bare: Vec<String> = order
-            .iter()
-            .filter(|workflow| *workflow != "ci.yml")
-            .map(|workflow| format!("workflow run {workflow} --ref {DISPATCH_BRANCH}"))
-            .collect();
-        assert_eq!(calls, bare, "the other workflows must still be attempted");
+        assert_eq!(calls, expected_calls(&order), "all metadata must still be attempted");
         Ok(())
     }
 
@@ -413,16 +381,7 @@ mod simulation {
             move_after_call: None,
         })?;
         assert!(!output.status.success(), "a moved head must fail the step");
-        assert!(
-            !calls.iter().any(|call| call.contains("ci.yml")),
-            "ci.yml must not be dispatched for a moved subject: {calls:?}"
-        );
-        let bare: Vec<String> = order
-            .iter()
-            .filter(|workflow| *workflow != "ci.yml")
-            .map(|workflow| format!("workflow run {workflow} --ref {DISPATCH_BRANCH}"))
-            .collect();
-        assert_eq!(calls, bare, "the other workflows must still be attempted");
+        assert_eq!(calls, expected_calls(&order), "all metadata must still be attempted");
         Ok(())
     }
 
@@ -445,13 +404,11 @@ mod simulation {
         Ok(())
     }
 
-    /// A head that moves after the initial lookup but before the ci.yml
-    /// dispatch must be caught by the per-dispatch re-resolution: ci.yml is
-    /// skipped and the step fails rather than proving the moved subject
-    /// (#15100 TOCTOU guard). Lookup order in the step is: initial resolve
-    /// (1), ci.yml pre-dispatch re-resolve (2), post-loop re-resolve (3).
+    /// A generated head moving during metadata dispatch must fail the step.
+    /// Lookup order is initial resolve, then post-loop re-resolve.
     #[test]
-    fn test_head_moving_before_ci_dispatch_is_caught() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_head_moving_during_metadata_dispatch_is_caught()
+    -> Result<(), Box<dyn std::error::Error>> {
         let step = dispatch_step()?;
         let order = dispatch_order(&step.run)?;
         let moved = "fedcba9876543210fedcba9876543210fedcba98";
@@ -463,42 +420,7 @@ mod simulation {
             move_after_call: Some((2, after.as_str())),
         })?;
         assert!(!output.status.success(), "a head moving mid-step must fail the step");
-        assert!(
-            !calls.iter().any(|call| call.contains("ci.yml")),
-            "ci.yml must not be dispatched once the subject moved: {calls:?}"
-        );
-        let bare: Vec<String> = order
-            .iter()
-            .filter(|workflow| *workflow != "ci.yml")
-            .map(|workflow| format!("workflow run {workflow} --ref {DISPATCH_BRANCH}"))
-            .collect();
-        assert_eq!(calls, bare, "the other workflows must still be attempted");
-        Ok(())
-    }
-
-    /// A head that moves after the ci.yml dispatch is caught by the
-    /// post-loop re-resolution: the dispatch already landed on the
-    /// then-verified subject, but the step must fail loudly because later
-    /// checks may name different subjects (#15100 TOCTOU guard).
-    #[test]
-    fn test_head_moving_after_ci_dispatch_fails_the_step() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let step = dispatch_step()?;
-        let order = dispatch_order(&step.run)?;
-        let moved = "fedcba9876543210fedcba9876543210fedcba98";
-        let after = pr_json(BASE_SHA, moved);
-        let (output, calls) = run_scenario(DispatchScenario {
-            pr_json: &pr_json(BASE_SHA, HEAD_SHA),
-            fail_pr_view: false,
-            fail_workflow: None,
-            move_after_call: Some((3, after.as_str())),
-        })?;
-        assert!(!output.status.success(), "a post-dispatch head move must fail the step");
-        assert_eq!(
-            calls,
-            expected_calls(&order),
-            "the ci.yml dispatch already landed on the verified subject"
-        );
+        assert_eq!(calls, expected_calls(&order), "all metadata must still be attempted");
         Ok(())
     }
 }

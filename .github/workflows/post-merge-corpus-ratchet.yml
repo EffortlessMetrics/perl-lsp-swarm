@@ -5,14 +5,6 @@ name: Post-Merge Corpus Ratchet
 # minimal job proposes the two generated files through a reviewable PR.
 
 on:
-  pull_request:
-    branches: [main, master]
-    types: [opened, synchronize, reopened]
-    paths:
-      - '.ci/cpan-top-1000-distributions.txt'
-      - '.ci/cpan-top-50-distributions.txt'
-      - 'xtask/src/main.rs'
-      - 'xtask/src/tasks/mod.rs'
   schedule:
     - cron: '0 8 * * *'
   workflow_dispatch:
@@ -37,7 +29,6 @@ jobs:
   corpus-ratchet-bounded:
     name: CPAN corpus (bounded — top 50)
     if: |
-      github.event_name == 'pull_request' ||
       (github.event_name == 'workflow_dispatch' &&
        (github.event.inputs.mode == 'bounded' || github.event.inputs.mode == ''))
     runs-on: ubuntu-24.04
@@ -49,6 +40,7 @@ jobs:
       - name: Checkout bounded analysis tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 1
           persist-credentials: false
 
@@ -91,9 +83,11 @@ jobs:
         run: test -d "$GITHUB_WORKSPACE/target/cpan-corpus-bounded/lib/perl5"
 
       - name: Sweep bounded corpus and emit receipt
+        id: sweep
         run: |
           set -euo pipefail
           mkdir -p target/corpus-receipts
+          rm -f -- target/corpus-receipts/bounded-sweep.json
           cargo xtask cpan-corpus sweep \
             --install-dir target/cpan-corpus-bounded \
             --output target/corpus-receipts/bounded-sweep.json

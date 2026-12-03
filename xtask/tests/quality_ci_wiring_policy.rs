@@ -225,19 +225,26 @@ fn pr_smoke_publishes_failing_gate_names_through_the_reporter() -> Result<()> {
         "the reporter must read the producer's `gate_name` field, not `name`"
     );
 
-    // Extraction only buys proof while the self-tests actually run, and they
-    // run on a path filter naming both halves.
-    let self_tests = fs::read_to_string(root.join(".github/workflows/ci-gate-self-tests.yml"))?;
+    let paths = fs::read_to_string(root.join(".ci/ci-gate-self-tests/group.paths"))?;
     for required in [
         "scripts/ci/summarize_pr_fast_gates.py",
         "scripts/ci/test_summarize_pr_fast_gates.py",
-        "python3 -m unittest scripts.ci.test_summarize_pr_fast_gates",
     ] {
         ensure!(
-            self_tests.contains(required),
-            "the gate self-test workflow must carry `{required}`"
+            paths.lines().any(|path| path == required),
+            "missing group selection for {required}"
         );
     }
+    let self_tests = fs::read_to_string(root.join(".github/workflows/ci-gate-self-tests.yml"))?;
+    let job = serde_yaml_ng::from_str::<Value>(&self_tests)?;
+    let steps = &job["jobs"]["check-pr-review-convergence-self-test"]["steps"];
+    ensure!(
+        steps
+            .as_sequence()
+            .is_some_and(|steps| steps.iter().any(|step| step["run"].as_str()
+                == Some("python3 -m unittest scripts.ci.test_summarize_pr_fast_gates"))),
+        "the gate self-test job must execute the reporter regression"
+    );
     Ok(())
 }
 

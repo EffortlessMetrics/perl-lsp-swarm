@@ -41,11 +41,11 @@ Many gates roll up under a single lane (e.g. all `pr_fast` gates contribute to t
 number of gates (e.g. `lsp_tier_a`) span two lanes.
 
 Current state — regenerate with `python3 scripts/ci/validate_gate_lane_mapping.py --strict`,
-which is the authority for these counts. Last refreshed 2026-11-04
-(baseline-canonicality gate in the merge-gate meta shard; #18736):
+which is the authority for these counts. Last refreshed 2026-12-02
+for selected packaging and Cargo security jobs in #19326:
 
 - 99 gates in `.ci/gate-policy.yaml`
-- 26 lanes in `policy/ci-lanes.toml`
+- 29 lanes in `policy/ci-lanes.toml`
 - 99 / 99 gates have at least one lane mapping
 - 0 gates point at a non-existent lane
 
@@ -73,9 +73,10 @@ which is the authority for these counts. Last refreshed 2026-11-04
 Lanes without any gate mapping today: `pr_plan`, `draft_guard`, `preflight_latest`,
 `merge_gate_aggregate`, `lsp_memory_smoke`, `windows_guardrails`, `ripr_advisory`,
 `memory_plateau`, `vscode_smoke_matrix`, `vscode_installed_first_hour_windows`,
-`droid_auto_review`, `critic_rule_proof`.
+`droid_auto_review`, `critic_rule_proof`, `publish_dry_run_group`, `cargo_audit_group`, `cargo_deny_group`.
 These either have no `.ci/gate-policy.yaml` entry (workflow-level controls, not
-gates) or run under standalone workflows.
+gates) or run as jobs outside the gate-policy runner. The selected merge-group
+packaging job runs the full publish dry run directly. Two scoped security jobs run Cargo audit and deny.
 
 Advisory applies to registration, not to readers. The required
 `Perl LSP Rust Small Result` context consumes `CI Gate shard` results from
@@ -85,7 +86,7 @@ blocks the required lane even though no `CI Gate shard` context is itself a
 required check. See
 [Merge-ready protocol → the main-red refusal](./merge-ready-protocol.md#the-main-red-refusal-makes-advisory-gate-shards-de-facto-required-16196).
 
-The two lists above partition the lane set: 14 mapped + 12 unmapped = 26 lanes,
+The two lists above partition the lane set: 14 mapped + 15 unmapped = 29 lanes,
 matching the count block. Both are checkable against
 `scripts/ci/validate_gate_lane_mapping.py` and `policy/ci-lanes.toml`; if the
 arithmetic stops reconciling, this page has drifted from its stated authority.

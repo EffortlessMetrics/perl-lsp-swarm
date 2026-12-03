@@ -451,14 +451,16 @@ class WorkflowControls(unittest.TestCase):
     def test_existing_job_reaches_cohort_suite_for_both_source_paths(self):
         root = Path(__file__).resolve().parents[2]
         workflow = (root / '.github/workflows/ci-gate-self-tests.yml').read_text()
-        triggers = workflow.split('\n  pull_request:', 1)[1].split('\njobs:', 1)[0]
+        triggers = (root / '.ci/ci-gate-self-tests/group.paths').read_text().splitlines()
         for path in ('scripts/cargo_cohort.py', 'scripts/tests/test_cargo_cohort.py'):
-            self.assertIn("      - '" + path + "'", triggers.splitlines())
+            self.assertIn(path, triggers)
         job = workflow.split('\n  cargo-admitted-storage-self-test:', 1)[1].split('\n  cargo-toolchain-guard-self-test:', 1)[0]
         run = "python3 -m unittest discover -s scripts/tests -p 'test_cargo_cohort.py' -v"
         self.assertIn('        run: ' + run, job.splitlines())
         self.assertNotIn('continue-on-error:', job)
-        self.assertNotIn('if:', job)
+        # Only the common native-group/manual entry guard may select this job.
+        self.assertEqual([line for line in job.splitlines() if 'if:' in line],
+                         ['    if: *self_test_event'])
         self.assertNotIn('|| true', job)
         if sys.platform != 'linux':
             return  # Existing owning job is Ubuntu; no native Windows claim.

@@ -1040,16 +1040,12 @@ fn exact_byte_digests_keep_trailing_blank_line_and_final_newline_states_distinct
 
 #[test]
 fn hermetic_host_ci_triggers_on_the_production_formatter_crate() -> Result<()> {
-    // perl-lsp-rs-core depends on perl-lsp-perltidy and invokes its native
-    // formatter, so a PR changing only the formatter crate must re-run the
-    // end-to-end save proof (#12763 thread 3864145182).
-    let workflow = fs::read_to_string(repo_root().join(".github/workflows/vim-hermetic-host.yml"))
-        .context("reading .github/workflows/vim-hermetic-host.yml")?;
-    // The ratchet is coverage of the formatter crate, not one spelling of it.
-    // A blanket `crates/**` covers it strictly more broadly than the named
-    // entry; narrowing to any filter that reaches neither still fails here.
+    // The native host must still exercise the formatter on a group that changes it.
+    let filters = fs::read_to_string(
+        repo_root().join(".ci/editor-clients/group-paths/vim-hermetic-host.paths"),
+    )?;
     let covered =
-        workflow.contains("\"crates/perl-lsp-perltidy/**\"") || workflow.contains("\"crates/**\"");
+        filters.lines().any(|line| matches!(line, "crates/perl-lsp-perltidy/**" | "crates/**"));
     ensure!(
         covered,
         "the hermetic host workflow path filter must reach crates/perl-lsp-perltidy \

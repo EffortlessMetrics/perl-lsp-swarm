@@ -1,0 +1,8 @@
+crates/perl-lsp*/**
+crates/perl-dap*/**
+crates/perl-lsp-ux-tests/**
+vscode-extension/**
+features.toml
+.github/workflows/ux-regression-gate.yml
+xtask/src/main.rs
+xtask/src/tasks/mod.rs

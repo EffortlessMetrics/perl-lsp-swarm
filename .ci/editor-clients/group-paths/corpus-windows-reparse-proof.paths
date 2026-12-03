@@ -1,0 +1,9 @@
+crates/perl-corpus/**
+crates/perl-tdd-support/src/symlink_privilege.rs
+crates/perl-tdd-support/src/windows_fs.rs
+xtask/src/publication_drift/**
+xtask/tests/corpus_windows_reparse_cache_contract.rs
+Cargo.toml
+Cargo.lock
+.github/workflows/corpus-windows-reparse-proof.yml
+.github/actions/corpus-windows-reparse-proof/action.yml

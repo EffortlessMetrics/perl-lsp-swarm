@@ -73,6 +73,134 @@
       "notes": null
     },
     {
+      "id": "ci-group/corpus-windows-reparse-proof/0",
+      "workflow": "ci-group.yml",
+      "job": "corpus-windows-reparse-proof",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "github.event_name == 'merge_group' && fromJSON(needs.public-api-pr.outputs.editor_lanes)['corpus-windows-reparse-proof'] == true",
+      "step_condition": null,
+      "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+      "save_authority_source": "ref_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "corpus-windows-reparse-proof-${{ hashFiles('Cargo.lock') }}",
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "trusted_guarded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/cpan-corpus-bounded/0",
+      "workflow": "ci-group.yml",
+      "job": "cpan-corpus-bounded",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "needs.public-api-pr.outputs.cpan_bounded == 'true'",
+      "step_condition": null,
+      "save_condition": "false",
+      "save_authority_source": "event_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "post-merge-corpus-ratchet-${{ hashFiles('Cargo.lock') }}",
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "reviewed_exception",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/cpan-corpus-bounded/1",
+      "workflow": "ci-group.yml",
+      "job": "cpan-corpus-bounded",
+      "step_name": "Restore CPAN corpus cache (bounded)",
+      "action": "actions/cache/restore",
+      "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+      "capability": "restore_only",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "needs.public-api-pr.outputs.cpan_bounded == 'true'",
+      "step_condition": null,
+      "save_condition": null,
+      "save_authority_source": "absent",
+      "payload_class": "corpus_setup",
+      "cached_paths": [
+        "target/cpan-corpus-bounded"
+      ],
+      "key_dimensions": {
+        "key": "cpan-corpus-bounded-${{ runner.os }}-${{ hashFiles('.ci/cpan-top-50-distributions.txt') }}",
+        "shared_key": null,
+        "restore_keys": [
+          "cpan-corpus-bounded-${{ runner.os }}-"
+        ]
+      },
+      "key_authority": "mixed",
+      "cached_byte_provenance": "not_proven",
+      "artifact_provenance": null,
+      "writer_disposition": "restore_only",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/publish-dry-run/0",
+      "workflow": "ci-group.yml",
+      "job": "publish-dry-run",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "needs.public-api-pr.outputs.package_all == 'true'",
+      "step_condition": null,
+      "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+      "save_authority_source": "ref_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": null,
+        "restore_keys": null
+      },
+      "key_authority": "not_proven",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "trusted_guarded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
       "id": "ci-nightly/benchmark/0",
       "workflow": "ci-nightly.yml",
       "job": "benchmark",
@@ -87,7 +215,7 @@
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "(github.event_name == 'workflow_dispatch' && inputs.run_benchmarks) ||\ngithub.event_name == 'schedule' ||\ncontains(github.event.pull_request.labels.*.name, 'ci:bench')\n",
+      "job_condition": "(github.event_name == 'workflow_dispatch' && inputs.run_benchmarks) ||\ngithub.event_name == 'schedule' ||\n(contains(github.event.pull_request.labels.*.name, 'ci:bench') &&\n (github.event.action != 'labeled' || github.event.label.name == 'ci:bench'))\n",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -120,7 +248,7 @@
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "(github.event_name == 'workflow_dispatch' && inputs.run_clippy_strict) ||\n(github.event_name == 'pull_request' &&\n contains(github.event.pull_request.labels.*.name, 'ci:strict'))\n",
+      "job_condition": "(github.event_name == 'workflow_dispatch' && inputs.run_clippy_strict) ||\n(github.event_name == 'pull_request' &&\n (contains(github.event.pull_request.labels.*.name, 'ci:strict') &&\n (github.event.action != 'labeled' || github.event.label.name == 'ci:strict')))\n",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -153,7 +281,7 @@
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "github.event_name == 'schedule' ||\n(github.event_name == 'workflow_dispatch' && inputs.run_corpus_differential) ||\n(github.event_name == 'pull_request' &&\n contains(github.event.pull_request.labels.*.name, 'ci:corpus-differential'))\n",
+      "job_condition": "github.event_name == 'schedule' ||\n(github.event_name == 'workflow_dispatch' && inputs.run_corpus_differential) ||\n(github.event_name == 'pull_request' &&\n (contains(github.event.pull_request.labels.*.name, 'ci:corpus-differential') &&\n (github.event.action != 'labeled' || github.event.label.name == 'ci:corpus-differential')))\n",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -219,7 +347,7 @@
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "github.event_name == 'schedule' ||\n(github.event_name == 'workflow_dispatch' && inputs.run_memory) ||\n(github.event_name == 'pull_request' &&\n contains(github.event.pull_request.labels.*.name, 'ci:memory'))\n",
+      "job_condition": "github.event_name == 'schedule' ||\n(github.event_name == 'workflow_dispatch' && inputs.run_memory) ||\n(github.event_name == 'pull_request' &&\n (contains(github.event.pull_request.labels.*.name, 'ci:memory') &&\n (github.event.action != 'labeled' || github.event.label.name == 'ci:memory')))\n",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -252,7 +380,7 @@
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "github.event_name == 'schedule' ||\n(github.event_name == 'workflow_dispatch' && inputs.run_mutation) ||\n(github.event_name == 'pull_request' &&\n contains(github.event.pull_request.labels.*.name, 'ci:mutation'))\n",
+      "job_condition": "github.event_name == 'schedule' ||\n(github.event_name == 'workflow_dispatch' && inputs.run_mutation) ||\n(github.event_name == 'pull_request' &&\n (contains(github.event.pull_request.labels.*.name, 'ci:mutation') &&\n (github.event.action != 'labeled' || github.event.label.name == 'ci:mutation')))\n",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -285,7 +413,7 @@
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "(github.event_name == 'workflow_dispatch' && inputs.run_perl_kwalitee) ||\ngithub.event_name == 'schedule' ||\n(github.event_name == 'pull_request' &&\n contains(github.event.pull_request.labels.*.name, 'ci:kwalitee'))\n",
+      "job_condition": "(github.event_name == 'workflow_dispatch' && inputs.run_perl_kwalitee) ||\ngithub.event_name == 'schedule' ||\n(github.event_name == 'pull_request' &&\n (contains(github.event.pull_request.labels.*.name, 'ci:kwalitee') &&\n (github.event.action != 'labeled' || github.event.label.name == 'ci:kwalitee')))\n",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -351,7 +479,7 @@
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "github.event_name == 'schedule' ||\n(github.event_name == 'workflow_dispatch' && inputs.run_real_repo_latency) ||\n(github.event_name == 'pull_request' &&\n (contains(github.event.pull_request.labels.*.name, 'ci:bench') ||\n  contains(github.event.pull_request.labels.*.name, 'ci:real-repo-latency')))\n",
+      "job_condition": "github.event_name == 'schedule' ||\n(github.event_name == 'workflow_dispatch' && inputs.run_real_repo_latency) ||\n(github.event_name == 'pull_request' &&\n ((contains(github.event.pull_request.labels.*.name, 'ci:bench') &&\n (github.event.action != 'labeled' || github.event.label.name == 'ci:bench')) ||\n  (contains(github.event.pull_request.labels.*.name, 'ci:real-repo-latency') &&\n (github.event.action != 'labeled' || github.event.label.name == 'ci:real-repo-latency'))))\n",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -384,7 +512,7 @@
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "(github.event_name == 'workflow_dispatch' && inputs.run_scorecard) ||\ngithub.event_name == 'schedule' ||\n(github.event_name == 'pull_request' &&\n contains(github.event.pull_request.labels.*.name, 'ci:metrics-ratchet'))\n",
+      "job_condition": "(github.event_name == 'workflow_dispatch' && inputs.run_scorecard) ||\ngithub.event_name == 'schedule' ||\n(github.event_name == 'pull_request' &&\n (contains(github.event.pull_request.labels.*.name, 'ci:metrics-ratchet') &&\n (github.event.action != 'labeled' || github.event.label.name == 'ci:metrics-ratchet')))\n",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -417,7 +545,7 @@
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "(github.event_name == 'workflow_dispatch' && inputs.run_semver) ||\ngithub.event_name == 'schedule' ||\n(github.event_name == 'pull_request' &&\n contains(github.event.pull_request.labels.*.name, 'ci:semver'))\n",
+      "job_condition": "(github.event_name == 'workflow_dispatch' && inputs.run_semver) ||\ngithub.event_name == 'schedule' ||\n(github.event_name == 'pull_request' &&\n (contains(github.event.pull_request.labels.*.name, 'ci:semver') &&\n (github.event.action != 'labeled' || github.event.label.name == 'ci:semver')))\n",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -450,7 +578,7 @@
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "(github.event_name == 'workflow_dispatch' && inputs.run_tautology) ||\n(github.event_name == 'pull_request' &&\n contains(github.event.pull_request.labels.*.name, 'ci:strict'))\n",
+      "job_condition": "(github.event_name == 'workflow_dispatch' && inputs.run_tautology) ||\n(github.event_name == 'pull_request' &&\n (contains(github.event.pull_request.labels.*.name, 'ci:strict') &&\n (github.event.action != 'labeled' || github.event.label.name == 'ci:strict')))\n",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -580,12 +708,11 @@
       "trigger_event_set": [
         "merge_group",
         "pull_request",
-        "push",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
+      "job_condition": "${{ !cancelled() && (github.event_name == 'merge_group' || (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')) }}",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -604,6 +731,39 @@
       "notes": null
     },
     {
+      "id": "ci/ci-xtask/0",
+      "workflow": "ci.yml",
+      "job": "ci-xtask",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group",
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "candidate",
+      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true' && needs.conflict-markers.result == 'success' && (github.event_name == 'pull_request' || needs.rust-formatting.result == 'success')",
+      "step_condition": null,
+      "save_condition": "false",
+      "save_authority_source": "event_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "ci-gate-${{ hashFiles('Cargo.lock') }}",
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "reviewed_exception",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
       "id": "ci/lsp-memory-smoke/0",
       "workflow": "ci.yml",
       "job": "lsp-memory-smoke",
@@ -614,7 +774,6 @@
       "trigger_event_set": [
         "merge_group",
         "pull_request",
-        "push",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
@@ -648,7 +807,6 @@
       "trigger_event_set": [
         "merge_group",
         "pull_request",
-        "push",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
@@ -682,7 +840,6 @@
       "trigger_event_set": [
         "merge_group",
         "pull_request",
-        "push",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
@@ -716,7 +873,6 @@
       "trigger_event_set": [
         "merge_group",
         "pull_request",
-        "push",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
@@ -750,15 +906,14 @@
       "trigger_event_set": [
         "merge_group",
         "pull_request",
-        "push",
         "workflow_dispatch"
       ],
-      "candidate_event_reachability": "reachable",
+      "candidate_event_reachability": "statically_excluded",
       "executed_subject": "candidate",
-      "job_condition": "needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
+      "job_condition": "github.event_name == 'workflow_dispatch' && inputs.run_pr_fast == true && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
-      "save_authority_source": "ref_guard",
+      "save_authority_source": "job_static_exclusion",
       "payload_class": "cargo_target",
       "cached_paths": [],
       "key_dimensions": {
@@ -769,7 +924,7 @@
       "key_authority": "trusted",
       "cached_byte_provenance": "trusted_tree",
       "artifact_provenance": null,
-      "writer_disposition": "trusted_guarded",
+      "writer_disposition": "statically_excluded",
       "repair_owner": null,
       "notes": null
     },
@@ -784,13 +939,12 @@
       "trigger_event_set": [
         "merge_group",
         "pull_request",
-        "push",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "(github.event_name == 'pull_request' ||\n (github.event_name == 'push' &&\n  (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))) &&\nneeds.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
-      "step_condition": "env.RUN_API_RATCHET == 'true'",
+      "job_condition": "github.event_name == 'merge_group'",
+      "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
       "payload_class": "cargo_target",
@@ -818,7 +972,6 @@
       "trigger_event_set": [
         "merge_group",
         "pull_request",
-        "push",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
@@ -852,13 +1005,12 @@
       "trigger_event_set": [
         "merge_group",
         "pull_request",
-        "push",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "github.event_name == 'pull_request' && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
-      "step_condition": "needs.draft-pr-check.outputs.api_scope == 'true'",
+      "job_condition": "github.event_name == 'merge_group'",
+      "step_condition": "steps.scope.outputs.selected == 'true'",
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
       "payload_class": "cargo_target",
@@ -886,7 +1038,6 @@
       "trigger_event_set": [
         "merge_group",
         "pull_request",
-        "push",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
@@ -920,7 +1071,6 @@
       "trigger_event_set": [
         "merge_group",
         "pull_request",
-        "push",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
@@ -984,11 +1134,10 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "pull_request",
         "workflow_dispatch"
       ],
-      "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "candidate_event_reachability": "not_candidate_event",
+      "executed_subject": "fixed_trusted_ref",
       "job_condition": null,
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
@@ -1000,10 +1149,10 @@
         "shared_key": "corpus-windows-reparse-proof-${{ hashFiles('Cargo.lock') }}",
         "restore_keys": null
       },
-      "key_authority": "mixed",
+      "key_authority": "trusted",
       "cached_byte_provenance": "trusted_tree",
       "artifact_provenance": null,
-      "writer_disposition": "trusted_guarded",
+      "writer_disposition": "not_candidate_reachable",
       "repair_owner": null,
       "notes": null
     },
@@ -1016,12 +1165,11 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "pull_request",
-        "push",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "fixed_trusted_ref",
       "job_condition": null,
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
@@ -1035,10 +1183,10 @@
       },
       "key_authority": "mixed",
       "cached_byte_provenance": "trusted_tree",
-      "artifact_provenance": null,
+      "artifact_provenance": "workflow_call producer: caller-defined; not statically knowable from this workflow file",
       "writer_disposition": "trusted_guarded",
       "repair_owner": null,
-      "notes": null
+      "notes": "reachable only via workflow_run/workflow_call; the executed subject is caller/artifact-resolved, not the candidate tree, so this is not_proven rather than a demonstrated candidate write"
     },
     {
       "id": "dap-scorecard/scorecard/0",
@@ -1049,12 +1197,12 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "pull_request",
         "push",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "default_branch",
       "job_condition": null,
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}",
@@ -1068,10 +1216,10 @@
       },
       "key_authority": "mixed",
       "cached_byte_provenance": "trusted_tree",
-      "artifact_provenance": null,
+      "artifact_provenance": "workflow_call producer: caller-defined; not statically knowable from this workflow file",
       "writer_disposition": "trusted_guarded",
       "repair_owner": null,
-      "notes": null
+      "notes": "reachable only via workflow_run/workflow_call; the executed subject is caller/artifact-resolved, not the candidate tree, so this is not_proven rather than a demonstrated candidate write"
     },
     {
       "id": "docs-deploy/build/0",
@@ -1158,12 +1306,10 @@
       "capability": "restore_and_save",
       "trigger_event_set": [
         "merge_group",
-        "pull_request",
-        "push",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "merge_result",
       "job_condition": "always() && needs.route-rust-small.result == 'success' && (\n  (needs.route-rust-small.outputs.target == 'cx53' && needs.rust-small-cx53.result == 'failure' && needs.rust-small-cx53.outputs.preflight_ok == 'false') ||\n  (needs.route-rust-small.outputs.target == 'cx43' && needs.rust-small-cx43.result == 'failure' && needs.rust-small-cx43.outputs.preflight_ok == 'false')\n)",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/main' }}",
@@ -1192,12 +1338,10 @@
       "capability": "restore_and_save",
       "trigger_event_set": [
         "merge_group",
-        "pull_request",
-        "push",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "merge_result",
       "job_condition": "needs.route-rust-small.result == 'success' && needs.route-rust-small.outputs.target == 'github' && needs.route-rust-small.outputs.fallback_allowed == 'true'",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/main' }}",
@@ -1366,7 +1510,7 @@
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "github.event_name != 'pull_request' ||\ncontains(github.event.pull_request.labels.*.name, 'ci:perl-matrix')\n",
+      "job_condition": "github.event_name != 'pull_request' ||\n(contains(github.event.pull_request.labels.*.name, 'ci:perl-matrix') &&\n (github.event.action != 'labeled' || github.event.label.name == 'ci:perl-matrix'))\n",
       "step_condition": "matrix.run_rust_smoke",
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -1426,13 +1570,12 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "pull_request",
         "schedule",
         "workflow_dispatch"
       ],
-      "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
-      "job_condition": "github.event_name == 'pull_request' ||\n(github.event_name == 'workflow_dispatch' &&\n (github.event.inputs.mode == 'bounded' || github.event.inputs.mode == ''))\n",
+      "candidate_event_reachability": "not_candidate_event",
+      "executed_subject": "fixed_trusted_ref",
+      "job_condition": "(github.event_name == 'workflow_dispatch' &&\n (github.event.inputs.mode == 'bounded' || github.event.inputs.mode == ''))\n",
       "step_condition": null,
       "save_condition": "false",
       "save_authority_source": "event_guard",
@@ -1443,10 +1586,10 @@
         "shared_key": "post-merge-corpus-ratchet-${{ hashFiles('Cargo.lock') }}",
         "restore_keys": null
       },
-      "key_authority": "mixed",
+      "key_authority": "trusted",
       "cached_byte_provenance": "trusted_tree",
       "artifact_provenance": null,
-      "writer_disposition": "reviewed_exception",
+      "writer_disposition": "not_candidate_reachable",
       "repair_owner": null,
       "notes": null
     },
@@ -1459,13 +1602,12 @@
       "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
       "capability": "restore_only",
       "trigger_event_set": [
-        "pull_request",
         "schedule",
         "workflow_dispatch"
       ],
-      "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
-      "job_condition": "github.event_name == 'pull_request' ||\n(github.event_name == 'workflow_dispatch' &&\n (github.event.inputs.mode == 'bounded' || github.event.inputs.mode == ''))\n",
+      "candidate_event_reachability": "not_candidate_event",
+      "executed_subject": "fixed_trusted_ref",
+      "job_condition": "(github.event_name == 'workflow_dispatch' &&\n (github.event.inputs.mode == 'bounded' || github.event.inputs.mode == ''))\n",
       "step_condition": null,
       "save_condition": null,
       "save_authority_source": "absent",
@@ -1480,7 +1622,7 @@
           "cpan-corpus-bounded-${{ runner.os }}-"
         ]
       },
-      "key_authority": "mixed",
+      "key_authority": "trusted",
       "cached_byte_provenance": "not_proven",
       "artifact_provenance": null,
       "writer_disposition": "restore_only",
@@ -1496,12 +1638,11 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "pull_request",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "statically_dead",
-      "executed_subject": "candidate",
+      "executed_subject": "fixed_trusted_ref",
       "job_condition": "false &&\n((github.event_name == 'schedule' ||\n  (github.event_name == 'workflow_dispatch' &&\n   github.event.inputs.mode == 'full' &&\n   github.ref_name == github.event.repository.default_branch)) &&\n needs.corpus-warm-full.outputs.complete == 'true')\n",
       "step_condition": null,
       "save_condition": null,
@@ -1529,12 +1670,11 @@
       "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
       "capability": "restore_only",
       "trigger_event_set": [
-        "pull_request",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "statically_dead",
-      "executed_subject": "candidate",
+      "executed_subject": "fixed_trusted_ref",
       "job_condition": "false &&\n((github.event_name == 'schedule' ||\n  (github.event_name == 'workflow_dispatch' &&\n   github.event.inputs.mode == 'full' &&\n   github.ref_name == github.event.repository.default_branch)) &&\n needs.corpus-warm-full.outputs.complete == 'true')\n",
       "step_condition": null,
       "save_condition": null,
@@ -1566,12 +1706,11 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "pull_request",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "statically_dead",
-      "executed_subject": "candidate",
+      "executed_subject": "fixed_trusted_ref",
       "job_condition": "false &&\n(github.event_name == 'schedule' ||\n (github.event_name == 'workflow_dispatch' &&\n  github.event.inputs.mode == 'full' &&\n  github.ref_name == github.event.repository.default_branch))\n",
       "step_condition": null,
       "save_condition": null,
@@ -1599,12 +1738,11 @@
       "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
       "capability": "restore_only",
       "trigger_event_set": [
-        "pull_request",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "statically_dead",
-      "executed_subject": "candidate",
+      "executed_subject": "fixed_trusted_ref",
       "job_condition": "false &&\n(github.event_name == 'schedule' ||\n (github.event_name == 'workflow_dispatch' &&\n  github.event.inputs.mode == 'full' &&\n  github.ref_name == github.event.repository.default_branch))\n",
       "step_condition": null,
       "save_condition": null,
@@ -1636,12 +1774,11 @@
       "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
       "capability": "save_only",
       "trigger_event_set": [
-        "pull_request",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "statically_dead",
-      "executed_subject": "candidate",
+      "executed_subject": "fixed_trusted_ref",
       "job_condition": "false &&\n(github.event_name == 'schedule' ||\n (github.event_name == 'workflow_dispatch' &&\n  github.event.inputs.mode == 'full' &&\n  github.ref_name == github.event.repository.default_branch))\n",
       "step_condition": "steps.cpan-install.outcome == 'success' &&\nsteps.cpan-install.outputs.complete == 'true' &&\nsteps.cpan-corpus-cache-restore.outputs.cache-hit != 'true'\n",
       "save_condition": "steps.cpan-install.outcome == 'success' &&\nsteps.cpan-install.outputs.complete == 'true' &&\nsteps.cpan-corpus-cache-restore.outputs.cache-hit != 'true'\n",
@@ -1671,12 +1808,11 @@
       "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
       "capability": "save_only",
       "trigger_event_set": [
-        "pull_request",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "statically_dead",
-      "executed_subject": "candidate",
+      "executed_subject": "fixed_trusted_ref",
       "job_condition": "false &&\n(github.event_name == 'schedule' ||\n (github.event_name == 'workflow_dispatch' &&\n  github.event.inputs.mode == 'full' &&\n  github.ref_name == github.event.repository.default_branch))\n",
       "step_condition": "steps.cpan-install.outcome == 'success' &&\nsteps.cpan-install.outputs.complete != 'true'\n",
       "save_condition": "steps.cpan-install.outcome == 'success' &&\nsteps.cpan-install.outputs.complete != 'true'\n",
@@ -1770,15 +1906,15 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "pull_request",
+        "merge_group",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
-      "job_condition": null,
+      "executed_subject": "merge_result",
+      "job_condition": "github.event_name == 'workflow_dispatch' || (github.event_name == 'merge_group' && (github.event.merge_group.base_ref == 'refs/heads/main' || github.event.merge_group.base_ref == 'refs/heads/master'))",
       "step_condition": null,
-      "save_condition": "${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}",
+      "save_condition": "${{ github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}",
       "save_authority_source": "event_and_ref_guard",
       "payload_class": "cargo_target",
       "cached_paths": [],
@@ -1834,11 +1970,10 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "pull_request",
         "workflow_dispatch"
       ],
-      "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "candidate_event_reachability": "not_candidate_event",
+      "executed_subject": "fixed_trusted_ref",
       "job_condition": null,
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
@@ -1850,10 +1985,10 @@
         "shared_key": null,
         "restore_keys": null
       },
-      "key_authority": "not_proven",
+      "key_authority": "trusted",
       "cached_byte_provenance": "trusted_tree",
       "artifact_provenance": null,
-      "writer_disposition": "trusted_guarded",
+      "writer_disposition": "not_candidate_reachable",
       "repair_owner": null,
       "notes": null
     },
@@ -1931,13 +2066,11 @@
       "capability": "restore_and_save",
       "trigger_event_set": [
         "merge_group",
-        "pull_request",
-        "push",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "merge_result",
       "job_condition": "always() && needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'selfhosted' && needs.ripr-selfhosted.result == 'failure' && needs.ripr-selfhosted.outputs.preflight_ok == 'false'",
       "step_condition": null,
       "save_condition": "${{ false }}",
@@ -1966,13 +2099,11 @@
       "capability": "restore_only",
       "trigger_event_set": [
         "merge_group",
-        "pull_request",
-        "push",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "merge_result",
       "job_condition": "always() && needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'selfhosted' && needs.ripr-selfhosted.result == 'failure' && needs.ripr-selfhosted.outputs.preflight_ok == 'false'",
       "step_condition": null,
       "save_condition": null,
@@ -2005,13 +2136,11 @@
       "capability": "restore_only",
       "trigger_event_set": [
         "merge_group",
-        "pull_request",
-        "push",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "merge_result",
       "job_condition": "always() && needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'selfhosted' && needs.ripr-selfhosted.result == 'failure' && needs.ripr-selfhosted.outputs.preflight_ok == 'false'",
       "step_condition": null,
       "save_condition": null,
@@ -2044,13 +2173,11 @@
       "capability": "save_only",
       "trigger_event_set": [
         "merge_group",
-        "pull_request",
-        "push",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "merge_result",
       "job_condition": "always() && needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'selfhosted' && needs.ripr-selfhosted.result == 'failure' && needs.ripr-selfhosted.outputs.preflight_ok == 'false'",
       "step_condition": "success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''",
       "save_condition": "success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''",
@@ -2081,13 +2208,11 @@
       "capability": "restore_and_save",
       "trigger_event_set": [
         "merge_group",
-        "pull_request",
-        "push",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "merge_result",
       "job_condition": "needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'github' && needs.route-ripr.outputs.fallback_allowed == 'true'",
       "step_condition": null,
       "save_condition": "${{ false }}",
@@ -2116,13 +2241,11 @@
       "capability": "restore_only",
       "trigger_event_set": [
         "merge_group",
-        "pull_request",
-        "push",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "merge_result",
       "job_condition": "needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'github' && needs.route-ripr.outputs.fallback_allowed == 'true'",
       "step_condition": null,
       "save_condition": null,
@@ -2155,13 +2278,11 @@
       "capability": "restore_only",
       "trigger_event_set": [
         "merge_group",
-        "pull_request",
-        "push",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "merge_result",
       "job_condition": "needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'github' && needs.route-ripr.outputs.fallback_allowed == 'true'",
       "step_condition": null,
       "save_condition": null,
@@ -2194,13 +2315,11 @@
       "capability": "save_only",
       "trigger_event_set": [
         "merge_group",
-        "pull_request",
-        "push",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "merge_result",
       "job_condition": "needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'github' && needs.route-ripr.outputs.fallback_allowed == 'true'",
       "step_condition": "success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''",
       "save_condition": "success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''",
@@ -2231,13 +2350,11 @@
       "capability": "restore_and_save",
       "trigger_event_set": [
         "merge_group",
-        "pull_request",
-        "push",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "statically_excluded",
-      "executed_subject": "candidate",
+      "executed_subject": "merge_result",
       "job_condition": "(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.seed_cache == true)) && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')",
       "step_condition": null,
       "save_condition": "${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.seed_cache == true)) && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') }}",
@@ -2266,13 +2383,11 @@
       "capability": "save_only",
       "trigger_event_set": [
         "merge_group",
-        "pull_request",
-        "push",
         "schedule",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "statically_excluded",
-      "executed_subject": "candidate",
+      "executed_subject": "merge_result",
       "job_condition": "(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.seed_cache == true)) && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')",
       "step_condition": "(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.seed_cache == true)) && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')",
       "save_condition": "(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.seed_cache == true)) && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')",
@@ -2339,7 +2454,7 @@
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ci:tokmd')",
+      "job_condition": "github.event_name == 'workflow_dispatch' || (contains(github.event.pull_request.labels.*.name, 'ci:tokmd') &&\n (github.event.action != 'labeled' || github.event.label.name == 'ci:tokmd'))",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -2366,11 +2481,11 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "pull_request",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "fixed_trusted_ref",
       "job_condition": null,
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
@@ -2384,10 +2499,10 @@
       },
       "key_authority": "mixed",
       "cached_byte_provenance": "trusted_tree",
-      "artifact_provenance": null,
+      "artifact_provenance": "workflow_call producer: caller-defined; not statically knowable from this workflow file",
       "writer_disposition": "trusted_guarded",
       "repair_owner": null,
-      "notes": null
+      "notes": "reachable only via workflow_run/workflow_call; the executed subject is caller/artifact-resolved, not the candidate tree, so this is not_proven rather than a demonstrated candidate write"
     },
     {
       "id": "vscode-current-source-linux-smoke/current-source-linux-smoke/0",
@@ -2398,11 +2513,11 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "pull_request",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "executed_subject": "fixed_trusted_ref",
       "job_condition": null,
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
@@ -2416,10 +2531,10 @@
       },
       "key_authority": "mixed",
       "cached_byte_provenance": "trusted_tree",
-      "artifact_provenance": null,
+      "artifact_provenance": "workflow_call producer: caller-defined; not statically knowable from this workflow file",
       "writer_disposition": "trusted_guarded",
       "repair_owner": null,
-      "notes": null
+      "notes": "reachable only via workflow_run/workflow_call; the executed subject is caller/artifact-resolved, not the candidate tree, so this is not_proven rather than a demonstrated candidate write"
     },
     {
       "id": ".github/actions/setup-rust/action.yml/0",

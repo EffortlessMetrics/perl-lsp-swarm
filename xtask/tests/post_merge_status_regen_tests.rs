@@ -22,10 +22,12 @@ mod external_command;
 
 fn required_workflows(policy: &TomlValue) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
     let mut workflows = BTreeSet::new();
-    for check in ["check", "checks"]
-        .into_iter()
-        .filter_map(|table| policy.get(table).and_then(TomlValue::as_array))
-        .flatten()
+    let checks = policy
+        .get("checks")
+        .and_then(TomlValue::as_array)
+        .ok_or("required-checks.toml must declare a checks array")?;
+    for check in checks
+        .iter()
         .filter(|check| check.get("required").and_then(TomlValue::as_bool) == Some(true))
     {
         let name =
@@ -80,34 +82,20 @@ fn assert_dispatch_loop_behavior(
     dispatch_run: &str,
     dispatch_order: &[String],
     branch: &str,
-    base_sha: &str,
-    head_sha: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use external_command::{
         ExpectedExternalCommand, ExternalCommandFixture, HermeticCommandEnv,
         ObservedExternalCommand,
     };
 
-    fn workflow_spec(
-        workflow: &str,
-        branch: &str,
-        base_sha: &str,
-        head_sha: &str,
-        fail: bool,
-    ) -> ExpectedExternalCommand {
-        let mut argv = vec![
+    fn workflow_spec(workflow: &str, branch: &str, fail: bool) -> ExpectedExternalCommand {
+        let argv = vec![
             "workflow".to_string(),
             "run".to_string(),
             workflow.to_string(),
             "--ref".to_string(),
             branch.to_string(),
         ];
-        if (workflow == "ci.yml" || workflow == "ripr.yml") {
-            argv.push("-f".into());
-            argv.push(format!("base_sha={base_sha}"));
-            argv.push("-f".into());
-            argv.push(format!("head_sha={head_sha}"));
-        }
         let spec = ExpectedExternalCommand::exact("gh", argv);
         if fail { spec.error("dispatch failed") } else { spec.stdout("") }
     }
@@ -118,26 +106,15 @@ fn assert_dispatch_loop_behavior(
 
     let expected_calls = dispatch_order
         .iter()
-        .map(|workflow| {
-            if (workflow == "ci.yml" || workflow == "ripr.yml") {
-                format!(
-                    "workflow run {workflow} --ref {branch} -f base_sha={base_sha} -f head_sha={head_sha}"
-                )
-            } else {
-                format!("workflow run {workflow} --ref {branch}")
-            }
-        })
+        .map(|workflow| format!("workflow run {workflow} --ref {branch}"))
         .collect::<Vec<_>>();
 
     let mut success = ExternalCommandFixture::new();
     for workflow in dispatch_order {
-        success = success.expect(workflow_spec(workflow, branch, base_sha, head_sha, false));
+        success = success.expect(workflow_spec(workflow, branch, false));
     }
     let success_env = HermeticCommandEnv::install("gh", &success)?;
-    let success_output = success_env.run_bash(
-        dispatch_run,
-        &[("BRANCH", branch), ("BASE_SHA", base_sha), ("GENERATED_HEAD_SHA", head_sha)],
-    )?;
+    let success_output = success_env.run_bash(dispatch_run, &[("BRANCH", branch)])?;
     assert!(
         success_output.status.success(),
         "all-success dispatch run failed: {}",
@@ -155,19 +132,10 @@ fn assert_dispatch_loop_behavior(
     let first_workflow = dispatch_order.first().ok_or("required workflow set must not be empty")?;
     let mut failure = ExternalCommandFixture::new();
     for workflow in dispatch_order {
-        failure = failure.expect(workflow_spec(
-            workflow,
-            branch,
-            base_sha,
-            head_sha,
-            workflow == first_workflow,
-        ));
+        failure = failure.expect(workflow_spec(workflow, branch, workflow == first_workflow));
     }
     let failure_env = HermeticCommandEnv::install("gh", &failure)?;
-    let failure_output = failure_env.run_bash(
-        dispatch_run,
-        &[("BRANCH", branch), ("BASE_SHA", base_sha), ("GENERATED_HEAD_SHA", head_sha)],
-    )?;
+    let failure_output = failure_env.run_bash(dispatch_run, &[("BRANCH", branch)])?;
     assert!(!failure_output.status.success(), "a failed dispatch must fail the step");
     if failure_env.sentinel_hit() {
         return Err("live gh fallback reached the PATH sentinel".into());
@@ -391,12 +359,10 @@ fn test_required_checks_record_workflow_dispatch_route() -> Result<(), Box<dyn s
     Ok(())
 }
 
-/// The generated-PR workflow must dispatch every workflow that owns a required
-/// check and retain a failing step result when any individual dispatch fails
-/// (#11731).
+/// Publication wakes title and gate metadata, preserving failure propagation.
+/// Product proof is a separate explicit request in the staged #17903 generation.
 #[test]
-fn test_post_merge_workflow_dispatches_all_required_checks()
--> Result<(), Box<dyn std::error::Error>> {
+fn test_post_merge_workflow_dispatches_metadata_only() -> Result<(), Box<dyn std::error::Error>> {
     let root = project_root();
     let workflow_path = root.join(".github/workflows/post-merge-status.yml");
     let content = fs::read_to_string(&workflow_path)?;
@@ -435,11 +401,10 @@ fn test_post_merge_workflow_dispatches_all_required_checks()
     let policy_path = root.join(".ci/policies/required-checks.toml");
     let policy_text = fs::read_to_string(policy_path)?;
     let policy: TomlValue = toml::from_str(&policy_text)?;
-    let required_workflows = required_workflows(&policy)?;
-    assert!(
-        !required_workflows.is_empty(),
-        "required-checks.toml must declare at least one required workflow"
-    );
+    let mut required_metadata = required_workflows(&policy)?;
+    for product in ["ci.yml", "em-ci-routed-rust.yml", "ripr.yml"] {
+        required_metadata.remove(product);
+    }
 
     let dispatch_start = dispatch_run
         .split_once("for workflow in")
@@ -452,10 +417,16 @@ fn test_post_merge_workflow_dispatches_all_required_checks()
         dispatch_names.split_whitespace().map(str::to_owned).collect();
     let dispatched_workflows: BTreeSet<String> = dispatch_order.iter().cloned().collect();
     assert_eq!(
-        dispatched_workflows, required_workflows,
-        "generated-PR dispatch set must equal the unique workflow paths for required checks"
+        dispatch_order,
+        ["pr-title-check.yml", "gate-enforcement-contract.yml"],
+        "publication must dispatch exactly the title and gate workflows in order"
     );
-    for workflow_name in &required_workflows {
+    assert!(
+        required_metadata.is_subset(&dispatched_workflows),
+        "missing dispatchable required metadata: {:?}",
+        required_metadata.difference(&dispatched_workflows).collect::<Vec<_>>()
+    );
+    for workflow_name in &dispatched_workflows {
         let workflow_path = root.join(".github/workflows").join(workflow_name);
         let workflow_text = fs::read_to_string(&workflow_path)?;
         let workflow: Value = serde_yaml_ng::from_str(&workflow_text)?;
@@ -471,36 +442,8 @@ fn test_post_merge_workflow_dispatches_all_required_checks()
         "generated-PR dispatch step must continue after an individual failure and fail overall"
     );
 
-    // The ci.yml and ripr.yml dispatch arms read their subject identity from env
-    // (#13355); both names must be declared so the simulated invocation is
-    // the one the workflow really makes.
-    let step_env = dispatch_step
-        .get("env")
-        .and_then(Value::as_mapping)
-        .ok_or("generated-PR dispatch step must declare env")?;
-    for required_env in ["BASE_SHA", "GENERATED_HEAD_SHA"] {
-        assert!(
-            step_env.keys().any(|key| key.as_str() == Some(required_env)),
-            "generated-PR dispatch step must declare {required_env} for the ci.yml subject inputs"
-        );
-    }
-
-    assert!(
-        dispatch_run
-            .contains("if [ \"$workflow\" = ci.yml ] || [ \"$workflow\" = ripr.yml ]; then")
-            && dispatch_run.contains("-f \"base_sha=$BASE_SHA\"")
-            && dispatch_run.contains("-f \"head_sha=$GENERATED_HEAD_SHA\""),
-        "ripr.yml must receive the generated PR's base and head SHAs instead of running bare"
-    );
-
     #[cfg(unix)]
-    assert_dispatch_loop_behavior(
-        dispatch_run,
-        &dispatch_order,
-        dispatch_branch,
-        "0123456789abcdef0123456789abcdef01234567",
-        "89abcdef0123456789abcdef0123456789abcdef",
-    )?;
+    assert_dispatch_loop_behavior(dispatch_run, &dispatch_order, dispatch_branch)?;
 
     Ok(())
 }
@@ -1089,5 +1032,23 @@ fn test_status_marker_parser_contract() -> Result<(), Box<dyn std::error::Error>
         assert_marker_count(&parser, target_file, marker, 1, "END", &end);
     }
 
+    Ok(())
+}
+
+/// Trigger-shape contracts and emitted status contexts are distinct inventories.
+#[test]
+fn test_required_dispatch_uses_only_emitted_context_registrations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let policy = toml::from_str(
+        r#"
+        check = [{ workflow = "shape-only.yml", required = true, events = ["workflow_dispatch"] }]
+        checks = [
+            { workflow = "advisory.yml", required = false, events = ["workflow_dispatch"] },
+            { workflow = "queue-only.yml", required = true, events = ["merge_group"] },
+            { workflow = "required.yml", required = true, events = ["workflow_dispatch"] },
+        ]
+        "#,
+    )?;
+    assert_eq!(required_workflows(&policy)?, BTreeSet::from(["required.yml".to_owned()]));
     Ok(())
 }

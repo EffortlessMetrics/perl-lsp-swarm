@@ -255,16 +255,10 @@ class RiprLivenessPaginationTests(unittest.TestCase):
                       "post step must still write to repos/.../check-runs")
 
     def test_self_test_trigger_reaches_this_contract(self) -> None:
-        trigger = self_test_lines()
-        on_block = block(trigger, "on", 0)
-        pull_request = block(on_block, "pull_request", 2)
-        paths = block(pull_request, "paths", 4)
-        self.assertIn(
-            "      - 'scripts/ci/test_ripr_liveness_pagination_16153.py'",
-            paths,
-            "self-test workflow must include the new contract test on "
-            "pull_request paths so a regression on this file surfaces on the PR",
-        )
+        paths = (REPO_ROOT / ".ci/ci-gate-self-tests/group.paths").read_text().splitlines()
+        self.assertIn("scripts/ci/test_ripr_liveness_pagination_16153.py", paths)
+        job = block(self_test_lines(), "check-pr-review-convergence-self-test", 2)
+        self.assertIn("        run: python3 -m unittest scripts.ci.test_ripr_liveness_pagination_16153", job)
 
     def test_a_page_retarget_is_rejected(self) -> None:
         """Negative control: retargeting page one to `page=2` fails the contract.

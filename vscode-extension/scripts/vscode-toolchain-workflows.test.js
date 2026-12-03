@@ -81,13 +81,15 @@ void test('current-source smoke does not reinstall dependencies after setup', ()
 });
 
 void test('current-source Linux smoke runs when the DAP crate changes', () => {
-  const source = readWorkflow('vscode-current-source-linux-smoke.yml');
-  assert.match(source, /^      - 'crates\/perl-dap\/\*\*'$/m);
+  const inventory = path.join(repositoryRoot, '.ci/editor-clients/group-paths/vscode-current-source-linux-smoke.paths');
+  assert.ok(fs.readFileSync(inventory, 'utf8').split(/\r?\n/).includes('crates/perl-dap/**'));
 });
 
 void test('Linux first-hour byte leaf uses one standalone stable leg and retains its receipts', () => {
   const source = readWorkflow('vscode-current-source-linux-smoke.yml');
-  assert.match(source, /branches: \[main, master, codex\/6056-installed-identity\]/);
+  assert.match(source, /^  workflow_call: \{\}$/m);
+  assert.match(source, /^  workflow_dispatch:/m);
+  assert.doesNotMatch(source, /^  pull_request:/m);
   const start = source.indexOf('- name: Run installed first-hour byte leaf under Xvfb');
   const end = source.indexOf('- name: Record exact-subject scheduling result', start);
   assert.ok(start > 0 && end > start);
@@ -219,25 +221,209 @@ void test('current-source Linux smoke enables the candidate-bound Test Explorer 
   assert.match(source, /same staged VSIX\/server/);
 });
 
-void test('current-source inventory uses PR merge-base while manual runs keep accepted base', () => {
-  const source = readWorkflow('vscode-current-source-linux-smoke.yml');
-  assert.match(
-    source,
-    /^          PERL_LSP_PACKAGE_BASE_MODE: \$\{\{ github\.event_name == 'pull_request' && 'pull_request' \|\| 'accepted' \}\}$/m,
-  );
-  assert.match(
-    source,
-    /^          PERL_LSP_PACKAGE_PR_BASE_SHA: \$\{\{ github\.event_name == 'pull_request' && github\.event\.pull_request\.base\.sha \|\| '' \}\}$/m,
-  );
-  assert.match(
-    source,
-    /^          PERL_LSP_PACKAGE_BASE_SHA: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.accepted_base_sha \|\| '' \}\}$/m,
-  );
-  assert.doesNotMatch(
-    source,
-    /PERL_LSP_PACKAGE_BASE_SHA: \$\{\{ github\.event_name == 'pull_request' && github\.event\.pull_request\.base\.sha/,
-  );
-});
+void test(
+  'Linux smoke consumes the native event pair and records the tested subject',
+  {
+    skip: process.platform !== 'linux',
+  },
+  (t) => {
+    const { execFileSync, spawnSync } = require('node:child_process');
+    const { load } = require('js-yaml');
+    const { inventoryTransitionArgs } = require('./run-local-vsix-smoke');
+    const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'linux-smoke-subject-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const workflow = /** @type {any} */ (
+      load(readWorkflow('vscode-current-source-linux-smoke.yml'))
+    );
+    const job = workflow.jobs['current-source-linux-smoke'];
+    const steps = job.steps;
+    const bind = steps.find((step) => step.id === 'subject');
+    const verify = steps.find((step) => step.name === 'Verify merge group checkout');
+    const checkout = steps.find((step) => step.name === 'Checkout');
+    const scheduling = steps.find((step) => step.name === 'Record exact-subject scheduling result');
+    assert.ok(
+      steps.indexOf(bind) < steps.indexOf(checkout) &&
+        steps.indexOf(checkout) < steps.indexOf(verify),
+    );
+    assert.ok(steps.indexOf(verify) < steps.findIndex((step) => step.id === 'build'));
+    assert.equal(checkout.with.ref, '${{ env.PERL_LSP_SMOKE_SUBJECT_SHA }}');
+    assert.equal(verify.if, "github.event_name == 'merge_group'");
+    assert.equal(job.env.PERL_LSP_SMOKE_CONCURRENCY_GROUP, workflow.concurrency.group);
+    assert.match(workflow.concurrency.group, /group-\{0\}', github\.event\.merge_group\.head_sha/);
+
+    // Fixture Git must be independent of the invoking checkout, including inside a hook.
+    const cleanEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')),
+    );
+    const options = { cwd: dir, env: cleanEnv, encoding: /** @type {const} */ ('utf8') };
+    const git = (...args) => execFileSync('git', args, options).trim();
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.name', 'fixture');
+    git('config', 'user.email', 'fixture@invalid');
+    const commit = (message) => {
+      git('commit', '-q', '--allow-empty', '-m', message);
+      return git('rev-parse', 'HEAD');
+    };
+    const older = commit('older');
+    git('update-ref', 'refs/remotes/origin/main', older);
+    const base = commit('queue base');
+    const group = commit('synthetic group');
+    git('checkout', '-q', '-b', 'pr', older);
+    const pr = commit('ordinary PR head');
+    git('checkout', '-q', '--detach', group);
+    const queueRef = `refs/heads/gh-readonly-queue/main/pr-42-${base}`;
+    const payload = {
+      pull_request: { number: 42, head: { sha: pr }, base: { sha: base } },
+      merge_group: { head_sha: group, base_sha: base },
+      inputs: { accepted_base_sha: older },
+    };
+    const envFile = path.join(dir, 'env');
+    const outputFile = path.join(dir, 'outputs');
+    const eventFile = path.join(dir, 'event.json');
+    const readAssignments = (file) =>
+      Object.fromEntries(
+        fs
+          .readFileSync(file, 'utf8')
+          .trim()
+          .split('\n')
+          .map((line) => line.split('=')),
+      );
+    function select(eventName, event, githubSha, ref) {
+      fs.writeFileSync(eventFile, JSON.stringify(event));
+      fs.writeFileSync(envFile, '');
+      fs.writeFileSync(outputFile, '');
+      return spawnSync('python3', ['-c', bind.run], {
+        ...options,
+        env: {
+          ...cleanEnv,
+          GITHUB_EVENT_NAME: eventName,
+          GITHUB_EVENT_PATH: eventFile,
+          GITHUB_SHA: githubSha,
+          GITHUB_REF: ref,
+          GITHUB_ENV: envFile,
+          GITHUB_OUTPUT: outputFile,
+        },
+      });
+    }
+    const resolveOutput = (expression, outputs) => {
+      const match = /^\$\{\{ steps\.subject\.outputs\.(\w+) \}\}$/.exec(expression);
+      assert.ok(match?.[1], `expected subject step output in ${expression}`);
+      return outputs[match[1]] ?? '';
+    };
+    const verifyCheckout = (subject, outputs) =>
+      spawnSync('bash', ['-e', '-c', verify.run], {
+        ...options,
+        env: {
+          ...cleanEnv,
+          PERL_LSP_SMOKE_SUBJECT_SHA: subject,
+          GROUP_BASE_SHA: resolveOutput(verify.env.GROUP_BASE_SHA, outputs),
+        },
+      });
+
+    for (const [event, ref, kind, head, eventBase, resolvedBase, operand] of [
+      ['merge_group', queueRef, 'merge_group', group, base, base, '--base'],
+      [
+        'pull_request',
+        'refs/pull/42/merge',
+        'pull_request_head',
+        pr,
+        base,
+        older,
+        '--merge-base-with',
+      ],
+      [
+        'workflow_dispatch',
+        'refs/heads/diagnostic',
+        'manual_dispatch_ref',
+        base,
+        older,
+        older,
+        '--base',
+      ],
+    ]) {
+      const bound = select(event, payload, event === 'workflow_dispatch' ? base : group, ref);
+      assert.equal(bound.status, 0, bound.stderr);
+      const subject = readAssignments(envFile).PERL_LSP_SMOKE_SUBJECT_SHA;
+      assert.equal(subject, head);
+      const outputs = readAssignments(outputFile);
+      git('checkout', '-q', '--detach', head);
+      if (event === 'merge_group') assert.equal(verifyCheckout(subject, outputs).status, 0);
+      const smokes = steps.filter(
+        (step) => step.run === 'xvfb-run -a npm run test:published:local',
+      );
+      assert.equal(smokes.length, 2);
+      for (const smoke of smokes) {
+        const env = Object.fromEntries(
+          Object.entries(smoke.env)
+            .filter(([name]) => name.startsWith('PERL_LSP_PACKAGE_'))
+            .map(([name, expression]) => [name, resolveOutput(expression, outputs)]),
+        );
+        const args = inventoryTransitionArgs(env, path.join(dir, 'absent.vsix'));
+        assert.deepEqual(args.slice(-2), [operand, eventBase]);
+        // The real CLI resolves the comparison before opening the intentionally absent archive.
+        const receiptPath = path.join(dir, 'transition.json');
+        const transition = spawnSync(process.execPath, [...args, '--receipt', receiptPath], {
+          ...options,
+          env: { ...cleanEnv, ...env, GIT_DIR: path.join(dir, '.git'), GIT_WORK_TREE: dir },
+        });
+        assert.equal(transition.status, 2, transition.stderr);
+        const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+        assert.equal(receipt.candidate_sha, head);
+        assert.equal(receipt.base_sha, resolvedBase);
+        assert.match(receipt.reason, /absent\.vsix/);
+      }
+      execFileSync('bash', ['-e', '-c', scheduling.run], {
+        ...options,
+        env: {
+          ...cleanEnv,
+          PERL_LSP_SMOKE_TRIGGER: event,
+          PERL_LSP_SMOKE_SUBJECT_SHA: subject,
+          PERL_LSP_SMOKE_BASE_SHA: resolveOutput(scheduling.env.PERL_LSP_SMOKE_BASE_SHA, outputs),
+          PERL_LSP_SMOKE_JOB_STATUS: 'success',
+          PERL_LSP_SMOKE_REPOSITORY: 'test/repo',
+          PERL_LSP_SMOKE_REF: ref,
+          PERL_LSP_SMOKE_PR_NUMBER: event === 'pull_request' ? '42' : '',
+          PERL_LSP_SMOKE_CONCURRENCY_GROUP: 'fixture',
+          PERL_LSP_SMOKE_RUN_ID: '1',
+          PERL_LSP_VSCODE_VERSION: 'stable',
+        },
+      });
+      const receipt = JSON.parse(
+        fs.readFileSync(
+          path.join(dir, `target/receipts/vscode-smoke/scheduling-stable-${head}-1.json`),
+          'utf8',
+        ),
+      );
+      assert.deepEqual(receipt.subject, {
+        kind,
+        head_sha: head,
+        ref,
+        pull_request: event === 'pull_request' ? 42 : null,
+        ...(event === 'merge_group' ? { base_sha: base } : {}),
+      });
+    }
+
+    for (const invalid of [
+      { base_sha: base },
+      { head_sha: group },
+      { head_sha: pr, base_sha: base },
+      { head_sha: group, base_sha: older },
+      { head_sha: 'main', base_sha: base },
+    ]) {
+      const rejected = select('merge_group', { ...payload, merge_group: invalid }, group, queueRef);
+      assert.notEqual(rejected.status, 0);
+      assert.equal(fs.readFileSync(envFile, 'utf8'), '');
+      assert.equal(fs.readFileSync(outputFile, 'utf8'), '');
+    }
+    git('checkout', '-q', '--detach', group);
+    assert.notEqual(verifyCheckout(group, { base_sha: 'f'.repeat(40) }).status, 0);
+    assert.notEqual(verifyCheckout(group, { base_sha: pr }).status, 0);
+    assert.notEqual(verifyCheckout(group, { base_sha: group }).status, 0);
+    // This stale checkout still contains the declared base. Only the head check rejects it.
+    git('checkout', '-q', '--detach', base);
+    assert.notEqual(verifyCheckout(group, { base_sha: base }).status, 0);
+  },
+);
 
 void test('publisher workflow invokes both CLIs offline through npm exec', () => {
   const source = readWorkflow('publish-extension.yml');
@@ -297,9 +483,14 @@ void test('managed Windows smoke packages and runs the current Test Explorer VSI
   );
 });
 
-void test('Windows first-hour byte leaf builds both release binaries at the exact PR head', () => {
+void test('Windows first-hour byte leaf builds and archives both proofs at the selected head', () => {
   const source = readWorkflow('vscode-installed-first-hour-windows.yml');
-  assert.match(source, /branches: \[main, master, codex\/6056-installed-identity\]/);
+  assert.match(source, /^  workflow_call: \{\}$/m);
+  assert.doesNotMatch(source, /^  pull_request:/m);
+  const paths = fs.readFileSync(
+    path.join(repositoryRoot, '.ci/editor-clients/group-paths/vscode-installed-first-hour-windows.paths'),
+    'utf8',
+  ).trimEnd().split(/\r?\n/);
   const job = source.slice(source.indexOf('  installed-first-hour-windows:'));
   for (const trigger of [
     'vscode-extension/**',
@@ -310,20 +501,23 @@ void test('Windows first-hour byte leaf builds both release binaries at the exac
     'Cargo.lock',
     '.github/workflows/vscode-installed-first-hour-windows.yml',
   ]) {
-    assert.ok(source.includes(`      - '${trigger}'`), `missing Windows leaf trigger ${trigger}`);
+    assert.ok(paths.includes(trigger), `missing Windows leaf group path ${trigger}`);
   }
   assert.doesNotMatch(source, /workflow_dispatch:/);
   assert.match(job, /runs-on: windows-latest/);
-  assert.match(job, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+  assert.match(job, /ref: \$\{\{ steps\.subject\.outputs\.head \}\}/);
   assert.match(
     job,
     /cargo build -p perllsp --bin perllsp -p perl-dap --bin perl-dap --release --locked/,
   );
   assert.match(job, /PERL_LSP_FIRST_HOUR_SERVER_PATH:.*\/release\/perllsp\.exe/);
   assert.match(job, /PERL_LSP_DAP_PATH:.*\/release\/perl-dap\.exe/);
+  assert.match(job, /PERL_LSP_SERVER_SOURCE_SHA: \$\{\{ steps\.subject\.outputs\.head \}\}/);
+  assert.match(job, /PERL_LSP_PACKAGE_BASE_MODE: pull_request/);
+  assert.match(job, /PERL_LSP_PACKAGE_PR_BASE_SHA: \$\{\{ steps\.subject\.outputs\.base \}\}/);
   assert.match(
     job,
-    /PERL_LSP_SERVER_SOURCE_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/,
+    /name: vscode-installed-first-hour-windows-\$\{\{ steps\.subject\.outputs\.head \}\}/,
   );
   assert.match(
     job,

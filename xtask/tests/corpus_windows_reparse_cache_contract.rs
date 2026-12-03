@@ -23,12 +23,18 @@ use serde_yaml_ng::Value;
 const CACHE_ACTION: &str = "Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6";
 const CHECKOUT_ACTION: &str = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1";
 const TOOLCHAIN_ACTION: &str = "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8";
-const CHECKOUT_REF: &str = "${{ github.event.pull_request.head.sha || github.sha }}";
+const CHECKOUT_REF: &str = "${{ github.event.merge_group.head_sha || github.sha }}";
 const CHECKOUT_REF_LINE: &str =
-    "          ref: ${{ github.event.pull_request.head.sha || github.sha }}\n";
+    "          ref: ${{ github.event.merge_group.head_sha || github.sha }}\n";
 const SHARED_KEY: &str = "corpus-windows-reparse-proof-${{ hashFiles('Cargo.lock') }}";
 const TRUSTED_SAVE_IF: &str =
     "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}";
+const PWSH_SKIP_GUARD: &str = r#"if ($output | Select-String -Pattern 'SKIPPED: symlink test:|skipping: Windows session lacks' -Quiet) { throw "native test reported a skip" }"#;
+const BASH_SKIP_GUARD: &str = r#"if grep -Eiq 'SKIPPED: symlink test:|skipping: Windows session lacks' "$test_output"; then
+    rm -f "$test_output"
+    echo "native test reported a skip: $test_name" >&2
+    exit 1
+  fi"#;
 const CORPUS_PROOF: &str = "cargo test --locked -p perl-corpus --test strict_sectioned_loading public_plain_loader_rejects_windows_reparse_point -- --exact --nocapture";
 const XTASK_PROOF: &str = "cargo test --locked -p xtask --lib publication_drift::output_tests::dangling_protected_source_rejects_before_publication_write -- --exact --nocapture";
 const CORPUS_PROOF_ANCHOR: &str = "          $output = cargo test --locked -p perl-corpus --test strict_sectioned_loading public_plain_loader_rejects_windows_reparse_point -- --exact --nocapture 2>&1\n";
@@ -64,10 +70,71 @@ fn project_root() -> PathBuf {
     root
 }
 
+// Validate the real callers before expanding their one local composite for the
+// existing anti-vacuity and shell-mutation oracle.
 fn actual_workflow() -> Result<String> {
-    Ok(fs::read_to_string(
-        project_root().join(".github/workflows/corpus-windows-reparse-proof.yml"),
-    )?)
+    let root = project_root();
+    let manual =
+        fs::read_to_string(root.join(".github/workflows/corpus-windows-reparse-proof.yml"))?;
+    let group: Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(root.join(".github/workflows/ci-group.yml"))?)?;
+    let dispatch: Value = serde_yaml_ng::from_str(&manual)?;
+    let manual_steps = &dispatch["jobs"]["windows-reparse-proof"]["steps"];
+    let direct = &group["jobs"]["corpus-windows-reparse-proof"];
+    let guard: Value = serde_yaml_ng::from_str("contents: read")?;
+    let color: Value = serde_yaml_ng::from_str("CARGO_TERM_COLOR: never")?;
+    let group_env: Value = serde_yaml_ng::from_str("CARGO_TERM_COLOR: always\nRUST_BACKTRACE: 1")?;
+    ensure!(
+        direct["steps"] == *manual_steps
+            && direct["permissions"] == guard
+            && direct["env"] == color
+            && group["env"] == group_env
+            && group.get("defaults").is_none()
+            && direct.get("defaults").is_none()
+            && direct.get("continue-on-error").is_none()
+            && direct["runs-on"].as_str() == Some("windows-2022"),
+        "native group must execute the same Windows proof with bounded environment and read-only permission"
+    );
+    const CALL: &str = "      - name: Run native Windows reparse proofs\n        id: windows_reparse\n        uses: ./.github/actions/corpus-windows-reparse-proof\n";
+    let expected: Value = serde_yaml_ng::from_str(
+        "name: Run native Windows reparse proofs\nid: windows_reparse\nuses: ./.github/actions/corpus-windows-reparse-proof",
+    )?;
+    ensure!(
+        manual_steps.as_sequence().and_then(|steps| steps.last()) == Some(&expected),
+        "shared proof must be an unconditional final step without overrides"
+    );
+    let action =
+        fs::read_to_string(root.join(".github/actions/corpus-windows-reparse-proof/action.yml"))?;
+    let composite: Value = serde_yaml_ng::from_str(&action)?;
+    ensure!(
+        composite.as_mapping().is_some_and(|m| m.len() == 3
+            && m.contains_key("name")
+            && m.contains_key("description"))
+            && composite["runs"].as_mapping().is_some_and(|m| m.len() == 2)
+            && composite["runs"]["using"].as_str() == Some("composite")
+            && composite["runs"]["steps"].as_sequence().is_some_and(|steps| steps.len() == 3),
+        "shared proof must contain precisely the three native steps"
+    );
+    let (_, body) =
+        action.split_once("  steps:\n").ok_or_else(|| anyhow!("missing composite step list"))?;
+    let expanded = body
+        .lines()
+        .map(|line| if line.is_empty() { String::from("\n") } else { format!("  {line}\n") })
+        .collect::<String>();
+    let source = replace_once(&manual, CALL, &expanded)?;
+    let expanded_workflow: Value = serde_yaml_ng::from_str(&source)?;
+    let steps = expanded_workflow["jobs"]["windows-reparse-proof"]["steps"]
+        .as_sequence()
+        .ok_or_else(|| anyhow!("invalid expanded workflow"))?;
+    ensure!(
+        steps.ends_with(
+            composite["runs"]["steps"]
+                .as_sequence()
+                .ok_or_else(|| anyhow!("invalid composite steps"))?
+        ),
+        "expanded proof must match the actual composite steps"
+    );
+    Ok(source)
 }
 
 fn normalized(value: &str) -> String {
@@ -85,54 +152,10 @@ fn validate_workflow(source: &str) -> Result<()> {
         .get("on")
         .and_then(Value::as_mapping)
         .ok_or_else(|| anyhow!("the workflow must declare a mapping of events"))?;
-    let trigger = events
-        .get("pull_request")
-        .and_then(Value::as_mapping)
-        .ok_or_else(|| anyhow!("the workflow must have a structured pull_request trigger"))?;
-    let branches: BTreeSet<_> = trigger
-        .get("branches")
-        .and_then(Value::as_sequence)
-        .ok_or_else(|| anyhow!("pull_request must declare branches"))?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
     ensure!(
-        branches == BTreeSet::from(["main", "master"]),
-        "pull_request must target only main and master"
+        events.len() == 1 && events.get("workflow_dispatch") == Some(&Value::Null),
+        "the Windows manual entry must expose only input-free dispatch"
     );
-    ensure!(
-        events.len() == 2
-            && events.contains_key("pull_request")
-            && events.contains_key("workflow_dispatch"),
-        "workflow must expose only pull_request and workflow_dispatch"
-    );
-    ensure!(
-        events.get("workflow_dispatch") == Some(&Value::Null),
-        "workflow_dispatch must not declare inputs or payload"
-    );
-    ensure!(
-        trigger.len() == 2 && trigger.get("types").is_none(),
-        "pull_request must not add extra activity types"
-    );
-    let paths: BTreeSet<_> = trigger
-        .get("paths")
-        .and_then(Value::as_sequence)
-        .ok_or_else(|| anyhow!("pull_request must declare paths"))?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    ensure!(
-        paths
-            == BTreeSet::from([
-                "Cargo.lock",
-                "Cargo.toml",
-                ".github/workflows/corpus-windows-reparse-proof.yml",
-                "crates/perl-corpus/**",
-                "xtask/src/publication_drift/**",
-            ]),
-        "pull_request paths must preserve the Windows proof trigger scope"
-    );
-    ensure!(events.get("pull_request_target").is_none(), "pull_request_target is not allowed");
 
     let permissions = workflow
         .get("permissions")
@@ -313,6 +336,10 @@ fn validate_workflow(source: &str) -> Result<()> {
             .iter()
             .position(|line| line == exit_guard)
             .ok_or_else(|| anyhow!("proof command must have an exit-code guard: {name}"))?;
+        ensure!(
+            statements.get(exit_guard_index + 1) == Some(&PWSH_SKIP_GUARD),
+            "proof must reject a visible privilege skip before counting a passing summary: {name}"
+        );
         let running_count_index = lower_statements
             .iter()
             .position(|line| line.starts_with("$runningcount = @($output | select-string"))
@@ -369,6 +396,11 @@ fn validate_workflow(source: &str) -> Result<()> {
     require_command("Run non-skipping Windows reparse proof", CORPUS_PROOF)?;
     require_command("Run non-skipping xtask reparse proof", XTASK_PROOF)?;
 
+    let toolchain = named_step("Install Rust toolchain")?;
+    ensure!(
+        toolchain["with"]["toolchain"].as_str() == Some("1.100.0"),
+        "native reparse proof must keep its pinned Rust toolchain"
+    );
     let cache_index = steps
         .iter()
         .position(|step| step.get("uses").and_then(Value::as_str) == Some(CACHE_ACTION))
@@ -558,6 +590,10 @@ fn validate_workflow(source: &str) -> Result<()> {
         .map(|(index, _)| index)
         .ok_or_else(|| anyhow!("topology proof must retain its execution loop"))?;
     let execution_loop = &topology_raw[execution_loop_start..];
+    ensure!(
+        normalized(execution_loop).contains(&normalized(BASH_SKIP_GUARD)),
+        "each selected topology test must reject a visible privilege skip"
+    );
     let execution_prefix = &topology_raw[..execution_loop_start];
     ensure!(
         normalized(execution_prefix).contains(&normalized(TOPOLOGY_CARDINALITY_GUARD)),
@@ -600,6 +636,28 @@ fn validate_workflow(source: &str) -> Result<()> {
 }
 
 #[test]
+fn group_scope_covers_native_proof_inputs() -> Result<()> {
+    let manifest = fs::read_to_string(
+        project_root().join(".ci/editor-clients/group-paths/corpus-windows-reparse-proof.paths"),
+    )?;
+    let paths: BTreeSet<_> = manifest.lines().collect();
+    for required in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/perl-corpus/**",
+        "crates/perl-tdd-support/src/symlink_privilege.rs",
+        "crates/perl-tdd-support/src/windows_fs.rs",
+        "xtask/src/publication_drift/**",
+        "xtask/tests/corpus_windows_reparse_cache_contract.rs",
+        ".github/workflows/corpus-windows-reparse-proof.yml",
+        ".github/actions/corpus-windows-reparse-proof/action.yml",
+    ] {
+        ensure!(paths.contains(required), "missing Windows proof input: {required}");
+    }
+    Ok(())
+}
+
+#[test]
 fn static_workflow_topology_matches_production_contract() -> Result<()> {
     validate_workflow(&actual_workflow()?)
 }
@@ -610,6 +668,7 @@ fn static_contract_rejects_structural_cache_and_permission_mutations() -> Result
     for (from, to) in [
         (CACHE_ACTION, "Swatinem/rust-cache@v2"),
         (CHECKOUT_ACTION, "actions/checkout@v7"),
+        ("toolchain: 1.100.0", "toolchain: stable"),
         (TOOLCHAIN_ACTION, "dtolnay/rust-toolchain@master"),
         (TOOLCHAIN_ACTION, "dtolnay/rust-toolchain@0000000000000000000000000000000000000000"),
         (CHECKOUT_ACTION, "./.github/actions/cache-writer"),
@@ -656,6 +715,10 @@ fn static_contract_rejects_structural_cache_and_permission_mutations() -> Result
 fn static_contract_rejects_structural_proof_and_trigger_mutations() -> Result<()> {
     let source = actual_workflow()?;
     for (from, to) in [
+        (
+            "if grep -Eiq 'SKIPPED: symlink test:|skipping: Windows session lacks'",
+            "if grep -Eiq '^never matches$'",
+        ),
         (CORPUS_PROOF_ANCHOR, "        run: echo cargo test --locked -p perl-corpus"),
         (XTASK_PROOF_ANCHOR, "        run: echo cargo test --locked -p xtask"),
         (
@@ -686,9 +749,9 @@ fn static_contract_rejects_structural_proof_and_trigger_mutations() -> Result<()
             TOPOLOGY_SHELL_SOURCE_ANCHOR,
             "        shell: bash\n        if: ${{ false }}\n        run: |\n          set -euo pipefail\n\n          selected_tests=(",
         ),
-        ("branches: [main, master]", "branches: [feature/cache]"),
-        ("pull_request:", "pull_request_target:"),
-        ("    branches: [main, master]\n", "    branches: [main, master]\n    types: [opened]\n"),
+        ("  workflow_dispatch:\n", "  pull_request:\n"),
+        ("  workflow_dispatch:\n", "  pull_request_target:\n"),
+        ("  workflow_dispatch:\n", "  merge_group:\n"),
         ("  workflow_dispatch:\n", "  workflow_dispatch:\n  push:\n"),
         ("  workflow_dispatch:\n", "  workflow_dispatch:\n  schedule:\n    - cron: '0 0 * * *'\n"),
         (
@@ -738,6 +801,11 @@ fn static_contract_rejects_structural_proof_and_trigger_mutations() -> Result<()
             "realistic proof or trigger mutation must be rejected: {from}"
         );
     }
+    let removed = source.replace(PWSH_SKIP_GUARD, "");
+    ensure!(
+        removed != source && validate_workflow(&removed).is_err(),
+        "PowerShell must reject skips"
+    );
     // Selected-tests mutations all insert their line between the closing `)` of
     // the declaration and the `test_list` snapshot; build their target text
     // from SELECTED_DECLARATION_END so an indentation change edits one place.

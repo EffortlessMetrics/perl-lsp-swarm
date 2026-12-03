@@ -2,7 +2,13 @@
 """Discriminating oracle and workflow controls for the definition protocol probe."""
 
 import importlib.util
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import textwrap
 import time
 import unittest
 from unittest.mock import patch
@@ -347,10 +353,67 @@ class OracleTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_windows_first_hour_subject_from_event(self):
+        workflow = (ROOT / ".github/workflows/vscode-installed-first-hour-windows.yml").read_text(encoding="utf-8")
+        resolver = workflow.split("        id: subject\n", 1)[1].split("\n      - name:", 1)[0]
+        self.assertIn("        shell: python\n", resolver)
+        script = textwrap.dedent(resolver.split("        run: |\n", 1)[1])
+        pr, group, base = "a" * 40, "b" * 40, "c" * 40
+        pull_request = {"pull_request": {"head": {"sha": pr}, "base": {"sha": base}}}
+        merge_group = {"merge_group": {"head_sha": group, "base_sha": base}}
+
+        for kind, payload, expected in (
+            ("pull_request", pull_request, pr),
+            ("merge_group", merge_group, group),
+            ("merge_group", pull_request, None),
+            ("pull_request", merge_group, None),
+            ("merge_group", {"merge_group": {"head_sha": pr, "base_sha": base}}, None),
+            ("merge_group", {"merge_group": {"head_sha": "", "base_sha": base}}, None),
+            ("merge_group", {"merge_group": {"head_sha": group}}, None),
+            ("pull_request", {"pull_request": {"head": {"sha": "HEAD"}, "base": {"sha": base}}}, None),
+            ("workflow_dispatch", {}, None),
+        ):
+            with self.subTest(kind=kind, payload=payload), tempfile.TemporaryDirectory() as temp:
+                event_path, output = Path(temp) / "event.json", Path(temp) / "output"
+                event_path.write_text(json.dumps(payload), encoding="utf-8")
+                result = subprocess.run(
+                    [sys.executable, "-c", script], capture_output=True, text=True,
+                    env={**os.environ, "GITHUB_EVENT_NAME": kind, "GITHUB_SHA": group,
+                         "GITHUB_EVENT_PATH": str(event_path), "GITHUB_OUTPUT": str(output)},
+                )
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text(encoding="utf-8"), f"head={expected}\nbase={base}\n")
+
+    def test_probe_refuses_empty_and_stale_checkout_subjects(self):
+        stale = "9e6a11fb5056928a04bbfd05206927696fbf3692"  # Original #16991 proof head.
+        with tempfile.TemporaryDirectory() as temp:
+            receipt = Path(temp) / "qualified_definition_protocol.json"
+            for sha in ("", stale):
+                result = subprocess.run(
+                    [sys.executable, str(PROBE_PATH), "--binary", sys.executable,
+                     "--source-sha", sha, "--receipt-dir", temp], capture_output=True, text=True,
+                )
+                if sha == "":
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("--source-sha must be an exact Git revision", result.stderr)
+                    self.assertFalse(receipt.exists())
+                else:
+                    self.assertEqual(result.returncode, 1)
+                    report = json.loads(receipt.read_text(encoding="utf-8"))
+                    self.assertEqual(report["source_sha"], stale)
+                    self.assertEqual(report["result"], "fail")
+                    self.assertIn(f"differs from requested source {stale}", report["instrument_failure"])
+
     def test_existing_windows_job_uses_own_built_binary_and_retains_receipt(self):
         text = (ROOT / ".github/workflows/vscode-installed-first-hour-windows.yml").read_text(encoding="utf-8")
-        self.assertIn("      - 'scripts/ci/qualified_definition_protocol_probe.py'", text)
-        self.assertIn("      - 'scripts/ci/test_qualified_definition_protocol_probe.py'", text)
+        inventory = ROOT / ".ci/editor-clients/group-paths/vscode-installed-first-hour-windows.paths"
+        filters = inventory.read_text(encoding="utf-8").splitlines()
+        self.assertIn("scripts/ci/qualified_definition_protocol_probe.py", filters)
+        self.assertIn("scripts/ci/test_qualified_definition_protocol_probe.py", filters)
         build = text.index("      - name: Build current release server and DAP")
         probe = text.index("      - name: Qualified definition protocol regression")
         installed = text.index("      - name: Run installed first-hour byte leaf")
@@ -359,9 +422,9 @@ class WorkflowTests(unittest.TestCase):
         step = text[probe:installed]
         self.assertIn("working-directory: .", step)
         self.assertIn("${{ runner.temp }}/perl-lsp-first-hour-target/release/perllsp.exe", step)
-        self.assertIn("${{ github.event.pull_request.head.sha }}", step)
+        self.assertIn("QUALIFIED_DEFINITION_SOURCE_SHA: ${{ steps.subject.outputs.head }}", step)
         self.assertIn("--binary", step)
-        self.assertIn("--source-sha", step)
+        self.assertIn('--source-sha "$env:QUALIFIED_DEFINITION_SOURCE_SHA"', step)
         self.assertIn("target/receipts/vscode-smoke/installed-first-hour-windows/qualified-definition-protocol", step)
         self.assertIn("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", step)
         self.assertIn("permissions:\n  contents: read", text)

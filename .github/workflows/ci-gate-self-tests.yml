@@ -11,239 +11,15 @@ name: CI Gate Self-Tests
 # Issue: #3322
 
 on:
-  pull_request:
-    branches: [main, master]
-    paths:
-      # Scoped pre-build storage admission; Python fixtures compile no Rust.
-      - 'scripts/cargo-admitted'
-      - 'scripts/cargo_admitted.py'
-      - 'scripts/devplane-init'
-      - 'scripts/cargo_cohort.py'
-      # Parser-policy proofs inspect Cargo graphs; their CI consumer must not
-      # bootstrap the product-linked xtask integration harness (#18016).
-      - 'scripts/tests/test_xtask_parser_dependencies.py'
-      - 'scripts/tests/test_xtask_parser_policy_route.py'
-      - 'xtask/tests/parser_dependency_graph.rs'
-      - 'xtask/Cargo.toml'
-      - 'crates/**/Cargo.toml'
-      - 'Cargo.lock'
-      - 'scripts/tests/test_cargo_cohort.py'
-      - 'scripts/tests/test_cargo_admitted_storage.py'
-      - 'scripts/tests/test_cargo_admitted_discovery_gate.py'
-      - 'scripts/tests/test_cargo_admitted_budget.py'
-      - 'scripts/tests/test_cargo_admitted_frontdoor.py'
-      - '.vscode/tasks.json'
-      - 'scripts/storage-doctor'
-      - 'scripts/storage_observation.py'
-      - 'scripts/tests/test_storage_doctor.py'
-      - 'justfile'
-      - 'CONTRIBUTING.md'
-      # Ordinary doctor entrypoint regressions (#8639, landed in #17556).
-      - 'scripts/tests/test_just_doctor.py'
-      - 'scripts/ci/test_just_doctor_workflow.py'
-      - 'scripts/cargo_allow_cadence.py'
-      - 'scripts/tests/test_cargo_allow_cadence.py'
-      - 'scripts/cargo-package-workspace-dry-run.sh'
-      - 'install.sh'
-      - 'scripts/install.sh'
-      - 'scripts/publish-topo.py'
-      - 'scripts/tests/test-install-target-selection.sh'
-      - 'scripts/tests/test-install-source-version-binding.sh'
-      # Install-surface honesty gates (issue #5448): the zero-argument
-      # bootstrap path and the public package manifests.
-      - 'install.ps1'
-      - 'distribution/**'
-      - 'Formula/**'
-      - 'scripts/render-linux-packages.py'
-      - 'scripts/tests/test-installer-zero-args.sh'
-      - 'scripts/tests/test-install-path-contract.sh'
-      - 'scripts/windows_fresh_path_oracle.py'
-      - 'scripts/tests/test-windows-fresh-path-oracle.sh'
-      - 'scripts/tests/test-distribution-manifest-consistency.sh'
-      - 'scripts/tests/test_linux_rpm_debug_contract.py'
-      - 'scripts/tests/test_linux_package_sources.py'
-      - 'scripts/maintenance/verify_11983_reject_identities.py'
-      - 'scripts/tests/test-rebuild-11983-reject-identities.py'
-      - 'scripts/maintenance/rebuild_11983_current_main.sh'
-      # The manifest-consistency gate derives its expected values from these
-      # three authorities, so a change to any of them can make every
-      # distribution manifest stale. Without them here, the only gate that
-      # detects that mismatch would not run on the PR that caused it.
-      #   license      -> Cargo.toml [workspace.package] license
-      #   posture      -> README.md release-posture sentence
-      #   asset prefix -> .github/workflows/release.yml NAME=
-      - 'Cargo.toml'
-      - 'README.md'
-      - '.github/workflows/release.yml'
-      - 'scripts/tests/test-publish-dry-run-gate.sh'
-      - 'scripts/ci/check-pr-review-convergence'
-      - 'scripts/ci/fixtures/convergence/**'
-      - 'scripts/tests/test-check-pr-review-convergence.sh'
-      - 'scripts/tests/test-check-pr-review-convergence-cleanup.py'
-      # Paginator accumulator stdin portability regression (#15034): the test
-      # pins the jq stdin form inside check-pr-review-convergence-core, and
-      # the core is the implementation it gates, so both halves re-run this
-      # self-test gate; without the trigger, a silent revert to
-      # jq -n --argjson would pass all gated checks.
-      - 'scripts/ci/check-pr-review-convergence-core'
-      - 'scripts/tests/test-paginate-accumulator-argjson-portability.sh'
-      - 'scripts/reviews/**'
-      # Subject-bound semantic review currentness. The policy-surface suite
-      # asserts against the skill trees, the shared contract, and pre-merge, so
-      # a change to any of them can regress the gate that reads them.
-      - 'scripts/ci/check-pr-semantic-review-currentness.py'
-      - 'scripts/ci/test_check_pr_semantic_review_currentness.py'
-      - 'tests/test_semantic_review_currentness.py'
-      - 'scripts/pre-merge-check.sh'
-      - 'docs/agents/REVIEW_CURRENTNESS.md'
-      - '.agents/skills/**'
-      - '.claude/skills/**'
-      - 'scripts/tests/test-review-lease.sh'
-      - 'scripts/tests/test-review-threads-inline.sh'
-      - 'scripts/worktree-manager.py'
-      - 'scripts/tests/test-worktree-manager.sh'
-      # Hook provisioning on worktree setup + agent-entry drift detection
-      # (issue #17406): both halves gate each other, so changes to either
-      # half must re-run the self-test gate.
-      - 'scripts/worktree-add.sh'
-      - 'scripts/tests/test-worktree-add-hooks.sh'
-      - 'scripts/githooks/warn-stale-checkout.sh'
-      - 'scripts/tests/test_warn_stale_checkout.py'
-      - 'scripts/agent-preflight.sh'
-      - 'scripts/test-agent-preflight.sh'
-      # Per-worktree core.hooksPath isolation (issue #17414 rule C).
-      - 'scripts/tests/test-hookspath-isolation.sh'
-      # Ci-gate evaluation, disk-guard, and receipt-freshness oracles
-      # (#15400/A2 of #15394): the tests gate the implementations, so changes
-      # to either half must re-run the self-test gate.
-      - 'scripts/ci/evaluate_ci_gate.py'
-      - 'scripts/ci/test_evaluate_ci_gate.py'
-      - 'scripts/ci/request_qualification.py'
-      - 'scripts/ci/test_request_qualification.py'
-      - 'scripts/ci/candidate_readiness.py'
-      - 'scripts/ci/test_candidate_readiness.py'
-      - 'scripts/ci/qualification_publication.py'
-      - 'scripts/ci/test_qualification_publication.py'
-      # Compiler-free runtime/canonical/completion composition and H/S custody.
-      - 'scripts/ci/qualification_native_factory.py'
-      - 'scripts/ci/test_qualification_native_factory.py'
-      - 'scripts/ci/qualification_native_adapters.py'
-      - 'scripts/ci/test_qualification_native_adapters.py'
-      - 'scripts/ci/qualification_local_commands.py'
-      - 'scripts/ci/test_qualification_local_commands.py'
-      - 'scripts/ci/qualification_runtime.py'
-      - 'scripts/ci/test_qualification_runtime.py'
-      - 'scripts/ci/rust_small_canonical_owner.py'
-      - 'scripts/ci/test_rust_small_canonical_owner.py'
-      - 'scripts/ci/qualification_completion.py'
-      - 'scripts/ci/test_qualification_completion.py'
-      - 'scripts/ci/rehearse_central_qualification.py'
-      - 'scripts/ci/test_rehearse_central_qualification.py'
-      - 'scripts/ci/rust_small_subject.py'
-      - 'scripts/ci/test_rust_small_subject_bridge.py'
-      - 'scripts/ci/export_rust_small_receipt.py'
-      - 'scripts/ci/test_export_rust_small_receipt.py'
-      - '.ci/staged/17903-root-triggers.patch'
-      - '.ci/policies/required-checks.toml'
-      - 'scripts/ci/test_staged_qualification_workflow_cutover.py'
-      - 'scripts/ci/test_generated_pr_metadata_dispatch.py'
-      - '.github/workflows/em-ci-routed-rust.yml'
-      - '.github/workflows/post-merge-status.yml'
-      - '.github/workflows/aggregate-ci-lane-history.yml'
-      - 'scripts/ci/rust_standard_result.py'
-      - 'scripts/ci/rust_small_evidence.py'
-      - '.github/workflows/qualification-rehearsal.yml'
-      - 'scripts/ci/pr_smoke_disk_guard.py'
-      - 'scripts/ci/test_pr_smoke_disk_guard.py'
-      - 'scripts/ci/pr_smoke_artifact_inventory.py'
-      - 'scripts/ci/test_pr_smoke_artifact_inventory.py'
-      - 'scripts/ci/test_pr_smoke_workflow_guard.py'
-      - '.github/workflows/ci.yml'
-      - 'docs/reference/CI_ARCHITECTURE.md'
-      - 'scripts/ci/verify_gate_receipt_freshness.py'
-      - 'scripts/ci/test_verify_gate_receipt_freshness.py'
-      # PR-fast failing-gate reporter (#15492): it decides which gates reach the
-      # check-runs annotations API and how a receipt's own text is escaped
-      # before it becomes a workflow command. Both halves gate each other.
-      - 'scripts/ci/summarize_pr_fast_gates.py'
-      - 'scripts/ci/test_summarize_pr_fast_gates.py'
-      # ripr liveness classifier (#16098): it decides whether a ripr run with no
-      # scheduled job is a designed wait or an absence of proof, and posts a
-      # real check run on a real head. Both halves gate each other.
-      - 'scripts/ci/ripr_liveness.py'
-      - 'scripts/ci/test_ripr_liveness.py'
-      # The reporter's own workflow calls into that module for the one decision
-      # its inline snapshot step makes, so an edit here must re-prove it.
-      - '.github/workflows/ripr-liveness.yml'
-      - 'scripts/ci/test_ripr_liveness_pagination_16153.py'
-      - '.cargo/config.toml'
-      - 'scripts/tests/test-target-isolation.sh'
-      # ripr lane termination classification + bounded same-head retry
-      # (#6807/#12563/#12771): the gate's eviction classifier is itself a
-      # gate. These self-tests prove a genuine red still redding the required
-      # "ripr+ New Gap Gate" and only positive runner-teardown evidence
-      # reaching the single-retry path.
-      - '.github/workflows/ripr.yml'
-      - '.github/workflows/ripr-infra-retry.yml'
-      - 'scripts/tests/test_ripr_infra_retry.py'
-      - 'scripts/ci/classify-ripr-lane-termination'
-      - 'scripts/ci/preserve-lane-log-tail.sh'
-      - 'scripts/ci/test_ripr_cache_authority_15055.py'
-      - 'scripts/ci/require-ripr-subject.sh'
-      - 'scripts/ci/test_ripr_event_operands.py'
-      - 'scripts/tests/test-classify-ripr-lane-termination.sh'
-      - 'scripts/tests/test-preserve-lane-log-tail.sh'
-      # cargo-deny vacuous skip gate (#17686): fail closed on unmatched-skip.
-      - 'deny.toml'
-      - '.github/workflows/ci-security.yml'
-      - 'scripts/ci/assert-no-cargo-deny-unmatched-skip.sh'
-      - 'scripts/ci/run-cargo-deny-check.sh'
-      - 'scripts/security_scan.sh'
-      - 'scripts/tests/test-run-cargo-deny-check.sh'
-      - '.justfiles/security.just'
-      # Governed RIPR proof entry point (#13768): the adapter and its
-      # recording controls gate each other, so both halves re-run here.
-      - '.ci/ripr-proof.sh'
-      - 'scripts/ci/test_governed_ripr_proof.py'
-      # Offline exact-consumer qualification inputs (#16126): collection has
-      # no gate authority, but must reject incomplete or foreign Git rosters.
-      - 'scripts/ci/prepare_ripr_consumer_packet.py'
-      - 'scripts/tests/test_ripr_consumer_packet.py'
-      - 'docs/ci/RIPR_CONSUMER_QUALIFICATION.md'
-      # Toolchain guard for bash entrypoints (issue #12593): the coverage
-      # consistency test scans every cargo-invoking scripts/*.sh, so any
-      # script change re-proves that none of them dodges the guard.
-      - 'scripts/lib/cargo-toolchain-guard.sh'
-      - 'scripts/*.sh'
-      - 'scripts/cargo-safe'
-      - 'scripts/fuzz-bounded'
-      - '.github/run_all_tests.sh'
-      - 'scripts/tests/test-cargo-toolchain-guard.sh'
-      - 'scripts/tests/test-cargo-safe-toolchain-guard.sh'
-      - 'scripts/tests/test-fuzz-bounded.sh'
-      # Nightly fuzz matrix ↔ fuzz/Cargo.toml [[bin]] parity (#17135): the
-      # discovery self-test is the executing gate, so a change to either
-      # authority must start this workflow.
-      - '.github/workflows/ci-nightly.yml'
-      - 'fuzz/Cargo.toml'
-      - 'scripts/lib/release-turnkey-handoff.sh'
-      - 'scripts/tests/test-release-turnkey-handoff.sh'
-      - 'xtask/src/tasks/release_turnkey.rs'
-      - 'rust-toolchain.toml'
-      - 'Cargo.toml'
-      - '.github/workflows/publish-dry-run.yml'
-      - '.github/workflows/ci-gate-self-tests.yml'
-      # PR Plan head-name sentinel guard (#6238): payload-only pull_request
-      # evaluator whose structural and classifier contract is proved by its
-      # scripts/tests fixture.
-      - '.github/workflows/pr-plan-head-name-guard.yml'
-      - 'scripts/tests/test-pr-plan-head-name-guard.sh'
-      # Flake extractor typed-verdict contract (#18648). The extractor's own
-      # fixture suite ran in no lane before this entry, so the fail-closed
-      # verdict contract it pins was never executed by CI.
-      - '.ci/scripts/extract-failed-tests.py'
-      - '.ci/scripts/test_extract_failed_tests.py'
-      - '.github/workflows/flake-detection.yml'
+  workflow_call:
+    inputs:
+      group_subject:
+        type: string
+        required: true
+    outputs:
+      group_subject:
+        description: Exact group and run attempt after all self-tests succeed.
+        value: ${{ jobs.self-test-verdict.outputs.group_subject }}
   workflow_dispatch: {}
 
 concurrency:
@@ -255,13 +31,27 @@ permissions:
 
 jobs:
   publish-dry-run-self-test:
+    if: &self_test_event >-
+      (github.event_name == 'workflow_dispatch' &&
+      github.workflow_ref == format('{0}/.github/workflows/ci-gate-self-tests.yml@{1}', github.repository, github.ref)) ||
+      (github.event_name == 'merge_group' &&
+      github.workflow_ref == format('{0}/.github/workflows/ci-group.yml@{1}', github.repository, github.ref) &&
+      github.event.action == 'checks_requested' &&
+      github.event.merge_group.head_sha == github.sha && github.event.merge_group.head_ref == github.ref &&
+      inputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt))
+    outputs: &self_test_receipt
+      group_subject: ${{ github.event_name == 'merge_group' && steps.exact_checkout.outputs.commit == github.sha && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
     name: Publish dry-run gate self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
@@ -295,13 +85,19 @@ jobs:
           fi
 
   install-target-selection-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Installer target-selection self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run installer target-selection self-test
         run: bash scripts/tests/test-install-target-selection.sh
@@ -320,13 +116,19 @@ jobs:
           fi
 
   installer-zero-args-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Installer zero-argument bootstrap self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run installer zero-argument self-test
         run: bash scripts/tests/test-installer-zero-args.sh
@@ -345,13 +147,19 @@ jobs:
           fi
 
   installer-path-contract-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Installer PATH contract self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run installer PATH contract self-test
         run: bash scripts/tests/test-install-path-contract.sh
@@ -372,13 +180,19 @@ jobs:
           fi
 
   installer-source-version-binding-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Installer source-version binding self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run installer source-version binding self-test
         run: bash scripts/tests/test-install-source-version-binding.sh
@@ -397,13 +211,19 @@ jobs:
           fi
 
   windows-fresh-path-oracle-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Windows fresh-process PATH oracle
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run Windows fresh-process PATH oracle self-test
         run: bash scripts/tests/test-windows-fresh-path-oracle.sh
@@ -424,13 +244,19 @@ jobs:
           fi
 
   distribution-manifest-consistency-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Distribution manifest consistency self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run distribution manifest consistency self-test
         run: bash scripts/tests/test-distribution-manifest-consistency.sh
@@ -460,13 +286,19 @@ jobs:
           fi
 
   rebuild-11983-reject-identity-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Rebuild 11983 reject-identity self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run reject-identity fixture self-test
         run: python3 scripts/tests/test-rebuild-11983-reject-identities.py
@@ -485,13 +317,21 @@ jobs:
           fi
 
   check-pr-review-convergence-self-test:
+    if: *self_test_event
+    outputs:
+      group_subject: ${{ github.event_name == 'merge_group' && steps.exact_checkout.outputs.commit == github.sha && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
+      expected_leaves: ${{ steps.self_test_roster.outputs.leaves }}
     name: Review-convergence gate self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run review-convergence and fixture cleanup self-tests
         run: python3 -B scripts/tests/test-check-pr-review-convergence-cleanup.py -v
@@ -514,7 +354,34 @@ jobs:
       - name: Provision YAML reader for staged source shell fixtures
         run: python3 -m pip install --disable-pip-version-check 'PyYAML==6.0.2'
 
+      - name: Check the native self-test roster
+        if: github.event_name == 'merge_group'
+        id: self_test_roster
+        run: |
+          python3 -B -m unittest scripts.ci.test_self_test_group_scope
+          python3 -B -m scripts.ci.self_test_group_scope --roster
+
+      - name: Provision the reviewed historical cutover input
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: EffortlessMetrics/perl-lsp-swarm
+          ref: da02a99ba8eb3c5eedebadc9ab14bf49e6be0070
+          path: .qualification-history-17903
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/workflows/
+            /.ci/policies/required-checks.toml
+            /.ci/staged/17903-root-triggers*.patch
+            /scripts/ci/test_merge_group_title_workflow.js
+            /xtask/tests/lane_history_ci_dispatch_contract.rs
+            /xtask/tests/merge_group_title_producer.rs
+            /xtask/tests/post_merge_status_regen_tests.rs
+
       - name: Run staged qualification request/result adapter tests
+        env:
+          PERL_LSP_17903_HISTORY: ${{ github.workspace }}/.qualification-history-17903
         run: >-
           python3 -B -m unittest
           scripts.ci.test_request_qualification
@@ -550,6 +417,15 @@ jobs:
       - name: Run PR-fast gate reporter tests (#15492)
         run: python3 -m unittest scripts.ci.test_summarize_pr_fast_gates
 
+      - name: Verify explicit Ready admission and its native PR evidence
+        run: python3 -B -m unittest scripts.ci.test_ready_admission_result scripts.ci.test_ready_pr_obligation scripts.ci.test_native_queue scripts.ci.test_queue_eligibility scripts.ci.test_enqueue_ready scripts.ci.test_enqueue_ready_eligibility
+
+      - name: Verify current eligibility for native group members
+        run: python3 -B -m unittest scripts.ci.test_native_group_members scripts.ci.test_group_member_eligibility scripts.ci.test_verify_group_eligibility
+
+      - name: Verify native RIPR evidence and liveness on the exact group
+        run: python3 -B -m unittest scripts.ci.test_ripr_group_result scripts.ci.test_ripr_native_liveness
+
       - name: Run ripr liveness classifier tests (#16098)
         run: python3 -m unittest scripts.ci.test_ripr_liveness
 
@@ -575,13 +451,19 @@ jobs:
           fi
 
   review-lease-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Review-lease self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run review-lease self-test
         run: bash scripts/tests/test-review-lease.sh
@@ -600,13 +482,19 @@ jobs:
           fi
 
   review-threads-inline-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Review threads/inline self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run review threads/inline self-test
         run: bash scripts/tests/test-review-threads-inline.sh
@@ -625,13 +513,19 @@ jobs:
           fi
 
   worktree-manager-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Worktree-manager allocate self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run worktree-manager allocate self-test
         run: bash scripts/tests/test-worktree-manager.sh
@@ -650,13 +544,19 @@ jobs:
           fi
 
   worktree-hook-provisioning-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Worktree hook-provisioning self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run worktree hook-provisioning self-test
         run: bash scripts/tests/test-worktree-add-hooks.sh
@@ -681,13 +581,19 @@ jobs:
           fi
 
   hookspath-isolation-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: core.hooksPath isolation self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run core.hooksPath isolation self-test
         run: bash scripts/tests/test-hookspath-isolation.sh
@@ -708,13 +614,19 @@ jobs:
           fi
 
   agent-preflight-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Agent preflight self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run agent preflight self-test
         run: bash scripts/test-agent-preflight.sh
@@ -750,13 +662,19 @@ jobs:
           fi
 
   target-isolation-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Per-worktree cargo target-dir isolation self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
@@ -780,12 +698,18 @@ jobs:
           fi
 
   parser-policy-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Parser dependency policy self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
         with:
@@ -798,12 +722,18 @@ jobs:
         run: python3 scripts/tests/test_xtask_parser_dependencies.py
 
   cargo-admitted-storage-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Cargo admitted storage self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Install just for admitted recipe regressions
         uses: taiki-e/install-action@d438492cf8a250514fa2d34b30bc3c0dc37c65ff  # v2.87.8
         with:
@@ -817,13 +747,19 @@ jobs:
         run: python3 -m unittest discover -s scripts/tests -p 'test_storage_doctor.py' -v
 
   cargo-toolchain-guard-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Entrypoint cargo toolchain guard self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
@@ -854,13 +790,19 @@ jobs:
           fi
 
   release-turnkey-handoff-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Release-turnkey manual-handoff self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run release-turnkey handoff self-test
         run: bash scripts/tests/test-release-turnkey-handoff.sh
@@ -881,13 +823,19 @@ jobs:
           fi
 
   fuzz-bounded-discovery-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: fuzz-bounded discovery self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Syntax-check the wrapper
         run: bash -n scripts/fuzz-bounded
@@ -911,13 +859,19 @@ jobs:
           fi
 
   ripr-lane-termination-classifier-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: ripr lane-termination classifier self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run ripr termination classifier + bounded-retry self-test
         run: bash scripts/tests/test-classify-ripr-lane-termination.sh
@@ -956,40 +910,46 @@ jobs:
           fi
 
   pr-plan-head-name-guard-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: PR Plan head-name guard self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Run PR Plan head-name guard self-test
+      - name: Provision the YAML reader for the workflow contract
+        run: python3 -m pip install --disable-pip-version-check 'PyYAML==6.0.2'
+
+      - name: Exercise trusted PR Plan dispatch, including SHA-like head names
         run: bash scripts/tests/test-pr-plan-head-name-guard.sh
 
       - name: Summary
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
-        run: |
-          if [ "$JOB_STATUS" = "success" ]; then
-            echo "## PR Plan head-name guard self-test passed" >> "$GITHUB_STEP_SUMMARY"
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "The guard workflow (issue #6238) triggers solely via pull_request, holds per-PR concurrency with least privilege, reaches the payload only through env indirection (no checkout, no actions, no secrets), fails closed loud with rename-and-push guidance, classifies the exact regex extracted from its own run script at the 6/7/40/41-char hex boundaries, and stays attached to the inventory row and the pr-plan trigger-model documentation. Fixture-scope proof of the shipped artifact only — live suppression behavior remains tracked on the issue." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "## PR Plan head-name guard self-test FAILED" >> "$GITHUB_STEP_SUMMARY"
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "The head-name sentinel contract regressed — it could again trigger via a suppressible event, execute or check out any ref, silently pass a SHA-like branch, or drift from its documented surface. Check the step output above." >> "$GITHUB_STEP_SUMMARY"
-          fi
+        run: echo "PR Plan dispatch and subject controls — $JOB_STATUS" >> "$GITHUB_STEP_SUMMARY"
 
   cargo-deny-unmatched-skip-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: cargo-deny unmatched-skip gate self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@d438492cf8a250514fa2d34b30bc3c0dc37c65ff  # v2.87.8
@@ -1000,25 +960,88 @@ jobs:
         run: bash scripts/tests/test-run-cargo-deny-check.sh
 
   security-scan-receipt-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: security scan typed receipt self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run security scan receipt self-test
         run: bash scripts/security_scan_test.sh
 
   flake-extractor-contract-self-test:
+    if: *self_test_event
+    outputs: *self_test_receipt
     name: Flake extractor typed-verdict self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 5
 
     steps:
       - name: Checkout
+        id: exact_checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run flake extractor typed-verdict self-test
         run: python3 -B .ci/scripts/test_extract_failed_tests.py
+
+  self-test-verdict:
+    name: CI gate self-test group verdict
+    if: >-
+      always() && github.event_name == 'merge_group' &&
+      github.workflow_ref == format('{0}/.github/workflows/ci-group.yml@{1}', github.repository, github.ref) &&
+      github.event.action == 'checks_requested' &&
+      github.event.merge_group.head_sha == github.sha && github.event.merge_group.head_ref == github.ref &&
+      inputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    needs:
+      - publish-dry-run-self-test
+      - install-target-selection-self-test
+      - installer-zero-args-self-test
+      - installer-path-contract-self-test
+      - installer-source-version-binding-self-test
+      - windows-fresh-path-oracle-self-test
+      - distribution-manifest-consistency-self-test
+      - rebuild-11983-reject-identity-self-test
+      - check-pr-review-convergence-self-test
+      - review-lease-self-test
+      - review-threads-inline-self-test
+      - worktree-manager-self-test
+      - worktree-hook-provisioning-self-test
+      - hookspath-isolation-self-test
+      - agent-preflight-self-test
+      - target-isolation-self-test
+      - parser-policy-self-test
+      - cargo-admitted-storage-self-test
+      - cargo-toolchain-guard-self-test
+      - release-turnkey-handoff-self-test
+      - fuzz-bounded-discovery-self-test
+      - ripr-lane-termination-classifier-self-test
+      - pr-plan-head-name-guard-self-test
+      - cargo-deny-unmatched-skip-self-test
+      - security-scan-receipt-self-test
+      - flake-extractor-contract-self-test
+    outputs:
+      group_subject: ${{ steps.verdict.outputs.group_subject }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify every selected self-test on this group attempt
+        id: verdict
+        env:
+          SELF_TEST_NEEDS: ${{ toJSON(needs) }}
+          SELF_TEST_SUBJECT: ${{ inputs.group_subject }}
+        run: python3 -B -m scripts.ci.self_test_group_scope --verdict

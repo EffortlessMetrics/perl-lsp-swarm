@@ -186,10 +186,7 @@ class WorkflowContractTests(unittest.TestCase):
             "format('vscode-current-source-linux-smoke-pr-{0}', github.event.pull_request.number)",
             workflow,
         )
-        self.assertIn(
-            "PERL_LSP_SMOKE_SUBJECT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}",
-            workflow,
-        )
+        self.assertLess(workflow.index("- name: Bind smoke subject inputs"), workflow.index("- name: Checkout"))
         self.assertIn("'merge_verdict_authority': '#2911'", workflow)
         self.assertIn("'schema_version': 'vscode_current_source_scheduling.v1'", workflow)
         self.assertIn("if-no-files-found: error", workflow)

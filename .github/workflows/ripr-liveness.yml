@@ -67,7 +67,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: /scripts/ci/ripr_liveness.py
+          sparse-checkout: |
+            /scripts/ci/ripr_liveness.py
+            /scripts/ci/ripr_native_liveness.py
           sparse-checkout-cone-mode: false
 
       - name: Snapshot ripr runs
@@ -120,7 +122,20 @@ jobs:
           repo = os.environ["GITHUB_REPOSITORY"]
           runs = json.load(open("target/ripr/liveness/runs.json"))
           as_of = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+          import sys
+          sys.path.insert(0, "scripts/ci")
+          import ripr_native_liveness as native
+          try:
+              runs.extend(native.native_runs(repo))
+          except (KeyError, TypeError, ValueError, subprocess.CalledProcessError) as exc:
+              print(f"::warning::Native group RIPR history unavailable ({type(exc).__name__})")
+              runs.append({"native_observation_error": "native group RIPR history unavailable",
+                           "liveness_source": native.NATIVE, "status": "unknown"})
           for run in runs:
+              if run.get("liveness_source") == native.NATIVE:
+                  if not run.get("native_observation_error"):
+                      native.snapshot(repo, run, as_of, liveness.retains_posted_memory)
+                  continue
               endpoint = liveness.job_count_endpoint(repo, run, as_of)
               if endpoint is not None:
                   out = subprocess.run(
@@ -229,6 +244,14 @@ jobs:
               rows = liveness.posted_checks_from_api(out.returncode, out.stdout)
               if rows:
                   posted[head] = rows
+          # A completed CI Group can still have a missing RIPR terminal. Resolve
+          # a previous advisory only after observing that terminal on its attempt.
+          for run in runs:
+              if (run.get("liveness_source") == native.NATIVE and run["status"] == "completed"
+                      and run["conclusion"] != "cancelled" and "job_count" not in run
+                      and any(key.startswith(f"ripr-liveness:{run['id']}:")
+                              for key in posted.get(run["head_sha"], {}))):
+                  native.snapshot(repo, run, as_of, liveness.retains_posted_memory, observed=True)
           json.dump(posted, open("target/ripr/liveness/posted.json", "w"), indent=2)
 
           snapshot = {

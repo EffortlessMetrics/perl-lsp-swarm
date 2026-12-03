@@ -492,31 +492,14 @@ fn path_filter_matches(pattern: &str, path: &str) -> bool {
 
 #[test]
 fn every_declared_generator_triggers_the_enforcing_workflow() -> anyhow::Result<()> {
-    // The gate is only a gate if it runs. The workflow's `paths:` filter and
-    // the manifest's generator list are two separate declarations of the same
-    // surface, and they drifted: six of twelve declared generators did not
-    // match any filter, so a PR could change a live packet producer without
-    // ever running `zed-train source-check`.
-    //
-    // A `paths:` filter cannot be derived from the manifest at runtime, so
-    // this test is the join instead. It fails when a generator is declared
-    // without extending the trigger surface to cover it.
+    // Every declared generator must select the same source-check on its native group.
     let manifest = load_repo_manifest()?;
-    let workflow = fs::read_to_string(repo_root().join(WORKFLOW))?;
-
-    let Some((_, rest)) = workflow.split_once("paths:") else {
-        bail!("{WORKFLOW} declares no pull_request paths filter");
-    };
-    let Some((block, _)) = rest.split_once("workflow_dispatch") else {
-        bail!("{WORKFLOW} paths filter is not bounded by workflow_dispatch");
-    };
-    let filters: Vec<&str> = block
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("- "))
-        .map(|entry| entry.trim_matches('\''))
-        .collect();
+    let scope = fs::read_to_string(
+        repo_root().join(".ci/editor-clients/group-paths/zed-integration-candidate.paths"),
+    )?;
+    let filters: Vec<&str> = scope.lines().collect();
     if filters.is_empty() {
-        bail!("{WORKFLOW} paths filter parsed as empty; the join below would vacuously pass");
+        bail!("empty path inventory for {WORKFLOW}");
     }
 
     let uncovered: Vec<&str> = manifest

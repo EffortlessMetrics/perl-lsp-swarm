@@ -1,0 +1,9 @@
+vscode-extension/**
+crates/perl-lsp*/**
+crates/perllsp/**
+crates/perl-dap/**
+Cargo.toml
+Cargo.lock
+.github/workflows/vscode-installed-first-hour-windows.yml
+scripts/ci/qualified_definition_protocol_probe.py
+scripts/ci/test_qualified_definition_protocol_probe.py

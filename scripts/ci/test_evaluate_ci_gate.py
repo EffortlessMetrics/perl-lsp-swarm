@@ -10,10 +10,13 @@ import os
 import subprocess
 import re
 import sys
+import tomllib
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
+
+import yaml
 
 SCRIPT = Path(__file__).with_name("evaluate_ci_gate.py")
 SPEC = importlib.util.spec_from_file_location("evaluate_ci_gate", SCRIPT)
@@ -35,7 +38,7 @@ NEWER_HEAD = "cc291563b7a0e5d4f3c2b1a09182736455647382"
 REPLACEMENT_RUN = "35508361576"
 
 
-def applicable_needs(*, shard_result: str = "success") -> dict[str, dict]:
+def applicable_needs(*, shard_result: str = "success", group: bool = False) -> dict[str, dict]:
     return {
         "draft-pr-check": {
             "result": "success",
@@ -47,6 +50,8 @@ def applicable_needs(*, shard_result: str = "success") -> dict[str, dict]:
         },
         "conflict-markers": {"result": "success", "outputs": {}},
         "check-all-targets": {"result": "success", "outputs": {}},
+        "rust-formatting": {"result": "success", "outputs": {}},
+        **({"validate-title": {"result": "success", "outputs": {}}} if group else {}),
         "ux-tests": {"result": "success", "outputs": {}},
         "merge-gate-shards": {"result": shard_result, "outputs": {}},
     }
@@ -82,7 +87,7 @@ def _measured_cancelled_run() -> dict[str, dict]:
 
 class AggregateClassifierTests(unittest.TestCase):
     def test_all_applicable_dependencies_must_succeed(self) -> None:
-        verdict = gate.evaluate(applicable_needs())
+        verdict = gate.evaluate(applicable_needs(group=True), event_name="merge_group")
         self.assertEqual("success", verdict.status)
         self.assertEqual((), verdict.blockers)
 
@@ -176,6 +181,23 @@ class AggregateClassifierTests(unittest.TestCase):
         self.assertEqual("scoped_noop", verdict.status)
         self.assertEqual("draft pull request", verdict.reason)
 
+    def test_green_draft_receipt_cannot_be_replayed_on_merge_group(self) -> None:
+        needs = applicable_needs()
+        for job in needs:
+            if job != "draft-pr-check":
+                needs[job] = {"result": "skipped", "outputs": {}}
+        needs["draft-pr-check"]["outputs"]["run_ci"] = "false"
+
+        # Keep even the draft flag from the receipt. Only the event changes.
+        def replay(event: str) -> int:
+            env = {"NEEDS_JSON": json.dumps(needs), "EVENT_NAME": event,
+                   "PULL_REQUEST_DRAFT": "true"}
+            with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(io.StringIO()):
+                return gate.main()
+
+        self.assertEqual(0, replay("pull_request"))
+        self.assertEqual(1, replay("merge_group"))
+
     def test_draft_scoped_noop_fails_on_failure_cancelled_or_unknown_skip(self) -> None:
         for name, result in (
             ("conflict-markers", "failure"),
@@ -204,7 +226,7 @@ class AggregateClassifierTests(unittest.TestCase):
             pull_request_draft="false",
         )
         self.assertEqual("failure", verdict.status)
-        self.assertEqual(("draft-pr-check.run_ci=false",), verdict.blockers)
+        self.assertEqual("current Ready subject was not confirmed", verdict.reason)
 
     def test_superseded_push_is_positive_scoped_noop(self) -> None:
         needs = applicable_needs(shard_result="skipped")
@@ -214,7 +236,7 @@ class AggregateClassifierTests(unittest.TestCase):
         self.assertEqual("superseded push", verdict.reason)
 
     def test_non_push_route_cannot_claim_superseded_scoped_noop(self) -> None:
-        needs = applicable_needs(shard_result="skipped")
+        needs = applicable_needs(shard_result="skipped", group=True)
         needs["preflight-latest-check"]["outputs"]["is_latest"] = "false"
         verdict = gate.evaluate(needs, event_name="merge_group")
         self.assertEqual("failure", verdict.status)
@@ -238,7 +260,7 @@ class AggregateWiringTests(unittest.TestCase):
 
         The exit code is the whole interface between this classifier and the
         check's colour: the aggregate job's only step is
-        `python3 scripts/ci/evaluate_ci_gate.py`. A test that asserts on
+        `python3 -I scripts/ci/evaluate_ci_gate.py`. A test that asserts on
         `verdict.status` alone passes identically whether or not that status
         ever reaches GitHub, so every claim about red or green is made here.
         """
@@ -343,7 +365,7 @@ class AggregateWiringTests(unittest.TestCase):
         Every assertion in the test above passes against that classifier;
         this is what stops it.
         """
-        _, out = self._exit_status(applicable_needs())
+        _, out = self._exit_status(applicable_needs(group=True), EVENT_NAME="merge_group")
 
         self.assertIsNone(self._annotation_command(out))
 
@@ -665,11 +687,11 @@ class AggregateWiringTests(unittest.TestCase):
     def test_an_unrecognised_status_is_red(self) -> None:
         """A classification added later must not reach exit 0 by existing.
 
-        The exit mapping is an allowlist of two statuses, not a denylist of
+        The exit mapping is an allowlist of statuses, not a denylist of
         failures, so a verdict nobody taught it about is red. A status added
         later cannot turn the gate green merely by existing.
         """
-        self.assertEqual({"success", "scoped_noop"}, set(gate.GREEN_STATUSES))
+        self.assertEqual({"success", "scoped_noop", "admission_passed"}, set(gate.GREEN_STATUSES))
 
         output = io.StringIO()
         with mock.patch.object(
@@ -790,7 +812,7 @@ class AggregateWiringTests(unittest.TestCase):
         self.assertIn("RUN_ID: ${{ github.run_id }}", block)
 
         resolve = block.index("RUN_HEAD_SHA=")
-        classifier = block.index("python3 scripts/ci/evaluate_ci_gate.py")
+        classifier = block.index("python3 -I scripts/ci/evaluate_ci_gate.py")
         self.assertLess(
             resolve,
             classifier,
@@ -805,7 +827,7 @@ class AggregateWiringTests(unittest.TestCase):
 
         self.assertIn("name: CI Gate (Advisory Aggregate)", block)
         self.assertIn("if: always()", block)
-        self.assertIn("python3 scripts/ci/evaluate_ci_gate.py", block)
+        self.assertIn("python3 -I scripts/ci/evaluate_ci_gate.py", block)
         self.assertNotIn("github.event.pull_request.head.sha", block)
         self.assertNotIn("statuses: write", block)
         self.assertNotIn("ci/merge-gate", block)
@@ -819,22 +841,41 @@ class AggregateWiringTests(unittest.TestCase):
             line.strip()[2:]
             for line in needs_match.group("items").splitlines()
         )
-        self.assertEqual(gate.EXPECTED_DEPENDENCIES, actual)
+        fixed = (*gate.EXPECTED_DEPENDENCIES, "public-api-pr")
+        self.assertEqual(actual[:len(fixed)], fixed)
+        inventories = ROOT / ".ci/editor-clients/group-paths"
+        editor_lanes = {p.stem for p in inventories.glob("*.paths")}
+        group_only = "corpus-windows-reparse-proof"
+        self.assertIn(group_only, editor_lanes)
+        self.assertCountEqual(actual[len(fixed):], editor_lanes - {group_only})
+        group = yaml.safe_load((ROOT / ".github/workflows/ci-group.yml").read_bytes())
+        group_needs = group["jobs"]["merge-gate"]["needs"]
+        self.assertCountEqual((lane for lane in group_needs if lane in editor_lanes), editor_lanes)
+        self.assertIn("EDITOR_NEEDS: ${{ toJSON(needs) }}", block)
+        self.assertIn("NEEDS_JSON: ${{ steps.editor_results.outputs.remaining_needs }}", block)
 
     def test_policy_records_advisory_hardening_without_claiming_live_enforcement(self) -> None:
-        policy = (ROOT / ".ci/policies/required-checks.toml").read_text(
-            encoding="utf-8"
-        )
-        start = policy.index('name = "CI Gate (Advisory Aggregate)"')
-        end = policy.index("\n[[checks]]", start)
-        row = policy[start:end]
-
-        self.assertIn('applicability = "always-or-scoped-noop"', row)
-        self.assertIn("required = false", row)
-        self.assertIn('policy_role = "advisory"', row)
-        self.assertIn('enforcement = "neither"', row)
-        self.assertIn("#12911", row)
-        self.assertNotIn("required-promotion", row)
+        with (ROOT / ".ci/policies/required-checks.toml").open("rb") as handle:
+            checks = tomllib.load(handle)["checks"]
+        rows = [row for row in checks if row["name"] == "CI Gate (Advisory Aggregate)"]
+        manual = ".github/workflows/ci.yml"
+        group = ".github/workflows/ci-group.yml"
+        self.assertCountEqual([row["workflow"] for row in rows], [manual, group])
+        for row in rows:
+            with self.subTest(workflow=row["workflow"]):
+                self.assertEqual(row["job"], "merge-gate")
+                self.assertEqual(row["workflow_result"], "propagate")
+                self.assertIs(row["required"], False)
+                self.assertEqual(row["policy_role"], "advisory")
+                self.assertEqual(row["enforcement"], "neither")
+                self.assertNotIn("required-promotion", row["reason"])
+                if row["workflow"] == manual:
+                    self.assertEqual(row["events"], ["workflow_dispatch"])
+                    self.assertEqual(row["applicability"], "conditional")
+                    self.assertIn("#12911", row["reason"])
+                else:
+                    self.assertEqual(row["events"], ["merge_group"])
+                    self.assertEqual(row["applicability"], "always-or-scoped-noop")
 
 
 class ReplacementRunFilterTests(unittest.TestCase):

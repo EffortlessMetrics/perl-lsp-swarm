@@ -15,6 +15,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/ci-gate-self-tests.yml"
+GROUP = ROOT / ".github/workflows/ci-group.yml"
+SCOPES = ROOT / ".ci/ci-gate-self-tests/group.paths"
 JOB = "agent-preflight-self-test"
 PATHS = (
     "justfile",
@@ -48,25 +50,52 @@ def block(text, header, boundary):
     return match.group(0).rstrip()
 
 
-def check_route(text):
+def check_route(text, *, patterns=None, caller=None):
     # Deliberately validate this workflow's small, literal YAML shape. Comments
     # cannot satisfy a trigger, installation, or executable-command obligation.
     text = "\n".join(line.split(" #", 1)[0].rstrip() for line in text.splitlines()
                      if not line.lstrip().startswith("#")) + "\n"
-    event = block(text, "  pull_request:", r"^  \S")
-    if set(re.findall(r"^    ([\w-]+):", event, re.M)) != {"branches", "paths"}:
-        raise AssertionError("doctor PR trigger must keep the default update activity types")
-    if "    branches: [main, master]" not in event.splitlines():
-        raise AssertionError("doctor regressions must run for PRs to main and master")
-    paths = block(event, "    paths:", r"^    \S")
-    if re.search(r"^      - ['\"]?!", paths, re.M):
-        raise AssertionError("negative PR paths can exclude doctor changes")
+    caller = GROUP.read_text() if caller is None else caller
+    patterns = SCOPES.read_text() if patterns is None else patterns
+    events = block(text, "on:", r"^[^ #]")
+    if set(re.findall(r"^  ([\w-]+):", events, re.M)) != {"workflow_call", "workflow_dispatch"}:
+        raise AssertionError("doctor job requires native group call or explicit manual execution")
+    group_on = block(caller, "on:", r"^[^ #]")
+    if [line.strip() for line in group_on.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")] != [
+        "on:", "merge_group:", "types: [checks_requested]",
+    ]:
+        raise AssertionError("doctor group caller requires checks_requested")
+    call = block(caller, "  ci-gate-self-tests:", r"^  \S")
+    for line in ("    needs: public-api-pr", "    if: needs.public-api-pr.outputs.self_tests == 'true'",
+                 "    uses: ./.github/workflows/ci-gate-self-tests.yml"):
+        if line not in call.splitlines():
+            raise AssertionError("missing selected native doctor caller")
+    paths = {line.strip() for line in patterns.splitlines()
+             if line.strip() and not line.lstrip().startswith("#")}
+    if any(path.startswith("!") for path in paths):
+        raise AssertionError("negative group paths can exclude doctor changes")
     for path in PATHS:
-        if not re.search(rf"^      - '{re.escape(path)}'$", paths, re.M):
-            raise AssertionError(f"missing pull_request path: {path}")
+        if path not in paths:
+            raise AssertionError(f"missing selected group path: {path}")
+    # A false alias would disable every leaf while leaving the local job guard intact.
+    expected_guard = (
+        "(github.event_name == 'workflow_dispatch' && "
+        "github.workflow_ref == format('{0}/.github/workflows/ci-gate-self-tests.yml@{1}', github.repository, github.ref)) || "
+        "(github.event_name == 'merge_group' && "
+        "github.workflow_ref == format('{0}/.github/workflows/ci-group.yml@{1}', github.repository, github.ref) && "
+        "github.event.action == 'checks_requested' && "
+        "github.event.merge_group.head_sha == github.sha && github.event.merge_group.head_ref == github.ref && "
+        "inputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt))"
+    )
+    guard = block(text, "    if: &self_test_event >-", r"^    \S")
+    if " ".join(line.strip() for line in guard.splitlines()[1:]) != expected_guard:
+        raise AssertionError("doctor native/manual event guard changed")
     job = block(text, f"  {JOB}:", r"^  \S")
-    if re.search(r"^    (if|needs|continue-on-error):", job, re.M):
-        raise AssertionError("doctor job must run unconditionally and fail honestly")
+    if re.findall(r"^    if:.*", job, re.M) != ["    if: *self_test_event"] or re.search(
+        r"^    (needs|continue-on-error):", job, re.M
+    ):
+        raise AssertionError("doctor job must run on the selected group and fail honestly")
     for setting in ("    runs-on: ubuntu-24.04", "    timeout-minutes: 10"):
         if setting not in job.splitlines():
             raise AssertionError(f"missing bounded hosted setting: {setting.strip()}")
@@ -85,18 +114,24 @@ class JustDoctorWorkflowTests(unittest.TestCase):
 
     def test_missing_triggers_are_rejected(self):
         text = WORKFLOW.read_text()
+        patterns = SCOPES.read_text()
         for path in PATHS:
             with self.subTest(path=path), self.assertRaisesRegex(AssertionError, "path"):
-                check_route(text.replace(f"      - '{path}'", f"      # - '{path}'"))
+                check_route(text, patterns="\n".join(line for line in patterns.splitlines() if line != path))
             with self.subTest(excluded=path), self.assertRaisesRegex(AssertionError, "negative"):
-                check_route(text.replace(f"      - '{path}'", f"      - '{path}'\n      - '!{path}'"))
+                check_route(text, patterns=patterns + f"\n!{path}\n")
+        caller = GROUP.read_text()
+        for before, after in (("types: [checks_requested]", "types: [destroyed]"),
+                              ("if: needs.public-api-pr.outputs.self_tests == 'true'", "if: false"),
+                              ("uses: ./.github/workflows/ci-gate-self-tests.yml", "uses: ./absent.yml")):
+            with self.subTest(after=after), self.assertRaises(AssertionError):
+                check_route(text, caller=caller.replace(before, after, 1))
 
     def test_skipped_or_masked_execution_is_rejected(self):
         text = WORKFLOW.read_text()
         for before, after in (
-            ("  pull_request:\n", "  pull_request:\n    types: [closed]\n"),
-            ("    branches: [main, master]", "    branches: [unrelated]"),
-            ("    paths:", "    paths-ignore:"),
+            ("  workflow_call:\n", "  pull_request:\n"),
+            ("    if: &self_test_event >-", "    if: &self_test_event false"),
             (f"  {JOB}:\n", f"  {JOB}:\n    if: false\n"),
             (f"  {JOB}:\n", f"  {JOB}:\n    continue-on-error: true\n"),
             (INSTALL.splitlines()[0], INSTALL.splitlines()[0] + "\n        if: false"),

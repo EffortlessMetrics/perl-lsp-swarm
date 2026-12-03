@@ -1,5 +1,16 @@
 # Staged workflow composition for explicit qualification
 
+The historical rehearsal below describes the original explicit-qualification proposal. The native queue candidate now has separate PR and group callers. Its generated-PR shells retain the metadata dispatches while the protected generation still owns the installed product dispatches. The current adapter suite exercises the candidate and the original transition independently. See the [cutover and rollback procedure](qualification-cutover.md).
+
+A shallow checkout needs the public historical commit
+`da02a99ba8eb3c5eedebadc9ab14bf49e6be0070` in a separate local Git
+checkout. Point `PERL_LSP_17903_HISTORY` at that checkout. The hosted
+self-test job provisions the same immutable source with a read-only sparse
+checkout. The adapter tests use local Git and a recording GitHub adapter.
+A full clone containing the commit can use its existing objects.
+
+## Original proposal
+
 This branch composes #18066's adapter, #18069's admission/publication source at
 `a2a0ab9a9c2ab16f0672eee3269efd7a09560683`, #18063's source perimeter, and
 the two generated-PR dispatch repairs. It imports the bounded H/S bridge dependency

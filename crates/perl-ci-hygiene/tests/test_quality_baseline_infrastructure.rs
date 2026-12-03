@@ -43,7 +43,11 @@ fn cargo_toml_has_dev_dep(crate_name: &str, dep: &str) -> TestResult<bool> {
     let content = fs::read_to_string(&manifest)?;
     let value: toml::Value =
         toml::from_str(&content).map_err(|err| format!("parsing {}: {err}", manifest.display()))?;
-    Ok(value.get("dev-dependencies").and_then(|table| table.get(dep)).is_some())
+    let Some(dev_deps) = value.get("dev-dependencies") else { return Ok(false) };
+    let table = dev_deps
+        .as_table()
+        .ok_or_else(|| format!("{}: dev-dependencies must be a table", manifest.display()))?;
+    Ok(table.contains_key(dep))
 }
 
 fn rust_files_under(path: &Path) -> TestResult<Vec<PathBuf>> {
@@ -104,10 +108,14 @@ fn test_todo_test_baseline_file_exists_and_contains_zero() -> TestResult {
     Ok(())
 }
 
-/// Test 3: perl-release-readiness (successor to absorbed perl-lsp-feature-policy) has perl-tdd-support.
+/// Test 3: self-contained release-readiness fixtures stay off parser test helpers (#18089).
+/// The crate_home graph regression also guards aliases and transitive dependencies.
 #[test]
-fn test_perl_release_readiness_has_tdd_support_dev_dependency() -> TestResult {
-    assert!(cargo_toml_has_dev_dep("perl-release-readiness", "perl-tdd-support")?);
+fn test_perl_release_readiness_has_no_tdd_support_dev_dependency() -> TestResult {
+    assert!(
+        !cargo_toml_has_dev_dep("perl-release-readiness", "perl-tdd-support")?,
+        "self-contained release-readiness fixtures must not pull in parser test helpers (#18089)"
+    );
     Ok(())
 }
 

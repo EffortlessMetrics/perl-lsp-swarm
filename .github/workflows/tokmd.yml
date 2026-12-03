@@ -3,7 +3,7 @@ name: tokmd PR Review
 on:
   pull_request:
     branches: [main, master]
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    types: [labeled]
   workflow_dispatch:
     inputs:
       base_ref:
@@ -13,7 +13,7 @@ on:
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name == 'queue-admission' && format('-admission-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
 
 permissions:
@@ -22,7 +22,10 @@ permissions:
 jobs:
   analyze:
     name: tokmd Review Cockpit
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ci:tokmd')
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.pull_request.labels.*.name, 'ci:tokmd') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:tokmd'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

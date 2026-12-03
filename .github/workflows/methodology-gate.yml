@@ -1,7 +1,6 @@
 name: Methodology Gate
 
 on:
-  pull_request:
   merge_group:
   push:
     branches:

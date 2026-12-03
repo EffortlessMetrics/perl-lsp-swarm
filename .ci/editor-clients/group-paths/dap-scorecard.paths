@@ -1,0 +1,11 @@
+crates/perl-dap/**
+crates/perl-lsp-rs-core/src/transport/framing.rs
+xtask/src/tasks/update_status/dap.rs
+docs/project/status/dap.md
+scripts/ci/dap_scorecard_*.py
+scripts/tests/test_dap_scorecard_*.py
+.github/workflows/dap-scorecard.yml
+Cargo.toml
+Cargo.lock
+xtask/src/main.rs
+xtask/src/tasks/mod.rs

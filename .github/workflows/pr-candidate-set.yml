@@ -1,9 +1,8 @@
 name: PR Candidate-Set Reconciliation
 
 on:
-  pull_request:
-    branches: [main, master]
-    types: [opened, closed, reopened, synchronize, edited, ready_for_review, converted_to_draft]
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch: {}
@@ -18,13 +17,38 @@ permissions:
   pull-requests: read
 
 jobs:
+  watch:
+    name: Read candidate-set observations
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout scheduled policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Read live candidate-set observations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/candidate_set_watch.py
+
   reconcile:
     name: Validate current PR candidate sets
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'merge_group' && (github.event.merge_group.base_ref == 'refs/heads/main' || github.event.merge_group.base_ref == 'refs/heads/master'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ github.event_name == 'merge_group' && '0' || '1' }}
+
+      - name: Verify merge-group subject
+        if: github.event_name == 'merge_group'
+        run: python3 -c 'from scripts.ci.required_merge_group_suites import subject; subject()'
 
       - name: Prove candidate-set cache contract
         run: python3 -m unittest scripts/ci/test_pr_candidate_set_cache_contract.py
@@ -40,12 +64,16 @@ jobs:
           cache-on-failure: true
           cache-all-crates: true
           shared-key: pr-candidate-set
-          save-if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Test candidate-set policy validator
         run: cargo test -p xtask --bin pr-candidate-set --locked
 
+      - name: Clear previous receipt
+        run: rm -f target/receipts/pr-candidate-set.json
+
       - name: Validate policy against live GitHub cross-references
+        id: live
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -54,7 +82,7 @@ jobs:
             --receipt target/receipts/pr-candidate-set.json
 
       - name: Upload candidate-set receipt
-        if: always()
+        if: always() && (steps.live.outcome == 'success' || steps.live.outcome == 'failure')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: pr-candidate-set-receipt

@@ -1,16 +1,11 @@
 name: Sublime real-host exact-source
 
 on:
-  pull_request:
-    paths:
-      - "clients/sublime/**"
-      - "scripts/sublime/**"
-      - "crates/perl-lsp-rs/**"
-      - "crates/perllsp/**"
-      - "crates/perl-lsp-rs-core/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/sublime-real-host.yml"
+  workflow_call:
+    outputs:
+      group_subject:
+        description: Verified native group and attempt
+        value: ${{ jobs.host-journey.outputs.group_subject }}
   workflow_dispatch:
 
 permissions:
@@ -22,6 +17,8 @@ concurrency:
 
 jobs:
   host-journey:
+    outputs:
+      group_subject: ${{ steps.group.outputs.subject }}
     name: Sublime host / ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -182,3 +179,17 @@ jobs:
           path: target/sublime-host/*.json
           if-no-files-found: error
           retention-days: 30
+
+      - name: Bind completed proof to the native group
+        id: group
+        if: success() && github.event_name == 'merge_group'
+        shell: bash
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          GROUP: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$GROUP" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GROUP" == "$GITHUB_SHA" && "$GROUP" == "$(git rev-parse HEAD)" ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          printf 'subject=%s:%s:%s:%s\n' "$BASE" "$GROUP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"

@@ -15,8 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "pr-candidate-set.yml"
 CACHE_ACTION = "uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6"
 SAVE_IF = (
-    "save-if: ${{ (github.event_name == 'schedule' || "
-    "github.event_name == 'workflow_dispatch') && "
+    "save-if: ${{ github.event_name == 'workflow_dispatch' && "
     "github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}"
 )
 CACHE_BLOCK = f"""      - name: Cache candidate-set validator build
@@ -34,9 +33,8 @@ CACHE_BLOCK = f"""      - name: Cache candidate-set validator build
 EXPECTED_WORKFLOW = """name: PR Candidate-Set Reconciliation
 
 on:
-  pull_request:
-    branches: [main, master]
-    types: [opened, closed, reopened, synchronize, edited, ready_for_review, converted_to_draft]
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch: {}
@@ -51,13 +49,38 @@ permissions:
   pull-requests: read
 
 jobs:
+  watch:
+    name: Read candidate-set observations
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout scheduled policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Read live candidate-set observations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/candidate_set_watch.py
+
   reconcile:
     name: Validate current PR candidate sets
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'merge_group' && (github.event.merge_group.base_ref == 'refs/heads/main' || github.event.merge_group.base_ref == 'refs/heads/master'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ github.event_name == 'merge_group' && '0' || '1' }}
+
+      - name: Verify merge-group subject
+        if: github.event_name == 'merge_group'
+        run: python3 -c 'from scripts.ci.required_merge_group_suites import subject; subject()'
 
       - name: Prove candidate-set cache contract
         run: python3 -m unittest scripts/ci/test_pr_candidate_set_cache_contract.py
@@ -70,7 +93,11 @@ jobs:
 """ + CACHE_BLOCK + r"""      - name: Test candidate-set policy validator
         run: cargo test -p xtask --bin pr-candidate-set --locked
 
+      - name: Clear previous receipt
+        run: rm -f target/receipts/pr-candidate-set.json
+
       - name: Validate policy against live GitHub cross-references
+        id: live
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -79,7 +106,7 @@ jobs:
             --receipt target/receipts/pr-candidate-set.json
 
       - name: Upload candidate-set receipt
-        if: always()
+        if: always() && (steps.live.outcome == 'success' || steps.live.outcome == 'failure')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: pr-candidate-set-receipt
@@ -185,7 +212,13 @@ class CandidateSetCacheContractTests(unittest.TestCase):
             "commented live flag": (live_flag, "            # " + live_flag.strip()),
             "blank in shell continuation": (live_flag, "\n" + live_flag),
             "trailing space in shell continuation": (live_flag, live_flag + " "),
-            "narrowed events": ("opened, closed, reopened", "opened, reopened"),
+            "ordinary PR trigger": ("  merge_group:", "  pull_request:"),
+            "scheduled Cargo reconciliation": ("if: github.event_name == 'workflow_dispatch' ||", "if: github.event_name == 'schedule' ||"),
+            "watch no longer reads live observations": ("run: python3 scripts/ci/candidate_set_watch.py", "run: true"),
+            "wrong group activity": ("[checks_requested]", "[destroyed]"),
+            "unverified group checkout": ("subject; subject()", "subject; pass"),
+            "prior receipt reused": ("run: rm -f", "run: echo"),
+            "upload before validation": ("always() && (steps.live", "always() || (steps.live"),
             "cancel active run": ("cancel-in-progress: false", "cancel-in-progress: true"),
             "duplicate permissions": ("  contents: read", "  contents: read\n  contents: write"),
         }

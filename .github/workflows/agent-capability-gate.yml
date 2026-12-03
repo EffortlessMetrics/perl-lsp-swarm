@@ -25,18 +25,8 @@ name: Agent Capability Gate
 # read that number before treating a green result as proof of a live boundary.
 
 on:
-  pull_request:
-    paths:
-      - '.claude/agents/**'
-      - 'xtask/src/tasks/agent_capability_policy.rs'
-      - '.github/workflows/agent-capability-gate.yml'
-      - 'xtask/src/main.rs'
-      - 'xtask/src/tasks/mod.rs'
   merge_group:
-  push:
-    branches:
-      - main
-      - master
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -55,13 +45,26 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      target: ${{ steps.route.outputs.target }}
-      reason: ${{ steps.route.outputs.reason }}
-      error: ${{ steps.route.outputs.error }}
-      fallback_allowed: ${{ steps.route.outputs.fallback_allowed }}
+      target: ${{ steps.native_group.outputs.target || steps.route.outputs.target }}
+      reason: ${{ steps.native_group.outputs.reason || steps.route.outputs.reason }}
+      error: ${{ steps.native_group.outputs.error || steps.route.outputs.error }}
+      fallback_allowed: ${{ steps.native_group.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
     steps:
+      - name: Select GitHub-hosted qualification for the native group
+        id: native_group
+        if: github.event_name == 'merge_group'
+        shell: bash
+        run: |
+          {
+            echo "target=github"
+            echo "reason=native_group_github_hosted"
+            echo "error=false"
+            echo "fallback_allowed=false"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Decide target runner
         id: route
+        if: github.event_name != 'merge_group'
         env:
           GH_TOKEN: ${{ secrets.EM_RUNNER_READ_TOKEN }}
           ORG: ${{ github.repository_owner }}

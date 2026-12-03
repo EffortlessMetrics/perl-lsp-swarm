@@ -205,6 +205,15 @@ class HostedFormatterProducerTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "undeclared hosted formatter producer"):
             self.validate(ci=broken)
 
+    def test_group_formatter_cannot_hide_an_extra_workspace_check(self) -> None:
+        path = producers.GROUP_WORKFLOW
+        broken = dict(self.retired_workflows)
+        verifier = "python3 scripts/ci/verify_rustfmt_receipt.py"
+        self.assertIn(verifier, broken[path])
+        broken[path] = broken[path].replace(verifier, "cargo fmt --all -- --check\n          " + verifier, 1)
+        with self.assertRaisesRegex(AssertionError, "ci-group.yml:rust-formatting"):
+            self.validate(workflows=broken)
+
     def test_undeclared_cargo_fmt_in_another_workflow_fails_closed(self) -> None:
         broken_workflows = dict(self.retired_workflows)
         extra = (

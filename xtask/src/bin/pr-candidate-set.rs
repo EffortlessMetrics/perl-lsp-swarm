@@ -1264,85 +1264,17 @@ mod tests {
     }
 
     #[test]
-    fn workflow_declares_pull_request_lifecycle_routes_and_live_step() {
+    fn workflow_declares_group_manual_and_observation_routes() -> Result<()> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../.github/workflows/pr-candidate-set.yml");
-        let content = fs::read_to_string(&path).unwrap_or_else(|error| {
-            panic!("reading workflow contract {}: {error}", path.display())
-        });
-        let declared_types = pull_request_types_block(&content)
-            .unwrap_or_else(|| panic!("on.pull_request.types must exist"));
-        let mut expected_types = vec![
-            "converted_to_draft",
-            "edited",
-            "opened",
-            "ready_for_review",
-            "reopened",
-            "closed",
-            "synchronize",
-        ];
-        // The contract requires exactly these lifecycle routes.
-        let mut sorted_declared = declared_types.clone();
-        expected_types.sort_unstable();
-        sorted_declared.sort_unstable();
-        assert_eq!(
-            sorted_declared, expected_types,
-            "workflow must declare exactly the pull_request lifecycle routes"
-        );
-        assert!(content.contains("schedule:"), "scheduled reconciliation route required");
-        assert!(content.contains("workflow_dispatch"), "manual dispatch route required");
-        assert!(content.contains("--live"), "live validation step required on every route");
-    }
-
-    /// Parses the `types:` list under `on.pull_request` so dropped or renamed
-    /// lifecycle entries fail instead of matching unrelated substrings. The
-    /// scan is bounded to the pull_request block (indent >= 4) so a `types:`
-    /// key under any other event can never satisfy the contract.
-    fn pull_request_types_block(content: &str) -> Option<Vec<String>> {
-        let mut lines = content.lines();
-        let mut in_pull_request = false;
-        while let Some(line) = lines.next() {
-            if !in_pull_request {
-                if line.trim_end() == "  pull_request:" {
-                    in_pull_request = true;
-                }
-                continue;
-            }
-            let trimmed = line.trim_start();
-            let indented = line.len() - trimmed.len();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if indented < 4 {
-                return None;
-            }
-            if trimmed.starts_with("types:") {
-                let inline = trimmed
-                    .strip_prefix("types:")
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty());
-                let mut collected = match inline {
-                    Some(value) => value
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .split(',')
-                        .map(|entry| entry.trim().to_string())
-                        .filter(|entry| !entry.is_empty())
-                        .collect(),
-                    None => Vec::new(),
-                };
-                for entry in lines.by_ref() {
-                    let item = entry.trim_start();
-                    let item_indent = entry.len() - item.len();
-                    if item_indent < 6 || !item.starts_with("- ") {
-                        break;
-                    }
-                    collected.push(item[2..].trim().to_string());
-                }
-                return Some(collected);
-            }
-        }
-        None
+        let content = fs::read_to_string(path)?;
+        let workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(&content)?;
+        let expected: serde_yaml_ng::Value = serde_yaml_ng::from_str(
+            "merge_group: {types: [checks_requested]}\nschedule: [{cron: '17 */6 * * *'}]\nworkflow_dispatch: {}",
+        )?;
+        assert_eq!(workflow["on"], expected);
+        assert!(content.contains("--live"), "full reconciliation must retain live validation");
+        Ok(())
     }
 
     #[test]
@@ -1796,35 +1728,6 @@ review_state = "reviewed"
         assert!(
             error.to_string().contains("unknown variant"),
             "parse error must name the invalid variant: {error}"
-        );
-    }
-
-    #[test]
-    fn types_parser_does_not_escape_the_pull_request_block() {
-        let decoy = "\
-on:
-  pull_request:
-    branches: [main]
-  workflow_run:
-    workflows: [x]
-schedule:
-  - cron: '0 * * * *'
-";
-        assert!(
-            pull_request_types_block(decoy).is_none(),
-            "a types key outside on.pull_request must not satisfy the contract"
-        );
-        let with_types = "\
-on:
-  pull_request:
-    branches: [main]
-    types: [opened, closed]
-  schedule:
-    - cron: '0 * * * *'
-";
-        assert_eq!(
-            pull_request_types_block(with_types),
-            Some(vec!["opened".to_string(), "closed".to_string()])
         );
     }
 }

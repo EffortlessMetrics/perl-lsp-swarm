@@ -1,21 +1,12 @@
 name: Sublime package contract
 
 on:
-  pull_request:
-    paths:
-      - "clients/sublime/**"
-      - "policy/non-rust-allowlist.toml"
-      - ".github/workflows/sublime-package-contract.yml"
-      - "xtask/src/main.rs"
-      - "xtask/src/tasks/mod.rs"
-  push:
-    branches: [main]
-    paths:
-      - "clients/sublime/**"
-      - "policy/non-rust-allowlist.toml"
-      - ".github/workflows/sublime-package-contract.yml"
-      - "xtask/src/main.rs"
-      - "xtask/src/tasks/mod.rs"
+  workflow_call:
+    outputs:
+      group_subject:
+        description: Verified native group and attempt
+        value: ${{ jobs.package-contract.outputs.group_subject }}
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -26,6 +17,8 @@ concurrency:
 
 jobs:
   package-contract:
+    outputs:
+      group_subject: ${{ steps.group.outputs.subject }}
     name: Sublime package contract
     # Pinned rather than ubuntu-latest: the contract tests run under Python 3.8,
     # and actions/python-versions ships no 3.8 build newer than 24.04 because 3.8
@@ -55,3 +48,17 @@ jobs:
           sha256sum target/sublime/LSP-perllsp-a.sublime-package
       - name: Check non-Rust file policy
         run: cargo xtask check-file-policy
+
+      - name: Bind completed proof to the native group
+        id: group
+        if: success() && github.event_name == 'merge_group'
+        shell: bash
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          GROUP: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$GROUP" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GROUP" == "$GITHUB_SHA" && "$GROUP" == "$(git rev-parse HEAD)" ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          printf 'subject=%s:%s:%s:%s\n' "$BASE" "$GROUP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"

@@ -43,6 +43,8 @@ jobs:
   # ── Preflight: skip superseded SHAs to save cost ─────────────────────
   preflight-latest-check:
     name: Preflight — is this SHA latest?
+    # Main PRs keep the repository Trivy report. Cargo audit and deny use native G.
+    if: github.event_name != 'pull_request' || github.base_ref != 'main'
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
@@ -177,7 +179,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     needs: preflight-latest-check
-    if: needs.preflight-latest-check.outputs.is_latest == 'true'
+    if: >-
+      !cancelled() && ((needs.preflight-latest-check.result == 'success' && needs.preflight-latest-check.outputs.is_latest == 'true') ||
+      (github.event_name == 'pull_request' && github.base_ref == 'main' && needs.preflight-latest-check.result == 'skipped'))
+    env:
+      MAIN_PR: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' }}
     permissions:
       contents: read
       security-events: write
@@ -187,12 +193,16 @@ jobs:
 
       - name: Run Trivy vulnerability scanner (filesystem mode)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        env:
+          # The high-severity table includes successful configuration test counts.
+          TRIVY_INCLUDE_NON_FAILURES: ${{ env.MAIN_PR }}
         with:
           scan-type: 'fs'
           scan-ref: '.'
-          format: 'sarif'
-          output: 'trivy-results.sarif'
-          severity: 'CRITICAL,HIGH,MEDIUM'
+          format: ${{ env.MAIN_PR == 'true' && 'json' || 'sarif' }}
+          output: ${{ env.MAIN_PR == 'true' && format('{0}/trivy-repository.json', runner.temp) || 'trivy-results.sarif' }}
+          # The pinned action emits all severities in SARIF by default.
+          severity: ${{ env.MAIN_PR == 'true' && 'UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL' || 'CRITICAL,HIGH,MEDIUM' }}
           exit-code: '0'  # Don't fail on findings, just report
           ignore-unfixed: true
           # Scan Rust dependencies and configuration files
@@ -202,15 +212,44 @@ jobs:
           # Timeout for long scans
           timeout: '10m'
 
+      - name: Render the main PR code-scanning report
+        if: env.MAIN_PR == 'true'
+        id: render_sarif
+        shell: bash
+        run: |
+          trivy convert --format sarif --output "$RUNNER_TEMP/trivy-converted.sarif" "$RUNNER_TEMP/trivy-repository.json"
+          python3 -I - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+
+          temp = Path(os.environ['RUNNER_TEMP'])
+          report = json.loads((temp / 'trivy-converted.sarif').read_text())
+          # Trivy convert sets ROOTPATH to its JSON input. GitHub needs the scanned checkout.
+          [run] = report['runs']
+          root = run['originalUriBaseIds']['ROOTPATH']
+          if root['uri'] != (temp / 'trivy-repository.json').as_uri() + '/':
+              raise ValueError('unexpected converted SARIF root')
+          root['uri'] = Path.cwd().as_uri() + '/'
+          with Path('trivy-results.sarif').open('x') as output:
+              json.dump(report, output)
+          PYTHON
+
       - name: Upload Trivy results to GitHub Security tab
-        if: always()
+        if: always() && (env.MAIN_PR != 'true' || steps.render_sarif.outcome == 'success')
         uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63  # v4.38.0
         with:
           sarif_file: 'trivy-results.sarif'
           category: 'trivy-repository'
 
-      - name: Run Trivy vulnerability scanner (table format for PR comments)
-        if: github.event_name == 'pull_request'
+      - name: Report high and critical findings on main PRs
+        if: env.MAIN_PR == 'true'
+        shell: bash
+        run: |
+          trivy convert --scanners vuln,misconfig,secret --format table --severity CRITICAL,HIGH \
+            --exit-code 1 "$RUNNER_TEMP/trivy-repository.json"
+
+      - name: Run Trivy vulnerability scanner (table format for other PRs)
+        if: github.event_name == 'pull_request' && env.MAIN_PR != 'true'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         with:
           scan-type: 'fs'
@@ -223,7 +262,7 @@ jobs:
           skip-dirs: 'target,archive,.runs,.git'
 
       - name: Upload Trivy scan results (artifact)
-        if: always()
+        if: always() && (env.MAIN_PR != 'true' || steps.render_sarif.outcome == 'success')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
         with:
           name: trivy-repo-scan-results

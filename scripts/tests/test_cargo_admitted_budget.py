@@ -258,12 +258,12 @@ class ConstrainedAdmissionTests(unittest.TestCase):
 
     def test_ci_reaches_both_admission_suites(self):
         workflow = (ROOT / ".github/workflows/ci-gate-self-tests.yml").read_text(encoding="utf-8")
-        filters = workflow.split("jobs:", 1)[0]
+        filters = (ROOT / ".ci/ci-gate-self-tests/group.paths").read_text().splitlines()
         for path in ("scripts/cargo-admitted", "scripts/cargo_admitted.py",
                      "scripts/tests/test_cargo_admitted_storage.py",
                      "scripts/tests/test_cargo_admitted_budget.py", "justfile",
                      "CONTRIBUTING.md"):
-            self.assertIn("- '" + path + "'", filters)
+            self.assertIn(path, filters)
         job = workflow.split("  cargo-admitted-storage-self-test:", 1)[1].split("\n  cargo-toolchain-guard-self-test:", 1)[0]
         self.assertIn("run: python3 -m unittest discover -s scripts/tests -p 'test_cargo_admitted*.py'", job)
         self.assertNotIn("CARGO_ADMITTED_REAL_BUILD_TEST", job)

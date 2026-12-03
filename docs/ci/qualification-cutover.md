@@ -1,13 +1,62 @@
 # Qualification activation and rollback
 
-Status: staged source; activation is **NOT_PROVEN**. Neither the root-trigger
-patch nor a publisher permission is enabled. This procedure does not authorize
-settings changes, a check writer, dispatch or cutover. Generated-PR product
-dispatch removal and both Rust regressions are also inside the unapplied leaf;
-tracked source retains current producers. The integration owner must
-review the final combined source and current observations before requesting that
-operation. Do not land the generated-PR dispatch removal alone while required
-producers still depend on it.
+Production activation remains **NOT_PROVEN**. The historical staged trigger patches
+rehearse a transition on their original inputs. The current native candidate
+uses separate admission and merge-group callers. Its two generated-PR publishers
+request title and gate enforcement. Lane history also requests lane-history
+validation. The protected writers still depend on their installed product and
+metadata dispatches until the corresponding group obligations qualify.
+
+Run the adapter tests on the candidate and verify the deployed publisher
+generation separately before cutover. The historical patch proves reversal
+only on its exact input. Use a reviewed revert of the actual integrated source
+for production rollback. This procedure grants no dispatch or settings authority.
+
+## Isolated GitHub rehearsal
+
+Use an explicitly designated disposable repository with a protected branch named
+`main`. Seed it from the recorded pre-installation source and reproduce its
+effective controls. Start with an actual installation PR against that old
+base. Record B, the PR head, its tested preview, required checks and ordinary
+review. A branch already seeded with the finished candidate cannot exercise
+this bootstrap. Keep the five legacy Actions checks and the review requirement.
+If the installation PR cannot meet them, record that refusal and qualify a
+compatible precursor through the same controls.
+
+1. Establish the native `Perl LSP CI Result` on the current PR subject and
+   provide its complete group implementation. Observe the actual check name
+   and Actions app in this repository before adding it alongside the five.
+   Activate the singleton queue while preserving the six checks and review.
+   Use canary PRs capable of satisfying those six prequeue requirements.
+   Record their actual installation and prequeue cost. A cheap-only new head
+   cannot be assumed eligible during this overlap.
+2. On **G1**, make a selected group-only test fail. Retain its failure, the
+   required Result failure and queue removal. On **G2**, let the selected job
+   succeed while withholding its required exact-attempt receipt. Require the
+   native aggregate itself to fail and record removal. On **G3**, restore
+   the receipt, require all applicable leaves and Result to pass on this
+   attempt, and observe the protected merge. Check GitHub's push-triggered
+   run history on the landed main SHA for broad product replay.
+3. For each case record the PR and group ref, B/G, workflow generation, run
+   ID and attempt, check suite, check-run IDs and conclusions. For a removal
+   capture `RemovedFromMergeQueueEvent.beforeCommit.oid`, the reason and time.
+   Match the PR's merge event and landed commit to that timeline, and obtain
+   the protected acceptance and artifact identities that the landing reader
+   requires. Equal Git trees, matching parents or a green check from an earlier
+   attempt cannot establish G-to-M acceptance.
+4. Once G3 and rollback qualify, leave queue-only landing active. In one
+   reviewed required-context update retain `Perl LSP CI Result`,
+   `Conflict marker check` and `validate-title` on Actions app 15368. The
+   Result must already depend on compilation, Rust Small, RIPR and every
+   applicable obligation. Verify the effective rules and a fresh cheap-only
+   admission followed by actual group qualification. Preserve a readback of
+   the old rules so rollback can restore the five original requirements under
+   queue enforcement before reverting the source.
+
+The installation owner refreshes classic protection, effective rules including
+parent rules, singleton queue configuration and bypass actors immediately
+before any approved settings application. Keep the production target held
+until this rehearsal and the candidate's substantive gates qualify.
 
 ## Exact remaining joins
 

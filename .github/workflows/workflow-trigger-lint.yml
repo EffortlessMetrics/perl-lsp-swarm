@@ -1,8 +1,6 @@
 name: Workflow Trigger Lint
 
 on:
-  pull_request:
-    branches: [main, master]
   merge_group:
     types: [checks_requested]
   push:

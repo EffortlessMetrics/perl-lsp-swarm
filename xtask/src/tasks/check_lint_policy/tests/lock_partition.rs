@@ -21,7 +21,7 @@
 //! and a non-zero exit means the instrument failed rather than that the lint
 //! fired. Instrument failure is reported as failure, never as a pass.
 
-use color_eyre::eyre::{Result, bail};
+use color_eyre::eyre::{Context, ContextCompat, Result, bail};
 use serde_json::Value as JsonValue;
 use std::ffi::OsString;
 use std::fs;
@@ -99,30 +99,337 @@ parking_lot = {{ version = "={parking_lot_version}", features = ["arc_lock"] }}
     )
 }
 
-/// Read the exact `parking_lot` version the workspace resolves to.
+/// Read the exact release used by the production consumer that makes this
+/// fixture's offline dependency available. Other consumers may lock a different
+/// release; that is not ambiguity in `perl-workspace`'s own dependency edge.
 fn workspace_parking_lot_version(root: &Path) -> Result<String> {
-    let lockfile = root.join("Cargo.lock");
-    let text = fs::read_to_string(&lockfile)
-        .map_err(|err| color_eyre::eyre::eyre!("failed to read {}: {err}", lockfile.display()))?;
-    let parsed: toml::Value = toml::from_str(&text)
-        .map_err(|err| color_eyre::eyre::eyre!("failed to parse {}: {err}", lockfile.display()))?;
-    let packages = parsed
+    let read = |relative: &str| -> Result<toml::Value> {
+        let path = root.join(relative);
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+    };
+    locked_parking_lot_version(
+        &read("Cargo.toml")?,
+        &read("crates/perl-workspace/Cargo.toml")?,
+        &read("Cargo.lock")?,
+    )
+}
+
+/// Resolve the intended consumer's exact package identity before checking
+/// whether the existing crates.io fixture can represent that source. This is
+/// an offline selector over the workspace's locked graph, not a resolver.
+fn locked_parking_lot_version(
+    workspace_manifest: &toml::Value,
+    consumer_manifest: &toml::Value,
+    lockfile: &toml::Value,
+) -> Result<String> {
+    let workspace = workspace_manifest.get("workspace").context("workspace manifest missing")?;
+    let consumer = consumer_manifest.get("package").context("consumer package missing")?;
+    let consumer_name = consumer
+        .get("name")
+        .and_then(toml::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .context("consumer package name missing")?;
+    let version = consumer.get("version").context("consumer package version missing")?;
+    let consumer_version = if version.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+    {
+        workspace
+            .get("package")
+            .and_then(|package| package.get("version"))
+            .and_then(toml::Value::as_str)
+    } else {
+        version.as_str()
+    }
+    .filter(|version| !version.is_empty())
+    .context("consumer package version unavailable")?;
+    let dependency = consumer_manifest
+        .get("dependencies")
+        .and_then(|dependencies| dependencies.get("parking_lot"))
+        .context("consumer parking_lot dependency missing")?;
+    if dependency.get("workspace").and_then(toml::Value::as_bool) != Some(true)
+        || !matches!(dependency.get("optional"), None | Some(toml::Value::Boolean(false)))
+    {
+        bail!("fixture requires the consumer's unconditional inherited parking_lot dependency");
+    }
+    let features = workspace
+        .get("dependencies")
+        .and_then(|dependencies| dependencies.get("parking_lot"))
+        .and_then(|dependency| dependency.get("features"))
+        .and_then(toml::Value::as_array)
+        .context("workspace parking_lot features missing")?;
+    let features = features
+        .iter()
+        .map(|feature| feature.as_str().context("workspace parking_lot feature must be a string"))
+        .collect::<Result<Vec<_>>>()?;
+    if !features.contains(&"arc_lock") {
+        bail!("workspace parking_lot must enable arc_lock for the measured guard family");
+    }
+    let packages = lockfile
         .get("package")
         .and_then(toml::Value::as_array)
-        .ok_or_else(|| color_eyre::eyre::eyre!("Cargo.lock must contain a package array"))?;
-
-    let mut versions = packages
+        .context("Cargo.lock must contain a package array")?;
+    let mut consumers = packages.iter().filter(|package| {
+        package.get("name").and_then(toml::Value::as_str) == Some(consumer_name)
+            && package.get("version").and_then(toml::Value::as_str) == Some(consumer_version)
+            && package.get("source").is_none()
+    });
+    let consumer =
+        consumers.next().context("intended workspace consumer is absent from Cargo.lock")?;
+    if consumers.next().is_some() {
+        bail!("intended workspace consumer is ambiguous in Cargo.lock");
+    }
+    let dependencies = consumer
+        .get("dependencies")
+        .and_then(toml::Value::as_array)
+        .context("locked consumer dependencies missing")?;
+    let dependencies = dependencies
+        .iter()
+        .map(|edge| edge.as_str().context("locked consumer dependency must be a string"))
+        .collect::<Result<Vec<_>>>()?;
+    let mut edges = dependencies
+        .into_iter()
+        .filter(|edge| edge.split_whitespace().next() == Some("parking_lot"));
+    let edge = edges.next().context("locked consumer parking_lot edge missing")?;
+    if edges.next().is_some() {
+        bail!("locked consumer has multiple parking_lot edges");
+    }
+    let fields: Vec<_> = edge.split_whitespace().collect();
+    let (edge_version, edge_source) = match fields.as_slice() {
+        ["parking_lot"] => (None, None),
+        ["parking_lot", version] => (Some(*version), None),
+        ["parking_lot", version, source] => {
+            let source = source
+                .strip_prefix('(')
+                .and_then(|value| value.strip_suffix(')'))
+                .filter(|source| !source.is_empty())
+                .context("malformed parking_lot source qualifier")?;
+            (Some(*version), Some(source))
+        }
+        _ => bail!("malformed locked consumer parking_lot edge: {edge}"),
+    };
+    let mut matches = packages
         .iter()
         .filter(|package| package.get("name").and_then(toml::Value::as_str) == Some("parking_lot"))
-        .filter_map(|package| package.get("version").and_then(toml::Value::as_str));
-
-    let Some(version) = versions.next() else {
-        bail!("Cargo.lock does not lock parking_lot; the fixture cannot pin the measured release");
-    };
-    if versions.next().is_some() {
-        bail!("Cargo.lock locks multiple parking_lot versions; the measured release is ambiguous");
+        .filter(|package| {
+            edge_version.is_none_or(|version| {
+                package.get("version").and_then(toml::Value::as_str) == Some(version)
+            })
+        })
+        .filter(|package| {
+            edge_source.is_none_or(|source| {
+                package.get("source").and_then(toml::Value::as_str) == Some(source)
+            })
+        });
+    let selected = matches.next().context("locked parking_lot edge has no matching package")?;
+    if matches.next().is_some() {
+        bail!("locked parking_lot edge does not identify a unique package");
     }
+    if selected.get("source").and_then(toml::Value::as_str)
+        != Some("registry+https://github.com/rust-lang/crates.io-index")
+    {
+        bail!("selected parking_lot source cannot be represented by the crates.io fixture");
+    }
+    let version = selected
+        .get("version")
+        .and_then(toml::Value::as_str)
+        .filter(|version| !version.is_empty())
+        .context("selected parking_lot version missing")?;
     Ok(version.to_owned())
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::*;
+
+    const WORKSPACE: &str = r#"
+[workspace.package]
+version = "0.17.0"
+[workspace.dependencies]
+parking_lot = { version = "0.13.0", features = ["arc_lock"] }
+"#;
+    const CONSUMER: &str = r#"
+[package]
+name = "perl-workspace"
+version.workspace = true
+[dependencies]
+parking_lot.workspace = true
+"#;
+    const OLD_RELEASE: &str = r#"
+[[package]]
+name = "parking_lot"
+version = "0.12.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+    const RELEASE: &str = r#"
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+
+    fn lock(edge: &str, releases: &str) -> Result<toml::Value> {
+        Ok(toml::from_str(&format!(
+            "[[package]]\nname = \"perl-workspace\"\nversion = \"0.17.0\"\ndependencies = [{edge:?}]\n{releases}"
+        ))?)
+    }
+
+    fn select(lock: &toml::Value) -> Result<String> {
+        locked_parking_lot_version(&toml::from_str(WORKSPACE)?, &toml::from_str(CONSUMER)?, lock)
+    }
+
+    #[test]
+    fn consumer_edge_selects_its_version_independently_of_package_order() -> Result<()> {
+        for releases in [format!("{OLD_RELEASE}{RELEASE}"), format!("{RELEASE}{OLD_RELEASE}")] {
+            assert_eq!(select(&lock("parking_lot 0.13.0", &releases)?)?, "0.13.0");
+        }
+        // A higher unrelated release must not win over the intended edge.
+        let newer = RELEASE.replace("0.13.0", "0.14.0");
+        assert_eq!(select(&lock("parking_lot 0.13.0", &format!("{RELEASE}{newer}"))?)?, "0.13.0");
+        Ok(())
+    }
+
+    #[test]
+    fn real_workspace_keeps_exact_pin_and_arc_lock_measurement() -> Result<()> {
+        let version = workspace_parking_lot_version(super::super::test_root())?;
+        let manifest: toml::Value = toml::from_str(&fixture_manifest(&version))?;
+        assert_eq!(
+            manifest["dependencies"]["parking_lot"]["version"].as_str(),
+            Some(format!("={version}").as_str())
+        );
+        assert_eq!(
+            manifest["dependencies"]["parking_lot"]["features"][0].as_str(),
+            Some("arc_lock")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bare_edge_requires_a_unique_locked_package() -> Result<()> {
+        assert_eq!(select(&lock("parking_lot", RELEASE)?)?, "0.13.0");
+        assert!(select(&lock("parking_lot", &format!("{OLD_RELEASE}{RELEASE}"))?).is_err());
+        assert!(select(&lock("parking_lot 0.13.0", &format!("{RELEASE}{RELEASE}"))?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_malformed_or_duplicate_consumer_identity_refuses() -> Result<()> {
+        let original = lock("parking_lot 0.13.0", RELEASE)?;
+        assert_eq!(select(&original)?, "0.13.0");
+        for (field, value) in [
+            ("name", toml::Value::String("other-consumer".into())),
+            ("version", toml::Value::String("0.16.0".into())),
+            (
+                "source",
+                toml::Value::String("registry+https://github.com/rust-lang/crates.io-index".into()),
+            ),
+            ("source", toml::Value::Integer(1)),
+        ] {
+            let mut changed = original.clone();
+            changed["package"][0]
+                .as_table_mut()
+                .context("consumer table")?
+                .insert(field.into(), value);
+            assert!(select(&changed).is_err(), "consumer {field} must not select another record");
+        }
+        let mut missing = original.clone();
+        missing["package"].as_array_mut().context("packages")?.remove(0);
+        assert!(select(&missing).is_err());
+        let mut duplicate = original.clone();
+        duplicate["package"]
+            .as_array_mut()
+            .context("packages")?
+            .push(original["package"][0].clone());
+        assert!(select(&duplicate).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_missing_or_inconsistent_dependency_evidence_refuses() -> Result<()> {
+        for edge in [
+            "other-package",
+            "parking_lot 0.99.0",
+            "parking_lot 0.13.0 trailing",
+            "parking_lot 0.13.0 ()",
+            "parking_lot 0.13.0 (missing-source)",
+            "parking_lot 0.13.0 (registry+https://github.com/rust-lang/crates.io-index) extra",
+        ] {
+            assert!(select(&lock(edge, RELEASE)?).is_err(), "bad edge: {edge}");
+        }
+        let original = lock("parking_lot 0.13.0", RELEASE)?;
+        for dependencies in [
+            toml::Value::Array(Vec::new()),
+            toml::Value::Array(vec![toml::Value::String("parking_lot 0.13.0".into()); 2]),
+            toml::Value::Array(vec![
+                toml::Value::String("parking_lot 0.13.0".into()),
+                toml::Value::Integer(1),
+            ]),
+            toml::Value::String("parking_lot 0.13.0".into()),
+        ] {
+            let mut changed = original.clone();
+            changed["package"][0]["dependencies"] = dependencies;
+            assert!(select(&changed).is_err());
+        }
+        assert!(select(&lock("parking_lot 0.13.0", "")?).is_err());
+        let mut missing_version = lock("parking_lot", RELEASE)?;
+        missing_version["package"][1].as_table_mut().context("release table")?.remove("version");
+        assert!(select(&missing_version).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn complete_source_identity_precedes_supported_source_selection() -> Result<()> {
+        let registry = "registry+https://github.com/rust-lang/crates.io-index";
+        let git = "git+https://example.invalid/parking-lot#0123456789abcdef";
+        let alternate = RELEASE.replace(registry, git);
+        let both = format!("{RELEASE}{alternate}");
+        assert!(
+            select(&lock("parking_lot 0.13.0", &both)?).is_err(),
+            "filtering to supported sources first would hide ambiguity"
+        );
+        assert_eq!(select(&lock(&format!("parking_lot 0.13.0 ({registry})"), &both)?)?, "0.13.0");
+        assert!(select(&lock(&format!("parking_lot 0.13.0 ({git})"), &both)?).is_err());
+        assert!(select(&lock("parking_lot 0.13.0", &alternate)?).is_err());
+        let mut path_package = lock("parking_lot 0.13.0", RELEASE)?;
+        path_package["package"][1].as_table_mut().context("release table")?.remove("source");
+        assert!(select(&path_package).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn consumer_inheritance_and_arc_lock_scope_are_required() -> Result<()> {
+        let lock = lock("parking_lot 0.13.0", RELEASE)?;
+        let workspace = toml::from_str(WORKSPACE)?;
+        let consumer = toml::from_str(CONSUMER)?;
+        assert_eq!(locked_parking_lot_version(&workspace, &consumer, &lock)?, "0.13.0");
+        for changed in [
+            WORKSPACE.replace("[\"arc_lock\"]", "[]"),
+            WORKSPACE.replace("[\"arc_lock\"]", "[\"arc_lock\", 1]"),
+            WORKSPACE.replace("features = [\"arc_lock\"]", "default-features = true"),
+        ] {
+            assert!(
+                locked_parking_lot_version(&toml::from_str(&changed)?, &consumer, &lock).is_err()
+            );
+        }
+        for changed in [
+            CONSUMER.replace("parking_lot.workspace = true", "parking_lot = \"0.13.0\""),
+            CONSUMER.replace("parking_lot.workspace = true", "parking_lot.workspace = false"),
+            CONSUMER.replace(
+                "parking_lot.workspace = true",
+                "parking_lot.workspace = true\nparking_lot.optional = true",
+            ),
+            CONSUMER.replace("version.workspace = true", "version.workspace = false"),
+            CONSUMER.replace("name = \"perl-workspace\"", "name = \"wrong-consumer\""),
+        ] {
+            assert!(
+                locked_parking_lot_version(&workspace, &toml::from_str(&changed)?, &lock).is_err()
+            );
+        }
+        let direct_version =
+            toml::from_str(&CONSUMER.replace("version.workspace = true", "version = \"0.17.0\""))?;
+        assert_eq!(locked_parking_lot_version(&workspace, &direct_version, &lock)?, "0.13.0");
+        Ok(())
+    }
 }
 
 /// Every discard form and its compliant counterpart in one compilation.

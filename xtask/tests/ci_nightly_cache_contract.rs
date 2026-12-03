@@ -226,11 +226,7 @@ fn validate_triggers(workflow: &Value) -> Result<()> {
         types.contains("labeled"),
         "pull_request must retain labeled so label-gated jobs stay PR-reachable without becoming cache writers"
     );
-    ensure!(
-        types
-            == BTreeSet::from(["opened", "synchronize", "reopened", "ready_for_review", "labeled"]),
-        "pull_request activity types changed: {types:?}"
-    );
+    ensure!(types == BTreeSet::from(["labeled"]), "pull_request activity types changed: {types:?}");
     Ok(())
 }
 
@@ -552,8 +548,8 @@ fn mutated_nightly_writer_postures_are_rejected() -> Result<()> {
     )?;
     reject_mutation(
         &source,
-        "    types: [opened, synchronize, reopened, ready_for_review, labeled]\n",
-        "    types: [opened, synchronize, reopened, ready_for_review]\n",
+        "    types: [labeled]\n",
+        "    types: [ready_for_review]\n",
         "must retain labeled",
     )?;
     reject_mutation(

@@ -315,6 +315,21 @@ class MainRedRefusalBehaviorTests(unittest.TestCase):
         self.assertIsNone(warning)
         self.assertEqual(len(runs), len(refusal.SHARD_NAMES))
 
+    def test_only_one_registered_group_run_can_supply_shards(self) -> None:
+        owner = ".github/workflows/ci-group.yml"
+        branch = "gh-readonly-queue/main/pr-17-base"
+        run = dict(path=owner, event="merge_group", head_sha="candidate", head_branch=branch, id=81)
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "runs.json"
+            def load(rows):
+                receipt.write_text(json.dumps([{"workflow_runs": rows}]))
+                return refusal.load_workflow_run_ids(receipt, "candidate", owner=owner, event="merge_group", branch=branch)
+            self.assertEqual(load([run]), ({81}, None))
+            for key, value in (("path", ".github/workflows/ci.yml"), ("head_sha", "stale"),
+                               ("head_branch", "wrong"), ("event", "workflow_dispatch")):
+                self.assertFalse(load([{**run, key: value}])[0])
+            self.assertFalse(load([run, {**run, "id": 82}])[0])
+
     def test_workflow_run_loader_requires_exact_subject(self) -> None:
         runs, warning = refusal.load_workflow_run_ids(
             Path("missing-workflow-runs.json"),
@@ -390,16 +405,19 @@ class MainRedRefusalWorkflowTests(unittest.TestCase):
             "(github.event_name != 'pull_request' || github.event.pull_request.draft != true)",
             probe,
         )
-        # #16168: landed main commits now carry their own `Perl LSP Rust Small
-        # Result` baseline run, so this workflow declares a push trigger. The
-        # refusal probe stays candidate-vs-main; on push the candidate IS main,
-        # so there is no distinct subject to compare and the probe must stay
-        # non-applicable instead of comparing main against itself. Pin the
-        # trigger and the subject binding that keep those two facts together.
-        on_start = self.workflow.index("\non:\n")
-        permissions_start = self.workflow.index("\npermissions:\n")
-        triggers = self.workflow[on_start:permissions_start]
-        self.assertIn("  push:\n    branches: [main, master]", triggers)
+        # The group caller owns the protected result. The called workflow
+        # publishes its exact subject from the selected, verified Rust child.
+        import yaml
+        routed = yaml.safe_load(self.workflow)
+        self.assertNotIn("push", routed[True])
+        self.assertNotIn("merge_group", routed[True])
+        outputs = routed[True]["workflow_call"]["outputs"]
+        self.assertEqual(outputs["subject"]["value"], "${{ jobs.rust-small-result.outputs.subject }}")
+        self.assertEqual(outputs["terminal"]["value"], "${{ jobs.rust-small-result.result }}")
+        group = yaml.safe_load((WORKFLOW.parent / "ci-group.yml").read_text())
+        self.assertEqual(group[True], {"merge_group": {"types": ["checks_requested"]}})
+        self.assertEqual(group["jobs"]["rust-small-proof"]["uses"], "./.github/workflows/em-ci-routed-rust.yml")
+        self.assertEqual(group["jobs"]["rust-small-result"]["needs"], "rust-small-proof")
         binding = next(
             line for line in probe.splitlines() if line.strip().startswith("CANDIDATE_SHA:")
         )
@@ -421,8 +439,8 @@ class MainRedRefusalWorkflowTests(unittest.TestCase):
         self.assertIn("commits/${MAIN_SHA_BEFORE}/check-runs", probe)
         self.assertIn("commits/${CANDIDATE_SHA}/check-runs", probe)
         self.assertIn("actions/workflows/ci.yml/runs?head_sha=${MAIN_SHA_BEFORE}", probe)
-        self.assertIn("actions/workflows/ci.yml/runs?head_sha=${CANDIDATE_SHA}", probe)
-        self.assertIn("contents/.github/workflows/ci.yml?ref=$1", probe)
+        self.assertIn("actions/workflows/${candidate_workflow}/runs?head_sha=${CANDIDATE_SHA}&event=${EVENT_NAME}", probe)
+        self.assertIn("contents/.github/workflows/$3?ref=$1", probe)
         self.assertIn("--main-workflow-sha", probe)
         self.assertIn("--candidate-workflow-sha", probe)
         self.assertIn("EFFECTIVE_WORKFLOW_TREE:", probe)
@@ -455,13 +473,13 @@ class MainRedRefusalWorkflowTests(unittest.TestCase):
         self.assertEqual(probe.count('read_workflow_sha "$EFFECTIVE_WORKFLOW_TREE"'), 2)
         self.assertEqual(probe.count('if [ -n "${EFFECTIVE_WORKFLOW_TREE:-}" ]; then'), 2)
         self.assertIn("commits/${CANDIDATE_SHA}/check-runs", probe)
-        self.assertIn("actions/workflows/ci.yml/runs?head_sha=${CANDIDATE_SHA}", probe)
+        self.assertIn("actions/workflows/${candidate_workflow}/runs?head_sha=${CANDIDATE_SHA}&event=${EVENT_NAME}", probe)
 
     def test_final_refusal_is_propagated_to_required_lane(self) -> None:
         probe_start = self.workflow.index("      - name: Probe main-red refusal")
         evaluate_start = self.workflow.index("      - name: Evaluate routed result")
         probe = self.workflow[probe_start:evaluate_start]
-        self.assertIn('if [ "$refusal_status" -eq 1 ]; then', probe)
+        self.assertIn('if [ "$refusal_status" -ne 0 ]; then', probe)
         self.assertIn("exit 1", probe)
         self.assertNotIn("continue-on-error: false", probe)
 

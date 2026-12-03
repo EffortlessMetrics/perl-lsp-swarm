@@ -15,14 +15,18 @@ on:
           - github
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
-  merge_group:
+    types: [opened, synchronize]
+  workflow_call:
+    outputs:
+      subject:
+        description: Successful direct hosted group proof for this exact B/G and native attempt
+        value: ${{ jobs.rust-small-result.outputs.subject }}
+      terminal:
+        description: Conclusion of the canonical Rust Small result
+        value: ${{ jobs.rust-small-result.result }}
   # #16168: the required `Perl LSP Rust Small Result` context previously reported only
   # on PR and merge-queue heads and never on a landed commit, so no run ever verified
   # what actually sits on main. Landed main commits now carry their own baseline run.
-  push:
-    branches: [main, master]
-
 permissions:
   actions: read
   checks: read
@@ -47,15 +51,51 @@ jobs:
     name: Route Perl LSP Rust Small
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    if: github.event.pull_request.draft != true || github.event_name != 'pull_request'
+    if: >-
+      github.event_name != 'pull_request' || (
+      github.event_name == 'pull_request' &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.base.repo.id == 1244101844 &&
+      github.event.pull_request.head.repo.id == 1244101844 &&
+      github.event.pull_request.base.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+      github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.event.pull_request.head.ref == 'codex/19326-native-queue-bootstrap')
     outputs:
-      target: ${{ steps.route.outputs.target }}
-      reason: ${{ steps.route.outputs.reason }}
-      error: ${{ steps.route.outputs.error }}
-      fallback_allowed: ${{ steps.route.outputs.fallback_allowed }}
+      target: ${{ steps.native_group.outputs.target || steps.bootstrap.outputs.target || steps.route.outputs.target }}
+      reason: ${{ steps.native_group.outputs.reason || steps.bootstrap.outputs.reason || steps.route.outputs.reason }}
+      error: ${{ steps.native_group.outputs.error || steps.bootstrap.outputs.error || steps.route.outputs.error }}
+      fallback_allowed: ${{ steps.native_group.outputs.fallback_allowed || steps.bootstrap.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
     steps:
+      - name: Select GitHub-hosted qualification for the bootstrap PR
+        id: bootstrap
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          {
+            echo "target=github"
+            echo "reason=bootstrap_pr_github_hosted"
+            echo "error=false"
+            echo "fallback_allowed=true"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Select GitHub-hosted qualification for the native group
+        id: native_group
+        if: github.event_name == 'merge_group'
+        shell: bash
+        run: |
+          {
+            echo "target=github"
+            echo "reason=native_group_github_hosted"
+            echo "error=false"
+            echo "fallback_allowed=true"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Decide target runner
         id: route
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.EM_RUNNER_READ_TOKEN }}
           ORG: EffortlessMetrics
@@ -351,6 +391,15 @@ jobs:
               sccache --show-stats || true
             '
 
+      - name: Retain exact-group Rust Small receipt
+        if: success() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: rust-small-proof-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          path: target/receipts/rust-small-proof.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Cleanup and final stats
         if: always()
         shell: bash
@@ -514,6 +563,15 @@ jobs:
               sccache --show-stats || true
             '
 
+      - name: Retain exact-group Rust Small receipt
+        if: success() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: rust-small-proof-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          path: target/receipts/rust-small-proof.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Cleanup and final stats
         if: always()
         shell: bash
@@ -567,6 +625,15 @@ jobs:
           # means one proof. scripts/ci/test_rust_small_route_contract.py
           # pins this exact invocation in each lane.
           cargo run -p xtask --profile agent --locked -- rust-small-proof
+
+      - name: Retain exact-group Rust Small receipt
+        if: success() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: rust-small-proof-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          path: target/receipts/rust-small-proof.json
+          if-no-files-found: error
+          retention-days: 7
 
   # ── Disk-full failover ──────────────────────────────────────────────────────
   # Defense-in-depth: if the primary self-hosted runner's preflight disk-guard
@@ -639,15 +706,49 @@ jobs:
           # pins this exact invocation in each lane.
           cargo run -p xtask --profile agent --locked -- rust-small-proof
 
+      - name: Retain exact-group Rust Small receipt
+        if: success() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: rust-small-proof-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          path: target/receipts/rust-small-proof.json
+          if-no-files-found: error
+          retention-days: 7
+
   rust-small-result:
-    name: Perl LSP Rust Small Result
+    name: >-
+      ${{ (github.event_name != 'pull_request' || (
+      github.event_name == 'pull_request' &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.base.repo.id == 1244101844 &&
+      github.event.pull_request.head.repo.id == 1244101844 &&
+      github.event.pull_request.base.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+      github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.event.pull_request.head.ref == 'codex/19326-native-queue-bootstrap')) &&
+      'Perl LSP Rust Small Result' || 'Rust Small (bootstrap inactive)' }}
     needs:
       - route-rust-small
       - rust-small-cx53
       - rust-small-cx43
       - rust-small-github
       - rust-small-fallback
-    if: always()
+    if: >-
+      always() && (github.event_name != 'pull_request' || (
+      github.event_name == 'pull_request' &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.base.repo.id == 1244101844 &&
+      github.event.pull_request.head.repo.id == 1244101844 &&
+      github.event.pull_request.base.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+      github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.event.pull_request.head.ref == 'codex/19326-native-queue-bootstrap'))
+    outputs:
+      subject: ${{ steps.group_proof.outputs.subject }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -659,6 +760,7 @@ jobs:
 
       - name: Prove rustfmt prevention contract
         shell: bash
+        id: prevention
         run: |
           set -euo pipefail
           # Structural + producer tests for #9127 residual and #9959
@@ -675,9 +777,11 @@ jobs:
             scripts/ci/test_hosted_formatter_producers.py \
             scripts/ci/test_rust_small_probe_gate.py \
             scripts/ci/test_main_red_refusal.py \
+            scripts/ci/test_landed_rust_baselines.py \
             scripts/ci/test_rust_small_supersession.py
 
       - name: Probe main-red refusal
+        id: main_red
         if: >-
           (github.event_name != 'pull_request' || github.event.pull_request.draft != true) &&
           needs.route-rust-small.result == 'success' &&
@@ -709,14 +813,21 @@ jobs:
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
               "repos/${REPOSITORY}/git/ref/heads/main" \
-              --jq '.object.sha' 2>"$probe_dir/main-ref.err"
+              --jq '.object.sha | select(type == "string" and test("^[0-9a-f]{40}$") and . != "0000000000000000000000000000000000000000")' 2>"$probe_dir/main-ref.err"
           }
+          # The protected branch supplies the accepted workflow generation.
+          # The event selects a fixed path. Candidate input never supplies it.
+          candidate_workflow=ci.yml
+          group_args=()
+          if [[ "$EVENT_NAME" == merge_group ]]; then
+            candidate_workflow=ci-group.yml
+          fi
           read_workflow_sha() {
             gh api \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              "repos/${REPOSITORY}/contents/.github/workflows/ci.yml?ref=$1" \
-              --jq '.sha' 2>"$probe_dir/workflow-$2.err"
+              "repos/${REPOSITORY}/contents/.github/workflows/$3?ref=$1" \
+              --jq '.sha | select(type == "string" and test("^[0-9a-f]{40}$") and . != "0000000000000000000000000000000000000000")' 2>"$probe_dir/workflow-$2.err"
           }
 
           # Read the branch immediately before and immediately after the
@@ -726,14 +837,18 @@ jobs:
             MAIN_SHA_BEFORE=""
             api_ok=false
           }
-          MAIN_WORKFLOW_SHA="$(read_workflow_sha "${MAIN_SHA_BEFORE:-}" main)" || {
+          MAIN_WORKFLOW_SHA="$(read_workflow_sha "${MAIN_SHA_BEFORE:-}" main ci.yml)" || {
             MAIN_WORKFLOW_SHA=""
             api_ok=false
           }
           if [ -n "${CANDIDATE_SHA:-}" ]; then
+            if [[ "$EVENT_NAME" == merge_group ]]; then
+              reviewed_group_sha="$(read_workflow_sha "${MAIN_SHA_BEFORE:-}" reviewed-group ci-group.yml)" || reviewed_group_sha=""
+              group_args=(--reviewed-group-workflow-sha "$reviewed_group_sha" --group-ref "$GITHUB_REF_NAME")
+            fi
             trusted_response="$probe_dir/trusted-script.json"
             TRUSTED_SCRIPT="$probe_dir/main_red_refusal.py"
-            if gh api \
+            if [ -n "$MAIN_SHA_BEFORE" ] && gh api \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
               "repos/${REPOSITORY}/contents/scripts/ci/main_red_refusal.py?ref=${MAIN_SHA_BEFORE}" \
@@ -743,7 +858,7 @@ jobs:
             then
               TRUSTED_SCRIPT_AVAILABLE=true
             else
-              echo "::warning::trusted main-red classifier is not available at ${MAIN_SHA_BEFORE}; refusal probe is non-blocking during bootstrap"
+              echo "::warning::trusted main-red classifier is not available at ${MAIN_SHA_BEFORE}; no trusted classification is available"
             fi
             gh api --paginate --slurp \
               -H "Accept: application/vnd.github+json" \
@@ -756,7 +871,7 @@ jobs:
             gh api --paginate --slurp \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${MAIN_SHA_BEFORE}&per_page=100" \
+              "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${MAIN_SHA_BEFORE}&event=push&branch=main&per_page=100" \
               >"$probe_dir/main-workflow-runs.json" 2>"$probe_dir/main-workflow-runs.err" || {
                 : >"$probe_dir/main-workflow-runs.json"
                 api_ok=false
@@ -772,14 +887,14 @@ jobs:
             gh api --paginate --slurp \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${CANDIDATE_SHA}&per_page=100" \
+              "repos/${REPOSITORY}/actions/workflows/${candidate_workflow}/runs?head_sha=${CANDIDATE_SHA}&event=${EVENT_NAME}&per_page=100" \
               >"$probe_dir/candidate-workflow-runs.json" 2>"$probe_dir/candidate-workflow-runs.err" || {
                 : >"$probe_dir/candidate-workflow-runs.json"
                 api_ok=false
               }
             CANDIDATE_WORKFLOW_SHA=""
             if [ -n "${EFFECTIVE_WORKFLOW_TREE:-}" ]; then
-              CANDIDATE_WORKFLOW_SHA="$(read_workflow_sha "$EFFECTIVE_WORKFLOW_TREE" candidate)" || {
+              CANDIDATE_WORKFLOW_SHA="$(read_workflow_sha "$EFFECTIVE_WORKFLOW_TREE" candidate "$candidate_workflow")" || {
                 CANDIDATE_WORKFLOW_SHA=""
                 api_ok=false
               }
@@ -802,6 +917,13 @@ jobs:
           if [ "$api_ok" = "false" ]; then
             echo "::warning::main-red refusal API probe was incomplete; treating probe data as non-blocking"
           fi
+          if [[ "$EVENT_NAME" == merge_group ]]; then
+            if [[ "$TRUSTED_SCRIPT_AVAILABLE" != true ]] ||
+               ! python3 "$TRUSTED_SCRIPT" --help | grep -F -- '--reviewed-group-workflow-sha' >/dev/null; then
+              echo "::error::Protected classifier unavailable or does not support the split group producer"
+              exit 1
+            fi
+          fi
           run_refusal() {
             if [ "$TRUSTED_SCRIPT_AVAILABLE" != "true" ]; then
               return 0
@@ -814,6 +936,7 @@ jobs:
               --main-sha-before "${MAIN_SHA_BEFORE:-}" \
               --main-sha-after "${MAIN_SHA_AFTER:-}" \
               --candidate-sha "${CANDIDATE_SHA:-}" \
+              "${group_args[@]}" \
               --main-workflow-sha "${MAIN_WORKFLOW_SHA:-}" \
               --candidate-workflow-sha "${CANDIDATE_WORKFLOW_SHA:-}" \
               "$@"
@@ -841,13 +964,13 @@ jobs:
             gh api --paginate --slurp \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${CANDIDATE_SHA}&per_page=100" \
+              "repos/${REPOSITORY}/actions/workflows/${candidate_workflow}/runs?head_sha=${CANDIDATE_SHA}&event=${EVENT_NAME}&per_page=100" \
               >"$probe_dir/candidate-workflow-runs.json" 2>"$probe_dir/candidate-workflow-runs.err" || {
                 : >"$probe_dir/candidate-workflow-runs.json"
               }
             CANDIDATE_WORKFLOW_SHA=""
             if [ -n "${EFFECTIVE_WORKFLOW_TREE:-}" ]; then
-              CANDIDATE_WORKFLOW_SHA="$(read_workflow_sha "$EFFECTIVE_WORKFLOW_TREE" candidate)" || {
+              CANDIDATE_WORKFLOW_SHA="$(read_workflow_sha "$EFFECTIVE_WORKFLOW_TREE" candidate "$candidate_workflow")" || {
                 CANDIDATE_WORKFLOW_SHA=""
               }
             fi
@@ -859,7 +982,7 @@ jobs:
             run_refusal --final
             refusal_status=$?
           fi
-          if [ "$refusal_status" -eq 1 ]; then
+          if [ "$refusal_status" -ne 0 ]; then
             exit 1
           fi
 
@@ -960,6 +1083,7 @@ jobs:
           fi
 
       - name: Evaluate routed result
+        id: verdict
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -983,6 +1107,11 @@ jobs:
           FALLBACK_RESULT: ${{ needs.rust-small-fallback.result }}
         run: |
           set -euo pipefail
+
+          if [[ "${GITHUB_EVENT_NAME:-}" == merge_group && "${ROUTE_RESULT:-}" != success ]]; then
+            echo "::error::The native group has no successful runner selection."
+            exit 1
+          fi
 
           echo "route_result=${ROUTE_RESULT:-}"
           echo "router_target=${ROUTER_TARGET:-}"
@@ -1277,17 +1406,13 @@ jobs:
                 test "$CX43_RESULT" = "skipped"
                 test "$GITHUB_RESULT" = "skipped"
                 test "$FALLBACK_RESULT" = "skipped"
-              elif [ "$FALLBACK_RESULT" = "success" ]; then
-                # Self-hosted preflight failover: fallback ran on GitHub-hosted.
-                # The fallback only triggers when preflight_ok=false, so this is
-                # safe — we know the primary failed at preflight, not at test time.
+              elif [ "$FALLBACK_RESULT" = "success" ] &&
+                   [ "$CX53_RESULT" = "failure" ] && [ "${CX53_PREFLIGHT_OK:-}" = "false" ]; then
                 echo "::warning::CX53 preflight failed; lane passed via GitHub-hosted fallback. Check CX53 disk and em-ci-rust image."
                 test "$CX43_RESULT" = "skipped"
                 test "$GITHUB_RESULT" = "skipped"
               else
-                # Primary failed and no fallback ran (real test failure, or fallback
-                # itself failed). Fail the check.
-                echo "::error::Rust Small on CX53 failed ($CX53_RESULT); fallback result: $FALLBACK_RESULT"
+                echo "::error::No passing Rust Small route for CX53 (primary=$CX53_RESULT, preflight_ok=${CX53_PREFLIGHT_OK:-unknown}, fallback=$FALLBACK_RESULT)."
                 exit 1
               fi
               ;;
@@ -1296,12 +1421,13 @@ jobs:
                 test "$CX53_RESULT" = "skipped"
                 test "$GITHUB_RESULT" = "skipped"
                 test "$FALLBACK_RESULT" = "skipped"
-              elif [ "$FALLBACK_RESULT" = "success" ]; then
+              elif [ "$FALLBACK_RESULT" = "success" ] &&
+                   [ "$CX43_RESULT" = "failure" ] && [ "${CX43_PREFLIGHT_OK:-}" = "false" ]; then
                 echo "::warning::CX43 preflight failed; lane passed via GitHub-hosted fallback. Check CX43 disk and em-ci-rust image."
                 test "$CX53_RESULT" = "skipped"
                 test "$GITHUB_RESULT" = "skipped"
               else
-                echo "::error::Rust Small on CX43 failed ($CX43_RESULT); fallback result: $FALLBACK_RESULT"
+                echo "::error::No passing Rust Small route for CX43 (primary=$CX43_RESULT, preflight_ok=${CX43_PREFLIGHT_OK:-unknown}, fallback=$FALLBACK_RESULT)."
                 exit 1
               fi
               ;;
@@ -1326,3 +1452,39 @@ jobs:
           esac
 
           echo "Perl LSP Rust Small Result: success"
+
+      - name: Bind successful direct hosted group proof
+        if: github.event_name == 'merge_group'
+        id: group_proof
+        shell: bash
+        env:
+          ROUTER: ${{ needs.route-rust-small.result }}
+          TARGET: ${{ needs.route-rust-small.outputs.target }}
+          REASON: ${{ needs.route-rust-small.outputs.reason }}
+          HOSTED: ${{ needs.rust-small-github.result }}
+          PREVENTION: ${{ steps.prevention.outcome }}
+          MAIN_RED: ${{ steps.main_red.outcome }}
+          VERDICT: ${{ steps.verdict.outcome }}
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -euo pipefail
+          [[ "$ROUTER/$TARGET/$REASON/$HOSTED" == "success/github/native_group_github_hosted/success" ]]
+          [[ "$PREVENTION/$MAIN_RED/$VERDICT" == "success/success/success" ]]
+          printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"
+
+      - name: Require completed hosted proof for the bootstrap PR
+        if: always() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          ROUTER: ${{ needs.route-rust-small.result }}
+          TARGET: ${{ needs.route-rust-small.outputs.target }}
+          REASON: ${{ needs.route-rust-small.outputs.reason }}
+          HOSTED: ${{ needs.rust-small-github.result }}
+          VERDICT: ${{ steps.verdict.outcome }}
+          PREVENTION: ${{ steps.prevention.outcome }}
+          MAIN_RED: ${{ steps.main_red.outcome }}
+        run: |
+          set -euo pipefail
+          [[ "$ROUTER/$TARGET/$REASON" == 'success/github/bootstrap_pr_github_hosted' ]]
+          [[ "$HOSTED/$VERDICT" == 'success/success' ]]
+          [[ "$PREVENTION/$MAIN_RED" == 'success/success' ]]

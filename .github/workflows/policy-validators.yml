@@ -115,17 +115,8 @@ permissions:
 jobs:
   validate:
     name: Validate CI policy ledgers (self-hosted)
-    # Trusted self-hosted capacity stays off forks and bot PRs; those are
-    # proven by the hosted lane alone. A queued-forever nano (outage) is
-    # tolerated: only the diagnostic job polls it with a deadline; the
-    # required verdict depends solely on the identical hosted validation.
-    if: >-
-      github.event_name != 'pull_request' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.pull_request.user.type != 'Bot' &&
-        !startsWith(github.event.pull_request.user.login, 'dependabot') &&
-        !startsWith(github.event.pull_request.user.login, 'app/') &&
-        !endsWith(github.event.pull_request.user.login, '[bot]'))
+    # Manual parity checks compare the same validators on both runners.
+    if: github.event_name == 'workflow_dispatch'
     runs-on:
       group: em-ci-nano
       labels: [self-hosted, linux, x64, em-ci, trusted-pr, workflow-nano]
@@ -369,7 +360,7 @@ jobs:
     name: Policy Validators lane diagnostics
     needs:
       - validate-hosted
-    if: always()
+    if: always() && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

@@ -981,6 +981,9 @@ def classify_snapshot(
     for run in runs:
         if not isinstance(run, dict):
             continue
+        if run.get("native_observation_error"):
+            unclassifiable.append({"run_id": run.get("id"), "reason": run["native_observation_error"]})
+            continue
         if as_of is None:
             # Without a readable clock reading there is no elapsed time, and a
             # guessed one would decide a real check run.
@@ -1258,8 +1261,7 @@ def render(report: dict[str, Any]) -> str:
     if unclassifiable:
         lines += [
             "",
-            f"{len(unclassifiable)} run(s) could not be classified for want of a "
-            "readable timestamp; see the JSON report.",
+            f"{len(unclassifiable)} run(s) could not be classified; see the reason in the JSON report.",
         ]
     return "\n".join(lines) + "\n"
 

@@ -8,13 +8,18 @@ const path = require('node:path');
 const test = require('node:test');
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
-async function loadWorkflowScript(workflowFile) {
+async function loadWorkflowScript(workflowFile, job) {
   const workflow = fs.readFileSync(
     path.join(__dirname, '..', '..', '.github', 'workflows', workflowFile),
     'utf8',
   );
   const lines = workflow.split(/\r?\n/);
-  const start = lines.indexOf('          script: |');
+  const jobStart = job ? lines.indexOf(`  ${job}:`) : 0;
+  assert.notEqual(jobStart, -1);
+  const start = lines.indexOf('          script: |', jobStart);
+  if (job) {
+    assert.ok(lines.slice(jobStart + 1, start).every(line => !/^  [\w-]+:/.test(line)));
+  }
   assert.notEqual(start, -1, 'the workflow keeps its executable github-script body');
   // Keep blank lines inside the block and stop at the first non-empty line
   // that is not indented as script body. A filter would silently drop blank
@@ -106,7 +111,7 @@ async function runQueue({ mergeGroup = {}, currentPr = queuePr(), pullsGet = nul
   };
 
   // actions/github-script invokes this exact body as an async function.
-  const execute = new AsyncFunction('core', 'github', 'context', await loadWorkflowScript('merge-group-title-check.yml'));
+  const execute = new AsyncFunction('core', 'github', 'context', await loadWorkflowScript('ci-group.yml', 'validate-title'));
   await execute(core, github, context);
   return { failures, readPrs, legacyCalls, infos };
 }

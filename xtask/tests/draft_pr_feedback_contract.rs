@@ -150,13 +150,13 @@ fn assert_draft_guard_defers_full_ci(workflow: &Value) -> Result<(), Box<dyn std
     )?;
     assert_eq!(
         scalar_str(run_ci_output, "`jobs.draft-pr-check.outputs.run_ci`")?,
-        "${{ steps.guard.outputs.run_ci }}",
+        "${{ steps.pr-phase.outputs.run_ci || steps.guard.outputs.run_ci }}",
         "`jobs.draft-pr-check.outputs.run_ci` must stay wired to the guard step"
     );
 
     let guard_step = steps_of(guard_job, "draft-pr-check")?
         .iter()
-        .find(|step| step.get("id").and_then(Value::as_str) == Some("guard"))
+        .find(|step| step.get("id").and_then(Value::as_str) == Some("pr-phase"))
         .ok_or_else(|| "`jobs.draft-pr-check` has no step with id `guard`")?;
     let guard_run = scalar_str(
         mapping_value(guard_step, "run", "`jobs.draft-pr-check` guard step")?,
@@ -191,10 +191,10 @@ fn assert_conflict_markers_run_on_every_route(
         route.contains("always() &&")
             && route.contains(
                 "(github.event_name == 'pull_request' && \
-                 github.event.pull_request.draft == true)"
+                 needs.draft-pr-check.result == 'success')"
             ),
-        "the conflict-marker job must keep its dedicated draft route: drafts skip \
-         `preflight-latest-check`, so only `always()` plus the draft branch run this \
+        "the conflict-marker job must keep its subject-verified PR route: PRs skip \
+         `preflight-latest-check`, so only `always()` plus the verified PR branch run this \
          exact-head check. Normalized `if`:\n{route}"
     );
     assert!(
@@ -204,7 +204,7 @@ fn assert_conflict_markers_run_on_every_route(
                  needs.preflight-latest-check.outputs.is_latest == 'true'"
             ),
         "the conflict-marker job must keep the needs-output disjunction branch: it is \
-         the only route for non-draft pull requests, merge_group entries, and pushes, \
+         the selected route for merge_group entries and manual qualification, \
          and the empty-string outputs of a skipped need can never satisfy it on a \
          draft. Normalized `if`:\n{route}"
     );

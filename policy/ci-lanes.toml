@@ -24,7 +24,7 @@ description = "Forecast PR CI cost and selected verification lanes."
 intent = "visibility"
 runner = "ubuntu_24_04"
 base_lem = 1
-default_pr = true
+default_pr = false
 blocking = false
 labels = []
 paths = ["**"]
@@ -224,8 +224,8 @@ base_lem = 70
 default_pr = false
 blocking = false
 labels = []
-branches = ["main", "master", "codex/6056-installed-identity"]
-paths = ["vscode-extension/**", "crates/perl-lsp*/**", "crates/perllsp/**", "crates/perl-dap/**", "Cargo.toml", "Cargo.lock", ".github/workflows/vscode-installed-first-hour-windows.yml"]
+branches = []
+paths = ["vscode-extension/**", "crates/perl-lsp*/**", "crates/perllsp/**", "crates/perl-dap/**", "Cargo.toml", "Cargo.lock", ".github/workflows/vscode-installed-first-hour-windows.yml", "scripts/ci/qualified_definition_protocol_probe.py", "scripts/ci/test_qualified_definition_protocol_probe.py"]
 outputs = ["target/receipts/vscode-smoke/installed-first-hour-windows/**"]
 duplicate_of = []
 
@@ -292,6 +292,36 @@ default_pr = false
 blocking = false
 labels = ["release-check", "ci:inline-completion", "full-ci"]
 branches = ["master"]
+duplicate_of = []
+
+[lane.cargo_audit_group]
+description = "Run cargo-audit on scoped native merge groups."
+intent = "dependency and supply-chain risk"
+runner = "ubuntu_24_04"
+base_lem = 10
+default_pr = false
+blocking = true
+labels = []
+duplicate_of = []
+
+[lane.cargo_deny_group]
+description = "Run cargo-deny on scoped native merge groups."
+intent = "dependency and supply-chain risk"
+runner = "ubuntu_24_04"
+base_lem = 10
+default_pr = false
+blocking = true
+labels = []
+duplicate_of = []
+
+[lane.publish_dry_run_group]
+description = "Package each allowlisted crate on selected native merge groups."
+intent = "release correctness"
+runner = "ubuntu_24_04"
+base_lem = 15
+default_pr = false
+blocking = true
+labels = []
 duplicate_of = []
 
 # -----------------------------------------------------------------------------

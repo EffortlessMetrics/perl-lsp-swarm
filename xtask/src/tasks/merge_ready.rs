@@ -824,8 +824,9 @@ fn load_required_checks(root: &Path) -> Result<Vec<String>> {
 fn required_check_names_from_policy(value: &toml::Value) -> Vec<String> {
     let mut checks = Vec::new();
 
-    // `[[checks]]` is the merge-ready / branch-protection status-context
-    // inventory — the primary source for required check names.
+    // Only plural `[[checks]]` rows define the status-context inventory.
+    // Singular `[[check]]` rows require workflow shape, not GitHub enforcement;
+    // promoting them would invent required contexts in the readiness receipt.
     if let Some(array) = value.get("checks").and_then(toml::Value::as_array) {
         for item in array {
             if item.get("required").and_then(toml::Value::as_bool) == Some(true)
@@ -834,32 +835,6 @@ fn required_check_names_from_policy(value: &toml::Value) -> Vec<String> {
                 checks.push(name.to_string());
             }
         }
-    }
-
-    // `[[check]]` (singular) is consumed by workflow-trigger-lint for required-
-    // style workflow shape. Per #4649 the previous parser silently dropped
-    // these, so a maintainer moving a required check from `[[checks]]` to
-    // `[[check]]` would silently lose merge-ready coverage. We now union any
-    // `required = true` `[[check]]` entries and log a note about the schema
-    // split so the inclusion is visible rather than silent.
-    let singular_required: Vec<String> = value
-        .get("check")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|item| item.get("required").and_then(toml::Value::as_bool) == Some(true))
-        .filter_map(|item| item.get("name").and_then(toml::Value::as_str).map(String::from))
-        .collect();
-
-    if !singular_required.is_empty() {
-        eprintln!(
-            "merge-ready: unioning {} required [[check]] entry/ies into the status-context \
-             inventory (schema split: [[check]] = workflow-trigger-lint shape, [[checks]] = \
-             branch-protection contexts): {}",
-            singular_required.len(),
-            singular_required.join(", ")
-        );
-        checks.extend(singular_required);
     }
 
     checks.sort_unstable();
@@ -1190,17 +1165,8 @@ mod tests {
             ),
         ));
 
-        // #4649: required `[[check]]` entries are now unioned with `[[checks]]`
-        // (with a logged note) instead of being silently dropped.
         let checks = must(load_required_checks(tmp_dir.path()));
-        assert_eq!(
-            checks,
-            vec![
-                "Codecov / Patch 95".to_string(),
-                "Workflow-shape lint only".to_string(),
-                "ripr+ New Gap Gate".to_string(),
-            ]
-        );
+        assert_eq!(checks, vec!["Codecov / Patch 95", "ripr+ New Gap Gate"]);
     }
 
     #[test]
@@ -1216,20 +1182,19 @@ mod tests {
             "\n",
             "[[checks]]\n",
             "name = \"Missing required flag\"\n",
+            "\n",
+            "[[checks]]\n",
+            "name = \"Workflow-shape lint only\"\n",
+            "required = false\n",
         )));
 
-        // #4649: the singular `[[check]]` required entry is now unioned in.
+        // A required shape row must not override an advisory status-context row.
         let checks = required_check_names_from_policy(&policy);
-        assert_eq!(
-            checks,
-            vec!["Proof required".to_string(), "Workflow-shape lint only".to_string()]
-        );
+        assert_eq!(checks, vec!["Proof required"]);
     }
 
     #[test]
-    fn test_required_check_names_union_deduplicates_singular_and_plural_entries() {
-        // When a name appears required in both `[[check]]` and `[[checks]]`,
-        // the union must deduplicate rather than emit it twice.
+    fn test_required_check_names_deduplicates_required_plural_entries() {
         let policy: toml::Value = must(toml::from_str(concat!(
             "[[check]]\n",
             "name = \"ripr+ New Gap Gate\"\n",
@@ -1242,6 +1207,10 @@ mod tests {
             "[[checks]]\n",
             "name = \"ripr+ New Gap Gate\"\n",
             "required = true\n",
+            "\n",
+            "[[checks]]\n",
+            "name = \"Codecov / Patch 95\"\n",
+            "required = true\n",
         )));
 
         let checks = required_check_names_from_policy(&policy);
@@ -1249,20 +1218,35 @@ mod tests {
     }
 
     #[test]
-    fn test_required_check_names_ignores_non_required_singular_entries() {
-        // `[[check]]` entries without `required = true` must not be unioned.
+    fn test_required_check_names_refuses_singular_only_inventory() {
+        // An absent status inventory stays empty so emit's existing guard refuses it.
         let policy: toml::Value = must(toml::from_str(concat!(
             "[[check]]\n",
-            "name = \"Advisory shape lint\"\n",
-            "required = false\n",
-            "\n",
-            "[[checks]]\n",
-            "name = \"Proof required\"\n",
+            "name = \"Required workflow shape\"\n",
             "required = true\n",
         )));
 
         let checks = required_check_names_from_policy(&policy);
-        assert_eq!(checks, vec!["Proof required"]);
+        assert!(checks.is_empty());
+    }
+
+    #[test]
+    fn test_required_check_names_match_checked_in_context_inventory() {
+        // This guards the deployed policy generation, not authenticated live settings.
+        // In particular, required workflow shape must not invent CI Gate or promote
+        // the staged Gate Enforcement Contract status context into this inventory.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let checks = must(load_required_checks(&root));
+        assert_eq!(
+            checks,
+            vec![
+                "Compile All Targets (bit-rot guard)",
+                "Conflict marker check",
+                "Perl LSP Rust Small Result",
+                "ripr+ New Gap Gate",
+                "validate-title",
+            ]
+        );
     }
 
     #[test]

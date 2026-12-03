@@ -28,17 +28,18 @@ fn project_root() -> ValueResult<PathBuf> {
 }
 
 fn workflow_path() -> ValueResult<PathBuf> {
-    Ok(project_root()?.join(".github/workflows/merge-group-title-check.yml"))
+    Ok(project_root()?.join(".github/workflows/ci-group.yml"))
 }
 
 fn workflow_raw() -> ValueResult<String> {
-    let path = workflow_path()?;
-    fs::read_to_string(&path).map_err(|error| format!("read {}: {error}", path.display()).into())
+    Ok(serde_yaml_ng::to_string(job(&workflow()?, "validate-title")?)?)
 }
 
 fn workflow() -> ValueResult<Value> {
-    serde_yaml_ng::from_str(&workflow_raw()?)
-        .map_err(|error| format!("parse merge-group-title-check.yml: {error}").into())
+    let path = workflow_path()?;
+    let raw = fs::read_to_string(&path)?;
+    serde_yaml_ng::from_str(&raw)
+        .map_err(|error| format!("parse {}: {error}", path.display()).into())
 }
 
 fn pr_workflow() -> ValueResult<Value> {
@@ -183,7 +184,7 @@ fn pr_path_keeps_its_write_boundary() -> TestResult {
 #[test]
 fn merge_group_producer_is_read_only() -> TestResult {
     let workflow = workflow()?;
-    let perms = workflow.get("permissions").ok_or("workflow permissions")?;
+    let perms = job(&workflow, "validate-title")?.get("permissions").ok_or("job permissions")?;
     for scope in ["checks", "contents", "issues", "pull-requests"] {
         assert_eq!(perms.get(scope).and_then(Value::as_str), Some("read"));
     }
@@ -219,7 +220,8 @@ fn policy_records_merge_group_as_a_real_producer() -> TestResult {
         .iter()
         .find(|row| {
             row.get("workflow").and_then(toml::Value::as_str)
-                == Some(".github/workflows/merge-group-title-check.yml")
+                == Some(".github/workflows/ci-group.yml")
+                && row.get("job").and_then(toml::Value::as_str) == Some("validate-title")
         })
         .ok_or("merge-group validate-title row")?;
     let events: Vec<&str> = row
@@ -236,7 +238,7 @@ fn policy_records_merge_group_as_a_real_producer() -> TestResult {
         .iter()
         .find(|row| {
             row.get("workflow").and_then(toml::Value::as_str)
-                == Some(".github/workflows/merge-group-title-check.yml")
+                == Some(".github/workflows/ci-group.yml")
         })
         .ok_or("merge-group validate-title governance row")?;
     let events: Vec<&str> = check_row

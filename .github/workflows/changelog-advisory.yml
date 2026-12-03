@@ -37,7 +37,7 @@ env:
 
 jobs:
   changelog-disposition:
-    name: Changelog disposition (advisory)
+    name: ${{ github.event_name == 'pull_request' && 'PR policy advisories' || 'Changelog disposition (advisory)' }}
     # Self-hosted Ubuntu runner only — never add a Windows/non-Ubuntu job here
     # (see CI runner economics: any non-Ubuntu job falls back to billed
     # GitHub-hosted minutes).
@@ -49,11 +49,16 @@ jobs:
         with:
           # Full history so we can diff against the PR base SHA.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
         with:
           toolchain: 1.100.0
+
+      - name: Build policy xtask
+        id: build
+        run: cargo build --package xtask --bin xtask --target-dir "$RUNNER_TEMP/pr-policy-target"
 
       - name: Install changie (pinned + checksum-verified)
         run: |
@@ -71,9 +76,11 @@ jobs:
           grep -q "${CHANGIE_VERSION}" /tmp/changie-version.txt
 
       - name: Config self-test (parse + render samples)
-        run: cargo xtask changelog check --self-test
+        id: changelog_config
+        run: '"$RUNNER_TEMP/pr-policy-target/debug/xtask" --worktree-root "$GITHUB_WORKSPACE" changelog check --self-test'
 
       - name: Disposition check (advisory)
+        id: changelog_disposition
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -118,4 +125,46 @@ jobs:
           echo "---"
           # Body is passed via env (not shell-interpolated) to avoid injection.
           CHANGELOG_PR_BODY="$body" \
-            cargo xtask changelog check --base "$base" --changed-files /tmp/changed-files.txt
+            "$RUNNER_TEMP/pr-policy-target/debug/xtask" --worktree-root "$GITHUB_WORKSPACE" changelog check --base "$base" --changed-files /tmp/changed-files.txt
+
+      - name: Run methodology gate (advisory)
+        id: methodology
+        # A changelog configuration, tool-install or disposition failure must
+        # leave this policy free to evaluate its own live PR snapshot.
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.build.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error title=invalid PR event::missing or invalid PR number"
+            exit 1
+          fi
+          "$RUNNER_TEMP/pr-policy-target/debug/xtask" --worktree-root "$GITHUB_WORKSPACE" methodology-gate \
+            --pr "$PR_NUMBER" --receipt target/receipts/methodology-gate.json
+
+      - name: Record PR policy step outcomes
+        if: always() && github.event_name == 'pull_request'
+        env:
+          BUILD: ${{ steps.build.outcome }}
+          CONFIG: ${{ steps.changelog_config.outcome }}
+          DISPOSITION: ${{ steps.changelog_disposition.outcome }}
+          METHODOLOGY: ${{ steps.methodology.outcome }}
+        run: |
+          {
+            echo '| Policy step | Outcome |'
+            echo '| --- | --- |'
+            printf '| Build policy xtask | %s |\n' "$BUILD"
+            printf '| Changelog configuration | %s |\n' "$CONFIG"
+            printf '| Changelog disposition | %s |\n' "$DISPOSITION"
+            printf '| Methodology | %s |\n' "$METHODOLOGY"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload methodology receipt
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: methodology-gate-receipt
+          path: target/receipts/methodology-gate.json
+          if-no-files-found: ignore

@@ -26,16 +26,30 @@ name: ripr
 
 on:
   pull_request:
-    branches: [master, main]
-    types: [opened, synchronize, reopened, ready_for_review]
-  merge_group:
-  push:
-    branches: [master, main]
-  # #12563: seed the ripr rust caches from a main-ref run so hosted PR runs
-  # restore warm artifacts instead of cold-building into the runner-eviction
-  # window. Pull_request runs stay restore-only (docs/ci/cache-policy.md):
-  # PR-created caches are scoped to the PR merge ref and cannot warm other
-  # PRs, they only burn the 10 GB quota.
+    branches: [main]
+    types: [opened, synchronize]
+  workflow_call:
+    inputs:
+      proof_pass:
+        description: primary or one same-attempt infra recovery
+        required: true
+        type: string
+    outputs:
+      recovery_subject:
+        description: Exact group and workflow attempt authorized for one recovery
+        value: ${{ jobs.ripr.outputs.recovery_subject }}
+      recovery:
+        description: Recorded first-pass infra eviction and uploaded classification
+        value: ${{ jobs.ripr.outputs.recovery }}
+      terminal:
+        description: Native conclusion of the terminal RIPR job
+        value: ${{ jobs.ripr.result }}
+      seed:
+        description: Maintenance job disposition
+        value: ${{ jobs.seed-cache.result }}
+      receipt:
+        description: Exact GitHub-hosted RIPR analysis and evidence archive
+        value: ${{ jobs.ripr.outputs.receipt }}
   schedule:
     - cron: '23 11 * * *'
   workflow_dispatch:
@@ -74,8 +88,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     if: >-
-      (github.event.pull_request.draft != true || github.event_name != 'pull_request') &&
-      github.event_name != 'schedule' &&
+      ((github.event_name == 'merge_group' && github.event.action == 'checks_requested' && (inputs.proof_pass == 'primary' || inputs.proof_pass == 'recovery') &&
+        github.workflow_ref == format('{0}/.github/workflows/ci-group.yml@{1}', github.repository, github.ref)) ||
+       (
+      github.event_name == 'pull_request' &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.base.repo.id == 1244101844 &&
+      github.event.pull_request.head.repo.id == 1244101844 &&
+      github.event.pull_request.base.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+      github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.event.pull_request.head.ref == 'codex/19326-native-queue-bootstrap') || github.event_name == 'workflow_dispatch') &&
       (github.event_name != 'workflow_dispatch' || inputs.seed_cache != true)
     permissions:
       contents: read
@@ -87,9 +112,9 @@ jobs:
       # snapshot superseded, and `Decide target runner` does not run when it
       # did. Exactly one of the two speaks, and an unset output is empty, so
       # `||` selects the one that did.
-      target: ${{ steps.freshness.outputs.target || steps.route.outputs.target }}
-      reason: ${{ steps.freshness.outputs.reason || steps.route.outputs.reason }}
-      fallback_allowed: ${{ steps.freshness.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
+      target: ${{ steps.freshness.outputs.target || steps.native_group.outputs.target || steps.bootstrap.outputs.target || steps.route.outputs.target }}
+      reason: ${{ steps.freshness.outputs.reason || steps.native_group.outputs.reason || steps.bootstrap.outputs.reason || steps.route.outputs.reason }}
+      fallback_allowed: ${{ steps.freshness.outputs.fallback_allowed || steps.native_group.outputs.fallback_allowed || steps.bootstrap.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
     steps:
       # #16141: a run whose snapshot of the pull request head is no longer the
       # live head cannot produce a verdict anyone will merge. A check run
@@ -168,9 +193,32 @@ jobs:
           note "superseded" "$live_head"
           echo "::notice::ripr head superseded: this run analyzes ${SNAPSHOT_HEAD_SHA}, the pull request head is now ${live_head}. No lane will start; the run for the current head owns that head's verdict."
 
+      - name: Select GitHub-hosted qualification for the bootstrap PR
+        id: bootstrap
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          {
+            echo "target=github"
+            echo "reason=bootstrap_pr_github_hosted"
+            echo "error=false"
+            echo "fallback_allowed=true"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Select GitHub-hosted qualification for the native group
+        id: native_group
+        if: github.event_name == 'merge_group'
+        shell: bash
+        run: |
+          {
+            echo "target=github"
+            echo "reason=native_group_github_hosted"
+            echo "fallback_allowed=true"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Decide target runner
         id: route
-        if: steps.freshness.outputs.target == ''
+        if: github.event_name == 'workflow_dispatch' && steps.freshness.outputs.target == ''
         env:
           GH_TOKEN: ${{ secrets.EM_RUNNER_READ_TOKEN }}
           ORG: EffortlessMetrics
@@ -508,7 +556,7 @@ jobs:
               # Generation phase: keep going on individual failures so we can
               # still upload whatever artifacts were produced.
               cargo xtask ripr-pr --base "$RIPR_BASE_SHA" --head "$RIPR_EVALUATED_SHA" --pr-head "$PR_HEAD_SHA" || RIPR_FAILED=1
-              cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json || RIPR_FAILED=1
+              cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json --checkpoint "$RIPR_FRESHNESS_HANDOFF/ripr-plus-checkpoint.json" || RIPR_FAILED=1
               mkdir -p target/receipts/quality
               printf '\''{"schema_version":1,"kind":"ripr_badge_producer","head":"%s","root":".","source_format":"ripr-plus repo-badge-json","ripr_version":"%s"}\n'\'' "$(git rev-parse HEAD)" "$RIPR_VERSION" > target/receipts/quality/ripr-badge-producer.json
               cargo xtask ripr-review-comments --base "$RIPR_BASE_SHA" --head "$RIPR_EVALUATED_SHA" --pr-head "$PR_HEAD_SHA" --timeout-seconds 210 || true
@@ -521,7 +569,7 @@ jobs:
 
               # Validation phase.
               cargo xtask ripr-pr --base "$RIPR_BASE_SHA" --head "$RIPR_EVALUATED_SHA" --pr-head "$PR_HEAD_SHA" --check
-              cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json --check
+              cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json --check-generated "$RIPR_FRESHNESS_HANDOFF/ripr-plus-checkpoint.json"
               cargo xtask ripr-review-comments --base "$RIPR_BASE_SHA" --head "$RIPR_EVALUATED_SHA" --pr-head "$PR_HEAD_SHA" --check || true
               cargo xtask impacted-evidence --labels-csv "$PR_LABELS" --check
               cargo xtask ripr-pr-summary --check
@@ -638,6 +686,8 @@ jobs:
   # -------------------------------------------------------------------------
   ripr-github:
     name: ripr+ on GitHub Hosted
+    outputs:
+      group_receipt: ${{ steps.group_lane.outputs.receipt }}
     needs: route-ripr
     if: >-
       needs.route-ripr.result == 'success' &&
@@ -650,6 +700,8 @@ jobs:
     # analysis + receipt + guidance + gate together, not guidance alone.
     timeout-minutes: 135
     env:
+      # Enabled only after the current container export passes host read-back.
+      RIPR_EXECUTABLE_EXPORT_READY: "false"
       RIPR_VERSION: "0.11.0"
       RIPR_GIT_REPOSITORY: "https://github.com/EffortlessMetrics/ripr-swarm.git"
       RIPR_GIT_REV: "9b9143798615bbf1a14c2dbd23a2359a29942078"
@@ -744,7 +796,9 @@ jobs:
         run: python3 scripts/tests/test_observe_xtask_build.py
 
       - name: Check hosted xtask build ordering
-        run: python3 scripts/tests/test_ripr_host_build_order.py
+        run: |
+          python3 scripts/tests/test_ripr_host_build_order.py
+          python3 scripts/tests/test_ripr_executable_export.py
 
       - name: Run ripr doctor
         run: ripr doctor
@@ -835,13 +889,18 @@ jobs:
               rustc_version="$(rustc --version)"; cargo_version="$(cargo --version)"
               ripr_version="$(ripr --version)"; ripr_path="$(command -v ripr)"
               ripr_sha256="$(sha256sum "$ripr_path" | cut -d " " -f 1)"
+              # Preserve the exact analyzer as optional replay data.
+              if ! timeout --signal=TERM --kill-after=5s 30s bash scripts/ci/export-ripr-executable.sh export \
+                "$ripr_path" "$ripr_sha256" "$ripr_version" "$rustc_version" "$cargo_version"; then
+                echo "::warning::RIPR executable export unavailable; analysis remains authoritative." >&2
+              fi
               {
                 printf "docker_memory=14g\ndocker_memory_swap=14g\nsource_head_sha=%s\nsource_base_ref=%s\n" "$(git rev-parse HEAD)" "$base_arg"
                 printf "head=%s\nbase=%s\nripr_version=%s\nripr_sha256=%s\nindex_limit=%s\n" "$(git rev-parse HEAD)" "$base_arg" "$ripr_version" "$ripr_sha256" "$RIPR_MAX_DIFF_INDEX_FILES"
                 printf "changed_rust_line_limit=%s\npartial_line_budget=%s\npartial_file_budget=%s\nfindings_byte_budget=%s\nreview_guidance_max_index_files=%s\n" "$RIPR_MAX_DIFF_CHANGED_RUST_LINES" "$RIPR_PARTIAL_DIFF_LINE_BUDGET" "$RIPR_PARTIAL_DIFF_FILE_BUDGET" "$RIPR_CHECK_FINDINGS_BYTES" "$RIPR_REVIEW_GUIDANCE_MAX_INDEX_FILES"
                 printf "%s\n%s\n" "$rustc_version" "$cargo_version"
               } >> target/ripr/pr/ripr-measurement-config.txt
-              bash scripts/ci/observe-xtask-build.sh container "$RIPR_FRESHNESS_HANDOFF/xtask-builds" -- cargo build -p xtask --locked
+              bash scripts/ci/observe-xtask-build.sh container "$RIPR_FRESHNESS_HANDOFF/xtask-builds" -- cargo build -p xtask --bin xtask --locked
               ripr doctor
               set +e
               timeout --signal=TERM --kill-after=30s 25m /usr/bin/time -v -o target/ripr/pr/ripr-measurement-time.txt cargo xtask ripr-pr --base "$base_arg" --head "$RIPR_EVALUATED_SHA" --pr-head "$PR_HEAD_SHA"
@@ -858,19 +917,25 @@ jobs:
           container_status=$?
           set -e
           printf "container_exit=%s\n" "$container_status" >> target/ripr/pr/ripr-measurement-config.txt
+          executable_ready=false
+          if MEASUREMENT_IMAGE_ID="$image_id" MEASUREMENT_IMAGE_DIGEST="$image_digest" \
+            timeout --signal=TERM --kill-after=5s 30s bash scripts/ci/export-ripr-executable.sh verify; then
+            executable_ready=true
+          fi
+          printf "RIPR_EXECUTABLE_EXPORT_READY=%s\n" "$executable_ready" >> "$GITHUB_ENV" ||
+            echo "::warning::Could not record optional RIPR executable export readiness." >&2
           exit "$container_status"
 
       # Build host artifacts after the container writes the shared target tree.
       - name: Build xtask
-        run: bash scripts/ci/observe-xtask-build.sh host-initial "$RIPR_FRESHNESS_HANDOFF/xtask-builds" -- cargo build -p xtask --locked
+        run: bash scripts/ci/observe-xtask-build.sh host-initial "$RIPR_FRESHNESS_HANDOFF/xtask-builds" -- cargo build -p xtask --bin xtask --locked
 
-      # #16431: the repo-wide RIPR+ receipt is a function of the checked-out
-      # HEAD tree alone -- it embeds `head: <current_head>` and every consumer
-      # head-binds it (`ripr-plus --check` byte-compares; the quality gate
-      # marks a receipt `stale` unless its head matches) -- so a re-run of the
-      # same head can restore the receipt instead of recomputing the
-      # whole-workspace seam/closure scan (~44m on 2026-09-25 against ~33s
-      # warm). The key pins the full content identity: toolchain version,
+      # #16431: the repo-wide RIPR+ receipt includes the checked-out HEAD and
+      # analyzed source, tool, environment and policy inputs. Restored bytes still
+      # undergo a full source-recomputing `ripr-plus --check` before use.
+      # #19326 avoids repeating that scan again during this run: fresh
+      # generation or successful full verification creates an ephemeral
+      # checkpoint outside the checkout. The key pins toolchain version,
       # exact head sha, suppression-ledger hash. The `restore-keys` prefix
       # mirrors the fact-cache shape above, but a prefix hit restores a
       # DIFFERENT head's receipt, so only an exact-key hit may be consumed --
@@ -909,19 +974,25 @@ jobs:
 
       - name: Generate repo-wide RIPR+ baseline receipt
         if: always()
+        env:
+          # Keep the analyzer's Cargo environment identical with or without
+          # the observer, including its early diagnostic pass-through paths.
+          CARGO_LOG: cargo::core::compiler::fingerprint=trace
         # #16431: consume the memoized receipt only on an exact-head hit;
-        # otherwise produce fresh. Either way the mandatory handshake stays
-        # the `ripr-plus --check` byte-compare in "Validate PR evidence
-        # contracts" below -- any byte drift or head mismatch fails closed
-        # exactly as before, with no auto-regenerate-and-retry. The freshness
+        # otherwise produce fresh. A restored receipt must pass the ordinary
+        # source-recomputing --check before it earns a same-run checkpoint.
+        # Later validation checks unchanged inputs, tools, policy and receipt
+        # bytes without repeating both sensors. No auto-regenerate-and-retry.
+        # The checkpoint is never cached or uploaded. The freshness
         # marker records "this run produced the receipt itself" so the save
         # step at the end of the job never re-publishes a restored receipt.
         run: |
           if [ -f target/receipts/quality/ripr-plus.json ] && [ "${RIPR_RECEIPT_CACHE_HIT:-}" = "true" ]; then
             echo "head-memoized receipt restored; validating"
             rm -f target/receipts/quality/.ripr-plus-fresh
+            cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json --check --checkpoint "$RIPR_FRESHNESS_HANDOFF/ripr-plus-checkpoint.json"
           else
-            bash scripts/ci/observe-xtask-build.sh host-baseline "$RIPR_FRESHNESS_HANDOFF/xtask-builds" -- cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json
+            bash scripts/ci/observe-xtask-build.sh host-baseline "$RIPR_FRESHNESS_HANDOFF/xtask-builds" -- cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json --checkpoint "$RIPR_FRESHNESS_HANDOFF/ripr-plus-checkpoint.json"
             mkdir -p target/receipts/quality
             printf 'produced-fresh head=%s\n' "$(git rev-parse HEAD)" > target/receipts/quality/.ripr-plus-fresh
           fi
@@ -992,6 +1063,8 @@ jobs:
 
       - name: Validate PR evidence contracts
         if: always()
+        env:
+          CARGO_LOG: cargo::core::compiler::fingerprint=trace
         run: |
           marker="$RIPR_FRESHNESS_HANDOFF/clear-succeeded"
           if [ ! -f "$marker" ] || [ "$(cat "$marker")" != "$RIPR_FRESHNESS_TOKEN" ]; then
@@ -1000,7 +1073,7 @@ jobs:
           fi
           bash scripts/ci/require-ripr-subject.sh
           cargo xtask ripr-pr --base "$RIPR_BASE_SHA" --head "$RIPR_EVALUATED_SHA" --pr-head "$PR_HEAD_SHA" --check
-          cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json --check
+          cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json --check-generated "$RIPR_FRESHNESS_HANDOFF/ripr-plus-checkpoint.json"
           cargo xtask impacted-evidence --labels-csv "$PR_LABELS" --check
           cargo xtask ripr-pr-summary --check
           cargo xtask ripr-annotations --check
@@ -1011,6 +1084,7 @@ jobs:
         run: cargo xtask ripr-review-comments --base "$RIPR_BASE_SHA" --head "$RIPR_EVALUATED_SHA" --pr-head "$PR_HEAD_SHA" --check
 
       - name: Enforce new RIPR gap quality gate
+        id: group_quality
         if: always()
         run: |
           marker="$RIPR_FRESHNESS_HANDOFF/clear-succeeded"
@@ -1082,10 +1156,11 @@ jobs:
           fi
 
       - name: Upload ripr PR evidence
+        id: group_upload
         if: always() && steps.ripr-freshness-result.outputs.ready == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
         with:
-          name: ripr-pr-evidence
+          name: ripr-pr-evidence${{ inputs.proof_pass == 'recovery' && '-recovery' || '' }}
           path: |
             target/ripr/pr/**
             target/ripr/review/**
@@ -1104,10 +1179,20 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: ripr-xtask-build-observations
+          name: ripr-xtask-build-observations${{ inputs.proof_pass == 'recovery' && '-recovery' || '' }}
           path: ${{ env.RIPR_FRESHNESS_HANDOFF }}/xtask-builds/**
           retention-days: 7
           if-no-files-found: warn
+
+      - name: Bind executed RIPR analysis to this group attempt
+        id: group_lane
+        if: success() && github.event_name == 'merge_group'
+        env:
+          QUALITY_OUTCOME: ${{ steps.group_quality.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.group_upload.outcome }}
+          ARTIFACT_ID: ${{ steps.group_upload.outputs.artifact-id }}
+          PROOF_PASS: ${{ inputs.proof_pass }}
+        run: python3 -B -m scripts.ci.ripr_group_result lane
 
       # #16431: publish the freshly produced receipt under its exact head key
       # so a re-run of the same head restores it (~44m -> ~33s warm). The
@@ -1124,6 +1209,17 @@ jobs:
         with:
           path: target/receipts/quality/ripr-plus.json
           key: ripr-plus-receipt-v1-${{ env.RIPR_VERSION }}-${{ github.sha }}-${{ hashFiles('policy/ripr-suppressions.toml') }}
+
+      - name: Upload exact RIPR executable
+        if: always() && env.RIPR_EXECUTABLE_EXPORT_READY == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: ripr-container-executable-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.proof_pass == 'recovery' && '-recovery' || '' }}
+          path: ${{ env.RIPR_FRESHNESS_HANDOFF }}/ripr-executable/*
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: warn
 
   # -------------------------------------------------------------------------
   # 2d. ripr disk-full failover -- runs ripr on GitHub-hosted when the primary
@@ -1231,7 +1327,7 @@ jobs:
         run: cargo install ripr --git "$RIPR_GIT_REPOSITORY" --rev "$RIPR_GIT_REV" --locked
 
       - name: Build xtask
-        run: cargo build -p xtask --locked
+        run: cargo build -p xtask --bin xtask --locked
 
       - name: Run ripr doctor
         run: ripr doctor
@@ -1241,7 +1337,7 @@ jobs:
 
       # #16431: exact-head memoization of the repo-wide RIPR+ receipt -- same
       # restore/adjudicate/guard contract as the primary hosted lane above.
-      # The receipt is a function of the checked-out HEAD tree (it embeds
+      # The receipt binds the checked-out HEAD and analyzed inputs (it embeds
       # `head: <current_head>` and every consumer head-binds it), the key
       # pins toolchain version + exact head sha + suppression-ledger hash,
       # and only an exact-key hit (`cache-hit` output) may be consumed: a
@@ -1280,18 +1376,20 @@ jobs:
       - name: Generate repo-wide RIPR+ baseline receipt
         if: always()
         # #16431: consume the memoized receipt only on an exact-head hit;
-        # otherwise produce fresh. Either way the mandatory handshake stays
-        # the `ripr-plus --check` byte-compare in "Validate PR evidence
-        # contracts" below -- any byte drift or head mismatch fails closed
-        # exactly as before, with no auto-regenerate-and-retry. The freshness
+        # otherwise produce fresh. A restored receipt must pass the ordinary
+        # source-recomputing --check before it earns a same-run checkpoint.
+        # Later validation checks unchanged inputs, tools, policy and receipt
+        # bytes without repeating both sensors. No auto-regenerate-and-retry.
+        # The checkpoint is never cached or uploaded. The freshness
         # marker records "this run produced the receipt itself" so the save
         # step at the end of the job never re-publishes a restored receipt.
         run: |
           if [ -f target/receipts/quality/ripr-plus.json ] && [ "${RIPR_RECEIPT_CACHE_HIT:-}" = "true" ]; then
             echo "head-memoized receipt restored; validating"
             rm -f target/receipts/quality/.ripr-plus-fresh
+            cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json --check --checkpoint "$RIPR_FRESHNESS_HANDOFF/ripr-plus-checkpoint.json"
           else
-            cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json
+            cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json --checkpoint "$RIPR_FRESHNESS_HANDOFF/ripr-plus-checkpoint.json"
             mkdir -p target/receipts/quality
             printf 'produced-fresh head=%s\n' "$(git rev-parse HEAD)" > target/receipts/quality/.ripr-plus-fresh
           fi
@@ -1357,7 +1455,7 @@ jobs:
           fi
           bash scripts/ci/require-ripr-subject.sh
           cargo xtask ripr-pr --base "$RIPR_BASE_SHA" --head "$RIPR_EVALUATED_SHA" --pr-head "$PR_HEAD_SHA" --check
-          cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json --check
+          cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json --check-generated "$RIPR_FRESHNESS_HANDOFF/ripr-plus-checkpoint.json"
           cargo xtask impacted-evidence --labels-csv "$PR_LABELS" --check
           cargo xtask ripr-pr-summary --check
           cargo xtask ripr-annotations --check
@@ -1513,7 +1611,7 @@ jobs:
         run: cargo install ripr --git "$RIPR_GIT_REPOSITORY" --rev "$RIPR_GIT_REV" --locked
 
       - name: Build xtask
-        run: cargo build -p xtask --locked
+        run: cargo build -p xtask --bin xtask --locked
 
       # #16126: ripr derives its fact cache from the workspace root, so it
       # lands inside the per-run checkout and never survives. Point it at the
@@ -1577,13 +1675,42 @@ jobs:
   # 4. Result aggregator -- owns the "ripr+ New Gap Gate" required-check name.
   # -------------------------------------------------------------------------
   ripr:
-    name: ripr+ New Gap Gate
+    outputs:
+      receipt: ${{ steps.group_result.outputs.receipt }}
+      recovery: ${{ steps.infra.outputs.recovery }}
+      recovery_subject: ${{ steps.infra.outputs.subject }}
+    name: >-
+      ${{ (github.event_name != 'pull_request' || (
+      github.event_name == 'pull_request' &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.base.repo.id == 1244101844 &&
+      github.event.pull_request.head.repo.id == 1244101844 &&
+      github.event.pull_request.base.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+      github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.event.pull_request.head.ref == 'codex/19326-native-queue-bootstrap')) &&
+      'ripr+ New Gap Gate' || 'RIPR (bootstrap inactive)' }}
     needs:
       - route-ripr
       - ripr-selfhosted
       - ripr-github
       - ripr-fallback
-    if: always()
+    if: >-
+      always() && ((github.event_name == 'merge_group' && github.event.action == 'checks_requested' &&
+      github.workflow_ref == format('{0}/.github/workflows/ci-group.yml@{1}', github.repository, github.ref)) ||
+      (
+      github.event_name == 'pull_request' &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.base.repo.id == 1244101844 &&
+      github.event.pull_request.head.repo.id == 1244101844 &&
+      github.event.pull_request.base.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+      github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.event.pull_request.head.ref == 'codex/19326-native-queue-bootstrap') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     # #16431: the retrieval budget is 660s minus the 60s finalization reserve
     # (~600s of bounded log/annotation retrieval). The previous 300s budget
@@ -1646,8 +1773,10 @@ jobs:
           persist-credentials: false
 
       - name: Evaluate routed result
+        id: decision
         shell: bash
         env:
+          PROOF_PASS: ${{ inputs.proof_pass }}
           CHECK_NAME: ripr+ New Gap Gate
           # .ci/policies/required-checks.toml binds this required context to the
           # GitHub Actions integration; only its check runs are proof for it.
@@ -1666,6 +1795,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+
+          if [[ "${GITHUB_EVENT_NAME:-}" == merge_group && "${ROUTE_RESULT:-}" != success ]]; then
+            echo "::error::The native group has no successful runner selection."
+            exit 1
+          fi
 
           gate_finalized=false
           finalize_on_termination() {
@@ -1952,6 +2086,13 @@ jobs:
             lane_name="ripr+ (Disk-Full Fallback)"
             lane_result="$FALLBACK_RESULT"
           fi
+          if [[ "${GITHUB_EVENT_NAME:-}" == merge_group && -n "$lane_name" ]]; then
+            case "$PROOF_PASS" in
+              primary) lane_name="RIPR proof / $lane_name" ;;
+              recovery) lane_name="RIPR recovery / $lane_name" ;;
+              *) exit 1 ;;
+            esac
+          fi
           lane_class="ripr-failure"
           if [ "$cancelled_result_seen" = "true" ]; then
             lane_class="cancelled-no-verdict"
@@ -2032,7 +2173,7 @@ jobs:
             while [ "$((log_fetch_deadline - $(date +%s)))" -gt 0 ]; do
               lane_lookup_attempts=$((lane_lookup_attempts + 1))
               if bounded_gh_api_until "$log_fetch_deadline" "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
-                --jq ".jobs[] | select(.name == \"${lane_name}\") | .id" > "$lane_lookup_output"; then
+                --paginate --slurp --jq "[.[].jobs[] | select(.name == \"${lane_name}\")] | if length == 1 then .[0].id else empty end" > "$lane_lookup_output"; then
                 lane_job_id=$(head -1 "$lane_lookup_output")
               else
                 lane_job_id=""
@@ -2135,7 +2276,7 @@ jobs:
                   fi
                   if [ "$steps_ok" != "true" ]; then
                     if bounded_gh_api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
-                      --jq "first(.jobs[] | select(.name == \"${lane_name}\") | {conclusion: .conclusion, steps: [.steps[] | {name: .name, status: .status, conclusion: .conclusion}]})" \
+                      --paginate --slurp --jq "[.[].jobs[] | select(.name == \"${lane_name}\")] | if length == 1 then .[0] | {conclusion: .conclusion, steps: [.steps[] | {name: .name, status: .status, conclusion: .conclusion}]} else empty end" \
                       > "$steps_json" 2>/dev/null; then
                       steps_ok=true
                     fi
@@ -2216,14 +2357,25 @@ jobs:
               # can audit the infra-no-verdict decision boundary.
               echo "RIPR_GATE_VERDICT=infra-no-proof"
               echo "RIPR_GATE_DECISION boundary=\"infra-no-proof needs positive runner-teardown evidence with no genuine gap receipt; a real red always reds; one automatic same-head retry max via ripr-infra-retry, then the manual path\""
-              echo "::error::ripr lane \`${lane_name}\` was killed by the runner (infra-no-proof: shutdown signal / SIGTERM / API cancellation / lost communication), NOT by a ripr source gap. No proof exists for ${GITHUB_SHA}. Safe same-head recovery: \`gh run rerun ${GITHUB_RUN_ID} --failed\` — the evaluated tree is unchanged by an infra kill, so a rerun re-runs this exact head (#6807, #12563, #16431)."
+              if [[ "${GITHUB_EVENT_NAME:-}" == merge_group ]]; then
+                echo "::error::Hosted RIPR was evicted. The native group permits one classified same-attempt recovery; an unresolved group requires fresh qualification."
+              else
+                echo "::error::ripr lane \`${lane_name}\` was killed by the runner (infra-no-proof: shutdown signal / SIGTERM / API cancellation / lost communication), NOT by a ripr source gap. No proof exists for ${GITHUB_SHA}. Safe same-head recovery: \`gh run rerun ${GITHUB_RUN_ID} --failed\` — the evaluated tree is unchanged by an infra kill, so a rerun re-runs this exact head (#6807, #12563, #16431)."
+              fi
               write_gate_classification "infra-no-proof" "runner eviction: positive teardown evidence (lane log markers or job annotations/steps state) with no genuine gap receipt"
+              if [[ "${GITHUB_EVENT_NAME:-}" == merge_group ]]; then
+                printf 'classified=infra-no-proof\n' >> "$GITHUB_OUTPUT"
+              fi
               {
                 echo "- classification: \`infra-no-proof (runner eviction)\`"
                 echo "- lane: \`${lane_name}\` (job \`${lane_job_id:-unknown}\`)"
                 echo "- head: \`${GITHUB_SHA}\`"
                 echo "- evidence: \`${lane_evidence_source}\`"
-                echo "- rerun: \`gh run rerun ${GITHUB_RUN_ID} --failed\` (automatic bounded retry armed once; second eviction = manual path)"
+                if [[ "${GITHUB_EVENT_NAME:-}" == merge_group ]]; then
+                  echo "- recovery: same-attempt hosted RIPR only, once on a classified first-pass eviction"
+                else
+                  echo "- rerun: \`gh run rerun ${GITHUB_RUN_ID} --failed\` (automatic bounded retry armed once; second eviction = manual path)"
+                fi
               } >> "$GITHUB_STEP_SUMMARY"
             elif [ "$lane_class" = "configured-timeout-no-proof" ]; then
               echo "RIPR_GATE_VERDICT=configured-timeout-no-proof"
@@ -2284,6 +2436,15 @@ jobs:
           echo "RIPR_GATE_VERDICT=success"
           echo "ripr+ New Gap Gate: success (runner: ${ROUTER_TARGET:-unknown}, reason: ${ROUTER_REASON:-unknown})"
 
+      - name: Bind successful native group decision
+        id: group_result
+        if: success() && github.event_name == 'merge_group'
+        env:
+          PROOF_PASS: ${{ inputs.proof_pass }}
+          ANALYSIS_NEEDS: ${{ toJSON(needs) }}
+          DECISION: ${{ steps.decision.outcome }}
+        run: python3 -B -m scripts.ci.ripr_group_result emit
+
       # #6807 slice 2 + #16431: every classified lane failure leaves
       # ripr-gate-classification.env (infra-no-proof or ripr-failure with a
       # reason) for the bounded auto-retry workflow (ripr-infra-retry.yml),
@@ -2291,12 +2452,13 @@ jobs:
       # rarer exits that happen before any lane classification (deadline
       # setup, abrupt termination, non-lane verdicts).
       - name: Upload gate classification
+        id: classification
         if: failure()
         # New pin uses must carry the reviewed v7.0.1 projection; v7.0.0 is
         # recorded legacy debt and strict mode rejects it on changed lines.
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: ripr-gate-classification
+          name: ripr-gate-classification${{ inputs.proof_pass == 'recovery' && '-recovery' || '' }}
           path: ripr-gate-classification.env
           retention-days: 1
           if-no-files-found: ignore
@@ -2308,7 +2470,29 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: ripr-lane-log-tail
+          name: ripr-lane-log-tail${{ inputs.proof_pass == 'recovery' && '-recovery' || '' }}
           path: ripr-lane-log-tail.txt
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Authorize one same-attempt hosted recovery on classified eviction
+        id: infra
+        if: failure() && github.event_name == 'merge_group' && inputs.proof_pass == 'primary' && github.run_attempt == 1 && steps.decision.outcome == 'failure' && steps.decision.outputs.classified == 'infra-no-proof' && steps.classification.outcome == 'success'
+        env:
+          ANALYSIS_NEEDS: ${{ toJSON(needs) }}
+          ARTIFACT_ID: ${{ steps.classification.outputs.artifact-id }}
+        run: python3 -B -m scripts.ci.ripr_group_result infra
+
+      - name: Require completed hosted proof for the bootstrap PR
+        if: always() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          ROUTER: ${{ needs.route-ripr.result }}
+          TARGET: ${{ needs.route-ripr.outputs.target }}
+          REASON: ${{ needs.route-ripr.outputs.reason }}
+          HOSTED: ${{ needs.ripr-github.result }}
+          VERDICT: ${{ steps.decision.outcome }}
+        run: |
+          set -euo pipefail
+          [[ "$ROUTER/$TARGET/$REASON" == 'success/github/bootstrap_pr_github_hosted' ]]
+          [[ "$HOSTED/$VERDICT" == 'success/success' ]]

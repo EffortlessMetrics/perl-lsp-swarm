@@ -10,25 +10,29 @@ name = "CI Gate"
 workflow = ".github/workflows/ci.yml"
 required = true
 contract_role = "required-workflow-shape"
+events = ["pull_request", "workflow_dispatch"]
+
+[[check]]
+name = "CI Gate"
+workflow = ".github/workflows/ci-group.yml"
+required = true
+contract_role = "required-workflow-shape"
+events = ["merge_group"]
 
 [[check]]
 name = "Perl LSP Rust Small Result"
 workflow = ".github/workflows/em-ci-routed-rust.yml"
 required = true
 contract_role = "required-workflow-shape"
+events = ["pull_request", "workflow_call", "workflow_dispatch"]
 
-  # #16168 closed the `push-targets-master` remainder this row previously
-  # carried: the workflow now defines `push: branches: [main, master]`, so a
-  # landed main commit carries its own `Perl LSP Rust Small Result` baseline
-  # run instead of leaving a red-at-merge lane silently red on main. The push
-  # concurrency group is per commit SHA, so main pushes neither cancel each
-  # other nor inherit ci.yml's 76% pre-scheduling cancellation class.
 
 [[check]]
 name = "ripr+ New Gap Gate"
 workflow = ".github/workflows/ripr.yml"
 required = true
 contract_role = "required-workflow-shape"
+events = ["pull_request", "schedule", "workflow_call", "workflow_dispatch"]
 
   # Deliberate and argued in the workflow itself: RIPR is evidence production,
   # and a cancelled run becomes a false red on a required context because the
@@ -47,30 +51,14 @@ name = "validate-title"
 workflow = ".github/workflows/pr-title-check.yml"
 required = true
 contract_role = "required-workflow-shape"
-events = ["pull_request_target", "workflow_dispatch"]
+events = ["workflow_dispatch"]
 
-  # #18255: one producer per event. This workflow owns only the advisory PR
-  # title write path; its pull_request_target trigger is required, but merge
-  # group and push belong to other event registrations, not stale exemptions.
+  # Manual metadata feedback is separate from the protected Ready title policy.
   [[check.exemption]]
   clause = "event-aware-concurrency"
   status = "accepted"
   reason = "A five-minute metadata job with no runner cost worth cancelling; the clause exists to stop long candidate builds stacking up."
   tracking = "16164"
-
-[[check]]
-name = "validate-title"
-workflow = ".github/workflows/merge-group-title-check.yml"
-required = true
-contract_role = "required-workflow-shape"
-events = ["merge_group"]
-
-  # Queue title validation is read-only and emitted by exactly one job.
-  [[check.exemption]]
-  clause = "event-aware-concurrency"
-  status = "accepted"
-  reason = "A five-minute read-only queue metadata job must not be cancelled into a false red required context; no long candidate build runs here."
-  tracking = "18255"
 
 [[check]]
 name = "Methodology Gate"
@@ -93,8 +81,11 @@ contract_role = "advisory-workflow-shape"
 [[check]]
 name = "Gate Enforcement Contract"
 workflow = ".github/workflows/gate-enforcement-contract.yml"
+# Retain the trigger-shape contract; this bit does not claim live enforcement.
+# The emitted context below remains advisory pending #19326's settings cutover.
 required = true
 contract_role = "required-workflow-shape"
+events = ["merge_group", "push", "workflow_dispatch"]
 
 # `[[checks]]` is the emitted status-context inventory. The fields answer
 # different questions and must not be inferred from each other:
@@ -117,7 +108,7 @@ producer = "repository-job"
 workflow = ".github/workflows/non-rust-policy.yml"
 job = "exact-tree"
 workflow_result = "propagate"
-events = ["pull_request_target", "merge_group", "push", "workflow_dispatch"]
+events = ["merge_group", "push", "workflow_dispatch"]
 required = false
 policy_role = "advisory"
 applicability = "always-or-scoped-noop"
@@ -130,7 +121,21 @@ producer = "repository-job"
 workflow = ".github/workflows/em-ci-routed-rust.yml"
 job = "rust-small-result"
 workflow_result = "propagate"
-events = ["pull_request", "merge_group", "push", "workflow_dispatch"]
+events = ["pull_request", "workflow_dispatch"]
+required = true
+policy_role = "required"
+applicability = "conditional"
+enforcement = "github-ruleset"
+ruleset_integration_id = 15368
+reason = "The bounded installation PR over c0f15244 and the existing manual route execute this check. Excluded PRs have a separate inactive display name. Native merge groups use the registered direct group producer."
+
+[[checks]]
+name = "Perl LSP Rust Small Result"
+producer = "repository-job"
+workflow = ".github/workflows/ci-group.yml"
+job = "rust-small-result"
+workflow_result = "propagate"
+events = ["merge_group"]
 required = true
 policy_role = "required"
 applicability = "always-or-scoped-noop"
@@ -144,7 +149,21 @@ producer = "repository-job"
 workflow = ".github/workflows/ripr.yml"
 job = "ripr"
 workflow_result = "propagate"
-events = ["pull_request", "merge_group", "workflow_dispatch"]
+events = ["pull_request", "schedule", "workflow_dispatch"]
+required = true
+policy_role = "required"
+applicability = "conditional"
+enforcement = "github-ruleset"
+ruleset_integration_id = 15368
+reason = "The bounded installation PR over c0f15244 and manual runs retain this check. The scheduled cache maintenance can emit the same name on main and does not qualify a PR or merge group. Excluded PRs have a separate inactive display name. Native merge groups use the registered direct group producer."
+
+[[checks]]
+name = "ripr+ New Gap Gate"
+producer = "repository-job"
+workflow = ".github/workflows/ci-group.yml"
+job = "ripr-group-result"
+workflow_result = "propagate"
+events = ["merge_group"]
 required = true
 policy_role = "required"
 applicability = "always-or-scoped-noop"
@@ -158,13 +177,27 @@ producer = "repository-job"
 workflow = ".github/workflows/ci.yml"
 job = "check-all-targets"
 workflow_result = "propagate"
-events = ["pull_request", "merge_group", "push", "workflow_dispatch"]
+events = ["pull_request", "workflow_dispatch"]
 required = true
 policy_role = "required"
 applicability = "conditional"
 enforcement = "github-ruleset"
 ruleset_integration_id = 15368
-reason = "Live main ruleset (id 16664791) requires all targets to compile before merge, bound to the GitHub Actions integration (check-run read-back on main PR heads observed app.id 15368 for this context); workflow prerequisites control when the job is selected (#15348). A job-level skip leaves GitHub expecting this name; diagnose with scripts/ci/detect_required_check_registration.py (#16469)."
+reason = "The bounded installation PR over c0f15244 and the existing manual route execute this check. Excluded PRs have a separate inactive display name. Native merge groups use the registered direct group producer."
+
+[[checks]]
+name = "Compile All Targets (bit-rot guard)"
+producer = "repository-job"
+workflow = ".github/workflows/ci-group.yml"
+job = "integration-required"
+workflow_result = "propagate"
+events = ["merge_group"]
+required = true
+policy_role = "required"
+applicability = "always-or-scoped-noop"
+enforcement = "github-ruleset"
+ruleset_integration_id = 15368
+reason = "The native group requires the same-attempt compile, integration aggregate and exact DAP disposition."
 
 [[checks]]
 name = "Conflict marker check"
@@ -172,7 +205,21 @@ producer = "repository-job"
 workflow = ".github/workflows/ci.yml"
 job = "conflict-markers"
 workflow_result = "propagate"
-events = ["pull_request", "merge_group", "push", "workflow_dispatch"]
+events = ["pull_request", "workflow_dispatch"]
+required = true
+policy_role = "required"
+applicability = "conditional"
+enforcement = "github-ruleset"
+ruleset_integration_id = 15368
+reason = "The bounded installation PR over c0f15244 and the existing manual route execute this check. Excluded PRs have a separate inactive display name. Native merge groups use the registered direct group producer."
+
+[[checks]]
+name = "Conflict marker check"
+producer = "repository-job"
+workflow = ".github/workflows/ci-group.yml"
+job = "conflict-markers"
+workflow_result = "propagate"
+events = ["merge_group"]
 required = true
 policy_role = "required"
 applicability = "conditional"
@@ -186,18 +233,18 @@ producer = "repository-job"
 workflow = ".github/workflows/pr-title-check.yml"
 job = "validate-title"
 workflow_result = "propagate"
-events = ["pull_request_target", "workflow_dispatch"]
+events = ["workflow_dispatch"]
 required = true
 policy_role = "required"
 applicability = "always-or-scoped-noop"
 enforcement = "github-ruleset"
 ruleset_integration_id = 15368
-reason = "Live main ruleset (id 16664791) requires PR title validation before merge, bound to the GitHub Actions integration (check-run read-back on main PR heads observed app.id 15368 for this context) (#15348)."
+reason = "Manual title feedback on generated PRs retains the existing metadata writer. Explicit Ready admission and the exact native group have separate registrations."
 
 [[checks]]
 name = "validate-title"
 producer = "repository-job"
-workflow = ".github/workflows/merge-group-title-check.yml"
+workflow = ".github/workflows/ci-group.yml"
 job = "validate-title"
 workflow_result = "propagate"
 events = ["merge_group"]
@@ -206,7 +253,7 @@ policy_role = "required"
 applicability = "always-or-scoped-noop"
 enforcement = "github-ruleset"
 ruleset_integration_id = 15368
-reason = "The same required context on merge_group has a separate read-only producer while the pull_request_target/workflow_dispatch producer preserves comment and label writes. Cross-event registration does not weaken same-event uniqueness (#18255)."
+reason = "The same required context on merge_group has its own read-only producer. Manual PR metadata feedback remains in the separate dispatch workflow."
 
 [[checks]]
 name = "Rust formatting"
@@ -214,7 +261,20 @@ producer = "repository-job"
 workflow = ".github/workflows/ci.yml"
 job = "rust-formatting"
 workflow_result = "propagate"
-events = ["pull_request", "merge_group", "push", "workflow_dispatch"]
+events = ["pull_request", "workflow_dispatch"]
+required = false
+policy_role = "advisory"
+applicability = "conditional"
+enforcement = "neither"
+reason = "Advisory receipt-producing dedicated formatter context. Live merge blocking is owned by the required Perl LSP Rust Small Result path (#9127/#12320). Duplicate meta-shard fmt execution is retired by #9959. Settings-app promotion of this context remains #7087 and is not claimed here."
+
+[[checks]]
+name = "Rust formatting"
+producer = "repository-job"
+workflow = ".github/workflows/ci-group.yml"
+job = "rust-formatting"
+workflow_result = "propagate"
+events = ["merge_group"]
 required = false
 policy_role = "advisory"
 applicability = "always-or-scoped-noop"
@@ -263,12 +323,12 @@ producer = "repository-job"
 workflow = ".github/workflows/ci.yml"
 job = "pr-smoke"
 workflow_result = "continue"
-events = ["pull_request", "merge_group", "push", "workflow_dispatch"]
+events = ["workflow_dispatch"]
 required = false
 policy_role = "advisory"
 applicability = "conditional"
 enforcement = "neither"
-reason = "The pr_fast runner may fail selected inner gates, but its containing GitHub job continues on error and is not protected."
+reason = "The broad pr_fast rehearsal runs only on explicit manual opt-in. Its containing GitHub job continues on error and is not protected."
 
 [[checks]]
 name = "UX Regression Tests"
@@ -276,7 +336,20 @@ producer = "repository-job"
 workflow = ".github/workflows/ci.yml"
 job = "ux-tests"
 workflow_result = "propagate"
-events = ["pull_request", "merge_group", "push", "workflow_dispatch"]
+events = ["workflow_dispatch"]
+required = false
+policy_role = "advisory"
+applicability = "conditional"
+enforcement = "neither"
+reason = "UX regression evidence is visible and contributes to the advisory CI aggregate but is not itself protected."
+
+[[checks]]
+name = "UX Regression Tests"
+producer = "repository-job"
+workflow = ".github/workflows/ci-group.yml"
+job = "ux-tests"
+workflow_result = "propagate"
+events = ["merge_group"]
 required = false
 policy_role = "advisory"
 applicability = "conditional"
@@ -289,12 +362,25 @@ producer = "repository-job"
 workflow = ".github/workflows/ci.yml"
 job = "merge-gate"
 workflow_result = "propagate"
-events = ["pull_request", "merge_group", "push", "workflow_dispatch"]
+events = ["workflow_dispatch"]
+required = false
+policy_role = "advisory"
+applicability = "conditional"
+enforcement = "neither"
+reason = "#12911 hardens this candidate-controlled aggregate for advisory diagnostics only; trusted enforcement requires the separate organization-ruleset workflow plan."
+
+[[checks]]
+name = "CI Gate (Advisory Aggregate)"
+producer = "repository-job"
+workflow = ".github/workflows/ci-group.yml"
+job = "merge-gate"
+workflow_result = "propagate"
+events = ["merge_group"]
 required = false
 policy_role = "advisory"
 applicability = "always-or-scoped-noop"
 enforcement = "neither"
-reason = "#12911 hardens this candidate-controlled aggregate for advisory diagnostics only; trusted enforcement requires the separate organization-ruleset workflow plan."
+reason = "An indirect dependency of the required Compile All Targets group result; this individual name is not independently required by the ruleset."
 
 [[checks]]
 name = "Gate Enforcement Contract"
@@ -302,13 +388,12 @@ producer = "repository-job"
 workflow = ".github/workflows/gate-enforcement-contract.yml"
 job = "contract"
 workflow_result = "propagate"
-events = ["pull_request", "merge_group", "push", "workflow_dispatch"]
-required = true
-policy_role = "required"
+events = ["merge_group", "push", "workflow_dispatch"]
+required = false
+policy_role = "advisory"
 applicability = "always-or-scoped-noop"
-enforcement = "github-ruleset"
-ruleset_integration_id = 15368
-reason = "The static contract is the authority on whether the checked-in policy and the workflow emitters agree. While it was advisory, a PR could be offered for acceptance with the contract red, so a contract violation reached a human instead of blocking the merge. It is deterministic, offline, and always reported on every PR and merge-group ref."
+enforcement = "neither"
+reason = "Advisory static consistency check. Main ruleset 16664791's observed five-context generation does not require this context (#19612). Intended promotion belongs to the coordinated source/settings cutover in #19326. Static success does not establish live enforcement; #17195's authenticated observer and reconciler own that readback."
 
 [[checks]]
 name = "Trusted-base workflow security ratchet"
@@ -352,25 +437,51 @@ reason = "AR02 advisory exact-head review-context check (#11795): reports PASS_N
 [[checks]]
 name = "Public API Surface (facade PR)"
 producer = "repository-job"
-workflow = ".github/workflows/ci.yml"
+workflow = ".github/workflows/ci-group.yml"
 job = "public-api-pr"
 workflow_result = "propagate"
-events = ["pull_request", "push"]
+events = ["merge_group"]
 required = false
 policy_role = "advisory"
 applicability = "conditional"
 enforcement = "neither"
-reason = "#2266 auto-runs the cargo-public-api baseline ratchet when a PR touches a published facade surface or .ci/public-api-baselines/; out-of-scope diffs settle as green scoped-noops so a later ruleset promotion resolves cleanly instead of pending forever. #16815 also runs the same fail-closed `just public-api-check` on every push to main/master against that landed SHA, including commits outside facade/API scope; skipped or instrument-failed runs are not a passing ratchet."
+reason = "The hard baseline ratchet runs on every native group and its exact SHA is required by Compile All Targets."
 
 [[checks]]
 name = "Semver Compatibility (facade PR)"
 producer = "repository-job"
-workflow = ".github/workflows/ci.yml"
+workflow = ".github/workflows/ci-group.yml"
 job = "semver-pr"
 workflow_result = "propagate"
-events = ["pull_request"]
+events = ["merge_group"]
 required = false
 policy_role = "advisory"
 applicability = "conditional"
 enforcement = "neither"
-reason = "#2266 auto-runs cargo-semver-checks against the newest canonical release tag for API-ratcheted crates; stays merge-advisory (required=false) until baseline confidence supports hard-gating, but a detected break must fail the job conclusion (#17208)."
+reason = "Changes to a facade or re-export in the base or group inventory select a canonical release comparison; detected breaks fail this advisory context."
+
+[[checks]]
+name = "Perl LSP CI Result"
+producer = "repository-job"
+workflow = ".github/workflows/ci-group.yml"
+job = "ci-result"
+workflow_result = "propagate"
+events = ["merge_group"]
+required = false
+policy_role = "advisory"
+applicability = "always-or-scoped-noop"
+enforcement = "neither"
+reason = "Source rehearsal of the native group result. Registration requires protected canary evidence."
+
+[[checks]]
+name = "Perl LSP CI Result"
+producer = "repository-job"
+workflow = ".github/workflows/queue-admission-request.yml"
+job = "ready-result"
+workflow_result = "propagate"
+events = ["pull_request_target"]
+required = false
+policy_role = "advisory"
+applicability = "conditional"
+enforcement = "neither"
+reason = "Only the explicit Ready admission label can publish this name from the protected caller on the observed PR head. Native merge-group qualification has a separate producer. Registration awaits protected qualification."

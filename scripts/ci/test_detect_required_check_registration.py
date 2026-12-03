@@ -63,11 +63,12 @@ REQUIRED = (
     "Compile All Targets (bit-rot guard)",
     "Conflict marker check",
     "validate-title",
-    "Gate Enforcement Contract",
 )
 CONDITIONAL_REQUIRED_JOBS = {
+    ("Perl LSP Rust Small Result", "rust-small-result"),
     ("Compile All Targets (bit-rot guard)", "check-all-targets"),
     ("Conflict marker check", "conflict-markers"),
+    ("ripr+ New Gap Gate", "ripr"),
 }
 
 
@@ -117,6 +118,22 @@ def run_cli(data, extra_args=None):
 
 
 class ClassifierTests(unittest.TestCase):
+    def test_advisory_contract_failure_does_not_claim_required_enforcement(self) -> None:
+        data = payload()
+        data["check_runs"].append({
+            "name": "Gate Enforcement Contract",
+            "head_sha": HEAD,
+            "status": "completed",
+            "conclusion": "failure",
+            "app": {"id": GITHUB_ACTIONS_APP},
+        })
+        data["required_contexts"] = detector.required_contexts_from_policy(
+            POLICY.read_text(encoding="utf-8")
+        )
+        result = classify(data)
+        self.assertEqual("COMPLETE_GREEN", result["verdict"])
+        self.assertNotIn("Gate Enforcement Contract", result["required_contexts"])
+
     def test_all_required_success_on_head_with_clean_merge_is_complete_green(self) -> None:
         result = classify(payload())
         self.assertEqual("COMPLETE_GREEN", result["verdict"])
@@ -430,11 +447,16 @@ class LiveWorkflowStructureTests(unittest.TestCase):
         ]
         cls.workflows = _live_workflows()
 
-    def test_every_required_name_has_a_static_job_with_the_same_name(self) -> None:
+    def test_every_required_name_has_an_exact_event_producer(self) -> None:
         missing = []
         for row in self.required_rows:
             workflow = self.workflows.get(row["workflow"])
             job = None if workflow is None else workflow.jobs.get(row["job"])
+            if job is not None and contract._bootstrap_publisher(workflow, job):
+                self.assertEqual(contract.BOOTSTRAP_NAMES[(workflow.path, job.job_id)][0], row["name"])
+                self.assertEqual(set(row["events"]), contract._bootstrap_events(workflow.path))
+                self.assertEqual(row["applicability"], "conditional")
+                continue
             if job is None or job.name != row["name"] or not job.name_static:
                 missing.append(row["name"])
         self.assertEqual([], missing)
@@ -449,17 +471,25 @@ class LiveWorkflowStructureTests(unittest.TestCase):
                 mismatched.append((row["name"], job.condition_class))
         self.assertEqual([], mismatched)
 
-    def test_conditional_required_jobs_are_the_known_draft_or_superseded_pair(self) -> None:
+    def test_conditional_required_jobs_match_their_registered_producers(self) -> None:
         observed = {
             (row["name"], row["job"])
             for row in self.required_rows
             if row.get("applicability") == "conditional"
         }
         self.assertEqual(CONDITIONAL_REQUIRED_JOBS, observed)
-        for name, job_id in sorted(observed):
-            row = next(item for item in self.required_rows if item["name"] == name)
-            job = self.workflows[row["workflow"]].jobs[job_id]
-            self.assertEqual("conditional", job.condition_class, name)
+        for row in self.required_rows:
+            if row.get("applicability") != "conditional":
+                continue
+            job = self.workflows[row["workflow"]].jobs[row["job"]]
+            self.assertEqual("conditional", job.condition_class, row["name"])
+            if row["name"] == "ripr+ New Gap Gate":
+                self.assertEqual(row["workflow"], ".github/workflows/ripr.yml")
+                self.assertEqual(row["events"], ["pull_request", "schedule", "workflow_dispatch"])
+        group_ripr = [row for row in self.required_rows if row["name"] == "ripr+ New Gap Gate"
+                      and "merge_group" in row["events"]]
+        self.assertEqual([(row["workflow"], row["job"], row["applicability"]) for row in group_ripr],
+                         [(".github/workflows/ci-group.yml", "ripr-group-result", "always-or-scoped-noop")])
 
     def test_required_events_are_not_path_filtered(self) -> None:
         filtered = []

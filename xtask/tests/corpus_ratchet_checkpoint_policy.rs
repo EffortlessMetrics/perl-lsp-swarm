@@ -69,7 +69,8 @@ const BOUNDED_ACTION_STEPS: &[(&str, &str, &str)] = &[
     (
         "Checkout bounded analysis tree",
         "actions/checkout",
-        r#"fetch-depth: 1
+        r#"ref: ${{ github.sha }}
+fetch-depth: 1
 persist-credentials: false"#,
     ),
     ("Install Rust toolchain", "dtolnay/rust-toolchain", "toolchain: 1.100.0"),
@@ -115,6 +116,7 @@ const BOUNDED_RUN_STEPS: &[(&str, &str)] = &[
         "Sweep bounded corpus and emit receipt",
         r#"set -euo pipefail
 mkdir -p target/corpus-receipts
+rm -f -- target/corpus-receipts/bounded-sweep.json
 cargo xtask cpan-corpus sweep \
   --install-dir target/cpan-corpus-bounded \
   --output target/corpus-receipts/bounded-sweep.json
@@ -275,8 +277,9 @@ fn ensure_bounded_top_50_is_safe_and_reachable(workflow: &Value) -> Result<()> {
         .ok_or_else(|| anyhow!("bounded corpus job must carry an `if:` guard"))?;
     ensure!(
         !guard.trim_start().starts_with("false &&")
-            && guard.contains("github.event_name == 'pull_request'"),
-        "containment must preserve the bounded top-50 PR proof lane; guard was: {guard}"
+            && guard.trim()
+                == "(github.event_name == 'workflow_dispatch' &&\n (github.event.inputs.mode == 'bounded' || github.event.inputs.mode == ''))",
+        "containment must preserve the bounded top-50 manual proof; guard was: {guard}"
     );
 
     ensure!(!has_write_permissions(bounded), "bounded proof must remain read-only");
@@ -600,25 +603,36 @@ fn unsafe_full_checkpoint_chain_is_explicitly_disabled() -> Result<()> {
     ensure_full_chain_is_fail_closed(&workflow)?;
     ensure_bounded_top_50_is_safe_and_reachable(&workflow)?;
 
-    // The whole workflow keeps its narrow pull_request path triggers: only
-    // distribution-list edits may spawn PR runs; no new PR surface may appear.
-    let trigger_paths =
-        ["'.ci/cpan-top-1000-distributions.txt'", "'.ci/cpan-top-50-distributions.txt'"];
-    let raw = workflow_raw()?;
-    let after_pull_request = raw
-        .split("pull_request:")
-        .nth(1)
-        .ok_or_else(|| anyhow!("workflow must keep a pull_request trigger section"))?;
-    let schedule_anchor = after_pull_request
-        .find("schedule:")
-        .ok_or_else(|| anyhow!("workflow must keep its schedule trigger"))?;
-    let pull_section = &after_pull_request[..schedule_anchor];
-    for expected in trigger_paths {
-        assert!(
-            pull_section.contains(expected),
-            "pull_request path filter drifted: missing {expected}"
-        );
-    }
+    let events =
+        workflow["on"].as_mapping().ok_or_else(|| anyhow!("missing maintenance events"))?;
+    ensure!(
+        events.len() == 2
+            && events.contains_key("schedule")
+            && events.contains_key("workflow_dispatch"),
+        "maintenance must retain only schedule and explicit dispatch"
+    );
+    let group: Value = serde_yaml_ng::from_str(&fs::read_to_string(
+        project_root().join(".github/workflows/ci-group.yml"),
+    )?)?;
+    let events = group["on"].as_mapping().ok_or_else(|| anyhow!("missing group events"))?;
+    ensure!(
+        events.len() == 1 && events.contains_key("merge_group"),
+        "native proof belongs to the group"
+    );
+    let native = job(&group, "cpan-corpus-bounded")?
+        .as_mapping()
+        .ok_or_else(|| anyhow!("missing native CPAN job"))?;
+    let mut expected = job(&workflow, BOUNDED_JOB)?
+        .as_mapping()
+        .ok_or_else(|| anyhow!("missing bounded maintenance job"))?
+        .clone();
+    expected.insert("if".into(), "needs.public-api-pr.outputs.cpan_bounded == 'true'".into());
+    expected.insert("needs".into(), "public-api-pr".into());
+    expected.insert("outputs".into(), serde_yaml_ng::from_str(r#"group_subject: ${{ steps.sweep.outcome == 'success' && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}"#)?);
+    ensure!(
+        native == &expected,
+        "group and maintenance must execute the same governed bounded program"
+    );
     Ok(())
 }
 

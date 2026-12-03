@@ -4,18 +4,17 @@
 `Policy Validators` was pinned directly to `em-ci-nano` while the lane
 registry marks it blocking, so a runner outage queued the lane forever. Its
 work is portable stdlib-only Python, so self-hosting is an optimization, not
-proof semantics. This workflow runs trusted same-repository events on
-`em-ci-nano` and fails over to `ubuntu-24.04` whenever the trusted lane does
-not succeed (outage timeout, failure, cancellation, or a fork/bot skip):
+proof semantics. Hosted validation supplies the PR verdict. A manual dispatch
+also compares the same commands on trusted capacity:
 
-- `validate` runs on trusted capacity for same-repo human PRs (and dispatch)
+- `validate` runs on trusted capacity only for workflow_dispatch
 - `validate-hosted` always runs in parallel with step bodies identical to
   `validate`
 - `validate-result` (display name `Validate CI policy ledgers`, the stable
   required identity) runs the contract and shared decision table after only
   the fallback. Every pair passes exactly when hosted succeeded, so no nano
   observation is necessary to decide the required verdict.
-- `validate-diagnostics` independently polls nano with the same deadline
+- `validate-diagnostics` on that dispatch independently polls nano with the same deadline
   and reports the full agreement/divergence/failover/failure comparison,
   including outage diagnostics and the scheduled reaper's role.
 
@@ -88,16 +87,6 @@ VALIDATOR_STEPS = (
     "Validate parser facade authority",
     "Validate Homebrew formula digest binding",
 )
-
-# Fork/bot markers that must each keep the trusted lane skipped.
-UNTRUSTED_MARKERS = (
-    "head.repo.full_name",
-    "user.type != 'Bot'",
-    "dependabot",
-    "app/",
-    "[bot]",
-)
-
 
 def read_workflow() -> str:
     return WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -185,12 +174,10 @@ class FallbackRoutingTest(unittest.TestCase):
                     "${{", body, f"expression embedded in {job} step {step!r}"
                 )
 
-    def test_fork_and_bot_off_self_hosted(self):
+    def test_nano_parity_is_explicit_dispatch_only(self):
         validate = job_block(read_workflow(), "validate")
-        for marker in UNTRUSTED_MARKERS:
-            self.assertIn(
-                marker, validate, f"untrusted marker {marker!r} missing from validate guard"
-            )
+        self.assertEqual(re.findall(r"(?m)^    if:.*$", validate),
+                         ["    if: github.event_name == 'workflow_dispatch'"])
 
     def test_hosted_always_runs_unblocked(self):
         hosted = job_block(read_workflow(), "validate-hosted")
@@ -253,7 +240,8 @@ class AggregateTest(unittest.TestCase):
 
     def test_diagnostics_are_independent_and_bounded(self):
         diagnostics = job_block(read_workflow(), DIAGNOSTIC_JOB)
-        self.assertEqual(re.findall(r"(?m)^\s+if:.*$", diagnostics), ["    if: always()"])
+        self.assertEqual(re.findall(r"(?m)^\s+if:.*$", diagnostics),
+                         ["    if: always() && github.event_name == 'workflow_dispatch'"])
         self.assertNotIn("continue-on-error:", diagnostics)
         needs = re.search(r"(?m)^    needs:\n((?:      .*\n)+)", diagnostics)
         self.assertIsNotNone(needs)

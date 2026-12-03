@@ -1,0 +1,15 @@
+xtask/**
+scripts/test/vim-host-driver.vim
+scripts/test/vim-host-diagnostics-driver.vim
+scripts/test/vim-host-freshness-driver.vim
+scripts/test/vim-host-lifecycle-driver.vim
+scripts/test/vim-host-recovery-driver.vim
+scripts/test/vim-host-save-format-driver.vim
+scripts/test/vim-clients/**
+.ci/editor-clients/vim-vim-lsp-*.json
+crates/**
+Cargo.toml
+Cargo.lock
+.github/workflows/vim-hermetic-host.yml
+policy/lsp-client-support.toml
+docs/receipts/lsp-clients/**

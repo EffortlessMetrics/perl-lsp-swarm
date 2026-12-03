@@ -1,0 +1,4 @@
+vscode-extension/**
+scripts/tests/windows-owned-suspend.ps1
+scripts/tests/test-windows-owned-suspend.ps1
+.github/workflows/vscode-managed-binary-smoke.yml

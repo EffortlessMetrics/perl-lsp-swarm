@@ -551,15 +551,21 @@ mod tests {
             BudgetTracker::new(),
             Some(cause),
         );
-        match output.completion() {
-            ParseCompletion::BudgetExhausted {
-                dimension: ParseBudgetExhaustionDimension::Core(ParseCoreDimension::TokensConsumed),
-                limit: Some(4),
-                usage: Some(4),
-                ..
-            } => {}
-            other => panic!("expected core budget exhaustion, got {other:?}"),
-        }
+        assert!(
+            matches!(
+                output.completion(),
+                ParseCompletion::BudgetExhausted {
+                    dimension: ParseBudgetExhaustionDimension::Core(
+                        ParseCoreDimension::TokensConsumed
+                    ),
+                    limit: Some(4),
+                    usage: Some(4),
+                    ..
+                }
+            ),
+            "expected core budget exhaustion, got {:?}",
+            output.completion()
+        );
     }
 
     #[test]
@@ -732,10 +738,13 @@ mod tests {
             let completion =
                 ParseCompletion::cancelled(stage, ParseCancellationIdentity::CooperativeToken);
             assert_eq!(completion.class(), ParseCompletionClass::Cancelled);
-            match completion {
-                ParseCompletion::Cancelled { stage: observed, .. } => assert_eq!(observed, stage),
-                other => panic!("expected cancelled, got {other:?}"),
-            }
+            assert_eq!(
+                completion,
+                ParseCompletion::Cancelled {
+                    stage,
+                    identity: ParseCancellationIdentity::CooperativeToken,
+                }
+            );
         }
     }
 
