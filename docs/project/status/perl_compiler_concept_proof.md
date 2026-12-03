@@ -112,11 +112,89 @@ Initial proof-obligation matrix for every concept row in the #6657 seed; not com
 - **`values.undef` (#6658):** `positive_gold`, `negative_gold`, `boundary_gold`, `recovery_gold`, `hir_snapshot`, `pir_snapshot`, `verifier_mutation`, `real_perl_oracle`, `composition_coverage`
 - **`values.v_string` (#6658):** `positive_gold`, `negative_gold`, `boundary_gold`, `recovery_gold`, `hir_snapshot`, `pir_snapshot`, `verifier_mutation`, `real_perl_oracle`, `composition_coverage`
 
-## Evidence index
+## Structural evidence
 
-| Concept | Proof class | Receipts |
-| --- | --- | --- |
-| _none_ | | |
+| Concept | Representation | Proof class | Package | Disposition |
+| --- | --- | --- | --- | --- |
+| `control.postfix_modifier` | `StatementModifierShell` | `positive_gold` | `control.postfix_modifier.hir.v1` | `NOT_PROVEN` |
+| `control.postfix_modifier` | `PostfixCondition` | `positive_gold` | `control.postfix_modifier.hir.v1` | `NOT_PROVEN` |
+
+The two HIR claims are limited to the structural expectations of #13229. The broader proof-class counts above retain their own obligations.
+
+Validated package inputs and execution counts:
+
+```json
+{
+  "package": {
+    "schema": "compiler.structural_evidence.v1",
+    "package_id": "control.postfix_modifier.hir.v1",
+    "concept": "control.postfix_modifier",
+    "owner": "#13229",
+    "producer": "perl_parser_core::hir::lower_ast",
+    "independent_gold": "3bae6a7276a60576bb87a5342b1124b9cb0b440f",
+    "proof_sha256": "8708d564ba2600fb2c272742fd0437e4abc38dd5a13b9d66f969e1b0743bbae3",
+    "fixture_sha256": "31c9ad41940e9fef77e258a204bb9dad0792854a0057ccae4ba7fa72519a54a8",
+    "spellings": [
+      "if",
+      "unless",
+      "while",
+      "until",
+      "for",
+      "foreach"
+    ],
+    "controls": [
+      "prefix_if",
+      "prefix_unless",
+      "prefix_while",
+      "prefix_until",
+      "prefix_for",
+      "prefix_foreach",
+      "missing_condition",
+      "chained_modifiers"
+    ],
+    "body_model_version": 8,
+    "model_sha256": "3ad3d7dfe944e1281c9da3c371ff1430ba8fa9f40042ca486b37fc43bef58bd1",
+    "manifest_sha256": "2ddbd16745d1f161efae389b635a95bc37f8fe0c7aebefd58c8b672388419a52",
+    "lock_sha256": "8c1f6affa48b961f24ee9839304e423f3ac5898d2516a0b4c13b3bdf52373183",
+    "invocation_sha256": "0fee291736275420f9ae5585dc370bc6f42cc37990f5b6c27c3edf7d26ff3f9e",
+    "instrument_sha256": "ca99244f6de53c67d9d77f024796466f4ec058b47d69b32ecaaa101b8709a1d0",
+    "policy_sha256": "03100c0d1f45cbe10879c40f260781b5524ef30dfd9d8608b4e18f8956e33a8f",
+    "claims": [
+      {
+        "representation": "StatementModifierShell",
+        "stage": "flat_hir",
+        "class": "positive_gold",
+        "role": "independent_structural_expectation"
+      },
+      {
+        "representation": "PostfixCondition",
+        "stage": "body_hir",
+        "class": "positive_gold",
+        "role": "independent_structural_expectation"
+      }
+    ],
+    "execution": null
+  },
+  "cells": [
+    {
+      "id": "control.postfix_modifier.flat_hir.statement_modifier_shell",
+      "stage": "flat_hir",
+      "disposition": "NOT_PROVEN"
+    },
+    {
+      "id": "control.postfix_modifier.body_hir.postfix_condition",
+      "stage": "body_hir",
+      "disposition": "NOT_PROVEN"
+    }
+  ],
+  "proof_source": "crates/perl-parser-core/tests/hir_statement_modifier_proof.rs",
+  "manifest_schema": 2,
+  "manifest_row": "parser.hir.postfix_modifiers",
+  "claim_ceiling": "Flat structural shell and body HIR relationship only.",
+  "execution_counts": null,
+  "reason": "Missing retained same-subject execution"
+}
+```
 
 ## Concept reading basis
 

@@ -1,0 +1,39 @@
+schema = "compiler.structural_evidence.v1"
+package_id = "control.postfix_modifier.hir.v1"
+concept = "control.postfix_modifier"
+owner = "#13229"
+producer = "perl_parser_core::hir::lower_ast"
+# #13129 introduced the independent gold. #14727 contains the reviewed current assertions.
+independent_gold = "3bae6a7276a60576bb87a5342b1124b9cb0b440f"
+proof_sha256 = "8708d564ba2600fb2c272742fd0437e4abc38dd5a13b9d66f969e1b0743bbae3"
+fixture_sha256 = "31c9ad41940e9fef77e258a204bb9dad0792854a0057ccae4ba7fa72519a54a8"
+spellings = ["if", "unless", "while", "until", "for", "foreach"]
+controls = ["prefix_if", "prefix_unless", "prefix_while", "prefix_until", "prefix_for", "prefix_foreach", "missing_condition", "chained_modifiers"]
+body_model_version = 8
+model_sha256 = "3ad3d7dfe944e1281c9da3c371ff1430ba8fa9f40042ca486b37fc43bef58bd1"
+manifest_sha256 = "2ddbd16745d1f161efae389b635a95bc37f8fe0c7aebefd58c8b672388419a52"
+lock_sha256 = "8c1f6affa48b961f24ee9839304e423f3ac5898d2516a0b4c13b3bdf52373183"
+invocation_sha256 = "0fee291736275420f9ae5585dc370bc6f42cc37990f5b6c27c3edf7d26ff3f9e"
+instrument_sha256 = "ca99244f6de53c67d9d77f024796466f4ec058b47d69b32ecaaa101b8709a1d0"
+policy_sha256 = "03100c0d1f45cbe10879c40f260781b5524ef30dfd9d8608b4e18f8956e33a8f"
+
+[[claims]]
+representation = "StatementModifierShell"
+stage = "flat_hir"
+class = "positive_gold"
+role = "independent_structural_expectation"
+
+[[claims]]
+representation = "PostfixCondition"
+stage = "body_hir"
+class = "positive_gold"
+role = "independent_structural_expectation"
+
+# #6107 owns the execution observation. After verifying the upstream run, job,
+# artifact archive and target stdout, retain observation.toml, parser-integration.json
+# and postfix-libtest.txt in contracts/compiler/evidence/parser.hir.postfix_modifiers/
+# on the protected branch. The transcript contains only this target's libtest block.
+# [execution] must match that observation: subject, run_id, job_id, artifact_id,
+# archive_sha256, receipt_sha256, target_log_sha256, job_conclusion, instrument_conclusion.
+# A trusted checkout controller must fetch upstream origin/main before qualification.
+# No verified inner receipt or transcript is available for the present package.

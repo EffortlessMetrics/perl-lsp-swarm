@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use xtask::compiler_contracts::structural_evidence::{POSTFIX_CONCEPT, StructuralAdmission};
 use xtask::compiler_contracts::{ClaimStage, EvidenceRole, ProofPolicyIndex};
 
 const MATRIX_SCHEMA: &str = "perl_compiler_concept_proof.v1";
@@ -48,6 +49,10 @@ struct Cli {
 
     #[arg(long, requires = "explain_class")]
     role: Option<EvidenceRole>,
+
+    /// Print the typed package and both representation-scoped admission decisions as JSON.
+    #[arg(long, conflicts_with_all = ["check", "write_status", "explain_class"])]
+    package_json: bool,
 
     #[arg(long)]
     check: bool,
@@ -95,13 +100,6 @@ struct Requirement {
     composition_dimensions: Vec<String>,
     basis: Vec<String>,
     evidence: Vec<String>,
-    /// Receipt references per proof class, keyed by class id.
-    ///
-    /// The concept-level `evidence` list cannot say *which* receipt earned
-    /// which cell, so it can never admit a `satisfied` claim on its own: one
-    /// arbitrary string would otherwise unlock all 11 classes at once.
-    #[serde(default)]
-    evidence_by_class: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     positive_gold: Option<ProofStatus>,
     #[serde(default)]
@@ -146,34 +144,9 @@ struct ConceptLedgerIndex {
 struct ConceptIndexRow {
     concept_id: String,
     owner_issue: String,
+    flat_hir: String,
     body_hir: String,
-    pir_a: String,
-    compile_effects_world: String,
-    eir_profile: String,
 }
-
-impl ConceptIndexRow {
-    /// Stage state backing each stage-bound proof class, or `None` for classes
-    /// whose evidence is not produced by one compiler stage.
-    fn stage_for(&self, proof_class: &str) -> Option<(&'static str, &str)> {
-        match proof_class {
-            "hir_snapshot" => Some(("body_hir", self.body_hir.as_str())),
-            "pir_snapshot" => Some(("pir_a", self.pir_a.as_str())),
-            "effects_world_fixture" => {
-                Some(("compile_effects_world", self.compile_effects_world.as_str()))
-            }
-            "eir_differential" => Some(("eir_profile", self.eir_profile.as_str())),
-            _ => None,
-        }
-    }
-}
-
-/// Stage states that can back a `satisfied` claim for a stage-bound proof class.
-///
-/// `absent`, `boundary`, `opaque`, `bridge`, `skipped`, and `not_applicable` all
-/// describe a stage that does not represent the concept faithfully enough to
-/// produce evidence about it, so proof "passing" there proves nothing.
-const PROVING_STAGE_STATES: [&str; 2] = ["modeled", "executable"];
 
 /// The only proof class whose obligation may be postponed.
 ///
@@ -312,7 +285,6 @@ impl Requirement {
         defaults: ProofCellSet,
         controller_issue: &str,
         dimensions: &BTreeSet<&str>,
-        concept: &ConceptIndexRow,
     ) -> Result<()> {
         validate_concept_id(&self.concept_id)?;
         validate_issue("owner_issue", &self.owner_issue)?;
@@ -370,52 +342,14 @@ impl Requirement {
                 self.concept_id
             );
         }
-        for class_id in self.evidence_by_class.keys() {
-            if !ProofCellSet::class_ids().contains(&class_id.as_str()) {
-                bail!(
-                    "compiler concept {} binds evidence to unknown proof class {:?}",
-                    self.concept_id,
-                    class_id
-                );
-            }
-        }
-        for (class_id, receipts) in &self.evidence_by_class {
-            validate_unique_nonempty(
-                &format!("evidence_by_class[{class_id}]"),
-                &self.concept_id,
-                receipts,
-            )?;
-        }
-
         for (proof_class, status) in resolved.entries() {
             match status {
                 ProofStatus::Satisfied => {
-                    // Concept-level `evidence` is a reading list, not a proof
-                    // binding: it cannot name which receipt earned this cell.
-                    // Require a receipt bound to this exact class.
-                    let receipts = self.evidence_by_class.get(proof_class);
-                    if receipts.is_none_or(|receipts| receipts.is_empty()) {
-                        bail!(
-                            "compiler concept {} marks proof class {} satisfied without evidence bound to that class",
-                            self.concept_id,
-                            proof_class
-                        );
-                    }
-                    // A stage that does not model the concept cannot produce
-                    // evidence about it, so "passing" proof there proves
-                    // nothing about the claim.
-                    if let Some((stage_name, stage_state)) = concept.stage_for(proof_class)
-                        && !PROVING_STAGE_STATES.contains(&stage_state)
-                    {
-                        bail!(
-                            "compiler concept {} marks {} satisfied while its {} stage is {:?}; expected one of {:?}",
-                            self.concept_id,
-                            proof_class,
-                            stage_name,
-                            stage_state,
-                            PROVING_STAGE_STATES
-                        );
-                    }
+                    bail!(
+                        "{} {} cannot declare satisfied: structural claims derive from typed packages",
+                        self.concept_id,
+                        proof_class
+                    );
                 }
                 ProofStatus::Deferred if proof_class != DEFERRABLE_PROOF_CLASS => {
                     bail!(
@@ -516,7 +450,15 @@ impl ProofMatrix {
             let concept = concepts_by_id.get(requirement.concept_id.as_str()).ok_or_else(|| {
                 anyhow!("proof requirement references unknown concept {:?}", requirement.concept_id)
             })?;
-            requirement.validate(self.defaults, &self.controller_issue, &dimensions, concept)?;
+            requirement.validate(self.defaults, &self.controller_issue, &dimensions)?;
+            if requirement.concept_id == POSTFIX_CONCEPT {
+                if requirement.resolved(self.defaults).positive_gold != ProofStatus::RequiredMissing
+                {
+                    bail!(
+                        "postfix HIR structural proof cannot discharge or waive broader positive gold"
+                    );
+                }
+            }
             if requirement.owner_issue != concept.owner_issue {
                 bail!(
                     "proof requirement {} owner {} does not match concept ledger owner {}",
@@ -527,6 +469,9 @@ impl ProofMatrix {
             }
         }
 
+        if !requirement_ids.contains(POSTFIX_CONCEPT) {
+            bail!("structural package requires its exact postfix concept matrix row");
+        }
         let concept_ids = concepts_by_id.keys().copied().collect::<BTreeSet<_>>();
         if requirement_ids != concept_ids {
             let missing = concept_ids.difference(&requirement_ids).copied().collect::<Vec<_>>();
@@ -578,9 +523,6 @@ impl ProofMatrix {
             requirement.composition_dimensions.sort();
             requirement.basis.sort();
             requirement.evidence.sort();
-            for receipts in requirement.evidence_by_class.values_mut() {
-                receipts.sort();
-            }
         }
         normalized
     }
@@ -589,6 +531,7 @@ impl ProofMatrix {
         &self,
         concepts: &ConceptLedgerIndex,
         policy: &ProofPolicyIndex,
+        admission: &StructuralAdmission,
     ) -> Result<String> {
         self.validate(concepts, policy)?;
         let normalized = self.canonicalized();
@@ -717,31 +660,28 @@ impl ProofMatrix {
         }
         line(&mut output, "")?;
 
-        // A count of satisfied cells is not an audit trail: a reviewer seeing a
-        // nonzero count has to reopen the TOML to learn which receipt earned it.
-        // Render the bindings so this document stays a proof index.
-        line(&mut output, "## Evidence index")?;
+        line(&mut output, "## Structural evidence")?;
         line(&mut output, "")?;
-        line(&mut output, "| Concept | Proof class | Receipts |")?;
-        line(&mut output, "| --- | --- | --- |")?;
-        let mut bound_rows = 0usize;
-        for requirement in &normalized.requirements {
-            for (class_id, receipts) in &requirement.evidence_by_class {
-                bound_rows += 1;
-                line(
-                    &mut output,
-                    &format!(
-                        "| `{}` | `{}` | {} |",
-                        requirement.concept_id,
-                        class_id,
-                        code_list(receipts)
-                    ),
-                )?;
-            }
+        line(&mut output, "| Concept | Representation | Proof class | Package | Disposition |")?;
+        line(&mut output, "| --- | --- | --- | --- | --- |")?;
+        for (claim, cell) in admission.package.claims.iter().zip(&admission.cells) {
+            writeln!(
+                output,
+                "| `{POSTFIX_CONCEPT}` | `{}` | `{}` | `{}` | `{}` |",
+                claim.representation, claim.class, admission.package.package_id, cell.disposition
+            )?;
         }
-        if bound_rows == 0 {
-            line(&mut output, "| _none_ | | |")?;
-        }
+        line(&mut output, "")?;
+        line(
+            &mut output,
+            "The two HIR claims are limited to the structural expectations of #13229. The broader proof-class counts above retain their own obligations.",
+        )?;
+        line(&mut output, "")?;
+        line(&mut output, "Validated package inputs and execution counts:")?;
+        line(&mut output, "")?;
+        line(&mut output, "```json")?;
+        line(&mut output, &serde_json::to_string_pretty(admission)?)?;
+        line(&mut output, "```")?;
         line(&mut output, "")?;
         line(&mut output, "## Concept reading basis")?;
         line(&mut output, "")?;
@@ -789,7 +729,29 @@ fn run(cli: Cli) -> Result<()> {
         }
         return Ok(());
     }
-    let rendered = matrix.render_markdown(&concepts, &policy)?;
+    matrix.validate(&concepts, &policy)?;
+    let cwd = std::env::current_dir()?;
+    let root = cwd
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .context("locate repository for structural proof")?;
+    let concept = concepts
+        .concepts
+        .iter()
+        .find(|concept| concept.concept_id == POSTFIX_CONCEPT)
+        .context("missing postfix concept ledger row")?;
+    let admission = StructuralAdmission::load(
+        root,
+        &policy,
+        source.as_bytes(),
+        ledger.as_bytes(),
+        (&concept.flat_hir, &concept.body_hir),
+    )?;
+    if cli.package_json {
+        println!("{}", serde_json::to_string_pretty(&admission)?);
+        return Ok(());
+    }
+    let rendered = matrix.render_markdown(&concepts, &policy, &admission)?;
 
     if cli.write_status {
         write_status(&cli.status, &rendered)?;
@@ -902,7 +864,7 @@ mod tests {
         let policy = policy()?;
         matrix.validate(&concepts, &policy)?;
         assert!(!matrix.complete);
-        assert_eq!(matrix.render_markdown(&concepts, &policy)?, STATUS);
+        assert_eq!(matrix.render_markdown(&concepts, &policy, &admission(&policy)?)?, STATUS);
         Ok(())
     }
 
@@ -1035,6 +997,7 @@ mod tests {
             proof_policy: policy_path.clone(),
             status: status.clone(),
             check: false,
+            package_json: false,
             write_status: true,
             explain_class: None,
             stage: None,
@@ -1117,92 +1080,23 @@ claim_effect = "excluded_from_claims"
         Ok(())
     }
 
-    /// Concept whose `body_hir` stage is `modeled`, i.e. the one stage state
-    /// that can back a `satisfied` `hir_snapshot` claim.
-    fn modeled_hir_concept(concepts: &ConceptLedgerIndex) -> Option<String> {
-        concepts
-            .concepts
-            .iter()
-            .find(|concept| PROVING_STAGE_STATES.contains(&concept.body_hir.as_str()))
-            .map(|concept| concept.concept_id.clone())
-    }
-
-    fn requirement_mut<'a>(
-        matrix: &'a mut ProofMatrix,
-        concept_id: &str,
-    ) -> Result<&'a mut Requirement> {
-        matrix
-            .requirements
-            .iter_mut()
-            .find(|requirement| requirement.concept_id == concept_id)
-            .ok_or_else(|| anyhow!("committed matrix has no requirement for {concept_id}"))
+    fn admission(policy: &ProofPolicyIndex) -> Result<StructuralAdmission> {
+        StructuralAdmission::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join(".."),
+            policy,
+            POLICY.as_bytes(),
+            CONCEPTS.as_bytes(),
+            ("modeled", "modeled"),
+        )
     }
 
     #[test]
-    fn satisfied_requires_evidence_bound_to_that_class() -> Result<()> {
-        let concepts = concepts()?;
-        let concept_id =
-            modeled_hir_concept(&concepts).ok_or_else(|| anyhow!("ledger has no modeled stage"))?;
-
-        // A concept-level evidence list, however long, must not admit a cell:
-        // it cannot say which receipt earned which of the 11 classes.
-        let mut matrix = ProofMatrix::from_str(MATRIX)?;
-        let requirement = requirement_mut(&mut matrix, &concept_id)?;
-        requirement.hir_snapshot = Some(ProofStatus::Satisfied);
-        requirement.evidence = vec!["docs/project/status/hir_lowering.md".to_string()];
-        let error = matrix
-            .validate(&concepts, &policy()?)
-            .expect_err("satisfied without class-bound evidence must fail closed")
-            .to_string();
-        assert!(error.contains("bound to that class"), "unexpected error: {error}");
-
-        // Evidence bound to a *different* class must not admit it either.
-        let mut matrix = ProofMatrix::from_str(MATRIX)?;
-        let requirement = requirement_mut(&mut matrix, &concept_id)?;
-        requirement.hir_snapshot = Some(ProofStatus::Satisfied);
-        requirement
-            .evidence_by_class
-            .insert("pir_snapshot".to_string(), vec!["receipt://elsewhere".to_string()]);
-        let error = matrix
-            .validate(&concepts, &policy()?)
-            .expect_err("evidence bound to another class must fail closed")
-            .to_string();
-        assert!(error.contains("bound to that class"), "unexpected error: {error}");
-
-        // Correctly bound evidence on a modeled stage validates.
-        let mut matrix = ProofMatrix::from_str(MATRIX)?;
-        let requirement = requirement_mut(&mut matrix, &concept_id)?;
-        requirement.hir_snapshot = Some(ProofStatus::Satisfied);
-        requirement
-            .evidence_by_class
-            .insert("hir_snapshot".to_string(), vec!["receipt://hir-snapshot".to_string()]);
-        matrix.validate(&concepts, &policy()?)?;
-        Ok(())
-    }
-
-    #[test]
-    fn satisfied_stage_proof_requires_a_modeled_stage() -> Result<()> {
-        let concepts = concepts()?;
-        // Every ledger concept has `eir_profile` absent or boundary, so no EIR
-        // execution proof can be claimed however good the receipt looks.
-        let mut matrix = ProofMatrix::from_str(MATRIX)?;
-        let first_id = matrix
-            .requirements
-            .first()
-            .ok_or_else(|| anyhow!("committed matrix unexpectedly empty"))?
-            .concept_id
-            .clone();
-        let requirement = requirement_mut(&mut matrix, &first_id)?;
-        requirement.eir_differential = Some(ProofStatus::Satisfied);
-        requirement
-            .evidence_by_class
-            .insert("eir_differential".to_string(), vec!["receipt://eir-run".to_string()]);
-        let error = matrix
-            .validate(&concepts, &policy()?)
-            .expect_err("EIR proof on an unmodeled stage must fail closed")
-            .to_string();
-        assert!(error.contains("eir_profile"), "unexpected error: {error}");
-        Ok(())
+    fn path_only_matrix_is_not_typed_proof() {
+        let predecessor = MATRIX.replace("concept_id = \"control.postfix_modifier\"", concat!(
+            "concept_id = \"control.postfix_modifier\"\npositive_gold = \"satisfied\"\n",
+            "evidence_by_class = { positive_gold = [\"crates/perl-parser-core/tests/hir_statement_modifier_proof.rs\"] }"
+        ));
+        assert!(ProofMatrix::from_str(&predecessor).is_err());
     }
 
     #[test]
@@ -1251,49 +1145,9 @@ claim_effect = "excluded_from_claims"
             .validate(&concepts()?, &policy()?)
             .expect_err("complete matrix without satisfied mandatory proof must fail closed")
             .to_string();
-        assert!(error.contains("mandatory proof class"), "unexpected error: {error}");
-        Ok(())
-    }
-
-    #[test]
-    fn evidence_bound_to_unknown_proof_class_fails_closed() -> Result<()> {
-        let mut matrix = ProofMatrix::from_str(MATRIX)?;
-        let first = matrix
-            .requirements
-            .first_mut()
-            .ok_or_else(|| anyhow!("committed matrix unexpectedly empty"))?;
-        first
-            .evidence_by_class
-            .insert("not_a_proof_class".to_string(), vec!["receipt://x".to_string()]);
-        let error = matrix
-            .validate(&concepts()?, &policy()?)
-            .expect_err("unknown proof class in evidence binding must fail closed")
-            .to_string();
-        assert!(error.contains("unknown proof class"), "unexpected error: {error}");
-        Ok(())
-    }
-
-    #[test]
-    fn status_renders_the_evidence_index() -> Result<()> {
-        let concepts = concepts()?;
-        let policy = policy()?;
-        let concept_id =
-            modeled_hir_concept(&concepts).ok_or_else(|| anyhow!("ledger has no modeled stage"))?;
-        let mut matrix = ProofMatrix::from_str(MATRIX)?;
-        let requirement = requirement_mut(&mut matrix, &concept_id)?;
-        requirement.hir_snapshot = Some(ProofStatus::Satisfied);
-        requirement
-            .evidence_by_class
-            .insert("hir_snapshot".to_string(), vec!["receipt://hir-snapshot".to_string()]);
-        let rendered = matrix.render_markdown(&concepts, &policy)?;
-        assert!(rendered.contains("## Evidence index"), "evidence index section missing");
         assert!(
-            rendered.contains("receipt://hir-snapshot"),
-            "satisfied cell is countable but not traceable to its receipt"
-        );
-        assert!(
-            rendered.contains(&format!("| `{concept_id}` | `hir_snapshot` |")),
-            "evidence index does not bind the receipt to its concept and class"
+            error.contains("mandatory proof class") || error.contains("cannot discharge or waive"),
+            "unexpected error: {error}"
         );
         Ok(())
     }
@@ -1303,10 +1157,10 @@ claim_effect = "excluded_from_claims"
         let matrix = ProofMatrix::from_str(MATRIX)?;
         let concepts = concepts()?;
         let policy = policy()?;
-        let expected = matrix.render_markdown(&concepts, &policy)?;
+        let expected = matrix.render_markdown(&concepts, &policy, &admission(&policy)?)?;
         let mut reversed = matrix.clone();
         reversed.requirements.reverse();
-        assert_eq!(reversed.render_markdown(&concepts, &policy)?, expected);
+        assert_eq!(reversed.render_markdown(&concepts, &policy, &admission(&policy)?)?, expected);
         Ok(())
     }
 }
