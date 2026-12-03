@@ -81,6 +81,7 @@ fn only_a_lexically_active_marker_ends_the_prefix() -> TestResult {
         "my $x = <<'__END__';\nbody\n__END__\n",
         "=pod\n__END__\n=cut\n",
         "# __END__\n",
+        "my $number = 4 / 2;\n",
     ] {
         let source = format!("{prefix}__DATA__\npayload");
         assert_eq!(derive_parser_input(&source)?.executable(), prefix);
@@ -123,6 +124,8 @@ fn executable_bytes_remain_borrowed_from_the_supplied_subject() -> TestResult {
 #[test]
 fn missing_parser_context_cannot_promote_an_embedded_marker() {
     for source in [
+        "if (1) { }\n/a\n__END__\nb/;\nprint \"AFTER\";\n__DATA__\ntail",
+        "my $x = q Xa\n__END__\nbX;\nprint \"AFTER\";\n__DATA__\ntail",
         "CORE::format STDOUT =\n__END__\n.\nprint \"AFTER\";\n__DATA__\ntail",
         "print defined(fileno(DATA)) ? \"ACTIVE\" : \"NONE\";\n=custom\n__DATA__\nend",
         "sub f { }\nf /a\n__END__\nb/;\nprint \"AFTER\";\n__DATA__\ntail",

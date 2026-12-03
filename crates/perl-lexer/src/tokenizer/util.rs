@@ -82,7 +82,17 @@ fn observe_marker(
 #[derive(Default)]
 struct StrictMarkerState {
     open_heredocs: usize,
-    previous_bareword: bool,
+    delimiter_context: DelimiterContext,
+}
+
+/// The standalone lexer lacks the parser's statement and call context.
+/// Admit ambiguous slash/shift spellings only at these explicit anchors.
+#[derive(Default, PartialEq, Eq)]
+enum DelimiterContext {
+    #[default]
+    StartOfTerm,
+    AfterNumber,
+    Unresolved,
 }
 
 impl StrictMarkerState {
@@ -96,12 +106,24 @@ impl StrictMarkerState {
         };
         use crate::TokenType::*;
 
-        // The standalone lexer has no operation-bound symbol table. After a
-        // bareword, these tokens could instead start a regex or heredoc.
-        if self.previous_bareword && (token.text.starts_with('/') || token.text.starts_with("<<")) {
-            return Err(UnsupportedContext);
+        if token.text.starts_with('/') || token.text.starts_with("<<") {
+            let supported = match &token.token_type {
+                RegexMatch | HeredocStart => {
+                    self.delimiter_context == DelimiterContext::StartOfTerm
+                }
+                Division | Operator(_) => self.delimiter_context == DelimiterContext::AfterNumber,
+                _ => true,
+            };
+            if !supported {
+                return Err(UnsupportedContext);
+            }
         }
-        self.previous_bareword = false;
+        self.delimiter_context = match &token.token_type {
+            Number(_) => DelimiterContext::AfterNumber,
+            LeftParen | LeftBracket | Semicolon | Comma | FatComma => DelimiterContext::StartOfTerm,
+            Operator(op) if matches!(&**op, "=" | "=~" | "!~") => DelimiterContext::StartOfTerm,
+            _ => DelimiterContext::Unresolved,
+        };
         match &token.token_type {
             Error(_) | UnknownRest => return Err(AmbiguousLexicalState),
             // Once the native lexer has entered data mode for an indented
@@ -121,10 +143,13 @@ impl StrictMarkerState {
             Identifier(name) | Keyword(name) => {
                 // The parser drives format-body mode. Qualified CORE words
                 // can also hide a quote operator inside an identifier token.
-                if &**name == "format" || name.starts_with("CORE::") || name.starts_with("CORE'") {
+                if matches!(&**name, "format" | "s" | "tr" | "y")
+                    || crate::is_quote_op_word_prefix(name.as_bytes())
+                    || name.starts_with("CORE::")
+                    || name.starts_with("CORE'")
+                {
                     return Err(UnsupportedContext);
                 }
-                self.previous_bareword = name.starts_with(crate::is_perl_identifier_start);
             }
             Operator(op)
                 if &**op == "="
