@@ -172,6 +172,17 @@ jobs:
         id: route
         if: steps.freshness.outputs.target == ''
         env:
+          TRANSITION_REF: >-
+            ${{ github.event_name == 'pull_request' && github.repository_id == '1244101844' &&
+            github.event.pull_request.head.repo.id == 1244101844 &&
+            (startsWith(github.head_ref, 'codex/19326-native-queue-hosting-') ||
+             startsWith(github.head_ref, 'codex/19326-native-queue-rollback-')) }}
+          FRESH_TRANSITION: >-
+            ${{ github.event.action == 'opened' && github.event.pull_request.draft == false &&
+            github.event.pull_request.base.repo.id == 1244101844 && github.base_ref == 'main' &&
+            ((github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+              github.head_ref == format('codex/19326-native-queue-hosting-{0}', github.event.pull_request.head.sha)) ||
+             github.head_ref == format('codex/19326-native-queue-rollback-{0}', github.event.pull_request.head.sha)) }}
           GH_TOKEN: ${{ secrets.EM_RUNNER_READ_TOKEN }}
           ORG: EffortlessMetrics
           IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
@@ -201,6 +212,16 @@ jobs:
           }
 
           # Fork PRs cannot access self-hosted runners -- GitHub blocks secrets.
+          # Placement only. The original hosted lane retains its complete proof.
+          if [ "$TRANSITION_REF" = "true" ]; then
+            if [ "$FRESH_TRANSITION" != "true" ]; then
+              echo "::error::Stale transition head, base or opening"
+              exit 1
+            fi
+            emit "github" "native_transition_hosted" "true"
+            exit 0
+          fi
+
           if [ "$IS_FORK_PR" = "true" ]; then
             emit "github" "fork_pr" "true"
             exit 0

@@ -479,6 +479,15 @@ def read_workflow_catalog(root: Path) -> dict[str, Workflow]:
     return catalog
 
 
+def required_job_name(workflow: Workflow, job: Job) -> str | None:
+    # Both the check name and its execution guard are covered by this pin.
+    if (workflow.path == ".github/workflows/transition-pr-title.yml" and
+            workflow.sha256 == "463c90809a2994a304b3d963d7ef4c3443afa1b3bd2b56103b0143f9cddecb5f" and
+            job.job_id == "transition-title"):
+        return "validate-title"
+    return job.name if job.name_static else None
+
+
 def build_producer_index(
     workflows: dict[str, Workflow],
 ) -> dict[str, dict[str, list[tuple[str, str]]]]:
@@ -486,9 +495,10 @@ def build_producer_index(
     index: dict[str, dict[str, list[tuple[str, str]]]] = {}
     for workflow in workflows.values():
         for job in workflow.jobs.values():
-            if job.name_static and job.name:
+            name = required_job_name(workflow, job)
+            if name:
                 for event in workflow.events:
-                    producers_for_event = index.setdefault(job.name, {}).setdefault(event, [])
+                    producers_for_event = index.setdefault(name, {}).setdefault(event, [])
                     producers_for_event.append((workflow.path, job.job_id))
     for producers_by_event in index.values():
         for producers in producers_by_event.values():
@@ -675,9 +685,10 @@ def validate_context(
         findings.append(Finding("workflow_job_missing", name, f"{workflow}:{job_id}"))
         return findings, True
 
-    if not job.name_static or job.name is None:
+    emitted = required_job_name(workflow_data, job)
+    if emitted is None:
         findings.append(Finding("job_name_not_static", name, f"{workflow}:{job_id} must emit a static direct name"))
-    elif job.name != name:
+    elif emitted != name:
         findings.append(Finding("context_name_mismatch", name, f"workflow emits {job.name!r}"))
 
     actual_producers = producers.get(name, {})

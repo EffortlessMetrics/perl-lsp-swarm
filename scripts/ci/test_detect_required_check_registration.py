@@ -66,6 +66,7 @@ REQUIRED = (
     "Gate Enforcement Contract",
 )
 CONDITIONAL_REQUIRED_JOBS = {
+    ("validate-title", "transition-title"),
     ("Compile All Targets (bit-rot guard)", "check-all-targets"),
     ("Conflict marker check", "conflict-markers"),
 }
@@ -435,7 +436,7 @@ class LiveWorkflowStructureTests(unittest.TestCase):
         for row in self.required_rows:
             workflow = self.workflows.get(row["workflow"])
             job = None if workflow is None else workflow.jobs.get(row["job"])
-            if job is None or job.name != row["name"] or not job.name_static:
+            if job is None or contract.required_job_name(workflow, job) != row["name"]:
                 missing.append(row["name"])
         self.assertEqual([], missing)
 
@@ -449,7 +450,7 @@ class LiveWorkflowStructureTests(unittest.TestCase):
                 mismatched.append((row["name"], job.condition_class))
         self.assertEqual([], mismatched)
 
-    def test_conditional_required_jobs_are_the_known_draft_or_superseded_pair(self) -> None:
+    def test_conditional_required_jobs_match_the_registered_conditions(self) -> None:
         observed = {
             (row["name"], row["job"])
             for row in self.required_rows
@@ -457,7 +458,7 @@ class LiveWorkflowStructureTests(unittest.TestCase):
         }
         self.assertEqual(CONDITIONAL_REQUIRED_JOBS, observed)
         for name, job_id in sorted(observed):
-            row = next(item for item in self.required_rows if item["name"] == name)
+            row = next(item for item in self.required_rows if item["name"] == name and item["job"] == job_id)
             job = self.workflows[row["workflow"]].jobs[job_id]
             self.assertEqual("conditional", job.condition_class, name)
 
