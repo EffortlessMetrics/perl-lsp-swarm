@@ -4121,6 +4121,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Require the selected Trivy and dependency dispositions
+        id: security_reports
         shell: bash
         env:
           SELECTOR: ${{ toJSON(needs.public-api-pr) }}
@@ -4270,7 +4271,7 @@ jobs:
         if: always()
         shell: bash
         env:
-          COMPILE: ${{ steps.compile.outcome == 'success' && steps.sublime.outcome == 'success' && 'success' || 'failure' }}
+          COMPILE: ${{ steps.security_reports.outcome == 'success' && steps.compile.outcome == 'success' && steps.sublime.outcome == 'success' && 'success' || 'failure' }}
           DAP: ${{ steps.final.outcome }}
           AUTHORITY: ${{ steps.authority.outcome }}
           SOURCE: ${{ steps.source.outcome }}

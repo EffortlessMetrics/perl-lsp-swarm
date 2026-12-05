@@ -104,6 +104,8 @@ class SecurityDeltaGroup(unittest.TestCase):
             self.assertIn(name, job["needs"])
         steps = job["steps"]
         step = next(s for s in steps if s["name"] == "Require the selected Trivy and dependency dispositions")
+        terminal = next(s for s in steps if s.get("id") == "joined")
+        self.assertIn("steps.security_reports.outcome == 'success'", terminal["env"]["COMPILE"])
         self.assertLess(steps.index(step), next(i for i, item in enumerate(steps) if item.get("id") == "compile"))
         subject = ":".join(("a" * 40, "b" * 40, "31", "1"))
         def replay(t, d, a, b, source=subject):
