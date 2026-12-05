@@ -1,0 +1,359 @@
+name: Native PR contracts
+on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Base, group, run and attempt that completed the selected contracts
+        value: ${{ jobs.result.outputs.subject }}
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  select:
+    if: github.event_name == 'merge_group' && github.event.action == 'checks_requested' && github.event.merge_group.base_ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      pr_portfolio: ${{ steps.scope.outputs.selected }}
+      pr_portfolio_subject: ${{ steps.scope.outputs.subject }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select contracts on the base and group
+        id: scope
+        run: python3 -B -m scripts.ci.group_pr_portfolio select
+      - name: Run selected local contracts
+        run: python3 -B -m scripts.ci.group_pr_portfolio local
+
+  pr-portfolio-agent-flow-control-plane:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'agent-flow-control-plane')
+    uses: ./.github/workflows/agent-flow-control-plane.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-authority-transfer-graph:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'authority-transfer-graph')
+    uses: ./.github/workflows/authority-transfer-graph.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-ci-gate-self-tests:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'ci-gate-self-tests')
+    uses: ./.github/workflows/ci-gate-self-tests.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-critic-rule-proof:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'critic-rule-proof')
+    uses: ./.github/workflows/critic-rule-proof.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-dap-protocol-authority:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'dap-protocol-authority')
+    uses: ./.github/workflows/dap-protocol-authority.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-dist-shadow:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'dist-shadow')
+    uses: ./.github/workflows/dist-shadow.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-docs-pr-build:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'docs-pr-build')
+    uses: ./.github/workflows/docs-pr-build.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-droid-security-boundary:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'droid-security-boundary')
+    uses: ./.github/workflows/droid-security-boundary.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-generated-status-contract:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'generated-status-contract')
+    uses: ./.github/workflows/generated-status-contract.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-installer-bootstrap-contract:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'installer-bootstrap-contract')
+    uses: ./.github/workflows/installer-bootstrap-contract.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-installer-checksum-contract:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'installer-checksum-contract')
+    uses: ./.github/workflows/installer-checksum-contract.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-installer-powershell-checksum-contract:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'installer-powershell-checksum-contract')
+    uses: ./.github/workflows/installer-powershell-checksum-contract.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-installer-termux-contract:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'installer-termux-contract')
+    uses: ./.github/workflows/installer-termux-contract.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-issue-controller-train-contract:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'issue-controller-train-contract')
+    uses: ./.github/workflows/issue-controller-train-contract.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-lsp-318-claim-guard:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'lsp-318-claim-guard')
+    uses: ./.github/workflows/lsp-318-claim-guard.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-minimax-agent-compile-check:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'minimax-agent-compile-check')
+    uses: ./.github/workflows/minimax-agent-compile-check.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-policy-validators:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'policy-validators')
+    uses: ./.github/workflows/policy-validators.yml
+    permissions:
+      contents: read
+      actions: read
+
+  pr-portfolio-portable-contract-tools:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'portable-contract-tools')
+    uses: ./.github/workflows/portable-contract-tools.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-release-settings-closeout:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'release-settings-closeout')
+    uses: ./.github/workflows/release-settings-closeout.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-rolling-installed-public-beta-observation:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'rolling-installed-public-beta-observation')
+    uses: ./.github/workflows/rolling-installed-public-beta-observation.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-security-reconciliation:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'security-reconciliation')
+    uses: ./.github/workflows/security-reconciliation.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-standalone-contract-tests:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'standalone-contract-tests')
+    uses: ./.github/workflows/standalone-contract-tests.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-validate-ci-lane-history:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'validate-ci-lane-history')
+    uses: ./.github/workflows/validate-ci-lane-history.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-workflow-contracts-advisory:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'workflow-contracts-advisory')
+    uses: ./.github/workflows/workflow-contracts-advisory.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-workflow-policy:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'workflow-policy')
+    uses: ./.github/workflows/workflow-policy.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-corpus-windows-reparse-proof:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'corpus-windows-reparse-proof')
+    uses: ./.github/workflows/corpus-windows-reparse-proof.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-dap-editor-transport:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'dap-editor-transport')
+    uses: ./.github/workflows/dap-editor-transport.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-dap-scorecard:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'dap-scorecard')
+    uses: ./.github/workflows/dap-scorecard.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-emacs-train-context-contract:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'emacs-train-context-contract')
+    uses: ./.github/workflows/emacs-train-context-contract.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-emacs-train-packet-contract:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'emacs-train-packet-contract')
+    uses: ./.github/workflows/emacs-train-packet-contract.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-publish-dry-run:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'publish-dry-run')
+    uses: ./.github/workflows/publish-dry-run.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-release-history:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'release-history')
+    uses: ./.github/workflows/release-history.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-sublime-package-contract:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'sublime-package-contract')
+    uses: ./.github/workflows/sublime-package-contract.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-ux-regression-gate:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'ux-regression-gate')
+    uses: ./.github/workflows/ux-regression-gate.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-vim-hermetic-host:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'vim-hermetic-host')
+    uses: ./.github/workflows/vim-hermetic-host.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-vscode-installed-first-hour-windows:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'vscode-installed-first-hour-windows')
+    uses: ./.github/workflows/vscode-installed-first-hour-windows.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-vscode-prebuilt-payload-adapter:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'vscode-prebuilt-payload-adapter')
+    uses: ./.github/workflows/vscode-prebuilt-payload-adapter.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-zed-integration-candidate:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'zed-integration-candidate')
+    uses: ./.github/workflows/zed-integration-candidate.yml
+    permissions:
+      contents: read
+
+  result:
+    if: always() && github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    needs:
+      - select
+      - pr-portfolio-corpus-windows-reparse-proof
+      - pr-portfolio-dap-editor-transport
+      - pr-portfolio-dap-scorecard
+      - pr-portfolio-emacs-train-context-contract
+      - pr-portfolio-emacs-train-packet-contract
+      - pr-portfolio-publish-dry-run
+      - pr-portfolio-release-history
+      - pr-portfolio-sublime-package-contract
+      - pr-portfolio-ux-regression-gate
+      - pr-portfolio-vim-hermetic-host
+      - pr-portfolio-vscode-installed-first-hour-windows
+      - pr-portfolio-vscode-prebuilt-payload-adapter
+      - pr-portfolio-zed-integration-candidate
+      - pr-portfolio-agent-flow-control-plane
+      - pr-portfolio-authority-transfer-graph
+      - pr-portfolio-ci-gate-self-tests
+      - pr-portfolio-critic-rule-proof
+      - pr-portfolio-dap-protocol-authority
+      - pr-portfolio-dist-shadow
+      - pr-portfolio-docs-pr-build
+      - pr-portfolio-droid-security-boundary
+      - pr-portfolio-generated-status-contract
+      - pr-portfolio-installer-bootstrap-contract
+      - pr-portfolio-installer-checksum-contract
+      - pr-portfolio-installer-powershell-checksum-contract
+      - pr-portfolio-installer-termux-contract
+      - pr-portfolio-issue-controller-train-contract
+      - pr-portfolio-lsp-318-claim-guard
+      - pr-portfolio-minimax-agent-compile-check
+      - pr-portfolio-policy-validators
+      - pr-portfolio-portable-contract-tools
+      - pr-portfolio-release-settings-closeout
+      - pr-portfolio-rolling-installed-public-beta-observation
+      - pr-portfolio-security-reconciliation
+      - pr-portfolio-standalone-contract-tests
+      - pr-portfolio-validate-ci-lane-history
+      - pr-portfolio-workflow-contracts-advisory
+      - pr-portfolio-workflow-policy
+    outputs:
+      subject: ${{ steps.join.outputs.subject }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/ci/group_pr_portfolio.py
+      - name: Require every selected contract on this attempt
+        id: join
+        env:
+          PORTFOLIO_NEEDS: ${{ toJSON(needs) }}
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -eu
+          python3 -IB scripts/ci/group_pr_portfolio.py verify
+          printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"

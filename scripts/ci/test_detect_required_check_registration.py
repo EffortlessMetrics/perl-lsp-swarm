@@ -66,8 +66,7 @@ REQUIRED = (
     "Gate Enforcement Contract",
 )
 CONDITIONAL_REQUIRED_JOBS = {
-    ("Compile All Targets (bit-rot guard)", "check-all-targets"),
-    ("Conflict marker check", "conflict-markers"),
+    ("validate-title", "validate-title"),
 }
 
 
@@ -430,12 +429,12 @@ class LiveWorkflowStructureTests(unittest.TestCase):
         ]
         cls.workflows = _live_workflows()
 
-    def test_every_required_name_has_a_static_job_with_the_same_name(self) -> None:
+    def test_every_required_name_has_a_verified_job_name_on_each_declared_event(self) -> None:
         missing = []
         for row in self.required_rows:
             workflow = self.workflows.get(row["workflow"])
             job = None if workflow is None else workflow.jobs.get(row["job"])
-            if job is None or job.name != row["name"] or not job.name_static:
+            if job is None or any(contract.emitted_name(workflow, job, e) != row["name"] for e in row["events"]):
                 missing.append(row["name"])
         self.assertEqual([], missing)
 
@@ -449,7 +448,7 @@ class LiveWorkflowStructureTests(unittest.TestCase):
                 mismatched.append((row["name"], job.condition_class))
         self.assertEqual([], mismatched)
 
-    def test_conditional_required_jobs_are_the_known_draft_or_superseded_pair(self) -> None:
+    def test_conditional_required_jobs_are_registered(self) -> None:
         observed = {
             (row["name"], row["job"])
             for row in self.required_rows

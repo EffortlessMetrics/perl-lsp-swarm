@@ -3,14 +3,8 @@
 # Badges are repo-scoped public state. This workflow produces diff-scoped PR
 # evidence under target/ripr/ and mutation-routing receipts under target/xtask/.
 #
-# Runner routing (em-ci capability contract, #15889): the workflow targets the
-# `rust-standard` capability pool for non-fork, non-bot PRs and falls back to
-# GitHub-hosted when no current capacity satisfies that pool. Large diffs
-# (27-PR merge trains, 487-file syncs) have historically OOM'd on the
-# GitHub-hosted ubuntu-24.04 runner (~7 GB; evidence: runs 27069450554,
-# 27053186621 (x2), killed at 2 m 21 s with exit 143 (SIGTERM / OOM eviction)),
-# so the honest capacity surfacing matters: "no rust-standard capacity online"
-# is reported as a capacity fact, never as a physical host's power state.
+# Native groups run the complete product analysis on GitHub-hosted runners.
+# Manual runs retain the capability router. The daily cache seed is independent.
 #
 # The required-check name "ripr+ New Gap Gate" is owned by the result
 # aggregator job at the bottom of this file, matching the branch-protection
@@ -25,12 +19,9 @@
 name: ripr
 
 on:
-  pull_request:
-    branches: [master, main]
-    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
-  push:
-    branches: [master, main]
+    types: [checks_requested]
+    branches: [main]
   # #12563: seed the ripr rust caches from a main-ref run so hosted PR runs
   # restore warm artifacts instead of cold-building into the runner-eviction
   # window. Pull_request runs stay restore-only (docs/ci/cache-policy.md):
@@ -55,11 +46,8 @@ on:
         type: string
 
 concurrency:
-  group: ripr-${{ github.event.pull_request.number || github.ref }}
-  # RIPR is evidence production, not a disposable fast-feedback check. A
-  # newer PR head must queue behind an active analysis instead of terminating
-  # it and turning an infrastructure cancellation into a false red required
-  # check. The latest completed head remains authoritative for its own SHA.
+  # A manual run on a queue ref must not displace a pending native proof.
+  group: ripr-${{ github.event_name == 'merge_group' && format('native-{0}', github.sha) || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -87,9 +75,9 @@ jobs:
       # snapshot superseded, and `Decide target runner` does not run when it
       # did. Exactly one of the two speaks, and an unset output is empty, so
       # `||` selects the one that did.
-      target: ${{ steps.freshness.outputs.target || steps.route.outputs.target }}
-      reason: ${{ steps.freshness.outputs.reason || steps.route.outputs.reason }}
-      fallback_allowed: ${{ steps.freshness.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
+      target: ${{ steps.freshness.outputs.target || steps.native_group.outputs.target || steps.route.outputs.target }}
+      reason: ${{ steps.freshness.outputs.reason || steps.native_group.outputs.reason || steps.route.outputs.reason }}
+      fallback_allowed: ${{ steps.freshness.outputs.fallback_allowed || steps.native_group.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
     steps:
       # #16141: a run whose snapshot of the pull request head is no longer the
       # live head cannot produce a verdict anyone will merge. A check run
@@ -168,9 +156,21 @@ jobs:
           note "superseded" "$live_head"
           echo "::notice::ripr head superseded: this run analyzes ${SNAPSHOT_HEAD_SHA}, the pull request head is now ${live_head}. No lane will start; the run for the current head owns that head's verdict."
 
+      - name: Select the GitHub-hosted native group worker
+        id: native_group
+        if: github.event_name == 'merge_group'
+        shell: bash
+        run: |
+          {
+            echo 'target=github'
+            echo 'reason=native_group_github_hosted'
+            echo 'error=false'
+            echo 'fallback_allowed=true'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Decide target runner
         id: route
-        if: steps.freshness.outputs.target == ''
+        if: github.event_name == 'workflow_dispatch' && steps.freshness.outputs.target == ''
         env:
           GH_TOKEN: ${{ secrets.EM_RUNNER_READ_TOKEN }}
           ORG: EffortlessMetrics
@@ -306,7 +306,7 @@ jobs:
     name: ripr+ on Self-Hosted (rust-standard)
     needs: route-ripr
     if: >-
-      needs.route-ripr.result == 'success' &&
+      github.event_name != 'merge_group' && needs.route-ripr.result == 'success' &&
       needs.route-ripr.outputs.target == 'selfhosted'
     runs-on:
       labels: [self-hosted, linux, x64, em-ci, rust-standard, trusted-pr]
@@ -666,15 +666,22 @@ jobs:
       RIPR_EVALUATED_SHA: ${{ github.sha }}
       PR_HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
       PR_LABELS: ${{ github.event_name == 'pull_request' && join(github.event.pull_request.labels.*.name, ',') || '' }}
+    outputs:
+      group_receipt: ${{ steps.native_receipt.outputs.receipt }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Require immutable RIPR subject
         shell: bash
         run: bash scripts/ci/require-ripr-subject.sh
+
+      - name: Verify native RIPR checkout
+        if: github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/routed_group_proof.py check ripr
 
       - name: Prepare RIPR freshness handoff
         shell: bash
@@ -879,6 +886,7 @@ jobs:
       # the produce branch simply overwrites whatever a prefix hit restored.
       - name: Restore memoized ripr-plus receipt
         id: ripr-plus-receipt-cache
+        if: github.event_name != 'merge_group'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: target/receipts/quality/ripr-plus.json
@@ -1011,6 +1019,7 @@ jobs:
         run: cargo xtask ripr-review-comments --base "$RIPR_BASE_SHA" --head "$RIPR_EVALUATED_SHA" --pr-head "$PR_HEAD_SHA" --check
 
       - name: Enforce new RIPR gap quality gate
+        id: native_product
         if: always()
         run: |
           marker="$RIPR_FRESHNESS_HANDOFF/clear-succeeded"
@@ -1082,6 +1091,7 @@ jobs:
           fi
 
       - name: Upload ripr PR evidence
+        id: native_artifact
         if: always() && steps.ripr-freshness-result.outputs.ready == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
         with:
@@ -1109,6 +1119,16 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+      - name: Bind completed product proof to the native group attempt
+        id: native_receipt
+        if: success() && github.event_name == 'merge_group'
+        env:
+          PRODUCT_RESULT: ${{ steps.native_product.outcome }}
+          FRESH: ${{ steps.ripr-freshness-result.outputs.ready }}
+          UPLOAD_RESULT: ${{ steps.native_artifact.outcome }}
+          ARTIFACT_ID: ${{ steps.native_artifact.outputs.artifact-id }}
+        run: python3 -IB scripts/ci/routed_group_proof.py record ripr
+
       # #16431: publish the freshly produced receipt under its exact head key
       # so a re-run of the same head restores it (~44m -> ~33s warm). The
       # freshness marker exists only when this run produced the receipt
@@ -1119,11 +1139,12 @@ jobs:
       # memoization" records the reviewed compensating controls for this
       # candidate-reachable writer.
       - name: Save memoized ripr-plus receipt
-        if: success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''
+        if: github.event_name != 'merge_group' && success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: target/receipts/quality/ripr-plus.json
           key: ripr-plus-receipt-v1-${{ env.RIPR_VERSION }}-${{ github.sha }}-${{ hashFiles('policy/ripr-suppressions.toml') }}
+
 
   # -------------------------------------------------------------------------
   # 2d. ripr disk-full failover -- runs ripr on GitHub-hosted when the primary
@@ -1140,7 +1161,7 @@ jobs:
     # explicitly recorded preflight_ok=false (written to GITHUB_OUTPUT before exit 1).
     # This prevents a real ripr quality-gate failure from masking under a GitHub-hosted run.
     if: >-
-      always() &&
+      github.event_name != 'merge_group' && always() &&
       needs.route-ripr.result == 'success' &&
       needs.route-ripr.outputs.target == 'selfhosted' &&
       needs.ripr-selfhosted.result == 'failure' &&
@@ -1577,7 +1598,7 @@ jobs:
   # 4. Result aggregator -- owns the "ripr+ New Gap Gate" required-check name.
   # -------------------------------------------------------------------------
   ripr:
-    name: ripr+ New Gap Gate
+    name: ${{ github.event_name == 'merge_group' && 'ripr+ New Gap Gate' || 'ripr+ maintenance result' }}
     needs:
       - route-ripr
       - ripr-selfhosted
@@ -1605,6 +1626,8 @@ jobs:
       # overwrite the verdict of the run that analyzed it.
       checks: read
       pull-requests: read
+    outputs:
+      subject: ${{ steps.native_result.outputs.subject }}
     steps:
       - name: Establish gate deadline
         if: always()
@@ -1646,6 +1669,7 @@ jobs:
           persist-credentials: false
 
       - name: Evaluate routed result
+        id: native_decision
         shell: bash
         env:
           CHECK_NAME: ripr+ New Gap Gate
@@ -2312,3 +2336,11 @@ jobs:
           path: ripr-lane-log-tail.txt
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Require complete current GitHub-hosted group proof
+        id: native_result
+        if: always() && github.event_name == 'merge_group'
+        env:
+          NATIVE_NEEDS: ${{ toJSON(needs) }}
+          TERMINAL_RESULT: ${{ steps.native_decision.outcome }}
+        run: python3 -IB scripts/ci/routed_group_proof.py verify ripr

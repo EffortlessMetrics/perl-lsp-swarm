@@ -11,8 +11,41 @@ name: CI Gate Self-Tests
 # Issue: #3322
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Exact group and attempt completed by every self-test
+        value: >-
+          ${{ github.event_name == 'merge_group'
+          && jobs.publish-dry-run-self-test.outputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && jobs.install-target-selection-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.installer-zero-args-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.installer-path-contract-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.installer-source-version-binding-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.windows-fresh-path-oracle-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.distribution-manifest-consistency-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.rebuild-11983-reject-identity-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.check-pr-review-convergence-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.review-lease-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.review-threads-inline-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.worktree-manager-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.worktree-hook-provisioning-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.hookspath-isolation-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.agent-preflight-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.target-isolation-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.parser-policy-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.cargo-admitted-storage-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.cargo-toolchain-guard-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.release-turnkey-handoff-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.fuzz-bounded-discovery-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.ripr-lane-termination-classifier-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.pr-plan-head-name-guard-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.cargo-deny-unmatched-skip-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.security-scan-receipt-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.flake-extractor-contract-self-test.outputs.group_subject == jobs.publish-dry-run-self-test.outputs.group_subject
+          && jobs.publish-dry-run-self-test.outputs.group_subject || '' }}
   pull_request:
-    branches: [main, master]
+    branches: [master]
     paths:
       # Scoped pre-build storage admission; Python fixtures compile no Rust.
       - 'scripts/cargo-admitted'
@@ -233,6 +266,8 @@ on:
       - 'Cargo.toml'
       - '.github/workflows/publish-dry-run.yml'
       - '.github/workflows/ci-gate-self-tests.yml'
+      - 'scripts/ci/self_test_group_receipt.py'
+      - 'scripts/ci/test_native_gate_self_tests.py'
       # PR Plan head-name sentinel guard (#6238): payload-only pull_request
       # evaluator whose structural and classifier contract is proved by its
       # scripts/tests fixture.
@@ -248,7 +283,7 @@ on:
 
 concurrency:
   group: ci-gate-self-tests-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 
 permissions:
   contents: read
@@ -256,12 +291,17 @@ permissions:
 jobs:
   publish-dry-run-self-test:
     name: Publish dry-run gate self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
@@ -293,15 +333,24 @@ jobs:
             echo "A gate self-test assertion failed — the gate may not be catching errors it claims to catch." >> "$GITHUB_STEP_SUMMARY"
             echo "Check the step output above for which case failed." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   install-target-selection-self-test:
     name: Installer target-selection self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run installer target-selection self-test
         run: bash scripts/tests/test-install-target-selection.sh
@@ -318,15 +367,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The installer target-selection contract regressed. Check the step output above for the failed case." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   installer-zero-args-self-test:
     name: Installer zero-argument bootstrap self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run installer zero-argument self-test
         run: bash scripts/tests/test-installer-zero-args.sh
@@ -343,15 +401,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The zero-argument installer bootstrap regressed — the documented curl-pipe command may abort before installing anything. Check the step output above for the failed case." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   installer-path-contract-self-test:
     name: Installer PATH contract self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run installer PATH contract self-test
         run: bash scripts/tests/test-install-path-contract.sh
@@ -370,15 +437,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The installer PATH source contract regressed. Check the step output above for the failed case." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   installer-source-version-binding-self-test:
     name: Installer source-version binding self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run installer source-version binding self-test
         run: bash scripts/tests/test-install-source-version-binding.sh
@@ -395,15 +471,24 @@ jobs:
             echo "## Installer source-version binding self-test FAILED" >> "$GITHUB_STEP_SUMMARY"
             echo "The source installer may be able to build or promote a registry subject different from the requested VERSION." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   windows-fresh-path-oracle-self-test:
     name: Windows fresh-process PATH oracle
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run Windows fresh-process PATH oracle self-test
         run: bash scripts/tests/test-windows-fresh-path-oracle.sh
@@ -422,15 +507,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The Machine+User fresh-process PATH oracle regressed. Check the step output above for the failed case." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   distribution-manifest-consistency-self-test:
     name: Distribution manifest consistency self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run distribution manifest consistency self-test
         run: bash scripts/tests/test-distribution-manifest-consistency.sh
@@ -458,15 +552,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "A public package manifest disagrees with the repository's license, posture, asset-name, or binary-set truth. These strings are what users read in \`winget show\` / \`scoop info\` / the Chocolatey listing. Check the step output above." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   rebuild-11983-reject-identity-self-test:
     name: Rebuild 11983 reject-identity self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run reject-identity fixture self-test
         run: python3 scripts/tests/test-rebuild-11983-reject-identities.py
@@ -483,15 +586,24 @@ jobs:
             echo "## Rebuild 11983 reject-identity self-test FAILED" >> "$GITHUB_STEP_SUMMARY"
             echo "The per-file reject-identity contract accepted a mismatch, omission, duplicate, or unaccounted artifact, or rejected the authored positive fixture." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   check-pr-review-convergence-self-test:
     name: Review-convergence gate self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run review-convergence and fixture cleanup self-tests
         run: python3 -B scripts/tests/test-check-pr-review-convergence-cleanup.py -v
@@ -513,6 +625,14 @@ jobs:
 
       - name: Provision YAML reader for staged source shell fixtures
         run: python3 -m pip install --disable-pip-version-check 'PyYAML==6.0.2'
+
+      - name: Prove the native self-test receipt contract
+        run: python3 -B -m unittest scripts.ci.test_native_gate_self_tests
+
+      - name: Make the pinned historical rehearsal available
+        run: |
+          base=c0f1524410e458fc11ecfcec447d89f3155cb3bd
+          git cat-file -e "$base^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$base"
 
       - name: Run staged qualification request/result adapter tests
         run: >-
@@ -573,15 +693,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The review-convergence gate contract regressed. Check the step output above for the failed case." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   review-lease-self-test:
     name: Review-lease self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run review-lease self-test
         run: bash scripts/tests/test-review-lease.sh
@@ -598,15 +727,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The review-lease contract regressed. Check the step output above for the failed case." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   review-threads-inline-self-test:
     name: Review threads/inline self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run review threads/inline self-test
         run: bash scripts/tests/test-review-threads-inline.sh
@@ -623,15 +761,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The review threads/inline contract regressed. Check the step output above for the failed case." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   worktree-manager-self-test:
     name: Worktree-manager allocate self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run worktree-manager allocate self-test
         run: bash scripts/tests/test-worktree-manager.sh
@@ -648,15 +795,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The worktree-manager allocate contract regressed. Check the step output above for the failed case." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   worktree-hook-provisioning-self-test:
     name: Worktree hook-provisioning self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run worktree hook-provisioning self-test
         run: bash scripts/tests/test-worktree-add-hooks.sh
@@ -679,15 +835,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The worktree hook-provisioning contract regressed. Check the step output above for the failed case." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   hookspath-isolation-self-test:
     name: core.hooksPath isolation self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run core.hooksPath isolation self-test
         run: bash scripts/tests/test-hookspath-isolation.sh
@@ -706,15 +871,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The per-worktree hooks isolation contract regressed. Check the step output above for the failed case." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   agent-preflight-self-test:
     name: Agent preflight self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run agent preflight self-test
         run: bash scripts/test-agent-preflight.sh
@@ -748,15 +922,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The agent preflight contract regressed. Check the step output above for the failed case." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   target-isolation-self-test:
     name: Per-worktree cargo target-dir isolation self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
@@ -778,14 +961,23 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The per-worktree target-dir isolation contract regressed. Check the step output above for the failed case." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   parser-policy-self-test:
     name: Parser dependency policy self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
         with:
@@ -796,14 +988,23 @@ jobs:
         run: cargo tree -p xtask --features parser-tasks --locked --edges normal,build --prefix none --format '{p}' > /dev/null
       - name: Run all three parser dependency policy assertions
         run: python3 scripts/tests/test_xtask_parser_dependencies.py
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   cargo-admitted-storage-self-test:
     name: Cargo admitted storage self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Install just for admitted recipe regressions
         uses: taiki-e/install-action@d438492cf8a250514fa2d34b30bc3c0dc37c65ff  # v2.87.8
         with:
@@ -815,15 +1016,24 @@ jobs:
         run: python3 -m unittest discover -s scripts/tests -p 'test_cargo_cohort.py' -v
       - name: Check retained target measurement failure and threshold controls
         run: python3 -m unittest discover -s scripts/tests -p 'test_storage_doctor.py' -v
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   cargo-toolchain-guard-self-test:
     name: Entrypoint cargo toolchain guard self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
@@ -852,15 +1062,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The guard contract regressed — a bash entrypoint could again hand builds to a cargo older than the workspace rust-version and surface it as a manifest parse error. Check the step output above." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   release-turnkey-handoff-self-test:
     name: Release-turnkey manual-handoff self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run release-turnkey handoff self-test
         run: bash scripts/tests/test-release-turnkey-handoff.sh
@@ -879,15 +1098,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "A manual/partial merge option can still continue into Release Orchestration without proven landing. Check the step output above." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   fuzz-bounded-discovery-self-test:
     name: fuzz-bounded discovery self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Syntax-check the wrapper
         run: bash -n scripts/fuzz-bounded
@@ -909,15 +1137,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "Target-name discovery at the Git Bash / Python boundary regressed. Check the fixture output above." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   ripr-lane-termination-classifier-self-test:
     name: ripr lane-termination classifier self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run ripr termination classifier + bounded-retry self-test
         run: bash scripts/tests/test-classify-ripr-lane-termination.sh
@@ -954,15 +1191,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The classifier or decision table regressed — an infra kill could mask a genuine red, a retry could loop unboundedly, or absent evidence could pass. Check the step output above for which fixture misclassified." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   pr-plan-head-name-guard-self-test:
     name: PR Plan head-name guard self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run PR Plan head-name guard self-test
         run: bash scripts/tests/test-pr-plan-head-name-guard.sh
@@ -981,15 +1227,24 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "The head-name sentinel contract regressed — it could again trigger via a suppressible event, execute or check out any ref, silently pass a SHA-like branch, or drift from its documented surface. Check the step output above." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   cargo-deny-unmatched-skip-self-test:
     name: cargo-deny unmatched-skip gate self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@d438492cf8a250514fa2d34b30bc3c0dc37c65ff  # v2.87.8
@@ -998,27 +1253,49 @@ jobs:
 
       - name: Run cargo-deny unmatched-skip gate self-test
         run: bash scripts/tests/test-run-cargo-deny-check.sh
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   security-scan-receipt-self-test:
     name: security scan typed receipt self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run security scan receipt self-test
         run: bash scripts/security_scan_test.sh
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
   flake-extractor-contract-self-test:
     name: Flake extractor typed-verdict self-test
+    outputs:
+      group_subject: ${{ steps.group_receipt.outputs.subject }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Run flake extractor typed-verdict self-test
         run: python3 -B .ci/scripts/test_extract_failed_tests.py
+      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py

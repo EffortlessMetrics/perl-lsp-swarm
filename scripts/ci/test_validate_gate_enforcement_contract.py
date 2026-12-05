@@ -358,6 +358,25 @@ class TrustedBaseRatchetRequiredShapeTests(unittest.TestCase):
 
 
 class ContractTests(unittest.TestCase):
+    def test_labeled_title_name_binds_the_entire_workflow(self) -> None:
+        workflow = contract.read_workflow(ROOT, contract.ADMISSION_WORKFLOW)
+        job = workflow.jobs["validate-title"]
+        self.assertEqual("validate-title", contract.emitted_name(workflow, job, "pull_request"))
+        self.assertIsNone(contract.emitted_name(workflow, job, "merge_group"))
+        for changed in (workflow._replace(sha256="0" * 64), workflow._replace(path="copy.yml")):
+            self.assertIsNone(contract.emitted_name(changed, job, "pull_request"))
+            index = contract.build_producer_index({workflow.path: workflow, changed.path + "#copy": changed})
+            self.assertEqual(2, len(index["validate-title"]["pull_request"]))
+
+    def test_manual_job_name_cannot_supply_the_native_context(self) -> None:
+        switch = "${{ github.event_name == 'merge_group' && 'Compile All Targets' || 'Manual compile' }}"
+        source = WORKFLOW.replace("name: Compile All Targets", "name: " + switch)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = fixture(root, REQUIRED, workflow=source)
+            findings = contract.validate(root, policy)["findings"]
+        self.assertTrue(any(f["code"] == "context_name_mismatch" for f in findings))
+
     def test_truthful_advisory_and_required_mappings_pass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

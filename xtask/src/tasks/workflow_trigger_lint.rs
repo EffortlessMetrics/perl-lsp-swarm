@@ -7,8 +7,16 @@ use clap::ValueEnum;
 use color_eyre::eyre::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
+use sha2::{Digest, Sha256};
 
 use crate::utils::project_root;
+
+// The sole required label route is the reviewed two-minute metadata admission.
+// Any change to its label, guards, permissions, actions, or commands requires
+// renewing the pin alongside the admission's behavioral tests.
+const TITLE_ADMISSION: &str = ".github/workflows/pr-title-admission.yml";
+const TITLE_ADMISSION_SHA256: &str =
+    "2dc6131c6ac8bd38eb94b29bee987113b1c19a877966d2d98cd851e3b6c00500";
 
 const REQUIRED_CANCEL_IN_PROGRESS: &str =
     "${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}";
@@ -371,14 +379,23 @@ fn evaluate_fixture(fixture_path: &Path) -> Result<WorkflowEvaluation> {
 
 fn evaluate_required_workflow(root: &Path, check: &PolicyCheck) -> Result<WorkflowEvaluation> {
     let workflow_path = root.join(&check.workflow);
-    let workflow =
-        if workflow_path.exists() { Some(read_workflow_yaml(&workflow_path)?) } else { None };
+    // Hash the same bytes we parse; a second read could identify a different file.
+    let source = workflow_path
+        .try_exists()?
+        .then(|| fs::read(&workflow_path))
+        .transpose()
+        .with_context(|| format!("reading {}", workflow_path.display()))?;
+    let workflow: Option<Value> = source
+        .as_deref()
+        .map(serde_yaml_ng::from_slice)
+        .transpose()
+        .with_context(|| format!("parsing workflow YAML {}", workflow_path.display()))?;
 
     Ok(evaluate_scoped_entry(
         &check.name,
         check.workflow.clone(),
         check.required,
-        workflow_path.exists(),
+        source.as_deref(),
         workflow.as_ref(),
         &check.exemption,
         Some(&check.events),
@@ -401,8 +418,8 @@ fn evaluate_required_entry(
         name,
         workflow,
         required,
-        workflow_exists,
-        workflow_yaml,
+        None,
+        if workflow_exists { workflow_yaml } else { None },
         exemptions,
         None,
     )
@@ -412,7 +429,7 @@ fn evaluate_scoped_entry(
     name: &str,
     workflow: String,
     required: bool,
-    workflow_exists: bool,
+    source: Option<&[u8]>,
     workflow_yaml: Option<&Value>,
     exemptions: &[PolicyExemption],
     events: Option<&[String]>,
@@ -422,8 +439,18 @@ fn evaluate_scoped_entry(
     // than on message text.
     let mut findings: Vec<(&str, String)> = Vec::new();
 
+    let registered_admission = workflow == TITLE_ADMISSION;
+    let reviewed_admission = registered_admission
+        && required
+        && name == "validate-title"
+        && events.is_some_and(|events| events == ["pull_request"])
+        && source.is_some_and(|bytes| {
+            Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+                == TITLE_ADMISSION_SHA256
+        });
+
     if required {
-        if !workflow_exists {
+        if workflow_yaml.is_none() {
             findings.push(("workflow-exists", "workflow file does not exist".to_string()));
         }
 
@@ -478,7 +505,7 @@ fn evaluate_scoped_entry(
                     ),
                 ));
             }
-            if pull_request_has_label_triggers(yaml) {
+            if pull_request_has_label_triggers(yaml) && !reviewed_admission {
                 findings.push((
                     "no-label-triggers",
                     "required CI workflows must not trigger on pull_request labeled/unlabeled"
@@ -489,6 +516,10 @@ fn evaluate_scoped_entry(
     }
 
     let (mut violations, recorded) = apply_exemptions(&findings, exemptions);
+
+    if registered_admission && !reviewed_admission {
+        violations.push("title admission must match its reviewed, read-only labeled producer and pull_request scope".to_string());
+    }
 
     // The policy file's own shape is part of the contract. A malformed
     // exemption is a violation of the row that carries it, never a silent
@@ -815,6 +846,49 @@ mod tests {
         );
         assert!(!eval.ok);
         assert!(eval.violations.iter().any(|item| item.contains("labeled/unlabeled")));
+        Ok(())
+    }
+
+    #[test]
+    fn exact_title_admission_is_the_only_required_label_route() -> Result<()> {
+        let source = fs::read_to_string(project_root()?.join(TITLE_ADMISSION))?;
+        let evaluate = |name: &str, path: &str, event: &str, bytes: &str| -> Result<_> {
+            let yaml = serde_yaml_ng::from_str(bytes)?;
+            Ok(evaluate_scoped_entry(
+                name,
+                path.to_string(),
+                true,
+                Some(bytes.as_bytes()),
+                Some(&yaml),
+                &[exemption("event-aware-concurrency", ExemptionStatus::Accepted)],
+                Some(&[event.to_string()]),
+            ))
+        };
+        let ordinary = evaluate("validate-title", TITLE_ADMISSION, "pull_request", &source)?;
+        assert!(ordinary.ok, "{:?}", ordinary.violations);
+        for (name, path, event) in [
+            ("build", TITLE_ADMISSION, "pull_request"),
+            ("validate-title", "other.yml", "pull_request"),
+            ("validate-title", TITLE_ADMISSION, "merge_group"),
+        ] {
+            assert!(!evaluate(name, path, event, &source)?.ok);
+        }
+        for (from, to) in [
+            ("types: [labeled]", "types: [labeled, synchronize]"),
+            ("types: [labeled]", "types: [opened]"),
+            ("contents: read", "contents: write"),
+            ("github.event.pull_request.draft == false", "true"),
+            ("github.event.label.name == 'queue-admission'", "true"),
+            ("github.sha == github.event.pull_request.merge_commit_sha", "true"),
+            ("timeout-minutes: 2", "timeout-minutes: 20"),
+            ("runs-on: ubuntu-24.04", "runs-on: self-hosted"),
+            ("set -euo pipefail", "exit 0"),
+        ] {
+            let changed = source.replace(from, to);
+            assert_ne!(changed, source);
+            let result = evaluate("validate-title", TITLE_ADMISSION, "pull_request", &changed)?;
+            assert!(result.violations.iter().any(|v| v.contains("reviewed, read-only")), "{from}");
+        }
         Ok(())
     }
 
@@ -1190,7 +1264,7 @@ mod tests {
             "validate-title",
             "merge-group-title-check.yml".to_string(),
             true,
-            true,
+            None,
             Some(&metadata),
             &[accepted],
             Some(&["merge_group".to_string()]),
@@ -1229,7 +1303,7 @@ mod tests {
             "validate-title",
             "merge-group-title-check.yml".to_string(),
             true,
-            true,
+            None,
             Some(&metadata),
             exemptions,
             None,
@@ -1279,7 +1353,7 @@ mod tests {
             "required",
             "required.yml".to_string(),
             true,
-            true,
+            None,
             Some(&metadata),
             &[],
             Some(&events),
@@ -1307,7 +1381,7 @@ mod tests {
             "validate-title",
             "pr-title-check.yml".to_string(),
             true,
-            true,
+            None,
             Some(&metadata),
             &[accepted],
             Some(&["pull_request_target".to_string(), "workflow_dispatch".to_string()]),

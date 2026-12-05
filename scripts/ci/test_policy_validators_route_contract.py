@@ -225,11 +225,11 @@ class AggregateTest(unittest.TestCase):
         self.assertEqual(needs.group(1).strip(), "- validate-hosted")
         self.assertIn("HOSTED_RESULT: ${{ needs.validate-hosted.result }}", result)
         self.assertNotIn("continue-on-error:", result)
-        self.assertEqual(re.findall(r"(?m)^\s+if:.*$", result), ["    if: always()"])
+        self.assertEqual(re.findall(r"(?m)^ +if:.*$", result), ["    if: always()", "        if: github.event_name == 'merge_group'"])
         bodies = step_bodies(result)
         self.assertEqual(
             list(bodies),
-            ["Prove policy-validators fallback contract", "Evaluate routed result"],
+            ["Prove policy-validators fallback contract", "Evaluate routed result", "Bind successful native policy aggregate"],
         )
         self.assertEqual(
             bodies["Prove policy-validators fallback contract"],
@@ -253,7 +253,7 @@ class AggregateTest(unittest.TestCase):
 
     def test_diagnostics_are_independent_and_bounded(self):
         diagnostics = job_block(read_workflow(), DIAGNOSTIC_JOB)
-        self.assertEqual(re.findall(r"(?m)^\s+if:.*$", diagnostics), ["    if: always()"])
+        self.assertEqual(re.findall(r"(?m)^ +if:.*$", diagnostics), ["    if: always() && github.event_name != 'merge_group'"])
         self.assertNotIn("continue-on-error:", diagnostics)
         needs = re.search(r"(?m)^    needs:\n((?:      .*\n)+)", diagnostics)
         self.assertIsNotNone(needs)

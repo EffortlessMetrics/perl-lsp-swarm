@@ -2,6 +2,7 @@ name: Legacy Authority Banners
 
 on:
   pull_request:
+    branches-ignore: [main]
     paths:
       - '.github/workflows/legacy-authority-banners.yml'
       - '.hermes/conveyor/work-9ac57b3a/findings/maintainer-vision-agent-findings.md'

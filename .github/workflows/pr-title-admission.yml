@@ -1,0 +1,127 @@
+name: PR title admission
+
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  validate-title:
+    name: >-
+      ${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+      github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false &&
+      github.run_attempt == 1 && github.repository == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.repository_id == '1244101844' && github.event.pull_request.base.repo.id == 1244101844 &&
+      github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.base.ref == 'main' &&
+      github.sha == github.event.pull_request.merge_commit_sha && github.sha != github.event.pull_request.base.sha &&
+      github.sha != github.event.pull_request.head.sha && github.event.pull_request.head.sha != github.event.pull_request.base.sha) && 'validate-title' || 'Title admission (inactive)' }}
+    if: >-
+      ${{ github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+      github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false &&
+      github.run_attempt == 1 && github.repository == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.repository_id == '1244101844' && github.event.pull_request.base.repo.id == 1244101844 &&
+      github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.base.ref == 'main' &&
+      github.sha == github.event.pull_request.merge_commit_sha && github.sha != github.event.pull_request.base.sha &&
+      github.sha != github.event.pull_request.head.sha && github.event.pull_request.head.sha != github.event.pull_request.base.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Validate the current title using protected main
+        id: title
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const {createHash} = require('node:crypto');
+            const vm = require('node:vm');
+            const {owner, repo} = context.repo;
+            const payload = context.payload;
+            const {number, pull_request: eventPR, label} = payload;
+            const repository = 'EffortlessMetrics/perl-lsp-swarm';
+            const id = 1244101844;
+            const b = eventPR.base.sha, h = eventPR.head.sha, p = context.sha;
+            const ref = 'refs/pull/' + number + '/merge';
+            const path = '.github/workflows/pr-title-admission.yml';
+            function requireProof(ok, message) { if (!ok) throw Error(message); }
+            requireProof(context.eventName === 'pull_request' && payload.action === 'labeled' &&
+              process.env.GITHUB_RUN_ATTEMPT === '1' && owner + '/' + repo === repository &&
+              payload.repository.id === id && payload.repository.full_name === repository &&
+              Number.isSafeInteger(number) && number > 0 && eventPR.number === number &&
+              eventPR.draft === false && eventPR.base.ref === 'main' && eventPR.base.repo.id === id &&
+              eventPR.head.repo.id === id && label.name === 'queue-admission' && Number.isSafeInteger(label.id) &&
+              label.id > 0 && context.ref === ref && process.env.GITHUB_WORKFLOW_SHA === p &&
+              process.env.GITHUB_WORKFLOW_REF === repository + '/' + path + '@' + ref &&
+              [b,h,p].every(v => /^[0-9a-f]{40}$/.test(v) && !/^0+$/.test(v)) &&
+              new Set([b,h,p]).size === 3 && eventPR.merge_commit_sha === p,
+              'Invalid labeled PR, repository, or workflow preview');
+
+            const readRef = async name => {
+              const {data} = await github.rest.git.getRef({owner, repo, ref:name});
+              requireProof(data.ref === 'refs/' + name && data.object.type === 'commit', 'Wrong Git ref');
+              return data.object.sha;
+            };
+            async function current() {
+              const [{data:main}, {data:pr}, tip, head, preview] = await Promise.all([
+                github.rest.repos.getBranch({owner, repo, branch:'main'}),
+                github.rest.pulls.get({owner, repo, pull_number:number}),
+                readRef('heads/main'), readRef('pull/' + number + '/head'), readRef('pull/' + number + '/merge'),
+              ]);
+              requireProof(main.name === 'main' && main.protected === true && main.commit.sha === b &&
+                tip === b && head === h && preview === p && pr.number === number && pr.id === eventPR.id &&
+                pr.node_id === eventPR.node_id && pr.state === 'open' && pr.draft === false &&
+                pr.base.repo.id === id && pr.head.repo.id === id && pr.base.ref === 'main' &&
+                pr.base.sha === b && pr.head.sha === h && pr.merge_commit_sha === p &&
+                typeof pr.head.ref === 'string' && pr.head.ref.length > 0 && pr.head.ref === eventPR.head.ref &&
+                typeof pr.title === 'string' && pr.title.trim() && pr.user.login &&
+                pr.labels.some(row => row.id === label.id && row.name === label.name),
+                'Protected base, labeled head, or current PR preview changed');
+              return {headRef:pr.head.ref, title:pr.title, user:{login:pr.user.login}, labels:pr.labels.map(row => row.name).sort()};
+            }
+            const first = await current();
+            const {data:commit} = await github.rest.git.getCommit({owner, repo, commit_sha:p});
+            requireProof(commit.sha === p && commit.parents.length === 2 &&
+              commit.parents[0].sha === b && commit.parents[1].sha === h, 'Wrong PR preview parents');
+
+            // The dispatch writer and the labeled check use the same pure validator. Load only
+            // its reviewed body from B. PR titles and labels are data in the isolated evaluator.
+            const policyPath = '.github/workflows/pr-title-check.yml';
+            const {data:file} = await github.rest.repos.getContent({owner, repo, path:policyPath, ref:b});
+            requireProof(file.type === 'file' && file.path === policyPath &&
+              file.encoding === 'base64' && file.size > 0 && file.size <= 65536, 'Protected title policy missing');
+            const bytes = Buffer.from(file.content, 'base64');
+            const gitBlob = createHash('sha1').update('blob ' + bytes.length + '\0').update(bytes).digest('hex');
+            requireProof(bytes.length === file.size && gitBlob === file.sha, 'Protected title blob mismatch');
+            const block = bytes.toString('utf8').match(/^            const RELEASE_STAMP =[\s\S]+?^            const validateTitle =[\s\S]+?^            \};$/m);
+            requireProof(block, 'Cannot locate protected title validator');
+            const source = block[0].replace(/^ {12}/gm, '');
+            requireProof(createHash('sha256').update(source).digest('hex') ===
+              'ccf085d5bf32880edd399b25915157fdd17bf63fafa4aca34ed41cb93c1d9fd0', 'Unreviewed title validator');
+            const verdict = vm.runInNewContext(source + '\nvalidateTitle(pr)', {pr:first}, {timeout:1000});
+            requireProof(JSON.stringify(await current()) === JSON.stringify(first),
+              'Title, exemptions, or PR subject changed during validation');
+            core.setOutput('head_ref', first.headRef);
+            requireProof(verdict.ok === true || context.actor === 'dependabot[bot]', 'PR title failed protected policy');
+            core.info('Validated PR #' + number + ' on head ' + h + ' and preview ' + p);
+      - name: Classify verified source branch for PR Plan
+        id: head-name
+        if: ${{ !cancelled() && steps.title.outputs.head_ref != '' }}
+        continue-on-error: true
+        env:
+          HEAD_REF: ${{ steps.title.outputs.head_ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$HEAD_REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            echo "::error::Head branch '$HEAD_REF' looks like a commit SHA. GitHub may suppress PR Plan's pull_request_target event. Rename the branch and push a new commit, or close and reopen the PR after renaming."
+            exit 1
+          fi
+          echo "Head branch '$HEAD_REF' allows PR Plan triggering."
+      - name: Record PR Plan head-name advisory
+        continue-on-error: true
+        if: ${{ !cancelled() && steps.title.outputs.head_ref != '' }}
+        env:
+          HEAD_NAME_OUTCOME: ${{ steps.head-name.outcome }}
+        run: |
+          printf 'PR Plan head-name advisory: **%s**\n' "$HEAD_NAME_OUTCOME" >> "$GITHUB_STEP_SUMMARY"

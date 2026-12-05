@@ -1,8 +1,6 @@
 name: PR Title Check
 
 on:
-  pull_request_target:
-    types: [opened, edited, reopened, synchronize]
   workflow_dispatch: {}
 
 permissions:
@@ -11,13 +9,8 @@ permissions:
 
 jobs:
   validate-title:
-    # One job, one static producer of the required `validate-title` context.
-    # The job is unconditional so the context is always reachable; the event
-    # split lives inside the script. This metadata-only check must remain
-    # available even when the optional self-hosted nano pool is offline. It
-    # never checks out or executes candidate contents, so a hosted runner
-    # preserves the trust boundary while making the required context live.
-    name: validate-title
+    # Retain the manual caller's comments and label reconciliation.
+    name: PR title feedback
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

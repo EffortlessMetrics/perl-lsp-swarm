@@ -13,15 +13,9 @@ on:
           - cx53
           - cx43
           - github
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
-  # #16168: the required `Perl LSP Rust Small Result` context previously reported only
-  # on PR and merge-queue heads and never on a landed commit, so no run ever verified
-  # what actually sits on main. Landed main commits now carry their own baseline run.
-  push:
-    branches: [main, master]
+    types: [checks_requested]
+    branches: [main]
 
 permissions:
   actions: read
@@ -29,12 +23,9 @@ permissions:
   contents: read
   pull-requests: read
 
-# #16168: push runs group per commit SHA. A shared refs/heads/main group with
-# cancel-in-progress: false lets each newly queued main-push run cancel the previously
-# pending one; per-SHA groups give every landed commit its own run. PR synchronize keeps
-# cancel-in-progress (#16141/#16187 cover why that flag stays off elsewhere).
+# Keep manual runs on their existing ref and native pending work on its own G.
 concurrency:
-  group: em-ci-routed-rust-${{ github.repository }}-${{ github.event.pull_request.number || github.event_name == 'push' && github.sha || github.ref }}
+  group: em-ci-routed-rust-${{ github.repository }}-${{ github.event_name == 'merge_group' && format('native-{0}', github.sha) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
 
 env:
@@ -47,15 +38,27 @@ jobs:
     name: Route Perl LSP Rust Small
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    if: github.event.pull_request.draft != true || github.event_name != 'pull_request'
     outputs:
-      target: ${{ steps.route.outputs.target }}
-      reason: ${{ steps.route.outputs.reason }}
-      error: ${{ steps.route.outputs.error }}
-      fallback_allowed: ${{ steps.route.outputs.fallback_allowed }}
+      target: ${{ steps.native_group.outputs.target || steps.route.outputs.target }}
+      reason: ${{ steps.native_group.outputs.reason || steps.route.outputs.reason }}
+      error: ${{ steps.native_group.outputs.error || steps.route.outputs.error }}
+      fallback_allowed: ${{ steps.native_group.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
     steps:
+      - name: Select the GitHub-hosted native group worker
+        id: native_group
+        if: github.event_name == 'merge_group'
+        shell: bash
+        run: |
+          {
+            echo 'target=github'
+            echo 'reason=native_group_github_hosted'
+            echo 'error=false'
+            echo 'fallback_allowed=true'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Decide target runner
         id: route
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.EM_RUNNER_READ_TOKEN }}
           ORG: EffortlessMetrics
@@ -202,7 +205,7 @@ jobs:
     name: Perl LSP Rust Small on CX53
     needs: route-rust-small
     if: >-
-      needs.route-rust-small.result == 'success' &&
+      github.event_name != 'merge_group' && needs.route-rust-small.result == 'success' &&
       needs.route-rust-small.outputs.target == 'cx53'
     runs-on:
       group: em-ci-small
@@ -368,7 +371,7 @@ jobs:
     name: Perl LSP Rust Small on CX43
     needs: route-rust-small
     if: >-
-      needs.route-rust-small.result == 'success' &&
+      github.event_name != 'merge_group' && needs.route-rust-small.result == 'success' &&
       needs.route-rust-small.outputs.target == 'cx43'
     runs-on:
       group: em-ci-small
@@ -539,11 +542,17 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       RUST_TEST_THREADS: "2"
+    outputs:
+      group_receipt: ${{ steps.native_receipt.outputs.receipt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: ${{ github.event_name == 'merge_group' && '0' || '1' }}
+
+      - name: Verify native Rust Small checkout
+        if: github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/routed_group_proof.py check rust-small
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
         with:
@@ -568,6 +577,13 @@ jobs:
           # pins this exact invocation in each lane.
           cargo run -p xtask --profile agent --locked -- rust-small-proof
 
+      - name: Bind completed product proof to the native group attempt
+        id: native_receipt
+        if: success() && github.event_name == 'merge_group'
+        env:
+          PRODUCT_RESULT: ${{ job.status }}
+        run: python3 -IB scripts/ci/routed_group_proof.py record rust-small
+
   # ── Disk-full failover ──────────────────────────────────────────────────────
   # Defense-in-depth: if the primary self-hosted runner's preflight disk-guard
   # still fails AFTER aggressive cleanup (orphan reap + sccache cap + docker
@@ -586,7 +602,7 @@ jobs:
     # If preflight_ok is empty (job OOM-killed before the step could write output), we
     # do NOT trigger the fallback — that case needs ops investigation, not a workaround.
     if: >-
-      always() &&
+      github.event_name != 'merge_group' && always() &&
       needs.route-rust-small.result == 'success' &&
       (
         (needs.route-rust-small.outputs.target == 'cx53' && needs.rust-small-cx53.result == 'failure' && needs.rust-small-cx53.outputs.preflight_ok == 'false') ||
@@ -640,7 +656,7 @@ jobs:
           cargo run -p xtask --profile agent --locked -- rust-small-proof
 
   rust-small-result:
-    name: Perl LSP Rust Small Result
+    name: ${{ github.event_name == 'merge_group' && 'Perl LSP Rust Small Result' || 'Rust Small maintenance result' }}
     needs:
       - route-rust-small
       - rust-small-cx53
@@ -650,6 +666,8 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    outputs:
+      subject: ${{ steps.native_result.outputs.subject }}
     steps:
       - name: Checkout rustfmt prevention contract
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -960,6 +978,7 @@ jobs:
           fi
 
       - name: Evaluate routed result
+        id: native_decision
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1326,3 +1345,11 @@ jobs:
           esac
 
           echo "Perl LSP Rust Small Result: success"
+
+      - name: Require complete current GitHub-hosted group proof
+        id: native_result
+        if: always() && github.event_name == 'merge_group'
+        env:
+          NATIVE_NEEDS: ${{ toJSON(needs) }}
+          TERMINAL_RESULT: ${{ steps.native_decision.outcome }}
+        run: python3 -IB scripts/ci/routed_group_proof.py verify rust-small

@@ -669,10 +669,12 @@ def validate_static(raw: Any) -> dict[str, Any]:
             text(event, f"{field}.events[]")
             for event in seq(entry.get("events", []), f"{field}.events")
         }
+        # Applicability belongs to an event producer (e.g. a labeled PR).
+        # The enforcement binding and result contract apply across events.
         identity = {
             key: value
             for key, value in entry.items()
-            if key not in {"name", "workflow", "job", "events"}
+            if key not in {"name", "workflow", "job", "events", "applicability"}
         }
         row = {
             "name": name,

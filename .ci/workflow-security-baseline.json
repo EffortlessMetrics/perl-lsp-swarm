@@ -14,14 +14,6 @@
       "rule": "pr_secret_reference"
     },
     {
-      "evidence": "base=\"${{ github.event.pull_request.base.sha }}\"",
-      "fingerprint": "e7db7c63af3d70b6b9437553fd7eb3014eedfb87898995b5047b0b8c95cb5cd7",
-      "line": 84,
-      "message": "GitHub expression is embedded in interpreter source; pass it through env as data",
-      "path": ".github/workflows/changelog-advisory.yml",
-      "rule": "expression_in_run_source"
-    },
-    {
       "evidence": "if [ \"${{ job.status }}\" = \"success\" ]; then",
       "fingerprint": "aee7fad4ccdea8f94f49c0401a88561494480138895885be2237173b1e654c85",
       "line": 270,
@@ -214,38 +206,6 @@
       "rule": "pr_write_permission"
     },
     {
-      "evidence": "if [ \"${{ github.event_name }}\" != \"pull_request\" ]; then",
-      "fingerprint": "c274dc76d000bafc45b833accd65e62c5f6f2f1698df9fc4104fd035633e4be2",
-      "line": 71,
-      "message": "GitHub expression is embedded in interpreter source; pass it through env as data",
-      "path": ".github/workflows/ci.yml",
-      "rule": "expression_in_run_source"
-    },
-    {
-      "evidence": "elif [ \"${{ github.event.pull_request.draft }}\" = \"true\" ]; then",
-      "fingerprint": "8c85de011e873ff800cd0ba6df1f21e0161c5136765cdb2539dc6bd95b2b8201",
-      "line": 78,
-      "message": "GitHub expression is embedded in interpreter source; pass it through env as data",
-      "path": ".github/workflows/ci.yml",
-      "rule": "expression_in_run_source"
-    },
-    {
-      "evidence": "base_sha=\"${{ github.event.pull_request.base.sha }}\"",
-      "fingerprint": "bee7406bef48818a8c19943d1fbf2535d211021e94dfe78b8f45e3a442cc51b6",
-      "line": 91,
-      "message": "GitHub expression is embedded in interpreter source; pass it through env as data",
-      "path": ".github/workflows/ci.yml",
-      "rule": "expression_in_run_source"
-    },
-    {
-      "evidence": "pr_number=\"${{ github.event.pull_request.number }}\"",
-      "fingerprint": "f4dd4a13730df3a3f19af5bdc9b7a398be33ced591576f9683d1c07eaaa24225",
-      "line": 92,
-      "message": "GitHub expression is embedded in interpreter source; pass it through env as data",
-      "path": ".github/workflows/ci.yml",
-      "rule": "expression_in_run_source"
-    },
-    {
       "evidence": "--output target/test-results/gate-shard-${{ matrix.name }}-junit.xml \\",
       "fingerprint": "f097825769c65399a652916281a93e3557e601a52e609ef78a595acf4381cdb0",
       "line": 1674,
@@ -294,118 +254,6 @@
       "rule": "expression_in_run_source"
     },
     {
-      "evidence": "GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
-      "fingerprint": "6bc0fac6a64bfd9718ddf15b406be7c856fba9b3860b152b6f59cdcdc54fd45f",
-      "line": 69,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
-      "evidence": "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
-      "fingerprint": "71d9ef5616ad3050a32c807d47c8322f66ff623be33c05582cd7c2ded029e1f9",
-      "line": 286,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
-      "evidence": "token: ${{ secrets.GITHUB_TOKEN }}",
-      "fingerprint": "628bdf405054ab7618f32b9cef45b70a6f35a7ae174d6db558d838db27335b78",
-      "line": 470,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
-      "evidence": "token: ${{ secrets.GITHUB_TOKEN }}",
-      "fingerprint": "898d987e3247e0cf2d592a3c054b21ff84a1dd487f0aa07ff313259a78a9b84a",
-      "line": 845,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
-      "evidence": "token: ${{ secrets.CODECOV_TOKEN }}",
-      "fingerprint": "032fd9ee46cbf4fc5f9c2b3f691b7c75cae0046502b33ff166e0928ddbefb33e",
-      "line": 1252,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
-      "evidence": "CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}",
-      "fingerprint": "40a3c7e5839aaafdd1e6c2d87710a13d276bcaf06419a72a5c50675de3224768",
-      "line": 1255,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
-      "evidence": "token: ${{ secrets.GITHUB_TOKEN }}",
-      "fingerprint": "71b257ba94e451ddf8934f5b400fc7e0634daceb48d6ffe2e54e33cf87194627",
-      "line": 1378,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
-      "evidence": "token: ${{ secrets.CODECOV_TOKEN }}",
-      "fingerprint": "a77a563231e864f755492b740bbbebdee32e3a364c5c5f57f0e2b23c1f41683c",
-      "line": 1709,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
-      "evidence": "CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}",
-      "fingerprint": "ad98dc7df4122b78a1476ca29593e2806b180999a9e9e4df3302f3919e3d8eaa",
-      "line": 1712,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
-      "evidence": "token: ${{ secrets.GITHUB_TOKEN }}",
-      "fingerprint": "6bb9cb30d700ffe49f96105a960aa3258f4a8a082975d3d3afb53cc3ee831f3e",
-      "line": 1991,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
-      "evidence": "token: ${{ secrets.CODECOV_TOKEN }}",
-      "fingerprint": "7dccb113c08ddf6483727dc82c21234329743d195b7c395be943e859ad61f789",
-      "line": 2146,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
-      "evidence": "CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}",
-      "fingerprint": "80a068d4c889e32944e0ae2bbf29ed65033e5a488dd827c91f3893d39349d3f8",
-      "line": 2149,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
-      "evidence": "token: ${{ secrets.GITHUB_TOKEN }}",
-      "fingerprint": "39da5683794bc002cfd2dd8571b2bcaef69c635f8b7bb5e80f22ee09a959cfbc",
-      "line": 2241,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
-      "evidence": "token: ${{ secrets.GITHUB_TOKEN }}",
-      "fingerprint": "0c3d26282dab7be7a0db8177266b8ebc03876f22c15642b5f556e49c318f5bb6",
-      "line": 2634,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ci.yml",
-      "rule": "pr_secret_reference"
-    },
-    {
       "evidence": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
       "fingerprint": "c112dc97b3e5c01037403b4ff65d6e75f23b5dfe9cd6c424be07a56b585562fe",
       "line": 36,
@@ -436,14 +284,6 @@
       "message": "GitHub expression is embedded in interpreter source; pass it through env as data",
       "path": ".github/workflows/em-ci-routed-rust.yml",
       "rule": "expression_in_run_source"
-    },
-    {
-      "evidence": "GH_TOKEN: ${{ secrets.EM_RUNNER_READ_TOKEN }}",
-      "fingerprint": "6cc8223dd6f3e804aeb75d6fdc6d620433774f062b0f5dd7a518b8d178c6cd4e",
-      "line": 60,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/em-ci-routed-rust.yml",
-      "rule": "pr_secret_reference"
     },
     {
       "evidence": "BRANCH=\"chore/auto-quarantine-${{ github.run_number }}\"",
@@ -598,22 +438,6 @@
       "rule": "floating_cargo_install"
     },
     {
-      "evidence": "pull-requests: write",
-      "fingerprint": "09ec53b5706798353dc7966047c17adac7966227a1599ffa4c177d0da78863e2",
-      "line": 9,
-      "message": "PR-triggered workflow grants write authority",
-      "path": ".github/workflows/pr-title-check.yml",
-      "rule": "pr_write_permission"
-    },
-    {
-      "evidence": "checks: write",
-      "fingerprint": "97d62e39a6ce2d06608fc4438ee0a47d1f1d07b48d0191a4acdfc39036b97165",
-      "line": 10,
-      "message": "PR-triggered workflow grants write authority",
-      "path": ".github/workflows/pr-title-check.yml",
-      "rule": "pr_write_permission"
-    },
-    {
       "evidence": "if [ \"${{ job.status }}\" = \"success\" ]; then",
       "fingerprint": "3dc672f00c311a31c4546a6636ca6e24a7c92d86e343c81a018475e675c92a16",
       "line": 185,
@@ -668,14 +492,6 @@
       "message": "GitHub expression is embedded in interpreter source; pass it through env as data",
       "path": ".github/workflows/ripr.yml",
       "rule": "expression_in_run_source"
-    },
-    {
-      "evidence": "GH_TOKEN: ${{ secrets.EM_RUNNER_READ_TOKEN }}",
-      "fingerprint": "b038d9c45b12b3fced20a0d9a773c71c6fc81fa8e0eaf1dca1204efdbc406ded",
-      "line": 175,
-      "message": "PR-triggered workflow references a secret",
-      "path": ".github/workflows/ripr.yml",
-      "rule": "pr_secret_reference"
     },
     {
       "evidence": "pull-requests: write",

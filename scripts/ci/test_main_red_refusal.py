@@ -390,16 +390,13 @@ class MainRedRefusalWorkflowTests(unittest.TestCase):
             "(github.event_name != 'pull_request' || github.event.pull_request.draft != true)",
             probe,
         )
-        # #16168: landed main commits now carry their own `Perl LSP Rust Small
-        # Result` baseline run, so this workflow declares a push trigger. The
-        # refusal probe stays candidate-vs-main; on push the candidate IS main,
-        # so there is no distinct subject to compare and the probe must stay
-        # non-applicable instead of comparing main against itself. Pin the
-        # trigger and the subject binding that keep those two facts together.
+        # Native proof has an exact queue candidate on G. A landed push has
+        # no distinct candidate and must not start another routed proof.
         on_start = self.workflow.index("\non:\n")
         permissions_start = self.workflow.index("\npermissions:\n")
         triggers = self.workflow[on_start:permissions_start]
-        self.assertIn("  push:\n    branches: [main, master]", triggers)
+        self.assertNotIn("  push:", triggers)
+        self.assertIn("  merge_group:", triggers)
         binding = next(
             line for line in probe.splitlines() if line.strip().startswith("CANDIDATE_SHA:")
         )

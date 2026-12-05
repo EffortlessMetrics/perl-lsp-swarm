@@ -387,7 +387,12 @@ def validate_receipt_cache_contract(source: list[str]) -> None:
             )
         # Save side: only a fully succeeding run may publish, and only when
         # this run produced the receipt itself (freshness marker present).
-        if field(save_text.splitlines(), "if", 8) != RECEIPT_CACHE_MARKER_GUARD:
+        save_guard = RECEIPT_CACHE_MARKER_GUARD
+        if job == "ripr-github":
+            if field(restore_text.splitlines(), "if", 8) != "github.event_name != 'merge_group'":
+                raise AssertionError("native groups must produce a fresh RIPR receipt")
+            save_guard = "github.event_name != 'merge_group' && " + save_guard
+        if field(save_text.splitlines(), "if", 8) != save_guard:
             raise AssertionError(f"{job} receipt-cache save guard is not the exact fresh rule")
         if "restore-keys" in save_text:
             raise AssertionError(f"{job} receipt-cache save must not carry restore-keys")
