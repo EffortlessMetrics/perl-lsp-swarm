@@ -347,7 +347,8 @@ class ReadyResultPublisherTests(unittest.TestCase):
             ("if: " + contract.READY_GUARD, "if: " + contract.READY_GUARD + " && false"),
             ("if: " + contract.READY_GUARD, "needs: previous\n    if: " + contract.READY_GUARD),
             ("if: " + contract.READY_GUARD, "continue-on-error: true\n    if: " + contract.READY_GUARD),
-            ("  pull_request_target:", "  workflow_dispatch: {}\n  pull_request_target:"),
+            ("  pull_request:", "  workflow_dispatch: {}\n  pull_request:"),
+            ("  pull_request:", "  pull_request_target:"),
         ]
         for before, after in cases:
             with self.subTest(change=after):

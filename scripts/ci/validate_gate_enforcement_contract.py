@@ -64,19 +64,22 @@ EVENT_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_.-]+):\s*(?:#.*)?$")
 
 
-# This protected caller has two literal display names. Its ineligible branches
+# This preview caller has two literal display names. Its ineligible branches
 # must never publish a skipped check under the name used for admission.
 READY_WORKFLOW = ".github/workflows/queue-admission-request.yml"
 READY_JOB = "ready-result"
-READY_EVENT = "pull_request_target"
+READY_EVENT = "pull_request"
 READY_RESULT = "Perl LSP CI Result"
 READY_INACTIVE = "Queue admission (inactive)"
-READY_GUARD = ("github.event_name == 'pull_request_target' && github.event.action == 'labeled' && "
+READY_GUARD = ("github.event_name == 'pull_request' && github.repository == 'EffortlessMetrics/perl-lsp-swarm' && "
+               "github.repository_id == '1244101844' && github.event.action == 'labeled' && "
                "github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false && "
                "github.run_attempt == 1 && "
                "github.event.pull_request.base.repo.id == 1244101844 && "
                "github.event.pull_request.head.repo.id == 1244101844 && "
-               "github.event.pull_request.base.sha == github.sha && "
+               "github.event.pull_request.base.ref == 'main' && github.sha == github.event.pull_request.merge_commit_sha && "
+               "github.sha != github.event.pull_request.base.sha && "
+               "github.event.pull_request.head.sha != github.event.pull_request.base.sha && "
                "github.event.pull_request.head.sha != '' && "
                "github.event.pull_request.head.sha != github.sha")
 READY_NAME_EXPRESSION = "${{ " + READY_GUARD + " && '" + READY_RESULT + "' || '" + READY_INACTIVE + "' }}"

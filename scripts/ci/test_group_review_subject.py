@@ -103,14 +103,13 @@ class ReviewSubject(unittest.TestCase):
         ratchet = yaml.safe_load((workflows / "workflow-security-ratchet.yml").read_bytes())
         self.assertNotIn("pull_request_target", ratchet[True])
         admission = yaml.safe_load((workflows / "queue-admission-request.yml").read_bytes())
-        self.assertEqual(admission[True]["pull_request_target"]["types"], ["labeled"])
+        self.assertEqual(admission[True], {"pull_request": {"branches": ["main"], "types": ["labeled"]}})
 
 
-    def test_every_installed_target_subscription_is_explicit_admission(self):
+    def test_installed_workflows_do_not_subscribe_to_target_events(self):
         subscriptions = {}
         for path in (ROOT / ".github/workflows").glob("*.y*ml"):
             events = yaml.safe_load(path.read_bytes()).get(True, {})
             if "pull_request_target" in events:
                 subscriptions[path.name] = events["pull_request_target"]
-        self.assertEqual(subscriptions, {"queue-admission-request.yml":
-                                        {"branches": ["main"], "types": ["labeled"]}})
+        self.assertEqual(subscriptions, {})
