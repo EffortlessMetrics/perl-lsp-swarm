@@ -221,3 +221,122 @@ class ActualPRSteps(unittest.TestCase):
                 self.assertEqual(run("git","-c","user.name=Test","-c","user.email=test@example.invalid",
                                      "commit","-qm","fixture").returncode,0)
                 self.assertEqual(run("bash","-ec",cmd).returncode,expected)
+
+
+class NativeGroupConflictScan(unittest.TestCase):
+    def test_checkout_and_scan_use_only_the_event_commit(self):
+        import os
+        import subprocess
+        import tempfile
+        import yaml
+
+        source = yaml.safe_load((SCRIPT.parents[2] / ".github/workflows/ci-group.yml").read_bytes())
+        job = source["jobs"]["conflict-markers"]
+        guard, checkout, scan = job["steps"]
+        self.assertEqual(job["env"]["GROUP_HEAD"], "${{ github.event.merge_group.head_sha }}")
+        self.assertEqual(checkout["with"], {"ref": "${{ github.event.merge_group.head_sha }}",
+                                           "fetch-depth": 1, "persist-credentials": False})
+        self.assertEqual(checkout["uses"], "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1")
+        self.assertNotIn("if", checkout)
+        self.assertNotIn("continue-on-error", guard)
+        self.assertEqual(job["if"], "always()")
+        self.assertEqual(guard["env"], {
+            "GUARD_RESULT": "${{ needs.draft-pr-check.result }}",
+            "PREFLIGHT_RESULT": "${{ needs.preflight-latest-check.result }}",
+            "RUN_CI": "${{ needs.draft-pr-check.outputs.run_ci }}",
+            "IS_LATEST": "${{ needs.preflight-latest-check.outputs.is_latest }}",
+        })
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            origin = root / "origin"
+            origin.mkdir()
+            def git(repo, *args, ok=True):
+                result = subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test",
+                                         "-c", "user.email=test@example.invalid", *args],
+                                        capture_output=True, text=True)
+                if ok:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                return result
+
+            git(origin, "init", "-qb", "main")
+            path = origin / "tracked"
+            path.write_text("base\n")
+            git(origin, "add", ".")
+            git(origin, "commit", "-qm", "base")
+            base = git(origin, "rev-parse", "HEAD").stdout.strip()
+            queue = "gh-readonly-queue/main/pr-1-fixture"
+            git(origin, "checkout", "-qb", queue)
+            path.write_text("group\n")
+            (origin / "a\npath").write_text("clean\n")
+            git(origin, "add", ".")
+            git(origin, "commit", "-qm", "group")
+            head = git(origin, "rev-parse", "HEAD").stdout.strip()
+
+            def shell(repo, step, group_head=head, action_sha=head, **overrides):
+                env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", GITHUB_EVENT_NAME="merge_group",
+                           GROUP_HEAD=group_head, GITHUB_SHA=action_sha, GUARD_RESULT="success",
+                           PREFLIGHT_RESULT="success", RUN_CI="true", IS_LATEST="true")
+                env.update(overrides)
+                return subprocess.run(["bash", "-c", step["run"]], cwd=repo, env=env, capture_output=True)
+
+            fetch = ("-c", "protocol.version=2", "fetch", "--no-tags", "--prune",
+                     "--no-recurse-submodules", "--depth=1", "origin")
+            for state in ("live", "pruned"):
+                client = root / state
+                client.mkdir()
+                git(client, "init", "-q")
+                git(client, "remote", "add", "origin", origin.as_uri())
+                if state == "pruned":
+                    git(origin, "checkout", "-q", "main")
+                    git(origin, "branch", "-D", queue)
+                self.assertEqual(shell(client, guard).returncode, 0)
+                for wrong in ("", "0" * 40, "short", queue, base):
+                    self.assertNotEqual(shell(client, guard, wrong).returncode, 0)
+                for name in ("GUARD_RESULT", "PREFLIGHT_RESULT", "RUN_CI", "IS_LATEST"):
+                    for invalid in ("", "failure", "skipped", "cancelled", "false"):
+                        self.assertNotEqual(shell(client, guard, **{name: invalid}).returncode, 0)
+                # Raw SHA refspec and detached checkout from the pinned action.
+                git(client, *fetch, head)
+                git(client, "checkout", "--progress", "--force", head)
+                self.assertEqual(git(client, "rev-parse", "--is-shallow-repository").stdout.strip(), "true")
+                checked = shell(client, scan)
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                self.assertNotEqual(shell(client, scan, base, base).returncode, 0)
+
+            self.assertNotEqual(git(client, *fetch, "1" * 40, ok=False).returncode, 0)
+            # Exit 1 only means "no matches" when Git produced no diagnostic.
+            from shutil import which
+            shim = root / "git"
+            real_git = which("git")
+            shim.write_text('#!/bin/sh\nif [ "$1" = grep ]; then echo unreadable >&2; exit 1; fi\n'
+                            'exec "$REAL_GIT" "$@"\n')
+            shim.chmod(0o755)
+            self.assertNotEqual(shell(client, scan, PATH=str(root) + os.pathsep + os.environ["PATH"],
+                                      REAL_GIT=real_git).returncode, 0)
+            (client / "tracked").write_text("changed worktree\n")
+            self.assertNotEqual(shell(client, scan).returncode, 0)
+            git(client, "add", "tracked")
+            self.assertNotEqual(shell(client, scan).returncode, 0)
+            git(client, "reset", "--hard", head)
+            for number, marker in enumerate(("<<<<<<< HEAD\n", "=======\n", ">>>>>>> other\n")):
+                (client / "a\npath").write_text(marker)
+                git(client, "add", ".")
+                git(client, "commit", "-qm", f"marker {number}")
+                marked = git(client, "rev-parse", "HEAD").stdout.strip()
+                self.assertNotEqual(shell(client, scan, marked, marked).returncode, 0)
+            (client / "a\npath").unlink()
+            (client / "a\npath").symlink_to("=======")
+            git(client, "add", ".")
+            git(client, "commit", "-qm", "marker in symlink blob")
+            marked = git(client, "rev-parse", "HEAD").stdout.strip()
+            self.assertNotEqual(shell(client, scan, marked, marked).returncode, 0)
+            (client / "tracked").write_text("clean locally but missing from object database\n")
+            (client / "a\npath").unlink()
+            git(client, "add", "-A")
+            git(client, "commit", "-qm", "clean")
+            clean = git(client, "rev-parse", "HEAD").stdout.strip()
+            self.assertEqual(shell(client, scan, clean, clean).returncode, 0)
+            blob = git(client, "rev-parse", "HEAD:tracked").stdout.strip()
+            (client / ".git/objects" / blob[:2] / blob[2:]).unlink()
+            self.assertNotEqual(shell(client, scan, clean, clean).returncode, 0)

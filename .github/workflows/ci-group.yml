@@ -358,33 +358,57 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     needs: [draft-pr-check, preflight-latest-check]
-    # PR feedback follows subject verification even when full preflight is skipped.
-    # The group and manual routes still require the latest-check output.
-    if: >-
-      always() &&
-      (
-        (github.event_name == 'pull_request' && needs.draft-pr-check.result == 'success') ||
-        (
-          needs.draft-pr-check.outputs.run_ci == 'true' &&
-          needs.preflight-latest-check.outputs.is_latest == 'true'
-        )
-      )
+    if: always()
+    permissions:
+      contents: read
+    env:
+      GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
+      GIT_NO_REPLACE_OBJECTS: "1"
+      GIT_NO_LAZY_FETCH: "1"
     steps:
+      - name: Validate native group commit before checkout
+        shell: bash
+        env:
+          GUARD_RESULT: ${{ needs.draft-pr-check.result }}
+          PREFLIGHT_RESULT: ${{ needs.preflight-latest-check.result }}
+          RUN_CI: ${{ needs.draft-pr-check.outputs.run_ci }}
+          IS_LATEST: ${{ needs.preflight-latest-check.outputs.is_latest }}
+        run: |
+          set -euo pipefail
+          [[ "$GUARD_RESULT" == success && "$PREFLIGHT_RESULT" == success &&
+             "$RUN_CI" == true && "$IS_LATEST" == true ]]
+          [[ "$GITHUB_EVENT_NAME" == merge_group && "$GROUP_HEAD" =~ ^[0-9a-f]{40}$ &&
+             ! "$GROUP_HEAD" =~ ^0+$ && "$GROUP_HEAD" == "$GITHUB_SHA" ]]
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref_name }}
+          ref: ${{ github.event.merge_group.head_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Check for conflict markers
+        shell: bash
         run: |
-          matches=$(git ls-files -z | xargs -0 grep -lP '^(<{7} |>{7} |={7}$)' 2>/dev/null || true)
-          if [ -n "$matches" ]; then
-            echo "❌ Conflict markers found in committed files:"
-            echo "$matches"
-            echo ""
-            echo "Run: grep -rn -P '^(<{7} |>{7} |={7}\$)' \$(git ls-files)"
-            echo "to locate exact lines, then resolve and re-commit."
-            exit 1
-          fi
-          echo "✅ No conflict markers found"
+          set -euo pipefail
+          [[ "$(git rev-parse --verify 'HEAD^{commit}')" == "$GROUP_HEAD" && "$GROUP_HEAD" == "$GITHUB_SHA" ]]
+          [[ "$(git write-tree)" == "$(git rev-parse --verify "$GROUP_HEAD^{tree}")" ]]
+          git diff-files --quiet --ignore-submodules=none --
+
+          # Enumerate the committed tree only. Match raw blobs, including symlink text.
+          git ls-tree -r --format='%(objecttype) %(objectname)' "$GROUP_HEAD" |
+            awk '$1 != "blob" { exit 1 } { print $2 }' |
+            xargs -r -n 256 bash -c '
+              if result=$(git grep --no-textconv -alP "^(<{7} |>{7} |={7}$)" "$@" -- 2>&1); then
+                printf "::error::Conflict markers in committed blobs\n%s\n" "$result"
+                exit 1
+              else
+                status=$?
+                if [[ $status != 1 || -n "$result" ]]; then
+                  printf "::error::Could not scan committed blobs (git exit %s)\n%s\n" "$status" "$result"
+                  exit 2
+                fi
+              fi' _
+          echo 'No conflict markers found in the verified group commit.'
 
   # Native group API ratchet and scope-selected advisory semver comparison.
   public-api-pr:
