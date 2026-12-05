@@ -17,6 +17,17 @@ name: Changelog Ledger (Advisory)
 on:
   pull_request:
   workflow_dispatch: {}
+  workflow_call:
+    inputs:
+      member_number:
+        required: true
+        type: string
+      member_head:
+        required: true
+        type: string
+      group_subject:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -38,6 +49,15 @@ env:
 jobs:
   changelog-disposition:
     name: ${{ github.event_name == 'pull_request' && 'PR policy advisories' || 'Changelog disposition (advisory)' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'merge_group' && github.event.action == 'checks_requested' &&
+       github.event.merge_group.base_ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && (github.base_ref != 'main' ||
+       (github.event.action == 'opened' && github.run_attempt == 1 && github.event.pull_request.draft == false &&
+        github.event.pull_request.base.repo.id == 1244101844 && github.event.pull_request.head.repo.id == 1244101844 &&
+        github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+        github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha))))
     # Self-hosted Ubuntu runner only — never add a Windows/non-Ubuntu job here
     # (see CI runner economics: any non-Ubuntu job falls back to billed
     # GitHub-hosted minutes).
@@ -50,6 +70,32 @@ jobs:
           # Full history so we can diff against the PR base SHA.
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Recheck the frozen installation opening
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB scripts/ci/verify_installer_opening.py
+
+      - name: Bind the singleton advisory to its group attempt
+        id: group_identity
+        if: github.event_name == 'merge_group'
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.merge_group.head_sha }}
+          MEMBER_NUMBER: ${{ inputs.member_number }}
+          MEMBER_HEAD: ${{ inputs.member_head }}
+          MEMBER_SUBJECT: ${{ inputs.group_subject }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$MEMBER_SUBJECT" == "$BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
+          [[ "$HEAD" == "$GITHUB_SHA" && "$(git rev-parse HEAD)" == "$HEAD" ]]
+          [[ "$(git show -s --format=%P HEAD)" == "$BASE" ]]
+          [[ "$MEMBER_NUMBER" =~ ^[1-9][0-9]*$ && "$MEMBER_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$MEMBER_HEAD" != "$BASE" && "$MEMBER_HEAD" != "$HEAD" &&
+             "$MEMBER_HEAD" != 0000000000000000000000000000000000000000 ]]
+          [[ "$GITHUB_REF" == "refs/heads/gh-readonly-queue/main/pr-${MEMBER_NUMBER}-${BASE}" ]]
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
@@ -79,16 +125,36 @@ jobs:
         id: changelog_config
         run: '"$RUNNER_TEMP/pr-policy-target/debug/xtask" --worktree-root "$GITHUB_WORKSPACE" changelog check --self-test'
 
-      - name: Disposition check (advisory)
-        id: changelog_disposition
-        if: github.event_name == 'pull_request'
+      - name: Capture current member metadata for both group advisories
+        id: member
+        if: ${{ !cancelled() && github.event_name == 'merge_group' && steps.group_identity.outcome == 'success' && steps.build.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.merge_group.base_sha }}
+          MEMBER_NUMBER: ${{ inputs.member_number }}
+          MEMBER_HEAD: ${{ inputs.member_head }}
+        shell: bash
         run: |
           set -euo pipefail
-          base="${{ github.event.pull_request.base.sha }}"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$MEMBER_NUMBER" |
+            jq -ce --arg base "$BASE" --arg head "$MEMBER_HEAD" --argjson n "$MEMBER_NUMBER" '
+              select(.number == $n and .state == "open" and .draft == false and
+                     .base.ref == "main" and .base.sha == $base and .head.sha == $head and
+                     .base.repo.id == 1244101844 and .head.repo.id == 1244101844 and
+                     (.labels | type) == "array" and (.body == null or (.body | type) == "string"))
+              | {event_name: "pull_request", pull_request: {number, body, labels: [.labels[] | {name}]}}
+            ' > "$RUNNER_TEMP/advisory-member.json"
+
+      - name: Disposition check (advisory)
+        id: changelog_disposition
+        if: github.event_name == 'pull_request' || (github.event_name == 'merge_group' && steps.member.outcome == 'success')
+        env:
+          GH_TOKEN: ${{ github.event_name == 'pull_request' && github.token || '' }}
+          PR_NUMBER: ${{ inputs.member_number || github.event.pull_request.number }}
+          EVENT_HEAD: ${{ inputs.member_head || github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
           # The event payload's PR body is an immutable snapshot replayed on
           # reruns (issue #15759), so a body edit could never clear a finding
           # via rerun. Fetch one live snapshot instead; a failed fetch fails
@@ -97,46 +163,54 @@ jobs:
             echo "::error title=invalid PR event::missing or invalid PR number or head SHA"
             exit 1
           fi
-          pr_snapshot="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json body,updatedAt,headRefOid)"
-          body="$(jq -r '.body // ""' <<<"$pr_snapshot")"
-          printf 'live-pr-snapshot updatedAt=%s head=%s body_sha256=%s\n' \
-            "$(jq -r .updatedAt <<<"$pr_snapshot")" \
-            "$(jq -r .headRefOid <<<"$pr_snapshot")" \
-            "$(printf '%s' "$body" | sha256sum | cut -d' ' -f1)"
-          # One coherent revision or none (#15759): the changed-file list below
-          # comes from this run's replayed checkout, so if the live PR head has
-          # moved past the event head (a rerun of a pre-push run), the live body
-          # would be judged against the old revision's diff. Fail as stale
-          # instead of publishing a mixed-revision verdict. Body-only edits
-          # keep working because the head OID is unchanged.
-          live_head="$(jq -r .headRefOid <<<"$pr_snapshot")"
-          if [[ "$live_head" != "$EVENT_HEAD" ]]; then
-            echo "::error title=stale advisory run::live PR head ${live_head} differs from this run's event head ${EVENT_HEAD}; rerun the latest run (or push) instead of judging a new body against an old revision (#15759)."
-            exit 1
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            body="$(jq -r '.pull_request.body // ""' "$RUNNER_TEMP/advisory-member.json")"
+          else
+            pr_snapshot="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json body,updatedAt,headRefOid)"
+            body="$(jq -r '.body // ""' <<<"$pr_snapshot")"
+            printf 'live-pr-snapshot updatedAt=%s head=%s body_sha256=%s\n' \
+              "$(jq -r .updatedAt <<<"$pr_snapshot")" \
+              "$(jq -r .headRefOid <<<"$pr_snapshot")" \
+              "$(printf '%s' "$body" | sha256sum | cut -d' ' -f1)"
+            # One coherent revision or none (#15759): the changed-file list below
+            # comes from this run's replayed checkout, so if the live PR head has
+            # moved past the event head (a rerun of a pre-push run), the live body
+            # would be judged against the old revision's diff. Fail as stale
+            # instead of publishing a mixed-revision verdict. Body-only edits
+            # keep working because the head OID is unchanged.
+            live_head="$(jq -r .headRefOid <<<"$pr_snapshot")"
+            if [[ "$live_head" != "$EVENT_HEAD" ]]; then
+              echo "::error title=stale advisory run::live PR head ${live_head} differs from this run's event head ${EVENT_HEAD}; rerun the latest run (or push) instead of judging a new body against an old revision (#15759)."
+              exit 1
+            fi
           fi
           # No `|| true` here: a failing `git diff` must surface as a real CI
           # failure (this step, not the merge gate — the workflow isn't
           # required), not silently degrade to an empty changed-file list.
           # `cargo xtask changelog check` applies the same rule internally
           # (exit 2) for any other path that resolves the changed-file list.
-          git diff --name-only "${base}...HEAD" > /tmp/changed-files.txt
+          git diff --name-only "${BASE}...HEAD" > "$RUNNER_TEMP/advisory-changed-files"
           echo "Changed files:"
-          cat /tmp/changed-files.txt
+          cat "$RUNNER_TEMP/advisory-changed-files"
           echo "---"
           # Body is passed via env (not shell-interpolated) to avoid injection.
           CHANGELOG_PR_BODY="$body" \
-            "$RUNNER_TEMP/pr-policy-target/debug/xtask" --worktree-root "$GITHUB_WORKSPACE" changelog check --base "$base" --changed-files /tmp/changed-files.txt
+            "$RUNNER_TEMP/pr-policy-target/debug/xtask" --worktree-root "$GITHUB_WORKSPACE" changelog check --base "$BASE" --changed-files "$RUNNER_TEMP/advisory-changed-files"
 
       - name: Run methodology gate (advisory)
         id: methodology
         # A changelog configuration, tool-install or disposition failure must
         # leave this policy free to evaluate its own live PR snapshot.
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'merge_group' && steps.member.outcome == 'success')) }}
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.event_name == 'pull_request' && github.token || '' }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            exec "$RUNNER_TEMP/pr-policy-target/debug/xtask" --worktree-root "$GITHUB_WORKSPACE" methodology-gate \
+              --fixture "$RUNNER_TEMP/advisory-member.json" --receipt target/receipts/methodology-gate.json
+          fi
           if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error title=invalid PR event::missing or invalid PR number"
             exit 1
@@ -144,8 +218,27 @@ jobs:
           "$RUNNER_TEMP/pr-policy-target/debug/xtask" --worktree-root "$GITHUB_WORKSPACE" methodology-gate \
             --pr "$PR_NUMBER" --receipt target/receipts/methodology-gate.json
 
+      - name: Verify the group member still matches the advisory snapshot
+        id: current_member
+        if: ${{ !cancelled() && github.event_name == 'merge_group' && steps.member.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.merge_group.base_sha }}
+          MEMBER_NUMBER: ${{ inputs.member_number }}
+          MEMBER_HEAD: ${{ inputs.member_head }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$MEMBER_NUMBER" |
+            jq -e --arg base "$BASE" --arg head "$MEMBER_HEAD" --slurpfile saved "$RUNNER_TEMP/advisory-member.json" '
+              .state == "open" and .draft == false and .base.ref == "main" and
+              .base.sha == $base and .head.sha == $head and
+              .base.repo.id == 1244101844 and .head.repo.id == 1244101844 and
+              {number, body, labels: [.labels[] | {name}]} == $saved[0].pull_request
+            ' > /dev/null
+
       - name: Record PR policy step outcomes
-        if: always() && github.event_name == 'pull_request'
+        if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
         env:
           BUILD: ${{ steps.build.outcome }}
           CONFIG: ${{ steps.changelog_config.outcome }}
@@ -162,7 +255,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload methodology receipt
-        if: always() && github.event_name == 'pull_request'
+        if: always() && (github.event_name == 'pull_request' || (github.event_name == 'merge_group' && steps.current_member.outcome == 'success'))
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: methodology-gate-receipt

@@ -3454,6 +3454,17 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  changelog-group:
+    needs: review-member
+    uses: ./.github/workflows/changelog-advisory.yml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      member_number: ${{ needs.review-member.outputs.number }}
+      member_head: ${{ needs.review-member.outputs.head }}
+      group_subject: ${{ needs.review-member.outputs.subject }}
+
   validate-title:
     # The merge-group ref carries candidate workflow steps, so this producer is
     # deliberately read-only. It never checks out candidate contents or mutates
