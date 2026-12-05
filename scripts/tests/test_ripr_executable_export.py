@@ -268,10 +268,12 @@ class ExportTests(unittest.TestCase):
                         self.assertEqual(output.read_text(),
                                          f"RIPR_EXECUTABLE_EXPORT_READY={str(not stale).lower()}\n")
 
-    def test_uploader_is_terminal_optional_and_receipts_keep_their_owner(self):
+    def test_optional_uploader_precedes_final_cache_save_and_receipts_keep_their_owner(self):
         parts = steps(WORKFLOW.read_text())
         upload = parts["Upload exact RIPR executable"]
-        self.assertEqual(list(parts)[-1], "Upload exact RIPR executable")
+        self.assertEqual(list(parts)[-2:], [
+            "Upload exact RIPR executable", "Save memoized ripr-plus receipt",
+        ])
         self.assertEqual(field(upload, "if"), "always() && env.RIPR_EXECUTABLE_EXPORT_READY == 'true'")
         self.assertEqual(field(upload, "continue-on-error"), "true")
         self.assertEqual(field(upload, "path", 10), "${{ env.RIPR_FRESHNESS_HANDOFF }}/ripr-executable/*")

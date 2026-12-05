@@ -1194,6 +1194,17 @@ jobs:
           PROOF_PASS: ${{ inputs.proof_pass }}
         run: python3 -B -m scripts.ci.ripr_group_result lane
 
+      - name: Upload exact RIPR executable
+        if: always() && env.RIPR_EXECUTABLE_EXPORT_READY == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: ripr-container-executable-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.proof_pass == 'recovery' && '-recovery' || '' }}
+          path: ${{ env.RIPR_FRESHNESS_HANDOFF }}/ripr-executable/*
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: warn
+
       # #16431: publish the freshly produced receipt under its exact head key
       # so a re-run of the same head restores it (~44m -> ~33s warm). The
       # freshness marker exists only when this run produced the receipt
@@ -1209,17 +1220,6 @@ jobs:
         with:
           path: target/receipts/quality/ripr-plus.json
           key: ripr-plus-receipt-v1-${{ env.RIPR_VERSION }}-${{ github.sha }}-${{ hashFiles('policy/ripr-suppressions.toml') }}
-
-      - name: Upload exact RIPR executable
-        if: always() && env.RIPR_EXECUTABLE_EXPORT_READY == 'true'
-        continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
-        with:
-          name: ripr-container-executable-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.proof_pass == 'recovery' && '-recovery' || '' }}
-          path: ${{ env.RIPR_FRESHNESS_HANDOFF }}/ripr-executable/*
-          retention-days: 7
-          compression-level: 0
-          if-no-files-found: warn
 
   # -------------------------------------------------------------------------
   # 2d. ripr disk-full failover -- runs ripr on GitHub-hosted when the primary
