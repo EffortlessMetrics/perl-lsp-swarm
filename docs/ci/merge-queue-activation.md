@@ -12,7 +12,7 @@ Each precondition bullet carries a stable marker (`<!--precondition:...-->`). `s
 
 - [x] <!--precondition:shared-producer--> The local gate and CI invoke the same required-merge-surface commands (`scripts/ci/required-merge-surface.sh`), and a missing command or filtered step is `NOT_PROVEN`, not green.
 
-- [x] <!--precondition:merge-group-head-sha--> Every required context that checks out source on `merge_group` pins `github.event.merge_group.head_sha` instead of resolving the ephemeral queue branch through `github.ref_name` (#19388). This includes `Conflict marker check`, whose first native run failed on the queue ref before the pin.
+- [x] <!--precondition:merge-group-head-sha--> Every required context that checks out source on `merge_group` resolves to the group head, and none resolves the ephemeral queue branch through `github.ref_name`. `Conflict marker check` pins `github.event.merge_group.head_sha` explicitly (#19388), after its first native run failed on the queue ref. `Compile All Targets (bit-rot guard)`, `Perl LSP Rust Small Result` and `ripr+ New Gap Gate` use the default checkout of `GITHUB_SHA`, which is the group head on `merge_group`; RIPR additionally asserts its subject through `scripts/ci/require-ripr-subject.sh`. `validate-title` does not check out source.
 
 - [x] <!--precondition:queue-timeout--> `check_response_timeout_minutes` exceeds the slowest required root's observed wall time with margin. `ripr+ New Gap Gate` alone measured 48–72 minutes, so the stored 60 fails most groups; set at least 150 before enabling. Set to 180 on 2026-12-05 (read back 21:05:41Z), against 29–69 minute `CI` and 38–52 minute `ripr` wall times on the five preceding main pushes.
 
