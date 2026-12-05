@@ -243,6 +243,13 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.file[True], {"merge_group": {"types": ["checks_requested"]}})
         self.assertEqual(self.job["name"], "Compile All Targets (bit-rot guard)")
         self.assertIn("ripr-group-result", self.job["needs"])
+        self.assertIn("workflow-security-group", self.job["needs"])
+        scanner = self.file["jobs"]["workflow-security-group"]
+        self.assertEqual(scanner["uses"], "./.github/workflows/workflow-security-group.yml")
+        self.assertEqual(scanner["permissions"], {"contents": "read"})
+        fields = self.steps["joined"]["env"]
+        self.assertEqual(fields["SECURITY_RESULT"], "${{ needs.workflow-security-group.result }}")
+        self.assertEqual(fields["SECURITY_SUBJECT"], "${{ needs.workflow-security-group.outputs.subject }}")
         self.assertEqual(set(self.job["permissions"].values()), {"read"})
         self.assertEqual(self.job["outputs"]["subject"], "${{ steps.joined.outputs.subject }}")
         self.assertEqual(self.steps["source"]["with"]["ref"], "${{ steps.authority.outputs.base }}")
@@ -274,10 +281,11 @@ new AsyncFunction('context','github','core',script)(context,github,core).catch((
         terminal = self.file["jobs"]["ci-result"]
         self.assertEqual(set(terminal["needs"]), {"integration-required", "ripr-group-result"})
         fields = dict(COMPILE="success", DAP="success", AUTHORITY="success", SOURCE="success", ELIGIBILITY="success",
-                      DAP_SUBJECT=self.s, MEMBER_SUBJECT=self.s, MEMBER_COUNT="1", MEMBER_RECEIPT="f"*64)
-        controls = [{}] + [{k: state} for k in ("COMPILE", "DAP", "AUTHORITY", "SOURCE", "ELIGIBILITY")
+                      SECURITY_RESULT="success", SECURITY_SUBJECT=self.s, DAP_SUBJECT=self.s, MEMBER_SUBJECT=self.s, MEMBER_COUNT="1", MEMBER_RECEIPT="f"*64)
+        controls = [{}] + [{k: state} for k in ("COMPILE", "DAP", "AUTHORITY", "SOURCE", "ELIGIBILITY", "SECURITY_RESULT")
                            for state in ("failure", "skipped", "cancelled")]
         controls += [{"MEMBER_SUBJECT": self.s[:-1]+"2"}, {"MEMBER_COUNT": "0"}, {"MEMBER_RECEIPT": ""}]
+        controls += [{"SECURITY_SUBJECT": wrong} for wrong in ("", self.s[:-1] + "2", "c" * 40 + self.s[40:])]
         for change in controls:
             with self.subTest(change=change), tempfile.NamedTemporaryFile() as output:
                 env = {**os.environ, **fields, **change, "GITHUB_OUTPUT":output.name, "GITHUB_EVENT_NAME":"merge_group", "SUBJECT":self.s}

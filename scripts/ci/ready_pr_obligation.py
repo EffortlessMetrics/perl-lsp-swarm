@@ -9,7 +9,9 @@ OID = re.compile(r"[0-9a-f]{40}")
 POLICY_FILES = {
     # The protected Ready publisher independently checks the first canary's
     # group caller and member-verification generation on both H and preview.
-    ".github/workflows/ci-group.yml", "scripts/ci/native_group_members.py",
+    ".github/workflows/ci-group.yml", ".github/workflows/workflow-security-group.yml",
+    "scripts/ci/workflow_security_ratchet.py", "scripts/ci/test_workflow_security_ratchet.py",
+    ".ci/workflow-security-baseline.json", "scripts/ci/native_group_members.py",
     "scripts/ci/group_member_eligibility.py", "scripts/ci/verify_group_eligibility.py",
     "scripts/ci/queue_eligibility.py", "scripts/ci/ready_admission_result.py",
     "scripts/ci/ready_pr_obligation.py", "scripts/ci/hosted_queue_admission.py",

@@ -1,0 +1,179 @@
+# The caller must authenticate this workflow independently before using its
+# output for branch protection. Native merge_group workflow source comes from G.
+name: Merge group workflow security
+
+on:
+  workflow_call:
+    outputs:
+      subject:
+        description: "Protected B, group G, run ID and attempt of the completed checks"
+        value: ${{ jobs.ratchet.outputs.subject }}
+
+permissions:
+  contents: read
+
+env:
+  BASE: ${{ github.event.merge_group.base_sha }}
+  GROUP: ${{ github.event.merge_group.head_sha }}
+  BASE_REF: ${{ github.event.merge_group.base_ref }}
+  GROUP_REF: ${{ github.event.merge_group.head_ref }}
+  EVENT_ACTION: ${{ github.event.action }}
+
+jobs:
+  candidate:
+    name: Group candidate scanner self-test
+    if: github.event_name == 'merge_group' && github.event.action == 'checks_requested'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    outputs:
+      subject: ${{ steps.receipt.outputs.subject }}
+    steps:
+      - name: Checkout group source on an isolated runner
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Test the group scanner and validate its own baseline
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GROUP" ]]
+          python3 -m unittest scripts/ci/test_workflow_security_ratchet.py
+          python3 scripts/ci/workflow_security_ratchet.py validate-baseline \
+            --root . --baseline .ci/workflow-security-baseline.json --baseline-root . \
+            --report "$RUNNER_TEMP/group-selftest.json"
+          test -s "$RUNNER_TEMP/group-selftest.json"
+
+      - name: Preserve candidate report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: group-selftest-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/group-selftest.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Record completed self-test subject
+        id: receipt
+        run: echo "subject=$BASE:$GROUP:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  ratchet:
+    name: Group trusted-base workflow security ratchet
+    needs: candidate
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      subject: ${{ steps.receipt.outputs.subject }}
+    steps:
+      - name: Check native group identity
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == EffortlessMetrics/perl-lsp-swarm && "$GITHUB_REPOSITORY_ID" == 1244101844 ]]
+          [[ "$GITHUB_EVENT_NAME" == merge_group && "$EVENT_ACTION" == checks_requested ]]
+          [[ "$BASE_REF" == refs/heads/main && "$GROUP_REF" == refs/heads/gh-readonly-queue/main/?* ]]
+          git check-ref-format "$GROUP_REF"
+          [[ "$GROUP_REF" == "$GITHUB_REF" && "$GROUP" == "$GITHUB_SHA" && "$BASE" != "$GROUP" ]]
+          for oid in "$BASE" "$GROUP"; do
+            [[ "$oid" =~ ^[0-9a-f]{40}$ && ! "$oid" =~ ^0{40}$ ]]
+          done
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+
+      - name: Require the successful self-test for this exact run
+        env:
+          RESULT: ${{ needs.candidate.result }}
+          SUBJECT: ${{ needs.candidate.outputs.subject }}
+        run: |
+          set -euo pipefail
+          [[ "$RESULT" == success && "$SUBJECT" == "$BASE:$GROUP:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
+
+      - name: Checkout protected evaluator source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.merge_group.base_sha }}
+          persist-credentials: false
+
+      - name: Confirm protected base and fetch the current group as Git objects
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$BASE" ]]
+          gh api "repos/$GITHUB_REPOSITORY/branches/main" |
+            jq --exit-status --arg base "$BASE" '.protected == true and .commit.sha == $base' >/dev/null
+          unset GH_TOKEN
+          git -c credential.helper= fetch --no-tags origin "+$GROUP_REF:refs/ratchet/group"
+          [[ "$(git rev-parse 'refs/ratchet/group^{commit}')" == "$GROUP" ]]
+          git merge-base --is-ancestor "$BASE" "$GROUP"
+
+      - name: Read scanner inputs from raw group blobs
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "inert-group"
+          root.mkdir()
+          scope = [".github/workflows", ".github/actions", ".ci/workflow-security-baseline.json",
+                   "scripts/ci/workflow_security_ratchet.py", "scripts/ci/test_workflow_security_ratchet.py"]
+          # Raw blobs ignore candidate export attributes, symlinks and Git filters.
+          entries = subprocess.check_output(
+              ["git", "ls-tree", "-rlz", os.environ["GROUP"], "--", *scope]
+          ).split(b"\0")
+          count = total = 0
+          for entry in filter(None, entries):
+              meta, raw_path = entry.split(b"\t", 1)
+              mode, kind, oid, size = meta.split()
+              path = Path(os.fsdecode(raw_path))
+              if mode not in (b"100644", b"100755") or kind != b"blob":
+                  raise ValueError(f"unsupported scanner input mode: {path!r}")
+              if path.is_absolute() or ".." in path.parts or ".git" in path.parts:
+                  raise ValueError(f"invalid scanner input path: {path!r}")
+              count += 1
+              total += int(size)
+              if count > 512 or int(size) > 2 * 1024**2 or total > 16 * 1024**2:
+                  raise ValueError("scanner input budget exceeded")
+              dest = root / path
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              with dest.open("xb") as output:
+                  subprocess.run(["git", "cat-file", "blob", oid], stdout=output, check=True)
+          PY
+
+      - name: Run protected tests and both comparisons on inert group data
+        run: |
+          set -euo pipefail
+          candidate="$RUNNER_TEMP/inert-group"
+          python3 -m unittest scripts/ci/test_workflow_security_ratchet.py
+          python3 scripts/ci/workflow_security_ratchet.py check \
+            --root "$candidate" --baseline .ci/workflow-security-baseline.json --baseline-root . \
+            --report "$RUNNER_TEMP/group-findings.json"
+          python3 scripts/ci/workflow_security_ratchet.py validate-baseline \
+            --root "$candidate" --baseline "$candidate/.ci/workflow-security-baseline.json" \
+            --baseline-root "$candidate" --report "$RUNNER_TEMP/group-baseline.json"
+          test -s "$RUNNER_TEMP/group-findings.json" && test -s "$RUNNER_TEMP/group-baseline.json"
+
+      - name: Preserve protected evaluator reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: group-ratchet-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/group-findings.json
+            ${{ runner.temp }}/group-baseline.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Record completed ratchet subject
+        id: receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/branches/main" |
+            jq --exit-status --arg base "$BASE" '.protected == true and .commit.sha == $base' >/dev/null
+          unset GH_TOKEN
+          live_group="$(git -c credential.helper= ls-remote --exit-code --refs origin "$GROUP_REF")"
+          [[ "$live_group" == "$GROUP"$'\t'"$GROUP_REF" ]]
+          echo "subject=$BASE:$GROUP:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"

@@ -3700,11 +3700,16 @@ jobs:
             all($jobs[]; .result == "success" and .outputs.subject == $subject)
           ' >/dev/null
 
+  workflow-security-group:
+    uses: ./.github/workflows/workflow-security-group.yml
+    permissions:
+      contents: read
+
   integration-required:
     name: Compile All Targets (bit-rot guard)
     outputs:
       subject: ${{ steps.joined.outputs.subject }}
-    needs: [check-all-targets, merge-gate, semver-pr, ci-xtask, dap-integration-runtime, ripr-group-result, public-api-pr, sublime-host, sublime-package]
+    needs: [check-all-targets, merge-gate, semver-pr, ci-xtask, dap-integration-runtime, ripr-group-result, public-api-pr, sublime-host, sublime-package, workflow-security-group]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -3842,6 +3847,8 @@ jobs:
           ELIGIBILITY: ${{ steps.eligibility.outcome }}
           DAP_SUBJECT: ${{ steps.final.outputs.subject }}
           MEMBER_SUBJECT: ${{ steps.eligibility.outputs.subject }}
+          SECURITY_RESULT: ${{ needs.workflow-security-group.result }}
+          SECURITY_SUBJECT: ${{ needs.workflow-security-group.outputs.subject }}
           MEMBER_RECEIPT: ${{ steps.eligibility.outputs.receipt }}
           MEMBER_COUNT: ${{ steps.eligibility.outputs.members }}
           SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
@@ -3850,6 +3857,7 @@ jobs:
           [[ "$GITHUB_EVENT_NAME" == merge_group && "$COMPILE" == success && "$DAP" == success ]]
           [[ "$AUTHORITY" == success && "$SOURCE" == success && "$ELIGIBILITY" == success ]]
           [[ "$SUBJECT" =~ ^[0-9a-f]{40}:[0-9a-f]{40}:[1-9][0-9]*:[1-9][0-9]*$ ]]
+          [[ "$SECURITY_RESULT" == success && "$SECURITY_SUBJECT" == "$SUBJECT" ]]
           [[ "$MEMBER_SUBJECT" == "$SUBJECT" && "$DAP_SUBJECT" == "$SUBJECT" ]]
           [[ "$MEMBER_RECEIPT" =~ ^[0-9a-f]{64}$ && "$MEMBER_COUNT" =~ ^[1-9][0-9]*$ ]]
           printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"
