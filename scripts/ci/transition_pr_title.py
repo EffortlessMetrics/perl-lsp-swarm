@@ -21,6 +21,7 @@ MANIFEST = '.github/queue-policy/manifest.json'
 TITLE = '.github/workflows/pr-title-check.yml'
 TITLE_SHA256 = 'ccf085d5bf32880edd399b25915157fdd17bf63fafa4aca34ed41cb93c1d9fd0'
 ORIGINAL = 'c0f1524410e458fc11ecfcec447d89f3155cb3bd'
+HOSTING_HEAD = 'ba0accce6d672b9fa3112694cfcadda918e80d7a'
 
 
 def require(ok, message):
@@ -100,6 +101,27 @@ def validate_title(read, base, pr, actor):
     return fields
 
 
+def hosting_pr(read, ref):
+    query = urlencode(dict(state='all', base='main', head='EffortlessMetrics:' + ref, per_page=2))
+    history = read(subject.TARGET + '/pulls?' + query)
+    require(isinstance(history, list) and len(history) == 1, 'hosting branch must have one historical PR')
+    return history[0]
+
+
+def require_precursor_landing(api, read, base, head):
+    hosting_ref = 'codex/19326-native-queue-hosting-' + HOSTING_HEAD
+    prior = transition.product_pr(api, hosting_pr(read, hosting_ref), hosting_ref)
+    transition.merged(prior, base, ORIGINAL)
+    landing = subject.commit(api, subject.TARGET, base)
+    submitted = subject.commit(api, subject.TARGET, HOSTING_HEAD)
+    installer = subject.commit(api, subject.TARGET, head)
+    require(prior['head']['sha'] == HOSTING_HEAD and landing['tree'] == submitted['tree'] and
+            [p['sha'] for p in landing['parents']] == [ORIGINAL] and
+            [p['sha'] for p in submitted['parents']] == [ORIGINAL] and
+            [p['sha'] for p in installer['parents']] == [base],
+            'installer must directly follow the exact hosted precursor landing')
+
+
 def observe(api, read, policy, event, env):
     pr = event['pull_request']
     base = pr['base']['sha']
@@ -116,18 +138,22 @@ def observe(api, read, policy, event, env):
         require(base == ORIGINAL == pin['base'] and head == pin['head'] and pt == pin['tree'] and
                 trees['base'] == pin['base_tree'] and transition.inventory.fingerprint(api, head) == policy['steady_generation'],
                 'unapproved first protected opening')
-        query = urlencode(dict(state='all', base='main', head='EffortlessMetrics:' + ref, per_page=2))
-        history = read(subject.TARGET + '/pulls?' + query)
-        require(isinstance(history, list) and len(history) == 1 and history[0]['id'] == pr['id'] and
-                history[0]['node_id'] == pr['node_id'] and history[0]['number'] == ids['number'],
-                'hosting branch must have one historical PR')
+        prior = hosting_pr(read, ref)
+        require(prior['id'] == pr['id'] and prior['node_id'] == pr['node_id'] and prior['number'] == ids['number'],
+                'wrong hosting PR identity')
         mode = 'hosting'
     else:
-        require(ref == transition.branch_for('rollback', head), 'wrong transition branch')
+        forward = ref == transition.branch_for('forward', head)
+        require(forward or ref == transition.branch_for('rollback', head), 'wrong transition branch')
         s = dict(phase='pull_request', base=base, **ids, trees={**trees, 'preview': pt})
         edge = transition.coordinates(api, s, pin, policy['steady_generation'])
-        require(edge is not None and edge[0] == 'rollback', 'PR is not the preapproved canonical inverse')
-        mode = 'rollback'
+        if forward:
+            require(edge is not None and edge[0] == 'forward', 'PR is not the preapproved forward edge')
+            require_precursor_landing(api, read, base, head)
+            mode = 'forward'
+        else:
+            require(edge is not None and edge[0] == 'rollback', 'PR is not the preapproved canonical inverse')
+            mode = 'rollback'
     live = api.get(subject.TARGET + f'/pulls/{ids["number"]}')
     require(live['id'] == pr['id'] and live['node_id'] == pr['node_id'] and live['created_at'] == pr['created_at'] and live['state'] == 'open' and
             live['draft'] is False and live['base']['sha'] == base and live['head']['sha'] == head and
