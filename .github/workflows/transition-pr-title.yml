@@ -1,0 +1,60 @@
+name: Protected transition PR title
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  transition-title:
+    # Skipped jobs can satisfy a required context. Give other PRs a different name.
+    name: >-
+      ${{ (github.event_name == 'pull_request' && github.event.action == 'opened' &&
+      github.run_attempt == '1' && github.repository == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.repository_id == '1244101844' && github.event.pull_request.draft == false &&
+      github.event.pull_request.base.repo.id == 1244101844 && github.event.pull_request.head.repo.id == 1244101844 &&
+      github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.sha != '' &&
+      github.event.pull_request.head.sha != github.event.pull_request.base.sha &&
+      (github.head_ref == format('codex/19326-native-queue-rollback-{0}', github.event.pull_request.head.sha) ||
+      (github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+      github.head_ref == format('codex/19326-native-queue-hosting-{0}', github.event.pull_request.head.sha)))) && 'validate-title' || 'Transition title (inactive)' }}
+    if: >-
+      ${{ github.event_name == 'pull_request' && github.event.action == 'opened' &&
+      github.run_attempt == '1' && github.repository == 'EffortlessMetrics/perl-lsp-swarm' &&
+      github.repository_id == '1244101844' && github.event.pull_request.draft == false &&
+      github.event.pull_request.base.repo.id == 1244101844 && github.event.pull_request.head.repo.id == 1244101844 &&
+      github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.sha != '' &&
+      github.event.pull_request.head.sha != github.event.pull_request.base.sha &&
+      (github.head_ref == format('codex/19326-native-queue-rollback-{0}', github.event.pull_request.head.sha) ||
+      (github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+      github.head_ref == format('codex/19326-native-queue-hosting-{0}', github.event.pull_request.head.sha))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Read immutable title verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f2dd16faedca0f6583861c303ebc106d8b211e1a
+          sparse-checkout: scripts/ci/transition_pr_title.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Read immutable transition verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: EffortlessMetrics/.github
+          ref: cbc19959a0f06fa494a57eb378b063bc8ad82324
+          path: policy-source
+          sparse-checkout: |
+            .github/queue-policy/subject.py
+            .github/queue-policy/transition.py
+            .github/queue-policy/inventory.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify current transition and title
+        run: python3 -IB scripts/ci/transition_pr_title.py
+        env:
+          GH_TOKEN: ${{ github.token }}

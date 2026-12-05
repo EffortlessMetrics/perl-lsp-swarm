@@ -256,6 +256,20 @@ ruleset_integration_id = 15368
 reason = "The same required context on merge_group has its own read-only producer. Manual PR metadata feedback remains in the separate dispatch workflow."
 
 [[checks]]
+name = "validate-title"
+producer = "repository-job"
+workflow = ".github/workflows/transition-pr-title.yml"
+job = "transition-title"
+workflow_result = "propagate"
+events = ["pull_request"]
+required = true
+policy_role = "required"
+applicability = "conditional"
+enforcement = "github-ruleset"
+ruleset_integration_id = 15368
+reason = "An exact preapproved protected transition opening has a read-only title producer on its preview (#19326)."
+
+[[checks]]
 name = "Rust formatting"
 producer = "repository-job"
 workflow = ".github/workflows/ci.yml"

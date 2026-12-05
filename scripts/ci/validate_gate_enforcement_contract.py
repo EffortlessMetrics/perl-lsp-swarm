@@ -572,6 +572,15 @@ def _bootstrap_publisher(workflow: Workflow, job: Job) -> bool:
                 and job.condition_class == "conditional" and not workflow.path_filtered_events)
 
 
+def required_job_name(workflow: Workflow, job: Job) -> str | None:
+    # Both the check name and its execution guard are covered by this pin.
+    if (workflow.path == ".github/workflows/transition-pr-title.yml" and
+            workflow.sha256 == "463c90809a2994a304b3d963d7ef4c3443afa1b3bd2b56103b0143f9cddecb5f" and
+            job.job_id == "transition-title"):
+        return "validate-title"
+    return job.name if job.name_static else None
+
+
 def build_producer_index(
     workflows: dict[str, Workflow],
 ) -> dict[str, dict[str, list[tuple[str, str]]]]:
@@ -579,8 +588,9 @@ def build_producer_index(
     index: dict[str, dict[str, list[tuple[str, str]]]] = {}
     for workflow in workflows.values():
         for job in workflow.jobs.values():
+            emitted = required_job_name(workflow, job)
             for event in workflow.events:
-                names = (job.name,) if job.name_static and job.name else ()
+                names = (emitted,) if emitted else ()
                 if job.name_expression == READY_NAME_EXPRESSION:
                     # Even a misplaced copy or a skipped job can emit these
                     # names. Include it in duplicate and ownership checks.
@@ -777,6 +787,7 @@ def validate_context(
         findings.append(Finding("workflow_job_missing", name, f"{workflow}:{job_id}"))
         return findings, True
 
+    emitted = required_job_name(workflow_data, job)
     if name == READY_RESULT and READY_EVENT in declared_events:
         if declared_events != [READY_EVENT] or not _ready_publisher(workflow_data, job):
             findings.append(Finding("invalid_ready_publisher", name,
@@ -788,9 +799,9 @@ def validate_context(
                 or set(declared_events) != _bootstrap_events(workflow) or applicability != "conditional"):
             findings.append(Finding("invalid_bootstrap_publisher", name,
                                     "expected the reviewed conditional producer generation and its direct event registrations"))
-    elif not job.name_static or job.name is None:
+    elif emitted is None:
         findings.append(Finding("job_name_not_static", name, f"{workflow}:{job_id} must emit a static direct name"))
-    elif job.name != name:
+    elif emitted != name:
         findings.append(Finding("context_name_mismatch", name, f"workflow emits {job.name!r}"))
 
     actual_producers = producers.get(name, {})

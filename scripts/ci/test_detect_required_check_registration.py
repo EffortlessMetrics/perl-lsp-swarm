@@ -65,6 +65,7 @@ REQUIRED = (
     "validate-title",
 )
 CONDITIONAL_REQUIRED_JOBS = {
+    ("validate-title", "transition-title"),
     ("Perl LSP Rust Small Result", "rust-small-result"),
     ("Compile All Targets (bit-rot guard)", "check-all-targets"),
     ("Conflict marker check", "conflict-markers"),
@@ -457,7 +458,7 @@ class LiveWorkflowStructureTests(unittest.TestCase):
                 self.assertEqual(set(row["events"]), contract._bootstrap_events(workflow.path))
                 self.assertEqual(row["applicability"], "conditional")
                 continue
-            if job is None or job.name != row["name"] or not job.name_static:
+            if job is None or contract.required_job_name(workflow, job) != row["name"]:
                 missing.append(row["name"])
         self.assertEqual([], missing)
 
