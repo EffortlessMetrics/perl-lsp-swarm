@@ -116,6 +116,11 @@ def observe(api, read, policy, event, env):
         require(base == ORIGINAL == pin['base'] and head == pin['head'] and pt == pin['tree'] and
                 trees['base'] == pin['base_tree'] and transition.inventory.fingerprint(api, head) == policy['steady_generation'],
                 'unapproved first protected opening')
+        query = urlencode(dict(state='all', base='main', head='EffortlessMetrics:' + ref, per_page=2))
+        history = read(subject.TARGET + '/pulls?' + query)
+        require(isinstance(history, list) and len(history) == 1 and history[0]['id'] == pr['id'] and
+                history[0]['node_id'] == pr['node_id'] and history[0]['number'] == ids['number'],
+                'hosting branch must have one historical PR')
         mode = 'hosting'
     else:
         require(ref == transition.branch_for('rollback', head), 'wrong transition branch')
