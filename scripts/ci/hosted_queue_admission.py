@@ -122,7 +122,7 @@ def canonical_review(root, number, head, base, reviews):
 
 
 def observe(api, event, env, root=ROOT, review=canonical_review):
-    require(env.get("GITHUB_EVENT_NAME") == "pull_request_target" and event.get("action") == "labeled"
+    require(env.get("GITHUB_EVENT_NAME") == "pull_request" and event.get("action") == "labeled"
             and event.get("label", {}).get("name") == "queue-admission", "explicit admission event required")
     repository = event.get("repository", {})
     require(repository.get("full_name") == REPO and env.get("GITHUB_REPOSITORY") == REPO,
@@ -130,9 +130,13 @@ def observe(api, event, env, root=ROOT, review=canonical_review):
     pr = event["pull_request"]
     number, head = pr["number"], pr["head"]["sha"]
     require(type(number) is int and number > 0 and OID.fullmatch(head), "PR/H identity")
-    source = env.get("GITHUB_WORKFLOW_SHA", "")
-    require(OID.fullmatch(source) and env.get("GITHUB_WORKFLOW_REF") == REPO + "/" + WORKFLOW + "@refs/heads/main",
-            "protected workflow source identity")
+    source = env.get("ADMISSION_SOURCE_SHA", "")
+    preview = env.get("GITHUB_WORKFLOW_SHA", "")
+    ref = f"refs/pull/{number}/merge"
+    require(OID.fullmatch(source) and OID.fullmatch(preview) and len({source, head, preview}) == 3
+            and source == pr.get("base", {}).get("sha") and preview == env.get("GITHUB_SHA") == pr.get("merge_commit_sha")
+            and env.get("GITHUB_REF") == ref and env.get("GITHUB_WORKFLOW_REF") == REPO + "/" + WORKFLOW + "@" + ref,
+            "wrong protected base or PR workflow preview")
     prefix = "/repos/" + REPO
     def source_current():
         repo = api.get(prefix)

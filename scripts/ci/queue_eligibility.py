@@ -87,6 +87,23 @@ def protected(api, root, base):
     return digest(entries),repo["node_id"]
 
 
+def check_caller(root, base, head, preview):
+    """Independently compare the workflow's immutable mode, type and blob on B, H and P."""
+    def entry(rev):
+        return subprocess.check_output(["git", "ls-tree", rev, "--", WORKFLOW], cwd=root, text=True).strip()
+
+    expected = entry(base)
+    require(re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + re.escape(WORKFLOW), expected),
+            "invalid protected admission caller")
+    # The protected reader already obtained B/H for the canonical review. Read
+    # P as an inert object. Neither the issuer nor the group checks out its files.
+    if subprocess.run(["git", "cat-file", "-e", preview + "^{commit}"], cwd=root,
+                      capture_output=True).returncode:
+        subprocess.run(["git", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+                        "--depth=1", "--filter=blob:none", "origin", preview], cwd=root, check=True, timeout=30)
+    require(entry(head) == expected == entry(preview), "untrusted admission workflow on H or P")
+
+
 def page_object(api, url, key):
     rows = []
     for page in range(1, 11):
@@ -105,10 +122,10 @@ def page_object(api, url, key):
 def publisher(api, number, base, head, rid, attempt, complete):
     wf = api.get(PREFIX + "/actions/workflows/queue-admission-request.yml")
     require(wf["path"] == WORKFLOW and wf["state"] == "active" and integer(wf["id"]), "wrong Ready workflow")
-    runs = page_object(api, f"{PREFIX}/actions/workflows/{wf['id']}/runs?event=pull_request_target&head_sha={head}",
+    runs = page_object(api, f"{PREFIX}/actions/workflows/{wf['id']}/runs?event=pull_request&head_sha={head}",
                        "workflow_runs")
     def same_pr(run):
-        require(run["workflow_id"] == wf["id"] and run["path"] == WORKFLOW and run["event"] == "pull_request_target"
+        require(run["workflow_id"] == wf["id"] and run["path"] == WORKFLOW and run["event"] == "pull_request"
                 and run["head_sha"] == head and run["repository"]["id"] == REPO_ID and integer(run["run_number"]),
                 "wrong Ready run provenance")
         return not run["pull_requests"] or any(p["number"] == number for p in run["pull_requests"])
@@ -119,9 +136,11 @@ def publisher(api, number, base, head, rid, attempt, complete):
     require(run["run_attempt"] == attempt == 1 and integer(run["check_suite_id"]) and
             integer(run["actor"]["id"]) and run["actor"]["type"] == "User" and
             run["actor"]["id"] == run["triggering_actor"]["id"], "wrong Ready attempt or actor")
-    for p in run["pull_requests"]:
-        require(p["number"] == number and p["base"]["sha"] == base and p["head"]["sha"] == head and
-                p["base"]["ref"] == "main" and p["base"]["repo"]["id"] == REPO_ID, "Ready run cites another PR")
+    require(len(run["pull_requests"]) == 1, "Ready run lacks a unique PR association")
+    p = run["pull_requests"][0]
+    require(p["number"] == number and p["base"]["sha"] == base and p["head"]["sha"] == head and
+            p["base"]["ref"] == "main" and p["base"]["repo"]["id"] == REPO_ID and
+            p["head"]["repo"]["id"] == REPO_ID, "Ready run cites another PR")
     for other in matches:
         if other["id"] == rid or other["run_number"] < run["run_number"]:
             continue
@@ -182,9 +201,10 @@ process.exitCode = (data.actor === 'dependabot[bot]' || validateTitle(data.pr).o
     require(result.returncode == 0, "current PR title failed protected policy")
 
 
-def current_request(api, number, base, head, run, complete):
+def current_request(api, number, base, head, run, complete, expected_preview=None):
     path = f"{PREFIX}/pulls/{number}"
     pr = api.get(path)
+    require(expected_preview is None or pr["merge_commit_sha"] == expected_preview, "Ready preview changed")
     labels = [x for x in pr["labels"] if x["name"] == "queue-admission"]
     require(pr["number"] == number and pr["state"] == "open" and pr["draft"] is False and
             pr["base"]["sha"] == base and pr["head"]["sha"] == head and pr["base"]["ref"] == "main" and
@@ -273,7 +293,9 @@ def _observe(api, root, number, base, head, rid, attempt, issued=None):
     require(pr["phase"] == "pr_preview_metadata" and pr["head"] == head and pr["base"] == base
             and oid(pr["preview"]) and oid(pr["preview_tree"]) and pr["preview"] not in {base, head},
             "missing exact native preview metadata")
-    require(request == current_request(api,number,base,head,run,complete) and history == review_rows(api,number)[1] and
+    check_caller(root, base, head, pr["preview"])
+    require(request == current_request(api,number,base,head,run,complete,expected_preview=pr["preview"]) and
+            history == review_rows(api,number)[1] and
             generation == protected(api,root,base), "eligibility changed during proof")
     end_run,end_job,end_check,end_marker = publisher(api,number,base,head,rid,attempt,complete)
     require(end_job == job_id and end_check == check_id and end_marker == marker and

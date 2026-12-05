@@ -60,7 +60,7 @@ def recheck_mutable_evidence(api, proof):
     require(ready.review_rows(api, number)[1] == proof["review_history_digest"], "review changed during group check")
     for actor in ("requester", "reviewer"):
         ready.authority(api, {"id": proof[actor + "_id"], "login": proof[actor]})
-    request = ready.current_request(api, number, base, head, run, complete=True)
+    request = ready.current_request(api, number, base, head, run, complete=True, expected_preview=proof["preview"])
     require(request[:4] == (proof["label_id"], proof["label_event_id"], proof["transition_digest"], proof["pr_node_id"]) and ready.digest(request[4]) == proof["title_sha256"],
             "label or current PR changed during group check")
 

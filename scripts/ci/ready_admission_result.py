@@ -17,7 +17,7 @@ WORKFLOW = ".github/workflows/queue-admission-request.yml"
 # Both programs can execute with a repository-read token. Freeze their reviewed
 # bytes independently of the moving main tip; update these pins with their owner.
 POLICY = {
-    "scripts/ci/hosted_queue_admission.py": "341102b437e652dbdd47fda89db723aa596b5b4c",
+    "scripts/ci/hosted_queue_admission.py": "c2f455c1e58aaa0191b5e579fb0cf8e75b6f04f6",
     "scripts/ci/check-pr-semantic-review-currentness.py": "9ba85bf6784c626f74f08060d76f0922201fa5eb",
 }
 
@@ -68,18 +68,18 @@ def native_check(api, event, env):
     wf = api.get(PREFIX + "/actions/workflows/queue-admission-request.yml")
     run = api.get(root)
     require(wf["path"] == WORKFLOW and positive_id(wf["id"]) and wf["state"] == "active" and
-            run["id"] == run_id and run["run_attempt"] == 1 and run["event"] == "pull_request_target" and
+            run["id"] == run_id and run["run_attempt"] == 1 and run["event"] == "pull_request" and
             run["workflow_id"] == wf["id"] and run["path"] == WORKFLOW and run["repository"]["id"] == REPO_ID and
             run["status"] == "in_progress" and run.get("conclusion") is None and run["head_sha"] == h and
             positive_id(run["check_suite_id"]), "native run does not own this H")
     require(event["sender"]["type"] == "User" and positive_id(event["sender"]["id"]) and
             event["sender"]["id"] == run["actor"]["id"] == run["triggering_actor"]["id"] and
             str(event["sender"]["id"]) == env["GITHUB_ACTOR_ID"], "label actor mismatch")
-    # GitHub can omit these associations for fork PRs. The protected webhook
-    # supplies the PR identity; any association it does provide must agree.
+    require(len(run["pull_requests"]) == 1, "native run lacks a unique PR association")
     for item in run["pull_requests"]:
         require(item["number"] == n and item["head"]["sha"] == h and item["base"]["sha"] == b
-                and item["base"]["repo"]["id"] == REPO_ID, "native run cites a different PR")
+                and item["base"]["repo"]["id"] == REPO_ID and item["head"]["repo"]["id"] == REPO_ID,
+                "native run cites a different PR")
     jobs = api.get(root + "/jobs?per_page=100")
     require(jobs["total_count"] == len(jobs["jobs"]) == 1, "ambiguous native publisher")
     job = jobs["jobs"][0]
@@ -131,7 +131,9 @@ def complete_history(root, base, head):
 def _admit(policy, api, event, env, root, verify_pr):
     p = event["pull_request"]
     source = env["ADMISSION_SOURCE_SHA"]
-    require(source == env["GITHUB_WORKFLOW_SHA"] == p["base"]["sha"] and source != p["head"]["sha"], "wrong H/B")
+    preview = env["GITHUB_WORKFLOW_SHA"]
+    require(source == p["base"]["sha"] and preview == env["GITHUB_SHA"] == p["merge_commit_sha"]
+            and len({source, p["head"]["sha"], preview}) == 3, "wrong B/H/P")
     checked_label(p, source, event["label"])
     cid = native_check(api, event, env)
     pr_path = f"{PREFIX}/pulls/{p['number']}"
@@ -164,7 +166,7 @@ def _admit(policy, api, event, env, root, verify_pr):
         require(proof["phase"] == "pr_preview_metadata" and proof["base"] == source and proof["head"] == p["head"]["sha"]
                 and all(isinstance(proof[key], str) and re.fullmatch("[0-9a-f]{40}", proof[key])
                         and proof[key] != "0" * 40 for key in ("preview", "preview_tree"))
-                and proof["preview"] not in {source, p["head"]["sha"]}, "missing exact PR preview metadata")
+                and proof["preview"] == preview, "missing exact PR preview metadata")
         return proof
 
     proof = current_pr_proof()
