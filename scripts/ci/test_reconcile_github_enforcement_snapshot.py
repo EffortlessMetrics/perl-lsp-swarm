@@ -676,6 +676,31 @@ class EnforcementSnapshotTests(unittest.TestCase):
         self.assertEqual(1, len(validated["contexts"]))
         self.assertEqual("Classic Required", validated["contexts"][0]["name"])
 
+    def test_pr_and_group_can_bind_the_same_check_with_different_reachability(self) -> None:
+        static = self.event_split_static_receipt()
+        opening, group = static["subjects"]["contexts"]
+        opening["applicability"] = "conditional"
+        group["applicability"] = "always-or-scoped-noop"
+        before = copy.deepcopy(static)
+        self.assertEqual(1, len(model.validate_static(static)["contexts"]))
+        self.assertEqual(before, static)
+        group["events"] = ["pull_request"]
+        with self.assertRaisesRegex(model.ContractError, "without disjoint events"):
+            model.validate_static(static)
+
+    def test_event_specific_reachability_cannot_hide_another_binding_or_inactive_producer(self) -> None:
+        for field, value in (("classic_app_id", 999), ("workflow_result", "advisory"),
+                             ("applicability", "planned"), ("applicability", "not-applicable"),
+                             ("applicability", "unknown")):
+            with self.subTest(field=field, value=value):
+                static = self.event_split_static_receipt()
+                opening, group = static["subjects"]["contexts"]
+                opening.update(applicability="conditional", workflow_result="propagate")
+                group.update(applicability="always-or-scoped-noop", workflow_result="propagate")
+                group[field] = value
+                with self.assertRaises(model.ContractError):
+                    model.validate_static(static)
+
     def test_same_name_rows_with_conflicting_identities_fail_closed(self) -> None:
         static = self.event_split_static_receipt()
         static["subjects"]["contexts"][1]["policy_role"] = "advisory"

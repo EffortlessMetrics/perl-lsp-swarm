@@ -674,6 +674,14 @@ def validate_static(raw: Any) -> dict[str, Any]:
             for key, value in entry.items()
             if key not in {"name", "workflow", "job", "events"}
         }
+        if "applicability" in entry:
+            applicability = text(entry["applicability"], f"{field}.applicability")
+            if applicability not in {"always-or-scoped-noop", "conditional", "planned", "not-applicable"}:
+                raise ContractError(f"{field}.applicability is unsupported: {applicability!r}")
+            # A ruleset binds the same name/app across events. Each workflow
+            # retains its own reachability in the exact-source catalog.
+            if events and applicability in {"always-or-scoped-noop", "conditional"}:
+                identity["applicability"] = "active"
         row = {
             "name": name,
             "producer": text(entry["producer"], f"{field}.producer"),
