@@ -38,7 +38,7 @@ jobs:
       - name: Read immutable title verifier
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 6e8441bcb518409897464a21de85d78f4e610c60
+          ref: f2dd16faedca0f6583861c303ebc106d8b211e1a
           sparse-checkout: scripts/ci/transition_pr_title.py
           sparse-checkout-cone-mode: false
           persist-credentials: false

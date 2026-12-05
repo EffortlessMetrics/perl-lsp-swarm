@@ -482,7 +482,7 @@ def read_workflow_catalog(root: Path) -> dict[str, Workflow]:
 def required_job_name(workflow: Workflow, job: Job) -> str | None:
     # Both the check name and its execution guard are covered by this pin.
     if (workflow.path == ".github/workflows/transition-pr-title.yml" and
-            workflow.sha256 == "c59185458593885ad083484a3c38f3cbb845d538ebc7d8634c7663012506eace" and
+            workflow.sha256 == "463c90809a2994a304b3d963d7ef4c3443afa1b3bd2b56103b0143f9cddecb5f" and
             job.job_id == "transition-title"):
         return "validate-title"
     return job.name if job.name_static else None
