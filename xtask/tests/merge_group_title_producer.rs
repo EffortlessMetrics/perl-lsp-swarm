@@ -201,8 +201,31 @@ fn pr_path_does_not_subscribe_to_merge_group() -> TestResult {
     let workflow = pr_workflow()?;
     let on = workflow.get("on").ok_or("on block")?;
     assert!(on.get("merge_group").is_none(), "merge_group has one dedicated producer");
-    assert!(on.get("pull_request_target").is_some());
+    let events = on.as_mapping().ok_or("expected title workflow events")?;
     assert!(on.get("workflow_dispatch").is_some());
+    if let Some(target) = on.get("pull_request_target") {
+        assert_eq!(events.len(), 2, "legacy metadata writer has two event sources");
+        assert_eq!(target, &serde_yaml_ng::from_str::<Value>(
+            "types: [opened, edited, reopened, synchronize]"
+        )?);
+    } else {
+        assert_eq!(events.len(), 1, "installed metadata writer is manual-only");
+    }
+    let path = project_root()?.join(".github/workflows/transition-pr-title.yml");
+    let preview: Value = serde_yaml_ng::from_str(&fs::read_to_string(path)?)?;
+    assert_eq!(preview.get("on"), Some(&serde_yaml_ng::from_str::<Value>(
+        "pull_request: {branches: [main], types: [opened]}"
+    )?));
+    assert_eq!(preview.get("permissions"), Some(&serde_yaml_ng::from_str::<Value>(
+        "contents: read\npull-requests: read"
+    )?));
+    let title = job(&preview, "transition-title")?;
+    assert!(title.get("permissions").is_none(), "title job inherits read-only permissions");
+    let guard = title.get("if").and_then(Value::as_str).ok_or("missing transition guard")?;
+    let expression = guard.strip_prefix("${{ ").and_then(|s| s.strip_suffix(" }}"))
+        .ok_or("unexpected guard syntax")?;
+    let name = format!("${{{{ ({expression}) && 'validate-title' || 'Transition title (inactive)' }}}}");
+    assert_eq!(title.get("name").and_then(Value::as_str), Some(name.as_str()));
     Ok(())
 }
 
