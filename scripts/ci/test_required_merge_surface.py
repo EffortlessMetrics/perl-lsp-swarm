@@ -157,6 +157,15 @@ class RequiredMergeSurfaceTests(unittest.TestCase):
         group = yaml.safe_load((ROOT / '.github/workflows/ci-group.yml').read_text(encoding='utf-8'))
         self.assertEqual(group['jobs']['integration-required']['name'], 'Compile All Targets (bit-rot guard)')
         self.assertIn('check-all-targets', group['jobs']['integration-required']['needs'])
+        self.assertEqual(steps[2], {
+            'name': 'Run the installer authority and composite-action contracts on its exact preview',
+            'if': "github.event_name == 'pull_request'",
+            'env': {'BASE_SHA': '${{ github.event.pull_request.base.sha }}',
+                    'HEAD_SHA': '${{ github.event.pull_request.head.sha }}',
+                    'PREVIEW_SHA': '${{ github.sha }}'},
+            'run': 'bash scripts/ci/installer_auxiliary_contracts.sh "$BASE_SHA" "$HEAD_SHA" "$PREVIEW_SHA"',
+        })
+        steps = steps[:2] + steps[3:]
         self.assertEqual(len(steps), 10)
         self.assertEqual(job['needs'], ['draft-pr-check', 'preflight-latest-check', 'conflict-markers', 'rust-formatting', 'public-api-pr'])
         self.assertEqual(job['if'], "always() && (needs.draft-pr-check.outputs.bootstrap == 'true' || "
