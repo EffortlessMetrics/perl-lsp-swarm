@@ -1,0 +1,238 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 293d72a0ff..f203d1bdcc 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -48,7 +48,7 @@ jobs:
+     outputs:
+       run_ci: ${{ steps.guard.outputs.run_ci }}
+       subject: ${{ steps.guard.outputs.subject }}
+-      api_scope: ${{ steps.facade.outputs.selected }}
++      api_scope: ${{ github.event_name == 'pull_request' && steps.guard.outputs.run_ci == 'true' && 'true' || steps.facade.outputs.selected }}
+     steps:
+       - name: Verify fresh maintainer opt-in for this preview
+         id: bootstrap
+@@ -153,7 +153,7 @@ jobs:
+     timeout-minutes: 15
+     needs: [draft-pr-check, preflight-latest-check]
+     if: >-
+-      (github.event_name != 'pull_request') &&
++      (github.event_name != 'pull_request' || (github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
+       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
+     outputs:
+       windows_runner: ${{ steps.scope.outputs.windows_runner }}
+@@ -215,7 +215,6 @@ jobs:
+     timeout-minutes: 45
+     needs: [platform-overrides]
+     if: >-
+-      (github.event_name != 'pull_request') &&
+       (needs.platform-overrides.outputs.windows_runner == 'true')
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+@@ -298,7 +297,7 @@ jobs:
+     continue-on-error: true
+     needs: [draft-pr-check, preflight-latest-check]
+     if: >-
+-      (github.event_name != 'pull_request') &&
++      (github.event_name != 'pull_request' || (github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
+       ((github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+       needs.draft-pr-check.outputs.run_ci == 'true' &&
+       needs.preflight-latest-check.outputs.is_latest == 'true')
+@@ -485,8 +484,8 @@ jobs:
+     timeout-minutes: 25
+     needs: [draft-pr-check, preflight-latest-check]
+     if: >-
+-      (github.event_name != 'pull_request') &&
+-      (github.event_name == 'merge_group' &&
++      (github.event_name != 'pull_request' || (github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
++      ((github.event_name == 'merge_group' || github.event_name == 'pull_request') &&
+       needs.draft-pr-check.outputs.run_ci == 'true' &&
+       needs.preflight-latest-check.outputs.is_latest == 'true')
+     env:
+@@ -589,8 +588,8 @@ jobs:
+     timeout-minutes: 25
+     needs: [draft-pr-check, preflight-latest-check]
+     if: >-
+-      (github.event_name != 'pull_request') &&
+-      (github.event_name == 'merge_group' &&
++      (github.event_name != 'pull_request' || (github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
++      ((github.event_name == 'merge_group' || github.event_name == 'pull_request') &&
+       needs.draft-pr-check.outputs.run_ci == 'true' &&
+       needs.preflight-latest-check.outputs.is_latest == 'true')
+     permissions:
+@@ -694,7 +693,7 @@ jobs:
+     continue-on-error: true
+     needs: [draft-pr-check, preflight-latest-check]
+     if: >-
+-      (github.event_name != 'pull_request') &&
++      (github.event_name != 'pull_request' || (github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
+       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
+     # #11943 bound arm: the tier's single CARGO_TARGET_DIR measured 83 GiB on
+     # cold-cache branches (runs 32697324730 / 32697144932) against ~83-84 GiB of
+@@ -1157,7 +1156,7 @@ jobs:
+             --suite-name pr-fast
+
+       - name: Upload PR-fast test results to Codecov
+-        if: always() && hashFiles('target/receipts/receipt.json') != '' && env.CODECOV_TOKEN != ''
++        if: always() && github.event_name != 'pull_request' && hashFiles('target/receipts/receipt.json') != '' && env.CODECOV_TOKEN != ''
+         continue-on-error: true
+         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+         with:
+@@ -1188,7 +1187,7 @@ jobs:
+     continue-on-error: true
+     needs: [draft-pr-check, preflight-latest-check]
+     if: >-
+-      (github.event_name != 'pull_request') &&
++      (github.event_name != 'pull_request' || (github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
+       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
+     # #19045: sibling of pr-smoke that runs the pr_fast tier without the
+     # fatal pre-flight floor, so the tier emits verdicts again. pr-smoke
+@@ -1703,7 +1702,7 @@ jobs:
+     # + conflict guard to reduce end-to-end merge-gate wall time.
+     needs: [draft-pr-check, conflict-markers, preflight-latest-check]
+     if: >-
+-      (github.event_name != 'pull_request') &&
++      (github.event_name != 'pull_request' || (github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
+       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
+     strategy:
+       fail-fast: false
+@@ -2080,7 +2079,7 @@ jobs:
+           if-no-files-found: warn
+
+       - name: Upload gate shard test results to Codecov
+-        if: always() && env.CODECOV_TOKEN != ''
++        if: always() && github.event_name != 'pull_request' && env.CODECOV_TOKEN != ''
+         continue-on-error: true
+         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+         with:
+@@ -2226,7 +2225,7 @@ jobs:
+     # successful by GitHub protection. The classifier emits explicit scoped
+     # no-ops for draft/superseded routes and fails closed otherwise.
+     if: >-
+-      (github.event_name != 'pull_request') &&
++      (github.event_name != 'pull_request' || (github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
+       (always())
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+@@ -2355,7 +2354,7 @@ jobs:
+     # UX suite does not consume pr-smoke artifacts/results; parallelize after preflight.
+     needs: [draft-pr-check, preflight-latest-check]
+     if: >-
+-      (github.event_name != 'pull_request') &&
++      (github.event_name != 'pull_request' || (github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
+       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
+     # Run on every PR push — advisory UX regression evidence (not branch-protection
+     # required; see .ci/policies/required-checks.toml for this job).
+@@ -2521,7 +2520,7 @@ jobs:
+             --suite-name ux-regression
+
+       - name: Upload UX regression test results to Codecov
+-        if: always() && env.CODECOV_TOKEN != ''
++        if: always() && github.event_name != 'pull_request' && env.CODECOV_TOKEN != ''
+         continue-on-error: true
+         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+         with:
+@@ -2598,7 +2597,7 @@ jobs:
+     # for the grown contract tail.
+     # Same shape as #5425: raise the knob when runners/base outgrow it.
+     timeout-minutes: 35
+-    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
++    needs: [draft-pr-check, preflight-latest-check, conflict-markers, platform-overrides, repository-contract, public-api-pr, semver-pr, pr-smoke, pr-fast-unblocked, merge-gate-shards, ux-tests, lsp-memory-smoke, rust-formatting, windows-platform-smoke]
+     if: >-
+       (github.event_name != 'pull_request' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
+       (always())
+@@ -2648,6 +2647,27 @@ jobs:
+           gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
+           python3 -IB "$policy"
+
++      - name: Require every restored legacy PR worker on the authenticated preview
++        if: always() && github.event_name == 'pull_request'
++        env:
++          LEGACY_NEEDS: ${{ toJSON(needs) }}
++        shell: bash
++        run: |
++          set -euo pipefail
++          python3 - <<'PYTHON'
++          import json, os
++          jobs = json.loads(os.environ["LEGACY_NEEDS"])
++          required = "platform-overrides repository-contract public-api-pr semver-pr pr-smoke pr-fast-unblocked merge-gate-shards ux-tests lsp-memory-smoke rust-formatting".split()
++          if any(jobs[name]["result"] != "success" for name in required):
++              raise SystemExit("Legacy PR qualification failed or is incomplete")
++          requested = jobs["platform-overrides"]["outputs"]["windows_runner"]
++          if requested not in {"true", "false"}:
++              raise SystemExit("Legacy platform scope is missing")
++          expected = "success" if requested == "true" else "skipped"
++          if jobs["windows-platform-smoke"]["result"] != expected:
++              raise SystemExit("Legacy Windows result disagrees with the verified scope")
++          PYTHON
++
+       - name: Verify checkout before compiling
+         shell: bash
+         run: |
+@@ -2709,7 +2729,7 @@ jobs:
+     timeout-minutes: 15
+     needs: [draft-pr-check, preflight-latest-check]
+     if: >-
+-      (github.event_name != 'pull_request') &&
++      (github.event_name != 'pull_request' || (github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
+       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+@@ -2814,7 +2834,9 @@ jobs:
+   # retired (#9959). Settings-app promotion of this context remains #7087.
+   rust-formatting:
+     name: Rust formatting
+-    if: github.event_name != 'pull_request'
++    needs: draft-pr-check
++    if: >-
++      !cancelled() && (github.event_name != 'pull_request' || (github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true'))
+     runs-on: ubuntu-24.04
+     timeout-minutes: 10
+     env:
+diff --git a/scripts/ci/test_native_ci_group.py b/scripts/ci/test_native_ci_group.py
+index a3666e1772..5d447d7746 100644
+--- a/scripts/ci/test_native_ci_group.py
++++ b/scripts/ci/test_native_ci_group.py
+@@ -68,7 +68,29 @@ class NativeCI(NativeGitFixture):
+         self.assertNotIn('native-pr-contracts', JOBS)
+         self.assertNotIn('workflow-security-group', JOBS)
+         self.assertEqual(set(JOBS['check-all-targets']['needs']),
+-                         {'draft-pr-check', 'preflight-latest-check', 'conflict-markers'})
++                         {'draft-pr-check', 'preflight-latest-check', 'conflict-markers',
++                          'platform-overrides', 'windows-platform-smoke', 'repository-contract', 'public-api-pr',
++                          'semver-pr', 'pr-smoke', 'pr-fast-unblocked', 'merge-gate-shards', 'ux-tests',
++                          'lsp-memory-smoke', 'rust-formatting'})
++
++
++    def test_legacy_pr_worker_floor(self):
++        names = JOBS['check-all-targets']['needs']
++        step = 'Require every restored legacy PR worker on the authenticated preview'
++        for windows in ['false', 'true']:
++            states = {name: {'result': 'success', 'outputs': {}} for name in names}
++            states['platform-overrides']['outputs']['windows_runner'] = windows
++            states['windows-platform-smoke']['result'] = 'success' if windows == 'true' else 'skipped'
++            self.assertEqual(self.step('check-all-targets', step, {'LEGACY_NEEDS': json.dumps(states)}).returncode, 0)
++            for name in set(names) - {'draft-pr-check', 'preflight-latest-check', 'conflict-markers'}:
++                for result in ('failure', 'cancelled', 'missing'):
++                    with self.subTest(windows=windows, name=name, result=result):
++                        broken = deepcopy(states)
++                        if result == 'missing':
++                            del broken[name]
++                        else:
++                            broken[name]['result'] = result
++                        self.assertNotEqual(self.step('check-all-targets', step, {'LEGACY_NEEDS': json.dumps(broken)}).returncode, 0)
+
+     def test_native_admission_and_attempt(self):
+         good=self.step('draft-pr-check','guard')
+diff --git a/xtask/src/tasks/workflow_trigger_lint.rs b/xtask/src/tasks/workflow_trigger_lint.rs
+index 2a20b7d08b..6de31ef3c4 100644
+--- a/xtask/src/tasks/workflow_trigger_lint.rs
++++ b/xtask/src/tasks/workflow_trigger_lint.rs
+@@ -453,7 +453,7 @@ fn evaluate_scoped_entry(
+     // Any changed source must earn a fresh digest against the bootstrap event tests.
+     let bootstrap_digest = match workflow {
+         ".github/workflows/ci.yml" => {
+-            Some("247700a263743ff127432aafc16567db15ba6342cb083ac15c42c5e2a63c0b79")
++            Some("11bf01133320ca6b87816b98132d9bec07dfe89ac5a20299c419ae55c41c117c")
+         }
+         ".github/workflows/em-ci-routed-rust.yml" => {
+             Some("680c02e85b5bc24eae2cc1eb5997b28db96919dd4c7ae4511944b1dd8aea9ab6")
