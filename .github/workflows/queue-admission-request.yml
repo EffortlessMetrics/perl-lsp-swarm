@@ -1,7 +1,7 @@
 name: Queue Admission Request
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     types: [labeled]
 
@@ -13,8 +13,8 @@ permissions:
 
 jobs:
   ready-result:
-    name: ${{ github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false && github.run_attempt == 1 && github.event.pull_request.base.repo.id == 1244101844 && github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.base.sha == github.sha && github.event.pull_request.head.sha != '' && github.event.pull_request.head.sha != github.sha && 'Perl LSP CI Result' || 'Queue admission (inactive)' }}
-    if: github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false && github.run_attempt == 1 && github.event.pull_request.base.repo.id == 1244101844 && github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.base.sha == github.sha && github.event.pull_request.head.sha != '' && github.event.pull_request.head.sha != github.sha
+    name: ${{ github.event_name == 'pull_request' && github.repository == 'EffortlessMetrics/perl-lsp-swarm' && github.repository_id == '1244101844' && github.event.action == 'labeled' && github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false && github.run_attempt == 1 && github.event.pull_request.base.repo.id == 1244101844 && github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.base.ref == 'main' && github.sha == github.event.pull_request.merge_commit_sha && github.sha != github.event.pull_request.base.sha && github.event.pull_request.head.sha != github.event.pull_request.base.sha && github.event.pull_request.head.sha != '' && github.event.pull_request.head.sha != github.sha && 'Perl LSP CI Result' || 'Queue admission (inactive)' }}
+    if: github.event_name == 'pull_request' && github.repository == 'EffortlessMetrics/perl-lsp-swarm' && github.repository_id == '1244101844' && github.event.action == 'labeled' && github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false && github.run_attempt == 1 && github.event.pull_request.base.repo.id == 1244101844 && github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.base.ref == 'main' && github.sha == github.event.pull_request.merge_commit_sha && github.sha != github.event.pull_request.base.sha && github.event.pull_request.head.sha != github.event.pull_request.base.sha && github.event.pull_request.head.sha != '' && github.event.pull_request.head.sha != github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -24,16 +24,22 @@ jobs:
         with:
           script: |
             const {owner, repo} = context.repo;
-            const source = process.env.GITHUB_WORKFLOW_SHA;
+            const preview = process.env.GITHUB_WORKFLOW_SHA;
             const repository = owner + '/' + repo;
             const target = context.payload.pull_request.base;
-            const request = '.github/workflows/queue-admission-request.yml@refs/heads/main';
+            const pr = context.payload.pull_request;
+            const source = target.sha;
+            const workflow = '.github/workflows/queue-admission-request.yml';
+            const previewRef = 'refs/pull/' + pr.number + '/merge';
             if (repository !== 'EffortlessMetrics/perl-lsp-swarm' ||
                 context.payload.repository.id !== 1244101844 || target.repo.id !== 1244101844 ||
-                context.eventName !== 'pull_request_target' || context.payload.action !== 'labeled' ||
+                context.eventName !== 'pull_request' || context.payload.action !== 'labeled' ||
                 context.payload.label.name !== 'queue-admission' || context.payload.pull_request.draft !== false ||
-                process.env.GITHUB_WORKFLOW_REF !== repository + '/' + request || target.ref !== 'main' ||
-                !/^[0-9a-f]{40}$/.test(source) || /^0+$/.test(source) || target.sha !== source)
+                !Number.isSafeInteger(pr.number) || pr.number !== context.payload.number || pr.head.repo.id !== 1244101844 ||
+                process.env.GITHUB_REF !== previewRef || process.env.GITHUB_WORKFLOW_REF !== repository + '/' + workflow + '@' + previewRef ||
+                preview !== process.env.GITHUB_SHA || preview !== pr.merge_commit_sha || target.ref !== 'main' ||
+                !/^[0-9a-f]{40}$/.test(preview) || /^0+$/.test(preview) || new Set([source,pr.head.sha,preview]).size !== 3 ||
+                !/^[0-9a-f]{40}$/.test(source) || /^0+$/.test(source))
               throw Error('Ready admission lacks an exact protected caller');
             const {data: r} = await github.rest.repos.get({owner, repo});
             const {data: b} = await github.rest.repos.getBranch({owner, repo, branch: 'main'});
@@ -42,6 +48,14 @@ jobs:
                 b.commit.sha !== source || ref.ref !== 'refs/heads/main' ||
                 ref.object.type !== 'commit' || ref.object.sha !== source)
               throw Error('Protected caller moved or is unavailable');
+            const caller = async revision => {
+              const {data} = await github.rest.repos.getContent({owner, repo, path: workflow, ref: revision});
+              if (data.type !== 'file' || data.path !== workflow || !/^[0-9a-f]{40}$/.test(data.sha))
+                throw Error('Admission workflow blob unavailable');
+              return data.sha;
+            };
+            if (await caller(source) !== await caller(preview))
+              throw Error('PR preview changed the protected admission caller');
             core.setOutput('sha', source);
 
       - name: Load only the authenticated admission source
@@ -100,7 +114,7 @@ jobs:
           [[ "$PHASE" == ready_metadata_admission && "$CHECK_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$PREVIEW_TREE" =~ ^[0-9a-f]{40}$ && "$PREVIEW_TREE" != 0000000000000000000000000000000000000000 ]]
           [[ "$PREVIEW" =~ ^[0-9a-f]{40}$ && "$PREVIEW" != "$EXPECTED_HEAD" && "$PREVIEW" != "$EXPECTED_BASE" && "$PREVIEW" != 0000000000000000000000000000000000000000 ]]
-          [[ "$VERIFIED_SOURCE" == "$EXPECTED_BASE" && "$VERIFIED_SOURCE" == "$GITHUB_WORKFLOW_SHA" ]]
-          [[ "$GITHUB_EVENT_NAME" == pull_request_target && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$VERIFIED_SOURCE" == "$EXPECTED_BASE" && "$PREVIEW" == "$GITHUB_WORKFLOW_SHA" && "$PREVIEW" == "$GITHUB_SHA" ]]
+          [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_RUN_ATTEMPT" == 1 ]]
           [[ "$SUBJECT" == "$EXPECTED_BASE:$EXPECTED_HEAD:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
           printf 'Ready metadata on H `%s` passed (check %s, preview `%s`, tree `%s`). Product proof is required on the merge group.\n' "$EXPECTED_HEAD" "$CHECK_ID" "$PREVIEW" "$PREVIEW_TREE" >> "$GITHUB_STEP_SUMMARY"

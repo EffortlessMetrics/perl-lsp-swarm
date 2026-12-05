@@ -20,16 +20,16 @@ def verify_member(api, root, number, base, head):
     ready.require(wf["path"] == ready.WORKFLOW and wf["state"] == "active" and ready.integer(wf["id"]),
                   "wrong protected Ready publisher")
     runs = ready.page_object(api, f"{ready.PREFIX}/actions/workflows/{wf['id']}/runs"
-                             f"?event=pull_request_target&head_sha={head}", "workflow_runs")
+                             f"?event=pull_request&head_sha={head}", "workflow_runs")
     relevant = []
     for run in runs:
         prs = run["pull_requests"]
         ready.require(run["workflow_id"] == wf["id"] and run["path"] == ready.WORKFLOW
-                      and run["repository"]["id"] == ready.REPO_ID and run["event"] == "pull_request_target"
+                      and run["repository"]["id"] == ready.REPO_ID and run["event"] == "pull_request"
                       and run["head_sha"] == head and ready.integer(run["run_number"]) and isinstance(prs, list)
                       and all(ready.integer(pr["number"]) for pr in prs), "ambiguous Ready workflow history")
-        # GitHub may omit PR associations. Only the protected, independently
-        # reconstructed receipt can disambiguate such a run.
+        # An unassociated newer run may belong to this H. Do not skip it during
+        # discovery; the selected publisher must positively identify this PR.
         if not prs or any(pr["number"] == number for pr in prs):
             relevant.append(run)
     ready.require(len({r["run_number"] for r in relevant}) == len(relevant), "duplicate Ready run number")

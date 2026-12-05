@@ -166,7 +166,9 @@ print(json.dumps(value))
                     if root_available:
                         paths = calls.read_text().splitlines()
                         self.assertLessEqual(len(paths), 100, paths)
-                        self.assertFalse(any("workflows/ci.yml" in path or "event=pull_request&" in path for path in paths))
+                        self.assertFalse(any("workflows/ci.yml" in path or "event=pull_request_target" in path for path in paths))
+                        expected = f"{membership.PREFIX}/actions/workflows/71/runs?event=pull_request&head_sha={self.f.h}&per_page=100&page=1"
+                        self.assertEqual({path for path in paths if "event=pull_request&" in path}, {expected})
                         self.assertIn("eligibility_digest=" + self.w["receipt_sha256"], out.read_text().splitlines())
                     else:
                         self.assertEqual(out.read_text(), "")

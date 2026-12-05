@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class Fake:
     def __init__(self):
         self.repo = {"id": 12, "node_id":"R_12", "full_name":q.REPO,"default_branch":"main"}
-        self.pr = {"number":3,"state":"open","draft":False,"head":{"sha":H},
+        self.pr = {"number":3,"merge_commit_sha":"f"*40,"state":"open","draft":False,"head":{"sha":H},
                    "base":{"ref":"main","sha":T,"repo":{"id":12}},"user":{"login":"author"}}
         self.branch = {"name":"main","protected":True,"commit":{"sha":T}}
         self.ref = {"ref":"refs/heads/main","object":{"sha":T,"type":"commit"}}
@@ -59,8 +59,9 @@ class Admission(unittest.TestCase):
         self.api=Fake()
         self.event={"action":"labeled","label":{"name":"queue-admission"},"repository":self.api.repo,
                     "pull_request":self.api.pr,"sender":{"type":"User","login":"requester"}}
-        self.env={"GITHUB_EVENT_NAME":"pull_request_target","GITHUB_REPOSITORY":q.REPO,
-                  "GITHUB_WORKFLOW_SHA":T,"GITHUB_WORKFLOW_REF":q.REPO+'/'+q.WORKFLOW+'@refs/heads/main',
+        self.env={"GITHUB_EVENT_NAME":"pull_request","GITHUB_REPOSITORY":q.REPO,
+                  "ADMISSION_SOURCE_SHA":T,"GITHUB_WORKFLOW_SHA":"f"*40,"GITHUB_SHA":"f"*40,"GITHUB_REF":"refs/pull/3/merge",
+                  "GITHUB_WORKFLOW_REF":q.REPO+'/'+q.WORKFLOW+'@refs/pull/3/merge',
                   "GITHUB_ACTOR":"requester","GITHUB_TRIGGERING_ACTOR":"requester",
                   "GITHUB_RUN_ID":"41","GITHUB_RUN_ATTEMPT":"1"}
     def run_admission(self):
@@ -75,8 +76,8 @@ class Admission(unittest.TestCase):
             with self.subTest(action=action):
                 self.event['action']=action
                 with self.assertRaises(RuntimeError):self.run_admission()
-    def test_non_target_refuses(self):
-        for event in ['pull_request','workflow_dispatch','merge_group','push']:
+    def test_other_event_families_refuse(self):
+        for event in ['pull_request_target','workflow_dispatch','merge_group','push']:
             with self.subTest(event=event):
                 self.env['GITHUB_EVENT_NAME']=event
                 with self.assertRaises(RuntimeError):self.run_admission()
@@ -123,7 +124,7 @@ class Admission(unittest.TestCase):
         self.api.branch['protected']=True;self.api.ref['object']['sha']='c'*40
         with self.assertRaises(RuntimeError):self.run_admission()
     def test_wrong_workflow_refuses(self):
-        self.env['GITHUB_WORKFLOW_REF']=q.REPO+'/'+q.WORKFLOW+'@refs/pull/3/merge'
+        self.env['GITHUB_WORKFLOW_REF']=q.REPO+'/'+q.WORKFLOW+'@refs/heads/main'
         with self.assertRaises(RuntimeError):self.run_admission()
     def test_shared_publishing_account_is_not_a_separate_veto(self):
         self.api.pr['user']['login']='reviewer'
@@ -165,13 +166,15 @@ class CanonicalSharedPublisher(unittest.TestCase):
         self.git('add','subject.txt');self.git('commit','-qm','head');self.head=self.git('rev-parse','HEAD')
         self.api=Fake();self.api.pr['head']['sha']=self.head
         self.api.pr['base']['sha']=self.base
+        self.api.branch['commit']['sha']=self.base;self.api.ref['object']['sha']=self.base
         self.api.pr['user']['login']='publisher'
         self.api.reviews=[self.review(self.head,self.base)]
         self.event={'action':'labeled','label':{'name':'queue-admission'},'repository':self.api.repo,
                     'pull_request':copy.deepcopy(self.api.pr),'sender':{'type':'User','login':'requester'}}
-        self.env={'GITHUB_EVENT_NAME':'pull_request_target','GITHUB_REPOSITORY':q.REPO,
-                  'GITHUB_WORKFLOW_SHA':T,'GITHUB_WORKFLOW_REF':q.REPO+'/'+q.WORKFLOW+'@refs/heads/main',
-                  'GITHUB_ACTOR':'requester','GITHUB_TRIGGERING_ACTOR':'requester','ADMISSION_SOURCE_SHA':T,
+        self.env={'GITHUB_EVENT_NAME':'pull_request','GITHUB_REPOSITORY':q.REPO,
+                  'GITHUB_WORKFLOW_SHA':'f'*40,'GITHUB_SHA':'f'*40,'GITHUB_REF':'refs/pull/3/merge',
+                  'GITHUB_WORKFLOW_REF':q.REPO+'/'+q.WORKFLOW+'@refs/pull/3/merge',
+                  'GITHUB_ACTOR':'requester','GITHUB_TRIGGERING_ACTOR':'requester','ADMISSION_SOURCE_SHA':self.base,
                   'GITHUB_RUN_ID':'41','GITHUB_RUN_ATTEMPT':'1'}
     def git(self,*args):
         # Fixture object creation must not depend on the caller's signing key.

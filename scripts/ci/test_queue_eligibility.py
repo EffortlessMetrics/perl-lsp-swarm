@@ -58,13 +58,13 @@ class Eligibility(unittest.TestCase):
         cls.policy = cls.ready.protected_policy(cls.root,cls.b)
 
     def setUp(self):
-        a = label_controls.Provider(self.b,self.h,copy.deepcopy(self.review))
+        a = label_controls.Provider(self.b,self.h,copy.deepcopy(self.review),self.p)
         self.a = a
         a.pr.update(node_id="PR_fixture",mergeable=True,title="Queue proof (#123)",user={"login":"author"})
         for login,i in (("requester",100),("reviewer",200)):
             a.rows[f"/collaborators/{login}/permission"]["user"]["id"]=i
         a.run.update(run_number=51,created_at="2026-12-01T12:00:05Z")
-        self.url=f"/actions/workflows/71/runs?event=pull_request_target&head_sha={self.h}&per_page=100&page=1"
+        self.url=f"/actions/workflows/71/runs?event=pull_request&head_sha={self.h}&per_page=100&page=1"
         a.rows[self.url]={"total_count":1,"workflow_runs":[a.run]}
         self.joburl="/actions/runs/41/attempts/1/jobs?per_page=100&page=1"
         a.rows[self.joburl]={"total_count":1,"jobs":[a.job]}
@@ -102,6 +102,26 @@ class Eligibility(unittest.TestCase):
                           w["schema"],w["ready_job_id"],w["ready_check_id"]),(801,444,100,200,"ready_metadata_admission","native-enqueue-eligibility.v2",777,803))
         self.events.append(dict(event="added_to_merge_queue"))
         self.assertEqual(w,self.current())
+
+    def test_group_rejects_substituted_caller_on_either_immutable_subject(self):
+        # Use real commit/tree entries. Equal labels, step markers, and regular
+        # file names cannot authorize edited bytes or a symlink on H or P.
+        # The temporary index keeps the protected working tree on B.
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            env = {**os.environ, "GIT_INDEX_FILE": str(Path(td) / "index")}
+            def git(*args, data=None):
+                return subprocess.check_output(["git", "-C", self.root, *args], env=env,
+                                               input=data, text=True).strip()
+            for mode, data in (("100644", "changed caller"), ("120000", "other.yml")):
+                with self.subTest(mode=mode):
+                    git("read-tree", self.h)
+                    blob = git("hash-object", "-w", "--stdin", data=data)
+                    git("update-index", "--cacheinfo", f"{mode},{blob},{q.WORKFLOW}")
+                    changed = git("commit-tree", git("write-tree"), "-p", self.b, "-m", "substitution")
+                    for head, preview in ((changed, self.p), (self.h, changed)):
+                        with self.assertRaisesRegex(ValueError, "untrusted admission workflow"):
+                            q.check_caller(self.root, self.b, head, preview)
 
     def test_changed_title_function_is_not_executed(self):
         # A locally materialized immutable control, without changing fixture B.

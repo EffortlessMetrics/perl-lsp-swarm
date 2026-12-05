@@ -21,20 +21,20 @@ SPEC.loader.exec_module(ready)
 
 
 class Provider:
-    def __init__(self, base, head, review):
+    def __init__(self, base, head, review, preview="f"*40):
         repo = {"id": ready.REPO_ID, "full_name": ready.REPO, "node_id": "R_fixture", "default_branch": "main"}
         label = {"id": 55, "name": "queue-admission"}
         user = {"id": 100, "type": "User", "login": "requester"}
-        pr = {"number": 7, "state": "open", "draft": False, "head": {"sha": head, "repo": {"id":ready.REPO_ID}},
+        pr = {"number": 7, "merge_commit_sha":preview, "state": "open", "draft": False, "head": {"sha": head, "repo": {"id":ready.REPO_ID}},
               "base": {"sha": base, "ref": "main", "repo": repo}, "labels": [label]}
         self.event = copy.deepcopy({"repository": repo, "sender": user, "action": "labeled", "number": 7,
                                     "label": label, "pull_request": pr})
-        self.env = {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_REPOSITORY": ready.REPO,
-                    "GITHUB_WORKFLOW_SHA": base, "ADMISSION_SOURCE_SHA": base, "GITHUB_ACTOR": "requester",
+        self.env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REPOSITORY": ready.REPO,
+                    "GITHUB_WORKFLOW_SHA": preview, "GITHUB_SHA":preview, "GITHUB_REF":"refs/pull/7/merge", "ADMISSION_SOURCE_SHA": base, "GITHUB_ACTOR": "requester",
                     "GITHUB_TRIGGERING_ACTOR": "requester", "GITHUB_ACTOR_ID": "100", "GITHUB_RUN_ID": "41",
-                    "GITHUB_RUN_ATTEMPT": "1", "GITHUB_WORKFLOW_REF": f"{ready.REPO}/{ready.WORKFLOW}@refs/heads/main"}
+                    "GITHUB_RUN_ATTEMPT": "1", "GITHUB_WORKFLOW_REF": f"{ready.REPO}/{ready.WORKFLOW}@refs/pull/7/merge"}
         self.pr = pr
-        self.run = {"id": 41, "run_attempt": 1, "event": "pull_request_target", "status": "in_progress",
+        self.run = {"id": 41, "run_attempt": 1, "event": "pull_request", "status": "in_progress",
                     "repository": repo, "actor": user, "triggering_actor": user, "conclusion": None,
                     "head_sha": head, "pull_requests": [pr], "check_suite_id": 93, "path": ready.WORKFLOW, "workflow_id": 71}
         self.job = {"id": 777, "name": ready.CHECK, "head_sha": head, "status": "in_progress", "conclusion": None,
@@ -52,7 +52,7 @@ class Provider:
         self.review = True
         for name in ("requester", "reviewer"):
             self.rows[f"/collaborators/{name}/permission"] = {"user": {"login": name}, "permission": "write"}
-        self.proof = {"base": base, "head": head, "preview": "f"*40, "phase": "pr_preview_metadata",
+        self.proof = {"base": base, "head": head, "preview": preview, "phase": "pr_preview_metadata",
                       "preview_tree": "e"*40}
 
     def get(self, path):
@@ -160,6 +160,8 @@ class ReadyAdmission(unittest.TestCase):
         reader = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(reader)
         api = self.api
+        api.env.update(GITHUB_SHA=self.preview,GITHUB_WORKFLOW_SHA=self.preview)
+        api.event["pull_request"]["merge_commit_sha"] = self.preview
         api.pr.update(mergeable=True, merge_commit_sha=self.preview)
         api.rows["/git/ref/pull%2F7%2Fmerge"] = {"ref":"refs/pull/7/merge","object":{"type":"commit","sha":self.preview}}
         tree = subprocess.check_output(["git","-C",self.repo,"rev-parse",self.preview+"^{tree}"],text=True).strip()
@@ -182,8 +184,8 @@ class ReadyAdmission(unittest.TestCase):
             ("check","details_url","https://github.com/other"),("check","status","completed"),
             ("job","check_run_url","https://api.github.com/other"),("job","head_sha",self.base),
             ("job","run_attempt",2),("job","conclusion","skipped"),("check","conclusion","skipped"),
-            ("run","status","completed"),("run","conclusion","cancelled"),("run","workflow_id",72),("run","event","pull_request"),
-            ("run","head_sha",self.base),("run","triggering_actor",{"id":10}),("run","pull_requests",[{"number":8}]),
+            ("run","status","completed"),("run","conclusion","cancelled"),("run","workflow_id",72),("run","event","pull_request_target"),
+            ("run","head_sha",self.base),("run","triggering_actor",{"id":10}),("run","pull_requests",[{"number":8}]),("run","pull_requests",[]),
             ("env","GITHUB_RUN_ATTEMPT","2"),("env","GITHUB_WORKFLOW_SHA",self.head),
             ("env","GITHUB_EVENT_NAME","workflow_dispatch"),("env","GITHUB_ACTOR_ID","99")]
         for field,key,value in changes:
@@ -233,9 +235,47 @@ class ReadyAdmission(unittest.TestCase):
         self.api.verify_pr=rerun
         with self.assertRaisesRegex(ValueError,"changed"): self.admit()
 
+    def test_actual_caller_action_only_releases_protected_base_for_the_current_preview(self):
+        script = self.wf["jobs"]["ready-result"]["steps"][0]["with"]["script"]
+        harness = """
+const [source, fixture] = JSON.parse(require('node:fs').readFileSync(0));
+const { event, env, mode } = fixture;
+Object.assign(process.env, env);
+const base = event.pull_request.base.sha, preview = process.env.GITHUB_SHA;
+const context = {repo:{owner:'EffortlessMetrics',repo:'perl-lsp-swarm'}, payload:event, eventName:process.env.GITHUB_EVENT_NAME};
+const github = {rest:{
+  repos:{
+    get: async () => ({data:event.repository}),
+    getBranch: async () => ({data:{protected:mode!=='unprotected',commit:{sha:base}}}),
+    getContent: async ({path,ref}) => ({data:{type:'file',path,sha:(mode==='caller' && ref===preview?'b':'a').repeat(40)}}),
+  },
+  git:{getRef:async () => ({data:{ref:'refs/heads/main',object:{type:'commit',sha:mode==='moved'?preview:base}}})},
+}};
+const core = {setOutput:(key,value) => {
+  if(key!=='sha' || value!==base || value===preview) throw Error('wrong protected checkout');
+  console.log(value);
+}};
+const AsyncFunction = Object.getPrototypeOf(async()=>{}).constructor;
+new AsyncFunction('context','github','core',source)(context,github,core).catch(()=>{process.exitCode=1});
+"""
+        for mode in ("valid", "unprotected", "moved", "caller", "wrong-ref", "head-source", "target"):
+            with self.subTest(mode=mode):
+                env = dict(self.api.env)
+                if mode == "wrong-ref":
+                    env["GITHUB_REF"] = "refs/pull/8/merge"
+                if mode == "head-source":
+                    env["GITHUB_WORKFLOW_SHA"] = self.head
+                if mode == "target":
+                    env["GITHUB_EVENT_NAME"] = "pull_request_target"
+                record = dict(mode=mode, event=self.api.event, env=env)
+                run = subprocess.run(["node", "-e", harness], input=json.dumps([script, record]),
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode == 0, mode == "valid", run.stderr)
+                self.assertEqual(run.stdout.strip(), self.base if mode == "valid" else "")
+
     def test_exact_source_and_no_candidate_checkout(self):
         self.assertEqual(set(self.wf["jobs"]),{"ready-result"})
-        self.assertEqual(self.wf[True],{"pull_request_target":{"branches":["main"],"types":["labeled"]}})
+        self.assertEqual(self.wf[True],{"pull_request":{"branches":["main"],"types":["labeled"]}})
         self.assertTrue(all(v=="read" for v in self.wf["permissions"].values()))
         job=self.wf["jobs"]["ready-result"]
         steps=job["steps"]
