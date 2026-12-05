@@ -87,7 +87,8 @@ class TitleChecks(unittest.TestCase):
         ids = dict(number=3, head=h, preview=p, ref=native_ref)
         self.check.subject.pr_subject = Mock(return_value=(ids,tree,1244101844,ref))
         self.check.subject.commit = Mock(return_value={"tree":{"sha":tree}})
-        self.check.transition.branch_for = Mock(return_value=ref)
+        self.check.transition.branch_for = lambda mode, sha: "codex/19326-native-queue-" + (
+            "bootstrap-" if mode == "forward" else "rollback-") + sha
         self.check.transition.coordinates = Mock(return_value=None)
         env = dict(GITHUB_WORKFLOW_SHA=p, GITHUB_WORKFLOW_REF=f"{PRODUCT[7:]}/{self.check.WORKFLOW}@{native_ref}",
                    GITHUB_ACTOR="maintainer")
@@ -102,6 +103,29 @@ class TitleChecks(unittest.TestCase):
         env["GITHUB_WORKFLOW_SHA"] = h
         with self.assertRaisesRegex(ValueError, "wrong preview workflow"):
             observe()
+
+    def test_installer_must_directly_follow_the_hosting_squash(self):
+        check = self.check
+        repo = SimpleNamespace()
+        b, h, original, hosting = MAIN, HEAD, check.ORIGINAL, check.HOSTING_HEAD
+        ref = "codex/19326-native-queue-hosting-" + hosting
+        prior = {"head": {"sha": hosting}}
+        history = lambda _: [prior]
+        check.transition.product_pr = Mock(return_value=prior)
+        check.transition.merged = Mock()
+        def commit(tree, parent):
+            return {"tree":{"sha":tree}, "parents":[{"sha":parent}]}
+        objects = {b:commit(CHANGE, original), hosting:commit(CHANGE, original), h:commit(HEAD,b)}
+        check.subject.commit = lambda _api, _repo, sha: objects[sha]
+        check.require_precursor_landing(repo, history, b, h)
+        check.transition.merged.assert_called_once_with(prior, b, original)
+        check.transition.product_pr.assert_called_once_with(repo, prior, ref)
+        for key, replacement in ((b,commit(HEAD,original)), (b,commit(CHANGE,h)),
+                                 (h,commit(HEAD,original)), (hosting,commit(CHANGE,b))):
+            with self.subTest(key=key), patch.dict(objects,{key:replacement}), self.assertRaises(ValueError):
+                check.require_precursor_landing(repo, history, b, h)
+        with self.assertRaisesRegex(ValueError, "one historical PR"):
+            check.require_precursor_landing(repo, lambda _: [prior, prior], b, h)
 
     def test_title_uses_pinned_javascript_and_live_metadata(self):
         src = (ROOT/self.check.TITLE).read_bytes()

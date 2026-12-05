@@ -20,6 +20,8 @@ jobs:
       github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.sha != '' &&
       github.event.pull_request.head.sha != github.event.pull_request.base.sha &&
       (github.head_ref == format('codex/19326-native-queue-rollback-{0}', github.event.pull_request.head.sha) ||
+      (github.event.pull_request.base.sha != 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+      github.head_ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha)) ||
       (github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
       github.head_ref == format('codex/19326-native-queue-hosting-{0}', github.event.pull_request.head.sha)))) && 'validate-title' || 'Transition title (inactive)' }}
     if: >-
@@ -30,6 +32,8 @@ jobs:
       github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.sha != '' &&
       github.event.pull_request.head.sha != github.event.pull_request.base.sha &&
       (github.head_ref == format('codex/19326-native-queue-rollback-{0}', github.event.pull_request.head.sha) ||
+      (github.event.pull_request.base.sha != 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+      github.head_ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha)) ||
       (github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
       github.head_ref == format('codex/19326-native-queue-hosting-{0}', github.event.pull_request.head.sha))) }}
     runs-on: ubuntu-24.04
@@ -38,7 +42,7 @@ jobs:
       - name: Read immutable title verifier
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: f2dd16faedca0f6583861c303ebc106d8b211e1a
+          ref: a1e41f886346ac5fc7a44feaa306a52ee49f778b
           sparse-checkout: scripts/ci/transition_pr_title.py
           sparse-checkout-cone-mode: false
           persist-credentials: false

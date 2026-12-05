@@ -1468,6 +1468,19 @@ def load_tests(loader, standard_tests, pattern):
 
 
 class BootstrapPublisherTests(unittest.TestCase):
+    def test_transition_title_requires_the_pinned_successor_source(self):
+        path = ".github/workflows/transition-pr-title.yml"
+        root = SCRIPT.parents[2]
+        flow = contract._parse_workflow(root / path, path)
+        job = flow.jobs["transition-title"]
+        self.assertIn("codex/19326-native-queue-bootstrap-{0}", job.name_expression)
+        producers = contract.build_producer_index({path: flow})
+        self.assertEqual(producers["validate-title"], {"pull_request": [(path, job.job_id)]})
+        # Giving an edited guard a static required name cannot reauthorize that source.
+        static = job._replace(name="validate-title", name_static=True)
+        changed = flow._replace(sha256="0" * 64, jobs={job.job_id: static})
+        self.assertNotIn("validate-title", contract.build_producer_index({path: changed}))
+
     def test_reviewed_sources_and_scope_are_exact(self):
         root = SCRIPT.parents[2]
         for (path, job_id), (name, _) in contract.BOOTSTRAP_NAMES.items():

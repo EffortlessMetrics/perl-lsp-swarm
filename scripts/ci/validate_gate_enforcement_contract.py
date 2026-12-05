@@ -574,10 +574,10 @@ def _bootstrap_publisher(workflow: Workflow, job: Job) -> bool:
 
 def required_job_name(workflow: Workflow, job: Job) -> str | None:
     # Both the check name and its execution guard are covered by this pin.
-    if (workflow.path == ".github/workflows/transition-pr-title.yml" and
-            workflow.sha256 == "463c90809a2994a304b3d963d7ef4c3443afa1b3bd2b56103b0143f9cddecb5f" and
-            job.job_id == "transition-title"):
-        return "validate-title"
+    if workflow.path == ".github/workflows/transition-pr-title.yml" and job.job_id == "transition-title":
+        if workflow.sha256 == "71772516b1db14520a7388a244fed0a5a5a2605c621d289e33409e204d980079":
+            return "validate-title"
+        return None
     return job.name if job.name_static else None
 
 

@@ -448,6 +448,15 @@ class LiveWorkflowStructureTests(unittest.TestCase):
         ]
         cls.workflows = _live_workflows()
 
+    def test_successor_preview_has_one_conditional_title_registration(self) -> None:
+        path = ".github/workflows/transition-pr-title.yml"
+        row, = (r for r in self.required_rows if r["name"] == "validate-title" and "pull_request" in r["events"])
+        self.assertEqual((row["workflow"], row["job"], row["events"], row["applicability"], row["ruleset_integration_id"]),
+                         (path, "transition-title", ["pull_request"], "conditional", GITHUB_ACTIONS_APP))
+        job = self.workflows[path].jobs[row["job"]]
+        self.assertIn("codex/19326-native-queue-bootstrap-{0}", job.name_expression)
+        self.assertEqual(contract.required_job_name(self.workflows[path], job), row["name"])
+
     def test_every_required_name_has_an_exact_event_producer(self) -> None:
         missing = []
         for row in self.required_rows:
