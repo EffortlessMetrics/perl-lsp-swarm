@@ -1,8 +1,20 @@
 name: Sublime real-host exact-source
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Exact native group and attempt completed by every editor host
+        value: >-
+          ${{ github.event_name == 'merge_group'
+          && jobs.host-journey.outputs.cell_ubuntu_latest == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && jobs.host-journey.outputs.cell_macos_latest == jobs.host-journey.outputs.cell_ubuntu_latest
+          && jobs.host-journey.outputs.cell_windows_latest == jobs.host-journey.outputs.cell_ubuntu_latest
+          && jobs.host-journey.outputs.cell_ubuntu_latest || '' }}
   pull_request:
+    branches-ignore: [main]
     paths:
+      - 'scripts/ci/self_test_group_receipt.py'
       - "clients/sublime/**"
       - "scripts/sublime/**"
       - "crates/perl-lsp-rs/**"
@@ -22,6 +34,10 @@ concurrency:
 
 jobs:
   host-journey:
+    outputs:
+      cell_ubuntu_latest: ${{ steps.editor_group.outputs.cell_ubuntu_latest }}
+      cell_macos_latest: ${{ steps.editor_group.outputs.cell_macos_latest }}
+      cell_windows_latest: ${{ steps.editor_group.outputs.cell_windows_latest }}
     name: Sublime host / ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -39,6 +55,9 @@ jobs:
       PERLLSP_LSP_REF: cc9f5201d9f053d9ab67aa0ea575b494fd133803
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.PERLLSP_SOURCE_SHA }}
+          persist-credentials: false
 
       - name: Build the exact current-source server candidate
         run: cargo build --locked --release -p perllsp
@@ -182,3 +201,12 @@ jobs:
           path: target/sublime-host/*.json
           if-no-files-found: error
           retention-days: 30
+
+      - name: Record completed native editor host
+        id: editor_group
+        if: success() && github.event_name == 'merge_group'
+        working-directory: .
+        shell: bash
+        env:
+          EDITOR_CELL: ${{ matrix.os }}
+        run: python -IB scripts/ci/self_test_group_receipt.py --cell "$EDITOR_CELL"

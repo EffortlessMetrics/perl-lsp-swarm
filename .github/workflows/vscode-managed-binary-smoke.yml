@@ -1,10 +1,22 @@
 name: VS Code Managed Binary Smoke
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Exact native group and attempt completed by every editor host
+        value: >-
+          ${{ github.event_name == 'merge_group'
+          && jobs.managed-binary-smoke.outputs.cell_windows_latest == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && jobs.managed-binary-smoke.outputs.cell_ubuntu_latest == jobs.managed-binary-smoke.outputs.cell_windows_latest
+          && jobs.managed-binary-smoke.outputs.cell_macos_latest == jobs.managed-binary-smoke.outputs.cell_windows_latest
+          && jobs.perl5-alias-smoke.outputs.cell_alias == jobs.managed-binary-smoke.outputs.cell_windows_latest
+          && jobs.managed-binary-smoke.outputs.cell_windows_latest || '' }}
   workflow_dispatch: {}
   pull_request:
-    branches: [main, master]
+    branches: [master]
     paths:
+      - 'scripts/ci/self_test_group_receipt.py'
       - 'vscode-extension/**'
       - 'scripts/tests/windows-owned-suspend.ps1'
       - 'scripts/tests/test-windows-owned-suspend.ps1'
@@ -14,13 +26,17 @@ on:
 
 concurrency:
   group: vscode-managed-binary-smoke-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 
 permissions:
   contents: read
 
 jobs:
   managed-binary-smoke:
+    outputs:
+      cell_windows_latest: ${{ steps.editor_group.outputs.cell_windows_latest }}
+      cell_ubuntu_latest: ${{ steps.editor_group.outputs.cell_ubuntu_latest }}
+      cell_macos_latest: ${{ steps.editor_group.outputs.cell_macos_latest }}
     name: VS Code smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -37,6 +53,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Install Perl
@@ -118,7 +135,18 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Record completed native editor host
+        id: editor_group
+        if: success() && github.event_name == 'merge_group'
+        working-directory: .
+        shell: bash
+        env:
+          EDITOR_CELL: ${{ matrix.os }}
+        run: python -IB scripts/ci/self_test_group_receipt.py --cell "$EDITOR_CELL"
+
   perl5-alias-smoke:
+    outputs:
+      cell_alias: ${{ steps.editor_group.outputs.cell_alias }}
     # Real-client alias proof for the perl/perl5 language-ID contract (#7699):
     # a perl5-classified document must flow activation → client → server with
     # published diagnostics and a provider result. Runs the focused smoke with
@@ -135,6 +163,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Install Perl
@@ -163,3 +192,12 @@ jobs:
           path: target/receipts/vscode-smoke/perl5-alias/**
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Record completed native editor host
+        id: editor_group
+        if: success() && github.event_name == 'merge_group'
+        working-directory: .
+        shell: bash
+        env:
+          EDITOR_CELL: alias
+        run: python -IB scripts/ci/self_test_group_receipt.py --cell "$EDITOR_CELL"

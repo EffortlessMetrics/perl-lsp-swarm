@@ -1,6 +1,15 @@
 name: VS Code Current-Source Linux Smoke
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Exact native group and attempt completed by every editor host
+        value: >-
+          ${{ github.event_name == 'merge_group'
+          && jobs.current-source-linux-smoke.outputs.cell_1_125_0 == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && jobs.current-source-linux-smoke.outputs.cell_stable == jobs.current-source-linux-smoke.outputs.cell_1_125_0
+          && jobs.current-source-linux-smoke.outputs.cell_1_125_0 || '' }}
   workflow_dispatch:
     inputs:
       accepted_base_sha:
@@ -10,8 +19,9 @@ on:
   pull_request:
     # The installed-byte leaf stacks on #16981 until its observer lands.
     # Remove this temporary base when #16991 retargets to main.
-    branches: [main, master, codex/6056-installed-identity]
+    branches: [master, codex/6056-installed-identity]
     paths:
+      - 'scripts/ci/self_test_group_receipt.py'
       - 'vscode-extension/**'
       - 'crates/perl-lsp*/**'
       - 'crates/perllsp/**'
@@ -25,7 +35,7 @@ concurrency:
   # preserved and GitHub coalesces superseded pending heads to the latest one.
   # Manual diagnostics use a run-unique group, so they neither cancel nor
   # starve the pull-request lane.
-  group: ${{ github.event_name == 'workflow_dispatch' && format('vscode-current-source-linux-smoke-manual-{0}', github.run_id) || format('vscode-current-source-linux-smoke-pr-{0}', github.event.pull_request.number) }}
+  group: ${{ github.event_name == 'merge_group' && format('vscode-current-source-linux-smoke-group-{0}-{1}', github.run_id, github.run_attempt) || github.event_name == 'workflow_dispatch' && format('vscode-current-source-linux-smoke-manual-{0}', github.run_id) || format('vscode-current-source-linux-smoke-pr-{0}', github.event.pull_request.number) }}
   cancel-in-progress: false
 
 permissions:
@@ -33,6 +43,9 @@ permissions:
 
 jobs:
   current-source-linux-smoke:
+    outputs:
+      cell_1_125_0: ${{ steps.editor_group.outputs.cell_1_125_0 }}
+      cell_stable: ${{ steps.editor_group.outputs.cell_stable }}
     name: Current-source Linux smoke (${{ matrix.vscode_version }})
     runs-on: ubuntu-24.04
     # 30 minutes: the packaged journeys now include the crash-recovery legs
@@ -54,7 +67,7 @@ jobs:
       RUST_BACKTRACE: 1
       PERL_LSP_VSCODE_VERSION: ${{ matrix.vscode_version }}
       PERL_LSP_SMOKE_SUBJECT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-      PERL_LSP_SMOKE_CONCURRENCY_GROUP: ${{ github.event_name == 'workflow_dispatch' && format('vscode-current-source-linux-smoke-manual-{0}', github.run_id) || format('vscode-current-source-linux-smoke-pr-{0}', github.event.pull_request.number) }}
+      PERL_LSP_SMOKE_CONCURRENCY_GROUP: ${{ github.event_name == 'merge_group' && format('vscode-current-source-linux-smoke-group-{0}-{1}', github.run_id, github.run_attempt) || github.event_name == 'workflow_dispatch' && format('vscode-current-source-linux-smoke-manual-{0}', github.run_id) || format('vscode-current-source-linux-smoke-pr-{0}', github.event.pull_request.number) }}
 
     steps:
       - name: Checkout
@@ -62,6 +75,24 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ env.PERL_LSP_SMOKE_SUBJECT_SHA }}
+          persist-credentials: false
+
+      - name: Bind cumulative native VSIX comparison base
+        if: github.event_name == 'merge_group'
+        id: group_base
+        working-directory: .
+        shell: bash
+        env:
+          EVENT_BASE: ${{ github.event.merge_group.base_sha }}
+          EVENT_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EVENT_BASE" =~ ^[0-9a-f]{40}$ && "$EVENT_HEAD" == "$GITHUB_SHA" ]]
+          test "$(git rev-parse --verify 'HEAD^{commit}')" = "$GITHUB_SHA"
+          protected=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
+          git merge-base --is-ancestor "$protected" "$EVENT_BASE"
+          git merge-base --is-ancestor "$EVENT_BASE" "$EVENT_HEAD"
+          echo "protected=$protected" >> "$GITHUB_OUTPUT"
 
       - name: Record runner measurement start
         working-directory: .
@@ -125,7 +156,7 @@ jobs:
           PERL_LSP_DAP_PATH: ${{ runner.temp }}/perl-lsp-current-source-target/release/perl-dap
           PERL_LSP_PACKAGE_BASE_MODE: ${{ github.event_name == 'pull_request' && 'pull_request' || 'accepted' }}
           PERL_LSP_PACKAGE_PR_BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
-          PERL_LSP_PACKAGE_BASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.accepted_base_sha || '' }}
+          PERL_LSP_PACKAGE_BASE_SHA: ${{ github.event_name == 'merge_group' && steps.group_base.outputs.protected || github.event_name == 'workflow_dispatch' && inputs.accepted_base_sha || '' }}
           PERL_LSP_SERVER_SOURCE_SHA: ${{ env.PERL_LSP_SMOKE_SUBJECT_SHA }}
           PERL_LSP_SMOKE_SOURCE_LABEL: hosted-linux-current-source
           PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST: '1'
@@ -147,7 +178,7 @@ jobs:
           PERL_LSP_DAP_PATH: ${{ runner.temp }}/perl-lsp-current-source-target/release/perl-dap
           PERL_LSP_PACKAGE_BASE_MODE: ${{ github.event_name == 'pull_request' && 'pull_request' || 'accepted' }}
           PERL_LSP_PACKAGE_PR_BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
-          PERL_LSP_PACKAGE_BASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.accepted_base_sha || '' }}
+          PERL_LSP_PACKAGE_BASE_SHA: ${{ github.event_name == 'merge_group' && steps.group_base.outputs.protected || github.event_name == 'workflow_dispatch' && inputs.accepted_base_sha || '' }}
           PERL_LSP_SERVER_SOURCE_SHA: ${{ env.PERL_LSP_SMOKE_SUBJECT_SHA }}
           PERL_LSP_SMOKE_SOURCE_LABEL: hosted-linux-installed-first-hour
           PERL_LSP_SMOKE_RECEIPTS_DIR: ${{ github.workspace }}/target/receipts/vscode-smoke/installed-first-hour-stable
@@ -201,9 +232,8 @@ jobs:
               'repository': os.environ['PERL_LSP_SMOKE_REPOSITORY'],
               'subject': {
                   'kind': (
-                      'pull_request_head'
-                      if os.environ['PERL_LSP_SMOKE_TRIGGER'] == 'pull_request'
-                      else 'manual_dispatch_ref'
+                      {'pull_request': 'pull_request_head', 'workflow_dispatch': 'manual_dispatch_ref',
+                       'merge_group': 'merge_group_head'}[os.environ['PERL_LSP_SMOKE_TRIGGER']]
                   ),
                   'pull_request': as_int('PERL_LSP_SMOKE_PR_NUMBER'),
                   'ref': os.environ['PERL_LSP_SMOKE_REF'],
@@ -269,3 +299,12 @@ jobs:
           path: target/receipts/vscode-smoke/**
           if-no-files-found: error
           retention-days: 14
+
+      - name: Record completed native editor host
+        id: editor_group
+        if: success() && github.event_name == 'merge_group'
+        working-directory: .
+        shell: bash
+        env:
+          EDITOR_CELL: ${{ matrix.vscode_version }}
+        run: python -IB scripts/ci/self_test_group_receipt.py --cell "$EDITOR_CELL"

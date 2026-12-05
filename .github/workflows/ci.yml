@@ -2484,19 +2484,6 @@ jobs:
         if: steps.ux_tests.outcome == 'failure'
         run: exit 1
 
-  workflow-security-group:
-    if: github.event_name == 'merge_group' && github.event.action == 'checks_requested'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/workflow-security-group.yml
-
-  native-pr-contracts:
-    if: github.event_name == 'merge_group'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/native-pr-contracts.yml
-
   # ── Compile All Targets: catch integration-test + bench bit-rot ───────
   check-all-targets:
     name: ${{ github.event_name == 'merge_group' && 'Compile All Targets (bit-rot guard)' || 'Manual compile all targets' }}
@@ -2513,16 +2500,12 @@ jobs:
     # for the grown contract tail.
     # Same shape as #5425: raise the knob when runners/base outgrow it.
     timeout-minutes: 35
-    needs: [draft-pr-check, preflight-latest-check, conflict-markers, native-pr-contracts, workflow-security-group]
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
     if: always()
     steps:
       - name: Require the exact CI subject and both prerequisites
         shell: bash
         env:
-          SECURITY_RESULT: ${{ needs.workflow-security-group.result }}
-          SECURITY_SUBJECT: ${{ needs.workflow-security-group.outputs.subject }}
-          CONTRACTS_RESULT: ${{ needs.native-pr-contracts.result }}
-          CONTRACTS_SUBJECT: ${{ needs.native-pr-contracts.outputs.subject }}
           CONFLICT_RESULT: ${{ needs.conflict-markers.result }}
           CONFLICT_SUBJECT: ${{ needs.conflict-markers.outputs.subject }}
           GUARD_RESULT: ${{ needs.draft-pr-check.result }}
@@ -2533,12 +2516,7 @@ jobs:
           PREFLIGHT_SUBJECT: ${{ needs.preflight-latest-check.outputs.subject }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
-            [[ "$SECURITY_RESULT" == success && "$SECURITY_SUBJECT" == "$CI_BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
-            [[ "$CONTRACTS_RESULT" == success && "$CONTRACTS_SUBJECT" == "$CI_BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
-          else
-            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$CONTRACTS_RESULT" == skipped && "$SECURITY_RESULT" == skipped ]]
-          fi
+          [[ "$GITHUB_EVENT_NAME" == merge_group || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
           [[ "$CONFLICT_RESULT" == success && "$CONFLICT_SUBJECT" == "$CI_BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
           [[ "$GUARD_RESULT" == success && "$PREFLIGHT_RESULT" == success && "$RUN_CI" == true && "$IS_LATEST" == true ]]
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && ! "$GITHUB_SHA" =~ ^0+$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]

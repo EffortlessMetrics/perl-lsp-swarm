@@ -28,6 +28,8 @@ emacs-train-context-contract emacs-train-packet-contract publish-dry-run
 release-history sublime-package-contract vim-hermetic-host
 vscode-prebuilt-payload-adapter zed-integration-candidate ux-regression-gate
 vscode-installed-first-hour-windows
+ci-security dependency-review post-merge-corpus-ratchet sublime-real-host
+vscode-current-source-linux-smoke vscode-managed-binary-smoke
 """.split())
 PREFIX = "pr-portfolio-"
 
@@ -148,19 +150,40 @@ def verify(needs, expected):
     require(len(parts) == 4 and parts[0] != parts[1]
             and all(re.fullmatch(r"[0-9a-f]{40}", sha) and sha != "0" * 40 for sha in parts[:2])
             and all(re.fullmatch(r"[1-9][0-9]*", n) for n in parts[2:]), "invalid native subject")
+    scanner = needs["workflow-security-group"]
+    require(scanner["result"] == "success" and scanner["outputs"].get("subject") == expected,
+            "missing current native workflow security result")
     scope = needs["select"]
     require(scope["result"] == "success" and scope["outputs"]["pr_portfolio_subject"] == expected, "missing group path selection")
     selected = json.loads(scope["outputs"]["pr_portfolio"])
     require(isinstance(selected, list) and selected == sorted(set(selected)) and set(selected) <= CALLED,
             "invalid group path selection")
     require({key[len(PREFIX):] for key in needs if key.startswith(PREFIX)} == CALLED, "incomplete native call roster")
+    sarif = None
     for name in CALLED:
         row = needs[PREFIX + name]
+        field = "scan_subject" if name == "ci-security" else "subject"
         if name in selected:
-            require(row["result"] == "success" and row["outputs"].get("subject") == expected,
+            require(row["result"] == "success" and row["outputs"].get(field) == expected,
                     f"missing current native result from {name}")
+            if name == "dependency-review":
+                policy = scope["outputs"].get("protected_main")
+                require(isinstance(policy, str) and re.fullmatch(r"[0-9a-f]{40}", policy)
+                        and policy != "0" * 40 and row["outputs"].get("policy_sha") == policy,
+                        "dependency review used a different protected policy or comparison base")
+            if name == "ci-security":
+                sarif_id = row["outputs"].get("sarif_artifact_id")
+                digest = row["outputs"].get("sarif_sha256")
+                require(row["outputs"].get("sarif_subject") == expected
+                        and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                        and isinstance(sarif_id, str) and re.fullmatch(r"[1-9][0-9]{0,19}", sarif_id)
+                        and row["outputs"].get("publication_state") == "awaiting_protected_publisher",
+                        "native security scans have no current SARIF artifact awaiting publication")
+                sarif = (sarif_id, digest)
         else:
-            require(row["result"] == "skipped" and not row["outputs"].get("subject"), f"unexpected native job {name}")
+            require(row["result"] == "skipped" and not any(row["outputs"].values()),
+                    f"unexpected native job {name}")
+    return sarif
 
 
 if __name__ == "__main__":
@@ -168,13 +191,21 @@ if __name__ == "__main__":
     parser.add_argument("command", choices=("select", "local", "verify"))
     command = parser.parse_args().command
     if command == "verify":
-        verify(json.loads(os.environ["PORTFOLIO_NEEDS"]), os.environ["SUBJECT"])
+        sarif = verify(json.loads(os.environ["PORTFOLIO_NEEDS"]), os.environ["SUBJECT"])
+        if sarif:
+            artifact_id, digest = sarif
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as summary:
+                print(f"Native dependency security scans completed. SARIF artifact `{artifact_id}` "
+                      f"(file SHA-256 `{digest}`) "
+                      "awaits publication to GitHub code scanning by a protected publisher.", file=summary)
     else:
         base, group, identity = subject()
         if command == "local":
             run_local(base, group, protected_main(base))
         else:
-            selected = selection(base, group, CALLED, protected_main(base))
+            protected = protected_main(base)
+            selected = selection(base, group, CALLED, protected)
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as output:
                 print("selected=" + json.dumps(selected, separators=(",", ":")), file=output)
                 print("subject=" + identity, file=output)
+                print("protected_main=" + protected, file=output)

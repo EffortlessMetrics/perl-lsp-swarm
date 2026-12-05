@@ -16,6 +16,18 @@ DOC = "docs/writeups/2026-06-slow-stochastic-compiler-field-notes.md"
 GROUP = ROOT / ".github/workflows/native-pr-contracts.yml"
 
 
+# The source path is the long-lived PR path policy. These two native calls
+# isolate read-only candidate analysis from the original maintenance writers.
+READ_ONLY_CALLEES = {
+    "ci-security": "ci-security-group",
+    "post-merge-corpus-ratchet": "post-merge-corpus-bounded",
+}
+LOCKFILE_EDITOR_CORPUS = set(READ_ONLY_CALLEES) | {
+    "dependency-review", "sublime-real-host", "vscode-current-source-linux-smoke",
+    "vscode-managed-binary-smoke",
+}
+
+
 class GroupPrPortfolio(unittest.TestCase):
     def test_source_selection_and_component_boundaries(self):
         for pattern, path, expected in [
@@ -59,6 +71,7 @@ class GroupPrPortfolio(unittest.TestCase):
         current = "a" * 40 + ":" + "b" * 40 + ":101:2"
         name = "docs-pr-build"
         needs = {portfolio.PREFIX+n: {"result": "skipped", "outputs": {}} for n in portfolio.CALLED}
+        needs["workflow-security-group"] = {"result": "success", "outputs": {"subject": current}}
         needs["select"] = {"result": "success", "outputs": {
             "pr_portfolio_subject": current, "pr_portfolio": json.dumps([name])}}
         key = portfolio.PREFIX + name
@@ -67,10 +80,11 @@ class GroupPrPortfolio(unittest.TestCase):
         for result, proof in [("success", ""), ("success", current[:-1]+"1"), ("skipped", current),
                               ("failure", current), ("cancelled", current)]:
             with self.subTest(result=result, proof=proof):
-                altered = copy.deepcopy(needs)
-                altered[key] = {"result": result, "outputs": {"subject": proof}}
-                with self.assertRaises(ValueError):
-                    portfolio.verify(altered, current)
+                for dependency in (key, "workflow-security-group"):
+                    altered = copy.deepcopy(needs)
+                    altered[dependency] = {"result": result, "outputs": {"subject": proof}}
+                    with self.assertRaises(ValueError):
+                        portfolio.verify(altered, current)
         for invalid in ("", "B:G:1:2", current[:-1] + "0", current.replace("b" * 40, "a" * 40)):
             altered = copy.deepcopy(needs)
             altered["select"]["outputs"]["pr_portfolio_subject"] = invalid
@@ -84,15 +98,28 @@ class GroupPrPortfolio(unittest.TestCase):
     def test_live_wiring_and_hosted_job_boundaries(self):
         jobs = yaml.safe_load(GROUP.read_bytes())["jobs"]
         gate = jobs["result"]
+        self.assertEqual(yaml.safe_load(GROUP.read_bytes())[True], {"merge_group": {"types": ["checks_requested"]}})
+        self.assertEqual(jobs["workflow-security-group"]["permissions"], {"contents": "read"})
+        self.assertIn("refs/heads/main", gate["if"])
         for name in portfolio.CALLED:
             key = portfolio.PREFIX + name
             self.assertIn(key, gate["needs"])
-            self.assertEqual(jobs[key]["uses"], f"./.github/workflows/{name}.yml")
+            callee = READ_ONLY_CALLEES.get(name, name)
+            self.assertEqual(jobs[key]["uses"], f"./.github/workflows/{callee}.yml")
             self.assertIn(f"'{name}'", jobs[key]["if"])
             self.assertTrue(all(p == "read" for p in jobs[key]["permissions"].values()))
             self.assertNotIn("secrets", jobs[key])
-            workflow = yaml.safe_load((ROOT / ".github/workflows" / (name+".yml")).read_bytes())
-            proof = workflow[True]["workflow_call"]["outputs"]["subject"]["value"]
+            workflow = yaml.safe_load((ROOT / ".github/workflows" / (callee+".yml")).read_bytes())
+            outputs = workflow[True]["workflow_call"]["outputs"]
+            proof = outputs["scan_subject" if name == "ci-security" else "subject"]["value"]
+            if name in LOCKFILE_EDITOR_CORPUS:
+                self.assertEqual(jobs[key]["permissions"], {"contents": "read"})
+                self.assertEqual(workflow.get("permissions"), {"contents": "read"})
+                self.assertIn("jobs.", proof)
+                for job in workflow["jobs"].values():
+                    perms = job.get("permissions", {})
+                    self.assertTrue(all(v == "read" for v in perms.values()), (name, perms))
+                continue
             for key, job in workflow["jobs"].items():
                 if "group_subject" not in (job.get("outputs") or {}):
                     self.assertTrue("github.event_name == 'workflow_dispatch'" in job.get("if", "") or
@@ -104,7 +131,7 @@ class GroupPrPortfolio(unittest.TestCase):
                 receipt_id = "group_receipt" if name == "ci-gate-self-tests" else "portfolio_receipt"
                 self.assertEqual(job["steps"][-1]["id"], receipt_id)
                 self.assertIn("github.event_name == 'merge_group'", job["steps"][-1]["if"])
-        self.assertEqual(set(gate["needs"]), {"select"} | {portfolio.PREFIX+n for n in portfolio.CALLED})
+        self.assertEqual(set(gate["needs"]), {"select", "workflow-security-group"} | {portfolio.PREFIX+n for n in portfolio.CALLED})
         self.assertEqual(gate["steps"][-1]["env"]["PORTFOLIO_NEEDS"], "${{ toJSON(needs) }}")
         for name in portfolio.CALLED | portfolio.LOCAL:
             workflow = yaml.safe_load((ROOT / ".github/workflows" / (name + ".yml")).read_bytes())
@@ -117,6 +144,76 @@ class GroupPrPortfolio(unittest.TestCase):
         for name in portfolio.LOCAL:
             file = ROOT / ".github/workflows" / (name+".yml")
             self.assertTrue(list(portfolio.local_commands(yaml.safe_load(file.read_bytes()))))
+
+    def test_lockfile_editor_and_corpus_paths_select_original_obligations(self):
+        cases = {
+            "Cargo.lock": {"ci-security", "dependency-review", "sublime-real-host", "vscode-current-source-linux-smoke"},
+            ".docker/config": {"ci-security"},
+            "third_party/Cargo.lock": {"dependency-review"},
+            "vscode-extension/package-lock.json": {"dependency-review", "vscode-current-source-linux-smoke", "vscode-managed-binary-smoke"},
+            "scripts/tests/windows-owned-suspend.ps1": {"vscode-managed-binary-smoke"},
+            "crates/perl-lsp-rs/src/lib.rs": {"sublime-real-host", "vscode-current-source-linux-smoke"},
+            ".ci/cpan-top-1000-distributions.txt": {"post-merge-corpus-ratchet"},
+            DOC: set(),
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                def changed(*args):
+                    if args[0] == "diff":
+                        return path.encode() + b"\0"
+                    return (ROOT / args[1].split(":", 1)[1]).read_bytes()
+
+                with mock.patch.object(portfolio, "git", changed):
+                    self.assertEqual(set(portfolio.selection("B", "G", LOCKFILE_EDITOR_CORPUS)), expected)
+
+    def test_security_scan_proof_distinguishes_retention_from_publication(self):
+        current = "a" * 40 + ":" + "b" * 40 + ":101:2"
+        selected = ["ci-security", "dependency-review"]
+        protected = "c" * 40
+        needs = {portfolio.PREFIX+n: {"result": "skipped", "outputs": {}} for n in portfolio.CALLED}
+        needs["select"] = {"result": "success", "outputs": {
+            "pr_portfolio": json.dumps(selected), "pr_portfolio_subject": current, "protected_main": protected}}
+        needs["workflow-security-group"] = {"result": "success", "outputs": {"subject": current}}
+        dependency = needs["pr-portfolio-dependency-review"] = {
+            "result": "success", "outputs": {"subject": current, "policy_sha": protected}}
+        proof = {"scan_subject": current, "sarif_artifact_id": "201",
+                 "sarif_subject": current, "sarif_sha256": "d" * 64,
+                 "publication_state": "awaiting_protected_publisher"}
+        row = needs["pr-portfolio-ci-security"] = {"result": "success", "outputs": proof}
+        self.assertEqual(portfolio.verify(needs, current), ("201", "d" * 64))
+        dependency["outputs"]["policy_sha"] = "d" * 40
+        with self.assertRaisesRegex(ValueError, "different protected policy"):
+            portfolio.verify(needs, current)
+        dependency["outputs"]["policy_sha"] = protected
+        for field, value in [("scan_subject", current[:-1] + "1"), ("sarif_artifact_id", ""),
+                             ("sarif_artifact_id", "0"), ("sarif_subject", current[:-1] + "1"),
+                             ("sarif_sha256", ""), ("publication_state", "published")]:
+            row["outputs"] = {**proof, field: value}
+            with self.assertRaises(ValueError):
+                portfolio.verify(needs, current)
+        row["outputs"] = proof
+        row["result"] = "failure"
+        with self.assertRaises(ValueError):
+            portfolio.verify(needs, current)
+
+    def test_github_reusable_workflow_limit_includes_entire_advisory_tree(self):
+        discovered = set()
+
+        def visit(ref, stack):
+            self.assertNotIn(ref, stack, f"reusable workflow cycle at {ref}")
+            workflow = yaml.safe_load((ROOT / ref).read_bytes())
+            for job in workflow["jobs"].values():
+                target = job.get("uses")
+                if target:
+                    self.assertTrue(target.startswith("./.github/workflows/"), target)
+                    self.assertNotIn(target, stack + [ref])
+                    if target not in discovered:
+                        discovered.add(target)
+                        visit(target, stack + [ref])
+
+        visit("./.github/workflows/native-pr-contracts.yml", [])
+        self.assertIn("./.github/workflows/workflow-security-group.yml", discovered)
+        self.assertLessEqual(len(discovered), 50, sorted(discovered))
 
     def test_protected_sparse_verifier_runs_in_isolated_python(self):
         with tempfile.TemporaryDirectory() as tmp:

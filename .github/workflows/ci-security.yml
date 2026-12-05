@@ -6,7 +6,7 @@ name: CI (Security)
 
 on:
   pull_request:
-    branches: [main, master]
+    branches: [master]
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -16,6 +16,9 @@ on:
       - 'scripts/ci/run-cargo-deny-check.sh'
       - 'scripts/tests/test-run-cargo-deny-check.sh'
       - '.github/workflows/ci-security.yml'
+      - '.github/workflows/ci-security-group.yml'
+      - 'scripts/ci/security_scan_subject.py'
+      - 'scripts/ci/test_native_lockfile_security.py'
       - '.docker/**'
       - 'Dockerfile*'
   push:

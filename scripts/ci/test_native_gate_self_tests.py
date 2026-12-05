@@ -63,13 +63,20 @@ class NativeGateSelfTests(unittest.TestCase):
             env = dict(os.environ, GITHUB_EVENT_PATH=str(root / 'event.json'), GITHUB_REF=REF,
                        GITHUB_EVENT_NAME='merge_group', GITHUB_SHA=head, GITHUB_RUN_ID='99',
                        GITHUB_RUN_ATTEMPT='2', GITHUB_OUTPUT=str(root / 'output'))
-            def run(payload, changes):
+            def run(payload, changes, *args):
                 (root / 'event.json').write_text(json.dumps(payload))
                 (root / 'output').write_text('')
-                result = subprocess.run(['python3', '-IB', ROOT / COMMAND.split()[-1]], cwd=tmp,
+                result = subprocess.run(['python3', '-IB', ROOT / COMMAND.split()[-1], *args], cwd=tmp,
                                         env=env | changes, capture_output=True)
                 return result.returncode, (root / 'output').read_text()
             self.assertEqual(run(event, {}), (0, f'subject={BASE}:{head}:99:2\n'))
+            for cell, key in [('ubuntu-latest', 'cell_ubuntu_latest'), ('1.125.0', 'cell_1_125_0'),
+                              ('stable', 'cell_stable'), ('alias', 'cell_alias')]:
+                self.assertEqual(run(event, {}, '--cell', cell), (0, f'{key}={BASE}:{head}:99:2\n'))
+            for cell in ('', 'a=b', 'ubuntu_latest', 'a\nb'):
+                status, output = run(event, {}, '--cell', cell)
+                self.assertNotEqual(status, 0)
+                self.assertEqual(output, '')
             for delta in ({'GITHUB_EVENT_NAME': 'pull_request'}, {'GITHUB_SHA': BASE},
                           {'GITHUB_REF': 'refs/heads/main'}, {'GITHUB_RUN_ID': '0'},
                           {'GITHUB_RUN_ATTEMPT': '01'}):

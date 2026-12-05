@@ -69,7 +69,7 @@ class WorkflowSecurityGroup(unittest.TestCase):
             BASE_REF="refs/heads/main", EVENT_ACTION="checks_requested", GITHUB_RUN_ID="17",
             GITHUB_RUN_ATTEMPT="2", GITHUB_SHA=self.group, GITHUB_REPOSITORY="EffortlessMetrics/perl-lsp-swarm",
             GITHUB_REPOSITORY_ID="1244101844", GITHUB_WORKFLOW_SHA=self.group,
-            GITHUB_WORKFLOW_REF=f"EffortlessMetrics/perl-lsp-swarm/.github/workflows/ci.yml@{QUEUE}",
+            GITHUB_WORKFLOW_REF=f"EffortlessMetrics/perl-lsp-swarm/.github/workflows/native-pr-contracts.yml@{QUEUE}",
             GITHUB_EVENT_NAME="merge_group", GITHUB_OUTPUT=str(self.runner / "output"),
             RUNNER_TEMP=str(self.runner), PYTHONDONTWRITEBYTECODE="1", RESULT="success",
             SUBJECT=self.subject, BRANCH_RESPONSE=json.dumps({"protected": True, "commit": {"sha": self.base}}),

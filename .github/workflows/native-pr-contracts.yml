@@ -1,22 +1,26 @@
-name: Native PR contracts
+name: Native PR contracts (advisory)
 on:
-  workflow_call:
-    outputs:
-      subject:
-        description: Base, group, run and attempt that completed the selected contracts
-        value: ${{ jobs.result.outputs.subject }}
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   actions: read
   contents: read
 
 jobs:
+  workflow-security-group:
+    if: github.event_name == 'merge_group' && github.event.action == 'checks_requested' && github.event.merge_group.base_ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/workflow-security-group.yml
+
   select:
     if: github.event_name == 'merge_group' && github.event.action == 'checks_requested' && github.event.merge_group.base_ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
       pr_portfolio: ${{ steps.scope.outputs.selected }}
       pr_portfolio_subject: ${{ steps.scope.outputs.subject }}
+      protected_main: ${{ steps.scope.outputs.protected_main }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -296,11 +300,61 @@ jobs:
     permissions:
       contents: read
 
+  pr-portfolio-ci-security:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'ci-security')
+    uses: ./.github/workflows/ci-security-group.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-dependency-review:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'dependency-review')
+    uses: ./.github/workflows/dependency-review.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-post-merge-corpus-ratchet:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'post-merge-corpus-ratchet')
+    uses: ./.github/workflows/post-merge-corpus-bounded.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-sublime-real-host:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'sublime-real-host')
+    uses: ./.github/workflows/sublime-real-host.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-vscode-current-source-linux-smoke:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'vscode-current-source-linux-smoke')
+    uses: ./.github/workflows/vscode-current-source-linux-smoke.yml
+    permissions:
+      contents: read
+
+  pr-portfolio-vscode-managed-binary-smoke:
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'vscode-managed-binary-smoke')
+    uses: ./.github/workflows/vscode-managed-binary-smoke.yml
+    permissions:
+      contents: read
+
   result:
-    if: always() && github.event_name == 'merge_group'
+    name: Native PR contracts result (advisory)
+    if: always() && github.event_name == 'merge_group' && github.event.action == 'checks_requested' && github.event.merge_group.base_ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     needs:
       - select
+      - workflow-security-group
+      - pr-portfolio-ci-security
+      - pr-portfolio-dependency-review
+      - pr-portfolio-post-merge-corpus-ratchet
+      - pr-portfolio-sublime-real-host
+      - pr-portfolio-vscode-current-source-linux-smoke
+      - pr-portfolio-vscode-managed-binary-smoke
       - pr-portfolio-corpus-windows-reparse-proof
       - pr-portfolio-dap-editor-transport
       - pr-portfolio-dap-scorecard

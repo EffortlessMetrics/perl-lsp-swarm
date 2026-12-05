@@ -43,7 +43,7 @@ jobs:
           [[ "$BASE_REF" == refs/heads/main && "$GROUP_REF" == refs/heads/gh-readonly-queue/main/?* ]]
           git check-ref-format "$GROUP_REF"
           [[ "$GROUP_REF" == "$GITHUB_REF" && "$GROUP" == "$GITHUB_SHA" && "$BASE" != "$GROUP" ]]
-          [[ "$GITHUB_WORKFLOW_SHA" == "$GROUP" && "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/ci.yml@$GROUP_REF" ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$GROUP" && "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/native-pr-contracts.yml@$GROUP_REF" ]]
           for oid in "$BASE" "$GROUP"; do
             [[ "$oid" =~ ^[0-9a-f]{40}$ && ! "$oid" =~ ^0{40}$ ]]
           done

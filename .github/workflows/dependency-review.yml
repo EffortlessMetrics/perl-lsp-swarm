@@ -1,8 +1,18 @@
 name: Dependency Review
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Successful protected-base dependency delta for B, G, run and attempt
+        value: ${{ jobs.dependency-review.outputs.subject }}
+      policy_sha:
+        description: Protected-main policy and dependency comparison base used for this receipt
+        value: ${{ jobs.dependency-review.outputs.policy_sha }}
   pull_request:
-    branches: [main]
+    # Preserve the canonical paths for the native selector. Main was the
+    # only PR target of this workflow and now enters through workflow_call.
+    branches: [main, '!main']
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -12,9 +22,10 @@ on:
       - 'vscode-extension/package-lock.json'
       - '.github/dependency-review-config.yml'
       - '.github/workflows/dependency-review.yml'
+      - 'scripts/ci/test_native_lockfile_security.py'
 
 concurrency:
-  group: dependency-review-${{ github.event.pull_request.number }}
+  group: dependency-review-${{ github.run_id }}-${{ github.run_attempt }}
   cancel-in-progress: ${{ github.event.action == 'synchronize' }}
 
 permissions:
@@ -25,21 +36,91 @@ jobs:
     name: Dependency delta
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      subject: ${{ job.status == 'success' && steps.review.outcome == 'success' && steps.complete.outcome == 'success' && steps.policy.outcome == 'success' && steps.identity.outputs.subject || '' }}
+      policy_sha: ${{ steps.complete.outcome == 'success' && steps.protected.outputs.sha || '' }}
     steps:
-      - name: Checkout exact pull request head
+      - name: Resolve protected dependency policy revision
+        id: protected
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq 'select(.protected == true and .name == "main").commit.sha')"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ && ! "$sha" =~ ^0{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout exact group
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve cumulative group and protected main
+        id: identity
+        working-directory: candidate
+        env:
+          PROTECTED: ${{ steps.protected.outputs.sha }}
+          BASE: ${{ github.event.merge_group.base_sha }}
+          GROUP: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == EffortlessMetrics/perl-lsp-swarm && "$GITHUB_REPOSITORY_ID" == 1244101844 ]]
+          [[ "$GITHUB_EVENT_NAME" == merge_group && "$GITHUB_WORKFLOW_SHA" == "$GROUP" ]]
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/native-pr-contracts.yml@$GITHUB_REF" ]]
+          jq -e --arg ref "$GITHUB_REF" --arg base "$BASE" --arg group "$GROUP" '
+            .action == "checks_requested" and .merge_group.base_ref == "refs/heads/main" and
+            .merge_group.head_ref == $ref and ($ref | startswith("refs/heads/gh-readonly-queue/main/")) and
+            .merge_group.base_sha == $base and .merge_group.head_sha == $group' "$GITHUB_EVENT_PATH" >/dev/null
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$GROUP" =~ ^[0-9a-f]{40}$ && "$BASE" != "$GROUP" ]]
+          [[ "$GITHUB_SHA" == "$GROUP" && "$(git rev-parse HEAD)" == "$GROUP" ]]
+          [[ "$(git rev-parse refs/remotes/origin/main)" == "$PROTECTED" ]]
+          git merge-base --is-ancestor "$PROTECTED" "$BASE"
+          git merge-base --is-ancestor "$BASE" "$GROUP"
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          echo "subject=$BASE:$GROUP:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
       - name: Checkout protected dependency policy
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: .dependency-review-base
+          ref: ${{ steps.protected.outputs.sha }}
+          path: policy
           sparse-checkout: .github/dependency-review-config.yml
           sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify protected policy source
+        id: policy
+        env:
+          PROTECTED: ${{ steps.protected.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git -C policy rev-parse HEAD)" == "$PROTECTED" ]]
+          [[ "$(git -C policy ls-tree "$PROTECTED" -- .github/dependency-review-config.yml | cut -d' ' -f1)" == 100644 ]]
+          cmp <(git -C policy show "$PROTECTED:.github/dependency-review-config.yml") policy/.github/dependency-review-config.yml
 
       - name: Review introduced dependencies
+        id: review
         uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
         with:
-          config-file: './.dependency-review-base/.github/dependency-review-config.yml'
+          config-file: './policy/.github/dependency-review-config.yml'
+          base-ref: ${{ steps.protected.outputs.sha }}
+          head-ref: ${{ github.sha }}
+
+      - name: Require a complete current dependency comparison
+        id: complete
+        env:
+          SUMMARY: ${{ steps.review.outputs.comment-content }}
+          CHANGES: ${{ steps.review.outputs.dependency-changes }}
+          GH_TOKEN: ${{ github.token }}
+          PROTECTED: ${{ steps.protected.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # v5 reports snapshot warnings in its summary and can return success
+          # after the retry timeout. Such a partial comparison cannot certify G.
+          [[ "$SUMMARY" == *'<h1>Dependency Review</h1>'* && "$SUMMARY" != *'<h2>Snapshot Warnings</h2>'* ]]
+          jq -e 'type == "array"' <<<"$CHANGES" > /dev/null
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq 'select(.protected == true and .name == "main").commit.sha')" == "$PROTECTED" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/${GITHUB_REF#refs/}" --jq '.object.sha')" == "$GITHUB_SHA" ]]

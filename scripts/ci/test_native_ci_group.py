@@ -78,15 +78,11 @@ class NativeCI(unittest.TestCase):
             self.assertEqual(JOBS[job]['steps'][1]['with']['ref'],'${{ github.sha }}')
             self.assertEqual(JOBS[job]['runs-on'],'ubuntu-24.04')
             self.assertTrue(JOBS[job]['name'].startswith("${{ github.event_name == 'merge_group' && "))
-        contract=JOBS['native-pr-contracts']
-        self.assertEqual(contract['if'],"github.event_name == 'merge_group'")
-        self.assertEqual(contract['permissions'],{'contents':'read','actions':'read'})
-        self.assertEqual(contract['uses'],'./.github/workflows/native-pr-contracts.yml')
-        security=JOBS['workflow-security-group']
-        self.assertEqual(security['permissions'],{'contents':'read'})
-        self.assertEqual(security['uses'],'./.github/workflows/workflow-security-group.yml')
-        for dependency in ('native-pr-contracts','workflow-security-group'):
-            self.assertIn(dependency,JOBS['check-all-targets']['needs'])
+        # These independent advisory workflows used to be separate PR checks.
+        self.assertNotIn('native-pr-contracts', JOBS)
+        self.assertNotIn('workflow-security-group', JOBS)
+        self.assertEqual(set(JOBS['check-all-targets']['needs']),
+                         {'draft-pr-check', 'preflight-latest-check', 'conflict-markers'})
 
     def test_native_admission_and_attempt(self):
         good=self.step('draft-pr-check',0)
@@ -107,13 +103,12 @@ class NativeCI(unittest.TestCase):
     def test_terminals_reject_missing_cancelled_skipped_or_stale_evidence(self):
         good=dict(GUARD_RESULT='success',PREFLIGHT_RESULT='success',RUN_CI='true',IS_LATEST='true',
                   GUARD_SUBJECT=self.subject,PREFLIGHT_SUBJECT=self.subject,CONFLICT_RESULT='success',
-                  CONFLICT_SUBJECT=self.subject,CONTRACTS_RESULT='success',CONTRACTS_SUBJECT=self.subject,
-                  SECURITY_RESULT='success',SECURITY_SUBJECT=self.subject)
+                  CONFLICT_SUBJECT=self.subject)
         for job in ('conflict-markers','check-all-targets'):
             self.assertEqual(self.step(job,0,good).returncode,0)
             keys=['GUARD_RESULT','PREFLIGHT_RESULT','RUN_CI','IS_LATEST','GUARD_SUBJECT','PREFLIGHT_SUBJECT']
             if job=='check-all-targets':
-                keys.extend(['CONFLICT_RESULT','CONFLICT_SUBJECT','CONTRACTS_RESULT','CONTRACTS_SUBJECT','SECURITY_RESULT','SECURITY_SUBJECT'])
+                keys.extend(['CONFLICT_RESULT','CONFLICT_SUBJECT'])
             for key in keys:
                 for bad in ('','skipped','cancelled','failure',self.subject[:-1]+'1'):
                     with self.subTest(job=job,key=key,bad=bad):

@@ -158,7 +158,7 @@ fn public_api_job_runs(
         return false;
     };
     let expected = format!(
-        "(github.event_name == 'workflow_dispatch' && inputs.run_public_api) || github.event_name == 'schedule' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, '{label}') && (github.event.action != 'labeled' || github.event.label.name == '{label}'))"
+        "(github.event_name == 'workflow_dispatch' && inputs.run_public_api) || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, '{label}') && ((github.base_ref == 'master' && github.event.action != 'labeled') || (github.event.action == 'labeled' && github.event.label.name == '{label}')))"
     );
     if expression != expected {
         return false;
@@ -170,7 +170,7 @@ fn public_api_job_runs(
         "workflow_dispatch" => dispatch_public_api,
         "schedule" => true,
         "pull_request" if labels.contains(&label) => match action {
-            Some("opened" | "synchronize" | "reopened" | "ready_for_review") => true,
+            // This oracle exercises the protected-main route. Master retains its lifecycle fallback.
             Some("labeled") => event_label == Some(label),
             _ => false,
         },
@@ -868,44 +868,46 @@ fn registry_records_the_new_advisory_contexts() -> Result<(), Box<dyn std::error
     let root = project_root()?;
     let policy = read(&root, ".ci/policies/required-checks.toml")?;
 
-    for (context, job) in [
-        ("Public API Surface (facade PR)", "public-api-pr"),
-        ("Semver Compatibility (facade PR)", "semver-pr"),
+    let public_api = "Public API Surface (facade PR)";
+    let semver = "Semver Compatibility (facade PR)";
+    let rows: Vec<_> = policy
+        .split("[[checks]]")
+        .skip(1)
+        .filter(|row| {
+            [public_api, semver]
+                .iter()
+                .any(|name| row.lines().any(|line| line == format!("name = \"{name}\"")))
+        })
+        .collect();
+    assert_eq!(rows.len(), 3, "each facade producer must have exactly one event registration");
+
+    for (context, workflow, job, event, applicability) in [
+        (public_api, "ci.yml", "public-api-pr", "merge_group", "conditional"),
+        (public_api, "ci-landed.yml", "public-api-pr", "push", "always-or-scoped-noop"),
+        (semver, "ci.yml", "semver-pr", "merge_group", "conditional"),
     ] {
-        let row_start = policy
-            .find(&format!("name = \"{context}\""))
-            .ok_or_else(|| format!("required-checks.toml must inventory {context}"))?;
-        let row = &policy[row_start..];
-        let row_end = row.find("[[checks]]").unwrap_or(row.len());
-        let row = &row[..row_end];
-        assert!(row.contains(&format!("job = \"{job}\"")), "{context} binds {job}");
+        let expected = [
+            format!("name = \"{context}\""),
+            format!("workflow = \".github/workflows/{workflow}\""),
+            format!("job = \"{job}\""),
+            format!("events = [\"{event}\"]"),
+            format!("applicability = \"{applicability}\""),
+        ];
         assert!(
-            row.contains("required = false"),
-            "{context} starts advisory; ruleset promotion is a separate owner act"
+            rows.iter().any(|row| {
+                expected.iter().all(|field| row.lines().any(|line| line == field))
+                    && [
+                        "required = false",
+                        "policy_role = \"advisory\"",
+                        "enforcement = \"neither\"",
+                        "workflow_result = \"propagate\"",
+                        "producer = \"repository-job\"",
+                    ]
+                    .iter()
+                    .all(|field| row.lines().any(|line| line == *field))
+            }),
+            "{context} must bind its advisory {workflow}:{job} producer on {event}"
         );
-        // Contract-model classification: both rails are preconditioned jobs
-        // (event + preflight + run_ci), so applicability is "conditional" per
-        // validate_gate_enforcement_contract.py; scoped-noop green settlement
-        // happens at the step level inside each job.
-        assert!(
-            row.contains("applicability = \"conditional\""),
-            "{context} follows the prerequisite-selected applicability convention"
-        );
-        if job == "public-api-pr" {
-            assert!(
-                row.contains("events = [\"pull_request\", \"push\"]"),
-                "{context} must be reachable on pull_request and push (#16815)"
-            );
-            assert!(
-                row.contains("#16815"),
-                "{context} policy reason must name the main-push ratchet claim"
-            );
-        } else {
-            assert!(
-                row.contains("events = [\"pull_request\"]") && !row.contains("\"push\""),
-                "{context} stays pull_request-only"
-            );
-        }
     }
 
     Ok(())
@@ -1301,7 +1303,7 @@ fn nightly_public_api_label_is_governed_and_provisioned() -> Result<(), Box<dyn 
     assert!(!public_api_job_runs(public_api, "workflow_dispatch", false, None, None, &[]));
     assert!(public_api_job_runs(public_api, "schedule", false, None, None, &[]));
     for action in ["opened", "synchronize", "reopened", "ready_for_review"] {
-        assert!(public_api_job_runs(
+        assert!(!public_api_job_runs(
             public_api,
             "pull_request",
             false,

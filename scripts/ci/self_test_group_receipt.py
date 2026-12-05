@@ -1,4 +1,5 @@
-"""Publish the native gate-self-test leaf's verified group and attempt."""
+"""Publish the native leaf's checked-out group and attempt."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,12 @@ def subject(env):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--cell', help='Name of the host or version in a matrix')
+    cell = parser.parse_args().cell
+    if cell is not None and not re.fullmatch(r'[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*', cell):
+        parser.error('invalid matrix cell')
+    key = 'subject' if cell is None else 'cell_' + re.sub(r'[.-]', '_', cell)
     value = subject(os.environ)
     with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as out:
-        print('subject=' + value, file=out)
+        print(key + '=' + value, file=out)
