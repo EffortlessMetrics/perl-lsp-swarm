@@ -176,7 +176,7 @@ fn pr_path_keeps_its_write_boundary() -> TestResult {
     let workflow = pr_workflow()?;
     let perms = workflow.get("permissions").ok_or("workflow permissions")?;
     assert_eq!(perms.get("pull-requests").and_then(Value::as_str), Some("write"));
-    assert_eq!(perms.get("issues").and_then(Value::as_str), Some("write"));
+    assert_eq!(perms.get("checks").and_then(Value::as_str), Some("write"));
     Ok(())
 }
 
