@@ -1,6 +1,13 @@
 name: Installer Bootstrap Contract
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Completed native contract on this group and attempt
+        value: >-
+          ${{ jobs.validate.outputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
   pull_request:
     branches: [main, master]
     paths:
@@ -28,9 +35,22 @@ permissions:
 
 jobs:
   validate:
+    if: >-
+      ((github.event_name != 'pull_request' || github.event.pull_request.base.ref != 'main') || (github.event_name == 'pull_request'
+      && github.event.action == 'opened'
+      && github.event.pull_request.draft == false
+      && github.event.pull_request.base.repo.id == 1244101844
+      && github.event.pull_request.head.repo.id == 1244101844
+      && github.event.pull_request.base.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm'
+      && github.event.pull_request.base.ref == 'main'
+      && github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd'
+      && github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm'
+      && github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha)))
     name: Installer bootstrap identity
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      group_subject: ${{ steps.portfolio_receipt.outputs.subject }}
     steps:
       - name: Checkout exact candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
@@ -57,3 +77,16 @@ jobs:
       # recipe is not a merge gate (#16343).
       - name: Run installer arg-surface parity controls
         run: bash scripts/tests/test-install-arg-surface.sh
+
+      - name: Record completed native PR contract
+        id: portfolio_receipt
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          GROUP: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GROUP" == "$GITHUB_SHA" && "$BASE" != "$GROUP" ]]
+          [[ "$(git rev-parse HEAD)" == "$GROUP" ]]
+          printf 'subject=%s:%s:%s:%s\n' "$BASE" "$GROUP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"

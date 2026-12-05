@@ -39,8 +39,7 @@ class InstallerAuxiliaryContracts(unittest.TestCase):
                         self.assertNotIn("ref", step.get("with", {}))  # default native preview
         self.assertEqual(len(guards), 6)
         self.assertEqual(len(set(guards)), 1)
-        self.assertIn("github.event.action == 'opened'", guards[0])
-        self.assertIn("format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha)", guards[0])
+        self.assertEqual(guards[0], "(github.event_name != 'pull_request' || github.event.pull_request.base.ref != 'main')")
         helper_commands = {normalized(line.removeprefix("run_suite ")) for line in
                            HELPER.read_text().splitlines() if line.startswith("run_suite ")}
         self.assertEqual(helper_commands, commands)

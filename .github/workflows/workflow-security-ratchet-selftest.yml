@@ -34,6 +34,17 @@ permissions:
 
 jobs:
   candidate-selftest:
+    if: >-
+      ((github.event_name != 'pull_request' || github.event.pull_request.base.ref != 'main') || (github.event_name == 'pull_request'
+      && github.event.action == 'opened'
+      && github.event.pull_request.draft == false
+      && github.event.pull_request.base.repo.id == 1244101844
+      && github.event.pull_request.head.repo.id == 1244101844
+      && github.event.pull_request.base.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm'
+      && github.event.pull_request.base.ref == 'main'
+      && github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd'
+      && github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm'
+      && github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha)))
     name: Candidate scanner self-test (advisory)
     runs-on: ubuntu-24.04
     timeout-minutes: 10

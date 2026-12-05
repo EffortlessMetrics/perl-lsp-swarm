@@ -281,8 +281,8 @@ new AsyncFunction('context','github','core',script)(context,github,core).catch((
         terminal = self.file["jobs"]["ci-result"]
         self.assertEqual(set(terminal["needs"]), {"integration-required", "ripr-group-result"})
         fields = dict(COMPILE="success", DAP="success", AUTHORITY="success", SOURCE="success", ELIGIBILITY="success",
-                      SECURITY_RESULT="success", SECURITY_SUBJECT=self.s, DAP_SUBJECT=self.s, MEMBER_SUBJECT=self.s, MEMBER_COUNT="1", MEMBER_RECEIPT="f"*64)
-        controls = [{}] + [{k: state} for k in ("COMPILE", "DAP", "AUTHORITY", "SOURCE", "ELIGIBILITY", "SECURITY_RESULT")
+                      PORTFOLIO_RESULT="success", SECURITY_RESULT="success", SECURITY_SUBJECT=self.s, DAP_SUBJECT=self.s, MEMBER_SUBJECT=self.s, MEMBER_COUNT="1", MEMBER_RECEIPT="f"*64)
+        controls = [{}] + [{k: state} for k in ("COMPILE", "DAP", "AUTHORITY", "SOURCE", "ELIGIBILITY", "PORTFOLIO_RESULT", "SECURITY_RESULT")
                            for state in ("failure", "skipped", "cancelled")]
         controls += [{"MEMBER_SUBJECT": self.s[:-1]+"2"}, {"MEMBER_COUNT": "0"}, {"MEMBER_RECEIPT": ""}]
         controls += [{"SECURITY_SUBJECT": wrong} for wrong in ("", self.s[:-1] + "2", "c" * 40 + self.s[40:])]
