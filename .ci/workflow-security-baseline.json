@@ -6,14 +6,6 @@
   },
   "findings": [
     {
-      "evidence": "base=\"${{ github.event.pull_request.base.sha }}\"",
-      "fingerprint": "e7db7c63af3d70b6b9437553fd7eb3014eedfb87898995b5047b0b8c95cb5cd7",
-      "line": 91,
-      "message": "GitHub expression is embedded in interpreter source; pass it through env as data",
-      "path": ".github/workflows/changelog-advisory.yml",
-      "rule": "expression_in_run_source"
-    },
-    {
       "evidence": "if [ \"${{ job.status }}\" = \"success\" ]; then",
       "fingerprint": "aee7fad4ccdea8f94f49c0401a88561494480138895885be2237173b1e654c85",
       "line": 73,
@@ -414,7 +406,7 @@
       "rule": "expression_in_run_source"
     },
     {
-      "evidence": "echo \"::warning::Primary runner (${{ needs.route-rust-small.outputs.target }}) failed preflight \u2014 falling back to GitHub-hosted. Check runner disk and em-ci-rust image before next run.\"",
+      "evidence": "echo \"::warning::Primary runner (${{ needs.route-rust-small.outputs.target }}) failed preflight — falling back to GitHub-hosted. Check runner disk and em-ci-rust image before next run.\"",
       "fingerprint": "01d4dd93e7c75e33b2cb7d4d39d013fc5cc63559bbe4a76b2ab90f1214378a05",
       "line": 671,
       "message": "GitHub expression is embedded in interpreter source; pass it through env as data",
@@ -606,7 +598,7 @@
       "rule": "expression_in_run_source"
     },
     {
-      "evidence": "echo \"::warning::Primary runner (${{ needs.route-ripr.outputs.target }}) failed \u2014 falling back to GitHub-hosted for ripr. Reclaim runner disk before next run.\"",
+      "evidence": "echo \"::warning::Primary runner (${{ needs.route-ripr.outputs.target }}) failed — falling back to GitHub-hosted for ripr. Reclaim runner disk before next run.\"",
       "fingerprint": "446e1c1a0d5437b8aef182ef818da5a221952ca2cc7d94336e3678bd6837b30a",
       "line": 1267,
       "message": "GitHub expression is embedded in interpreter source; pass it through env as data",
