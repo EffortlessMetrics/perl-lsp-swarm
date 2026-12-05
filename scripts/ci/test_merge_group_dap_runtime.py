@@ -120,6 +120,134 @@ class RuntimeTests(unittest.TestCase):
                     payload.write_text(json.dumps({**event,"action":"destroyed"}))
                     with self.assertRaises(ValueError): dap.main("--select")
 
+    def test_protected_prose_workflow_entry(self):
+        import shutil
+        import textwrap
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/ci-group.yml").read_text()
+        selection = workflow.split("        id: dap_scope\n", 1)[1].split("        run: |\n", 1)[1]
+        shell = textwrap.dedent("\n".join(itertools.takewhile(
+            lambda line: line.startswith("          "), selection.splitlines())))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp)
+            repo = outside / "repo"
+            repo.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=fixture", "-c", "user.email=f@invalid",
+                                                *args], cwd=repo, text=True).strip()
+
+            def commit(message):
+                git("add", "-A")
+                git("commit", "-qm", message)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            proof = repo / "scripts/ci"
+            proof.mkdir(parents=True)
+            for file in ("required_merge_group_suites.py", "merge_group_dap_runtime.py"):
+                shutil.copyfile(root / "scripts/ci" / file, proof / file)
+            note = repo / os.fsdecode(dap.FIELD_NOTE)
+            note.parent.mkdir(parents=True)
+            note.write_text("original field note\n")
+            product = repo / "crates/perl-dap/src/lib.rs"
+            product.parent.mkdir(parents=True)
+            product.write_text("original product\n")
+            base = commit("protected main")
+            tracking = "refs/remotes/origin/main"
+            git("update-ref", tracking, base)
+            note.write_text("edited field note\n")
+            note_head = commit("one ordinary prose edit")
+            queue = "refs/heads/gh-readonly-queue/main/group-fixture"
+            gh = outside / "gh"
+            gh.write_text('#!/bin/sh\n'
+                          'test "$GH_TOKEN" = fixture && test "$*" = "api --hostname github.com '
+                          'repos/EffortlessMetrics/perl-lsp-swarm/branches/main" || exit 3\n'
+                          'test "$READER_STATUS" = 0 || exit 2\n'
+                          'cat "$BRANCH_FIXTURE"\n')
+            gh.chmod(0o700)
+            live = {"name": "main", "protected": True, "commit": {"sha": base}}
+            real_repo = {"id": 1244101844, "full_name": dap.REPOSITORY}
+
+            def replay(expected, event_base=base, branch=live, event_repo=real_repo,
+                       group_changes=None, reader_status=0):
+                head = git("rev-parse", "HEAD")
+                group = {"base_sha": event_base, "head_sha": head,
+                         "base_ref": "refs/heads/main", "head_ref": queue}
+                group.update(group_changes or {})
+                payload = outside / "event"
+                payload.write_text(json.dumps({"action": "checks_requested", "repository": event_repo,
+                                               "merge_group": group}))
+                fixture = outside / "branch"
+                fixture.write_text(json.dumps(branch) if not isinstance(branch, str) else branch)
+                out = outside / "output"
+                out.write_text("")
+                env = dict(os.environ, PATH=str(outside) + os.pathsep + os.environ["PATH"],
+                           GITHUB_EVENT_NAME="merge_group", GITHUB_EVENT_PATH=str(payload),
+                           GITHUB_SHA=head, GITHUB_REF=queue, GITHUB_REPOSITORY=dap.REPOSITORY,
+                           GITHUB_RUN_ID="17", GITHUB_RUN_ATTEMPT="2", GITHUB_OUTPUT=str(out),
+                           RUNNER_TEMP=tmp, GH_TOKEN="fixture", READER_STATUS=str(reader_status),
+                           BRANCH_FIXTURE=str(fixture), DAP_PROTECTED_MAIN_SHA=base)
+                result = subprocess.run(["bash", "-c", shell], cwd=repo, env=env, capture_output=True)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(out.read_text(), "")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(out.read_text().splitlines(),
+                                     [f"selected={expected}", f"subject={event_base}:{head}:17:2"])
+
+            replay("false")
+            for invalid in ({"name": "main", "protected": False, "commit": {"sha": base}},
+                            {**live, "name": "other"}, {**live, "commit": {"sha": note_head}},
+                            None, "broken json"):
+                with self.subTest(branch=invalid):
+                    replay("true", branch=invalid)
+            replay("true", reader_status=1)
+            replay("true", event_repo={**real_repo, "id": 1})
+            for wrong in ({"base_ref": "refs/heads/dev"}, {"head_ref": queue + "-old"}, {"head_sha": base}):
+                replay(None, group_changes=wrong)
+            git("update-ref", "-d", tracking)
+            replay("true")
+            git("update-ref", tracking, note_head)
+            replay("true")
+            git("update-ref", tracking, base)
+            note.write_text("dirty\n")
+            replay(None)
+
+            for case in ("rename", "delete", "binary", "symlink", "executable", "mixed", "unknown"):
+                with self.subTest(case=case):
+                    git("reset", "--hard", note_head)
+                    git("clean", "-fdq")
+                    if case == "rename":
+                        note.rename(note.with_name("other.md"))
+                    elif case == "delete":
+                        note.unlink()
+                    elif case == "binary":
+                        note.write_bytes(b"bad\0data")
+                    elif case == "symlink":
+                        note.unlink()
+                        note.symlink_to("other.md")
+                    elif case == "executable":
+                        note.chmod(0o755)
+                    elif case == "mixed":
+                        product.write_text("product edit\n")
+                    else:
+                        (repo / "new-input").write_text("unknown\n")
+                    commit(case)
+                    replay("true")
+
+            git("reset", "--hard", base)
+            product.write_text("queued predecessor changes product\n")
+            predecessor = commit("admitted predecessor")
+            note.write_text("one more note after product\n")
+            commit("field-note tip")
+            replay("true", event_base=predecessor)
+            # Even a poisoned local main reference pointing at that predecessor
+            # cannot overrule the authenticated protected branch.
+            git("update-ref", tracking, predecessor)
+            replay("true", event_base=predecessor)
+
     def test_required_disposition_shell(self):
         import textwrap
         workflow=(Path(__file__).resolve().parents[2]/".github/workflows/ci-group.yml").read_text()

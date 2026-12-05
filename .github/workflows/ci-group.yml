@@ -2020,8 +2020,16 @@ jobs:
       - name: Select native group DAP integration runtime
         id: dap_scope
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          DAP_PROTECTED_MAIN_SHA=$(
+            timeout 10s gh api --hostname github.com repos/EffortlessMetrics/perl-lsp-swarm/branches/main |
+              jq -er 'select(.name == "main" and .protected == true) | .commit.sha | strings'
+          ) || DAP_PROTECTED_MAIN_SHA=''
+          export DAP_PROTECTED_MAIN_SHA GIT_NO_REPLACE_OBJECTS=1
+          unset GH_TOKEN
           proof=$(mktemp -d "$RUNNER_TEMP/group-dap.XXXXXXXX")
           trap 'rm -rf "$proof"' EXIT
           for file in required_merge_group_suites merge_group_dap_runtime; do

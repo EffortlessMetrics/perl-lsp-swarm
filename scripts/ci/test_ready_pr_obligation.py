@@ -87,7 +87,8 @@ class NativePRObligation(unittest.TestCase):
     def test_changed_canary_generation_refuses_on_head_and_preview(self):
         group = ".github/workflows/ci-group.yml"
         for target in ("head", "preview"):
-            for path in (group, "scripts/ci/native_group_members.py", "scripts/ci/verify_group_eligibility.py"):
+            for path in (group, "scripts/ci/native_group_members.py", "scripts/ci/verify_group_eligibility.py",
+                         "scripts/ci/merge_group_dap_runtime.py", "scripts/ci/required_merge_group_suites.py"):
                 f = self.fixture()
                 revision = getattr(f, target)
                 compare = f.rows[f"/compare/{f.base}...{revision}?per_page=1&page=1"]

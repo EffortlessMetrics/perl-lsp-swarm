@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -108,6 +109,39 @@ def run_targets(package_id, server, targets, features):
     print(json.dumps({"package": "perl-dap", "features": features, "executed": targets}, sort_keys=True))
 
 
+FIELD_NOTE = b"docs/writeups/2026-06-slow-stochastic-compiler-field-notes.md"
+REPOSITORY = "EffortlessMetrics/perl-lsp-swarm"
+
+
+def only_protected_field_note(base, head, event):
+    """Discount one regular prose edit only for a group directly on live protected main."""
+    repo = event.get("repository")
+    if (not isinstance(repo, dict) or repo.get("id") != 1244101844 or repo.get("full_name") != REPOSITORY
+            or os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
+            or os.environ.get("DAP_PROTECTED_MAIN_SHA") != base):
+        return False
+    try:
+        change = subprocess.check_output(["git", "diff-tree", "-r", "--no-commit-id", "--no-renames",
+                                          "--ignore-submodules=none", "--raw", "--no-abbrev", "-z",
+                                          base, head, "--"])
+        # A rename, deletion, new/changed mode, submodule or second path cannot match.
+        row = re.fullmatch(rb":100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M\x00"
+                           + re.escape(FIELD_NOTE) + rb"\x00", change)
+        if row is None:
+            return False
+        for blob in row.groups():
+            if int(subprocess.check_output(["git", "cat-file", "-s", blob])) > 1024 * 1024:
+                return False
+            contents = subprocess.check_output(["git", "cat-file", "blob", blob]).decode("utf-8")
+            if not contents or any(not char.isprintable() and char not in "\n\r\t" for char in contents):
+                return False
+        tracking = subprocess.check_output(["git", "rev-parse", "--verify", "refs/remotes/origin/main"],
+                                           text=True).strip()
+        return tracking == base
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def main(mode):
     # -I excludes the script directory. Import only the helper from the
     # checkout that the native-group preflight subsequently verifies.
@@ -126,6 +160,8 @@ def main(mode):
     identity = f"{base}:{head}:{run}:{attempt}"
     if mode == "--select":
         selected, reason = runner_selection(base, head, "perl-dap")
+        if selected and only_protected_field_note(base, head, event):
+            selected, reason = False, "only the protected-main field note changed"
         print(f"perl-dap selected={selected}: {reason}")
     else:
         if os.environ.get("DAP_SELECTION_SUBJECT") != identity:

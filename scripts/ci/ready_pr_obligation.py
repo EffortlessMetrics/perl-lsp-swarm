@@ -10,6 +10,7 @@ POLICY_FILES = {
     # The protected Ready publisher independently checks the first canary's
     # group caller and member-verification generation on both H and preview.
     "scripts/ci/group_pr_portfolio.py",
+    "scripts/ci/merge_group_dap_runtime.py", "scripts/ci/required_merge_group_suites.py",
     ".github/workflows/active-authority-contract.yml",
     ".github/workflows/agent-authority-status.yml",
     ".github/workflows/agent-flow-control-plane.yml",
