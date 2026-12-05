@@ -3,8 +3,18 @@
   "generated_at": "2026-11-13T05:23:34Z",
   "window_days": 14,
   "min_samples_for_learned": 5,
-  "lane_count": 26,
+  "lane_count": 29,
   "lanes": {
+    "cargo_audit_group": {
+      "samples": 0,
+      "static_floor": 10.0,
+      "learned": false
+    },
+    "cargo_deny_group": {
+      "samples": 0,
+      "static_floor": 10.0,
+      "learned": false
+    },
     "check_all_targets": {
       "samples": 0,
       "static_floor": 6.0,
@@ -99,6 +109,11 @@
     "preflight_latest": {
       "samples": 0,
       "static_floor": 1.0,
+      "learned": false
+    },
+    "publish_dry_run_group": {
+      "samples": 0,
+      "static_floor": 15.0,
       "learned": false
     },
     "real_repo_latency": {
@@ -302,5 +317,5 @@
     },
     "runs_scanned": 242
   },
-  "content_digest": "1739738689e9a6a55fa8ccbe394ce271a08908b78cb233da88885533b642fb1d"
+  "content_digest": "1d537629ffc6a2ede548d421167707d081a1eaf9668eabf754f835ff0558c0d9"
 }
