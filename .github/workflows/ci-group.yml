@@ -400,10 +400,12 @@ jobs:
       sublime_host: ${{ steps.sublime.outputs.host }}
       sublime_package: ${{ steps.sublime.outputs.package }}
       self_tests: ${{ steps.self_test_scope.outputs.selected }}
+      trivy_group: ${{ steps.security_delta.outputs.trivy_group }}
+      dependency_delta: ${{ steps.security_delta.outputs.dependency_delta }}
       cargo_security: ${{ steps.security_scope.outputs.selected }}
       package_all: ${{ steps.package_scope.outputs.selected }}
       cpan_bounded: ${{ steps.cpan_scope.outputs.selected }}
-      perimeter_subject: ${{ steps.security_scope.outcome == 'success' && steps.self_test_scope.outcome == 'success' && steps.package_scope.outcome == 'success' && steps.cpan_scope.outcome == 'success' && steps.editors.outcome == 'success' && steps.sublime.outcome == 'success' && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
+      perimeter_subject: ${{ steps.security_delta.outcome == 'success' && steps.security_scope.outcome == 'success' && steps.self_test_scope.outcome == 'success' && steps.package_scope.outcome == 'success' && steps.cpan_scope.outcome == 'success' && steps.editors.outcome == 'success' && steps.sublime.outcome == 'success' && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -421,6 +423,10 @@ jobs:
       - name: Select CI gate self-tests for the checked-out group
         id: self_test_scope
         run: python3 -B -m scripts.ci.self_test_group_scope
+
+      - name: Select Trivy and dependency review for the checked-out group
+        id: security_delta
+        run: python3 -B -m scripts.ci.security_delta_group
 
       - name: Select Cargo security scans on the checked-out group
         id: security_scope
@@ -3711,6 +3717,119 @@ jobs:
             all($jobs[]; .result == "success" and .outputs.subject == $subject)
           ' >/dev/null
 
+  trivy-group:
+    name: Trivy repository scan on the merge group
+    needs: public-api-pr
+    if: needs.public-api-pr.outputs.trivy_group == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      group_subject: ${{ steps.publish.outcome == 'success' && steps.severity.outcome == 'success' && steps.archive.outcome == 'success' && needs.public-api-pr.outputs.perimeter_subject || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Run Trivy vulnerability scanner (filesystem mode)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        env:
+          # The high-severity table includes successful configuration test counts.
+          TRIVY_INCLUDE_NON_FAILURES: 'true'
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'json'
+          output: ${{ runner.temp }}/trivy-repository.json
+          # The pinned action emits all severities in SARIF by default.
+          severity: 'UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL'
+          exit-code: '0'  # Don't fail on findings, just report
+          ignore-unfixed: true
+          # Scan Rust dependencies and configuration files
+          scanners: 'vuln,config,secret'
+          # Skip directories that don't need scanning
+          skip-dirs: 'target,archive,.runs,.git'
+          # Timeout for long scans
+          timeout: '10m'
+
+      - name: Render the group code-scanning report
+        id: render_sarif
+        shell: bash
+        run: |
+          trivy convert --format sarif --output "$RUNNER_TEMP/trivy-converted.sarif" "$RUNNER_TEMP/trivy-repository.json"
+          python3 -I - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+
+          temp = Path(os.environ['RUNNER_TEMP'])
+          report = json.loads((temp / 'trivy-converted.sarif').read_text())
+          # Trivy convert sets ROOTPATH to its JSON input. GitHub needs the scanned checkout.
+          [run] = report['runs']
+          root = run['originalUriBaseIds']['ROOTPATH']
+          if root['uri'] != (temp / 'trivy-repository.json').as_uri() + '/':
+              raise ValueError('unexpected converted SARIF root')
+          root['uri'] = Path.cwd().as_uri() + '/'
+          with Path('trivy-results.sarif').open('x') as output:
+              json.dump(report, output)
+          PYTHON
+
+      # A denied publication keeps this selected group red. No write permission
+      # from the PR-era workflow is inherited by the group.
+      - name: Upload Trivy results to GitHub Security tab
+        id: publish
+        if: always() && steps.render_sarif.outcome == 'success'
+        uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63  # v4.38.0
+        with:
+          sarif_file: 'trivy-results.sarif'
+          category: 'trivy-repository'
+
+      - name: Report high and critical findings on the group
+        if: always() && steps.render_sarif.outcome == 'success'
+        id: severity
+        shell: bash
+        run: |
+          trivy convert --scanners vuln,misconfig,secret --format table --severity CRITICAL,HIGH \
+            --exit-code 1 "$RUNNER_TEMP/trivy-repository.json"
+
+      - name: Upload Trivy scan results (artifact)
+        id: archive
+        if: always() && steps.render_sarif.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: trivy-repo-scan-results
+          path: trivy-results.sarif
+          retention-days: 30
+          if-no-files-found: error
+
+  dependency-delta-group:
+    name: Review dependency delta on the merge group
+    needs: public-api-pr
+    if: needs.public-api-pr.outputs.dependency_delta == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      group_subject: ${{ steps.review.outcome == 'success' && needs.public-api-pr.outputs.perimeter_subject || '' }}
+    steps:
+      - name: Load dependency policy from protected base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.merge_group.base_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/dependency-review-config.yml
+          sparse-checkout-cone-mode: false
+
+      - name: Review the exact base-to-group delta
+        id: review
+        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        with:
+          base-ref: ${{ github.event.merge_group.base_sha }}
+          head-ref: ${{ github.sha }}
+          config-file: './.github/dependency-review-config.yml'
+
   workflow-security-group:
     uses: ./.github/workflows/workflow-security-group.yml
     permissions:
@@ -3720,7 +3839,7 @@ jobs:
     name: Compile All Targets (bit-rot guard)
     outputs:
       subject: ${{ steps.joined.outputs.subject }}
-    needs: [check-all-targets, merge-gate, semver-pr, ci-xtask, dap-integration-runtime, ripr-group-result, public-api-pr, sublime-host, sublime-package, workflow-security-group]
+    needs: [check-all-targets, merge-gate, semver-pr, ci-xtask, dap-integration-runtime, ripr-group-result, public-api-pr, sublime-host, sublime-package, workflow-security-group, trivy-group, dependency-delta-group]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -3730,6 +3849,26 @@ jobs:
       contents: read
       pull-requests: read
     steps:
+      - name: Require the selected Trivy and dependency dispositions
+        shell: bash
+        env:
+          SELECTOR: ${{ toJSON(needs.public-api-pr) }}
+          TRIVY: ${{ toJSON(needs.trivy-group) }}
+          DELTA: ${{ toJSON(needs.dependency-delta-group) }}
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == merge_group ]]
+          jq -en --argjson selector "$SELECTOR" --argjson trivy "$TRIVY" --argjson delta "$DELTA" --arg subject "$SUBJECT" '
+            def matches($choice; $job):
+              if $choice == "true" then $job.result == "success" and $job.outputs.group_subject == $subject
+              elif $choice == "false" then $job.result == "skipped" and ($job.outputs.group_subject // "") == ""
+              else false end;
+            ($subject | test("^[0-9a-f]{40}:[0-9a-f]{40}:[1-9][0-9]*:[1-9][0-9]*$")) and
+            $selector.result == "success" and $selector.outputs.perimeter_subject == $subject and
+            matches($selector.outputs.trivy_group; $trivy) and matches($selector.outputs.dependency_delta; $delta)
+          ' >/dev/null
+
       - name: Require current-attempt compile and selected integration proof
         id: compile
         shell: bash

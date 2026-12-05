@@ -181,7 +181,12 @@ jobs:
     needs: preflight-latest-check
     if: >-
       !cancelled() && ((needs.preflight-latest-check.result == 'success' && needs.preflight-latest-check.outputs.is_latest == 'true') ||
-      (github.event_name == 'pull_request' && github.base_ref == 'main' && needs.preflight-latest-check.result == 'skipped'))
+      (github.event_name == 'pull_request' && github.event.action == 'opened' && github.run_attempt == 1 &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.base.repo.id == 1244101844 && github.event.pull_request.head.repo.id == 1244101844 &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha) && needs.preflight-latest-check.result == 'skipped'))
     env:
       MAIN_PR: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' }}
     permissions:
