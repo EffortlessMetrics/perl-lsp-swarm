@@ -192,14 +192,23 @@ class FallbackRoutingTest(unittest.TestCase):
         self.assertIn("workflow-nano", validate)
 
 
+def folded_job_guard(text: str, job: str) -> str:
+    block = job_block(text, job)
+    match = re.search(r"(?m)^    if: >-\n((?:      [^\n]+\n)+)", block)
+    if not match:
+        raise AssertionError(f"missing explicit {job} event guard")
+    return " ".join(line.strip() for line in match.group(1).splitlines())
+
+
 class AggregateTest(unittest.TestCase):
     def test_stable_display_name(self):
         result = job_block(read_workflow(), RESULT_JOB)
         self.assertIn(f"name: {STABLE_DISPLAY_NAME}", result)
 
     def test_aggregate_always_runs(self):
-        result = job_block(read_workflow(), RESULT_JOB)
-        self.assertRegex(result, r"if:\s*always\(\)")
+        text = read_workflow()
+        self.assertEqual(folded_job_guard(text, RESULT_JOB),
+                         folded_job_guard(text, "validate-hosted") + " && (always())")
 
     def test_aggregate_runs_contract(self):
         result = job_block(read_workflow(), RESULT_JOB)
@@ -212,11 +221,14 @@ class AggregateTest(unittest.TestCase):
         self.assertEqual(needs.group(1).strip(), "- validate-hosted")
         self.assertIn("HOSTED_RESULT: ${{ needs.validate-hosted.result }}", result)
         self.assertNotIn("continue-on-error:", result)
-        self.assertEqual(re.findall(r"(?m)^\s+if:.*$", result), ["    if: always()"])
+        self.assertEqual(folded_job_guard(read_workflow(), RESULT_JOB),
+                         folded_job_guard(read_workflow(), "validate-hosted") + " && (always())")
+        self.assertEqual(re.findall(r"(?m)^ +if:.*$", result),
+                         ["    if: >-", "        if: github.event_name == 'merge_group'"])
         bodies = step_bodies(result)
         self.assertEqual(
             list(bodies),
-            ["Prove policy-validators fallback contract", "Evaluate routed result"],
+            ["Prove policy-validators fallback contract", "Evaluate routed result", "Bind successful native policy aggregate"],
         )
         self.assertEqual(
             bodies["Prove policy-validators fallback contract"],
@@ -311,7 +323,7 @@ class RequiredPathNegativeTest(unittest.TestCase):
                 self.assert_contract_rejects(command, replacement)
 
     def test_continue_on_error_is_rejected(self):
-        self.assert_contract_rejects("if: always()", "if: always()\n    continue-on-error: true")
+        self.assert_contract_rejects("    runs-on:", "    continue-on-error: true\n    runs-on:")
 
 
 class DiagnosticExecutionTest(unittest.TestCase):
