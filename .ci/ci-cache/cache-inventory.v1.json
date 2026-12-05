@@ -555,7 +555,7 @@
       "candidate_event_reachability": "reachable",
       "executed_subject": "merge_result",
       "job_condition": "needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
-      "step_condition": null,
+      "step_condition": "(github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt))",
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
       "payload_class": "cargo_target",
