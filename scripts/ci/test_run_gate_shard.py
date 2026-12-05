@@ -318,6 +318,10 @@ LEDGER_CHECKER_SPEC.loader.exec_module(ledger_checker)
 
 COMBINED_TREE_JOB = "source-commit-api-ledger"
 COMBINED_TREE_COMMAND = "python3 scripts/ci/check_source_commit_api.py"
+COMBINED_TREE_PRODUCERS = {
+    "merge_group": "ci-group.yml",
+    "push": "source-commit-api-landed.yml",
+}
 
 
 def workflow_job_block(workflow_text: str, job: str) -> str:
@@ -342,35 +346,43 @@ def workflow_job_block(workflow_text: str, job: str) -> str:
         offset = next_nl + 1
 
 
-def source_commit_api_combined_tree_wiring_errors(workflow_text: str) -> list[str]:
-    """Return structural gaps that would let ledger drift land un-rechecked."""
+def source_commit_api_combined_tree_wiring_errors(workflow_text: str, event: str) -> list[str]:
+    """Validate the independently reachable queue or landed-tree producer."""
     errors: list[str] = []
-    on_start = workflow_text.find("\non:\n")
-    if on_start < 0:
+    # The two entry points are deliberately separate. Path filters, a different
+    # activity, or coverage of only one protected branch lose an evaluated tree.
+    on = re.search(r"^on:\n(.*?)(?=^[^\s#][^\n]*:|\Z)", workflow_text, re.M | re.S)
+    expected = {
+        "merge_group": ["merge_group:", "types: [checks_requested]"],
+        "push": ["push:", "branches: [main, master]"],
+    }
+    if not on:
         return ["workflow has no on: block"]
-    on_end = workflow_text.find("\nconcurrency:\n", on_start)
-    on_block = workflow_text[on_start : on_end if on_end > 0 else on_start + 800]
-    if "merge_group:" not in on_block:
-        errors.append("workflow on: is missing merge_group")
-    if not re.search(r"push:\s*\n\s*branches:\s*\[\s*main,\s*master\s*\]", on_block):
-        errors.append("workflow on: is missing push to main/master")
+    events = [line.strip() for line in on[1].splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if events != expected[event]:
+        errors.append(f"incorrect {event} workflow subscription")
     try:
         job = workflow_job_block(workflow_text, COMBINED_TREE_JOB)
     except ValueError:
         return errors + [f"job {COMBINED_TREE_JOB} is missing"]
     if_match = re.search(r"^    if: >-\n(?P<body>(?:      .+\n)+)", job, re.M)
     if_body = if_match.group("body") if if_match else ""
-    if "github.event_name == 'merge_group'" not in if_body:
-        errors.append("combined-tree job if: is missing merge_group")
-    if "github.event_name == 'push'" not in if_body:
-        errors.append("combined-tree job if: is missing push")
-    if "refs/heads/main" not in if_body or "refs/heads/master" not in if_body:
-        errors.append("combined-tree job if: is missing push to main/master")
-    if "github.event_name == 'pull_request'" in if_body:
-        errors.append("combined-tree job must not be pull_request-gated")
+    push_guard = (
+        "github.event_name == 'push' && "
+        "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')"
+    )
+    guard = f"github.event_name == 'merge_group' || ({push_guard})" if event == "merge_group" else push_guard
+    if " ".join(if_body.split()) != guard:
+        errors.append(f"incorrect {event} ledger job guard")
+    if "    name: Source-commit API ledger (combined tree)\n" not in job:
+        errors.append("combined-tree job lost its named result")
+    if "      - name: Recheck source-commit API ledger counts\n" not in job:
+        errors.append("combined-tree job lost its named checker step")
     if "continue-on-error: true" in job:
         errors.append("combined-tree job must not continue-on-error")
-    if COMBINED_TREE_COMMAND not in job:
+    if 'exit "$status"' not in job:
+        errors.append("ledger step must propagate checker failure")
+    if COMBINED_TREE_COMMAND not in [line.strip() for line in job.splitlines()]:
         errors.append(f"combined-tree job must run {COMBINED_TREE_COMMAND}")
     if "ledger count drifted" in job:
         errors.append("combined-tree annotation must not label every failure as count drift")
@@ -378,21 +390,18 @@ def source_commit_api_combined_tree_wiring_errors(workflow_text: str) -> list[st
         errors.append("combined-tree annotation must be generic and point at checker output")
     if "see checker output for the failure" not in job:
         errors.append("combined-tree annotation must send readers to the checker output")
-    checkout_refs = [
-        line.strip()
-        for line in job.splitlines()
-        if line.strip().startswith("ref: ")
-    ]
-    if not checkout_refs:
-        errors.append("combined-tree job has no checkout ref")
-    else:
-        checkout_ref = checkout_refs[0]
-        if "github.event.merge_group.head_sha" not in checkout_ref:
-            errors.append("combined-tree checkout must name merge_group.head_sha")
-        if "github.sha" not in checkout_ref:
-            errors.append("combined-tree checkout must name github.sha for push")
-        if "github.event.pull_request.head.sha" in checkout_ref:
-            errors.append("combined-tree job must not check out the PR head")
+    ref = (
+        "github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha"
+        if event == "merge_group" else "github.sha"
+    )
+    if [line.strip() for line in job.splitlines() if line.strip().startswith("ref: ")] != [
+        "ref: ${{ " + ref + " }}"
+    ]:
+        errors.append(f"combined-tree checkout must use the {event} event commit")
+    if "          TREE_SHA: ${{ " + ref + " }}\n" not in job:
+        errors.append("ledger annotation must identify the checked-out event commit")
+    if event == "push":
+        return errors
     shards_start = workflow_text.find("  merge-gate-shards:\n")
     if shards_start < 0:
         errors.append("merge-gate-shards job is missing")
@@ -882,55 +891,50 @@ class GateShardTests(unittest.TestCase):
         self.assertIn("--gate-policy .ci/gate-policy.yaml", runner_invocation)
 
     def test_source_commit_api_check_is_wired_for_merge_group_and_push(self) -> None:
-        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual([], source_commit_api_combined_tree_wiring_errors(workflow))
+        for event, filename in COMBINED_TREE_PRODUCERS.items():
+            with self.subTest(event=event):
+                workflow = (REPO_ROOT / ".github/workflows" / filename).read_text(encoding="utf-8")
+                self.assertEqual([], source_commit_api_combined_tree_wiring_errors(workflow, event))
 
     def test_source_commit_api_combined_tree_wiring_rejects_pr_only_and_head_checkout(
         self,
     ) -> None:
-        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual([], source_commit_api_combined_tree_wiring_errors(workflow))
-        mutants = {
-            "drop-merge-group-trigger": workflow.replace("  merge_group: {}\n", "", 1),
-            "drop-merge-group-if": workflow.replace(
-                "github.event_name == 'merge_group' ||\n", "", 1
-            ),
-            "drop-push-if": workflow.replace(
-                "(github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))",
-                "false",
-                1,
-            ),
-            "wrong-command": workflow.replace(
-                COMBINED_TREE_COMMAND, "python3 scripts/ci/missing.py", 1
-            ),
-            "pr-head-checkout": workflow.replace(
-                "ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}",
-                "ref: ${{ github.event.pull_request.head.sha }}",
-                1,
-            ),
-            "continue-on-error": workflow.replace(
-                f"  {COMBINED_TREE_JOB}:\n",
-                f"  {COMBINED_TREE_JOB}:\n    continue-on-error: true\n",
-                1,
-            ),
-            "drop-matrix-gate": workflow.replace("source_commit_api_check ", "", 1),
-            "count-drift-annotation": workflow.replace(
-                "source-commit API ledger check failed on the ${EVENT_NAME} tree (${TREE_SHA}); see checker output for the failure.",
-                "ledger count drifted on the ${EVENT_NAME} tree (${TREE_SHA}). The checker names the ledger file, compatibility_baseline value, and per-file counts.",
-                1,
-            ),
-        }
-        for name, mutant in mutants.items():
-            with self.subTest(mutant=name):
-                self.assertNotEqual(
-                    mutant,
-                    workflow,
-                    "mutant must change the workflow",
-                )
-                self.assertTrue(
-                    source_commit_api_combined_tree_wiring_errors(mutant),
-                    "mutant must fail the combined-tree wiring contract",
-                )
+        for event, filename in COMBINED_TREE_PRODUCERS.items():
+            workflow = (REPO_ROOT / ".github/workflows" / filename).read_text(encoding="utf-8")
+            job = workflow_job_block(workflow, COMBINED_TREE_JOB)
+            checkout = next(line for line in job.splitlines() if line.strip().startswith("ref: "))
+            changes = [
+                (f"  {event}:\n", "  pull_request:\n"),
+                ("    if: >-\n", "    if: github.event_name == 'pull_request'\n"),
+                (checkout, "          ref: ${{ github.event.pull_request.head.sha }}"),
+                (COMBINED_TREE_COMMAND, "python3 scripts/ci/missing.py"),
+                (f"  {COMBINED_TREE_JOB}:\n", f"  {COMBINED_TREE_JOB}:\n    continue-on-error: true\n"),
+                ("source-commit API ledger check failed", "ledger count drifted"),
+                ("- name: Recheck source-commit API ledger counts", "- name: Different step"),
+                ("name: Source-commit API ledger (combined tree)", "name: Different result"),
+                (f"github.event_name == '{event}'", "false"),
+                ('exit "$status"', "exit 0"),
+            ]
+            if event == "push":
+                changes.extend([
+                    ("branches: [main, master]", "branches: [main]"),
+                    ("branches: [main, master]", "branches: [main, master]\n    paths: ['README.md']"),
+                ])
+            else:
+                changes.extend([
+                    ("types: [checks_requested]", "types: [destroyed]"),
+                    ("source_commit_api_check ", ""),
+                ])
+            for old, new in changes:
+                with self.subTest(event=event, mutation=old):
+                    # Mutate the named job when the same text also occurs in an
+                    # unrelated job. Trigger and matrix mutations live outside it.
+                    if old in job:
+                        mutant = workflow.replace(job, job.replace(old, new, 1), 1)
+                    else:
+                        mutant = workflow.replace(old, new, 1)
+                    self.assertNotEqual(mutant, workflow)
+                    self.assertTrue(source_commit_api_combined_tree_wiring_errors(mutant, event))
 
     def test_compatibility_baseline_mismatch_names_ledger_file_and_per_file_counts(
         self,

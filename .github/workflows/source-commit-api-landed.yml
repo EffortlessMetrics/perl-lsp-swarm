@@ -1,0 +1,40 @@
+name: Landed source-commit API ledger
+
+on:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  source-commit-api-ledger:
+    name: Source-commit API ledger (combined tree)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    if: >-
+      github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    steps:
+      - name: Checkout evaluated tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Recheck source-commit API ledger counts
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TREE_SHA: ${{ github.sha }}
+        run: |
+          set +e
+          python3 scripts/ci/check_source_commit_api.py
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "::error title=source_commit_api_check::source-commit API ledger check failed on the ${EVENT_NAME} tree (${TREE_SHA}); see checker output for the failure."
+            exit "$status"
+          fi
