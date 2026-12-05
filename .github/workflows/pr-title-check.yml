@@ -1,13 +1,19 @@
 name: PR Title Check
 
+# `pull_request`, not `pull_request_target`: since 2026-12-02 GitHub blocks
+# `pull_request_target` by default in public repositories, and every run ended
+# in `startup_failure`, so the required `validate-title` context was never
+# produced (#18255). The verdict reads only the event payload and never
+# checks out or executes candidate contents. Comment and label writes are
+# best-effort: a fork PR's read-only token cannot change the verdict.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize]
   workflow_dispatch: {}
 
 permissions:
   pull-requests: write
-  checks: write
+  issues: write
 
 jobs:
   validate-title:
@@ -83,7 +89,7 @@ jobs:
             if (!pr) {
               // workflow_dispatch mode (post-merge-status raises this check on
               // its generated branch, since GITHUB_TOKEN PRs fire no
-              // pull_request_target events): resolve the open PR from the
+              // pull_request events): resolve the open PR from the
               // dispatched ref instead of the absent payload.
               const branch = context.ref.replace('refs/heads/', '');
               const { data: pulls } = await github.rest.pulls.list({
@@ -122,6 +128,15 @@ jobs:
               '`skip-title-check` is reserved for maintainer-owned exceptions.',
             ].join('\n');
             const upsertTitleCheckComment = async (commentBody) => {
+              try {
+                await upsertTitleCheckCommentUnchecked(commentBody);
+              } catch (e) {
+                // Advisory only: the verdict is already decided and must not
+                // depend on write access (fork tokens are read-only).
+                core.warning(`Could not post the title-check comment: ${e.message}`);
+              }
+            };
+            const upsertTitleCheckCommentUnchecked = async (commentBody) => {
               // Deduplicate: find and update existing bot comment instead of posting a new one.
               const { data: comments } = await github.rest.issues.listComments({
                 owner: context.repo.owner,
