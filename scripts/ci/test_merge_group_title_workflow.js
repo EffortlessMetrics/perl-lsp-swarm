@@ -114,7 +114,7 @@ async function runQueue({ mergeGroup = {}, currentPr = queuePr(), pullsGet = nul
 // PR-event path: the same body, driven by a pull_request payload. Records the
 // mutations the placeholder branch is supposed to make so the non-blocking
 // contract (pass, comment, label) is asserted rather than assumed.
-async function runPr({ pr, existingComments = [] }) {
+async function runPr({ pr, existingComments = [], denyWrites = null }) {
   const failures = [];
   const warnings = [];
   const created = [];
@@ -145,8 +145,13 @@ async function runPr({ pr, existingComments = [] }) {
       },
     },
   };
+  if (denyWrites) {
+    for (const name of ['listComments', 'createComment', 'updateComment', 'addLabels', 'removeLabel']) {
+      github.rest.issues[name] = denyWrites;
+    }
+  }
   const context = {
-    eventName: 'pull_request_target',
+    eventName: 'pull_request',
     actor: 'author',
     repo: { owner: 'owner', repo: 'repo' },
     payload: { pull_request: pr },
@@ -321,4 +326,22 @@ test('a PR-event placeholder title reuses the existing bot comment', async () =>
   assert.equal(result.updated.length, 1);
   assert.equal(result.updated[0].id, 42);
   assert.deepEqual(result.addedLabels, ['needs-issue-link']);
+});
+
+test('a read-only token cannot change the PR verdict (#18255)', async () => {
+  // A fork PR on `pull_request` gets a read-only token: every write rejects.
+  const denied = async () => {
+    throw new Error('Resource not accessible by integration');
+  };
+  for (const [title, expectFailure] of [
+    ['feat: thing', true],
+    ['feat: thing (#0000)', false],
+    ['feat: thing (#42)', false],
+  ]) {
+    const result = await runPr({
+      pr: { number: 7, title, user: { login: 'author' }, labels: [{ name: 'needs-issue-link' }] },
+      denyWrites: denied,
+    });
+    assert.equal(result.failures.length > 0, expectFailure, `verdict for "${title}"`);
+  }
 });
