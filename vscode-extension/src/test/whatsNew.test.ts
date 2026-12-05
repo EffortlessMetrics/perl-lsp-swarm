@@ -240,10 +240,12 @@ function expectedReleaseHeading(changelog: string, version: string): string {
   candidates.push('Unreleased');
   const lines = changelog.split('\n');
   for (const candidate of candidates) {
-    const heading = `## [${candidate}]`;
-    const start = lines.findIndex(
-      (line) =>
-        line === heading || line.startsWith(`${heading} `) || line.startsWith(`${heading}\t`),
+    const headings = [`## [${candidate}]`, `## ${candidate}`];
+    const start = lines.findIndex((line) =>
+      headings.some(
+        (heading) =>
+          line === heading || line.startsWith(`${heading} `) || line.startsWith(`${heading}\t`),
+      ),
     );
     if (start < 0) {
       continue;
@@ -252,7 +254,7 @@ function expectedReleaseHeading(changelog: string, version: string): string {
     const next = rest.findIndex((line) => line.startsWith('## '));
     const body = (next < 0 ? rest : rest.slice(0, next)).join('\n');
     if (body.trim().length > 0) {
-      return heading;
+      return lines[start] ?? '';
     }
   }
   return '';
@@ -306,12 +308,9 @@ describe('resolveVersionSection', () => {
     for (const version of ['0.18.0', '0.18.0-rc.1']) {
       const expected = expectedReleaseHeading(shipped, version);
       const section = resolveVersionSection(shipped, version);
-      if (expected === '') {
-        expect(section).toBe('');
-      } else {
-        expect(section.startsWith(expected)).toBe(true);
-        expect(hasSectionBody(section)).toBe(true);
-      }
+      expect(expected).not.toBe('');
+      expect(section.startsWith(expected)).toBe(true);
+      expect(hasSectionBody(section)).toBe(true);
     }
   });
 
@@ -323,6 +322,10 @@ describe('resolveVersionSection', () => {
     [
       'final cut',
       '## [Unreleased]\n\n## [0.18.0] - 2026-11-20\n\n### Fixed\n- Shipped\n\n## [0.17.0]\n\n- Old\n',
+    ],
+    [
+      'unbracketed final cut',
+      '## [Unreleased]\n\n## 0.18.0 - 2026-11-20\n\n### Fixed\n- Shipped\n',
     ],
     [
       'release-candidate cut',
@@ -363,17 +366,16 @@ describe('WhatsNewManager.hasReleaseNotesContent', () => {
   }
 
   test.each(['0.18.0', '0.18.0-rc.1'])(
-    'installed %s with the shipped changelog auto-opens exactly when it has release notes',
+    'installed %s with the shipped changelog has nonempty release notes',
     (version) => {
       const dir = packagedExtension(version, shippedChangelog());
       try {
         const mgr = new WhatsNewManager(makeContext({ extensionPath: dir }), makeOutputChannel());
         expect(mgr.currentVersion()).toBe(version);
         const expected = expectedReleaseHeading(shippedChangelog(), version);
-        expect(mgr.hasReleaseNotesContent()).toBe(expected !== '');
-        if (expected !== '') {
-          expect(mgr.extractChangelogSection(version).startsWith(expected)).toBe(true);
-        }
+        expect(expected).not.toBe('');
+        expect(mgr.hasReleaseNotesContent()).toBe(true);
+        expect(mgr.extractChangelogSection(version).startsWith(expected)).toBe(true);
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
