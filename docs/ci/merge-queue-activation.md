@@ -14,7 +14,7 @@ Each precondition bullet carries a stable marker (`<!--precondition:...-->`). `s
 
 - [x] <!--precondition:merge-group-head-sha--> Every required context that checks out source on `merge_group` pins `github.event.merge_group.head_sha` instead of resolving the ephemeral queue branch through `github.ref_name` (#19388). This includes `Conflict marker check`, whose first native run failed on the queue ref before the pin.
 
-- [ ] <!--precondition:queue-timeout--> `check_response_timeout_minutes` exceeds the slowest required root's observed wall time with margin. `ripr+ New Gap Gate` alone measured 48–72 minutes, so the stored 60 fails most groups; set at least 150 before enabling.
+- [x] <!--precondition:queue-timeout--> `check_response_timeout_minutes` exceeds the slowest required root's observed wall time with margin. `ripr+ New Gap Gate` alone measured 48–72 minutes, so the stored 60 fails most groups; set at least 150 before enabling. Set to 180 on 2026-12-05 (read back 21:05:41Z), against 29–69 minute `CI` and 38–52 minute `ripr` wall times on the five preceding main pushes.
 
 ## Post-activation canary
 
@@ -24,7 +24,7 @@ Each precondition bullet carries a stable marker (`<!--precondition:...-->`). `s
 
 ## Activation record
 
-Queue state: **disabled**. Live read-back on 2026-12-05: `enforcement: disabled`, `check_response_timeout_minutes: 60`, SQUASH, ALLGREEN, build/min/max entries 1/1/1, 3-minute minimum wait.
+Queue state: **enabled**. Live read-back on 2026-12-05T21:05:51Z: `enforcement: active`, `check_response_timeout_minutes: 180`, SQUASH, ALLGREEN, build/min/max entries 1/1/1, 3-minute minimum wait; `GET /rules/branches/main` lists `merge_queue`. Prior state was `disabled` with a 60-minute timeout; rollback re-applies it. The post-activation canary is this record's own landing PR (#19702).
 
 Update this line in the same change that records an activation or rollback, with the read-back time and the stored queue parameters. The guard checks that exactly one state is recorded; it cannot read the live setting.
 
