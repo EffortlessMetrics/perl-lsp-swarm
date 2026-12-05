@@ -204,13 +204,20 @@ class StagedTriggerCutoverTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.assertEqual(expected_by_key['checks'], canonical(corrupted['checks']))
 
-    def test_projected_native_contract_remains_structurally_valid(self):
+    def test_modern_catalog_rejects_only_retired_publishers_in_the_historical_projection(self):
         with staged_tree() as root:
             git(root, 'add', '.')
             git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                 'commit', '-qm', 'projected source only')
             result = catalog.validate(root, root / POLICY)
-            self.assertEqual(result['status'], 'SUCCESS', result['findings'])
+            # The four historical static jobs cannot issue the current,
+            # conditional opening contexts. All other catalog checks still apply.
+            self.assertEqual(result['status'], 'BLOCKED')
+            self.assertCountEqual(
+                [(finding['code'], finding['subject']) for finding in result['findings']],
+                [('invalid_bootstrap_publisher', name) for name in (
+                    'Perl LSP Rust Small Result', 'ripr+ New Gap Gate',
+                    'Compile All Targets (bit-rot guard)', 'Conflict marker check')])
             self.assertEqual(result['live_enforcement_status'], 'NOT_PROVEN')
 
     def test_archived_and_current_staged_artifacts_are_distinct(self):
@@ -251,8 +258,13 @@ class StagedTriggerCutoverTests(unittest.TestCase):
         rust = workflow('em-ci-routed-rust.yml')
         self.assertEqual(set(pr[True]), {'pull_request', 'workflow_dispatch'})
         self.assertEqual(group[True], {'merge_group': {'types': ['checks_requested']}})
-        self.assertEqual(set(rust[True]), {'workflow_call', 'workflow_dispatch'})
-        self.assertEqual(set(ripr[True]), {'workflow_call', 'schedule', 'workflow_dispatch'})
+        self.assertEqual(set(rust[True]), {'pull_request', 'workflow_call', 'workflow_dispatch'})
+        self.assertEqual(set(ripr[True]), {'pull_request', 'workflow_call', 'schedule', 'workflow_dispatch'})
+        for source in (pr, rust, ripr):
+            self.assertEqual(source[True]['pull_request'], {'branches': ['main'], 'types': ['opened']})
+        installed = catalog.validate(ROOT, ROOT / POLICY)
+        self.assertEqual(installed['status'], 'SUCCESS', installed['findings'])
+        self.assertEqual(installed['live_enforcement_status'], 'NOT_PROVEN')
         self.assertIn('seed-cache', ripr['jobs'])
 
         guard = pr['jobs']['draft-pr-check']
@@ -261,20 +273,16 @@ class StagedTriggerCutoverTests(unittest.TestCase):
         self.assertEqual(phase['if'], "github.event_name == 'pull_request'")
         self.assertEqual(steps['guard']['if'], "github.event_name != 'pull_request'")
         self.assertIn('steps.pr-phase.outputs.run_ci', guard['outputs']['run_ci'])
+        self.assertIn("github.event.pull_request.draft == false", guard['if'])
+        self.assertIn("github.event.action == 'opened'", guard['if'])
+        self.assertIn("github.event.pull_request.head.ref == format(", guard['if'])
+        self.assertEqual(guard['outputs']['bootstrap'], '${{ steps.pr-phase.outputs.bootstrap }}')
         with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp)
-            for action, draft, labels in [('opened', True, []), ('ready_for_review', False, []),
-                                          ('synchronize', False, [{'name': 'ci:ready'}])]:
-                event = path / 'event'
-                event.write_text(json.dumps({'action': action, 'pull_request': {'draft': draft, 'labels': labels}}))
-                output = path / 'output'
-                output.write_text('')
-                result = subprocess.run(['bash', '-eu', '-o', 'pipefail', '-c', phase['run']],
-                                        env={**os.environ, 'GITHUB_EVENT_NAME': 'pull_request',
-                                             'GITHUB_EVENT_PATH': str(event), 'GITHUB_OUTPUT': str(output),
-                                             'GITHUB_STEP_SUMMARY': str(path / 'summary')}, capture_output=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(output.read_text().splitlines(), ['run_ci=false'])
+            output = Path(temp) / 'output'
+            result = subprocess.run(['bash', '-eu', '-o', 'pipefail', '-c', phase['run']],
+                                    env={**os.environ, 'GITHUB_OUTPUT': str(output)}, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output.read_text().splitlines(), ['bootstrap=true', 'run_ci=false'])
 
         expected = {
             'Compile All Targets (bit-rot guard)': ('ci-group.yml', 'integration-required'),
