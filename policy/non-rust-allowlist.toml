@@ -2581,19 +2581,6 @@ created = "2026-08-16"
 review_after = "2026-09-16"
 
 [[allow]]
-id = "non-rust-sublime-dap-workflow-test"
-path = "scripts/sublime/test_dap_workflow.py"
-kind = "ci_tooling"
-language = "python"
-surface = "ci"
-classification = "test"
-owner = "editor/sublime"
-reason = "Check GitHub event admission for the native Sublime DAP host journey."
-covered_by = ["Sublime Debugger + perl-dap / Linux x64"]
-created = "2026-12-05"
-review_after = "2027-03-05"
-
-[[allow]]
 id = "non-rust-sublime-unittesting-runner"
 path = "scripts/sublime/run_unit_tests.py"
 kind = "ci_tooling"

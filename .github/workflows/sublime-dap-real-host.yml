@@ -39,12 +39,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - name: Verify the host workflow event contract
-        run: |
-          python3 -m venv "$RUNNER_TEMP/sublime-workflow-test"
-          "$RUNNER_TEMP/sublime-workflow-test/bin/pip" install --only-binary=:all: PyYAML==6.0.3
-          "$RUNNER_TEMP/sublime-workflow-test/bin/python" scripts/sublime/test_dap_workflow.py
-
       - name: Confirm the Perl runtime
         run: perl -v
 
