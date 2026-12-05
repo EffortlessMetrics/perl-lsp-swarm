@@ -176,7 +176,7 @@ fn pr_path_keeps_its_write_boundary() -> TestResult {
     let workflow = pr_workflow()?;
     let perms = workflow.get("permissions").ok_or("workflow permissions")?;
     assert_eq!(perms.get("pull-requests").and_then(Value::as_str), Some("write"));
-    assert_eq!(perms.get("checks").and_then(Value::as_str), Some("write"));
+    assert_eq!(perms.get("issues").and_then(Value::as_str), Some("write"));
     Ok(())
 }
 
@@ -201,7 +201,10 @@ fn pr_path_does_not_subscribe_to_merge_group() -> TestResult {
     let workflow = pr_workflow()?;
     let on = workflow.get("on").ok_or("on block")?;
     assert!(on.get("merge_group").is_none(), "merge_group has one dedicated producer");
-    assert!(on.get("pull_request_target").is_some());
+    // GitHub blocks `pull_request_target` by default in public repositories
+    // since 2026-12-02; the required PR producer subscribes to `pull_request`.
+    assert!(on.get("pull_request").is_some());
+    assert!(on.get("pull_request_target").is_none());
     assert!(on.get("workflow_dispatch").is_some());
     Ok(())
 }
