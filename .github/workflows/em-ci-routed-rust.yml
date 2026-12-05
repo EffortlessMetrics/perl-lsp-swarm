@@ -15,7 +15,7 @@ on:
           - github
   pull_request:
     branches: [main]
-    types: [opened, synchronize]
+    types: [opened]
   workflow_call:
     outputs:
       subject:
@@ -54,7 +54,7 @@ jobs:
     if: >-
       github.event_name != 'pull_request' || (
       github.event_name == 'pull_request' &&
-      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.action == 'opened' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.base.repo.id == 1244101844 &&
       github.event.pull_request.head.repo.id == 1244101844 &&
@@ -62,13 +62,33 @@ jobs:
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
       github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
-      github.event.pull_request.head.ref == 'codex/19326-native-queue-bootstrap')
+      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha))
     outputs:
       target: ${{ steps.native_group.outputs.target || steps.bootstrap.outputs.target || steps.route.outputs.target }}
       reason: ${{ steps.native_group.outputs.reason || steps.bootstrap.outputs.reason || steps.route.outputs.reason }}
       error: ${{ steps.native_group.outputs.error || steps.bootstrap.outputs.error || steps.route.outputs.error }}
       fallback_allowed: ${{ steps.native_group.outputs.fallback_allowed || steps.bootstrap.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
     steps:
+      - name: Checkout the proposed installer verifier
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/verify_installer_opening.py
+          sparse-checkout-cone-mode: false
+
+      - name: Verify the reviewed installation opening
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_CHECKOUT: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_CHECKOUT" ]]
+          git show "$EXPECTED_CHECKOUT:scripts/ci/verify_installer_opening.py" | python3 -IB -
+
       - name: Select GitHub-hosted qualification for the bootstrap PR
         id: bootstrap
         if: github.event_name == 'pull_request'
@@ -719,7 +739,7 @@ jobs:
     name: >-
       ${{ (github.event_name != 'pull_request' || (
       github.event_name == 'pull_request' &&
-      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.action == 'opened' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.base.repo.id == 1244101844 &&
       github.event.pull_request.head.repo.id == 1244101844 &&
@@ -727,7 +747,7 @@ jobs:
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
       github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
-      github.event.pull_request.head.ref == 'codex/19326-native-queue-bootstrap')) &&
+      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha))) &&
       'Perl LSP Rust Small Result' || 'Rust Small (bootstrap inactive)' }}
     needs:
       - route-rust-small
@@ -738,7 +758,7 @@ jobs:
     if: >-
       always() && (github.event_name != 'pull_request' || (
       github.event_name == 'pull_request' &&
-      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.action == 'opened' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.base.repo.id == 1244101844 &&
       github.event.pull_request.head.repo.id == 1244101844 &&
@@ -746,7 +766,7 @@ jobs:
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
       github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
-      github.event.pull_request.head.ref == 'codex/19326-native-queue-bootstrap'))
+      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha)))
     outputs:
       subject: ${{ steps.group_proof.outputs.subject }}
     runs-on: ubuntu-latest
@@ -1488,3 +1508,14 @@ jobs:
           [[ "$ROUTER/$TARGET/$REASON" == 'success/github/bootstrap_pr_github_hosted' ]]
           [[ "$HOSTED/$VERDICT" == 'success/success' ]]
           [[ "$PREVENTION/$MAIN_RED" == 'success/success' ]]
+
+      - name: Verify the reviewed installation opening
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_CHECKOUT: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_CHECKOUT" ]]
+          git show "$EXPECTED_CHECKOUT:scripts/ci/verify_installer_opening.py" | python3 -IB -

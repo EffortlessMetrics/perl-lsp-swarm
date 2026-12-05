@@ -27,7 +27,7 @@ name: ripr
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize]
+    types: [opened]
   workflow_call:
     inputs:
       proof_pass:
@@ -92,7 +92,7 @@ jobs:
         github.workflow_ref == format('{0}/.github/workflows/ci-group.yml@{1}', github.repository, github.ref)) ||
        (
       github.event_name == 'pull_request' &&
-      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.action == 'opened' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.base.repo.id == 1244101844 &&
       github.event.pull_request.head.repo.id == 1244101844 &&
@@ -100,7 +100,7 @@ jobs:
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
       github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
-      github.event.pull_request.head.ref == 'codex/19326-native-queue-bootstrap') || github.event_name == 'workflow_dispatch') &&
+      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha)) || github.event_name == 'workflow_dispatch') &&
       (github.event_name != 'workflow_dispatch' || inputs.seed_cache != true)
     permissions:
       contents: read
@@ -116,6 +116,26 @@ jobs:
       reason: ${{ steps.freshness.outputs.reason || steps.native_group.outputs.reason || steps.bootstrap.outputs.reason || steps.route.outputs.reason }}
       fallback_allowed: ${{ steps.freshness.outputs.fallback_allowed || steps.native_group.outputs.fallback_allowed || steps.bootstrap.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
     steps:
+      - name: Checkout the proposed installer verifier
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/verify_installer_opening.py
+          sparse-checkout-cone-mode: false
+
+      - name: Verify the reviewed installation opening
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_CHECKOUT: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_CHECKOUT" ]]
+          git show "$EXPECTED_CHECKOUT:scripts/ci/verify_installer_opening.py" | python3 -IB -
+
       # #16141: a run whose snapshot of the pull request head is no longer the
       # live head cannot produce a verdict anyone will merge. A check run
       # attaches to the SHA its run was triggered for and branch protection
@@ -1682,7 +1702,7 @@ jobs:
     name: >-
       ${{ (github.event_name != 'pull_request' || (
       github.event_name == 'pull_request' &&
-      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.action == 'opened' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.base.repo.id == 1244101844 &&
       github.event.pull_request.head.repo.id == 1244101844 &&
@@ -1690,7 +1710,7 @@ jobs:
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
       github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
-      github.event.pull_request.head.ref == 'codex/19326-native-queue-bootstrap')) &&
+      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha))) &&
       'ripr+ New Gap Gate' || 'RIPR (bootstrap inactive)' }}
     needs:
       - route-ripr
@@ -1702,7 +1722,7 @@ jobs:
       github.workflow_ref == format('{0}/.github/workflows/ci-group.yml@{1}', github.repository, github.ref)) ||
       (
       github.event_name == 'pull_request' &&
-      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.action == 'opened' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.base.repo.id == 1244101844 &&
       github.event.pull_request.head.repo.id == 1244101844 &&
@@ -1710,7 +1730,7 @@ jobs:
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
       github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
-      github.event.pull_request.head.ref == 'codex/19326-native-queue-bootstrap') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha)) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     # #16431: the retrieval budget is 660s minus the 60s finalization reserve
     # (~600s of bounded log/annotation retrieval). The previous 300s budget
@@ -2496,3 +2516,14 @@ jobs:
           set -euo pipefail
           [[ "$ROUTER/$TARGET/$REASON" == 'success/github/bootstrap_pr_github_hosted' ]]
           [[ "$HOSTED/$VERDICT" == 'success/success' ]]
+
+      - name: Verify the reviewed installation opening
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_CHECKOUT: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_CHECKOUT" ]]
+          git show "$EXPECTED_CHECKOUT:scripts/ci/verify_installer_opening.py" | python3 -IB -

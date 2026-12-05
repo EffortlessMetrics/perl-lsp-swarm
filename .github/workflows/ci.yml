@@ -8,7 +8,7 @@ name: CI
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize]
+    types: [opened]
   workflow_dispatch:
     inputs:
       run_pr_fast:
@@ -50,7 +50,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' || (
       github.event_name == 'pull_request' &&
-      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.action == 'opened' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.base.repo.id == 1244101844 &&
       github.event.pull_request.head.repo.id == 1244101844 &&
@@ -58,7 +58,7 @@ jobs:
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
       github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
-      github.event.pull_request.head.ref == 'codex/19326-native-queue-bootstrap')
+      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha))
     runs-on: ubuntu-24.04
     timeout-minutes: 1
     outputs:
@@ -66,6 +66,26 @@ jobs:
       bootstrap: ${{ steps.pr-phase.outputs.bootstrap }}
       api_scope: ${{ steps.guard.outputs.api_scope }}
     steps:
+      - name: Checkout the proposed installer verifier
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/verify_installer_opening.py
+          sparse-checkout-cone-mode: false
+
+      - name: Verify the reviewed installation opening
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_CHECKOUT: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_CHECKOUT" ]]
+          git show "$EXPECTED_CHECKOUT:scripts/ci/verify_installer_opening.py" | python3 -IB -
+
       - name: Verify native PR or queue subject
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         shell: bash
@@ -100,27 +120,7 @@ jobs:
         if: github.event_name == 'pull_request'
         id: pr-phase
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          base=c0f1524410e458fc11ecfcec447d89f3155cb3bd
-          number=$(jq -er '.number | numbers | select(. > 0 and . == floor)' "$GITHUB_EVENT_PATH")
-          # Old event replays and recomputed/superseded PR previews must refuse.
-          gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" |
-            jq -e --arg b "$base" '.ref == "refs/heads/main" and .object.type == "commit" and .object.sha == $b' >/dev/null
-          gh api "repos/${GITHUB_REPOSITORY}/pulls/${number}" |
-            jq -e --slurpfile event "$GITHUB_EVENT_PATH" --arg b "$base" --arg p "$GITHUB_SHA" '
-              def oid: type == "string" and test("^[0-9a-f]{40}$") and . != ("0" * 40);
-              def same_repo: .id == 1244101844 and .full_name == "EffortlessMetrics/perl-lsp-swarm";
-              $event[0].pull_request as $h |
-              .state == "open" and .draft == false and .number == $event[0].number and
-              (.node_id | type == "string" and length > 0) and .node_id == $h.node_id and
-              (.head.repo | same_repo) and (.base.repo | same_repo) and
-              .head.ref == "codex/19326-native-queue-bootstrap" and .base.ref == "main" and
-              (.head.sha | oid) and .head.sha == $h.head.sha and .base.sha == $b and
-              ($p | oid) and .merge_commit_sha == $p and $h.merge_commit_sha == $p
-            ' >/dev/null
           echo "bootstrap=true" >> "$GITHUB_OUTPUT"
           echo "run_ci=false" >> "$GITHUB_OUTPUT"
 
@@ -623,6 +623,18 @@ jobs:
             fi
           fi
           echo "✅ No conflict markers found"
+
+
+      - name: Verify the reviewed installation opening
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_CHECKOUT: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_CHECKOUT" ]]
+          git show "$EXPECTED_CHECKOUT:scripts/ci/verify_installer_opening.py" | python3 -IB -
 
   # Native group API ratchet and scope-selected advisory semver comparison.
   public-api-pr:
@@ -3011,6 +3023,16 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+      - name: Verify the reviewed installation opening
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_CHECKOUT: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_CHECKOUT" ]]
+          git show "$EXPECTED_CHECKOUT:scripts/ci/verify_installer_opening.py" | python3 -IB -
 
   lsp-memory-smoke:
     name: LSP Memory Smoke

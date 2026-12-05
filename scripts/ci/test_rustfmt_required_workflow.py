@@ -144,7 +144,7 @@ def named_step(job: dict[str, Any], name: str) -> dict[str, Any]:
 # protected main, live H and live preview P. Pin the resolved job including
 # its guard, API read/body, output mapping and failure semantics. This single
 # temporary exception expires when the base advances.
-BOOTSTRAP_SELECTOR_SHA256 = "a86f45681215f8932fba1119a1d283357e580e3edbcb8f8514ee686b80422d3c"
+BOOTSTRAP_SELECTOR_SHA256 = "1d74ed3b00878f103bac4e30e9804ad7555d6e07db72f0b503cebbf61873fb94"
 BOOTSTRAP_FORMATTER_IF = (
     "always() && (github.event_name == 'workflow_dispatch' || "
     "(needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.bootstrap == 'true'))"
@@ -158,8 +158,8 @@ def validate_formatter_scope(workflow: dict[str, Any], owner: str, job: dict[str
         return
     pr = workflow["on"]["pull_request"]
     if (set(pr) - {"branches", "types"} or "main" not in pr.get("branches", ["main"])
-            or not {"opened", "synchronize"} <= set(pr.get("types", ["opened", "synchronize"]))):
-        raise AssertionError("formatter must cover bootstrap main PR opened and synchronize")
+            or pr.get("types") != ["opened"]):
+        raise AssertionError("formatter must cover only the reviewed bootstrap opening")
     if job.get("needs") != "draft-pr-check" or job.get("if") != BOOTSTRAP_FORMATTER_IF:
         raise AssertionError("PR formatter must cover the exact bootstrap H and explicit dispatch")
     selector = workflow["jobs"].get("draft-pr-check")
@@ -326,8 +326,8 @@ class RustfmtRequiredWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "propagate failures"):
             validate_contract(broken, self.policy)
         broken = copy.deepcopy(self.workflow)
-        broken["on"]["pull_request"]["types"] = ["opened"]
-        with self.assertRaisesRegex(AssertionError, "opened and synchronize"):
+        broken["on"]["pull_request"]["types"] = ["opened", "synchronize"]
+        with self.assertRaisesRegex(AssertionError, "only the reviewed bootstrap opening"):
             validate_contract(broken, self.policy)
 
     def test_missing_merge_group_subject_fails_closed(self) -> None:
@@ -581,12 +581,14 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "expected a mapping"):
                 self.validate_source(broken, self.policy_text)
 
-    def test_empty_trigger_body_is_accepted(self) -> None:
+    def test_empty_trigger_body_parses_but_cannot_admit_synchronize(self) -> None:
         # Positive control for the check above: a bare `pull_request:` is legal
         # GitHub Actions, so rejecting non-mappings must not reject null bodies.
         relaxed = replace_pull_request_trigger(self.workflow_text, "  pull_request:\n")
         self.assertEqual(load_triggers(relaxed)["pull_request"], {})
-        self.validate_source(relaxed, self.policy_text)
+        self.assertEqual(load_triggers(relaxed)["pull_request"], {})
+        with self.assertRaisesRegex(AssertionError, "only the reviewed bootstrap opening"):
+            self.validate_source(relaxed, self.policy_text)
 
     def test_unparseable_workflow_source_fails_closed(self) -> None:
         # A corrupted or truncated ci.yml must red the gate with a named error,

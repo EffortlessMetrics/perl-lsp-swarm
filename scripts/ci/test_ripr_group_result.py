@@ -60,6 +60,8 @@ def phase_value(source, **contexts):
                     break
             return result
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+            if node.func.id == "format" and len(node.args) == 2 and visit(node.args[0]) == "codex/19326-native-queue-bootstrap-{0}":
+                return "codex/19326-native-queue-bootstrap-" + str(visit(node.args[1]))
             if node.func.id == "always" and not node.args:
                 return True
             if node.func.id == "format" and len(node.args) == 3 and visit(node.args[0]) == "{0}/.github/workflows/ci-group.yml@{1}":
@@ -203,9 +205,9 @@ class GroupResult(unittest.TestCase):
         repo = {"full_name": "EffortlessMetrics/perl-lsp-swarm", "id": 1244101844}
         pr = {"draft": False, "labels": [{"name": "queue-admission"}],
               "base": {"sha": "c0f1524410e458fc11ecfcec447d89f3155cb3bd", "ref": "main", "repo": repo.copy()},
-              "head": {"ref": "codex/19326-native-queue-bootstrap", "repo": repo.copy()}}
+              "head": {"sha": "a" * 40, "ref": "codex/19326-native-queue-bootstrap-" + "a" * 40, "repo": repo.copy()}}
         cases = [
-            ("opened", {}, True), ("synchronize", {}, True), ("ready_for_review", {}, False),
+            ("opened", {}, True), ("synchronize", {}, False), ("reopened", {}, False), ("opened", {"head.sha": "b" * 40}, False), ("ready_for_review", {}, False),
             ("labeled", {}, False), ("opened", {"draft": True}, False),
             ("opened", {"base.sha": "1" * 40}, False), ("opened", {"base.ref": "other"}, False),
             ("opened", {"base.repo.id": 42}, False), ("opened", {"base.repo.full_name": "other/base"}, False),
@@ -235,7 +237,7 @@ class GroupResult(unittest.TestCase):
     def test_group_call_edges_and_uploads(self):
         callee=self.workflow[True]
         self.assertEqual(set(callee), {"pull_request", "workflow_call", "workflow_dispatch", "schedule"})
-        self.assertEqual(callee["pull_request"], {"branches": ["main"], "types": ["opened", "synchronize"]})
+        self.assertEqual(callee["pull_request"], {"branches": ["main"], "types": ["opened"]})
         self.assertNotIn("secrets",callee["workflow_call"])
         for key in ["ripr-proof","ripr-recovery"]:
             call=self.group[key]
@@ -252,6 +254,131 @@ class GroupResult(unittest.TestCase):
         self.assertEqual(recovery["env"]["ARTIFACT_ID"],"${{ steps.classification.outputs.artifact-id }}")
         q=next(s for s in self.workflow["jobs"]["ripr-github"]["steps"] if s.get("id")=="group_lane")
         self.assertEqual(q["env"]["ARTIFACT_ID"],"${{ steps.group_upload.outputs.artifact-id }}")
+
+
+class InstallerOpening(unittest.TestCase):
+    """Use the parsed producer steps, real Git blobs and controlled GitHub reads."""
+    def test_installer_routers_and_terminals_recheck_the_same_opening(self):
+        from scripts.ci import verify_installer_opening as installer
+        group = {
+            "ci": {"draft-pr-check": "H", "conflict-markers": "H", "check-all-targets": "P"},
+            "ripr": {"route-ripr": "H", "ripr": "P"},
+            "em-ci-routed-rust": {"route-rust-small": "H", "rust-small-result": "P"},
+        }
+        sources = {}
+        for name, jobs in group.items():
+            workflow = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_text())
+            self.assertEqual(workflow[True]["pull_request"], {"branches": ["main"], "types": ["opened"]})
+            for i, (key, ref) in enumerate(jobs.items()):
+                steps = workflow["jobs"][key]["steps"]
+                selected = [s for s in steps if s.get("name") == "Verify the reviewed installation opening"]
+                self.assertEqual(len(selected), 1)
+                step = selected[0]
+                self.assertEqual(step["if"], "github.event_name == 'pull_request'")
+                self.assertEqual(step["env"]["GH_TOKEN"], "${{ github.token }}")
+                self.assertEqual(step["env"]["EXPECTED_CHECKOUT"],
+                                 "${{ github.event.pull_request.head.sha }}" if ref == "H" else "${{ github.sha }}")
+                if i == 0:
+                    self.assertIs(step, steps[1])
+                    self.assertEqual(steps[0]["with"]["ref"], "${{ github.event.pull_request.head.sha }}")
+                    self.assertFalse(steps[0]["with"]["persist-credentials"])
+                else:
+                    self.assertIs(step, steps[-1])
+                sources[name, key] = (step["run"], ref)
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            def git(*args, data=None):
+                return subprocess.check_output(["git", "-C", str(repo), *args], input=data, text=True,
+                                               stderr=subprocess.PIPE).strip()
+            git("init", "--quiet")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            path = "scripts/ci/verify_installer_opening.py"
+            blob = git("hash-object", "-w", "--stdin", data=(ROOT / path).read_text())
+            git("update-index", "--add", "--cacheinfo", "100644", blob, path)
+            tree = git("write-tree")
+            head = git("commit-tree", tree, "-m", "frozen head")
+            preview = git("commit-tree", tree, "-p", head, "-m", "preview fixture")
+            repo_info = {"full_name": installer.REPO, "id": installer.REPO_ID}
+            branch = installer.BRANCH_PREFIX + head
+            url = installer.ISSUE + "#issuecomment-123"
+            record = {"state": "open", "draft": False, "number": 17, "node_id": "PR-17",
+                      "created_at": "2026-12-05T00:00:02Z", "body": f"<!-- installer-review: {url} -->",
+                      "base": {"repo": repo_info, "sha": installer.BASE, "ref": "main"},
+                      "head": {"repo": repo_info, "sha": head, "ref": branch}, "merge_commit_sha": preview}
+            event = {"action": "opened", "number": 17, "pull_request": record, "repository": repo_info}
+            review = {"id": 123, "html_url": url, "issue_url": "https://api.github.com/repos/" + installer.REPO + "/issues/19326",
+                      "user": {"id": installer.REVIEWER_ID, "node_id": installer.REVIEWER_NODE, "type": "User"},
+                      "author_association": "MEMBER", "created_at": "2026-12-05T00:00:01Z",
+                      "updated_at": "2026-12-05T00:00:01Z",
+                      "body": f"Approve native queue installer v1\nrepository {installer.REPO_ID}\nbase {installer.BASE}\nhead {head}"}
+            history = "pulls?" + installer.urlencode({"state": "all", "base": "main",
+                                                     "head": f"EffortlessMetrics:{branch}", "per_page": 2})
+            api = {"issues/comments/123": review, "pulls/17": record,
+                   history: [{"node_id": "PR-17"}], "issues/17/timeline?per_page=100": [], "branches/main": {"protected": True, "name": "main",
+                                                                     "commit": {"sha": installer.BASE}},
+                   "git/commits/" + preview: {"sha": preview, "parents": [{"sha": installer.BASE}, {"sha": head}]}}
+            gh = repo / "gh"
+            gh.write_text("#!/usr/bin/env python3\nimport json,os,sys\n"
+                          "assert sys.argv[1]=='api' and sys.argv[2].startswith('repos/EffortlessMetrics/perl-lsp-swarm/')\n"
+                          "print(json.dumps(json.load(open(os.environ['PROVIDER']))[sys.argv[2].split('/',3)[3]]))\n")
+            gh.chmod(0o755)
+            event_file, provider = repo / "event", repo / "provider"
+            event_file.write_text(json.dumps(event))
+            provider.write_text(json.dumps(api))
+            env = dict(os.environ, PATH=str(repo) + os.pathsep + os.environ["PATH"], GITHUB_EVENT_NAME="pull_request",
+                       GITHUB_REPOSITORY=installer.REPO, GITHUB_REPOSITORY_ID=str(installer.REPO_ID),
+                       GITHUB_SHA=preview, GITHUB_RUN_ATTEMPT="1", GITHUB_REF="refs/pull/17/merge", GITHUB_EVENT_PATH=str(event_file),
+                       PROVIDER=str(provider))
+            def run(source, expected):
+                return subprocess.run(["bash", "-c", source], env=dict(env, EXPECTED_CHECKOUT=expected),
+                                      cwd=repo, capture_output=True, text=True)
+            for key, (source, ref) in sources.items():
+                with self.subTest(entry=key):
+                    expected = head if ref == "H" else preview
+                    git("update-ref", "HEAD", expected)
+                    actual = run(source, expected)
+                    self.assertEqual(actual.returncode, 0, actual.stderr)
+                    self.assertIn(f"{installer.BASE} {head} {preview}", actual.stdout)
+
+            source, _ = sources["ripr", "ripr"]
+            controls = [
+                ("review actor", "issues/comments/123", "user", dict(review["user"], id=2)),
+                ("review node", "issues/comments/123", "user", dict(review["user"], node_id="other")),
+                ("review issue", "issues/comments/123", "issue_url", "https://example.invalid"),
+                ("review edit", "issues/comments/123", "updated_at", "2026-12-05T00:00:03Z"),
+                ("unapproved H", "issues/comments/123", "body", review["body"].replace(head, "d" * 40)),
+                ("replacement H", "pulls/17", "head", dict(record["head"], sha="d" * 40)),
+                ("stale preview", "pulls/17", "merge_commit_sha", "d" * 40),
+                ("closed", "pulls/17", "state", "closed"),
+                ("stale B", "branches/main", "commit", {"sha": "d" * 40}),
+                ("unprotected B", "branches/main", "protected", False),
+                ("bad parents", "git/commits/" + preview, "parents", [{"sha": head}, {"sha": installer.BASE}]),
+            ]
+            for name, route, field, value in controls:
+                with self.subTest(control=name):
+                    response = copy.deepcopy(api)
+                    response[route][field] = value
+                    provider.write_text(json.dumps(response))
+                    self.assertNotEqual(run(source, preview).returncode, 0)
+            provider.write_text(json.dumps({**api, history: [{"node_id": "old"}, {"node_id": "PR-17"}]}))
+            self.assertNotEqual(run(source, preview).returncode, 0)
+            provider.write_text(json.dumps(api))
+            for change in ("closed", "reopened", "convert_to_draft", "head_ref_force_pushed"):
+                with self.subTest(change=change):
+                    provider.write_text(json.dumps({**api, "issues/17/timeline?per_page=100": [{"event": change}]}))
+                    self.assertNotEqual(run(source, preview).returncode, 0)
+            provider.write_text(json.dumps(api))
+            env["GITHUB_RUN_ATTEMPT"] = "2"
+            self.assertNotEqual(run(source, preview).returncode, 0)
+            env["GITHUB_RUN_ATTEMPT"] = "1"
+            for action in ("synchronize", "reopened", "ready_for_review"):
+                event_file.write_text(json.dumps(dict(event, action=action)))
+                self.assertNotEqual(run(source, preview).returncode, 0)
+            event_file.write_text(json.dumps(event))
+            self.assertNotEqual(run(source, head).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
