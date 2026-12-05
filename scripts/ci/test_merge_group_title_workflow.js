@@ -57,7 +57,7 @@ function queuePr(overrides = {}) {
   };
 }
 
-async function runQueue({ mergeGroup = {}, currentPr = queuePr(), pullsGet = null } = {}) {
+async function runQueue({ mergeGroup = {}, currentPr = queuePr(), pullsGet = null, evidence = {}, nativeSha } = {}) {
   const failures = [];
   const readPrs = [];
   const legacyCalls = [];
@@ -110,9 +110,17 @@ async function runQueue({ mergeGroup = {}, currentPr = queuePr(), pullsGet = nul
     info: (message) => infos.push(message),
   };
 
-  // actions/github-script invokes this exact body as an async function.
-  const execute = new AsyncFunction('core', 'github', 'context', await loadWorkflowScript('ci-group.yml', 'validate-title'));
-  await execute(core, github, context);
+  const group = context.payload.merge_group;
+  context.sha = nativeSha ?? group.head_sha;
+  context.ref = group.head_ref?.startsWith('refs/heads/') ? group.head_ref : 'refs/heads/' + group.head_ref;
+  const env = {
+    GITHUB_RUN_ID: '43158656530', GITHUB_RUN_ATTEMPT: '1',
+    MEMBER_RESULT: 'success', MEMBER_NUMBER: String(PR_NUMBER), MEMBER_HEAD: PR_HEAD_SHA,
+    MEMBER_SUBJECT: [group.base_sha, group.head_sha, '43158656530', '1'].join(':'),
+    ...evidence,
+  };
+  const execute = new AsyncFunction('core', 'github', 'context', 'process', await loadWorkflowScript('ci-group.yml', 'validate-title'));
+  await execute(core, github, context, { env });
   return { failures, readPrs, legacyCalls, infos };
 }
 
@@ -185,6 +193,31 @@ test('the canonical full queue ref form is accepted', async () => {
   assert.deepEqual(result.failures, []);
   assert.deepEqual(result.readPrs, [PR_NUMBER]);
   assert.deepEqual(result.legacyCalls, []);
+});
+
+test('the final historical group uses the verified singleton and reads its current title', async () => {
+  const result = await runQueue({ mergeGroup: { head_sha: 'b7324955d416161c05d1371d97e574183fd517e4' } });
+  assert.deepEqual(result.failures, []);
+  assert.deepEqual(result.readPrs, [PR_NUMBER]);
+  assert.deepEqual(result.legacyCalls, []);
+});
+
+test('a plausible queue ref cannot supply missing or contradictory member evidence', async (t) => {
+  for (const [name, change] of Object.entries({
+    'failed resolver': { evidence: { MEMBER_RESULT: 'failure' } },
+    'skipped resolver': { evidence: { MEMBER_RESULT: 'skipped' } },
+    'cancelled resolver': { evidence: { MEMBER_RESULT: 'cancelled' } },
+    'unrelated PR': { evidence: { MEMBER_NUMBER: String(PR_NUMBER + 1) } },
+    'missing member head': { evidence: { MEMBER_HEAD: '' } },
+    'prior attempt': { evidence: { MEMBER_SUBJECT: [BASE_SHA, GROUP_SHA, '43158656530', '2'].join(':') } },
+    'other native group': { nativeSha: PR_HEAD_SHA },
+  })) {
+    await t.test(name, async () => {
+      const result = await runQueue(change);
+      assert.equal(result.failures.length, 1);
+      assert.deepEqual(result.readPrs, []);
+    });
+  }
 });
 
 test('a queued PR keeps its recorded base SHA when the group builds on an earlier synthetic commit', async () => {
@@ -261,6 +294,7 @@ test('contradictory current PR identity fails closed', async (t) => {
     ['edited base branch', queuePr({ base: { ref: 'other' } })],
     ['missing current head SHA', queuePr({ head: { sha: null } })],
     ['malformed current head SHA', queuePr({ head: { sha: 'head' } })],
+    ['different well-formed current head', queuePr({ head: { sha: 'f'.repeat(40) } })],
   ];
   for (const [name, currentPr] of cases) {
     await t.test(name, async () => {

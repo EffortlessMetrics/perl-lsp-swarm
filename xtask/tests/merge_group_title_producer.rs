@@ -1,6 +1,6 @@
 //! #18255: the merge queue must receive `validate-title` on the actual G.
 //!
-//! The queue path resolves the PR named by the merge-group head ref, re-reads
+//! The queue path confirms the ref against its resolved singleton member, re-reads
 //! its current title and metadata, and applies the same policy as the PR path.
 //! It must not use commit association as membership authority, check out
 //! candidate contents, or mutate PR state.
@@ -96,10 +96,8 @@ fn exactly_one_static_producer_owns_the_context() -> TestResult {
 fn producer_job_is_unconditionally_reachable() -> TestResult {
     let workflow = workflow()?;
     let job = job(&workflow, "validate-title")?;
-    assert!(
-        job.get("if").is_none(),
-        "an always-or-scoped-noop required job must not carry a job-level `if`"
-    );
+    assert_eq!(job.get("needs").and_then(Value::as_str), Some("review-member"));
+    assert_eq!(job.get("if").and_then(Value::as_str), Some("always()"));
     Ok(())
 }
 

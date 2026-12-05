@@ -3519,6 +3519,8 @@ jobs:
     # deliberately read-only. It never checks out candidate contents or mutates
     # GitHub state; the adjacent PR workflow owns comment/label reconciliation.
     name: validate-title
+    needs: review-member
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -3531,6 +3533,11 @@ jobs:
     steps:
       - name: Validate merge-group title
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MEMBER_RESULT: ${{ needs.review-member.result }}
+          MEMBER_NUMBER: ${{ needs.review-member.outputs.number }}
+          MEMBER_HEAD: ${{ needs.review-member.outputs.head }}
+          MEMBER_SUBJECT: ${{ needs.review-member.outputs.subject }}
         with:
           script: |
             'use strict';
@@ -3583,13 +3590,9 @@ jobs:
             };
 
             // ---------------------------------------------------------------
-            // Queue path (#18255). A native squash group commit has no PR
-            // association, so the authoritative queue ref names the PR instead.
-            // Re-read that PR's CURRENT title and metadata. Malformed, absent,
-            // or contradictory identity fails closed. The event does not carry
-            // the admitted PR head or a complete member list, so this validates
-            // current named-PR metadata rather than claiming an exact-head or
-            // complete-group proof. This branch never mutates PR state.
+            // The protected review-member resolver verifies the live singleton
+            // and its B/H integration against G. Check its result and the native
+            // ref before reading the member's current title at that same H.
             // ---------------------------------------------------------------
             if (context.eventName === 'merge_group') {
               const mergeGroup = context.payload.merge_group || {};
@@ -3625,12 +3628,21 @@ jobs:
               const match = queueRef.match(
                 new RegExp(`^gh-readonly-queue/${escapedBase}/pr-([1-9]\\d*)-${baseSha}$`)
               );
-              const member = match ? Number(match[1]) : NaN;
-              if (!Number.isSafeInteger(member) || member <= 0) {
+              const member = Number(process.env.MEMBER_NUMBER);
+              if (!match || !Number.isSafeInteger(member) || member <= 0 ||
+                  match[1] !== process.env.MEMBER_NUMBER) {
                 core.setFailed(
                   `merge_group head_ref ${headRef} does not name exactly one PR on ` +
                   `base ${groupBaseRef} with base SHA ${baseSha}`
                 );
+                return;
+              }
+
+              const expected = [baseSha, headSha, process.env.GITHUB_RUN_ID, process.env.GITHUB_RUN_ATTEMPT].join(':');
+              if (process.env.MEMBER_RESULT !== 'success' || process.env.MEMBER_SUBJECT !== expected ||
+                  headSha !== context.sha || context.ref !== 'refs/heads/' + queueRef ||
+                  !shaPattern.test(process.env.MEMBER_HEAD || '') || process.env.MEMBER_HEAD === '0'.repeat(40)) {
+                core.setFailed('merge_group member is missing or belongs to a different native run or attempt');
                 return;
               }
 
@@ -3656,8 +3668,7 @@ jobs:
                 current.number !== member ||
                 current.state !== 'open' ||
                 current.base?.ref?.replace(/^refs\/heads\//, '') !== groupBaseRef ||
-                typeof current.head?.sha !== 'string' ||
-                !shaPattern.test(current.head.sha)
+                current.head?.sha !== process.env.MEMBER_HEAD
               ) {
                 core.setFailed(
                   `merge group title validation failed: #${member} changed state, base, ` +

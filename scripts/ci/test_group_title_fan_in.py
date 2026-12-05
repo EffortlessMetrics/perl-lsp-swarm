@@ -9,6 +9,8 @@ import unittest
 import yaml
 
 from scripts.ci.test_evaluate_ci_gate import applicable_needs
+from scripts.ci import group_review_subject as review
+from scripts.ci.test_native_group_members import Fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 GROUP = yaml.safe_load((ROOT / ".github/workflows/ci-group.yml").read_bytes())
@@ -24,8 +26,13 @@ class TitleFanInTests(unittest.TestCase):
         self.assertNotIn("validate-title", ADMISSION["jobs"]["merge-gate"]["needs"])
         title = jobs["validate-title"]
         self.assertEqual(title["name"], "validate-title")
-        self.assertNotIn("if", title)
-        self.assertNotIn("needs", title)
+        self.assertEqual(title["if"], "always()")
+        self.assertEqual(title["needs"], "review-member")
+        self.assertEqual(title["steps"][0]["env"], {
+            "MEMBER_RESULT": "${{ needs.review-member.result }}",
+            **{f"MEMBER_{key.upper()}": "${{ needs.review-member.outputs." + key + " }}"
+               for key in ("number", "head", "subject")},
+        })
         self.assertNotIn("secrets", title)
         self.assertEqual(set(title["permissions"].values()), {"read"})
         self.assertEqual([s["uses"] for s in title["steps"] if "uses" in s],
@@ -33,24 +40,29 @@ class TitleFanInTests(unittest.TestCase):
 
     def title(self, text):
         script = GROUP["jobs"]["validate-title"]["steps"][0]["with"]["script"]
-        payload = {"merge_group": {"base_sha": B, "head_sha": G, "base_ref": "refs/heads/main",
-                   "head_ref": f"refs/heads/gh-readonly-queue/main/pr-37-{B}"}}
+        api = Fixture(base=B, group=G, number=37, run_id=123, attempt=2)
+        api.rows[review.PREFIX + "/branches/main"] = {"protected": True, "commit": {"sha": B}}
+        api.pr.update(title=text, body="", updated_at="2026-12-01T12:00:00Z")
+        record = review.bind(api, api.event, api.env)
         # The only API method exposed to the producer is an inert read of PR 37.
         harness = """
-          const [body, payload, title] = JSON.parse(require('node:fs').readFileSync(0));
+          const [body, payload, pr] = JSON.parse(require('node:fs').readFileSync(0));
           const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
           let reads = 0;
           const get = async ({pull_number}) => {
             require('node:assert/strict').equal(pull_number, 37);
             ++reads;
-            return {data: {number:37, title, state:'open', base:{ref:'main'}, head:{sha:'3'.repeat(40)}}};
+            return {data: pr};
           };
           const core = {info(){}, setFailed(){process.exitCode=1}};
           new AsyncFunction('github','context','core',body)(
-            {rest:{pulls:{get}}}, {eventName:'merge_group', payload, repo:{owner:'fixture',repo:'fixture'}}, core
+            {rest:{pulls:{get}}}, {eventName:'merge_group', payload, sha:process.env.GITHUB_SHA,
+              ref:process.env.GITHUB_REF, repo:{owner:'fixture',repo:'fixture'}}, core
           ).then(()=>require('node:assert/strict').equal(reads,1)).catch(e=>{ console.error(e);process.exitCode=2; });
         """
-        result = subprocess.run(["node", "-e", harness], input=json.dumps([script, payload, text]),
+        env = {**os.environ, **api.env, "MEMBER_RESULT": "success",
+               **{"MEMBER_" + k.upper(): record[k] for k in ("number", "head", "subject")}}
+        result = subprocess.run(["node", "-e", harness], input=json.dumps([script, api.event, api.pr]), env=env,
                                 capture_output=True, text=True, check=False)
         self.assertIn(result.returncode, (0, 1), result.stderr)
         return "success" if result.returncode == 0 else "failure"
