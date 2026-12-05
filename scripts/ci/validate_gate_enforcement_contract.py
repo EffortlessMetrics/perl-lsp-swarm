@@ -72,7 +72,13 @@ READY_EVENT = "pull_request_target"
 READY_RESULT = "Perl LSP CI Result"
 READY_INACTIVE = "Queue admission (inactive)"
 READY_GUARD = ("github.event_name == 'pull_request_target' && github.event.action == 'labeled' && "
-               "github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false")
+               "github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false && "
+               "github.run_attempt == 1 && "
+               "github.event.pull_request.base.repo.id == 1244101844 && "
+               "github.event.pull_request.head.repo.id == 1244101844 && "
+               "github.event.pull_request.base.sha == github.sha && "
+               "github.event.pull_request.head.sha != '' && "
+               "github.event.pull_request.head.sha != github.sha")
 READY_NAME_EXPRESSION = "${{ " + READY_GUARD + " && '" + READY_RESULT + "' || '" + READY_INACTIVE + "' }}"
 
 
@@ -81,9 +87,9 @@ READY_NAME_EXPRESSION = "${{ " + READY_GUARD + " && '" + READY_RESULT + "' || '"
 # checkout, executable step, selector, name, or trigger requires a new review.
 # Never infer protected check names by evaluating arbitrary workflow text.
 BOOTSTRAP_SOURCES = {
-    ".github/workflows/ci.yml": "8f4dc182d1d745bff0512df9eeab33f952d9102ca534d24fdf7a17c6354ccb36",
-    ".github/workflows/em-ci-routed-rust.yml": "bb7fc878ff59198f4f72aed0c0300fa393823e8a57d73448599de95bfdfe4228",
-    ".github/workflows/ripr.yml": "5caa3aee0ba6bca54f37fedd0ccc27359a7c8c1d7d751179c4aa5cf8c0600493",
+    ".github/workflows/ci.yml": "1b6fb33a4662482550b6f803bea22adfb327a2da71ea1be853716b08767e9791",
+    ".github/workflows/em-ci-routed-rust.yml": "4609bf802efc9b348d7f97b48b17e1bd27ae5bc182a9ee8f5a0cdbf25ee23c4f",
+    ".github/workflows/ripr.yml": "f5b53b96d3cdbb84433e0363e467ae5a17a7ff2627e71240e8a5f187cb194b41",
 }
 BOOTSTRAP_NAMES = {
     (".github/workflows/ci.yml", "check-all-targets"): ("Compile All Targets (bit-rot guard)", "Compile targets (bootstrap inactive)"),

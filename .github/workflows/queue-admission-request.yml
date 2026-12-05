@@ -13,8 +13,8 @@ permissions:
 
 jobs:
   ready-result:
-    name: ${{ github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false && 'Perl LSP CI Result' || 'Queue admission (inactive)' }}
-    if: github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false
+    name: ${{ github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false && github.run_attempt == 1 && github.event.pull_request.base.repo.id == 1244101844 && github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.base.sha == github.sha && github.event.pull_request.head.sha != '' && github.event.pull_request.head.sha != github.sha && 'Perl LSP CI Result' || 'Queue admission (inactive)' }}
+    if: github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false && github.run_attempt == 1 && github.event.pull_request.base.repo.id == 1244101844 && github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.base.sha == github.sha && github.event.pull_request.head.sha != '' && github.event.pull_request.head.sha != github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
