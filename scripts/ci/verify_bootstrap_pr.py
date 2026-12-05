@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Bind the exceptional #19705 installation to a live PR preview."""
+"""Verify a one-use maintainer request for an exact product PR preview."""
 import json
 import os
 import re
 import subprocess
 from pathlib import Path
+from urllib.parse import quote
 
 REPO = "EffortlessMetrics/perl-lsp-swarm"
 ID = 1244101844
 STOCK = "c0f1524410e458fc11ecfcec447d89f3155cb3bd"
 INSTALL = 19705
+INSTALL_BRANCH = "ci/19326-native-qualification-source"
 ROUTES = {"ci.yml", "em-ci-routed-rust.yml", "ripr.yml"}
 
 
@@ -29,13 +31,19 @@ def verify(env, event, get):
     b, h, p = pr["base"]["sha"], pr["head"]["sha"], env["GITHUB_SHA"]
     ref = f"refs/pull/{n}/merge"
     label = event["label"]
+    head_ref = pr["head"]["ref"]
     require(env["GITHUB_EVENT_NAME"] == "pull_request" and event["action"] == "labeled"
             and env["GITHUB_REPOSITORY"] == REPO and env["GITHUB_REPOSITORY_ID"] == str(ID)
             and env["GITHUB_RUN_ATTEMPT"] == "1" and event["repository"]["id"] == ID
             and event["repository"]["full_name"] == REPO and env["GITHUB_REF"] == ref
-            and env["GITHUB_WORKFLOW_SHA"] == p and n == INSTALL and b == STOCK
+            and env["GITHUB_WORKFLOW_SHA"] == p and type(n) is int and n > 0
+            and env["GITHUB_HEAD_REF"] == head_ref and env["GITHUB_BASE_REF"] == "main"
+            and (b != STOCK or (n == INSTALL and head_ref == INSTALL_BRANCH))
             and env["GITHUB_WORKFLOW_REF"] in {f"{REPO}/.github/workflows/{w}@{ref}" for w in ROUTES},
             "Wrong first-attempt product PR workflow or merge ref")
+    require(isinstance(head_ref, str) and bool(head_ref)
+            and all(part not in {"", ".", ".."} for part in head_ref.split("/")),
+            "Invalid source branch")
     require(all(re.fullmatch("[0-9a-f]{40}", sha) and sha != "0" * 40 for sha in (b, h, p))
             and len({b, h, p}) == 3 and re.fullmatch(f"boot-{p}-[0-9a-f]{{4}}", label["name"])
             and type(label["id"]) is int and label["id"] > 0
@@ -65,6 +73,9 @@ def verify(env, event, get):
     live_ref = get(f"git/ref/pull/{n}/merge")
     require(live_ref["ref"] == ref and live_ref["object"]["type"] == "commit"
             and live_ref["object"]["sha"] == p, "Current generated preview moved")
+    live_head = get("git/ref/heads/" + quote(head_ref, safe="/"))
+    require(live_head["ref"] == "refs/heads/" + head_ref and live_head["object"]["type"] == "commit"
+            and live_head["object"]["sha"] == h, "Current source branch moved")
     commit = get("git/commits/" + p)
     require(commit["sha"] == p and [v["sha"] for v in commit["parents"]] == [b, h],
             "Wrong generated preview parents")
@@ -87,6 +98,9 @@ def verify(env, event, get):
             and events[0]["actor"]["login"] == actor,
             "Opt-in occurrence is missing, withdrawn, or has been reused")
     current(get(f"pulls/{n}"))
+    final_base = get("branches/main")
+    require(final_base["name"] == "main" and final_base["protected"] is True
+            and final_base["commit"]["sha"] == b, "Protected main moved during verification")
     return f"{b}:{h}:{p}:{env['GITHUB_RUN_ID']}:{env['GITHUB_RUN_ATTEMPT']}"
 
 

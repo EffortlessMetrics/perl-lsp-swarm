@@ -449,17 +449,17 @@ fn evaluate_scoped_entry(
                 == TITLE_ADMISSION_SHA256
         });
 
-    // Only the reviewed, preview-bound #19705 exception may select real PR workers.
+    // Only the reviewed, preview-bound opt-in may select real PR workers.
     // Any changed source must earn a fresh digest against the bootstrap event tests.
     let bootstrap_digest = match workflow {
         ".github/workflows/ci.yml" => {
-            Some("9e889762e4a95f958e95823b046080e73abb9f35896745556ba508ddeca9c53c")
+            Some("247700a263743ff127432aafc16567db15ba6342cb083ac15c42c5e2a63c0b79")
         }
         ".github/workflows/em-ci-routed-rust.yml" => {
-            Some("ea6c0d3ebb9aaa1295eda303981d5490d3d359e7bfe1db504f835dfe75f35e3c")
+            Some("680c02e85b5bc24eae2cc1eb5997b28db96919dd4c7ae4511944b1dd8aea9ab6")
         }
         ".github/workflows/ripr.yml" => {
-            Some("b3e492eb80c8b455095f1e2884064b749fa79edcdf85cf90dc93abf294c66b61")
+            Some("f1ec0c02628becab7ca4edb5bb48292df8208cd0fea3d85bd17d43b6e6e74116")
         }
         _ => None,
     };

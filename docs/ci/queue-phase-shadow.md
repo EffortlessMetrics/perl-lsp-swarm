@@ -1,0 +1,21 @@
+# Queue phase result overlap
+
+`Queue phase result` is an optional observation for the product repository. Keep all five current GitHub Actions checks required throughout the trial. A local fixture establishes neither GitHub issuer eligibility nor a runner-minute budget.
+
+## Pull request
+
+After installation on main, a maintainer applies `phase-<P>`, where P is the exact 40-character generated PR merge SHA. The existing read-only title job checks the protected title policy and current B, H and P. It requires the phase workflow to match protected B and the label to have one current maintainer application. Withdrawal ends the trial for that preview. The ordinary `queue-admission` label continues to emit `validate-title`. To observe both names during overlap, use both explicit label events. Each schedules one title runner. Draft, Ready, synchronize, rerun and unrelated labels cannot emit the shadow.
+
+## Native group
+
+The default-branch listener observes completion of CI, EM CI Routed Rust, ripr and Merge Queue Title Check. It also observes in-progress retries to revoke a prior successful shadow. Each callback checks the live main and singleton queue ref and verifies that the GitHub Git API reports B as the sole parent of the squash commit G. Once the selected jobs have completed, an unrelated in-progress advisory in the same workflow cannot delay a positive observation. It reads registered workflow IDs and current first-attempt job rosters for G. The five required check runs must belong to their GitHub Actions suites and link to the corresponding native jobs. The selected Rust Small and RIPR workers must run their product and receipt steps. Their terminals must verify the evidence on this attempt. Separate advisory jobs retain their own conclusions.
+
+The listener fetches G as Git data and compares the repository CI control paths against its protected checkout. A control change needs review and a subsequent group with that change already on main for a positive shadow observation. The listener never executes G. Its checks-write token can create the new shadow check on G and revoke its own previous verdict when a retry or conflicting evidence is observed. It leaves the five native check runs untouched. The publisher's own automatic job check is attached to main. The G observation uses the Checks API. [GitHub workflow event semantics](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run) · [Checks API](https://docs.github.com/en/rest/checks/runs#create-a-check-run)
+
+The existing product `ripr liveness` workflow provides a provider precedent. It posted its own neutral advisory check on another commit as GitHub Actions App 15368. This establishes that the product token can create a check on an explicitly supplied SHA. The shadow still needs its own hosted issuer, subject and eligibility readback. [Existing check 145847346956](https://github.com/EffortlessMetrics/perl-lsp-swarm/runs/145847346956)
+
+Record the actual B/H/P, B/G, run IDs, attempts, job IDs, check IDs, suite IDs, App ID 15368, and runner-minutes for the first trial. A required queue can merge as soon as the incumbent five pass. If GitHub removes the queue ref first, the observer cannot authenticate that group and emits no new success. An API outage can prevent revocation of an earlier check. No caller has atomic access to all four current runs and the live queue ref. App ID 15368 identifies GitHub Actions across the repository and is shared by other workflows with check-write capability. These limitations preclude replacing the five with this shadow on current evidence.
+
+## Rollback
+
+While the shadow is optional, revert its source under the ordinary five checks without a ruleset edit. A future trial requiring the shadow would need to keep or restore all five with their original issuer alongside it. Verify their enforceability and actual successful PR and group runs on a fresh non-inverse candidate. Remove only the additional shadow requirement, read back all five, then land the inverse under the five. Reverting the evaluator before restoring that order removes the PR producer and changes G control paths, which the observer refuses.

@@ -487,7 +487,7 @@ def read_workflow_catalog(root: Path) -> dict[str, Workflow]:
 # a skipped job cannot satisfy title validation. Its complete guard and
 # workflow body are pinned together; any change requires reviewing both.
 ADMISSION_WORKFLOW = ".github/workflows/pr-title-admission.yml"
-ADMISSION_SHA256 = "2dc6131c6ac8bd38eb94b29bee987113b1c19a877966d2d98cd851e3b6c00500"
+ADMISSION_SHA256 = "fc3f111bb20e3eca707218f38407067694c3775d278c11c21642834a22e6d288"
 EVENT_NAME_SWITCH = re.compile(
     r"\$\{\{\s*github\.event_name\s*==\s*'([a-z_]+)'\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\}\}"
 )

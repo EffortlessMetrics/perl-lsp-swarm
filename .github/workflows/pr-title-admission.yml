@@ -13,15 +13,15 @@ jobs:
   validate-title:
     name: >-
       ${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-      github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false &&
+      (github.event.label.name == 'queue-admission' || github.event.label.name == format('phase-{0}', github.sha)) && github.event.pull_request.draft == false &&
       github.run_attempt == 1 && github.repository == 'EffortlessMetrics/perl-lsp-swarm' &&
       github.repository_id == '1244101844' && github.event.pull_request.base.repo.id == 1244101844 &&
       github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.base.ref == 'main' &&
       github.sha == github.event.pull_request.merge_commit_sha && github.sha != github.event.pull_request.base.sha &&
-      github.sha != github.event.pull_request.head.sha && github.event.pull_request.head.sha != github.event.pull_request.base.sha) && 'validate-title' || 'Title admission (inactive)' }}
+      github.sha != github.event.pull_request.head.sha && github.event.pull_request.head.sha != github.event.pull_request.base.sha) && (github.event.label.name == 'queue-admission' && 'validate-title' || 'Queue phase result') || 'Title admission (inactive)' }}
     if: >-
       ${{ github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-      github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false &&
+      (github.event.label.name == 'queue-admission' || github.event.label.name == format('phase-{0}', github.sha)) && github.event.pull_request.draft == false &&
       github.run_attempt == 1 && github.repository == 'EffortlessMetrics/perl-lsp-swarm' &&
       github.repository_id == '1244101844' && github.event.pull_request.base.repo.id == 1244101844 &&
       github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.base.ref == 'main' &&
@@ -51,7 +51,7 @@ jobs:
               payload.repository.id === id && payload.repository.full_name === repository &&
               Number.isSafeInteger(number) && number > 0 && eventPR.number === number &&
               eventPR.draft === false && eventPR.base.ref === 'main' && eventPR.base.repo.id === id &&
-              eventPR.head.repo.id === id && label.name === 'queue-admission' && Number.isSafeInteger(label.id) &&
+              eventPR.head.repo.id === id && (label.name === 'queue-admission' || label.name === 'phase-' + p) && Number.isSafeInteger(label.id) &&
               label.id > 0 && context.ref === ref && process.env.GITHUB_WORKFLOW_SHA === p &&
               process.env.GITHUB_WORKFLOW_REF === repository + '/' + path + '@' + ref &&
               [b,h,p].every(v => /^[0-9a-f]{40}$/.test(v) && !/^0+$/.test(v)) &&
@@ -80,6 +80,33 @@ jobs:
                 'Protected base, labeled head, or current PR preview changed');
               return {headRef:pr.head.ref, title:pr.title, user:{login:pr.user.login}, labels:pr.labels.map(row => row.name).sort()};
             }
+            async function verifyShadowLabel() {
+              if (label.name === 'queue-admission') return;
+              requireProof(payload.sender.login === context.actor &&
+                process.env.GITHUB_TRIGGERING_ACTOR === context.actor, 'Unexpected phase label actor');
+              const blobs = await Promise.all([b,p].map(ref =>
+                github.rest.repos.getContent({owner,repo,path,ref}).then(({data}) => {
+                  requireProof(data.type === 'file' && data.path === path && /^[a-f0-9]{40}$/.test(data.sha),
+                    'Cannot bind phase admission workflow');
+                  return data.sha;
+                })));
+              requireProof(blobs[0] === blobs[1], 'Phase admission source differs from protected main');
+              const {data:permission} = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner, repo, username:context.actor});
+              requireProof(permission.user.login === context.actor &&
+                (permission.permission === 'admin' || permission.role_name === 'maintain'), 'Phase label requires a maintainer');
+              let occurrences = 0;
+              for await (const page of github.paginate.iterator(github.rest.issues.listEvents, {
+                owner, repo, issue_number:number, per_page:100})) {
+                for (const row of page.data) {
+                  if (!['labeled','unlabeled'].includes(row.event) || row.label?.name !== label.name) continue;
+                  requireProof(row.event === 'labeled' && row.actor?.login === context.actor,
+                    'Phase admission was withdrawn or applied by another actor');
+                  occurrences++;
+                }
+              }
+              requireProof(occurrences === 1, 'Phase admission must have one fresh label event');
+            }
             const first = await current();
             const {data:commit} = await github.rest.git.getCommit({owner, repo, commit_sha:p});
             requireProof(commit.sha === p && commit.parents.length === 2 &&
@@ -100,6 +127,7 @@ jobs:
             requireProof(createHash('sha256').update(source).digest('hex') ===
               'ccf085d5bf32880edd399b25915157fdd17bf63fafa4aca34ed41cb93c1d9fd0', 'Unreviewed title validator');
             const verdict = vm.runInNewContext(source + '\nvalidateTitle(pr)', {pr:first}, {timeout:1000});
+            await verifyShadowLabel();
             requireProof(JSON.stringify(await current()) === JSON.stringify(first),
               'Title, exemptions, or PR subject changed during validation');
             core.setOutput('head_ref', first.headRef);

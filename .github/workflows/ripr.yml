@@ -56,6 +56,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  ADMISSION_BASE: ${{ github.event.pull_request.base.sha }}
+
 jobs:
   # -------------------------------------------------------------------------
   # 1. Router -- picks the target runner for this PR run.
@@ -69,8 +72,9 @@ jobs:
       github.repository_id == '1244101844' && github.event.pull_request.base.repo.id == 1244101844 &&
       github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.draft == false &&
       github.event.pull_request.base.ref == 'main' && github.sha == github.event.pull_request.merge_commit_sha &&
-      (github.event.number == 19705 && github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
-        startsWith(github.event.label.name, format('boot-{0}-', github.sha))))) &&
+      (github.event.pull_request.base.sha != 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' ||
+        (github.event.number == 19705 && github.head_ref == 'ci/19326-native-qualification-source')) &&
+      startsWith(github.event.label.name, format('boot-{0}-', github.sha)))) &&
       ((github.event.pull_request.draft != true || github.event_name != 'pull_request') &&
       github.event_name != 'schedule' &&
       (github.event_name != 'workflow_dispatch' || inputs.seed_cache != true))
@@ -88,14 +92,6 @@ jobs:
       reason: ${{ steps.install_route.outputs.reason || steps.freshness.outputs.reason || steps.native_group.outputs.reason || steps.route.outputs.reason }}
       fallback_allowed: ${{ steps.install_route.outputs.fallback_allowed || steps.freshness.outputs.fallback_allowed || steps.native_group.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
     steps:
-      - name: Checkout first-install verifier on the generated preview
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          sparse-checkout: scripts/ci/verify_bootstrap_pr.py
-          sparse-checkout-cone-mode: false
       - name: Verify fresh maintainer opt-in for this preview
         id: bootstrap
         if: github.event_name == 'pull_request'
@@ -103,7 +99,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git show "$GITHUB_SHA:scripts/ci/verify_bootstrap_pr.py" | python3 -IB -
+          # Derive the policy ref from protected main; prior job steps cannot nominate it.
+          export GH_HOST=github.com
+          policy_ref=$(gh api repos/EffortlessMetrics/perl-lsp-swarm/branches/main --jq 'select(.protected == true and .name == "main") | .commit.sha')
+          [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
+          if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
+            [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
+            policy_ref=bd06523aef1618fc900fecca3d52bee740c40dc1
+          fi
+          policy=$(mktemp)
+          trap 'rm -f "$policy"' EXIT
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
+          python3 -IB "$policy"
 
       # #16141: a run whose snapshot of the pull request head is no longer the
       # live head cannot produce a verdict anyone will merge. A check run
@@ -725,7 +732,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git show "$GITHUB_SHA:scripts/ci/verify_bootstrap_pr.py" | python3 -IB -
+          # Derive the policy ref from protected main; prior job steps cannot nominate it.
+          export GH_HOST=github.com
+          policy_ref=$(gh api repos/EffortlessMetrics/perl-lsp-swarm/branches/main --jq 'select(.protected == true and .name == "main") | .commit.sha')
+          [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
+          if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
+            [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
+            policy_ref=bd06523aef1618fc900fecca3d52bee740c40dc1
+          fi
+          policy=$(mktemp)
+          trap 'rm -f "$policy"' EXIT
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
+          python3 -IB "$policy"
 
       - name: Require immutable RIPR subject
         shell: bash
@@ -2413,4 +2431,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git show "$GITHUB_SHA:scripts/ci/verify_bootstrap_pr.py" | python3 -IB -
+          # Derive the policy ref from protected main; prior job steps cannot nominate it.
+          export GH_HOST=github.com
+          policy_ref=$(gh api repos/EffortlessMetrics/perl-lsp-swarm/branches/main --jq 'select(.protected == true and .name == "main") | .commit.sha')
+          [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
+          if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
+            [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
+            policy_ref=bd06523aef1618fc900fecca3d52bee740c40dc1
+          fi
+          policy=$(mktemp)
+          trap 'rm -f "$policy"' EXIT
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
+          python3 -IB "$policy"

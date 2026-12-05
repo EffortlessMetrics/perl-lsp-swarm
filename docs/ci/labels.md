@@ -20,13 +20,20 @@ existing `ci:*` labels already used in some workflows.
 ## Native queue qualification on main
 
 Apply `queue-admission` to a non-draft, same-repository PR to request the
-read-only title and current-head check. For the first installation on #19705,
-the other four required checks need their original workers on the current PR
-merge preview. After a separate budget decision, a maintainer can request them
+read-only title and current-head check. The other four required checks use
+their original GitHub-hosted workers on the current PR merge preview. This
+applies to a later change or rollback PR as well. After a separate budget
+decision, a maintainer can request these checks
 with a single-use `boot-<40-character-preview-SHA>-<4-hex-digit-nonce>`
 label. Removing the label withdraws that request. A failed or cancelled PR
 attempt needs a fresh decision and nonce. Reapplying an old label or rerunning
 an old attempt cannot authorize the workers.
+
+Each check reads its verifier from the exact protected main commit that forms
+the first parent of the preview. Moving main, the source branch, or the
+preview invalidates the request. Stock main lacks this verifier. Only #19705
+on `ci/19326-native-qualification-source` can install it from stock, using
+the previously published immutable verifier at `bd06523aef1618fc900fecca3d52bee740c40dc1`.
 
 On a native merge group, use **Re-run all jobs** only if a fresh full attempt
 fits the approved budget. The result verifies the group SHA, run and attempt

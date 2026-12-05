@@ -14,23 +14,29 @@ const policyPath = '.github/workflows/pr-title-check.yml';
 const policy = fs.readFileSync(path.join(workflows, 'pr-title-check.yml'));
 const b = 'b'.repeat(40), h = 'c'.repeat(40), p = 'd'.repeat(40);
 const repo = {id:1244101844, full_name:'EffortlessMetrics/perl-lsp-swarm'};
-const label = {id:22, name:'queue-admission'};
 const ok = data => ({data});
 
 async function exercise(mode, title='ci: update (#42)', extra=[], actor='maintainer', outputs={}, headRef='topic/plan') {
+  const shadow = mode.startsWith('phase-');
+  const label = {id:22, name:shadow?'phase-'+p:'queue-admission'};
   const pr = {number:17, id:700, node_id:'PR_700', state:'open', draft:false, title, user:{login:'author'},
     base:{repo, sha:b, ref:'main'}, head:{repo, sha:h, ref:headRef}, merge_commit_sha:p, labels:[label,...extra]};
   if (mode === 'fork') pr.head.repo = {id: 29, full_name: 'fork-owner/perl-lsp-swarm'};
   const ref = 'refs/pull/17/merge';
   const context = {repo:{owner:'EffortlessMetrics', repo:'perl-lsp-swarm'},actor,
     eventName:mode==='target'?'pull_request_target':'pull_request',sha:p,ref,
-    payload:{action:'labeled',label,number:17,repository:repo,pull_request:structuredClone(pr)}};
-  const env = {GITHUB_WORKFLOW_REF:repo.full_name+'/.github/workflows/pr-title-admission.yml@'+ref,
+    payload:{sender:{login:actor},action:'labeled',label,number:17,repository:repo,pull_request:structuredClone(pr)}};
+  const env = {GITHUB_TRIGGERING_ACTOR:actor,GITHUB_WORKFLOW_REF:repo.full_name+'/.github/workflows/pr-title-admission.yml@'+ref,
     GITHUB_WORKFLOW_SHA:mode==='wrong-workflow'?h:p,GITHUB_RUN_ATTEMPT:mode==='retry'?'2':'1'};
   let prReads=0, contentReads=0;
   const github={rest:{repos:{
+    getCollaboratorPermissionLevel:async () => ok({user:{login:actor},permission:'write',role_name:mode==='phase-triage'?'triage':'maintain'}),
     getBranch:async () => ok({name:'main',protected:mode!=='unprotected',commit:{sha:b}}),
     getContent:async ({path,ref}) => {
+      if (shadow && path === '.github/workflows/pr-title-admission.yml') {
+        assert.ok(ref===b||ref===p);
+        return ok({type:'file',path,sha:mode==='phase-source' && ref===p?h:b});
+      }
       assert.equal(path,policyPath); assert.equal(ref,b); contentReads++;
       const bytes=mode==='changed-policy'?Buffer.from(policy.toString().replace("title.matchAll", "title.matchNone")):policy;
       const sha=createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex');
@@ -53,6 +59,12 @@ async function exercise(mode, title='ci: update (#42)', extra=[], actor='maintai
       assert.equal(commit_sha,p);
       return ok({sha:p,parents:[{sha:b},{sha:mode==='wrong-parents'?b:h}]});
     }}}};
+  github.rest.issues={listEvents(){}};
+  github.paginate={async *iterator() {
+    yield ok([{event:'labeled',actor:{login:actor},label}]);
+    if(mode==='phase-withdrawn') yield ok([{event:'unlabeled',actor:{login:actor},label}]);
+    if(mode==='phase-repeat') yield ok([{event:'labeled',actor:{login:actor},label}]);
+  }};
   const info=[];
   await run(require,context,github,{info:message=>info.push(message),setOutput:(k,v)=>{outputs[k]=v;}},{env});
   assert.equal(prReads,2);assert.equal(contentReads,1);assert.equal(info.length,1);
@@ -115,4 +127,10 @@ test('actual advisory Bash and summary keep the independent outcome on the same 
       assert.equal(fs.readFileSync(summary,'utf8'),`PR Plan head-name advisory: **${outcome}**\n`);
     }
   } finally { fs.rmSync(outputDir,{recursive:true,force:true}); }
+});
+
+test('same title job evaluates the preview-bound shadow without a second runner', async () => {
+  await exercise('phase-ok');
+  for (const mode of ['phase-triage','phase-repeat','phase-withdrawn','phase-source']) await assert.rejects(exercise(mode));
+  await assert.rejects(exercise('phase-ok','title without an issue'), /failed protected policy/);
 });

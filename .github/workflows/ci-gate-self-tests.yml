@@ -634,6 +634,7 @@ jobs:
           python3 -B -m unittest
           scripts.ci.test_native_ci_group
           scripts.ci.test_verify_bootstrap_pr
+          scripts.ci.test_pr_admission_policy_source
 
       - name: Make the pinned historical rehearsal available
         run: |
