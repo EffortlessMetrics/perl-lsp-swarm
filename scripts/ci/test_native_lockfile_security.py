@@ -111,6 +111,30 @@ esac
             self.run_step(self.dep['complete'],success=False,**ok)
             f.write_text(prev)
 
+    def test_native_trivy_keeps_protected_config_and_group_ignore_data(self):
+        job=flow('ci-security-group')['jobs']['trivy']
+        identity=steps(job)['identity']
+        self.git('checkout','-q','--detach',self.p)
+        config=self.candidate/'trivy.yaml';config.write_text('fixture: true\n')
+        self.git('add','trivy.yaml');self.git('commit','-qm','protected scanner control')
+        protected=self.git('rev-parse','HEAD')
+        self.git('update-ref','refs/remotes/origin/main',protected)
+        self.git('commit','--allow-empty','-qm','B');base=self.git('rev-parse','HEAD')
+        (self.candidate/'.trivyignore').write_text('# group policy data\n')
+        self.git('add','.trivyignore');self.git('commit','-qm','group ignore')
+        def exercise(good):
+            group=self.git('rev-parse','HEAD');ref='refs/heads/gh-readonly-queue/main/pr-7-'+base
+            (self.root/'event').write_text(json.dumps({'action':'checks_requested','merge_group':{
+                'base_sha':base,'head_sha':group,'base_ref':'refs/heads/main','head_ref':ref}}))
+            self.run_step(identity,cwd=self.candidate,success=good,BASE=base,GROUP=group,GITHUB_SHA=group,
+                GITHUB_WORKFLOW_SHA=group,GITHUB_REF=ref,GITHUB_WORKSPACE=str(self.root),
+                GITHUB_WORKFLOW_REF='EffortlessMetrics/perl-lsp-swarm/.github/workflows/native-pr-contracts.yml@'+ref)
+        exercise(True)
+        self.assertEqual((self.root/'trivy.yaml').read_bytes(),config.read_bytes())
+        self.assertEqual((self.root/'.trivyignore').read_text(),'# group policy data\n')
+        config.unlink();self.git('commit','-qam','delete protected scanner configuration')
+        exercise(False)
+
     def test_archive_retains_findings_without_claiming_publication(self):
         trivy = steps(flow('ci-security-group')['jobs']['trivy'])
         archive = trivy['archive_receipt']
@@ -128,7 +152,7 @@ esac
     def test_native_workers_and_checks_preserve_product_commands(self):
         security=flow('ci-security')
         self.assertEqual(security[True]['pull_request']['branches'],['master'])
-        self.assertEqual(set(security[True]),{'pull_request','push','schedule','workflow_dispatch'})
+        self.assertEqual(set(security[True]),{'pull_request','push','schedule','workflow_dispatch','workflow_run'})
         dep=flow('dependency-review')
         self.assertEqual(dep[True]['pull_request']['branches'],['main','!main'])
         self.assertEqual(self.dep['review']['with'],{'config-file':'./policy/.github/dependency-review-config.yml',
@@ -150,9 +174,12 @@ esac
         for idx,original in [('report',orig[1]),('high',orig[3])]:
             existing=native_steps[idx]
             self.assertEqual(existing['uses'],original['uses'])
-            self.assertEqual({k:v for k,v in existing['with'].items() if k!='output'},
-                             {k:v for k,v in original['with'].items() if k!='output'})
+            self.assertEqual({k:v for k,v in existing['with'].items() if k not in ('output','scan-ref','cache','cache-dir')},
+                             {k:v for k,v in original['with'].items() if k not in ('output','scan-ref','cache','cache-dir')})
         self.assertNotIn('if',native_steps['high'])
+        for scan in ('report', 'high'):
+            self.assertEqual(native_steps[scan]['with']['scan-ref'],'candidate')
+            self.assertEqual(native_steps[scan]['with']['cache'],'false')
         self.assertEqual(native_steps['sarif_artifact']['with']['if-no-files-found'],'error')
         self.assertTrue(any('upload-sarif' in s.get('uses','') for s in orig))
         self.assertFalse(any('upload-sarif' in s.get('uses','') for s in native_steps.values()))

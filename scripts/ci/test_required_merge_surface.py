@@ -94,7 +94,11 @@ class RequiredMergeSurfaceTests(unittest.TestCase):
     def test_ci_retains_setup_compile_and_exactly_one_shared_producer(self):
         data = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
         steps = data['jobs']['check-all-targets']['steps']
-        self.assertEqual(len(steps), 8)
+        self.assertEqual(len(steps), 10)
+        self.assertEqual(steps[2]["id"], "prework")
+        steps = steps[:2] + steps[3:]
+        self.assertEqual(steps[8]["if"], "success() && github.event_name == 'pull_request'")
+        self.assertIn("verify_bootstrap_pr.py", steps[8]["run"])
         self.assertEqual(steps[0]['name'], 'Require the exact CI subject and both prerequisites')
         self.assertEqual(steps[1]['with']['ref'], '${{ github.sha }}')
         self.assertEqual(steps[2]['name'], 'Verify checkout before compiling')

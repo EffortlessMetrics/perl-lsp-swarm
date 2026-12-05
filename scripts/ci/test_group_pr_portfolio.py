@@ -1,6 +1,9 @@
 """Contracts for the protected-main PR controls transferred to the native merge group."""
 import copy
+import functools
 import json
+import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -28,6 +31,19 @@ LOCKFILE_EDITOR_CORPUS = set(READ_ONLY_CALLEES) | {
 }
 
 
+def excludes_main(event):
+    # Accept only the literal routing forms used by these sources. Wildcards
+    # and reordered negations require their own matching tests before use.
+    if "branches-ignore" in event:
+        return "branches" not in event and event["branches-ignore"] == ["main"]
+    branches = event.get("branches")
+    return branches == ["main", "!main"] or (
+        isinstance(branches, list) and bool(branches)
+        and all(isinstance(ref, str) and re.fullmatch(r"[a-zA-Z0-9_./-]+", ref) and ref != "main"
+                for ref in branches)
+    )
+
+
 class GroupPrPortfolio(unittest.TestCase):
     def test_source_selection_and_component_boundaries(self):
         for pattern, path, expected in [
@@ -47,6 +63,35 @@ class GroupPrPortfolio(unittest.TestCase):
             return (ROOT / path).read_bytes()
         with mock.patch.object(portfolio, "git", changed):
             self.assertEqual(portfolio.selection("B", "G"), ["docs-pr-build", "reload-lifecycle-authority"])
+
+    def test_git_paths_with_line_breaks_match_recursive_globs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git = functools.partial(portfolio.git, cwd=root)
+            git("init", "--quiet")
+            for name in ("docs-pr-build", "dependency-review"):
+                path = Path(".github/workflows", name + ".yml")
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_bytes((ROOT / path).read_bytes())
+            git("add", ".github")
+            def commit(message):
+                git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "--quiet", "-m", message)
+                return git("rev-parse", "HEAD").decode().strip()
+
+            base = commit("workflow filters")
+            # Write Git index entries directly so the fixture works on filesystems
+            # that cannot create a newline in a path.
+            blob = subprocess.check_output(["git", "hash-object", "-w", "--stdin"],
+                                           cwd=root, input=b"fixture").strip()
+            names = (b"docs/one\ntwo.md", b"one\ntwo/Cargo.lock")
+            entries = b"".join(b"100644 " + blob + b"\t" + name + b"\0" for name in names)
+            subprocess.run(["git", "update-index", "-z", "--index-info"], cwd=root,
+                           input=entries, check=True)
+            group = commit("changed paths")
+            with mock.patch.object(portfolio, "git", git):
+                self.assertEqual(portfolio.selection(base, group, {"docs-pr-build", "dependency-review"}),
+                                 ["dependency-review", "docs-pr-build"])
 
     def test_protected_base_filter_and_deleted_paths_survive(self):
         def data(*args):
@@ -106,7 +151,8 @@ class GroupPrPortfolio(unittest.TestCase):
             self.assertIn(key, gate["needs"])
             callee = READ_ONLY_CALLEES.get(name, name)
             self.assertEqual(jobs[key]["uses"], f"./.github/workflows/{callee}.yml")
-            self.assertIn(f"'{name}'", jobs[key]["if"])
+            self.assertEqual(jobs[key]["if"],
+                             f"contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), '{name}')")
             self.assertTrue(all(p == "read" for p in jobs[key]["permissions"].values()))
             self.assertNotIn("secrets", jobs[key])
             workflow = yaml.safe_load((ROOT / ".github/workflows" / (callee+".yml")).read_bytes())
@@ -136,14 +182,54 @@ class GroupPrPortfolio(unittest.TestCase):
         for name in portfolio.CALLED | portfolio.LOCAL:
             workflow = yaml.safe_load((ROOT / ".github/workflows" / (name + ".yml")).read_bytes())
             event = workflow[True]["pull_request"]
-            excludes_main = ("main" in event.get("branches-ignore", []) or
-                             "main" not in event.get("branches", ["main"]) or
-                             "!main" in event.get("branches", []))
-            self.assertTrue(excludes_main, name)
+            self.assertTrue(excludes_main(event), name)
             self.assertTrue(event["paths"], name)
         for name in portfolio.LOCAL:
             file = ROOT / ".github/workflows" / (name+".yml")
             self.assertTrue(list(portfolio.local_commands(yaml.safe_load(file.read_bytes()))))
+
+    def test_main_filter_rejects_reinclusion_and_unsupported_globs(self):
+        for event in ({}, {"branches": ["*", "!main", "main"]}, {"branches": ["ma*"]},
+                      {"branches": ["main"], "branches-ignore": ["main"]}):
+            with self.subTest(event=event):
+                self.assertFalse(excludes_main(event))
+
+    def test_local_deadline_is_shared_and_cleans_up_the_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            source = repo / ".github/workflows/slow.yml"
+            source.parent.mkdir(parents=True)
+            source.write_text("""permissions: {contents: read}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: touch "$STARTED"
+      - run: sleep 6 & wait
+      - run: touch "$FINISHED"
+""")
+            git = functools.partial(portfolio.git, cwd=repo)
+            git("init", "-q")
+            git("add", ".")
+            git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
+                "commit", "-qm", "local suite")
+            head = git("rev-parse", "HEAD").decode().strip()
+            git("update-ref", "refs/remotes/origin/main", head)
+            started, finished = Path(tmp, "started"), Path(tmp, "finished")
+            # Simulate time spent on checkout and the first command. The
+            # second real shell gets only the last 50 ms of the original minute.
+            with (mock.patch.object(portfolio, "git", git),
+                  mock.patch.object(portfolio, "selection", return_value=["slow"]),
+                  mock.patch.object(portfolio, "monotonic", side_effect=[0, 58, 59.95]),
+                  mock.patch.dict(os.environ, {"STARTED": str(started), "FINISHED": str(finished)})):
+                with self.assertRaisesRegex(ValueError, "slow .*timed out"):
+                    portfolio.run_local(head, head, head)
+            self.assertTrue(started.exists())
+            self.assertFalse(finished.exists())
+            self.assertEqual(git("worktree", "list", "--porcelain").count(b"worktree "), 1)
 
     def test_lockfile_editor_and_corpus_paths_select_original_obligations(self):
         cases = {
@@ -219,10 +305,21 @@ class GroupPrPortfolio(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "verify.py"
             script.write_bytes((ROOT / "scripts/ci/group_pr_portfolio.py").read_bytes())
-            result = subprocess.run(["python3", "-IB", script, "verify"], cwd=tmp, env={
-                "PORTFOLIO_NEEDS": "{}", "SUBJECT": ""}, capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertNotIn("ModuleNotFound", result.stderr)
+            current = "a" * 40 + ":" + "b" * 40 + ":101:2"
+            needs = {portfolio.PREFIX+n: {"result": "skipped", "outputs": {}} for n in portfolio.CALLED}
+            needs["select"] = {"result": "success", "outputs": {
+                "pr_portfolio_subject": current, "pr_portfolio": '["docs-pr-build"]'}}
+            needs["workflow-security-group"] = {"result": "success", "outputs": {"subject": current}}
+            needs["pr-portfolio-docs-pr-build"] = {"result": "success", "outputs": {"subject": current}}
+            for subject, succeeds in [(current, True), ("", False)]:
+                result = subprocess.run(["python3", "-IB", script, "verify"], cwd=tmp, env={
+                    "PORTFOLIO_NEEDS": json.dumps(needs), "SUBJECT": subject}, capture_output=True, text=True)
+                if succeeds:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("ValueError: invalid native subject", result.stderr)
+
 
 
 if __name__ == "__main__":

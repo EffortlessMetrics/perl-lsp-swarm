@@ -1263,86 +1263,41 @@ mod tests {
         assert!(observation_base_is_stale(&candidate, "release"));
     }
 
+    fn has_native_reconciliation_routes(workflow: &serde_yaml_ng::Value) -> bool {
+        let events = &workflow["on"];
+        let Some(events_map) = events.as_mapping() else { return false };
+        let Some(types) = events["merge_group"]["types"].as_sequence() else { return false };
+        let Some(schedule) = events["schedule"].as_sequence() else { return false };
+        events_map.len() == 3
+            && types.len() == 1
+            && types[0].as_str() == Some("checks_requested")
+            && schedule.iter().any(|entry| entry["cron"].as_str().is_some_and(|s| !s.is_empty()))
+            && events_map.contains_key("workflow_dispatch")
+    }
+
     #[test]
-    fn workflow_declares_pull_request_lifecycle_routes_and_live_step() {
+    fn workflow_declares_native_schedule_and_dispatch_routes_and_live_step() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../.github/workflows/pr-candidate-set.yml");
         let content = fs::read_to_string(&path).unwrap_or_else(|error| {
             panic!("reading workflow contract {}: {error}", path.display())
         });
-        let declared_types = pull_request_types_block(&content)
-            .unwrap_or_else(|| panic!("on.pull_request.types must exist"));
-        let mut expected_types = vec![
-            "converted_to_draft",
-            "edited",
-            "opened",
-            "ready_for_review",
-            "reopened",
-            "closed",
-            "synchronize",
-        ];
-        // The contract requires exactly these lifecycle routes.
-        let mut sorted_declared = declared_types.clone();
-        expected_types.sort_unstable();
-        sorted_declared.sort_unstable();
-        assert_eq!(
-            sorted_declared, expected_types,
-            "workflow must declare exactly the pull_request lifecycle routes"
+        let workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(&content)
+            .unwrap_or_else(|error| panic!("invalid workflow YAML: {error}"));
+        assert!(has_native_reconciliation_routes(&workflow));
+        let job = &workflow["jobs"]["reconcile"];
+        assert!(job["if"].is_null(), "reconcile must run on all three routes");
+        let steps = job["steps"].as_sequence().expect("reconciliation steps must exist");
+        assert!(
+            steps.iter().any(|step| {
+                step["if"].is_null()
+                    && step["run"].as_str().is_some_and(|command| {
+                        command.contains("cargo run -p xtask --bin pr-candidate-set --locked --")
+                            && command.split_whitespace().any(|arg| arg == "--live")
+                    })
+            }),
+            "live validation step required on every route"
         );
-        assert!(content.contains("schedule:"), "scheduled reconciliation route required");
-        assert!(content.contains("workflow_dispatch"), "manual dispatch route required");
-        assert!(content.contains("--live"), "live validation step required on every route");
-    }
-
-    /// Parses the `types:` list under `on.pull_request` so dropped or renamed
-    /// lifecycle entries fail instead of matching unrelated substrings. The
-    /// scan is bounded to the pull_request block (indent >= 4) so a `types:`
-    /// key under any other event can never satisfy the contract.
-    fn pull_request_types_block(content: &str) -> Option<Vec<String>> {
-        let mut lines = content.lines();
-        let mut in_pull_request = false;
-        while let Some(line) = lines.next() {
-            if !in_pull_request {
-                if line.trim_end() == "  pull_request:" {
-                    in_pull_request = true;
-                }
-                continue;
-            }
-            let trimmed = line.trim_start();
-            let indented = line.len() - trimmed.len();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if indented < 4 {
-                return None;
-            }
-            if trimmed.starts_with("types:") {
-                let inline = trimmed
-                    .strip_prefix("types:")
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty());
-                let mut collected = match inline {
-                    Some(value) => value
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .split(',')
-                        .map(|entry| entry.trim().to_string())
-                        .filter(|entry| !entry.is_empty())
-                        .collect(),
-                    None => Vec::new(),
-                };
-                for entry in lines.by_ref() {
-                    let item = entry.trim_start();
-                    let item_indent = entry.len() - item.len();
-                    if item_indent < 6 || !item.starts_with("- ") {
-                        break;
-                    }
-                    collected.push(item[2..].trim().to_string());
-                }
-                return Some(collected);
-            }
-        }
-        None
     }
 
     #[test]
@@ -1800,31 +1755,20 @@ review_state = "reviewed"
     }
 
     #[test]
-    fn types_parser_does_not_escape_the_pull_request_block() {
-        let decoy = "\
-on:
-  pull_request:
-    branches: [main]
-  workflow_run:
-    workflows: [x]
-schedule:
-  - cron: '0 * * * *'
-";
-        assert!(
-            pull_request_types_block(decoy).is_none(),
-            "a types key outside on.pull_request must not satisfy the contract"
-        );
-        let with_types = "\
-on:
-  pull_request:
-    branches: [main]
-    types: [opened, closed]
-  schedule:
-    - cron: '0 * * * *'
-";
-        assert_eq!(
-            pull_request_types_block(with_types),
-            Some(vec!["opened".to_string(), "closed".to_string()])
-        );
+    fn candidate_routes_reject_wrong_or_misplaced_group_activity() {
+        let original = "on:\n  merge_group:\n    types: [checks_requested]\n  schedule:\n    - cron: '17 */6 * * *'\n  workflow_dispatch: {}";
+        for invalid in [
+            original.replace("checks_requested", "destroyed"),
+            original.replace("merge_group:", "pull_request:"),
+            original.replace(
+                "    types: [checks_requested]",
+                "  pull_request:\n    types: [checks_requested]",
+            ),
+            original.replace("workflow_dispatch: {}", "push: {}"),
+            original.replace("schedule:", "other:"),
+        ] {
+            let workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(&invalid).unwrap();
+            assert!(!has_native_reconciliation_routes(&workflow), "{invalid}");
+        }
     }
 }

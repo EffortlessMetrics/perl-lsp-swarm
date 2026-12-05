@@ -72,7 +72,8 @@ class NativeRootWorkflowTests(unittest.TestCase):
         for path in ROOTS:
             with self.subTest(path=path):
                 events = yaml.load((ROOT / path).read_bytes(), Loader=yaml.BaseLoader)['on']
-                expected = {'workflow_dispatch', 'merge_group'}
+                expected = {'pull_request', 'workflow_dispatch', 'merge_group'}
+                self.assertEqual(events['pull_request'], {'branches':['main'], 'types':['labeled']})
                 if path.endswith('/ripr.yml'):
                     expected.add('schedule')
                 self.assertEqual(set(events), expected)

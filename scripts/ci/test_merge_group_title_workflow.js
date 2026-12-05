@@ -174,7 +174,13 @@ async function runQueue({ mergeGroup = {}, currentPr = queuePr(), pullsGet = nul
 // PR-event path: the same body, driven by a pull_request payload. Records the
 // mutations the placeholder branch is supposed to make so the non-blocking
 // contract (pass, comment, label) is asserted rather than assumed.
-async function runPr({ pr, existingComments = [] }) {
+async function runPr({ pr, existingComments = [], ref = 'refs/heads/main',
+    inputs = {pr_number: String(pr.number), expected_head_sha: PR_HEAD_SHA},
+    branch = {name: 'main', protected: true, commit: {sha: BASE_SHA}},
+    changeOnRead = () => {}, failLabel = false, writes = [] }) {
+  pr = {id: 707, state: 'open', base: {ref: 'main', repo: {id: 17}},
+    head: {sha: PR_HEAD_SHA}, ...pr};
+  let reads = 0;
   const failures = [];
   const warnings = [];
   const created = [];
@@ -183,21 +189,43 @@ async function runPr({ pr, existingComments = [] }) {
   const removedLabels = [];
   const github = {
     rest: {
+      repos: { getBranch: async data => {
+        assert.deepEqual(data, {owner:'owner', repo:'repo', branch:'main'});
+        return {data: branch};
+      }},
+      pulls: {
+        get: async ({pull_number}) => {
+          assert.equal(pull_number, Number(inputs.pr_number));
+          const fresh = structuredClone(pr);
+          changeOnRead(fresh, ++reads);
+          return {data:fresh};
+        },
+        list: async data => {
+          assert.deepEqual(data, {owner:'owner',repo:'repo',state:'open',head:'owner:generated'});
+          return {data:[pr]};
+        },
+      },
       issues: {
         listComments: async () => ({ data: existingComments }),
         createComment: async ({ body }) => {
+          writes.push("comment");
           created.push(body);
           return { data: { id: 1 } };
         },
         updateComment: async ({ comment_id: id, body }) => {
+          writes.push("comment");
           updated.push({ id, body });
           return { data: { id } };
         },
         addLabels: async ({ labels }) => {
+          if (failLabel) throw Error("label write failed");
+          writes.push("add");
           addedLabels.push(...labels);
           return { data: [] };
         },
         removeLabel: async ({ name }) => {
+          if (failLabel) throw Error("label write failed");
+          writes.push("remove");
           removedLabels.push(name);
           return { data: [] };
         },
@@ -206,10 +234,10 @@ async function runPr({ pr, existingComments = [] }) {
     },
   };
   const context = {
-    eventName: 'pull_request_target',
+    eventName: 'workflow_dispatch', ref, sha: BASE_SHA,
     actor: 'author',
     repo: { owner: 'owner', repo: 'repo' },
-    payload: { pull_request: pr },
+    payload: { inputs, repository: { id: 17 } },
   };
   const core = {
     setFailed: (message) => failures.push(message),
@@ -463,7 +491,7 @@ test('the exact dependabot identity remains exempt', async () => {
   assert.deepEqual(result.readPrs, [PR_NUMBER]);
 });
 
-test('a PR-event placeholder title passes, comments, and labels needs-issue-link', async () => {
+test('a protected-main dispatch for a placeholder passes, comments, and labels needs-issue-link', async () => {
   const result = await runPr({
     pr: { number: 7, title: 'feat: pending issue (#0000)', user: { login: 'author' }, labels: [] },
   });
@@ -475,7 +503,7 @@ test('a PR-event placeholder title passes, comments, and labels needs-issue-link
   assert.deepEqual(result.removedLabels, []);
 });
 
-test('a PR-event placeholder title reuses the existing bot comment', async () => {
+test('a protected-main placeholder dispatch reuses the existing bot comment', async () => {
   const result = await runPr({
     pr: { number: 7, title: 'feat: pending issue (#0000)', user: { login: 'author' }, labels: [] },
     existingComments: [
@@ -503,4 +531,54 @@ test('only validated singleton titles export exact review identity, including ex
       ])).digest('hex')
     });
   }
+});
+
+test('main dispatch clears the title label only from the exact caller-selected head', async () => {
+  const pr = {number:7,title:'fix: real issue (#42)',user:{login:'author'},
+    labels:[{name:'needs-issue-link'}]};
+  assert.deepEqual((await runPr({pr})).removedLabels, ['needs-issue-link']);
+  // The metadata writer can read product-owned PR metadata for a fork. This is
+  // a feedback result, never a native title or entry check for that fork.
+  assert.deepEqual((await runPr({pr:{...pr,head:{sha:PR_HEAD_SHA,repo:{id:23}}}})).removedLabels,
+    ['needs-issue-link']);
+  for (const change of [
+    {inputs:{}}, {inputs:{pr_number:'7'}}, {inputs:{pr_number:'7',expected_head_sha:'0'.repeat(40)}},
+    {inputs:{pr_number:'8',expected_head_sha:PR_HEAD_SHA}},
+    {inputs:{pr_number:'7',expected_head_sha:'b'.repeat(40)}},
+    {ref:'refs/heads/generated'}, {branch:{name:'main',protected:false,commit:{sha:BASE_SHA}}},
+    {branch:{name:'main',protected:true,commit:{sha:'b'.repeat(40)}}},
+    {changeOnRead(value) { value.state='closed'; }},
+    {changeOnRead(value) { value.base.ref='release'; }},
+    {changeOnRead(value) { value.base.repo.id=23; }},
+    {changeOnRead(value,n) { if(n===2) value.head.sha='d'.repeat(40); }},
+    {changeOnRead(value,n) { if(n===2) value.title='replacement (#0000)'; }},
+    {changeOnRead(value,n) { if(n===2) value.labels.push({name:'skip-title-check'}); }},
+    {failLabel:true},
+  ]) {
+    const writes=[];
+    await assert.rejects(runPr({pr,writes,...change}));
+    assert.deepEqual(writes,[]);
+  }
+  const writes=[];
+  await assert.rejects(runPr({pr,writes,changeOnRead(value,n) {
+    if(n===3) value.head.sha='d'.repeat(40);
+  }}), /different head/);
+  assert.deepEqual(writes,['remove'], 'a change during the REST write must be reported');
+});
+
+test('the generated-branch dispatch retains its own PR lookup and reconciliation', async () => {
+  const pr = {number:7,title:'fix: generated (#0000)',user:{login:'bot'},labels:[]};
+  const result=await runPr({pr,ref:'refs/heads/generated',inputs:{}});
+  assert.deepEqual(result.addedLabels,['needs-issue-link']);
+});
+
+test('the title writer is manual, takes an exact head, and publishes feedback separately', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', '..', '.github', 'workflows', 'pr-title-check.yml'), 'utf8');
+  const trigger = source.split('\non:\n')[1].split('\npermissions:')[0];
+  assert.deepEqual([...trigger.matchAll(/^  ([\w-]+):/gm)].map(m => m[1]), ['workflow_dispatch']);
+  for (const input of ['pr_number', 'expected_head_sha']) {
+    assert.ok(trigger.includes('      ' + input + ':'), input);
+  }
+  assert.match(source, /permissions:\n  contents: read\n  pull-requests: write\n\njobs:/);
+  assert.match(source, /^    name: PR title feedback$/m);
 });

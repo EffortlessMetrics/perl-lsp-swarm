@@ -1,11 +1,20 @@
 name: PR Title Check
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number to reconcile when dispatching on protected main
+        type: string
+        required: false
+      expected_head_sha:
+        description: Exact 40-character PR head SHA for the main dispatch
+        type: string
+        required: false
 
 permissions:
+  contents: read
   pull-requests: write
-  checks: write
 
 jobs:
   validate-title:
@@ -69,28 +78,65 @@ jobs:
             };
 
             // ---------------------------------------------------------------
-            // PR and manual-dispatch path.
+            // Manual metadata reconciliation.
             // ---------------------------------------------------------------
             const actor = context.actor;
-            let pr = context.payload.pull_request;
-            if (!pr) {
-              // workflow_dispatch mode (post-merge-status raises this check on
-              // its generated branch, since GITHUB_TOKEN PRs fire no
-              // pull_request_target events): resolve the open PR from the
-              // dispatched ref instead of the absent payload.
-              const branch = context.ref.replace('refs/heads/', '');
-              const { data: pulls } = await github.rest.pulls.list({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                head: `${context.repo.owner}:${branch}`,
-                state: 'open',
+            const {owner, repo} = context.repo;
+            const inputs = context.payload.inputs || {};
+            if (context.eventName !== 'workflow_dispatch') throw Error('Manual dispatch required');
+            const pinned = context.ref === 'refs/heads/main';
+            let pr;
+            const getPinnedPR = async () => {
+              const {data} = await github.rest.pulls.get({owner, repo, pull_number: Number(inputs.pr_number)});
+              if (data.number !== Number(inputs.pr_number) || data.state !== 'open' ||
+                  data.base?.ref !== 'main' || data.base.repo?.id !== context.payload.repository.id ||
+                  data.head?.sha !== inputs.expected_head_sha) {
+                throw Error('Dispatched PR is closed, retargeted or at a different head');
+              }
+              return data;
+            };
+            if (pinned) {
+              if (!/^[1-9][0-9]*$/.test(inputs.pr_number || '') ||
+                  !Number.isSafeInteger(Number(inputs.pr_number)) ||
+                  !/^[0-9a-f]{40}$/.test(inputs.expected_head_sha || '') ||
+                  /^0+$/.test(inputs.expected_head_sha) || !Number.isSafeInteger(context.payload.repository?.id)) {
+                throw Error('Dispatch on main requires pr_number and exact expected_head_sha');
+              }
+              const {data: main} = await github.rest.repos.getBranch({owner, repo, branch: 'main'});
+              if (main.protected !== true || main.name !== 'main' || main.commit.sha !== context.sha) {
+                throw Error('Dispatched source is no longer protected main');
+              }
+              pr = await getPinnedPR();
+            } else {
+              // Existing generated branches dispatch without inputs and resolve their own open PR.
+              if (inputs.pr_number || inputs.expected_head_sha || !context.ref.startsWith('refs/heads/')) {
+                throw Error('Explicit PR inputs require a dispatch from protected main');
+              }
+              const branch = context.ref.slice('refs/heads/'.length);
+              const {data: pulls} = await github.rest.pulls.list({
+                owner, repo, head: owner + ':' + branch, state: 'open',
               });
               if (pulls.length === 0) {
                 core.info(`No open PR found for ${branch}; nothing to validate.`);
                 return;
               }
+              if (pulls.length !== 1) throw Error('Ambiguous generated PR branch');
               pr = pulls[0];
             }
+            const assertCurrent = async () => {
+              if (!pinned) return;
+              const current = await getPinnedPR();
+              if (current.id !== pr.id || current.title !== pr.title ||
+                  loginOf(current) !== loginOf(pr) ||
+                  labelsOf(current).includes('skip-title-check') !== labelsOf(pr).includes('skip-title-check')) {
+                throw Error('Title or exemption changed while reconciling the dispatched PR');
+              }
+            };
+            const writeMetadata = async mutate => {
+              await assertCurrent();
+              await mutate();
+              await assertCurrent();
+            };
             const title = pr.title;
 
             if (actor === 'dependabot[bot]') {
@@ -127,20 +173,20 @@ jobs:
               );
 
               if (existing) {
-                await github.rest.issues.updateComment({
+                await writeMetadata(() => github.rest.issues.updateComment({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   comment_id: existing.id,
                   body: commentBody,
-                });
+                }));
                 core.info('Updated existing bot comment.');
               } else {
-                await github.rest.issues.createComment({
+                await writeMetadata(() => github.rest.issues.createComment({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   issue_number: pr.number,
                   body: commentBody,
-                });
+                }));
                 core.info('Posted new bot comment.');
               }
             };
@@ -196,13 +242,14 @@ jobs:
 
               await upsertTitleCheckComment(commentBody);
               try {
-                await github.rest.issues.addLabels({
+                await writeMetadata(() => github.rest.issues.addLabels({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   issue_number: pr.number,
                   labels: ['needs-issue-link'],
-                });
+                }));
               } catch (e) {
+                if (pinned) throw e;
                 core.warning(`Could not add needs-issue-link label: ${e.message}`);
               }
               core.info('PR title passes validation (placeholder reference).');
@@ -222,27 +269,21 @@ jobs:
               core.warning(
                 `Referenced issue #${issueNumber} was not found. Please verify the issue number.`
               );
-              // Don't fail the check for this — it may be a private/internal reference
             }
 
-            // Self-clearing needs-issue-link: this check re-runs on `edited` and
-            // `synchronize`, so once a PR's title carries a real (non-placeholder)
-            // issue reference, drop the label instead of leaving it for a manual
-            // clear at merge time. Per #3356: the title was fixed (a real issue
-            // ref added, this check went green) but `needs-issue-link` survived
-            // and blocked an ops merge under the "no needs-* label may merge"
-            // doctrine — the label-writer never reconciled its own label.
+            // A follow-up dispatch after the title is corrected clears the label.
             const labels = labelsOf(pr);
             if (labels.includes('needs-issue-link')) {
               try {
-                await github.rest.issues.removeLabel({
+                await writeMetadata(() => github.rest.issues.removeLabel({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   issue_number: pr.number,
                   name: 'needs-issue-link',
-                });
+                }));
                 core.info(`Removed needs-issue-link: title now references real issue #${issueNumber}.`);
               } catch (e) {
+                if (pinned) throw e;
                 core.warning(`Could not remove needs-issue-link label: ${e.message}`);
               }
             }

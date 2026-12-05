@@ -66,6 +66,10 @@ REQUIRED = (
     "Gate Enforcement Contract",
 )
 CONDITIONAL_REQUIRED_JOBS = {
+    ("Perl LSP Rust Small Result", "rust-small-result"),
+    ("ripr+ New Gap Gate", "ripr"),
+    ("Conflict marker check", "conflict-markers"),
+    ("Compile All Targets (bit-rot guard)", "check-all-targets"),
     ("validate-title", "validate-title"),
 }
 

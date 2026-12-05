@@ -499,6 +499,20 @@ def emitted_name(workflow: Workflow, job: Job, event: str) -> str | None:
     if (workflow.path == ADMISSION_WORKFLOW and job.job_id == "validate-title"
             and workflow.sha256 == ADMISSION_SHA256 and event == "pull_request"):
         return "validate-title"
+    # These three reviewed workflows expose these product names on a verified
+    # first-install PR only after the matching subject/router job succeeds.
+    sources = {
+        ".github/workflows/ci.yml": "needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true'",
+        ".github/workflows/em-ci-routed-rust.yml": "needs.route-rust-small.result == 'success' && needs.route-rust-small.outputs.reason == 'verified_bootstrap'",
+        ".github/workflows/ripr.yml": "needs.route-ripr.result == 'success' && needs.route-ripr.outputs.reason == 'verified_bootstrap'",
+    }
+    if workflow.path in sources:
+        prefix = "${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.run_attempt == 1 && " + sources[workflow.path] + ")) && "
+        expression = job.name_expression or ""
+        if expression.startswith(prefix):
+            names = re.fullmatch(r"'([^']+)' \|\| '([^']+)' \}\}", expression[len(prefix):])
+            if names:
+                return names[1] if event in {"merge_group", "pull_request"} else names[2]
     switch = EVENT_NAME_SWITCH.fullmatch(job.name_expression or "")
     if switch:
         return switch[2] if event == switch[1] else switch[3]

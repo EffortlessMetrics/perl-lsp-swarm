@@ -83,9 +83,9 @@ on:
         type: boolean
         default: false
 
-# Cancel in-flight runs on new pushes (saves minutes)
+# Keep each explicit main PR request independent of other labels and later pushes.
 concurrency:
-  group: ci-nightly-${{ github.event.pull_request.number || github.ref }}
+  group: ci-nightly-${{ github.base_ref == 'main' && github.event.action == 'labeled' && format('request-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
 
 permissions:

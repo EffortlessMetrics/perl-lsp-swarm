@@ -76,9 +76,17 @@ SAVE_GUARD = (
     "inputs.seed_cache == true)) && (" + CANONICAL_REFS + ")"
 )
 EXPECTED_ROUTER = (
-    "(github.event.pull_request.draft != true || github.event_name != 'pull_request') && "
+    "(github.event_name != 'pull_request' || (github.event.action == 'labeled' && "
+    "github.run_attempt == 1 && github.repository_id == '1244101844' && "
+    "github.event.pull_request.base.repo.id == 1244101844 && "
+    "github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.draft == "
+    "false && github.event.pull_request.base.ref == 'main' && github.sha == "
+    "github.event.pull_request.merge_commit_sha && (github.event.number == 19705 && "
+    "github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' && "
+    "startsWith(github.event.label.name, format('boot-{0}-', github.sha))))) && "
+    "((github.event.pull_request.draft != true || github.event_name != 'pull_request') && "
     "github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || "
-    "inputs.seed_cache != true)"
+    "inputs.seed_cache != true))"
 )
 ATOM = re.compile(
     r"(?:github\.(?:event_name|ref)\s*(?:==|!=)\s*'[^']+'|"
@@ -389,9 +397,9 @@ def validate_receipt_cache_contract(source: list[str]) -> None:
         # this run produced the receipt itself (freshness marker present).
         save_guard = RECEIPT_CACHE_MARKER_GUARD
         if job == "ripr-github":
-            if field(restore_text.splitlines(), "if", 8) != "github.event_name != 'merge_group'":
-                raise AssertionError("native groups must produce a fresh RIPR receipt")
-            save_guard = "github.event_name != 'merge_group' && " + save_guard
+            if field(restore_text.splitlines(), "if", 8) != "github.event_name == 'workflow_dispatch'":
+                raise AssertionError("native groups and first-install PRs must produce a fresh RIPR receipt")
+            save_guard = "github.event_name == 'workflow_dispatch' && " + save_guard
         if field(save_text.splitlines(), "if", 8) != save_guard:
             raise AssertionError(f"{job} receipt-cache save guard is not the exact fresh rule")
         if "restore-keys" in save_text:

@@ -20,6 +20,7 @@ const ok = data => ({data});
 async function exercise(mode, title='ci: update (#42)', extra=[], actor='maintainer', outputs={}, headRef='topic/plan') {
   const pr = {number:17, id:700, node_id:'PR_700', state:'open', draft:false, title, user:{login:'author'},
     base:{repo, sha:b, ref:'main'}, head:{repo, sha:h, ref:headRef}, merge_commit_sha:p, labels:[label,...extra]};
+  if (mode === 'fork') pr.head.repo = {id: 29, full_name: 'fork-owner/perl-lsp-swarm'};
   const ref = 'refs/pull/17/merge';
   const context = {repo:{owner:'EffortlessMetrics', repo:'perl-lsp-swarm'},actor,
     eventName:mode==='target'?'pull_request_target':'pull_request',sha:p,ref,
@@ -64,7 +65,7 @@ test('runs the protected title verdict with its existing exemptions',async () =>
 });
 test('rejects stale metadata, changed policy, and the wrong event or preview',async () => {
   for(const mode of ['target','wrong-workflow','retry','unprotected','changed-policy','wrong-blob',
-    'changed-title','renamed-head','unlabeled','closed','draft','new-preview','new-head','new-base','moved-ref','wrong-parents']) {
+    'changed-title','renamed-head','unlabeled','closed','draft','new-preview','new-head','new-base','moved-ref','wrong-parents','fork']) {
     await assert.rejects(exercise(mode),undefined,mode);
   }
 });

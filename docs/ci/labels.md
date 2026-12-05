@@ -17,6 +17,22 @@ existing `ci:*` labels already used in some workflows.
 | `ci-budget-ack` | Acknowledge an elevated CI spend (35–125 LEM band). |
 | `ci-budget-override` | Override the hard 125 LEM ceiling. Use sparingly; always state reason in PR body. |
 
+## Native queue qualification on main
+
+Apply `queue-admission` to a non-draft, same-repository PR to request the
+read-only title and current-head check. For the first installation on #19705,
+the other four required checks need their original workers on the current PR
+merge preview. After a separate budget decision, a maintainer can request them
+with a single-use `boot-<40-character-preview-SHA>-<4-hex-digit-nonce>`
+label. Removing the label withdraws that request. A failed or cancelled PR
+attempt needs a fresh decision and nonce. Reapplying an old label or rerunning
+an old attempt cannot authorize the workers.
+
+On a native merge group, use **Re-run all jobs** only if a fresh full attempt
+fits the approved budget. The result verifies the group SHA, run and attempt
+for every selected proof. Re-running only failed jobs can retain receipts
+from the previous attempt and will fail qualification.
+
 ## Lane-trigger labels
 
 | Label | Meaning |

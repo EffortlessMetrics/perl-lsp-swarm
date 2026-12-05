@@ -27,6 +27,49 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Install the workflow selector dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/queue-selector"
+          "$RUNNER_TEMP/queue-selector/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: 'PyYAML==6.0.3'
+          echo "$RUNNER_TEMP/queue-selector/bin" >> "$GITHUB_PATH"
+      - name: Record protected Trivy scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          protected="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"
+          listing="$(git ls-tree "$protected" -- scripts/ci/group_pr_portfolio.py)"
+          if [[ -z "$listing" ]]; then
+            # Only the stock installer predates the protected scope evaluator.
+            # Keep its native scans, without certifying their SARIF for publication.
+            [[ "$protected" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]
+            [[ "$GITHUB_REPOSITORY_ID" == 1244101844 && "$GITHUB_EVENT_NAME" == merge_group ]]
+            [[ "$GITHUB_SHA" == "$GITHUB_WORKFLOW_SHA" && "$GITHUB_SHA" == "$(git rev-parse HEAD)" ]]
+            [[ "$(git show -s --format=%P HEAD)" == "$protected" ]]
+            [[ "$GITHUB_REF" =~ ^refs/heads/gh-readonly-queue/main/pr-[1-9][0-9]*-${protected}$ ]]
+            jq -e --arg base "$protected" --arg group "$GITHUB_SHA" --arg ref "$GITHUB_REF" '
+              .action == "checks_requested" and .merge_group.base_ref == "refs/heads/main" and
+              .merge_group.base_sha == $base and .merge_group.head_sha == $group and .merge_group.head_ref == $ref
+            ' "$GITHUB_EVENT_PATH" >/dev/null
+            echo "NATIVE_TRIVY_SCOPE_UNAVAILABLE_V1 stock protected main predates the publisher"
+            exit 0
+          fi
+          [[ "${listing%% *}" == 100644 ]]
+          module="$RUNNER_TEMP/protected_trivy_scope.py"
+          git show "$protected:scripts/ci/group_pr_portfolio.py" > "$module"
+          python3 -IB - "$module" "$protected" <<'PYTHON'
+          import importlib.util, sys
+          spec = importlib.util.spec_from_file_location("protected_scope", sys.argv[1])
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          base, group, subject = module.subject()
+          protected = module.protected_main(base)
+          module.require(protected == sys.argv[2], "protected path-selection base moved")
+          selected = module.selection(base, group, {"ci-security"}, protected)
+          evaluator = module.git("rev-parse", protected + ":scripts/ci/group_pr_portfolio.py").decode().strip()
+          print("NATIVE_TRIVY_SCOPE_V1", subject, protected, evaluator, "selected" if selected else "excluded")
+          PYTHON
       - name: Select contracts on the base and group
         id: scope
         run: python3 -B -m scripts.ci.group_pr_portfolio select
@@ -283,6 +326,8 @@ jobs:
     needs: select
     if: contains(fromJSON(needs.select.outputs.pr_portfolio || '[]'), 'vscode-installed-first-hour-windows')
     uses: ./.github/workflows/vscode-installed-first-hour-windows.yml
+    with:
+      protected_main: ${{ needs.select.outputs.protected_main }}
     permissions:
       contents: read
 

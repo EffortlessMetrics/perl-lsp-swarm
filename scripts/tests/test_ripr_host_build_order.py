@@ -109,7 +109,9 @@ class OrderProof(unittest.TestCase):
             if name not in {'Generate review guidance', 'Audit suppression lifecycle',
                             'Validate advisory review guidance'}:
                 self.assertIn(field(self.parts[name], 'continue-on-error'), (None, 'false'), name)
-        for name in ['Build xtask', 'Run ripr doctor', 'Generate PR evidence', 'Restore memoized ripr-plus receipt']:
+        self.assertEqual(field(self.parts['Restore memoized ripr-plus receipt'], 'if'),
+                         "github.event_name == 'workflow_dispatch'")
+        for name in ['Build xtask', 'Run ripr doctor', 'Generate PR evidence']:
             self.assertIsNone(field(self.parts[name], 'if'), name)
         self.assertEqual(field(self.parts['Run ripr doctor'], 'run'), 'ripr doctor')
         for name in ALWAYS:
@@ -120,7 +122,7 @@ class OrderProof(unittest.TestCase):
         self.assertEqual(field(self.parts['Upload ripr PR evidence'], 'if'),
                          "always() && steps.ripr-freshness-result.outputs.ready == 'true'")
         self.assertEqual(field(self.parts['Save memoized ripr-plus receipt'], 'if'),
-                         "success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''")
+                         "github.event_name == 'workflow_dispatch' && success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''")
 
     def validate(self, token, fail_call=0):
         import json

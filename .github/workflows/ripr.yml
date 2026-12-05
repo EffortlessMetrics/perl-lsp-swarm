@@ -19,6 +19,9 @@
 name: ripr
 
 on:
+  pull_request:
+    branches: [main]
+    types: [labeled]
   merge_group:
     types: [checks_requested]
     branches: [main]
@@ -62,9 +65,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     if: >-
-      (github.event.pull_request.draft != true || github.event_name != 'pull_request') &&
+      (github.event_name != 'pull_request' || (github.event.action == 'labeled' && github.run_attempt == 1 &&
+      github.repository_id == '1244101844' && github.event.pull_request.base.repo.id == 1244101844 &&
+      github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.draft == false &&
+      github.event.pull_request.base.ref == 'main' && github.sha == github.event.pull_request.merge_commit_sha &&
+      (github.event.number == 19705 && github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
+        startsWith(github.event.label.name, format('boot-{0}-', github.sha))))) &&
+      ((github.event.pull_request.draft != true || github.event_name != 'pull_request') &&
       github.event_name != 'schedule' &&
-      (github.event_name != 'workflow_dispatch' || inputs.seed_cache != true)
+      (github.event_name != 'workflow_dispatch' || inputs.seed_cache != true))
     permissions:
       contents: read
       # #16141: read this pull request's live head, so a run carrying an
@@ -75,10 +84,27 @@ jobs:
       # snapshot superseded, and `Decide target runner` does not run when it
       # did. Exactly one of the two speaks, and an unset output is empty, so
       # `||` selects the one that did.
-      target: ${{ steps.freshness.outputs.target || steps.native_group.outputs.target || steps.route.outputs.target }}
-      reason: ${{ steps.freshness.outputs.reason || steps.native_group.outputs.reason || steps.route.outputs.reason }}
-      fallback_allowed: ${{ steps.freshness.outputs.fallback_allowed || steps.native_group.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
+      target: ${{ steps.install_route.outputs.target || steps.freshness.outputs.target || steps.native_group.outputs.target || steps.route.outputs.target }}
+      reason: ${{ steps.install_route.outputs.reason || steps.freshness.outputs.reason || steps.native_group.outputs.reason || steps.route.outputs.reason }}
+      fallback_allowed: ${{ steps.install_route.outputs.fallback_allowed || steps.freshness.outputs.fallback_allowed || steps.native_group.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
     steps:
+      - name: Checkout first-install verifier on the generated preview
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/verify_bootstrap_pr.py
+          sparse-checkout-cone-mode: false
+      - name: Verify fresh maintainer opt-in for this preview
+        id: bootstrap
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git show "$GITHUB_SHA:scripts/ci/verify_bootstrap_pr.py" | python3 -IB -
+
       # #16141: a run whose snapshot of the pull request head is no longer the
       # live head cannot produce a verdict anyone will merge. A check run
       # attaches to the SHA its run was triggered for and branch protection
@@ -100,7 +126,7 @@ jobs:
       # disagrees with the snapshot routes `superseded`.
       - name: Check head freshness
         id: freshness
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && steps.bootstrap.outcome != 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -155,6 +181,17 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           note "superseded" "$live_head"
           echo "::notice::ripr head superseded: this run analyzes ${SNAPSHOT_HEAD_SHA}, the pull request head is now ${live_head}. No lane will start; the run for the current head owns that head's verdict."
+
+      - name: Select the verified first-install worker
+        id: install_route
+        if: github.event_name == 'pull_request' && steps.bootstrap.outcome == 'success'
+        run: |
+          {
+            echo 'target=github'
+            echo 'reason=verified_bootstrap'
+            echo 'error=false'
+            echo 'fallback_allowed=true'
+          } >> "$GITHUB_OUTPUT"
 
       - name: Select the GitHub-hosted native group worker
         id: native_group
@@ -306,8 +343,9 @@ jobs:
     name: ripr+ on Self-Hosted (rust-standard)
     needs: route-ripr
     if: >-
-      github.event_name != 'merge_group' && needs.route-ripr.result == 'success' &&
-      needs.route-ripr.outputs.target == 'selfhosted'
+      (github.event_name != 'pull_request') &&
+      (github.event_name != 'merge_group' && needs.route-ripr.result == 'success' &&
+      needs.route-ripr.outputs.target == 'selfhosted')
     runs-on:
       labels: [self-hosted, linux, x64, em-ci, rust-standard, trusted-pr]
     timeout-minutes: 60
@@ -640,9 +678,13 @@ jobs:
     name: ripr+ on GitHub Hosted
     needs: route-ripr
     if: >-
+      (github.event_name != 'pull_request' || github.run_attempt == 1) &&
       needs.route-ripr.result == 'success' &&
       needs.route-ripr.outputs.target == 'github' &&
       needs.route-ripr.outputs.fallback_allowed == 'true'
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-24.04
     # 135m (#15498 sequel): the guidance pass measured >30m on a 1600+-file
     # closure after the 40m analysis cap and the baseline receipt — the 75m
@@ -673,7 +715,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+          ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Recheck the current preview before product work
+        id: prework
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git show "$GITHUB_SHA:scripts/ci/verify_bootstrap_pr.py" | python3 -IB -
 
       - name: Require immutable RIPR subject
         shell: bash
@@ -886,7 +938,7 @@ jobs:
       # the produce branch simply overwrites whatever a prefix hit restored.
       - name: Restore memoized ripr-plus receipt
         id: ripr-plus-receipt-cache
-        if: github.event_name != 'merge_group'
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: target/receipts/quality/ripr-plus.json
@@ -1139,7 +1191,7 @@ jobs:
       # memoization" records the reviewed compensating controls for this
       # candidate-reachable writer.
       - name: Save memoized ripr-plus receipt
-        if: github.event_name != 'merge_group' && success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''
+        if: github.event_name == 'workflow_dispatch' && success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: target/receipts/quality/ripr-plus.json
@@ -1161,11 +1213,12 @@ jobs:
     # explicitly recorded preflight_ok=false (written to GITHUB_OUTPUT before exit 1).
     # This prevents a real ripr quality-gate failure from masking under a GitHub-hosted run.
     if: >-
-      github.event_name != 'merge_group' && always() &&
+      (github.event_name != 'pull_request') &&
+      (github.event_name != 'merge_group' && always() &&
       needs.route-ripr.result == 'success' &&
       needs.route-ripr.outputs.target == 'selfhosted' &&
       needs.ripr-selfhosted.result == 'failure' &&
-      needs.ripr-selfhosted.outputs.preflight_ok == 'false'
+      needs.ripr-selfhosted.outputs.preflight_ok == 'false')
 
     runs-on: ubuntu-24.04
     # Same measured budget as the primary hosted lane (#15498 sequel).
@@ -1598,13 +1651,15 @@ jobs:
   # 4. Result aggregator -- owns the "ripr+ New Gap Gate" required-check name.
   # -------------------------------------------------------------------------
   ripr:
-    name: ${{ github.event_name == 'merge_group' && 'ripr+ New Gap Gate' || 'ripr+ maintenance result' }}
+    name: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.route-ripr.result == 'success' && needs.route-ripr.outputs.reason == 'verified_bootstrap')) && 'ripr+ New Gap Gate' || 'ripr+ maintenance result' }}
     needs:
       - route-ripr
       - ripr-selfhosted
       - ripr-github
       - ripr-fallback
-    if: always()
+    if: >-
+      (github.event_name != 'pull_request' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.route-ripr.result == 'success' && needs.route-ripr.outputs.reason == 'verified_bootstrap')) &&
+      (always())
     runs-on: ubuntu-latest
     # #16431: the retrieval budget is 660s minus the 60s finalization reserve
     # (~600s of bounded log/annotation retrieval). The previous 300s budget
@@ -1666,6 +1721,7 @@ jobs:
       - name: Checkout decision scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Evaluate routed result
@@ -2344,3 +2400,17 @@ jobs:
           NATIVE_NEEDS: ${{ toJSON(needs) }}
           TERMINAL_RESULT: ${{ steps.native_decision.outcome }}
         run: python3 -IB scripts/ci/routed_group_proof.py verify ripr
+      - name: Require successful hosted work for the verified first installation
+        if: always() && github.event_name == 'pull_request'
+        env:
+          WORKER_RESULT: ${{ needs.ripr-github.result }}
+        run: test "$WORKER_RESULT" = success
+
+      - name: Verify fresh maintainer opt-in for this preview
+        id: bootstrap
+        if: success() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git show "$GITHUB_SHA:scripts/ci/verify_bootstrap_pr.py" | python3 -IB -

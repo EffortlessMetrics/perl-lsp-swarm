@@ -91,19 +91,39 @@ class RoutedGroupProof(unittest.TestCase):
         p.write_text(json.dumps(data))
         return p, env
 
+    def test_confirmed_bootstrap_runs_actual_router_and_result(self):
+        for lane in CASES:
+            self.load(lane)
+            outputs = self.shell(step(self.jobs[self.route], "install_route")["run"])
+            self.assertEqual(outputs["reason"], "verified_bootstrap")
+            context = dict(GITHUB_EVENT_NAME="pull_request", ROUTE_RESULT="success",
+                           ROUTER_TARGET=outputs["target"], ROUTER_REASON=outputs["reason"],
+                           ROUTER_ERROR="false", ROUTER_FALLBACK_ALLOWED="true",
+                           GITHUB_RESULT="success", FALLBACK_RESULT="skipped", CX53_RESULT="skipped",
+                           CX43_RESULT="skipped", SELFHOSTED_RESULT="skipped", IS_DRAFT_PR="false",
+                           RIPR_GATE_DEADLINE_EPOCH="4102444800")
+            self.shell(step(self.jobs[self.result], "native_decision")["run"], **context)
+            proof = next(s["run"] for s in self.jobs[self.result]["steps"]
+                         if s.get("name") == "Require successful hosted work for the verified first installation")
+            self.shell(proof, WORKER_RESULT="success")
+            for result in ("skipped", "failure", "cancelled", ""):
+                self.shell(proof, good=False, WORKER_RESULT=result)
+
     def test_event_and_hosted_selection(self):
         for lane in CASES:
             self.load(lane)
             events = self.flow[True]
-            self.assertEqual(set(events), {"merge_group", "workflow_dispatch"} | ({"schedule"} if lane == "ripr" else set()))
+            self.assertEqual(set(events), {"pull_request", "merge_group", "workflow_dispatch"} | ({"schedule"} if lane == "ripr" else set()))
             self.assertEqual(events["merge_group"], {"types": ["checks_requested"], "branches": ["main"]})
+            self.assertEqual(events["pull_request"], {"types":["labeled"],"branches":["main"]})
             if lane == "ripr":
                 self.assertEqual(events["schedule"], [{"cron": "23 11 * * *"}])
             self.assertTrue(self.jobs[self.hosted]["runs-on"].startswith("ubuntu-"))
             self.assertEqual(step(self.jobs[self.route], "native_group")["if"], "github.event_name == 'merge_group'")
             self.assertIn("github.event_name == 'workflow_dispatch'", step(self.jobs[self.route], "route")["if"])
-            self.assertIn("github.event_name == 'merge_group' && '" + self.canonical + "' ||", self.jobs[self.result]["name"])
-            self.assertEqual(self.jobs[self.result]["if"], "always()")
+            self.assertIn(")) && '" + self.canonical + "' ||", self.jobs[self.result]["name"])
+            self.assertIn("always()", self.jobs[self.result]["if"])
+            self.assertIn("github.event_name != 'pull_request'", self.jobs[self.result]["if"])
             for other in set(self.jobs[self.result]["needs"]) - {self.route, self.hosted}:
                 self.assertIn("github.event_name != 'merge_group'", self.jobs[other]["if"])
             for job in (self.jobs[self.hosted], self.jobs[self.result]):

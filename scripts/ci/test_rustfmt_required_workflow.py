@@ -195,8 +195,10 @@ def validate_contract(workflow: dict[str, Any], policy: dict[str, object]) -> No
     for event in ("merge_group", "workflow_dispatch"):
         if event not in triggers:
             raise AssertionError(f"workflow must report on {event}")
-    if set(triggers) != {"merge_group", "workflow_dispatch"}:
+    if set(triggers) - {"merge_group", "workflow_dispatch", "pull_request"}:
         raise AssertionError("formatter CI must not allocate on ordinary PRs or pushes")
+    if "pull_request" in triggers and triggers["pull_request"] != {"branches": ["main"], "types": ["labeled"]}:
+        raise AssertionError("shared CI may subscribe only to labeled main PRs")
     group = triggers["merge_group"]
     if "paths" in group or "paths-ignore" in group:
         raise AssertionError("formatter context must remain terminal for docs-only PRs")
@@ -208,8 +210,14 @@ def validate_contract(workflow: dict[str, Any], policy: dict[str, object]) -> No
         raise AssertionError("formatter context name drifted")
     if job.get("continue-on-error") == "true":
         raise AssertionError("formatter job must fail on formatter or instrument failure")
-    if "needs" in job or "if" in job:
-        raise AssertionError("formatter context must run terminally on every triggered subject")
+    # Once CI also receives the install label, formatting still belongs solely
+    # to merge groups and manual runs. The formatter has no upstream dependency.
+    allowed_guards = {"github.event_name != 'pull_request'"}
+    if "pull_request" not in triggers:
+        allowed_guards.add(None)
+    if "needs" in job or job.get("if") not in allowed_guards:
+        raise AssertionError("formatter must run on group and dispatch and skip every PR")
+
     if job.get("env", {}).get("SUBJECT_SHA") != "${{ " + SUBJECT_EXPRESSION + " }}":
         raise AssertionError("formatter subject must bind PR, merge-group, and push commits exactly")
 
@@ -310,6 +318,23 @@ class RustfmtRequiredWorkflowTests(unittest.TestCase):
 
     def test_checked_in_workflow_and_policy_are_coherent(self) -> None:
         validate_contract(self.workflow, self.policy)
+
+    def test_shared_install_trigger_cannot_allocate_the_formatter(self) -> None:
+        workflow = copy.deepcopy(self.workflow)
+        workflow["on"]["pull_request"] = {"branches": ["main"], "types": ["labeled"]}
+        self.job(workflow)["if"] = "github.event_name != 'pull_request'"
+        validate_contract(workflow, self.policy)
+
+        for event in ("opened", "synchronize", "ready_for_review"):
+            broken = copy.deepcopy(workflow)
+            broken["on"]["pull_request"]["types"].append(event)
+            with self.subTest(event=event), self.assertRaisesRegex(AssertionError, "labeled main"):
+                validate_contract(broken, self.policy)
+        for guard in (None, "always()", "github.event_name == 'workflow_dispatch'"):
+            broken = copy.deepcopy(workflow)
+            self.job(broken)["if"] = guard
+            with self.subTest(guard=guard), self.assertRaisesRegex(AssertionError, "skip every PR"):
+                validate_contract(broken, self.policy)
 
     def test_missing_merge_group_subject_fails_closed(self) -> None:
         broken = copy.deepcopy(self.workflow)
@@ -496,7 +521,7 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
         for leaked in ("group", "cancel-in-progress", "contents", "CARGO_TERM_COLOR"):
             self.assertNotIn(leaked, triggers)
         self.assertEqual(
-            set(triggers), {"merge_group", "workflow_dispatch"}
+            set(triggers) - {"pull_request"}, {"merge_group", "workflow_dispatch"}
         )
 
     # The next four tests are a deliberate 2x2: {paths, paths-ignore} x

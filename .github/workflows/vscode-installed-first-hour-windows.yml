@@ -2,6 +2,11 @@ name: VS Code Installed First-Hour Windows
 
 on:
   workflow_call:
+    inputs:
+      protected_main:
+        description: Protected main used by the cumulative path selector
+        type: string
+        required: true
     outputs:
       subject:
         description: Completed native contract on this group and attempt
@@ -51,6 +56,21 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
 
+      - name: Verify the cumulative package inventory base
+        if: github.event_name == 'merge_group'
+        working-directory: .
+        shell: bash
+        env:
+          PROTECTED: ${{ inputs.protected_main }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PROTECTED" =~ ^[0-9a-f]{40}$ && "$GROUP_BASE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')" == "$PROTECTED" ]]
+          git merge-base --is-ancestor "$PROTECTED" "$GROUP_BASE"
+          git merge-base --is-ancestor "$GROUP_BASE" "$GITHUB_SHA"
+
       - name: Install Perl
         uses: shogo82148/actions-setup-perl@8b574cdc2dffdae49f803204a4f2b716a2fa1db7  # v1.44.2
         with:
@@ -90,7 +110,7 @@ jobs:
           PERL_LSP_FIRST_HOUR_SERVER_PATH: ${{ runner.temp }}/perl-lsp-first-hour-target/release/perllsp.exe
           PERL_LSP_DAP_PATH: ${{ runner.temp }}/perl-lsp-first-hour-target/release/perl-dap.exe
           PERL_LSP_PACKAGE_BASE_MODE: pull_request
-          PERL_LSP_PACKAGE_PR_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          PERL_LSP_PACKAGE_PR_BASE_SHA: ${{ inputs.protected_main || github.event.pull_request.base.sha }}
           PERL_LSP_SERVER_SOURCE_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
           PERL_LSP_SMOKE_SOURCE_LABEL: hosted-windows-installed-first-hour
           PERL_LSP_SMOKE_RECEIPTS_DIR: ${{ github.workspace }}/target/receipts/vscode-smoke/installed-first-hour-windows

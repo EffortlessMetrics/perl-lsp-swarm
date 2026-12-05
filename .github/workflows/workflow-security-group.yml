@@ -6,7 +6,7 @@ on:
   workflow_call:
     outputs:
       subject:
-        description: "Protected B, group G, run ID and attempt of the completed checks"
+        description: "Event base B, group G, run ID and attempt of the completed checks"
         value: ${{ jobs.ratchet.outputs.subject }}
 
 permissions:
@@ -60,7 +60,7 @@ jobs:
       - name: Checkout protected evaluator source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.merge_group.base_sha }}
+          ref: refs/heads/main
           persist-credentials: false
 
       - name: Confirm protected base and fetch the current group as Git objects
@@ -68,12 +68,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$(git rev-parse HEAD)" == "$BASE" ]]
+          protected="$(git rev-parse --verify 'HEAD^{commit}')"
           gh api "repos/$GITHUB_REPOSITORY/branches/main" |
-            jq --exit-status --arg base "$BASE" '.protected == true and .commit.sha == $base' >/dev/null
+            jq --exit-status --arg sha "$protected" '.name == "main" and .protected == true and .commit.sha == $sha' >/dev/null
           unset GH_TOKEN
           git -c credential.helper= fetch --no-tags origin "+$GROUP_REF:refs/ratchet/group"
           [[ "$(git rev-parse 'refs/ratchet/group^{commit}')" == "$GROUP" ]]
+          # A queued predecessor can make event B newer than protected main.
+          git merge-base --is-ancestor "$protected" "$BASE"
           git merge-base --is-ancestor "$BASE" "$GROUP"
 
       - name: Read scanner inputs from raw group blobs
@@ -141,8 +143,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          protected="$(git rev-parse --verify 'HEAD^{commit}')"
           gh api "repos/$GITHUB_REPOSITORY/branches/main" |
-            jq --exit-status --arg base "$BASE" '.protected == true and .commit.sha == $base' >/dev/null
+            jq --exit-status --arg sha "$protected" '.name == "main" and .protected == true and .commit.sha == $sha' >/dev/null
           unset GH_TOKEN
           live_group="$(git -c credential.helper= ls-remote --exit-code --refs origin "$GROUP_REF")"
           [[ "$live_group" == "$GROUP"$'\t'"$GROUP_REF" ]]

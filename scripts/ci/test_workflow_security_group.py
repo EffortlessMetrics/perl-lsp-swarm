@@ -72,7 +72,7 @@ class WorkflowSecurityGroup(unittest.TestCase):
             GITHUB_WORKFLOW_REF=f"EffortlessMetrics/perl-lsp-swarm/.github/workflows/native-pr-contracts.yml@{QUEUE}",
             GITHUB_EVENT_NAME="merge_group", GITHUB_OUTPUT=str(self.runner / "output"),
             RUNNER_TEMP=str(self.runner), PYTHONDONTWRITEBYTECODE="1", RESULT="success",
-            SUBJECT=self.subject, BRANCH_RESPONSE=json.dumps({"protected": True, "commit": {"sha": self.base}}),
+            SUBJECT=self.subject, BRANCH_RESPONSE=json.dumps({"name": "main", "protected": True, "commit": {"sha": self.base}}),
             PATH=str(self.root) + os.pathsep + os.environ["PATH"],
         )
 
@@ -83,7 +83,7 @@ class WorkflowSecurityGroup(unittest.TestCase):
             cwd=cwd or (self.remote if job == "candidate" else self.checkout),
             env={**self.env, **env}, capture_output=True, text=True,
         )
-        self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+        self.assertEqual(result.returncode == 0, passes, f"{job} step {name}: {result.stdout}{result.stderr}")
 
     def source_job(self, job):
         if job == "candidate":
@@ -103,7 +103,7 @@ class WorkflowSecurityGroup(unittest.TestCase):
         self.assertEqual(self.source_job("candidate")["if"], event)
         self.assertEqual(jobs["ratchet"]["needs"], "candidate")
         self.assertEqual(jobs["ratchet"]["if"], "always() && " + event)
-        for job, ref in [("candidate", "${{ github.sha }}"), ("ratchet", "${{ github.event.merge_group.base_sha }}")]:
+        for job, ref in [("candidate", "${{ github.sha }}"), ("ratchet", "refs/heads/main")]:
             self.assertEqual(self.source_job(job)["runs-on"], "ubuntu-24.04")
             checkout, upload = [s for s in self.source_job(job)["steps"] if "uses" in s]
             self.assertEqual(upload["with"]["if-no-files-found"], "error")
@@ -123,6 +123,42 @@ class WorkflowSecurityGroup(unittest.TestCase):
             (self.runner / "output").unlink()
         for report in ("group-selftest.json", "group-findings.json", "group-baseline.json"):
             self.assertIsInstance(json.loads((self.runner / report).read_text()), dict)
+
+    def test_protected_scanner_covers_a_queued_predecessor(self):
+        origin = self.runner / "origin"
+        checkout = self.runner / "evaluator"
+        self.git(self.runner, "clone", "-q", "-b", "main", str(self.remote), origin)
+        self.git(origin, "checkout", "-qb", QUEUE.removeprefix("refs/heads/"))
+        scanner = Path("scripts/ci/workflow_security_ratchet.py")
+        (origin / scanner).write_text("raise SystemExit('predecessor scanner must not run')\n")
+        self.git(origin, "add", str(scanner))
+        self.git(origin, "commit", "-qm", "queued predecessor changes scanner")
+        predecessor = self.git(origin, "rev-parse", "HEAD")
+        self.git(origin, "restore", "--source", self.base, "--", str(scanner))
+        self.git(origin, "add", str(scanner))
+        self.git(origin, "commit", "-qm", "next member restores the protected scanner")
+        group = self.git(origin, "rev-parse", "HEAD")
+        self.git(self.runner, "clone", "-q", "--depth=1", "-b", "main", origin.as_uri(), checkout)
+        self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), self.base)
+        subject = f"{predecessor}:{group}:17:2"
+        env = {"BASE": predecessor, "GROUP": group, "GITHUB_SHA": group, "GITHUB_WORKFLOW_SHA": group, "SUBJECT": subject}
+        for step in self.source_job("ratchet")["steps"]:
+            if "run" in step:
+                self.step("ratchet", step["name"], cwd=checkout, **env)
+        self.assertEqual((self.runner / "output").read_text(), "subject=" + subject + "\n")
+        self.assertTrue((self.runner / "group-findings.json").is_file())
+        self.assertTrue((self.runner / "group-baseline.json").is_file())
+
+        # B descends from P on a different branch, so B cannot qualify this G.
+        fetch = "Confirm protected base and fetch the current group as Git objects"
+        sibling = self.git(checkout, "commit-tree", "HEAD^{tree}", "-p", self.base, "-m", "sibling event base")
+        self.step("ratchet", fetch, cwd=checkout, passes=False, **(env | {"BASE": sibling}))
+
+        # B is now a real parent of the live G but does not descend from P.
+        orphan = self.git(origin, "commit-tree", "HEAD^{tree}", "-m", "unrelated root")
+        unrelated = self.git(origin, "commit-tree", "HEAD^{tree}", "-p", orphan, "-m", "unrelated group")
+        self.git(origin, "update-ref", QUEUE, unrelated)
+        self.step("ratchet", fetch, cwd=checkout, passes=False, BASE=orphan, GROUP=unrelated)
 
     def test_refuse_wrong_workflow_ref_or_generation(self):
         self.step("ratchet", "Check native group identity", passes=False, GITHUB_WORKFLOW_SHA=self.base)
@@ -144,8 +180,8 @@ class WorkflowSecurityGroup(unittest.TestCase):
 
     def test_refuse_stale_or_unprotected_provider(self):
         name = "Confirm protected base and fetch the current group as Git objects"
-        for response in ({}, {"protected": False, "commit": {"sha": self.base}},
-                         {"protected": True, "commit": {"sha": self.group}}):
+        for response in ({}, {"name": "main", "protected": False, "commit": {"sha": self.base}},
+                         {"name": "main", "protected": True, "commit": {"sha": self.group}}):
             self.step("ratchet", name, passes=False, BRANCH_RESPONSE=json.dumps(response))
         self.step("ratchet", name, passes=False, GROUP="1" * 40)
         self.step("candidate", "Test the group scanner and validate its own baseline", passes=False,
@@ -154,7 +190,7 @@ class WorkflowSecurityGroup(unittest.TestCase):
     def test_refuse_stale_at_emission(self):
         name = "Record completed ratchet subject"
         self.step("ratchet", name, passes=False,
-                  BRANCH_RESPONSE=json.dumps({"protected": True, "commit": {"sha": self.group}}))
+                  BRANCH_RESPONSE=json.dumps({"name": "main", "protected": True, "commit": {"sha": self.group}}))
         self.step("ratchet", name, passes=False, GROUP=self.base)
         self.step("ratchet", name, passes=False, GROUP_REF=QUEUE + "-removed")
         self.assertFalse((self.runner / "output").exists())

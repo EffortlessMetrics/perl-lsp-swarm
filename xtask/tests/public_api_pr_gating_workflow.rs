@@ -17,9 +17,10 @@ fn ratchet_reader_rejects_missing_unreadable_empty_and_duplicate_lists()
         .current_dir(root)
         .args([
             "-B",
+            "-S",
             "-m",
             "unittest",
-            "scripts.ci.test_native_ci_group.NativeCI.test_invalid_ratchet_inventories_widen_scope",
+            "scripts.ci.test_native_facade_group_scope.NativeFacadeScope",
         ])
         .output()?;
     if !output.status.success() {
@@ -71,6 +72,22 @@ fn job_section<'a>(workflow: &'a str, job_id: &str) -> Option<&'a str> {
 fn event_section<'a>(workflow: &'a str, event: &str) -> Option<&'a str> {
     let triggers = mapping_section(workflow, "on", 0)?;
     mapping_section(triggers, event, 2)
+}
+
+// The landed contract uses an explicit literal allowlist with no other push filters.
+fn admits_landed_push(workflow: &str, git_ref: &str) -> bool {
+    let Some(branch) = git_ref.strip_prefix("refs/heads/") else { return false };
+    let Some(push) = event_section(workflow, "push") else { return false };
+    let fields: Vec<_> = push
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && *line != "push:")
+        .collect();
+    let [branches] = fields.as_slice() else { return false };
+    branches
+        .strip_prefix("branches:")
+        .and_then(|list| list.trim().strip_prefix('[')?.strip_suffix(']'))
+        .is_some_and(|list| list.split(',').any(|value| value.trim() == branch))
 }
 
 fn pull_request_label_gate(section: &str) -> Option<&str> {
@@ -1101,11 +1118,16 @@ fn public_api_pr_live_workflow_covers_the_event_matrix() -> Result<(), Box<dyn s
     )?;
     let landed = read(&project_root()?, ".github/workflows/ci-landed.yml")?;
     let landed_rail = job_section(&landed, "public-api-pr").ok_or("missing landed ratchet")?;
-    assert!(event_section(&landed, "push").is_some());
+    let push_ref = "refs/heads/main";
+    assert!(admits_landed_push(&landed, push_ref));
+    assert!(!admits_landed_push(&landed, "refs/heads/release"));
+    let release_only = "\non:\n  push:\n    branches: [release]\njobs:\n";
+    assert!(admits_landed_push(release_only, "refs/heads/release"));
+    assert!(!admits_landed_push(release_only, push_ref));
     for scope in [false, true] {
         expect_outcome(
             landed_rail,
-            ApiRatchetScenario { event: "push", api_scope: scope, ..group },
+            ApiRatchetScenario { event: "push", git_ref: push_ref, api_scope: scope, ..group },
             ApiRatchetOutcome::FullCheck,
         )?;
     }
@@ -1218,12 +1240,12 @@ fn nightly_public_api_label_is_governed_and_provisioned() -> Result<(), Box<dyn 
         .into());
     }
     if !nightly.contains(
-        "group: ci-nightly-${{ github.event.pull_request.number || github.ref }}",
+        "group: ci-nightly-${{ github.base_ref == 'main' && github.event.action == 'labeled' && format('request-{0}', github.run_id) || github.event.pull_request.number || github.ref }}",
     ) || !nightly.contains(
         "cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}",
     ) {
         return Err(
-            "nightly concurrency must bind one PR and cancel stale-head work only on synchronize"
+            "main label requests need an independent group while ordinary synchronize may cancel stale PR work"
                 .into(),
         );
     }

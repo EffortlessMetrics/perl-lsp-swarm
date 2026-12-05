@@ -449,6 +449,24 @@ fn evaluate_scoped_entry(
                 == TITLE_ADMISSION_SHA256
         });
 
+    // Only the reviewed, preview-bound #19705 exception may select real PR workers.
+    // Any changed source must earn a fresh digest against the bootstrap event tests.
+    let bootstrap_digest = match workflow {
+        ".github/workflows/ci.yml" => {
+            Some("9e889762e4a95f958e95823b046080e73abb9f35896745556ba508ddeca9c53c")
+        }
+        ".github/workflows/em-ci-routed-rust.yml" => {
+            Some("ea6c0d3ebb9aaa1295eda303981d5490d3d359e7bfe1db504f835dfe75f35e3c")
+        }
+        ".github/workflows/ripr.yml" => {
+            Some("b3e492eb80c8b455095f1e2884064b749fa79edcdf85cf90dc93abf294c66b61")
+        }
+        _ => None,
+    };
+    let reviewed_bootstrap = bootstrap_digest.is_some_and(|expected| {
+        source.is_some_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == expected)
+    });
+
     if required {
         if workflow_yaml.is_none() {
             findings.push(("workflow-exists", "workflow file does not exist".to_string()));
@@ -505,7 +523,7 @@ fn evaluate_scoped_entry(
                     ),
                 ));
             }
-            if pull_request_has_label_triggers(yaml) && !reviewed_admission {
+            if pull_request_has_label_triggers(yaml) && !reviewed_admission && !reviewed_bootstrap {
                 findings.push((
                     "no-label-triggers",
                     "required CI workflows must not trigger on pull_request labeled/unlabeled"

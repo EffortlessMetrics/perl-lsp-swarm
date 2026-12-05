@@ -4,8 +4,10 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import tempfile
+from time import monotonic
 
 
 # These Linux jobs have only a checkout followed by ordinary Bash steps. Reuse
@@ -55,7 +57,7 @@ def path_pattern(pattern):
     require(isinstance(pattern, str) and pattern and not re.search(r"[!\[\]?+\\]", pattern),
             f"unsupported PR trigger pattern {pattern!r}")
     return re.compile("".join({"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*"}.get(
-        token, re.escape(token)) for token in re.split(r"(\*\*/|\*\*|\*)", pattern)))
+        token, re.escape(token)) for token in re.split(r"(\*\*/|\*\*|\*)", pattern)), re.DOTALL)
 
 
 def selection(base, group, names=LOCAL | CALLED, protected=None):
@@ -112,7 +114,9 @@ def local_commands(doc):
                 f"unsupported local checkout {name}")
         require(steps and all(set(step) <= {"name", "run"} and isinstance(step.get("run"), str)
                               and "${{" not in step["run"] for step in steps), f"unsupported local steps {name}")
-        yield [step["run"] for step in steps]
+        minutes = job.get("timeout-minutes", 360)
+        require(type(minutes) is int and 0 < minutes <= 360, f"unsupported local job timeout for {name}")
+        yield minutes * 60, [step["run"] for step in steps]
 
 
 def protected_main(base):
@@ -131,13 +135,30 @@ def run_local(base, group, protected=None):
             "full history at the exact main base required")
     failed = []
     for name in selected:
-        for commands in local_commands(workflow(group, name)):
+        for timeout, commands in local_commands(workflow(group, name)):
+            deadline = monotonic() + timeout
             with tempfile.TemporaryDirectory() as tmp:
                 checkout = Path(tmp) / "group"
                 git("worktree", "add", "--quiet", "--detach", str(checkout), group)
                 try:
                     for command in commands:
-                        if subprocess.run(["bash", "-e", "-o", "pipefail", "-c", command], cwd=checkout).returncode:
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            failed.append(f"{name} (timed out)")
+                            break
+                        with subprocess.Popen(["bash", "-e", "-o", "pipefail", "-c", command],
+                                              cwd=checkout, start_new_session=True) as step:
+                            try:
+                                status = step.wait(timeout=remaining)
+                            except subprocess.TimeoutExpired:
+                                # Stop the shell and any children before removing its checkout.
+                                try:
+                                    os.killpg(step.pid, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
+                                failed.append(f"{name} (timed out)")
+                                break
+                        if status:
                             failed.append(name)
                             break
                 finally:

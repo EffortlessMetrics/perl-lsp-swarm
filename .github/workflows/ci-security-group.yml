@@ -89,7 +89,7 @@ jobs:
       - name: Upload audit results
         id: audit_artifact
         if: ${{ !cancelled() && (steps.audit.outcome == 'success' || steps.audit.outcome == 'failure') }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: cargo-audit-${{ github.sha }}-${{ github.run_attempt }}
           if-no-files-found: error
@@ -147,11 +147,43 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ github.sha }}
+          path: candidate
           fetch-depth: 0
           persist-credentials: false
       - name: Verify native group source
         id: identity
-        run: python3 -B -m scripts.ci.security_scan_subject
+        working-directory: candidate
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          GROUP: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY_ID" == 1244101844 && "$GITHUB_EVENT_NAME" == merge_group ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$GROUP" && "$GROUP" == "$GITHUB_SHA" ]]
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/native-pr-contracts.yml@$GITHUB_REF" ]]
+          jq -e --arg ref "$GITHUB_REF" --arg base "$BASE" --arg group "$GROUP" '
+            .action == "checks_requested" and .merge_group.base_ref == "refs/heads/main" and
+            .merge_group.head_ref == $ref and ($ref | startswith("refs/heads/gh-readonly-queue/main/")) and
+            .merge_group.base_sha == $base and .merge_group.head_sha == $group' "$GITHUB_EVENT_PATH" >/dev/null
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$GROUP" =~ ^[0-9a-f]{40}$ && "$GROUP" != "$BASE" ]]
+          [[ "$(git rev-parse HEAD)" == "$GROUP" && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          protected="$(git rev-parse refs/remotes/origin/main)"
+          git merge-base --is-ancestor "$protected" "$BASE"
+          git merge-base --is-ancestor "$BASE" "$GROUP"
+          # Keep scanner controls and its shell scratch files outside the untrusted
+          # checkout. Use repository policy only as regular files. A new executable
+          # scanner configuration needs review on protected main first.
+          for policy in .trivyignore trivy.yaml trivy-secret.yaml; do
+            object="$(git ls-tree "$GROUP" -- "$policy")"
+            if [[ "$policy" != .trivyignore ]]; then
+              [[ "$object" == "$(git ls-tree "$protected" -- "$policy")" ]]
+            fi
+            if [[ -n "$object" ]]; then
+              [[ "${object%% *}" == 100644 ]]
+              git show "$GROUP:$policy" > "$GITHUB_WORKSPACE/$policy"
+            fi
+          done
+          printf 'protected=%s\nsubject=%s:%s:%s:%s\n' "$protected" "$BASE" "$GROUP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
 
       - name: Run Trivy vulnerability scanner (filesystem mode)
@@ -159,7 +191,9 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         with:
           scan-type: 'fs'
-          scan-ref: '.'
+          scan-ref: 'candidate'
+          cache: 'false'
+          cache-dir: ${{ runner.temp }}/native-trivy-cache
           format: 'sarif'
           output: ${{ runner.temp }}/trivy-results.sarif
           severity: 'CRITICAL,HIGH,MEDIUM'
@@ -177,7 +211,9 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         with:
           scan-type: 'fs'
-          scan-ref: '.'
+          scan-ref: 'candidate'
+          cache: 'false'
+          cache-dir: ${{ runner.temp }}/native-trivy-cache
           format: 'table'
           severity: 'CRITICAL,HIGH'
           exit-code: '1'  # Fail on CRITICAL/HIGH findings
@@ -188,7 +224,7 @@ jobs:
       - name: Upload Trivy scan results (artifact)
         id: sarif_artifact
         if: ${{ !cancelled() && steps.report.outcome == 'success' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: trivy-repo-scan-${{ github.sha }}-${{ github.run_attempt }}
           if-no-files-found: error
@@ -214,4 +250,6 @@ jobs:
             echo "sha256=$digest"
             echo "subject=$SUBJECT"
           } >> "$GITHUB_OUTPUT"
+          # Parsed only from this exact job/attempt by the protected publisher.
+          printf 'NATIVE_TRIVY_ARCHIVE_V1 %s %s %s\n' "$SUBJECT" "$ARTIFACT_ID" "$digest"
           echo "SARIF archive $ARTIFACT_ID retained. Security-tab publication awaits a protected publisher." >> "$GITHUB_STEP_SUMMARY"

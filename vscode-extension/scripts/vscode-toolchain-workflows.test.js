@@ -313,6 +313,9 @@ void test('Windows first-hour byte leaf builds both release binaries at the grou
     assert.ok(source.includes(`      - '${trigger}'`), `missing Windows leaf trigger ${trigger}`);
   }
   assert.doesNotMatch(source, /workflow_dispatch:/);
+  const native = readWorkflow('native-pr-contracts.yml');
+  assert.match(native, /uses: \.\/\.github\/workflows\/vscode-installed-first-hour-windows\.yml\s+with:\s+protected_main: \$\{\{ needs\.select\.outputs\.protected_main \}\}/);
+  assert.ok(job.includes("PERL_LSP_PACKAGE_PR_BASE_SHA: ${{ inputs.protected_main || github.event.pull_request.base.sha }}"));
   assert.match(job, /runs-on: windows-latest/);
   assert.match(job, /ref: \$\{\{ github\.event\.merge_group\.head_sha \|\| github\.event\.pull_request\.head\.sha \}\}/);
   assert.match(
