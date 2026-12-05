@@ -165,7 +165,10 @@ class RequiredMergeSurfaceTests(unittest.TestCase):
                     'PREVIEW_SHA': '${{ github.sha }}'},
             'run': 'bash scripts/ci/installer_auxiliary_contracts.sh "$BASE_SHA" "$HEAD_SHA" "$PREVIEW_SHA"',
         })
-        steps = steps[:2] + steps[3:]
+        self.assertEqual(steps[-1]['name'], 'Verify the reviewed installation opening')
+        self.assertEqual(steps[-1]['if'], "github.event_name == 'pull_request'")
+        self.assertIn('scripts/ci/verify_installer_opening.py', steps[-1]['run'])
+        steps = steps[:2] + steps[3:-1]
         self.assertEqual(len(steps), 10)
         self.assertEqual(job['needs'], ['draft-pr-check', 'preflight-latest-check', 'conflict-markers', 'rust-formatting', 'public-api-pr'])
         self.assertEqual(job['if'], "always() && (needs.draft-pr-check.outputs.bootstrap == 'true' || "
