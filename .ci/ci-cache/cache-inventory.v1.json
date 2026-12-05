@@ -49,15 +49,15 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "pull_request",
+        "workflow_call",
         "workflow_dispatch"
       ],
-      "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
-      "job_condition": null,
+      "candidate_event_reachability": "statically_excluded",
+      "executed_subject": "fixed_trusted_ref",
+      "job_condition": "(github.event_name == 'workflow_dispatch' && github.workflow_ref == format('{0}/.github/workflows/ci-gate-self-tests.yml@{1}', github.repository, github.ref)) || (github.event_name == 'merge_group' && github.workflow_ref == format('{0}/.github/workflows/ci-group.yml@{1}', github.repository, github.ref) && github.event.action == 'checks_requested' && github.event.merge_group.head_sha == github.sha && github.event.merge_group.head_ref == github.ref && inputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt))",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
-      "save_authority_source": "ref_guard",
+      "save_authority_source": "job_static_exclusion",
       "payload_class": "cargo_target",
       "cached_paths": [],
       "key_dimensions": {
@@ -65,10 +65,72 @@
         "shared_key": null,
         "restore_keys": null
       },
-      "key_authority": "not_proven",
+      "key_authority": "trusted",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "statically_excluded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/check-all-targets/0",
+      "workflow": "ci-group.yml",
+      "job": "check-all-targets",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "${{ !cancelled() && (github.event_name == 'merge_group' || (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')) }}",
+      "step_condition": null,
+      "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+      "save_authority_source": "ref_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "ci-all-targets-${{ hashFiles('Cargo.lock') }}",
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
       "cached_byte_provenance": "trusted_tree",
       "artifact_provenance": null,
       "writer_disposition": "trusted_guarded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/ci-xtask/0",
+      "workflow": "ci-group.yml",
+      "job": "ci-xtask",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true' && needs.conflict-markers.result == 'success' && (github.event_name == 'pull_request' || needs.rust-formatting.result == 'success')",
+      "step_condition": null,
+      "save_condition": "false",
+      "save_authority_source": "event_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "ci-gate-${{ hashFiles('Cargo.lock') }}",
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "reviewed_exception",
       "repair_owner": null,
       "notes": null
     },
@@ -170,6 +232,223 @@
       "notes": null
     },
     {
+      "id": "ci-group/dap-integration-runtime/0",
+      "workflow": "ci-group.yml",
+      "job": "dap-integration-runtime",
+      "step_name": "#0",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "needs.ci-xtask.outputs.dap_selected == 'true'",
+      "step_condition": null,
+      "save_condition": "false",
+      "save_authority_source": "event_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "ci-gate-${{ hashFiles('Cargo.lock') }}",
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "reviewed_exception",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/lsp-memory-smoke/0",
+      "workflow": "ci-group.yml",
+      "job": "lsp-memory-smoke",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
+      "step_condition": null,
+      "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+      "save_authority_source": "ref_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "ci-lsp-memory-${{ hashFiles('Cargo.lock') }}",
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "trusted_guarded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/merge-gate-shards/0",
+      "workflow": "ci-group.yml",
+      "job": "merge-gate-shards",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
+      "step_condition": null,
+      "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+      "save_authority_source": "ref_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "ci-gate-${{ hashFiles('Cargo.lock') }}",
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "trusted_guarded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/platform-overrides/0",
+      "workflow": "ci-group.yml",
+      "job": "platform-overrides",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
+      "step_condition": null,
+      "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+      "save_authority_source": "ref_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "ci-platform-scope-${{ hashFiles('Cargo.lock') }}",
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "trusted_guarded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/pr-fast-unblocked/0",
+      "workflow": "ci-group.yml",
+      "job": "pr-fast-unblocked",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
+      "step_condition": null,
+      "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+      "save_authority_source": "ref_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "pr-fast-unblocked",
+        "restore_keys": null
+      },
+      "key_authority": "trusted",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "trusted_guarded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/pr-smoke/0",
+      "workflow": "ci-group.yml",
+      "job": "pr-smoke",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "statically_excluded",
+      "executed_subject": "merge_result",
+      "job_condition": "github.event_name == 'workflow_dispatch' && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
+      "step_condition": null,
+      "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+      "save_authority_source": "job_static_exclusion",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "pr-smoke",
+        "restore_keys": null
+      },
+      "key_authority": "trusted",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "statically_excluded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/public-api-pr/0",
+      "workflow": "ci-group.yml",
+      "job": "public-api-pr",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "github.event_name == 'merge_group'",
+      "step_condition": null,
+      "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+      "save_authority_source": "ref_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": "public-api-${{ hashFiles('Cargo.lock') }}",
+        "shared_key": null,
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "trusted_guarded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
       "id": "ci-group/publish-dry-run/0",
       "workflow": "ci-group.yml",
       "job": "publish-dry-run",
@@ -194,6 +473,130 @@
         "restore_keys": null
       },
       "key_authority": "not_proven",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "trusted_guarded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/repository-contract/0",
+      "workflow": "ci-group.yml",
+      "job": "repository-contract",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "(github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
+      "step_condition": null,
+      "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+      "save_authority_source": "ref_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "ci-contract-${{ hashFiles('Cargo.lock') }}",
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "trusted_guarded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/semver-pr/0",
+      "workflow": "ci-group.yml",
+      "job": "semver-pr",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "github.event_name == 'merge_group'",
+      "step_condition": "steps.scope.outputs.selected == 'true'",
+      "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+      "save_authority_source": "ref_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": "semver-${{ hashFiles('Cargo.lock') }}",
+        "shared_key": null,
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "trusted_guarded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/ux-tests/0",
+      "workflow": "ci-group.yml",
+      "job": "ux-tests",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
+      "step_condition": null,
+      "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+      "save_authority_source": "ref_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "ci-ux-tests-${{ hashFiles('Cargo.lock') }}",
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
+      "cached_byte_provenance": "trusted_tree",
+      "artifact_provenance": null,
+      "writer_disposition": "trusted_guarded",
+      "repair_owner": null,
+      "notes": null
+    },
+    {
+      "id": "ci-group/windows-platform-smoke/0",
+      "workflow": "ci-group.yml",
+      "job": "windows-platform-smoke",
+      "step_name": "Cache cargo dependencies",
+      "action": "Swatinem/rust-cache",
+      "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
+      "capability": "restore_and_save",
+      "trigger_event_set": [
+        "merge_group"
+      ],
+      "candidate_event_reachability": "reachable",
+      "executed_subject": "merge_result",
+      "job_condition": "needs.platform-overrides.outputs.windows_runner == 'true'",
+      "step_condition": null,
+      "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+      "save_authority_source": "ref_guard",
+      "payload_class": "cargo_target",
+      "cached_paths": [],
+      "key_dimensions": {
+        "key": null,
+        "shared_key": "ci-windows-platform-${{ hashFiles('Cargo.lock') }}-${{ steps.windows-scope-key.outputs.scope-hash }}",
+        "restore_keys": null
+      },
+      "key_authority": "mixed",
       "cached_byte_provenance": "trusted_tree",
       "artifact_provenance": null,
       "writer_disposition": "trusted_guarded",
@@ -706,13 +1109,12 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
         "pull_request",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": "${{ !cancelled() && (github.event_name == 'merge_group' || (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')) }}",
+      "job_condition": "always() && (needs.draft-pr-check.outputs.bootstrap == 'true' || (github.event_name == 'workflow_dispatch' && !cancelled() && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'))",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
@@ -739,7 +1141,6 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
         "pull_request",
         "workflow_dispatch"
       ],
@@ -772,7 +1173,6 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
         "pull_request",
         "workflow_dispatch"
       ],
@@ -805,7 +1205,6 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
         "pull_request",
         "workflow_dispatch"
       ],
@@ -838,7 +1237,6 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
         "pull_request",
         "workflow_dispatch"
       ],
@@ -871,7 +1269,6 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
         "pull_request",
         "workflow_dispatch"
       ],
@@ -904,7 +1301,6 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
         "pull_request",
         "workflow_dispatch"
       ],
@@ -937,16 +1333,15 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
         "pull_request",
         "workflow_dispatch"
       ],
-      "candidate_event_reachability": "reachable",
+      "candidate_event_reachability": "statically_excluded",
       "executed_subject": "candidate",
       "job_condition": "github.event_name == 'merge_group'",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
-      "save_authority_source": "ref_guard",
+      "save_authority_source": "job_static_exclusion",
       "payload_class": "cargo_target",
       "cached_paths": [],
       "key_dimensions": {
@@ -954,10 +1349,10 @@
         "shared_key": null,
         "restore_keys": null
       },
-      "key_authority": "mixed",
+      "key_authority": "trusted",
       "cached_byte_provenance": "trusted_tree",
       "artifact_provenance": null,
-      "writer_disposition": "trusted_guarded",
+      "writer_disposition": "statically_excluded",
       "repair_owner": null,
       "notes": null
     },
@@ -970,7 +1365,6 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
         "pull_request",
         "workflow_dispatch"
       ],
@@ -1003,16 +1397,15 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
         "pull_request",
         "workflow_dispatch"
       ],
-      "candidate_event_reachability": "reachable",
+      "candidate_event_reachability": "statically_excluded",
       "executed_subject": "candidate",
       "job_condition": "github.event_name == 'merge_group'",
       "step_condition": "steps.scope.outputs.selected == 'true'",
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
-      "save_authority_source": "ref_guard",
+      "save_authority_source": "job_static_exclusion",
       "payload_class": "cargo_target",
       "cached_paths": [],
       "key_dimensions": {
@@ -1020,10 +1413,10 @@
         "shared_key": null,
         "restore_keys": null
       },
-      "key_authority": "mixed",
+      "key_authority": "trusted",
       "cached_byte_provenance": "trusted_tree",
       "artifact_provenance": null,
-      "writer_disposition": "trusted_guarded",
+      "writer_disposition": "statically_excluded",
       "repair_owner": null,
       "notes": null
     },
@@ -1036,7 +1429,6 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
         "pull_request",
         "workflow_dispatch"
       ],
@@ -1069,7 +1461,6 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
         "pull_request",
         "workflow_dispatch"
       ],
@@ -1268,11 +1659,12 @@
       "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
       "capability": "restore_only",
       "trigger_event_set": [
-        "pull_request"
+        "pull_request",
+        "workflow_call"
       ],
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
-      "job_condition": null,
+      "job_condition": "((github.event_name != 'pull_request' || github.event.pull_request.base.ref != 'main') || (github.event_name == 'pull_request' && github.event.action == 'opened' && github.event.pull_request.draft == false && github.event.pull_request.base.repo.id == 1244101844 && github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.base.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' && github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' && github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha)))",
       "step_condition": null,
       "save_condition": null,
       "save_authority_source": "absent",
@@ -1305,11 +1697,12 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
+        "pull_request",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "merge_result",
+      "executed_subject": "candidate",
       "job_condition": "always() && needs.route-rust-small.result == 'success' && (\n  (needs.route-rust-small.outputs.target == 'cx53' && needs.rust-small-cx53.result == 'failure' && needs.rust-small-cx53.outputs.preflight_ok == 'false') ||\n  (needs.route-rust-small.outputs.target == 'cx43' && needs.rust-small-cx43.result == 'failure' && needs.rust-small-cx43.outputs.preflight_ok == 'false')\n)",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/main' }}",
@@ -1337,11 +1730,12 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
+        "pull_request",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "merge_result",
+      "executed_subject": "candidate",
       "job_condition": "needs.route-rust-small.result == 'success' && needs.route-rust-small.outputs.target == 'github' && needs.route-rust-small.outputs.fallback_allowed == 'true'",
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/main' }}",
@@ -2001,12 +2395,11 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "pull_request",
         "push",
         "workflow_dispatch"
       ],
-      "candidate_event_reachability": "reachable",
-      "executed_subject": "candidate",
+      "candidate_event_reachability": "not_candidate_event",
+      "executed_subject": "default_branch",
       "job_condition": null,
       "step_condition": null,
       "save_condition": "${{ github.ref == 'refs/heads/main' }}",
@@ -2018,10 +2411,10 @@
         "shared_key": "release-history-${{ hashFiles('Cargo.lock') }}",
         "restore_keys": null
       },
-      "key_authority": "mixed",
+      "key_authority": "trusted",
       "cached_byte_provenance": "trusted_tree",
       "artifact_provenance": null,
-      "writer_disposition": "trusted_guarded",
+      "writer_disposition": "not_candidate_reachable",
       "repair_owner": null,
       "notes": null
     },
@@ -2065,12 +2458,13 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
+        "pull_request",
         "schedule",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "merge_result",
+      "executed_subject": "candidate",
       "job_condition": "always() && needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'selfhosted' && needs.ripr-selfhosted.result == 'failure' && needs.ripr-selfhosted.outputs.preflight_ok == 'false'",
       "step_condition": null,
       "save_condition": "${{ false }}",
@@ -2098,12 +2492,13 @@
       "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
       "capability": "restore_only",
       "trigger_event_set": [
-        "merge_group",
+        "pull_request",
         "schedule",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "merge_result",
+      "executed_subject": "candidate",
       "job_condition": "always() && needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'selfhosted' && needs.ripr-selfhosted.result == 'failure' && needs.ripr-selfhosted.outputs.preflight_ok == 'false'",
       "step_condition": null,
       "save_condition": null,
@@ -2135,12 +2530,13 @@
       "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
       "capability": "restore_only",
       "trigger_event_set": [
-        "merge_group",
+        "pull_request",
         "schedule",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "merge_result",
+      "executed_subject": "candidate",
       "job_condition": "always() && needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'selfhosted' && needs.ripr-selfhosted.result == 'failure' && needs.ripr-selfhosted.outputs.preflight_ok == 'false'",
       "step_condition": null,
       "save_condition": null,
@@ -2172,12 +2568,13 @@
       "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
       "capability": "save_only",
       "trigger_event_set": [
-        "merge_group",
+        "pull_request",
         "schedule",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "merge_result",
+      "executed_subject": "candidate",
       "job_condition": "always() && needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'selfhosted' && needs.ripr-selfhosted.result == 'failure' && needs.ripr-selfhosted.outputs.preflight_ok == 'false'",
       "step_condition": "success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''",
       "save_condition": "success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''",
@@ -2207,12 +2604,13 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
+        "pull_request",
         "schedule",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "merge_result",
+      "executed_subject": "candidate",
       "job_condition": "needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'github' && needs.route-ripr.outputs.fallback_allowed == 'true'",
       "step_condition": null,
       "save_condition": "${{ false }}",
@@ -2240,12 +2638,13 @@
       "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
       "capability": "restore_only",
       "trigger_event_set": [
-        "merge_group",
+        "pull_request",
         "schedule",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "merge_result",
+      "executed_subject": "candidate",
       "job_condition": "needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'github' && needs.route-ripr.outputs.fallback_allowed == 'true'",
       "step_condition": null,
       "save_condition": null,
@@ -2277,12 +2676,13 @@
       "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
       "capability": "restore_only",
       "trigger_event_set": [
-        "merge_group",
+        "pull_request",
         "schedule",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "merge_result",
+      "executed_subject": "candidate",
       "job_condition": "needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'github' && needs.route-ripr.outputs.fallback_allowed == 'true'",
       "step_condition": null,
       "save_condition": null,
@@ -2314,12 +2714,13 @@
       "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
       "capability": "save_only",
       "trigger_event_set": [
-        "merge_group",
+        "pull_request",
         "schedule",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "reachable",
-      "executed_subject": "merge_result",
+      "executed_subject": "candidate",
       "job_condition": "needs.route-ripr.result == 'success' && needs.route-ripr.outputs.target == 'github' && needs.route-ripr.outputs.fallback_allowed == 'true'",
       "step_condition": "success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''",
       "save_condition": "success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''",
@@ -2349,12 +2750,13 @@
       "action_ref": "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
       "capability": "restore_and_save",
       "trigger_event_set": [
-        "merge_group",
+        "pull_request",
         "schedule",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "statically_excluded",
-      "executed_subject": "merge_result",
+      "executed_subject": "candidate",
       "job_condition": "(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.seed_cache == true)) && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')",
       "step_condition": null,
       "save_condition": "${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.seed_cache == true)) && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') }}",
@@ -2382,12 +2784,13 @@
       "action_ref": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
       "capability": "save_only",
       "trigger_event_set": [
-        "merge_group",
+        "pull_request",
         "schedule",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "statically_excluded",
-      "executed_subject": "merge_result",
+      "executed_subject": "candidate",
       "job_condition": "(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.seed_cache == true)) && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')",
       "step_condition": "(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.seed_cache == true)) && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')",
       "save_condition": "(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.seed_cache == true)) && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')",
@@ -2418,6 +2821,7 @@
       "capability": "restore_and_save",
       "trigger_event_set": [
         "pull_request",
+        "workflow_call",
         "workflow_dispatch"
       ],
       "candidate_event_reachability": "statically_excluded",
