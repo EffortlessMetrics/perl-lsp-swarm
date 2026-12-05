@@ -224,11 +224,12 @@ describe('extractVersionSection', () => {
 });
 
 /**
- * Independent oracle for the heading What's New should open for `version` in the
+ * Test-local oracle for the heading What's New should open for `version` in the
  * shipped CHANGELOG, whatever its release state (#19381): the exact `## [version]`
  * section, else the pre-release's release core, else `## [Unreleased]`, taking
- * the first that has a body. Returns '' when none does. It uses its own regexes
- * rather than the extractor under test, so it accepts final (`## [0.18.0]`),
+ * the first that has a body. Returns '' when none does. It uses its own line
+ * matching rather than the extractor under test, and the fixture cases below
+ * pin it to hand-written headings. It accepts final (`## [0.18.0]`),
  * release-candidate (`## [0.18.0-rc.1]`) and unreleased layouts alike.
  */
 function expectedReleaseHeading(changelog: string, version: string): string {
@@ -314,37 +315,52 @@ describe('resolveVersionSection', () => {
     }
   });
 
+  // Each layout carries hand-written expected headings, so a resolver bug that
+  // the oracle shares cannot pass; the oracle is then checked against them.
   test.each([
     [
       'unreleased',
       '## [Unreleased]\n\n### Fixed\n- Pending\n\n## [0.17.0] - 2026-06-28\n\n- Old\n',
+      '## [Unreleased]',
+      '## [Unreleased]',
     ],
     [
       'final cut',
       '## [Unreleased]\n\n## [0.18.0] - 2026-11-20\n\n### Fixed\n- Shipped\n\n## [0.17.0]\n\n- Old\n',
+      '## [0.18.0] - 2026-11-20',
+      '## [0.18.0] - 2026-11-20',
     ],
     [
       'unbracketed final cut',
       '## [Unreleased]\n\n## 0.18.0 - 2026-11-20\n\n### Fixed\n- Shipped\n',
+      '## 0.18.0 - 2026-11-20',
+      '## 0.18.0 - 2026-11-20',
     ],
     [
       'release-candidate cut',
       '## [Unreleased]\n\n## [0.18.0-rc.1] - 2026-11-05\n\n### Fixed\n- Candidate\n\n## [0.17.0]\n\n- Old\n',
+      '',
+      '## [0.18.0-rc.1] - 2026-11-05',
     ],
-  ])('resolver agrees with the release-state oracle for a %s changelog', (_state, body) => {
-    const changelog = `# Change Log\n\n${body}`;
-    for (const version of ['0.18.0', '0.18.0-rc.1']) {
-      const expected = expectedReleaseHeading(changelog, version);
-      const section = resolveVersionSection(changelog, version);
-      if (expected === '') {
-        expect(section).toBe('');
-      } else {
-        expect(section.startsWith(expected)).toBe(true);
+  ])(
+    'resolver opens the expected heading for a %s changelog',
+    (_state, body, finalHeading, rcHeading) => {
+      const changelog = `# Change Log\n\n${body}`;
+      for (const [version, heading] of [
+        ['0.18.0', finalHeading],
+        ['0.18.0-rc.1', rcHeading],
+      ] as const) {
+        const section = resolveVersionSection(changelog, version);
+        if (heading === '') {
+          expect(section).toBe('');
+        } else {
+          expect(section.split('\n')[0]).toBe(heading);
+          expect(hasSectionBody(section)).toBe(true);
+        }
+        expect(expectedReleaseHeading(changelog, version)).toBe(heading);
       }
-    }
-    // An installed release candidate always finds notes in every state above.
-    expect(expectedReleaseHeading(changelog, '0.18.0-rc.1')).not.toBe('');
-  });
+    },
+  );
 
   test('prefers an exact version match over Unreleased', () => {
     const section = resolveVersionSection(UNRELEASED_CHANGELOG, '0.17.0');
