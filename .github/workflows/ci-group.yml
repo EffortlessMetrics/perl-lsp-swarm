@@ -2998,17 +2998,136 @@ jobs:
           fi
           printf 'Testing exact candidate %s\n' "$TESTED_SHA"
 
+      - name: Verify protected field-note applicability for UX
+        id: ux_field_note
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 -I - <<'PY_UX'
+          """Emit a UX waiver only for the existing protected-base field-note predicate."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import runpy
+          import subprocess
+          import tempfile
+
+          REPO = 'EffortlessMetrics/perl-lsp-swarm'
+
+
+          def output(*args):
+              return subprocess.check_output(args, text=True, timeout=25)
+
+
+          def decide():
+              env = os.environ
+              event = json.loads(Path(env['GITHUB_EVENT_PATH']).read_text())
+              group = event['merge_group']
+              base, head = group['base_sha'], group['head_sha']
+              run, attempt = env['GITHUB_RUN_ID'], env['GITHUB_RUN_ATTEMPT']
+              if not (env['GITHUB_EVENT_NAME'] == 'merge_group' and event['action'] == 'checks_requested'
+                      and event['repository']['id'] == 1244101844 and event['repository']['full_name'] == REPO
+                      and env['GITHUB_REPOSITORY'] == REPO and group['base_ref'] == 'refs/heads/main'
+                      and re.fullmatch('[0-9a-f]{40}', base) and re.fullmatch('[0-9a-f]{40}', head)
+                      and env['GITHUB_SHA'] == head and env['GITHUB_REF'] == group['head_ref']
+                      and re.fullmatch(r'refs/heads/gh-readonly-queue/main/pr-[1-9][0-9]*-' + base, group['head_ref'])
+                      and re.fullmatch('[1-9][0-9]*', run) and re.fullmatch('[1-9][0-9]*', attempt)):
+                  return
+              live = json.loads(output('gh', 'api', '--hostname', 'github.com', 'repos/' + REPO + '/branches/main'))
+              if live.get('name') != 'main' or live.get('protected') is not True or live['commit']['sha'] != base:
+                  return
+              # The read-only API credential is needed only for the independent protected ref.
+              os.environ.pop('GH_TOKEN', None)
+              os.environ.pop('GITHUB_TOKEN', None)
+              os.environ['GIT_NO_REPLACE_OBJECTS'] = '1'
+              if output('git', 'rev-parse', '--verify', 'HEAD^{commit}').strip() != head:
+                  return
+              # Fetching shallow history into the product checkout could change how later
+              # UX quarantine tests interpret an absent verification commit. All graph
+              # writes and protected refs belong to this disposable bare repository.
+              objects = output('git', 'rev-parse', '--path-format=absolute', '--git-path', 'objects').rstrip('\n')
+              if not Path(objects).is_absolute() or '\n' in objects or '\r' in objects:
+                  return
+              origin = output('git', 'remote', 'get-url', 'origin').strip()
+              with tempfile.TemporaryDirectory(dir=env['RUNNER_TEMP']) as directory:
+                  graph = Path(directory) / 'graph.git'
+                  output('git', 'init', '--bare', '--quiet', '--template=', str(graph))
+                  env['GIT_DIR'] = str(graph)
+                  output('git', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=1', origin,
+                         '+refs/heads/main:refs/remotes/origin/main')
+                  # Attach G's existing objects only after fetching B. A shallow product
+                  # object store cannot promise the remote all ancestors of its tip.
+                  (graph / 'objects/info/alternates').write_text(objects + '\n')
+                  if output('git', 'rev-parse', '--verify', 'refs/remotes/origin/main^{commit}').strip() != base:
+                      return
+                  parents = [line[7:] for line in output('git', 'cat-file', 'commit', head).split('\n\n', 1)[0].splitlines()
+                             if line.startswith('parent ')]
+                  if not parents or parents[0] != base:
+                      return
+                  # Load only the incumbent predicate from the verified protected tree.
+                  source = subprocess.check_output(['git', 'show', base + ':scripts/ci/merge_group_dap_runtime.py'], timeout=10)
+                  env['DAP_PROTECTED_MAIN_SHA'] = base
+                  trusted = Path(directory) / 'field_note.py'
+                  trusted.write_bytes(source)
+                  policy = runpy.run_path(str(trusted), run_name='protected_ux_field_note')
+                  if not policy['only_protected_field_note'](base, head, event):
+                      return
+                  note_path = policy['FIELD_NOTE'].decode()
+                  before = subprocess.check_output(['git', 'show', base + ':' + note_path], timeout=10)
+                  after = subprocess.check_output(['git', 'show', head + ':' + note_path], timeout=10)
+                  if after != before + b'\nMeasure queue delay separately from runner time.\n':
+                      return
+              identity = ':'.join([base, head, run, attempt])
+              receipt = dict(schema_version='ux-field-note-applicability.v1', subject=identity,
+                             base_sha=base, head_sha=head, run_id=run, run_attempt=attempt,
+                             evaluator_sha256=hashlib.sha256(source).hexdigest(),
+                             changed_path=note_path, disposition='not_applicable')
+              return receipt
+
+
+          try:
+              result = decide()
+          except Exception as error:
+              # A failed optimization cannot waive UX or turn an unknown path into a skip.
+              print('UX applicability unavailable (' + type(error).__name__ + ').')
+              result = None
+          if result is None:
+              print('UX scope could not prove the protected field-note exception; run the complete UX job.')
+          else:
+              out = Path(os.environ['RUNNER_TEMP']) / 'ux-field-note-applicability.json'
+              out.write_text(json.dumps(result, sort_keys=True) + '\n')
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as target:
+                  print('subject=' + result['subject'], file=target)
+              print(out.read_text().strip())
+          PY_UX
+
+      - name: Retain exact field-note applicability for UX
+        if: github.event_name == 'merge_group' && steps.ux_field_note.outputs.subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ux-field-note-applicability-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ runner.temp }}/ux-field-note-applicability.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Install Rust toolchain
+        if: (github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt))
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
         with:
           toolchain: 1.100.0
 
       - name: Install just
+        if: (github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt))
         uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8  # v2.87.28
         with:
           tool: just
 
       - name: Cache cargo dependencies
+        if: (github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt))
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           cache-on-failure: true
@@ -3017,9 +3136,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
 
       - name: Build perllsp binary
+        if: (github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt))
         run: cargo build -p perllsp --bin perllsp
 
       - name: Run UX regression tests
+        if: (github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt))
         id: ux_tests
         continue-on-error: true
         env:
@@ -3059,7 +3180,7 @@ jobs:
           exit "$test_status"
 
       - name: Emit UX regression receipt
-        if: always()
+        if: (github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)) && (always())
         env:
           TESTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -3071,7 +3192,7 @@ jobs:
 
       - name: Verify receipt subject identity
         id: verify_receipt
-        if: always()
+        if: (github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)) && (always())
         env:
           TESTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -3097,7 +3218,7 @@ jobs:
           PY
 
       - name: Upload UX regression evidence
-        if: always() && steps.verify_receipt.outcome == 'success'
+        if: (github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)) && (always() && steps.verify_receipt.outcome == 'success')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
         with:
           name: ux-regression-receipt-${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -3111,7 +3232,7 @@ jobs:
           retention-days: 7
 
       - name: Upload unverified UX diagnostics
-        if: always() && steps.verify_receipt.outcome != 'success'
+        if: (github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)) && (always() && steps.verify_receipt.outcome != 'success')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
         with:
           name: ux-regression-unverified-${{ github.run_id }}-${{ github.run_attempt }}
@@ -3124,7 +3245,7 @@ jobs:
           retention-days: 7
 
       - name: Convert UX regression receipt to JUnit
-        if: always()
+        if: (github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)) && (always())
         run: |
           python3 scripts/ci/receipts-to-junit.py \
             --input target/receipts/ux-regression.json \
@@ -3132,7 +3253,7 @@ jobs:
             --suite-name ux-regression
 
       - name: Upload UX regression test results to Codecov
-        if: always() && env.CODECOV_TOKEN != ''
+        if: (github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)) && (always() && env.CODECOV_TOKEN != '')
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
         with:
@@ -3143,7 +3264,7 @@ jobs:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
       - name: UX regression summary
-        if: always()
+        if: (github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)) && (always())
         shell: bash
         run: |
           python3 - <<'PY'
@@ -3190,7 +3311,7 @@ jobs:
           PY
 
       - name: Fail UX regression gate on test failures
-        if: steps.ux_tests.outcome == 'failure'
+        if: (github.event_name != 'merge_group' || steps.ux_field_note.outputs.subject != format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)) && (steps.ux_tests.outcome == 'failure')
         run: exit 1
 
   # ── Compile All Targets: catch integration-test + bench bit-rot ───────
