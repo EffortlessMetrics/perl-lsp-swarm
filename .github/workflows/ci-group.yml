@@ -3829,6 +3829,61 @@ jobs:
           base-ref: ${{ github.event.merge_group.base_sha }}
           head-ref: ${{ github.sha }}
           config-file: './.github/dependency-review-config.yml'
+  review-member:
+    name: Resolve protected review subject
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    outputs:
+      number: ${{ steps.member.outputs.number }}
+      head: ${{ steps.member.outputs.head }}
+      subject: ${{ steps.member.outputs.subject }}
+    steps:
+      - name: Checkout protected resolver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.merge_group.base_sha }}
+          persist-credentials: false
+      - name: Resolve this native run's singleton member
+        id: member
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$BASE" ]]
+          python3 -B -m scripts.ci.group_review_subject resolve
+
+  authority-transfer-review:
+    needs: review-member
+    uses: ./.github/workflows/authority-transfer-review.yml
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    with:
+      number: ${{ needs.review-member.outputs.number }}
+      head: ${{ needs.review-member.outputs.head }}
+      subject: ${{ needs.review-member.outputs.subject }}
+
+  semantic-close-containment:
+    needs: review-member
+    uses: ./.github/workflows/semantic-close-containment.yml
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+      issues: read
+    with:
+      number: ${{ needs.review-member.outputs.number }}
+      head: ${{ needs.review-member.outputs.head }}
+      subject: ${{ needs.review-member.outputs.subject }}
 
   workflow-security-group:
     uses: ./.github/workflows/workflow-security-group.yml

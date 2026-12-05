@@ -383,13 +383,13 @@ class TrustedBaseRatchetRequiredShapeTests(unittest.TestCase):
         end = lines.index("  main-selfcheck:")
         self.job_block = lines[start:end]
 
-    def test_verbatim_10536_row_maps_clean_against_live_catalog(self) -> None:
+    def test_legacy_pr_target_registration_is_rejected_after_queue_cutover(self) -> None:
         findings, mapped = contract.validate_context(
             TRUSTED_BASE_DRAFT_ROW,
             self.workflows,
             self.producers,
         )
-        self.assertEqual([], findings)
+        self.assertTrue(findings)
         self.assertTrue(mapped)
 
     def test_emitting_job_is_unconditionally_reachable(self) -> None:
@@ -404,15 +404,11 @@ class TrustedBaseRatchetRequiredShapeTests(unittest.TestCase):
     def test_context_identity_is_unique_and_static(self) -> None:
         self.assertEqual(RATCHET_CONTEXT_NAME, self.job.name)
         self.assertTrue(self.job.name_static)
-        producers = self.producers.get(RATCHET_CONTEXT_NAME, {}).get("pull_request_target", [])
-        self.assertEqual(
-            [(RATCHET_WORKFLOW_RELPATH, RATCHET_JOB_ID)],
-            producers,
-        )
+        self.assertNotIn("pull_request_target", self.producers.get(RATCHET_CONTEXT_NAME, {}))
+        self.assertIn("workflow_call", self.ratchet.events)
 
-    def test_declared_event_reachability_holds_for_pull_request_target(self) -> None:
-        self.assertIn("pull_request_target", self.ratchet.events)
-        self.assertNotIn("pull_request_target", self.ratchet.path_filtered_events)
+    def test_native_queue_cutover_has_no_automatic_pr_target_subscription(self) -> None:
+        self.assertNotIn("pull_request_target", self.ratchet.events)
 
     def test_all_filtering_resolves_in_job_not_at_job_level(self) -> None:
         children = _job_direct_children(self.job_block)

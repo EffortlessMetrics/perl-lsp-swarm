@@ -27,8 +27,8 @@
 # out here: a reader outside the web UI sees only the number, and the job
 # summary carrying the detail is not served by the REST API.
 #
-# Trigger note: `pull_request_target` lets the base-owned workflow execute the
-# validator after the workflow is present on the base.
+# A native group call obtains the singleton PR locator from protected B.
+# The B-owned evaluator reacquires live title, body and issue data.
 #
 # Advisory / non-required: intentionally absent from
 # `.ci/policies/required-checks.toml`; any required-promotion decision is
@@ -43,25 +43,29 @@
 name: Semantic Close Containment (CP00)
 
 on:
-  pull_request_target:
-    # Automatic closing keywords only act when a PR merges into the default
-    # branch, so other targets are not applicable by construction.
-    branches: [main]
-    types: [opened, edited, reopened, synchronize]
+  workflow_call:
+    inputs:
+      number:
+        required: true
+        type: string
+      head:
+        required: true
+        type: string
+      subject:
+        required: true
+        type: string
   workflow_dispatch: {}
 
 permissions:
+  actions: read
+  checks: read
   contents: read
   issues: read
   pull-requests: read
 
 concurrency:
-  group: semantic-close-containment-${{ github.event.pull_request.number || github.ref }}
-  # #15640: any fresh PR event (edit included) supersedes an older queued or
-  # in-progress rerun for the same PR, so stale and current verdicts cannot
-  # race in the UI. workflow_dispatch runs on a distinct group and are never
-  # cancelled by PR events.
-  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+  group: semantic-close-containment-${{ github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: false
 
 jobs:
   containment:
@@ -69,6 +73,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      actions: read
+      checks: read
       contents: read
       issues: read
       pull-requests: read
@@ -76,14 +82,14 @@ jobs:
       - name: Checkout exact trusted base authority
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.ref }}
+          ref: ${{ github.event.merge_group.base_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Prove exact base execution
-        if: github.event_name == 'pull_request_target'
+        if: github.event_name == 'merge_group'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
           if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -97,11 +103,21 @@ jobs:
             exit 1
           fi
 
-      - name: Prove inert PR head identity
-        if: github.event_name == 'pull_request_target'
+      - name: Bind protected member and current PR snapshot
+        id: bind_member
+        if: github.event_name == 'merge_group'
         env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+          MEMBER_NUMBER: ${{ inputs.number }}
+          MEMBER_HEAD: ${{ inputs.head }}
+          MEMBER_SUBJECT: ${{ inputs.subject }}
+        run: python3 -B -m scripts.ci.group_review_subject begin
+
+      - name: Prove inert PR head identity
+        if: github.event_name == 'merge_group'
+        env:
+          HEAD_SHA: ${{ inputs.head }}
+          PR_NUMBER: ${{ inputs.number }}
         run: |
           set -euo pipefail
           if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -176,7 +192,7 @@ jobs:
           echo "Instrument-failure path exits 4 and names itself."
 
       - name: Evaluate terminal relations (untrusted PR text stays data)
-        if: github.event_name == 'pull_request_target'
+        if: github.event_name == 'merge_group'
         env:
           GH_TOKEN: ${{ github.token }}
         # pipefail keeps the validator's typed exit contract (0 pass / 2 contradiction / 3 NOT_PROVEN verdict / 4 instrument crash) authoritative
@@ -189,10 +205,10 @@ jobs:
         # verdict about the pull request from a failure of the validator.
         run: |
           set -uo pipefail
-          report="${RUNNER_TEMP:-/tmp}/scc-report.txt"
+          report="${RUNNER_TEMP:-/tmp}/scc-report.json"
           errors="${RUNNER_TEMP:-/tmp}/scc-stderr.txt"
           rc=0
-          target/debug/semantic-close-containment >"${report}" 2>"${errors}" || rc=$?
+          target/debug/semantic-close-containment --event "$RUNNER_TEMP/native-semantic-locator.json" --format json >"${report}" 2>"${errors}" || rc=$?
           # The report is the evidence this step claims to publish, so a
           # failed write is a failure of the step, not a detail. On main the
           # validator was piped straight into `tee` under `pipefail`, which
@@ -231,3 +247,12 @@ jobs:
               ;;
           esac
           exit "${rc}"
+
+      - name: Verify current native review subject
+        if: ${{ !cancelled() && steps.bind_member.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MEMBER_NUMBER: ${{ inputs.number }}
+          MEMBER_HEAD: ${{ inputs.head }}
+          MEMBER_SUBJECT: ${{ inputs.subject }}
+        run: python3 -B -m scripts.ci.group_review_subject finish-semantic
