@@ -355,32 +355,10 @@ class PrebuiltConsumerTests(unittest.TestCase):
         )
 
 
-class WorkflowTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+class SharedHandoffChecks:
+    """Both workflow copies must enforce the executable handoff they actually run."""
 
-    def test_only_revival_automatically_runs_the_full_tier(self) -> None:
-        smoke = job(self.workflow, "pr-smoke")
-        condition = next(line.strip() for line in smoke.splitlines() if line.startswith("    if:"))
-        self.assertEqual(
-            "if: github.event_name == 'workflow_dispatch' && inputs.run_pr_fast == true && "
-            "needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
-            condition,
-        )
-        self.assertRegex(self.workflow, r"run_pr_fast:\n(?: +[^\n]+\n)*? +default: false\n +type: boolean")
-        self.assertIn("gates --tier pr-fast --subject", smoke)
-        revival = job(self.workflow, "pr-fast-unblocked")
-        condition = next(line.strip() for line in revival.splitlines() if line.startswith("    if:"))
-        self.assertEqual(
-            "if: needs.draft-pr-check.outputs.run_ci == 'true' && "
-            "needs.preflight-latest-check.outputs.is_latest == 'true'",
-            condition,
-        )
-        self.assertIn("gates --tier pr-fast --subject", revival)
-        self.assertNotIn("Upload PR-fast test results to Codecov", smoke)
-        self.assertIn("Upload PR-fast test results to Codecov", revival)
-        self.assertEqual(1, revival.count("name: Convert PR-fast receipt to JUnit"))
+    workflow: str
 
     def test_bootstrap_binds_one_locked_binary_to_this_run_attempt(self) -> None:
         producer = job(self.workflow, "ci-xtask")
@@ -474,15 +452,51 @@ class WorkflowTests(unittest.TestCase):
                 )
                 self.assertEqual(artifact_id == "77", result.returncode == 0, result.stdout)
 
-    def assert_compile_errors_propagate(self, source: str) -> None:
+class PRWorkflowTests(SharedHandoffChecks, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+
+    def test_only_revival_automatically_runs_the_full_tier(self) -> None:
+        smoke = job(self.workflow, "pr-smoke")
+        condition = next(line.strip() for line in smoke.splitlines() if line.startswith("    if:"))
+        self.assertEqual(
+            "if: github.event_name == 'workflow_dispatch' && inputs.run_pr_fast == true && "
+            "needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
+            condition,
+        )
+        self.assertRegex(self.workflow, r"run_pr_fast:\n(?: +[^\n]+\n)*? +default: false\n +type: boolean")
+        self.assertIn("gates --tier pr-fast --subject", smoke)
+        revival = job(self.workflow, "pr-fast-unblocked")
+        condition = next(line.strip() for line in revival.splitlines() if line.startswith("    if:"))
+        self.assertEqual(
+            "if: needs.draft-pr-check.outputs.run_ci == 'true' && "
+            "needs.preflight-latest-check.outputs.is_latest == 'true'",
+            condition,
+        )
+        self.assertIn("gates --tier pr-fast --subject", revival)
+        self.assertNotIn("Upload PR-fast test results to Codecov", smoke)
+        self.assertIn("Upload PR-fast test results to Codecov", revival)
+        self.assertEqual(1, revival.count("name: Convert PR-fast receipt to JUnit"))
+
+class WorkflowTests(SharedHandoffChecks, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.workflow = (ROOT / ".github/workflows/ci-group.yml").read_text()
+        cls.pr_workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+
+    def assert_compile_errors_propagate(self, source: str, *, installation: bool = False) -> None:
         compile_job = parse_workflow(source)
         steps = compile_job["steps"]
+        if installation:
+            self.assertEqual(steps[-1].get("name"), "Verify the reviewed installation opening")
+        diagnostic = steps[-2] if installation else steps[-1]
         for entry in [compile_job, *steps]:
             # Refuse key spellings outside the block parser's supported subset.
             for key in entry:
                 self.assertRegex(key, r"^[A-Za-z][A-Za-z0-9_-]*$")
             if (
-                entry is steps[-1]
+                entry is diagnostic
                 and entry.get("name") == "Upload required merge surface diagnostic receipt"
                 and entry.get("uses", "").startswith("actions/upload-artifact@")
             ):
@@ -490,18 +504,26 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn("continue-on-error", [key.lower() for key in entry], entry.get("name"))
 
     def test_required_compile_rejects_job_and_proof_step_error_overrides(self) -> None:
-        source = job(self.workflow, "check-all-targets")
-        for anchor, indent in (
-            ("    name: Compile All Targets (bit-rot guard)", 4),
-            ("      - name: Require cheap prerequisite proof", 8),
-            ("      - name: Compile all targets (catches integration-test + bench bit-rot)", 8),
-            ("      - name: Required merge surface", 8),
+        execution = job(self.workflow, "check-all-targets")
+        required = job(self.workflow, "integration-required")
+        installation = job(self.pr_workflow, "check-all-targets")
+        for source, anchor, indent in (
+            (installation, "      - name: Verify the reviewed installation opening", 8),
+            (installation, "      - name: Required merge surface", 8),
+            (execution, "    name: Compile All Targets execution", 4),
+            (execution, "      - name: Require cheap prerequisite proof", 8),
+            (execution, "      - name: Compile all targets (catches integration-test + bench bit-rot)", 8),
+            (execution, "      - name: Required merge surface", 8),
+            (required, "    name: Compile All Targets (bit-rot guard)", 4),
+            (required, "      - name: Require current-attempt compile and selected integration proof", 8),
+            (required, "      - name: Require the completed member proof before publishing the group subject", 8),
         ):
             with self.subTest(anchor=anchor):
+                self.assert_compile_errors_propagate(source, installation=source == installation)
                 self.assertEqual(1, source.count(anchor))
                 altered = source.replace(anchor, anchor + "\n" + " " * indent + "continue-on-error: true")
                 with self.assertRaisesRegex(AssertionError, "continue-on-error"):
-                    self.assert_compile_errors_propagate(altered)
+                    self.assert_compile_errors_propagate(altered, installation=source == installation)
 
     def test_required_compile_refuses_failed_or_missing_cheap_proof_before_checkout(self) -> None:
         compile_job = job(self.workflow, "check-all-targets")
@@ -513,10 +535,6 @@ class WorkflowTests(unittest.TestCase):
             condition,
         )
         for event, cancelled, run_ci, latest, expected in (
-            ("pull_request", False, True, True, True),
-            ("pull_request", True, True, True, False),
-            ("pull_request", False, False, True, False),
-            ("pull_request", False, True, False, False),
             ("merge_group", False, True, True, True),
             ("merge_group", False, False, True, True),
             ("merge_group", False, True, False, True),
@@ -539,15 +557,11 @@ class WorkflowTests(unittest.TestCase):
         self.assert_compile_errors_propagate(compile_job)
         self.assertNotIn("if:", guard)
         self.assertLess(compile_job.index("Require cheap prerequisite proof"), compile_job.index("uses: actions/checkout@"))
-        script = textwrap.dedent(guard.split("run: |\n", 1)[1]).split("# INTENTIONAL:", 1)[0]
+        script = parse_workflow(compile_job)["steps"][0]["run"]
         for event, conflict, formatting, expected in (
             ("merge_group", "success", "success", True),
             ("merge_group", "failure", "success", False),
             ("merge_group", "success", "failure", False),
-            ("push", "success", "failure", False),
-            ("workflow_dispatch", "success", "failure", False),
-            ("pull_request", "success", "failure", True),
-            ("pull_request", "failure", "success", False),
             ("merge_group", "skipped", "success", False),
             ("merge_group", "success", "cancelled", False),
             ("merge_group", "", "success", False),
@@ -560,17 +574,92 @@ class WorkflowTests(unittest.TestCase):
                 )
                 self.assertEqual(expected, result.returncode == 0, result.stdout)
 
+    def test_installation_compile_requires_the_selected_bootstrap_and_all_cheap_proofs(self) -> None:
+        compile_job = parse_workflow(job(self.pr_workflow, "check-all-targets"))
+        condition = " ".join(compile_job["if"].split())
+        self.assertEqual(condition, "always() && (needs.draft-pr-check.outputs.bootstrap == 'true' || "
+                         "(github.event_name == 'workflow_dispatch' && !cancelled() && "
+                         "needs.draft-pr-check.outputs.run_ci == 'true' && "
+                         "needs.preflight-latest-check.outputs.is_latest == 'true'))")
+        for bootstrap in ("true", "", "false"):
+            for event, manual in (("pull_request", False), ("workflow_dispatch", True)):
+                expression = (condition.replace("always()", "true").replace("!cancelled()", "true")
+                              .replace("needs.draft-pr-check.outputs.bootstrap == 'true'", str(bootstrap == "true").lower())
+                              .replace("github.event_name == 'workflow_dispatch'", str(manual).lower())
+                              .replace("needs.draft-pr-check.outputs.run_ci == 'true'", "true")
+                              .replace("needs.preflight-latest-check.outputs.is_latest == 'true'", "true"))
+                self.assertIs(_constant_truth(expression), bootstrap == "true" or manual)
+
+        guard = compile_job["steps"][0]
+        self.assertEqual(guard["name"], "Require cheap prerequisite proof")
+        self.assertNotIn("if", guard)
+        self.assertNotIn("continue-on-error", guard)
+        proof = {"GUARD_RESULT": "needs.draft-pr-check.result",
+                 "FRESH_RESULT": "needs.preflight-latest-check.result",
+                 "IS_LATEST": "needs.preflight-latest-check.outputs.is_latest",
+                 "CONFLICT_RESULT": "needs.conflict-markers.result", "FORMAT_RESULT": "needs.rust-formatting.result"}
+        for field, binding in proof.items():
+            self.assertEqual(guard["env"][field], "${{ " + binding + " }}")
+        env = {**os.environ, "EVENT_NAME": "pull_request",
+               **{k: "success" for k in proof}, "IS_LATEST": "true"}
+        def run(**overrides):
+            return subprocess.run(["bash", "-c", guard["run"]], env={**env, **overrides}, capture_output=True)
+        self.assertEqual(run().returncode, 0)
+        for field in proof:
+            for invalid in ("", "skipped", "failure", "cancelled"):
+                with self.subTest(field=field, invalid=invalid):
+                    self.assertNotEqual(run(**{field: invalid}).returncode, 0)
+
     def test_missing_bootstrap_cannot_produce_green_aggregate_from_skipped_shards(self) -> None:
+        shards = parse_workflow(job(self.workflow, "merge-gate-shards"))
+        self.assertIn("ci-xtask", shards["needs"])
+        self.assertNotRegex(shards["if"], r"\b(?:always|success|failure|cancelled)\s*\(")
         needs = {name: {"result": "success", "outputs": {}} for name in (
             "draft-pr-check", "preflight-latest-check", "conflict-markers", "check-all-targets",
-            "ux-tests", "merge-gate-shards",
+            "rust-formatting", "validate-title", "ux-tests", "merge-gate-shards",
         )}
         needs["draft-pr-check"]["outputs"] = {"run_ci": "true"}
         needs["preflight-latest-check"]["outputs"] = {"is_latest": "true"}
         self.assertEqual("success", evaluate(needs, event_name="merge_group").status)
-        for outcome in ("skipped", "failure", "cancelled"):
-            needs["merge-gate-shards"]["result"] = outcome
-            self.assertNotEqual("success", evaluate(needs, event_name="merge_group").status)
+        for outcome in ("skipped", "failure", "cancelled", None):
+            altered = dict(needs)
+            if outcome is None:
+                del altered["merge-gate-shards"]
+            else:
+                altered["merge-gate-shards"] = {"result": outcome, "outputs": {}}
+            self.assertNotEqual("success", evaluate(altered, event_name="merge_group").status)
+
+        # The named Compile wrapper independently refuses a missing producer
+        # even if a synthetic needs map claims the DAP child was safely skipped.
+        wrapper = parse_workflow(job(self.workflow, "integration-required"))
+        self.assertEqual(wrapper["if"], "always()")
+        self.assertIn("ci-xtask", wrapper["needs"])
+        gate = next(s for s in wrapper["steps"] if s.get("id") == "final")
+        self.assertEqual(gate["env"]["SELECTOR"], "${{ toJSON(needs.ci-xtask) }}")
+        subject = "a" * 40 + ":" + "b" * 40 + ":5:1"
+        success = {"result": "success", "outputs": {"dap_subject": subject, "dap_selected": "false"}}
+        compile_gate = next(s for s in wrapper["steps"] if s.get("id") == "compile")
+        self.assertEqual(compile_gate["env"]["COMPILE_RESULT"], "${{ needs.check-all-targets.result }}")
+        self.assertEqual(compile_gate["env"]["INTEGRATION_RESULT"], "${{ needs.merge-gate.result }}")
+        compile_env = dict(os.environ, SUBJECT=subject, COMPILE_RESULT="success", INTEGRATION_RESULT="success",
+                           COMPILE_SUBJECT=subject, INTEGRATION_SUBJECT=subject, SEMVER_SUBJECT=subject)
+        for overrides in ({}, {"COMPILE_RESULT": "failure"}, {"COMPILE_RESULT": "skipped"},
+                          {"INTEGRATION_RESULT": "cancelled"}, {"COMPILE_SUBJECT": ""}):
+            proc = subprocess.run(["bash", "-c", compile_gate["run"]], env=compile_env | overrides, capture_output=True)
+            self.assertEqual(proc.returncode == 0, not overrides)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "outputs"
+            failed = [{**success, "result": status} for status in ("failure", "skipped", "cancelled")]
+            for selected in [success, {}, *failed]:
+                with self.subTest(selected=selected):
+                    output.write_text("")
+                    result = subprocess.run(["bash", "-c", gate["run"]], capture_output=True, env={
+                        **os.environ, "SUBJECT": subject, "SEMVER": "success", "GITHUB_OUTPUT": str(output),
+                        "SELECTOR": json.dumps(selected), "DAP": json.dumps({"result": "skipped", "outputs": {}}),
+                    })
+                    self.assertEqual(result.returncode == 0, selected == success)
+                    self.assertEqual(output.read_text(), f"subject={subject}\n" if selected == success else "")
 
 
 if __name__ == "__main__":
