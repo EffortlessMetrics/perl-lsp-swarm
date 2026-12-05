@@ -1710,7 +1710,9 @@ jobs:
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
       github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
-      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha))) &&
+      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha) &&
+      needs.route-ripr.result == 'success' &&
+      needs.route-ripr.outputs.reason == 'bootstrap_pr_github_hosted')) &&
       'ripr+ New Gap Gate' || 'RIPR (bootstrap inactive)' }}
     needs:
       - route-ripr
@@ -1730,7 +1732,9 @@ jobs:
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
       github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
-      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha)) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha) &&
+      needs.route-ripr.result == 'success' &&
+      needs.route-ripr.outputs.reason == 'bootstrap_pr_github_hosted') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     # #16431: the retrieval budget is 660s minus the 60s finalization reserve
     # (~600s of bounded log/annotation retrieval). The previous 300s budget

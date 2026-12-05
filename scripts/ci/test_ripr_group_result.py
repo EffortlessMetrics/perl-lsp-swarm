@@ -226,13 +226,30 @@ class GroupResult(unittest.TestCase):
                     parent[key] = value
                 gh = {"event_name": "pull_request", "ref": "refs/pull/17/merge",
                       "event": {"action": action, "pull_request": current}}
-                needs = {"route-ripr": job("success", target="github", fallback_allowed="true") if allowed else job("skipped"),
+                needs = {"route-ripr": job("success", target="github", fallback_allowed="true", reason="bootstrap_pr_github_hosted") if allowed else job("skipped"),
                          "ripr-selfhosted": job("skipped")}
                 context = dict(github=gh, inputs={}, needs=needs)
                 selected = {key for key, lane in jobs.items() if phase_value(lane["if"], **context)}
                 self.assertEqual(selected, {"route-ripr", "ripr-github", "ripr"} if allowed else set())
                 self.assertEqual(phase_value(jobs["ripr"]["name"], **context),
                                  "ripr+ New Gap Gate" if allowed else "RIPR (bootstrap inactive)")
+
+    def test_missing_installer_review_cannot_allocate_a_required_reporter(self):
+        pristine = {"id": 1244101844, "full_name": "EffortlessMetrics/perl-lsp-swarm"}
+        pr = {"draft": False,
+              "head": {"sha": "b" * 40, "ref": "codex/19326-native-queue-bootstrap-" + "b" * 40, "repo": pristine},
+              "base": {"sha": "c0f1524410e458fc11ecfcec447d89f3155cb3bd", "ref": "main", "repo": pristine}}
+        gh = {"event_name": "pull_request", "event": {"action": "opened", "pull_request": pr}}
+        rust = yaml.safe_load((WORKFLOWS / "em-ci-routed-rust.yml").read_text())
+        for lane, terminal, router, inactive in (
+                (self.workflow, "ripr", "route-ripr", "RIPR (bootstrap inactive)"),
+                (rust, "rust-small-result", "route-rust-small", "Rust Small (bootstrap inactive)")):
+            for result, reason in (("failure", "bootstrap_pr_github_hosted"), ("skipped", ""),
+                                   ("success", ""), ("success", "head_superseded")):
+                with self.subTest(terminal=terminal, result=result, reason=reason):
+                    context = dict(github=gh, needs={router:job(result, reason=reason)}, inputs={})
+                    self.assertFalse(phase_value(lane["jobs"][terminal]["if"], **context))
+                    self.assertEqual(phase_value(lane["jobs"][terminal]["name"], **context), inactive)
 
     def test_group_call_edges_and_uploads(self):
         callee=self.workflow[True]

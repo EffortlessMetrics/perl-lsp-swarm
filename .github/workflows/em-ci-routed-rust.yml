@@ -747,7 +747,9 @@ jobs:
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
       github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
-      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha))) &&
+      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha) &&
+      needs.route-rust-small.result == 'success' &&
+      needs.route-rust-small.outputs.reason == 'bootstrap_pr_github_hosted')) &&
       'Perl LSP Rust Small Result' || 'Rust Small (bootstrap inactive)' }}
     needs:
       - route-rust-small
@@ -766,7 +768,9 @@ jobs:
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.base.sha == 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' &&
       github.event.pull_request.head.repo.full_name == 'EffortlessMetrics/perl-lsp-swarm' &&
-      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha)))
+      github.event.pull_request.head.ref == format('codex/19326-native-queue-bootstrap-{0}', github.event.pull_request.head.sha) &&
+      needs.route-rust-small.result == 'success' &&
+      needs.route-rust-small.outputs.reason == 'bootstrap_pr_github_hosted'))
     outputs:
       subject: ${{ steps.group_proof.outputs.subject }}
     runs-on: ubuntu-latest
