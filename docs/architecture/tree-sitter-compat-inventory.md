@@ -14,7 +14,7 @@ This inventory changes no compatibility behavior and removes no source.
 The dispositions below were audited against this exact source. A change to any file
 listed here invalidates the audit and the task fails until the rows are re-checked.
 
-- Digest: `sha256:b4975ae548e47a851a4a4df43fe4ef49a94f7f7a4f8e1f57390aa9a357db21ec`
+- Digest: `sha256:9dc78ff11b81988d59006f543baac8ae1d9ee4b97d46cb4108b8dfb85670601c`
 - Authority digest: `sha256:9f481f0dd02f7b88ec1853059d28eb1fd13033bc0691b56770b6fb50aea03c5a`
 - Files (7):
   - `crates/perl-tree-sitter-compat/Cargo.toml`
