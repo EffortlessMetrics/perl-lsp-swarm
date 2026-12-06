@@ -19,7 +19,7 @@ Every decision-bearing v1 leaf field is accounted for. Object and array containe
 | `/input/base` | preserve | `/subject/diff/base` as typed `RevisionReference` |
 | `/input/head` | preserve | `/subject/diff/head` as typed `RevisionReference` |
 | `/input/diff_id` | rename | `/subject/diff/diff_digest` as validated `ContentDigest` |
-| `/input/requested_fact_classes` | preserve | `/coverage/requested_fact_classes` as typed `FactClass` values |
+| `/input/requested_fact_classes` | split | `/coverage/requested_fact_classes` as typed `FactClass` values; v1 plural element spellings map to singular v2 enum names (`owners`→`owner`, `changes`→`change`, and likewise), so arrays cannot be copied unchanged |
 | `/files[]/file_id` | preserve | `/facts/files[]/file_id` as validated `FileFactId` |
 | `/files[]/path` | rename | `/facts/files[]/source/logical_path` as validated root-relative `LogicalPath` |
 | `/files[]/role` | rename | `/facts/files[]/roles` as typed `FileRole` values |
@@ -31,32 +31,32 @@ Every decision-bearing v1 leaf field is accounted for. Object and array containe
 | `/owners[]/kind` | preserve | `/facts/owners[]/logical_owner/kind` as typed `OwnerKind` |
 | `/owners[]/package` | preserve | `/facts/owners[]/logical_owner/package` |
 | `/owners[]/name` | preserve | `/facts/owners[]/logical_owner/name` |
-| `/owners[]/range/start_line` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/owners[]/range/start_column` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/owners[]/range/end_line` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/owners[]/range/end_column` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/owners[]/range/start_line` | split | `/facts/owners[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/owners[]/range/start_column` | split | `/facts/owners[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/owners[]/range/end_line` | split | `/facts/owners[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/owners[]/range/end_column` | split | `/facts/owners[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
 | `/owners[]/confidence` | preserve | same semantic value as typed `Confidence` |
 | `/owners[]/provenance_refs` | preserve | same references as typed `ProvenanceFactId` arrays |
 | `/changes[]/change_id` | preserve | `/facts/changes[]/change_id` as validated `ChangeFactId` |
 | `/changes[]/file_id` | rename | `/facts/changes[]/file_ref` as typed `FileFactId` |
 | `/changes[]/owner_id` | rename | `/facts/changes[]/owner_ref` as typed owner fact-instance `OwnerFactId` |
-| `/changes[]/range/start_line` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/changes[]/range/start_column` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/changes[]/range/end_line` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/changes[]/range/end_column` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/changes[]/range/start_line` | split | `/facts/changes[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/changes[]/range/start_column` | split | `/facts/changes[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/changes[]/range/end_line` | split | `/facts/changes[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/changes[]/range/end_column` | split | `/facts/changes[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
 | `/changes[]/behavior_hint` | preserve | `/facts/changes[]/behavior_hint` as typed `BehaviorHint` |
 | `/changes[]/changed_text_digest` | preserve | `/facts/changes[]/changed_content/changed_text_digest` |
 | `/changes[]/changed_observable` | preserve | `/facts/changes[]/changed_content/changed_observable` |
-| `/changes[]/missing_discriminator` | preserve | `/facts/changes[]/changed_content/missing_discriminator` as typed `BehaviorHint` |
+| `/changes[]/missing_discriminator` | split | `/facts/changes[]/changed_content/missing_discriminator` as closed `BehaviorHint` or null; free text with no closed-vocabulary equivalent is not directly decodable and requires producer-side migration or omission |
 | `/changes[]/provenance_refs` | preserve | same references as typed `ProvenanceFactId` arrays |
 | `/tests[]/test_id` | preserve | `/facts/tests[]/test_id` as validated `TestFactId` |
 | `/tests[]/file_id` | rename | `/facts/tests[]/file_ref` as typed `FileFactId` |
 | `/tests[]/framework` | preserve | `/facts/tests[]/framework` as typed `TestFramework` |
 | `/tests[]/name` | preserve | `/facts/tests[]/name` |
-| `/tests[]/range/start_line` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/tests[]/range/start_column` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/tests[]/range/end_line` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/tests[]/range/end_column` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/tests[]/range/start_line` | split | `/facts/tests[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/tests[]/range/start_column` | split | `/facts/tests[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/tests[]/range/end_line` | split | `/facts/tests[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/tests[]/range/end_column` | split | `/facts/tests[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
 | `/tests[]/runner_hints` | preserve | `/facts/tests[]/runner_hints` as typed `RunnerKind` values |
 | `/tests[]/confidence` | preserve | same semantic value as typed `Confidence` |
 | `/tests[]/provenance_refs` | preserve | same references as typed `ProvenanceFactId` arrays |
@@ -68,10 +68,10 @@ Every decision-bearing v1 leaf field is accounted for. Object and array containe
 | `/oracles[]/expression` | rename | `/facts/oracles[]/operands/actual_expression` |
 | `/oracles[]/observed_sink` | split | `/facts/oracles[]/operands/observed_sink/expression` and optional range |
 | `/oracles[]/expected_expression` | preserve | `/facts/oracles[]/operands/expected_expression` |
-| `/oracles[]/range/start_line` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/oracles[]/range/start_column` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/oracles[]/range/end_line` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/oracles[]/range/end_column` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/oracles[]/range/start_line` | split | `/facts/oracles[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/oracles[]/range/start_column` | split | `/facts/oracles[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/oracles[]/range/end_line` | split | `/facts/oracles[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/oracles[]/range/end_column` | split | `/facts/oracles[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
 | `/oracles[]/confidence` | preserve | same semantic value as typed `Confidence` |
 | `/oracles[]/provenance_refs` | preserve | same references as typed `ProvenanceFactId` arrays |
 | `/relations[]/relation_id` | preserve | `/facts/relations[]/relation_id` as validated `RelationFactId` |
@@ -87,10 +87,10 @@ Every decision-bearing v1 leaf field is accounted for. Object and array containe
 | `/dynamic_boundaries[]/kind` | rename | `/facts/semantic_boundaries[]/kind` as closed `SemanticBoundaryKind` |
 | `/dynamic_boundaries[]/file_id` | rename | `/facts/semantic_boundaries[]/file_ref` as typed `FileFactId` |
 | `/dynamic_boundaries[]/owner_id` | rename | `/facts/semantic_boundaries[]/owner_ref` as typed `OwnerFactId` |
-| `/dynamic_boundaries[]/range/start_line` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/dynamic_boundaries[]/range/start_column` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/dynamic_boundaries[]/range/end_line` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
-| `/dynamic_boundaries[]/range/end_column` | split | `/.../anchor/range` or `/.../subject/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/dynamic_boundaries[]/range/start_line` | split | optional `/facts/semantic_boundaries[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/dynamic_boundaries[]/range/start_column` | split | optional `/facts/semantic_boundaries[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/dynamic_boundaries[]/range/end_line` | split | optional `/facts/semantic_boundaries[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
+| `/dynamic_boundaries[]/range/end_column` | split | optional `/facts/semantic_boundaries[]/anchor/range`; authoritative byte offsets plus explicit display line base, column base, and encoding |
 | `/dynamic_boundaries[]/confidence` | preserve | same semantic value as typed `Confidence` |
 | `/dynamic_boundaries[]/provenance_refs` | preserve | same references as typed `ProvenanceFactId` arrays |
 | `/verify_commands[]/command_id` | rename | `/facts/verify_candidates[]/verify_candidate_id` as validated `VerifyCandidateFactId` |

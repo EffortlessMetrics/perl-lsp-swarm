@@ -118,7 +118,7 @@ kind = "schema"
 generated_by = "cargo run -p perl-ripr-facts-wire --locked --example print-schema"
 regenerate = "cargo run -p perl-ripr-facts-wire --locked --example print-schema > schemas/ripr-perl-facts-v2.schema.json"
 owner = "ripr/wire-contract"
-reason = "The ripr-perl-facts-v2 JSON Schema is generated from the Rust type authority in perl-ripr-facts-wire (#9274). Freshness is established byte-for-byte by the crate's generated_schema_artifact_is_exact_and_fixture_is_schema_valid test; check-generated only proves declaration."
+reason = "The ripr-perl-facts-v2 JSON Schema is generated from the Rust type authority in perl-ripr-facts-wire (#9274). Freshness is established byte-for-byte by the crate's generated_schema_artifact_is_exact_and_fixture_is_schema_valid test; check-generated only proves declaration. When a schema change alters the digest, regenerate the schema and then the canonical fixture with `cargo run -p perl-ripr-facts-wire --locked --example print-canonical-fixture > crates/perl-ripr-facts-wire/tests/fixtures/positive/complete-dynamic-boundary.json`, refresh the derived positive/negative fixtures, and run the full crate contract suite."
 covered_by = [
   "cargo test -p perl-ripr-facts-wire --locked generated_schema_artifact_is_exact_and_fixture_is_schema_valid",
   "cargo xtask check-generated",

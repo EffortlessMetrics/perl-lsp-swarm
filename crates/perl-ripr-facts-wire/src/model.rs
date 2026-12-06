@@ -346,7 +346,7 @@ pub enum RevisionReference {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", content = "reference", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "reference", rename_all = "snake_case", deny_unknown_fields)]
 enum RevisionReferenceSerde {
     Commit(String),
     SymbolicRef(String),
@@ -448,7 +448,9 @@ pub struct SnapshotIdentity {
 #[serde(deny_unknown_fields)]
 pub struct ShardSetIdentity {
     pub shard_set_id: ShardSetId,
+    #[schemars(range(max = u32::MAX))]
     pub shard_count: u32,
+    #[schemars(range(max = u32::MAX))]
     pub shard_index: u32,
 }
 

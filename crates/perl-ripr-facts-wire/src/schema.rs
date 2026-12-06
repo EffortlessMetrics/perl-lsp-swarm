@@ -3,6 +3,19 @@ use serde_json::Value;
 
 use crate::model::{FactsPacketV2, WIRE_SCHEMA_ID, WIRE_SCHEMA_VERSION};
 
+fn sort_object_keys(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> =
+                map.into_iter().map(|(key, value)| (key, sort_object_keys(value))).collect();
+            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            entries.into_iter().collect::<serde_json::Map<String, Value>>().into()
+        }
+        Value::Array(values) => Value::Array(values.into_iter().map(sort_object_keys).collect()),
+        scalar => scalar,
+    }
+}
+
 /// Generates the complete JSON Schema document from the Rust type authority.
 ///
 /// Callers that need the repository artifact use
@@ -26,7 +39,7 @@ pub fn try_schema_json() -> Result<Value, serde_json::Error> {
             )),
         );
     }
-    Ok(schema)
+    Ok(sort_object_keys(schema))
 }
 
 /// Canonical newline-terminated pretty JSON used by the checked-in schema artifact.

@@ -64,6 +64,8 @@ const PERMITTED: &[&str] = &[
     "cfg-if",
     "const-oid",
     "cpufeatures",
+    // cpufeatures selects libc on aarch64 Linux.
+    "libc",
     "crypto-common",
     "digest",
     "hybrid-array",

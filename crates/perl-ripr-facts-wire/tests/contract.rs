@@ -8,7 +8,7 @@ use fixture_support::{
 // The contract suite intentionally exercises the whole flat wire-type surface.
 #[allow(clippy::wildcard_imports)]
 use perl_ripr_facts_wire::*;
-use perl_test_must::{must_some, must_some_with, must_with};
+use perl_test_must::{must_err_with, must_some, must_some_with, must_with};
 use serde_json::{Value, json};
 
 const HEX9: &str = "9999999999999999999999999999999999999999999999999999999999999999";
@@ -563,6 +563,7 @@ fn logical_path_schema_matches_canonical_parser_on_edge_spellings() {
         ("lib/../x", false),
         ("a\\b", false),
         ("a\u{7f}b", false),
+        ("a\u{85}b", false),
     ] {
         assert_eq!(LogicalPath::parse(path).is_some(), expected, "parser parity for {path:?}");
         assert_eq!(validator.is_valid(&json!(path)), expected, "schema parity for {path:?}");
@@ -575,37 +576,66 @@ fn negative_fixture_files_are_rejected_by_serde_and_generated_schema() {
     let schema = must_with(serde_json::from_str::<Value>(&generated), "schema parses");
     let validator = must_with(jsonschema::validator_for(&schema), "schema compiles");
 
-    for (path, text) in [
-        ("malformed-owner-ref", include_str!("fixtures/negative/malformed-owner-ref.json")),
-        ("missing-owner-ref", include_str!("fixtures/negative/missing-owner-ref.json")),
+    for (path, text, serde_fragment) in [
+        (
+            "malformed-owner-ref",
+            include_str!("fixtures/negative/malformed-owner-ref.json"),
+            "invalid OwnerFactId",
+        ),
+        (
+            "missing-owner-ref",
+            include_str!("fixtures/negative/missing-owner-ref.json"),
+            "missing field `owner_ref`",
+        ),
         (
             "unknown-semantic-boundary-kind",
             include_str!("fixtures/negative/unknown-semantic-boundary-kind.json"),
+            "unknown variant `future_semantic_boundary`",
         ),
         (
             "missing-display-line-base",
             include_str!("fixtures/negative/missing-display-line-base.json"),
+            "missing field `line_base`",
         ),
-        ("unknown-top-level-field", include_str!("fixtures/negative/unknown-top-level-field.json")),
-        ("wrong-schema-version", include_str!("fixtures/negative/wrong-schema-version.json")),
+        (
+            "unknown-top-level-field",
+            include_str!("fixtures/negative/unknown-top-level-field.json"),
+            "unknown field `future_top_level`",
+        ),
+        (
+            "wrong-schema-version",
+            include_str!("fixtures/negative/wrong-schema-version.json"),
+            "unknown variant `ripr-perl-facts-v3`",
+        ),
         (
             "noncanonical-logical-path",
             include_str!("fixtures/negative/noncanonical-logical-path.json"),
+            "invalid root-relative logical path",
         ),
         (
             "unresolved-revision-reference-payload",
             include_str!("fixtures/negative/unresolved-revision-reference-payload.json"),
+            "expected unit variant RevisionReferenceSerde::Unresolved",
         ),
         (
             "symbolic-revision-as-commit",
             include_str!("fixtures/negative/symbolic-revision-as-commit.json"),
+            "commit revision reference must be exactly 40 or 64 lowercase hex digits",
         ),
-        ("unknown-nested-field", include_str!("fixtures/negative/unknown-nested-field.json")),
+        (
+            "unknown-nested-field",
+            include_str!("fixtures/negative/unknown-nested-field.json"),
+            "unknown field `unexpected_nested`",
+        ),
     ] {
         let value: Value = must_with(serde_json::from_str(text), "negative fixture is JSON");
+        let serde_error = must_err_with(
+            serde_json::from_value::<FactsPacketV2>(value.clone()),
+            "negative fixture fails serde decoding",
+        );
         assert!(
-            serde_json::from_value::<FactsPacketV2>(value.clone()).is_err(),
-            "negative fixture {path} must fail serde decoding"
+            serde_error.to_string().contains(serde_fragment),
+            "negative fixture {path} failed for the wrong reason: {serde_error}"
         );
         assert!(!validator.is_valid(&value), "negative fixture {path} must fail generated schema");
     }
