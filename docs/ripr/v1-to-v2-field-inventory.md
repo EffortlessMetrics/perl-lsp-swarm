@@ -12,7 +12,7 @@ Every decision-bearing v1 leaf field is accounted for. Object and array containe
 | `/packet_fingerprint` | split | `/integrity/packet_digest`, `/integrity/semantic_fingerprint`, algorithm, and coverage are explicit |
 | `/producer/name` | preserve | `/producer/name` |
 | `/producer/version` | preserve | `/producer/version`; `/producer/build/*` adds exact build identity |
-| `/producer/capabilities` | preserve | `/producer/capabilities` as typed producer capabilities |
+| `/producer/capabilities` | split | coarse `/producer/capabilities` (`syntax`/`workspace`/`test_facts`) plus explicit `/coverage/*_fact_classes`; v1 extension strings such as `oracle_matcher_grading` have no v2 closed-vocabulary equivalent yet |
 | `/root/repo_relative` | remove | canonical root-relative logical paths make a packet-level path-style string unnecessary |
 | `/root/vcs_head` | split | `/subject/diff/head` plus explicit revision provenance |
 | `/root/path_style` | remove | v2 logical paths are canonical root-relative by type |
@@ -104,7 +104,7 @@ Every decision-bearing v1 leaf field is accounted for. Object and array containe
 | `/limitations[]/limitation_id` | preserve | `/facts/limitations[]/limitation_id` as validated `LimitationFactId` |
 | `/limitations[]/kind` | rename | `/facts/limitations[]/code` as visible forward-compatible `OperationalLimitationCode` |
 | `/limitations[]/message` | preserve | `/facts/limitations[]/message` |
-| `/limitations[]/evidence_refs` | preserve | `/facts/limitations[]/evidence_refs` as typed `ProvenanceFactId` values |
+| `/limitations[]/evidence_refs` | split | `/facts/limitations[]/evidence_refs` as typed `FactInstanceRef` values; v1 path-shaped or loosely typed evidence strings require producer-side migration rather than direct decoding |
 | `/provenance[]/provenance_id` | preserve | `/facts/provenance[]/provenance_id` as validated `ProvenanceFactId` |
 | `/provenance[]/source` | preserve | `/facts/provenance[]/source` as typed `ProvenanceSource` |
 | `/provenance[]/file_id` | split | `/facts/provenance[]/subject/logical_source_id` and `logical_path` |

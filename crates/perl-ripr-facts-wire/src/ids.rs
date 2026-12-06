@@ -39,7 +39,7 @@ macro_rules! wire_id {
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 let raw = String::deserialize(deserializer)?;
-                Self::parse(raw.clone()).ok_or_else(|| {
+                Self::parse(raw).ok_or_else(|| {
                     D::Error::custom(format!(
                         concat!("invalid ", $schema_name, "; expected `", $prefix, ":sha256:<64 lowercase hex digits>`")
                     ))

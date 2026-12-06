@@ -337,12 +337,45 @@ pub struct ProducerIdentity {
 
 /// Explicit VCS revision reference; symbolic input is never silently treated
 /// as a resolved commit.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(tag = "kind", content = "reference", rename_all = "snake_case")]
 pub enum RevisionReference {
     Commit(String),
     SymbolicRef(String),
     Unresolved,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", content = "reference", rename_all = "snake_case")]
+enum RevisionReferenceSerde {
+    Commit(String),
+    SymbolicRef(String),
+    Unresolved,
+}
+
+fn valid_commit_reference(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+impl<'de> Deserialize<'de> for RevisionReference {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match RevisionReferenceSerde::deserialize(deserializer)? {
+            RevisionReferenceSerde::Commit(reference) if valid_commit_reference(&reference) => {
+                Ok(Self::Commit(reference))
+            }
+            RevisionReferenceSerde::Commit(_) => Err(D::Error::custom(
+                "commit revision reference must be exactly 40 or 64 lowercase hex digits",
+            )),
+            RevisionReferenceSerde::SymbolicRef(reference) if !reference.is_empty() => {
+                Ok(Self::SymbolicRef(reference))
+            }
+            RevisionReferenceSerde::SymbolicRef(_) => {
+                Err(D::Error::custom("symbolic revision reference must not be empty"))
+            }
+            RevisionReferenceSerde::Unresolved => Ok(Self::Unresolved),
+        }
+    }
 }
 
 impl JsonSchema for RevisionReference {
@@ -354,8 +387,8 @@ impl JsonSchema for RevisionReference {
         schemars::json_schema!({
             "type": "object",
             "oneOf": [
-                {"type":"object","properties":{"kind":{"const":"commit"},"reference":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false},
-                {"type":"object","properties":{"kind":{"const":"symbolic_ref"},"reference":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false},
+                {"type":"object","properties":{"kind":{"const":"commit"},"reference":{"type":"string","pattern":"^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}},"required":["kind","reference"],"additionalProperties":false},
+                {"type":"object","properties":{"kind":{"const":"symbolic_ref"},"reference":{"type":"string","minLength":1}},"required":["kind","reference"],"additionalProperties":false},
                 {"type":"object","properties":{"kind":{"const":"unresolved"}},"required":["kind"],"additionalProperties":false}
             ]
         })
@@ -687,7 +720,7 @@ pub struct LimitationFact {
     pub code: OperationalLimitationCode,
     pub message: String,
     pub scope: LimitationScope,
-    pub evidence_refs: Vec<ProvenanceFactId>,
+    pub evidence_refs: Vec<FactInstanceRef>,
 }
 
 /// Exact source slice backing a provenance record.

@@ -569,6 +569,11 @@ fn negative_fixture_files_are_rejected_by_serde_and_generated_schema() {
             "unresolved-revision-reference-payload",
             include_str!("fixtures/negative/unresolved-revision-reference-payload.json"),
         ),
+        (
+            "symbolic-revision-as-commit",
+            include_str!("fixtures/negative/symbolic-revision-as-commit.json"),
+        ),
+        ("unknown-nested-field", include_str!("fixtures/negative/unknown-nested-field.json")),
     ] {
         let value: Value = must_with(serde_json::from_str(text), "negative fixture is JSON");
         assert!(

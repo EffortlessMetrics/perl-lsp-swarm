@@ -3,7 +3,7 @@
   "packet_id": "packet:sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "packet_disposition": "partial",
   "integrity": {
-    "schema_digest": "sha256:a7724623f10e1130bd9e52fda3ca7a060c3bd7dea63ebd3c2e35a4eafea433ee",
+    "schema_digest": "sha256:fbcfdddb97035eee8b37ee41f8969643b20974a4ef300cf6aec78c924255b4ac",
     "packet_digest": null,
     "semantic_fingerprint": null,
     "packet_digest_algorithm": "sha256",
@@ -88,7 +88,6 @@
       "oracle",
       "relation",
       "semantic_boundary",
-      "verify_candidate",
       "limitation",
       "provenance"
     ],
@@ -105,11 +104,35 @@
       "oracle",
       "relation",
       "semantic_boundary",
-      "verify_candidate",
       "limitation",
       "provenance"
     ],
     "classes": [
+      {
+        "fact_class": "file",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "owner",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "change",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "test",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "subtest",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
       {
         "fact_class": "oracle",
         "coverage": "partial",
@@ -118,8 +141,28 @@
         ]
       },
       {
+        "fact_class": "relation",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "semantic_boundary",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
         "fact_class": "verify_candidate",
         "coverage": "not_requested",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "limitation",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "provenance",
+        "coverage": "complete",
         "limitation_refs": []
       }
     ]
@@ -480,26 +523,7 @@
         ]
       }
     ],
-    "verify_candidates": [
-      {
-        "verify_candidate_id": "verify:sha256:5555555555555555555555555555555555555555555555555555555555555555",
-        "runner": "prove",
-        "argv": [
-          "prove",
-          "-l",
-          "t/discount.t"
-        ],
-        "scope": "file",
-        "test_ref": "test:sha256:5555555555555555555555555555555555555555555555555555555555555555",
-        "confidence": "high",
-        "preconditions": [
-          "perl runtime available"
-        ],
-        "provenance_refs": [
-          "prov:sha256:0000000000000000000000000000000000000000000000000000000000000000"
-        ]
-      }
-    ],
+    "verify_candidates": [],
     "limitations": [
       {
         "limitation_id": "limitation:sha256:9999999999999999999999999999999999999999999999999999999999999999",

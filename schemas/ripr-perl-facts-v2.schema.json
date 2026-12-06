@@ -720,7 +720,7 @@
         },
         "evidence_refs": {
           "items": {
-            "$ref": "#/$defs/ProvenanceFactId"
+            "$ref": "#/$defs/FactInstanceRef"
           },
           "type": "array"
         },
@@ -1515,6 +1515,7 @@
               "const": "commit"
             },
             "reference": {
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
               "type": "string"
             }
           },
@@ -1531,6 +1532,7 @@
               "const": "symbolic_ref"
             },
             "reference": {
+              "minLength": 1,
               "type": "string"
             }
           },
