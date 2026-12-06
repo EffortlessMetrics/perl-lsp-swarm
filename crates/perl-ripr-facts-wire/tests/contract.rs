@@ -655,6 +655,11 @@ fn negative_fixture_files_are_rejected_by_serde_and_generated_schema() {
             serde_error.to_string().contains(serde_fragment),
             "negative fixture {path} failed for the wrong reason: {serde_error}"
         );
+        assert_eq!(
+            value.pointer("/integrity/schema_digest"),
+            Some(&json!(must_with(try_generated_schema_digest(), "schema digest succeeds"))),
+            "negative fixture {path} must carry the current schema digest"
+        );
         assert!(!validator.is_valid(&value), "negative fixture {path} must fail generated schema");
     }
 }

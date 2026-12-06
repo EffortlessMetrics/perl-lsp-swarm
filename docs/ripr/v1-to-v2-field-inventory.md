@@ -19,7 +19,7 @@ Every decision-bearing v1 leaf field is accounted for. Object and array containe
 | `/input/base` | preserve | `/subject/diff/base` as typed `RevisionReference` |
 | `/input/head` | preserve | `/subject/diff/head` as typed `RevisionReference` |
 | `/input/diff_id` | rename | `/subject/diff/diff_digest` as validated `ContentDigest` |
-| `/input/requested_fact_classes` | split | `/coverage/requested_fact_classes` as typed `FactClass` values; v1 plural element spellings map to singular v2 enum names (`owners`→`owner`, `changes`→`change`, and likewise), so arrays cannot be copied unchanged |
+| `/input/requested_fact_classes` | split | `/coverage/requested_fact_classes` as typed `FactClass` values; v1 elements map explicitly: `files`→`file`, `owners`→`owner`, `changes`→`change`, `tests`→`test`, `oracles`→`oracle`, `relations`→`relation`, `dynamic_boundaries`→`semantic_boundary`, `verify_commands`→`verify_candidate`, `limitations`→`limitation`, and `provenance`→`provenance`; arrays cannot be copied unchanged |
 | `/files[]/file_id` | preserve | `/facts/files[]/file_id` as validated `FileFactId` |
 | `/files[]/path` | rename | `/facts/files[]/source/logical_path` as validated root-relative `LogicalPath` |
 | `/files[]/role` | rename | `/facts/files[]/roles` as typed `FileRole` values |
