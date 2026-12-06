@@ -500,35 +500,53 @@ fn tagged_wire_objects_reject_foreign_fields_in_serde_and_schema() {
         );
     }
 
-    let file_ref = json!({
-        "fact_class": "file",
-        "fact_id": format!("file:sha256:{HEX0}"),
-    });
-    let file_ref_foreign = json!({
-        "fact_class": "file",
-        "fact_id": format!("file:sha256:{HEX0}"),
-        "future_field": true,
-    });
-    assert!(serde_json::from_value::<FactInstanceRef>(file_ref.clone()).is_ok());
-    assert!(schema_valid("FactInstanceRef", &file_ref));
-    assert!(
-        serde_json::from_value::<FactInstanceRef>(file_ref_foreign.clone()).is_err(),
-        "foreign fact-reference field must not be erased by serde"
-    );
-    assert!(!schema_valid("FactInstanceRef", &file_ref_foreign));
+    for (fact_class, prefix) in [
+        ("file", "file"),
+        ("owner", "owner"),
+        ("change", "change"),
+        ("test", "test"),
+        ("subtest", "subtest"),
+        ("oracle", "oracle"),
+        ("relation", "relation"),
+        ("semantic_boundary", "boundary"),
+        ("verify_candidate", "verify"),
+        ("limitation", "limitation"),
+        ("provenance", "prov"),
+    ] {
+        let valid_ref = json!({
+            "fact_class": fact_class,
+            "fact_id": format!("{prefix}:sha256:{HEX0}"),
+        });
+        let foreign_ref = json!({
+            "fact_class": fact_class,
+            "fact_id": format!("{prefix}:sha256:{HEX0}"),
+            "future_field": true,
+        });
+        assert!(serde_json::from_value::<FactInstanceRef>(valid_ref.clone()).is_ok());
+        assert!(schema_valid("FactInstanceRef", &valid_ref));
+        assert!(
+            serde_json::from_value::<FactInstanceRef>(foreign_ref.clone()).is_err(),
+            "foreign fact-reference field must not be erased by serde: {foreign_ref}"
+        );
+        assert!(!schema_valid("FactInstanceRef", &foreign_ref));
+    }
 
     let commit_revision = json!({"kind": "commit", "reference": HEXA});
     let commit_revision_foreign =
         json!({"kind": "commit", "reference": HEXA, "future_field": true});
+    let symbolic_revision = json!({"kind": "symbolic_ref", "reference": "origin/main"});
+    let symbolic_revision_foreign =
+        json!({"kind": "symbolic_ref", "reference": "origin/main", "future_field": true});
     let unresolved_revision = json!({"kind": "unresolved"});
     let unresolved_revision_foreign = json!({"kind": "unresolved", "future_field": true});
     let unresolved_revision_null_reference = json!({"kind": "unresolved", "reference": null});
-    for value in [&commit_revision, &unresolved_revision] {
+    for value in [&commit_revision, &symbolic_revision, &unresolved_revision] {
         assert!(serde_json::from_value::<RevisionReference>(value.clone()).is_ok());
         assert!(schema_valid("RevisionReference", value));
     }
     for value in [
         &commit_revision_foreign,
+        &symbolic_revision_foreign,
         &unresolved_revision_foreign,
         &unresolved_revision_null_reference,
     ] {
