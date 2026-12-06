@@ -851,7 +851,29 @@
       "type": "string"
     },
     "LogicalPath": {
-      "minLength": 1,
+      "allOf": [
+        {
+          "not": {
+            "pattern": "\\x5c"
+          }
+        },
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f]"
+          }
+        },
+        {
+          "not": {
+            "pattern": "^[A-Za-z]:"
+          }
+        },
+        {
+          "not": {
+            "pattern": "(?:^|/)\\.\\.?(?:/|$)"
+          }
+        }
+      ],
+      "pattern": "^[^/]+(?:/[^/]+)*$",
       "type": "string"
     },
     "ObservedSink": {
@@ -1485,13 +1507,12 @@
       "type": "string"
     },
     "RevisionReference": {
-      "description": "Explicit VCS revision reference; symbolic input is never silently treated\nas a resolved commit.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
-              "const": "commit",
-              "type": "string"
+              "const": "commit"
             },
             "reference": {
               "type": "string"
@@ -1504,10 +1525,10 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
-              "const": "symbolic_ref",
-              "type": "string"
+              "const": "symbolic_ref"
             },
             "reference": {
               "type": "string"
@@ -1520,10 +1541,10 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
-              "const": "unresolved",
-              "type": "string"
+              "const": "unresolved"
             }
           },
           "required": [
@@ -1531,7 +1552,8 @@
           ],
           "type": "object"
         }
-      ]
+      ],
+      "type": "object"
     },
     "RunnerKind": {
       "enum": [

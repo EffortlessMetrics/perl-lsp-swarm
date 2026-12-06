@@ -207,7 +207,18 @@ impl JsonSchema for LogicalPath {
         "LogicalPath".into()
     }
     fn json_schema(_gen: &mut schemars::SchemaGenerator) -> Schema {
-        schemars::json_schema!({"type": "string", "minLength": 1})
+        schemars::json_schema!({
+            "type": "string",
+            // Nonempty slash-separated segments; the allOf exclusions refuse
+            // controls, backslashes, Windows drive prefixes, and dot/traversal segments.
+            "pattern": "^[^/]+(?:/[^/]+)*$",
+            "allOf": [
+                {"not": {"pattern": "\\x5c"}},
+                {"not": {"pattern": "[\\x00-\\x1f\\x7f]"}},
+                {"not": {"pattern": "^[A-Za-z]:"}},
+                {"not": {"pattern": "(?:^|/)\\.\\.?(?:/|$)"}}
+            ]
+        })
     }
 }
 
@@ -326,14 +337,29 @@ pub struct ProducerIdentity {
 
 /// Explicit VCS revision reference; symbolic input is never silently treated
 /// as a resolved commit.
-#[derive(
-    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "reference", rename_all = "snake_case")]
 pub enum RevisionReference {
     Commit(String),
     SymbolicRef(String),
     Unresolved,
+}
+
+impl JsonSchema for RevisionReference {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "RevisionReference".into()
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "oneOf": [
+                {"type":"object","properties":{"kind":{"const":"commit"},"reference":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false},
+                {"type":"object","properties":{"kind":{"const":"symbolic_ref"},"reference":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false},
+                {"type":"object","properties":{"kind":{"const":"unresolved"}},"required":["kind"],"additionalProperties":false}
+            ]
+        })
+    }
 }
 
 /// Canonical project/root subject. Display labels are non-authoritative.

@@ -507,6 +507,42 @@ fn positive_fixture_files_round_trip_and_satisfy_generated_schema() {
 }
 
 #[test]
+fn logical_path_schema_matches_canonical_parser_on_edge_spellings() {
+    let generated = must_with(try_generated_schema_json_pretty(), "schema generation succeeds");
+    let schema = must_with(serde_json::from_str::<Value>(&generated), "schema parses");
+    let logical_schema = must_some_with(
+        schema.pointer("/$defs/LogicalPath").cloned(),
+        "generated schema has LogicalPath definition",
+    );
+    let validator =
+        must_with(jsonschema::validator_for(&logical_schema), "LogicalPath schema compiles");
+
+    for (path, expected) in [
+        ("lib/Foo.pm", true),
+        ("a", true),
+        (".foo", true),
+        ("..foo", true),
+        ("...", true),
+        ("lib/.hidden", true),
+        ("lib/.../x", true),
+        ("C:", false),
+        ("c:/x", false),
+        ("/lib", false),
+        ("lib//x", false),
+        ("lib/", false),
+        ("./lib", false),
+        ("lib/./x", false),
+        ("../x", false),
+        ("lib/../x", false),
+        ("a\\b", false),
+        ("a\u{7f}b", false),
+    ] {
+        assert_eq!(LogicalPath::parse(path).is_some(), expected, "parser parity for {path:?}");
+        assert_eq!(validator.is_valid(&json!(path)), expected, "schema parity for {path:?}");
+    }
+}
+
+#[test]
 fn negative_fixture_files_are_rejected_by_serde_and_generated_schema() {
     let generated = must_with(try_generated_schema_json_pretty(), "schema generation succeeds");
     let schema = must_with(serde_json::from_str::<Value>(&generated), "schema parses");
@@ -525,6 +561,14 @@ fn negative_fixture_files_are_rejected_by_serde_and_generated_schema() {
         ),
         ("unknown-top-level-field", include_str!("fixtures/negative/unknown-top-level-field.json")),
         ("wrong-schema-version", include_str!("fixtures/negative/wrong-schema-version.json")),
+        (
+            "noncanonical-logical-path",
+            include_str!("fixtures/negative/noncanonical-logical-path.json"),
+        ),
+        (
+            "unresolved-revision-reference-payload",
+            include_str!("fixtures/negative/unresolved-revision-reference-payload.json"),
+        ),
     ] {
         let value: Value = must_with(serde_json::from_str(text), "negative fixture is JSON");
         assert!(
