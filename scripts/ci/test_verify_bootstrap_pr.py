@@ -1,5 +1,11 @@
 """Exercise the same provider verifier used before and after the four product checks."""
 from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from scripts.ci.verify_bootstrap_pr import ID, INSTALL, INSTALL_BRANCH, REPO, STOCK, ROUTES, verify
@@ -74,6 +80,85 @@ class Bootstrap(unittest.TestCase):
             events.extend([dict(first, id=203, event="unlabeled"), dict(first, id=204, actor={"login":who})])
             with self.assertRaises(ValueError):
                 verify(env, event, api.__getitem__)
+
+    def test_history_is_read_again_after_final_live_subject(self):
+        # Leave the PR and label ID unchanged. Only page two of the final
+        # history exposes the withdrawal/reuse or changed event identity.
+        for change in ("none", "reattached", "withdrawn", "different-id", "unavailable"):
+            with self.subTest(change=change):
+                env, event, api = self.fixture(True)
+                n = event["number"]
+                prefix = f"issues/{n}/events?per_page=100&page="
+                first = api[prefix + "1"][0]
+                calls = []
+
+                def get(path):
+                    calls.append(path)
+                    if path == prefix + "1":
+                        return [{"event": "subscribed"}] * 100
+                    if path == prefix + "2":
+                        if calls.count(path) == 1 or change == "none":
+                            return [first]
+                        if change == "different-id":
+                            return [dict(first, id=203)]
+                        if change == "unavailable":
+                            return None
+                        events = [first, dict(first, event="unlabeled", id=203)]
+                        if change == "reattached":
+                            events.append(dict(first, id=204))
+                        return events
+                    return api[path]
+
+                if change == "none":
+                    self.assertTrue(verify(env, event, get))
+                else:
+                    with self.assertRaises(ValueError):
+                        verify(env, event, get)
+                self.assertEqual(calls[-4:], [f"pulls/{n}", "branches/main", prefix+"1", prefix+"2"])
+
+    def test_entrypoint_refuses_reattachment_without_emitting_a_subject(self):
+        # Run the production script with a recording gh fixture. The label
+        # changes during pulls.get and returns to the same visible name and ID.
+        env, event, provider = self.fixture()
+        script = Path(__file__).with_name("verify_bootstrap_pr.py").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"event").write_text(json.dumps(event))
+            (root/"provider").write_text(json.dumps(provider))
+            stub = root/"gh"
+            stub.write_text(f"#!{sys.executable}\n" + """import json, sys
+from pathlib import Path
+root = Path(__file__).parent
+prefix = 'repos/EffortlessMetrics/perl-lsp-swarm/'
+assert sys.argv[1] == 'api' and sys.argv[2].startswith(prefix)
+path = sys.argv[2][len(prefix):]
+row = json.loads((root/'provider').read_text())[path]
+if path == 'pulls/19705':
+    (root/'observed').touch()
+if path.startswith('issues/') and (root/'observed').exists() and (root/'change').exists():
+    original = row[0]
+    row += [dict(original, id=203, event='unlabeled'), dict(original, id=204)]
+print(json.dumps(row))
+""")
+            stub.chmod(0o755)
+            proc_env = {**os.environ, **env, "PATH":str(root)+os.pathsep+os.environ["PATH"],
+                        "GITHUB_EVENT_PATH":str(root/"event"), "GITHUB_OUTPUT":str(root/"outputs")}
+            for reattach in (False, True):
+                (root/"observed").unlink(missing_ok=True)
+                (root/"outputs").write_text("")
+                if reattach:
+                    (root/"change").touch()
+                result = subprocess.run([sys.executable, "-IB", script], env=proc_env, cwd=root,
+                                        capture_output=True, text=True)
+                if reattach:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("withdrawn, or has been reused", result.stderr)
+                    self.assertEqual((root/"outputs").read_text(), "")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    pr = event["pull_request"]
+                    self.assertEqual((root/"outputs").read_text(),
+                                     f"subject={pr['base']['sha']}:{pr['head']['sha']}:{env['GITHUB_SHA']}:987:1\n")
 
     def test_subsequent_product_pr_and_rollback_require_their_own_live_authority(self):
         for head_ref in ("feature/second-pr", "ci/19705-restore-ordinary-qualification"):

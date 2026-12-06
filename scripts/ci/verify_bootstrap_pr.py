@@ -83,24 +83,32 @@ def verify(env, event, get):
     # disambiguates deliveries even if multiple events share the same timestamp.
     # A removed label can never authorize work again, even if a different actor
     # reattaches it. A fresh decision on the same preview uses another nonce.
-    events = []
-    page = 1
-    while True:
-        rows = get(f"issues/{n}/events?per_page=100&page={page}")
-        require(isinstance(rows, list), "Cannot verify opt-in history")
-        events.extend(row for row in rows if row.get("event") in {"labeled", "unlabeled"}
-                      and row.get("label", {}).get("name") == label["name"])
-        if len(rows) < 100:
-            break
-        page += 1
-    require(len(events) == 1 and events[0]["event"] == "labeled"
-            and type(events[0]["id"]) is int and events[0]["id"] > 0
-            and events[0]["actor"]["login"] == actor,
-            "Opt-in occurrence is missing, withdrawn, or has been reused")
+    def labeling_event_id():
+        events = []
+        page = 1
+        while True:
+            rows = get(f"issues/{n}/events?per_page=100&page={page}")
+            require(isinstance(rows, list), "Cannot verify opt-in history")
+            events.extend(row for row in rows if row.get("event") in {"labeled", "unlabeled"}
+                          and row.get("label", {}).get("name") == label["name"])
+            if len(rows) < 100:
+                break
+            page += 1
+        require(len(events) == 1 and events[0]["event"] == "labeled"
+                and type(events[0]["id"]) is int and events[0]["id"] > 0
+                and events[0]["actor"]["login"] == actor,
+                "Opt-in occurrence is missing, withdrawn, or has been reused")
+        return events[0]["id"]
+
+    occurrence = labeling_event_id()
     current(get(f"pulls/{n}"))
     final_base = get("branches/main")
     require(final_base["name"] == "main" and final_base["protected"] is True
             and final_base["commit"]["sha"] == b, "Protected main moved during verification")
+    # A PR snapshot cannot distinguish a still-attached label from the same
+    # label removed and reattached. Finish with a fresh history walk. Changes
+    # after that observation require another verification at the point of use.
+    require(labeling_event_id() == occurrence, "Opt-in occurrence changed during verification")
     return f"{b}:{h}:{p}:{env['GITHUB_RUN_ID']}:{env['GITHUB_RUN_ATTEMPT']}"
 
 
