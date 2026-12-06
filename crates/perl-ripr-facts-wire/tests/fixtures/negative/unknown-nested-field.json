@@ -3,7 +3,7 @@
   "packet_id": "packet:sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "packet_disposition": "complete",
   "integrity": {
-    "schema_digest": "sha256:05970304a2cafa021ab07c5ab659ec9f065def9a20aafd7f84e9123760d628a8",
+    "schema_digest": "sha256:9204f6723b0ebb9cfc40c3dbe1158dae5c224035c5cf5634333b44aa9b1028aa",
     "packet_digest": null,
     "semantic_fingerprint": null,
     "packet_digest_algorithm": "sha256",

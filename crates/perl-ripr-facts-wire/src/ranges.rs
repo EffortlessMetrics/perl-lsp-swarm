@@ -37,7 +37,9 @@ pub enum ColumnEncoding {
 )]
 #[serde(deny_unknown_fields)]
 pub struct ByteRange {
+    #[schemars(range(max = u64::MAX))]
     pub start_byte: u64,
+    #[schemars(range(max = u64::MAX))]
     pub end_byte: u64,
 }
 
@@ -47,7 +49,9 @@ pub struct ByteRange {
 )]
 #[serde(deny_unknown_fields)]
 pub struct DisplayPosition {
+    #[schemars(range(max = u64::MAX))]
     pub line: u64,
+    #[schemars(range(max = u64::MAX))]
     pub column: u64,
 }
 

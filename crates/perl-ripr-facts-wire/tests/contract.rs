@@ -573,6 +573,22 @@ fn logical_path_schema_matches_canonical_parser_on_edge_spellings() {
 }
 
 #[test]
+fn out_of_range_u64_coordinate_is_rejected_by_serde_and_generated_schema() {
+    let generated = must_with(try_generated_schema_json_pretty(), "schema generation succeeds");
+    let schema = must_with(serde_json::from_str::<Value>(&generated), "schema parses");
+    let validator = must_with(jsonschema::validator_for(&schema), "schema compiles");
+    let text = include_str!("fixtures/positive/complete-dynamic-boundary.json").replacen(
+        r#""start_byte": 23"#,
+        r#""start_byte": 18446744073709551616"#,
+        1,
+    );
+    let value: Value = must_with(serde_json::from_str(&text), "mutated fixture is JSON");
+
+    assert!(serde_json::from_value::<FactsPacketV2>(value.clone()).is_err());
+    assert!(!validator.is_valid(&value), "schema must reject coordinates outside u64");
+}
+
+#[test]
 fn negative_fixture_files_are_rejected_by_serde_and_generated_schema() {
     let generated = must_with(try_generated_schema_json_pretty(), "schema generation succeeds");
     let schema = must_with(serde_json::from_str::<Value>(&generated), "schema parses");
