@@ -351,6 +351,7 @@
       "description": "A typed reference to one fact instance for scoped limitations.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "properties": {
             "fact_class": {
               "const": "file",
@@ -367,6 +368,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "fact_class": {
               "const": "owner",
@@ -383,6 +385,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "fact_class": {
               "const": "change",
@@ -399,6 +402,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "fact_class": {
               "const": "test",
@@ -415,6 +419,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "fact_class": {
               "const": "subtest",
@@ -431,6 +436,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "fact_class": {
               "const": "oracle",
@@ -447,6 +453,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "fact_class": {
               "const": "relation",
@@ -463,6 +470,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "fact_class": {
               "const": "semantic_boundary",
@@ -479,6 +487,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "fact_class": {
               "const": "verify_candidate",
@@ -495,6 +504,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "fact_class": {
               "const": "limitation",
@@ -511,6 +521,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "fact_class": {
               "const": "provenance",
@@ -1729,6 +1740,7 @@
       "description": "Wire form of source freshness. `unknown` is explicit and never means current.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "known",
@@ -1745,6 +1757,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "unknown",

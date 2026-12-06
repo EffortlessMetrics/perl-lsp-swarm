@@ -464,6 +464,86 @@ fn unknown_fields_and_unknown_schema_version_are_rejected() {
 }
 
 #[test]
+fn tagged_wire_objects_reject_foreign_fields_in_serde_and_schema() {
+    let generated = must_with(try_generated_schema_json_pretty(), "schema generation succeeds");
+    let schema = must_with(serde_json::from_str::<Value>(&generated), "schema parses");
+    let schema_valid = |definition: &str, value: &Value| {
+        assert!(schema.pointer(&format!("/$defs/{definition}")).is_some());
+        let targeted = json!({
+            "$defs": schema.pointer("/$defs").cloned().unwrap_or_else(|| json!({})),
+            "$ref": format!("#/$defs/{definition}"),
+        });
+        let validator = must_with(jsonschema::validator_for(&targeted), "tagged schema compiles");
+        validator.is_valid(value)
+    };
+
+    let known_generation = json!({"kind": "known", "label": "fixture-v1"});
+    let known_generation_foreign =
+        json!({"kind": "known", "label": "fixture-v1", "future_field": true});
+    let unknown_generation = json!({"kind": "unknown"});
+    let unknown_generation_foreign = json!({"kind": "unknown", "future_field": true});
+    let unknown_generation_null_label = json!({"kind": "unknown", "label": null});
+    for value in [&known_generation, &unknown_generation] {
+        assert!(serde_json::from_value::<SourceGenerationWire>(value.clone()).is_ok());
+        assert!(schema_valid("SourceGenerationWire", value));
+    }
+    for value in
+        [&known_generation_foreign, &unknown_generation_foreign, &unknown_generation_null_label]
+    {
+        assert!(
+            serde_json::from_value::<SourceGenerationWire>(value.clone()).is_err(),
+            "foreign generation field must not be erased by serde: {value}"
+        );
+        assert!(
+            !schema_valid("SourceGenerationWire", value),
+            "foreign generation field must fail schema: {value}"
+        );
+    }
+
+    let file_ref = json!({
+        "fact_class": "file",
+        "fact_id": format!("file:sha256:{HEX0}"),
+    });
+    let file_ref_foreign = json!({
+        "fact_class": "file",
+        "fact_id": format!("file:sha256:{HEX0}"),
+        "future_field": true,
+    });
+    assert!(serde_json::from_value::<FactInstanceRef>(file_ref.clone()).is_ok());
+    assert!(schema_valid("FactInstanceRef", &file_ref));
+    assert!(
+        serde_json::from_value::<FactInstanceRef>(file_ref_foreign.clone()).is_err(),
+        "foreign fact-reference field must not be erased by serde"
+    );
+    assert!(!schema_valid("FactInstanceRef", &file_ref_foreign));
+
+    let commit_revision = json!({"kind": "commit", "reference": HEXA});
+    let commit_revision_foreign =
+        json!({"kind": "commit", "reference": HEXA, "future_field": true});
+    let unresolved_revision = json!({"kind": "unresolved"});
+    let unresolved_revision_foreign = json!({"kind": "unresolved", "future_field": true});
+    let unresolved_revision_null_reference = json!({"kind": "unresolved", "reference": null});
+    for value in [&commit_revision, &unresolved_revision] {
+        assert!(serde_json::from_value::<RevisionReference>(value.clone()).is_ok());
+        assert!(schema_valid("RevisionReference", value));
+    }
+    for value in [
+        &commit_revision_foreign,
+        &unresolved_revision_foreign,
+        &unresolved_revision_null_reference,
+    ] {
+        assert!(
+            serde_json::from_value::<RevisionReference>(value.clone()).is_err(),
+            "foreign revision field must not be erased by serde: {value}"
+        );
+        assert!(
+            !schema_valid("RevisionReference", value),
+            "foreign revision field must fail schema: {value}"
+        );
+    }
+}
+
+#[test]
 fn positive_fixture_files_round_trip_and_satisfy_generated_schema() {
     let canonical = must_with(
         serde_json::to_string_pretty(&fixture_packet()),

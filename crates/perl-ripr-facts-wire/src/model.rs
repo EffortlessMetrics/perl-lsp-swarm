@@ -1,8 +1,13 @@
 use perl_source_identity::{
     ContentDigest, LogicalSourceId, ProjectId, RootRelativeLogicalPath, WorkspaceRootId,
 };
+use std::collections::BTreeMap;
+
 use schemars::{JsonSchema, Schema};
-use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error as _, IgnoredAny, Visitor},
+};
 
 use crate::ids::{
     BoundaryFactId, ChangeFactId, FileFactId, LimitationFactId, LogicalOwnerId, OracleFactId,
@@ -345,12 +350,63 @@ pub enum RevisionReference {
     Unresolved,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "kind", content = "reference", rename_all = "snake_case", deny_unknown_fields)]
-enum RevisionReferenceSerde {
-    Commit(String),
-    SymbolicRef(String),
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RevisionReferenceKind {
+    Commit,
+    SymbolicRef,
     Unresolved,
+}
+
+#[derive(Deserialize)]
+struct RevisionReferenceSerde {
+    kind: RevisionReferenceKind,
+    #[serde(default)]
+    reference: OptionalWireString,
+    #[serde(flatten)]
+    extra: BTreeMap<String, IgnoredAny>,
+}
+
+#[derive(Debug, Default)]
+enum OptionalWireString {
+    #[default]
+    Missing,
+    Null,
+    Value(String),
+}
+
+impl OptionalWireString {
+    fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+}
+
+struct OptionalWireStringVisitor;
+
+impl<'de> Visitor<'de> for OptionalWireStringVisitor {
+    type Value = OptionalWireString;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a string field")
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(OptionalWireString::Null)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(OptionalWireString::Null)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        String::deserialize(deserializer).map(OptionalWireString::Value)
+    }
+}
+
+impl<'de> Deserialize<'de> for OptionalWireString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_option(OptionalWireStringVisitor)
+    }
 }
 
 fn valid_commit_reference(value: &str) -> bool {
@@ -360,20 +416,54 @@ fn valid_commit_reference(value: &str) -> bool {
 
 impl<'de> Deserialize<'de> for RevisionReference {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match RevisionReferenceSerde::deserialize(deserializer)? {
-            RevisionReferenceSerde::Commit(reference) if valid_commit_reference(&reference) => {
-                Ok(Self::Commit(reference))
+        let reference = RevisionReferenceSerde::deserialize(deserializer)?;
+        if let Some(field) = reference.extra.into_keys().next() {
+            return Err(D::Error::custom(format!("unknown field `{field}` in revision reference")));
+        }
+        match reference.kind {
+            RevisionReferenceKind::Commit => {
+                let value = match reference.reference {
+                    OptionalWireString::Value(value) => value,
+                    OptionalWireString::Missing => {
+                        return Err(D::Error::missing_field("reference"));
+                    }
+                    OptionalWireString::Null => {
+                        return Err(D::Error::custom("revision reference must be a string"));
+                    }
+                };
+                if valid_commit_reference(&value) {
+                    Ok(Self::Commit(value))
+                } else {
+                    Err(D::Error::custom(
+                        "commit revision reference must be exactly 40 or 64 lowercase hex digits",
+                    ))
+                }
             }
-            RevisionReferenceSerde::Commit(_) => Err(D::Error::custom(
-                "commit revision reference must be exactly 40 or 64 lowercase hex digits",
-            )),
-            RevisionReferenceSerde::SymbolicRef(reference) if !reference.is_empty() => {
-                Ok(Self::SymbolicRef(reference))
+            RevisionReferenceKind::SymbolicRef => {
+                let value = match reference.reference {
+                    OptionalWireString::Value(value) => value,
+                    OptionalWireString::Missing => {
+                        return Err(D::Error::missing_field("reference"));
+                    }
+                    OptionalWireString::Null => {
+                        return Err(D::Error::custom("revision reference must be a string"));
+                    }
+                };
+                if value.is_empty() {
+                    Err(D::Error::custom("symbolic revision reference must not be empty"))
+                } else {
+                    Ok(Self::SymbolicRef(value))
+                }
             }
-            RevisionReferenceSerde::SymbolicRef(_) => {
-                Err(D::Error::custom("symbolic revision reference must not be empty"))
+            RevisionReferenceKind::Unresolved => {
+                if !reference.reference.is_missing() {
+                    Err(D::Error::custom(
+                        "expected unit variant RevisionReferenceSerde::Unresolved",
+                    ))
+                } else {
+                    Ok(Self::Unresolved)
+                }
             }
-            RevisionReferenceSerde::Unresolved => Ok(Self::Unresolved),
         }
     }
 }
@@ -477,13 +567,57 @@ pub struct SourceReference {
 }
 
 /// Wire form of source freshness. `unknown` is explicit and never means current.
-#[derive(
-    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SourceGenerationWire {
     Known { label: String },
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SourceGenerationKind {
+    Known,
+    Unknown,
+}
+
+#[derive(Deserialize)]
+struct SourceGenerationWireSerde {
+    kind: SourceGenerationKind,
+    #[serde(default)]
+    label: OptionalWireString,
+    #[serde(flatten)]
+    extra: BTreeMap<String, IgnoredAny>,
+}
+
+impl<'de> Deserialize<'de> for SourceGenerationWire {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = SourceGenerationWireSerde::deserialize(deserializer)?;
+        if let Some(field) = wire.extra.into_keys().next() {
+            return Err(D::Error::custom(format!("unknown field `{field}` in source generation")));
+        }
+        match wire.kind {
+            SourceGenerationKind::Known => {
+                let label = match wire.label {
+                    OptionalWireString::Value(value) => value,
+                    OptionalWireString::Missing => {
+                        return Err(D::Error::missing_field("label"));
+                    }
+                    OptionalWireString::Null => {
+                        return Err(D::Error::custom("source generation label must be a string"));
+                    }
+                };
+                Ok(Self::Known { label })
+            }
+            SourceGenerationKind::Unknown => {
+                if !wire.label.is_missing() {
+                    Err(D::Error::custom("unknown field `label` in unknown source generation"))
+                } else {
+                    Ok(Self::Unknown)
+                }
+            }
+        }
+    }
 }
 
 /// Stable source-anchor instance for a fact. The anchor is distinct from both
@@ -685,8 +819,8 @@ pub struct VerifyCandidateFact {
 }
 
 /// A typed reference to one fact instance for scoped limitations.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "fact_class", content = "fact_id", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(tag = "fact_class", content = "fact_id", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FactInstanceRef {
     File(FileFactId),
     Owner(OwnerFactId),
@@ -699,6 +833,49 @@ pub enum FactInstanceRef {
     VerifyCandidate(VerifyCandidateFactId),
     Limitation(LimitationFactId),
     Provenance(ProvenanceFactId),
+}
+
+#[derive(Deserialize)]
+struct FactInstanceRefSerde {
+    fact_class: FactClass,
+    fact_id: String,
+    #[serde(flatten)]
+    extra: BTreeMap<String, IgnoredAny>,
+}
+
+impl<'de> Deserialize<'de> for FactInstanceRef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let reference = FactInstanceRefSerde::deserialize(deserializer)?;
+        if let Some(field) = reference.extra.into_keys().next() {
+            return Err(D::Error::custom(format!(
+                "unknown field `{field}` in fact instance reference"
+            )));
+        }
+        let fact_id = reference.fact_id;
+        match reference.fact_class {
+            FactClass::File => FileFactId::parse(fact_id).map(Self::File),
+            FactClass::Owner => OwnerFactId::parse(fact_id).map(Self::Owner),
+            FactClass::Change => ChangeFactId::parse(fact_id).map(Self::Change),
+            FactClass::Test => TestFactId::parse(fact_id).map(Self::Test),
+            FactClass::Subtest => SubtestFactId::parse(fact_id).map(Self::Subtest),
+            FactClass::Oracle => OracleFactId::parse(fact_id).map(Self::Oracle),
+            FactClass::Relation => RelationFactId::parse(fact_id).map(Self::Relation),
+            FactClass::SemanticBoundary => {
+                BoundaryFactId::parse(fact_id).map(Self::SemanticBoundary)
+            }
+            FactClass::VerifyCandidate => {
+                VerifyCandidateFactId::parse(fact_id).map(Self::VerifyCandidate)
+            }
+            FactClass::Limitation => LimitationFactId::parse(fact_id).map(Self::Limitation),
+            FactClass::Provenance => ProvenanceFactId::parse(fact_id).map(Self::Provenance),
+        }
+        .ok_or_else(|| {
+            D::Error::custom(format!(
+                "invalid fact_id for {:?} fact instance reference",
+                reference.fact_class
+            ))
+        })
+    }
 }
 
 /// Scope of an operational limitation.
