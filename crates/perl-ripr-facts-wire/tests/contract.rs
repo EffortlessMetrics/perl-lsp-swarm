@@ -541,6 +541,29 @@ fn tagged_wire_objects_reject_foreign_fields_in_serde_and_schema() {
             "foreign revision field must fail schema: {value}"
         );
     }
+
+    let object_generation = json!({"kind": {"unknown": null}});
+    let object_fact_ref = json!({
+        "fact_class": {"file": null},
+        "fact_id": format!("file:sha256:{HEX0}"),
+    });
+    let object_revision = json!({"kind": {"commit": null}, "reference": HEXA});
+    assert!(serde_json::from_value::<SourceGenerationWire>(object_generation.clone()).is_err());
+    assert!(serde_json::from_value::<FactInstanceRef>(object_fact_ref.clone()).is_err());
+    assert!(serde_json::from_value::<RevisionReference>(object_revision.clone()).is_err());
+    assert!(!schema_valid("SourceGenerationWire", &object_generation));
+    assert!(!schema_valid("FactInstanceRef", &object_fact_ref));
+    assert!(!schema_valid("RevisionReference", &object_revision));
+
+    let object_disposition = json!({"complete": null});
+    let object_fact_class = json!({"file": null});
+    let object_line_base = json!({"zero": null});
+    assert!(serde_json::from_value::<PacketDisposition>(object_disposition.clone()).is_err());
+    assert!(serde_json::from_value::<FactClass>(object_fact_class.clone()).is_err());
+    assert!(serde_json::from_value::<LineBase>(object_line_base.clone()).is_err());
+    assert!(!schema_valid("PacketDisposition", &object_disposition));
+    assert!(!schema_valid("FactClass", &object_fact_class));
+    assert!(!schema_valid("LineBase", &object_line_base));
 }
 
 #[test]

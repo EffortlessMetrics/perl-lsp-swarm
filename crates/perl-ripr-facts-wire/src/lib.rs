@@ -9,6 +9,32 @@
 
 #![forbid(unsafe_code)]
 
+macro_rules! strict_unit_enum {
+    ($(#[$meta:meta])* $vis:vis $name:ident, $($variant:ident => $wire:literal),+ $(,)?) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, schemars::JsonSchema)]
+        $vis enum $name { $(#[serde(rename = $wire)] $variant),+ }
+
+        impl $name {
+            fn from_wire_str(value: &str) -> Option<Self> {
+                match value {
+                    $($wire => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
+                Self::from_wire_str(&raw).ok_or_else(|| {
+                    <D::Error as serde::de::Error>::unknown_variant(&raw, &[$($wire),+])
+                })
+            }
+        }
+    };
+}
+
 mod ids;
 mod model;
 mod ranges;

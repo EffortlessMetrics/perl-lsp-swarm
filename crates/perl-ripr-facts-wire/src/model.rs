@@ -42,142 +42,188 @@ canonical_identity_schema!(WorkspaceRootIdSchema, "CanonicalWorkspaceRootId", "r
 canonical_identity_schema!(LogicalSourceIdSchema, "CanonicalLogicalSourceId", "src:sha256:");
 canonical_identity_schema!(ContentDigestSchema, "CanonicalContentDigest", "sha256:");
 
-macro_rules! closed_enum {
-    ($name:ident, $($(#[$meta:meta])* $variant:ident),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
-        #[serde(rename_all = "snake_case")]
-        pub enum $name { $($(#[$meta])* $variant),+ }
-    };
-}
-
-closed_enum!(
-    WireSchemaVersion,
-    #[serde(rename = "ripr-perl-facts-v2")]
-    V2
+strict_unit_enum!(pub WireSchemaVersion, V2 => "ripr-perl-facts-v2");
+strict_unit_enum!(pub PacketDisposition, Complete => "complete", Partial => "partial", Unavailable => "unavailable");
+strict_unit_enum!(pub DigestAlgorithm, Sha256 => "sha256");
+strict_unit_enum!(
+    pub PacketDigestCoverage,
+    CanonicalPacketExcludingNonAuthoritativeDiagnostics => "canonical_packet_excluding_non_authoritative_diagnostics"
 );
-closed_enum!(PacketDisposition, Complete, Partial, Unavailable);
-closed_enum!(DigestAlgorithm, Sha256);
-closed_enum!(PacketDigestCoverage, CanonicalPacketExcludingNonAuthoritativeDiagnostics);
-closed_enum!(
-    FactClass,
-    File,
-    Owner,
-    Change,
-    Test,
-    Subtest,
-    Oracle,
-    Relation,
-    SemanticBoundary,
-    VerifyCandidate,
-    Limitation,
-    Provenance
+strict_unit_enum!(
+    pub FactClass,
+    File => "file",
+    Owner => "owner",
+    Change => "change",
+    Test => "test",
+    Subtest => "subtest",
+    Oracle => "oracle",
+    Relation => "relation",
+    SemanticBoundary => "semantic_boundary",
+    VerifyCandidate => "verify_candidate",
+    Limitation => "limitation",
+    Provenance => "provenance"
 );
-closed_enum!(CoverageStatus, Complete, Partial, Unavailable, NotRequested);
-closed_enum!(FileRole, Source, Test, Helper, Generated, Config, Unknown);
-closed_enum!(ProducerCapability, Syntax, Workspace, TestFacts);
-closed_enum!(OwnerKind, Package, Sub, Method, Script, ModuleInitializer, TestSub, Unknown);
-closed_enum!(Confidence, Medium, High);
-closed_enum!(
-    BehaviorHint,
-    PredicateBoundary,
-    ReturnValue,
-    ExceptionPath,
-    HashOrObjectField,
-    OutputObserver,
-    WarnObserver,
-    LogObserver,
-    CallEffect,
-    Unknown
+strict_unit_enum!(
+    pub CoverageStatus,
+    Complete => "complete",
+    Partial => "partial",
+    Unavailable => "unavailable",
+    NotRequested => "not_requested"
 );
-closed_enum!(
-    TestFramework,
-    #[serde(rename = "Test::More")]
-    TestMore,
-    #[serde(rename = "Test2::V0")]
-    Test2V0,
-    #[serde(rename = "Test2::V1")]
-    Test2V1,
-    #[serde(rename = "Test2::Suite")]
-    Test2Suite,
-    #[serde(rename = "Test::Exception")]
-    TestException,
-    #[serde(rename = "Test::Fatal")]
-    TestFatal,
-    Unknown
+strict_unit_enum!(
+    pub FileRole,
+    Source => "source",
+    Test => "test",
+    Helper => "helper",
+    Generated => "generated",
+    Config => "config",
+    Unknown => "unknown"
 );
-closed_enum!(RunnerKind, Prove, Yath, Carton, Dzil, Unknown);
-closed_enum!(
-    OracleKind,
-    ExactReturnAssertion,
-    PredicateBoundaryAssertion,
-    ExceptionObserver,
-    HashOrObjectFieldAssertion,
-    OutputObserver,
-    WarnObserver,
-    LogObserver,
-    SmokeOk,
-    MentionOnly,
-    DiesOnly,
-    UnknownHelper,
-    DynamicFrameworkIndirection,
-    Unknown
+strict_unit_enum!(pub ProducerCapability, Syntax => "syntax", Workspace => "workspace", TestFacts => "test_facts");
+strict_unit_enum!(
+    pub OwnerKind,
+    Package => "package",
+    Sub => "sub",
+    Method => "method",
+    Script => "script",
+    ModuleInitializer => "module_initializer",
+    TestSub => "test_sub",
+    Unknown => "unknown"
 );
-closed_enum!(OracleStrength, StrongExact, WeakSmoke, WeakBroad, MentionOnly, Unknown);
-closed_enum!(
-    OracleRelevance,
-    ExactSink,
-    CandidateSink,
-    BoundedRegion,
-    ScopeObserver,
-    Unlinked,
-    Dynamic
+strict_unit_enum!(pub Confidence, Medium => "medium", High => "high");
+strict_unit_enum!(
+    pub BehaviorHint,
+    PredicateBoundary => "predicate_boundary",
+    ReturnValue => "return_value",
+    ExceptionPath => "exception_path",
+    HashOrObjectField => "hash_or_object_field",
+    OutputObserver => "output_observer",
+    WarnObserver => "warn_observer",
+    LogObserver => "log_observer",
+    CallEffect => "call_effect",
+    Unknown => "unknown"
 );
-closed_enum!(ObserverDomainKind, ExactSink, CandidateSinks, BoundedRegion, ScopeObserver, Dynamic);
-closed_enum!(
-    RelationKind,
-    DirectOwnerCall,
-    PackageReference,
-    MethodReceiver,
-    TestNameMatch,
-    FileProximity,
-    HelperCall,
-    FixtureSetup,
-    Unknown
+strict_unit_enum!(
+    pub TestFramework,
+    TestMore => "Test::More",
+    Test2V0 => "Test2::V0",
+    Test2V1 => "Test2::V1",
+    Test2Suite => "Test2::Suite",
+    TestException => "Test::Exception",
+    TestFatal => "Test::Fatal",
+    Unknown => "unknown"
 );
-closed_enum!(ReachabilityHint, Reachable, WeaklyReachable, StaticUnknown);
-closed_enum!(
-    SemanticBoundaryKind,
-    DynamicDispatch,
-    ModuleResolutionUnknown,
-    GeneratedSymbol,
-    RoleComposition,
-    MonkeypatchOrSymbolPatch,
-    EvalOrStringCode,
-    SymbolTableMutation,
-    FrameworkIndirection,
-    UnknownHelper,
-    UnsupportedSyntax,
-    MissingTestRunner,
-    MissingDiffOwner,
-    PacketIncomplete,
-    Unknown
+strict_unit_enum!(
+    pub RunnerKind,
+    Prove => "prove",
+    Yath => "yath",
+    Carton => "carton",
+    Dzil => "dzil",
+    Unknown => "unknown"
 );
-closed_enum!(VerifyScope, Test, File, Suite, Unknown);
-closed_enum!(
-    ProvenanceSource,
-    Syntax,
-    Semantic,
-    Workspace,
-    ModuleResolution,
-    TestDiscovery,
-    OracleExtraction,
-    RunnerDetection,
-    Diff,
-    OperatorConfig,
-    Unknown
+strict_unit_enum!(
+    pub OracleKind,
+    ExactReturnAssertion => "exact_return_assertion",
+    PredicateBoundaryAssertion => "predicate_boundary_assertion",
+    ExceptionObserver => "exception_observer",
+    HashOrObjectFieldAssertion => "hash_or_object_field_assertion",
+    OutputObserver => "output_observer",
+    WarnObserver => "warn_observer",
+    LogObserver => "log_observer",
+    SmokeOk => "smoke_ok",
+    MentionOnly => "mention_only",
+    DiesOnly => "dies_only",
+    UnknownHelper => "unknown_helper",
+    DynamicFrameworkIndirection => "dynamic_framework_indirection",
+    Unknown => "unknown"
 );
-closed_enum!(RevisionProvenance, VerifiedRepository, CallerAsserted, Unverified, NotApplicable);
-closed_enum!(LimitationScopeLevel, Packet, FactClass, FactInstance, LogicalSource);
+strict_unit_enum!(
+    pub OracleStrength,
+    StrongExact => "strong_exact",
+    WeakSmoke => "weak_smoke",
+    WeakBroad => "weak_broad",
+    MentionOnly => "mention_only",
+    Unknown => "unknown"
+);
+strict_unit_enum!(
+    pub OracleRelevance,
+    ExactSink => "exact_sink",
+    CandidateSink => "candidate_sink",
+    BoundedRegion => "bounded_region",
+    ScopeObserver => "scope_observer",
+    Unlinked => "unlinked",
+    Dynamic => "dynamic"
+);
+strict_unit_enum!(
+    pub ObserverDomainKind,
+    ExactSink => "exact_sink",
+    CandidateSinks => "candidate_sinks",
+    BoundedRegion => "bounded_region",
+    ScopeObserver => "scope_observer",
+    Dynamic => "dynamic"
+);
+strict_unit_enum!(
+    pub RelationKind,
+    DirectOwnerCall => "direct_owner_call",
+    PackageReference => "package_reference",
+    MethodReceiver => "method_receiver",
+    TestNameMatch => "test_name_match",
+    FileProximity => "file_proximity",
+    HelperCall => "helper_call",
+    FixtureSetup => "fixture_setup",
+    Unknown => "unknown"
+);
+strict_unit_enum!(
+    pub ReachabilityHint,
+    Reachable => "reachable",
+    WeaklyReachable => "weakly_reachable",
+    StaticUnknown => "static_unknown"
+);
+strict_unit_enum!(
+    pub SemanticBoundaryKind,
+    DynamicDispatch => "dynamic_dispatch",
+    ModuleResolutionUnknown => "module_resolution_unknown",
+    GeneratedSymbol => "generated_symbol",
+    RoleComposition => "role_composition",
+    MonkeypatchOrSymbolPatch => "monkeypatch_or_symbol_patch",
+    EvalOrStringCode => "eval_or_string_code",
+    SymbolTableMutation => "symbol_table_mutation",
+    FrameworkIndirection => "framework_indirection",
+    UnknownHelper => "unknown_helper",
+    UnsupportedSyntax => "unsupported_syntax",
+    MissingTestRunner => "missing_test_runner",
+    MissingDiffOwner => "missing_diff_owner",
+    PacketIncomplete => "packet_incomplete",
+    Unknown => "unknown"
+);
+strict_unit_enum!(pub VerifyScope, Test => "test", File => "file", Suite => "suite", Unknown => "unknown");
+strict_unit_enum!(
+    pub ProvenanceSource,
+    Syntax => "syntax",
+    Semantic => "semantic",
+    Workspace => "workspace",
+    ModuleResolution => "module_resolution",
+    TestDiscovery => "test_discovery",
+    OracleExtraction => "oracle_extraction",
+    RunnerDetection => "runner_detection",
+    Diff => "diff",
+    OperatorConfig => "operator_config",
+    Unknown => "unknown"
+);
+strict_unit_enum!(
+    pub RevisionProvenance,
+    VerifiedRepository => "verified_repository",
+    CallerAsserted => "caller_asserted",
+    Unverified => "unverified",
+    NotApplicable => "not_applicable"
+);
+strict_unit_enum!(
+    pub LimitationScopeLevel,
+    Packet => "packet",
+    FactClass => "fact_class",
+    FactInstance => "fact_instance",
+    LogicalSource => "logical_source"
+);
 
 /// Validated root-relative logical path. Validation delegates to
 /// `perl-source-identity`; the wire representation remains one string.
@@ -350,13 +396,12 @@ pub enum RevisionReference {
     Unresolved,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum RevisionReferenceKind {
-    Commit,
-    SymbolicRef,
-    Unresolved,
-}
+strict_unit_enum!(
+    RevisionReferenceKind,
+    Commit => "commit",
+    SymbolicRef => "symbolic_ref",
+    Unresolved => "unresolved"
+);
 
 #[derive(Deserialize)]
 struct RevisionReferenceSerde {
@@ -574,12 +619,7 @@ pub enum SourceGenerationWire {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SourceGenerationKind {
-    Known,
-    Unknown,
-}
+strict_unit_enum!(SourceGenerationKind, Known => "known", Unknown => "unknown");
 
 #[derive(Deserialize)]
 struct SourceGenerationWireSerde {

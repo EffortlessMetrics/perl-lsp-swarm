@@ -1,35 +1,26 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Zero- or one-based line numbering for a display projection.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum LineBase {
-    Zero,
-    One,
-}
+strict_unit_enum!(
+    #[doc = "Zero- or one-based line numbering for a display projection."]
+    pub LineBase,
+    Zero => "zero",
+    One => "one"
+);
 
-/// Zero- or one-based column numbering for a display projection.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ColumnBase {
-    Zero,
-    One,
-}
+strict_unit_enum!(
+    #[doc = "Zero- or one-based column numbering for a display projection."]
+    pub ColumnBase,
+    Zero => "zero",
+    One => "one"
+);
 
-/// Encoding unit used by display columns.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ColumnEncoding {
-    Utf8Bytes,
-    Utf16CodeUnits,
-}
+strict_unit_enum!(
+    #[doc = "Encoding unit used by display columns."]
+    pub ColumnEncoding,
+    Utf8Bytes => "utf8_bytes",
+    Utf16CodeUnits => "utf16_code_units"
+);
 
 /// Authoritative byte-offset range. End is exclusive.
 #[derive(
