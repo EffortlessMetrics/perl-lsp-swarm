@@ -6,13 +6,16 @@ name: Post-Merge Corpus Ratchet
 
 on:
   pull_request:
-    branches: [main, master]
+    branches: [master]
     types: [opened, synchronize, reopened]
     paths:
       - '.ci/cpan-top-1000-distributions.txt'
       - '.ci/cpan-top-50-distributions.txt'
       - 'xtask/src/main.rs'
       - 'xtask/src/tasks/mod.rs'
+      - '.github/workflows/post-merge-corpus-ratchet.yml'
+      - '.github/workflows/post-merge-corpus-bounded.yml'
+      - 'scripts/ci/test_native_bounded_corpus.py'
   schedule:
     - cron: '0 8 * * *'
   workflow_dispatch:

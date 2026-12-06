@@ -225,11 +225,11 @@ class AggregateTest(unittest.TestCase):
         self.assertEqual(needs.group(1).strip(), "- validate-hosted")
         self.assertIn("HOSTED_RESULT: ${{ needs.validate-hosted.result }}", result)
         self.assertNotIn("continue-on-error:", result)
-        self.assertEqual(re.findall(r"(?m)^\s+if:.*$", result), ["    if: always()"])
+        self.assertEqual(re.findall(r"(?m)^ +if:.*$", result), ["    if: always()", "        if: github.event_name == 'merge_group'"])
         bodies = step_bodies(result)
         self.assertEqual(
             list(bodies),
-            ["Prove policy-validators fallback contract", "Evaluate routed result"],
+            ["Prove policy-validators fallback contract", "Evaluate routed result", "Bind successful native policy aggregate"],
         )
         self.assertEqual(
             bodies["Prove policy-validators fallback contract"],
@@ -242,6 +242,19 @@ class AggregateTest(unittest.TestCase):
             verdict.splitlines()[-1],
             f'python3 {AGGREGATE_SCRIPT} "unobserved" "$HOSTED_RESULT"',
         )
+        receipt = bodies["Bind successful native policy aggregate"]
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            subject = "a" * 40 + ":" + "b" * 40 + ":100:1"
+            for result, actual, valid in [("success", subject, True), ("success", "", False),
+                                          ("success", subject[:-1] + "2", False), ("skipped", subject, False)]:
+                output.write_text("")
+                env = dict(os.environ, SUBJECT=subject, HOSTED_RESULT=result, HOSTED_SUBJECT=actual,
+                           GITHUB_OUTPUT=str(output))
+                completed = subprocess.run(["bash", "-c", receipt], env=env, capture_output=True)
+                with self.subTest(result=result, actual=actual):
+                    self.assertEqual(completed.returncode == 0, valid)
+                    self.assertEqual(output.read_text(), f"subject={subject}\n" if valid else "")
         for forbidden in ("gh api", "sleep ", "POLL_", "GH_TOKEN", "|| true", "exit 0"):
             self.assertNotIn(forbidden, result, f"required result contains {forbidden!r}")
 
@@ -253,7 +266,7 @@ class AggregateTest(unittest.TestCase):
 
     def test_diagnostics_are_independent_and_bounded(self):
         diagnostics = job_block(read_workflow(), DIAGNOSTIC_JOB)
-        self.assertEqual(re.findall(r"(?m)^\s+if:.*$", diagnostics), ["    if: always()"])
+        self.assertEqual(re.findall(r"(?m)^ +if:.*$", diagnostics), ["    if: always() && github.event_name != 'merge_group'"])
         self.assertNotIn("continue-on-error:", diagnostics)
         needs = re.search(r"(?m)^    needs:\n((?:      .*\n)+)", diagnostics)
         self.assertIsNotNone(needs)

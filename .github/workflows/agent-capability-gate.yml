@@ -26,6 +26,7 @@ name: Agent Capability Gate
 
 on:
   pull_request:
+    branches-ignore: [main]
     paths:
       - '.claude/agents/**'
       - 'xtask/src/tasks/agent_capability_policy.rs'
@@ -50,7 +51,6 @@ jobs:
     name: Route agent capability gate
     if: >-
       github.event_name == 'pull_request' ||
-      github.event_name == 'merge_group' ||
       github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -194,6 +194,7 @@ jobs:
     name: Agent Capability Gate on workflow-nano
     needs: route-agent-capability-gate
     if: >-
+      github.event_name != 'merge_group' &&
       needs.route-agent-capability-gate.result == 'success' &&
       needs.route-agent-capability-gate.outputs.target == 'self_hosted'
     runs-on:
@@ -216,8 +217,9 @@ jobs:
     name: Agent Capability Gate on GitHub-hosted fallback
     needs: route-agent-capability-gate
     if: >-
-      needs.route-agent-capability-gate.result == 'success' &&
-      needs.route-agent-capability-gate.outputs.target == 'github'
+      !cancelled() &&
+      ((github.event_name == 'merge_group' && needs.route-agent-capability-gate.result == 'skipped') ||
+       (needs.route-agent-capability-gate.result == 'success' && needs.route-agent-capability-gate.outputs.target == 'github'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

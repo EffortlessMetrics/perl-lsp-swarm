@@ -1,7 +1,15 @@
 name: Zed Integration Candidate
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Completed native contract on this group and attempt
+        value: >-
+          ${{ jobs.candidate.outputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
   pull_request:
+    branches-ignore: [main]
     paths:
       - '.ci/fixtures/zed-perl-upstream/**'
       - '.ci/schemas/zed-*.json'
@@ -35,6 +43,8 @@ jobs:
     name: Format stacked Zed programme contracts
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      group_subject: ${{ steps.portfolio_receipt.outputs.subject }}
     steps:
       - name: Checkout head branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,3 +122,14 @@ jobs:
             scripts/zed_exact_source_launch.py \
             scripts/zed_exact_source_finalize.py \
             scripts/zed_host/*.py
+
+      - name: Record completed native PR contract
+        id: portfolio_receipt
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"

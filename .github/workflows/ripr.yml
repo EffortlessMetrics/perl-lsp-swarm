@@ -3,14 +3,8 @@
 # Badges are repo-scoped public state. This workflow produces diff-scoped PR
 # evidence under target/ripr/ and mutation-routing receipts under target/xtask/.
 #
-# Runner routing (em-ci capability contract, #15889): the workflow targets the
-# `rust-standard` capability pool for non-fork, non-bot PRs and falls back to
-# GitHub-hosted when no current capacity satisfies that pool. Large diffs
-# (27-PR merge trains, 487-file syncs) have historically OOM'd on the
-# GitHub-hosted ubuntu-24.04 runner (~7 GB; evidence: runs 27069450554,
-# 27053186621 (x2), killed at 2 m 21 s with exit 143 (SIGTERM / OOM eviction)),
-# so the honest capacity surfacing matters: "no rust-standard capacity online"
-# is reported as a capacity fact, never as a physical host's power state.
+# Native groups run the complete product analysis on GitHub-hosted runners.
+# Manual runs retain the capability router. The daily cache seed is independent.
 #
 # The required-check name "ripr+ New Gap Gate" is owned by the result
 # aggregator job at the bottom of this file, matching the branch-protection
@@ -25,12 +19,14 @@
 name: ripr
 
 on:
-  pull_request:
-    branches: [master, main]
-    types: [opened, synchronize, reopened, ready_for_review]
-  merge_group:
   push:
-    branches: [master, main]
+    branches: [main, master]
+  pull_request:
+    branches: [main]
+    types: [labeled]
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
   # #12563: seed the ripr rust caches from a main-ref run so hosted PR runs
   # restore warm artifacts instead of cold-building into the runner-eviction
   # window. Pull_request runs stay restore-only (docs/ci/cache-policy.md):
@@ -55,15 +51,15 @@ on:
         type: string
 
 concurrency:
-  group: ripr-${{ github.event.pull_request.number || github.ref }}
-  # RIPR is evidence production, not a disposable fast-feedback check. A
-  # newer PR head must queue behind an active analysis instead of terminating
-  # it and turning an infrastructure cancellation into a false red required
-  # check. The latest completed head remains authoritative for its own SHA.
+  # A manual run on a queue ref must not displace a pending native proof.
+  group: ripr-${{ github.event_name == 'merge_group' && format('native-{0}', github.sha) || github.event_name == 'push' && format('push-{0}', github.run_id) || github.ref }}
   cancel-in-progress: false
 
 permissions:
   contents: read
+
+env:
+  ADMISSION_BASE: ${{ github.event.pull_request.base.sha }}
 
 jobs:
   # -------------------------------------------------------------------------
@@ -74,9 +70,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     if: >-
-      (github.event.pull_request.draft != true || github.event_name != 'pull_request') &&
+      (github.event_name != 'pull_request' || (github.event.action == 'labeled' && github.run_attempt == 1 &&
+      github.repository_id == '1244101844' && github.event.pull_request.base.repo.id == 1244101844 &&
+      github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.draft == false &&
+      github.event.pull_request.base.ref == 'main' && github.sha == github.event.pull_request.merge_commit_sha &&
+      (github.event.pull_request.base.sha != 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' ||
+        (github.event.number == 19705 && github.head_ref == 'ci/19326-native-qualification-source')) &&
+      startsWith(github.event.label.name, format('boot-{0}-', github.sha)))) &&
+      ((github.event.pull_request.draft != true || github.event_name != 'pull_request') &&
       github.event_name != 'schedule' &&
-      (github.event_name != 'workflow_dispatch' || inputs.seed_cache != true)
+      (github.event_name != 'workflow_dispatch' || inputs.seed_cache != true))
     permissions:
       contents: read
       # #16141: read this pull request's live head, so a run carrying an
@@ -87,10 +90,30 @@ jobs:
       # snapshot superseded, and `Decide target runner` does not run when it
       # did. Exactly one of the two speaks, and an unset output is empty, so
       # `||` selects the one that did.
-      target: ${{ steps.freshness.outputs.target || steps.route.outputs.target }}
-      reason: ${{ steps.freshness.outputs.reason || steps.route.outputs.reason }}
-      fallback_allowed: ${{ steps.freshness.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
+      target: ${{ steps.install_route.outputs.target || steps.freshness.outputs.target || steps.native_group.outputs.target || steps.landed_push.outputs.target || steps.route.outputs.target }}
+      reason: ${{ steps.install_route.outputs.reason || steps.freshness.outputs.reason || steps.native_group.outputs.reason || steps.landed_push.outputs.reason || steps.route.outputs.reason }}
+      fallback_allowed: ${{ steps.install_route.outputs.fallback_allowed || steps.freshness.outputs.fallback_allowed || steps.native_group.outputs.fallback_allowed || steps.landed_push.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
     steps:
+      - name: Verify fresh maintainer opt-in for this preview
+        id: bootstrap
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Derive the policy ref from protected main; prior job steps cannot nominate it.
+          export GH_HOST=github.com
+          policy_ref=$(gh api repos/EffortlessMetrics/perl-lsp-swarm/branches/main --jq 'select(.protected == true and .name == "main") | .commit.sha')
+          [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
+          if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
+            [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
+            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
+          fi
+          policy=$(mktemp)
+          trap 'rm -f "$policy"' EXIT
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
+          python3 -IB "$policy"
+
       # #16141: a run whose snapshot of the pull request head is no longer the
       # live head cannot produce a verdict anyone will merge. A check run
       # attaches to the SHA its run was triggered for and branch protection
@@ -112,7 +135,7 @@ jobs:
       # disagrees with the snapshot routes `superseded`.
       - name: Check head freshness
         id: freshness
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && steps.bootstrap.outcome != 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -168,9 +191,51 @@ jobs:
           note "superseded" "$live_head"
           echo "::notice::ripr head superseded: this run analyzes ${SNAPSHOT_HEAD_SHA}, the pull request head is now ${live_head}. No lane will start; the run for the current head owns that head's verdict."
 
+      - name: Select the verified first-install worker
+        id: install_route
+        if: github.event_name == 'pull_request' && steps.bootstrap.outcome == 'success'
+        run: |
+          {
+            echo 'target=github'
+            echo 'reason=verified_bootstrap'
+            echo 'error=false'
+            echo 'fallback_allowed=true'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Select the GitHub-hosted native group worker
+        id: native_group
+        if: github.event_name == 'merge_group'
+        shell: bash
+        run: |
+          {
+            echo 'target=github'
+            echo 'reason=native_group_github_hosted'
+            echo 'error=false'
+            echo 'fallback_allowed=true'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Select the GitHub-hosted worker for every landed push
+        id: landed_push
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/master ]]
+          jq -e --arg head "$GITHUB_SHA" --arg ref "$GITHUB_REF" '
+            .ref == $ref and .after == $head and .deleted == false and
+            ([.before, .after] | all(type == "string" and test("^[0-9a-f]{40}$") and . != ("0" * 40))) and
+            .before != .after
+          ' "$GITHUB_EVENT_PATH" >/dev/null
+          {
+            echo 'target=github'
+            echo 'reason=landed_push_github_hosted'
+            echo 'error=false'
+            echo 'fallback_allowed=true'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Decide target runner
         id: route
-        if: steps.freshness.outputs.target == ''
+        if: github.event_name == 'workflow_dispatch' && steps.freshness.outputs.target == ''
         env:
           GH_TOKEN: ${{ secrets.EM_RUNNER_READ_TOKEN }}
           ORG: EffortlessMetrics
@@ -306,8 +371,9 @@ jobs:
     name: ripr+ on Self-Hosted (rust-standard)
     needs: route-ripr
     if: >-
-      needs.route-ripr.result == 'success' &&
-      needs.route-ripr.outputs.target == 'selfhosted'
+      (github.event_name != 'pull_request') &&
+      (github.event_name != 'merge_group' && github.event_name != 'push' && needs.route-ripr.result == 'success' &&
+      needs.route-ripr.outputs.target == 'selfhosted')
     runs-on:
       labels: [self-hosted, linux, x64, em-ci, rust-standard, trusted-pr]
     timeout-minutes: 60
@@ -640,9 +706,13 @@ jobs:
     name: ripr+ on GitHub Hosted
     needs: route-ripr
     if: >-
+      (github.event_name != 'pull_request' || github.run_attempt == 1) &&
       needs.route-ripr.result == 'success' &&
       needs.route-ripr.outputs.target == 'github' &&
       needs.route-ripr.outputs.fallback_allowed == 'true'
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-24.04
     # 135m (#15498 sequel): the guidance pass measured >30m on a 1600+-file
     # closure after the 40m analysis cap and the baseline receipt — the 75m
@@ -666,15 +736,43 @@ jobs:
       RIPR_EVALUATED_SHA: ${{ github.sha }}
       PR_HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
       PR_LABELS: ${{ github.event_name == 'pull_request' && join(github.event.pull_request.labels.*.name, ',') || '' }}
+    outputs:
+      group_receipt: ${{ steps.native_receipt.outputs.receipt }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Recheck the current preview before product work
+        id: prework
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Derive the policy ref from protected main; prior job steps cannot nominate it.
+          export GH_HOST=github.com
+          policy_ref=$(gh api repos/EffortlessMetrics/perl-lsp-swarm/branches/main --jq 'select(.protected == true and .name == "main") | .commit.sha')
+          [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
+          if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
+            [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
+            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
+          fi
+          policy=$(mktemp)
+          trap 'rm -f "$policy"' EXIT
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
+          python3 -IB "$policy"
 
       - name: Require immutable RIPR subject
         shell: bash
         run: bash scripts/ci/require-ripr-subject.sh
+
+      - name: Verify native RIPR checkout
+        if: github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/routed_group_proof.py check ripr
 
       - name: Prepare RIPR freshness handoff
         shell: bash
@@ -879,6 +977,7 @@ jobs:
       # the produce branch simply overwrites whatever a prefix hit restored.
       - name: Restore memoized ripr-plus receipt
         id: ripr-plus-receipt-cache
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: target/receipts/quality/ripr-plus.json
@@ -1011,6 +1110,7 @@ jobs:
         run: cargo xtask ripr-review-comments --base "$RIPR_BASE_SHA" --head "$RIPR_EVALUATED_SHA" --pr-head "$PR_HEAD_SHA" --check
 
       - name: Enforce new RIPR gap quality gate
+        id: native_product
         if: always()
         run: |
           marker="$RIPR_FRESHNESS_HANDOFF/clear-succeeded"
@@ -1082,6 +1182,7 @@ jobs:
           fi
 
       - name: Upload ripr PR evidence
+        id: native_artifact
         if: always() && steps.ripr-freshness-result.outputs.ready == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
         with:
@@ -1109,6 +1210,16 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+      - name: Bind completed product proof to the native group attempt
+        id: native_receipt
+        if: success() && github.event_name == 'merge_group'
+        env:
+          PRODUCT_RESULT: ${{ steps.native_product.outcome }}
+          FRESH: ${{ steps.ripr-freshness-result.outputs.ready }}
+          UPLOAD_RESULT: ${{ steps.native_artifact.outcome }}
+          ARTIFACT_ID: ${{ steps.native_artifact.outputs.artifact-id }}
+        run: python3 -IB scripts/ci/routed_group_proof.py record ripr
+
       # #16431: publish the freshly produced receipt under its exact head key
       # so a re-run of the same head restores it (~44m -> ~33s warm). The
       # freshness marker exists only when this run produced the receipt
@@ -1119,11 +1230,12 @@ jobs:
       # memoization" records the reviewed compensating controls for this
       # candidate-reachable writer.
       - name: Save memoized ripr-plus receipt
-        if: success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''
+        if: github.event_name == 'workflow_dispatch' && success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: target/receipts/quality/ripr-plus.json
           key: ripr-plus-receipt-v1-${{ env.RIPR_VERSION }}-${{ github.sha }}-${{ hashFiles('policy/ripr-suppressions.toml') }}
+
 
   # -------------------------------------------------------------------------
   # 2d. ripr disk-full failover -- runs ripr on GitHub-hosted when the primary
@@ -1140,11 +1252,12 @@ jobs:
     # explicitly recorded preflight_ok=false (written to GITHUB_OUTPUT before exit 1).
     # This prevents a real ripr quality-gate failure from masking under a GitHub-hosted run.
     if: >-
-      always() &&
+      (github.event_name != 'pull_request') &&
+      (github.event_name != 'merge_group' && github.event_name != 'push' && always() &&
       needs.route-ripr.result == 'success' &&
       needs.route-ripr.outputs.target == 'selfhosted' &&
       needs.ripr-selfhosted.result == 'failure' &&
-      needs.ripr-selfhosted.outputs.preflight_ok == 'false'
+      needs.ripr-selfhosted.outputs.preflight_ok == 'false')
 
     runs-on: ubuntu-24.04
     # Same measured budget as the primary hosted lane (#15498 sequel).
@@ -1577,13 +1690,15 @@ jobs:
   # 4. Result aggregator -- owns the "ripr+ New Gap Gate" required-check name.
   # -------------------------------------------------------------------------
   ripr:
-    name: ripr+ New Gap Gate
+    name: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.route-ripr.result == 'success' && needs.route-ripr.outputs.reason == 'verified_bootstrap')) && 'ripr+ New Gap Gate' || 'ripr+ maintenance result' }}
     needs:
       - route-ripr
       - ripr-selfhosted
       - ripr-github
       - ripr-fallback
-    if: always()
+    if: >-
+      (github.event_name != 'pull_request' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.route-ripr.result == 'success' && needs.route-ripr.outputs.reason == 'verified_bootstrap')) &&
+      (always())
     runs-on: ubuntu-latest
     # #16431: the retrieval budget is 660s minus the 60s finalization reserve
     # (~600s of bounded log/annotation retrieval). The previous 300s budget
@@ -1605,6 +1720,8 @@ jobs:
       # overwrite the verdict of the run that analyzed it.
       checks: read
       pull-requests: read
+    outputs:
+      subject: ${{ steps.native_result.outputs.subject }}
     steps:
       - name: Establish gate deadline
         if: always()
@@ -1643,9 +1760,11 @@ jobs:
       - name: Checkout decision scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Evaluate routed result
+        id: native_decision
         shell: bash
         env:
           CHECK_NAME: ripr+ New Gap Gate
@@ -2215,20 +2334,32 @@ jobs:
               # gate names its outcome class explicitly so reviewers and tooling
               # can audit the infra-no-verdict decision boundary.
               echo "RIPR_GATE_VERDICT=infra-no-proof"
-              echo "RIPR_GATE_DECISION boundary=\"infra-no-proof needs positive runner-teardown evidence with no genuine gap receipt; a real red always reds; one automatic same-head retry max via ripr-infra-retry, then the manual path\""
-              echo "::error::ripr lane \`${lane_name}\` was killed by the runner (infra-no-proof: shutdown signal / SIGTERM / API cancellation / lost communication), NOT by a ripr source gap. No proof exists for ${GITHUB_SHA}. Safe same-head recovery: \`gh run rerun ${GITHUB_RUN_ID} --failed\` — the evaluated tree is unchanged by an infra kill, so a rerun re-runs this exact head (#6807, #12563, #16431)."
+              echo "RIPR_GATE_DECISION boundary=\"infra-no-proof needs positive runner-teardown evidence with no genuine gap receipt; a real red always reds\""
+              case "${GITHUB_EVENT_NAME:-}" in
+                pull_request)
+                  recovery="Remove the old boot label, recheck the current base, PR head and preview, then request a fresh budget decision and apply one new preview-bound boot label with an unused nonce. See docs/ci/labels.md."
+                  ;;
+                merge_group)
+                  recovery="If this exact group SHA is still current and the full attempt fits the approved budget, use Re-run all jobs for this run."
+                  ;;
+                push|workflow_dispatch|schedule)
+                  recovery="The first confirmed eviction is eligible for one automatic maintenance retry. If it is exhausted, rerun failed jobs for this exact run with \`gh run rerun ${GITHUB_RUN_ID} --failed\`."
+                  ;;
+                *) recovery="Source event unrecognized; verify the workflow subject before requesting recovery." ;;
+              esac
+              echo "::error::RIPR runner eviction left no proof for ${GITHUB_SHA}. $recovery"
               write_gate_classification "infra-no-proof" "runner eviction: positive teardown evidence (lane log markers or job annotations/steps state) with no genuine gap receipt"
               {
                 echo "- classification: \`infra-no-proof (runner eviction)\`"
                 echo "- lane: \`${lane_name}\` (job \`${lane_job_id:-unknown}\`)"
                 echo "- head: \`${GITHUB_SHA}\`"
                 echo "- evidence: \`${lane_evidence_source}\`"
-                echo "- rerun: \`gh run rerun ${GITHUB_RUN_ID} --failed\` (automatic bounded retry armed once; second eviction = manual path)"
+                echo "- recovery: $recovery"
               } >> "$GITHUB_STEP_SUMMARY"
             elif [ "$lane_class" = "configured-timeout-no-proof" ]; then
               echo "RIPR_GATE_VERDICT=configured-timeout-no-proof"
               write_gate_classification "configured-timeout-no-proof" "configured hosted lane exceeded 135 minutes, proven by current job annotation"
-              echo "::error::ripr lane ${lane_name} (job ${lane_job_id}) exceeded its configured 135-minute limit. No proof exists for ${GITHUB_SHA}; this is not a RIPR gap or an infra auto-retry. Investigate the bounded lane before a manual rerun."
+              echo "::error::ripr lane ${lane_name} (job ${lane_job_id}) exceeded its configured 135-minute limit. No proof exists for ${GITHUB_SHA}; this is not a RIPR gap or an infra auto-retry. Investigate the bounded lane before requesting event-specific recovery (docs/ci/labels.md)."
               {
                 echo "- classification: \`configured-timeout-no-proof\`"
                 echo "- lane: \`${lane_name}\` (job \`${lane_job_id:-unknown}\`)"
@@ -2243,7 +2374,7 @@ jobs:
             elif [ "$lane_class" = "cancelled-no-verdict" ]; then
               echo "RIPR_GATE_VERDICT=cancelled-no-verdict"
               write_gate_classification "cancelled-no-verdict" "cancellation cause unproved on current lane attempt"
-              echo "::error::ripr lane cancelled — no proof produced for ${GITHUB_SHA}. No current-job 135-minute timeout annotation or genuine gap receipt proved a more specific cause. This is NOT a new RIPR gap; investigate the cancellation and re-run this head."
+              echo "::error::ripr lane cancelled — no proof produced for ${GITHUB_SHA}. No current-job 135-minute timeout annotation or genuine gap receipt proved a more specific cause. This is NOT a new RIPR gap; investigate the cancellation before requesting event-specific recovery (docs/ci/labels.md)."
             else
               echo "RIPR_GATE_VERDICT=ripr-failure"
               write_gate_classification "ripr-failure" "$1"
@@ -2296,7 +2427,9 @@ jobs:
         # recorded legacy debt and strict mode rejects it on changed lines.
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: ripr-gate-classification
+          # Stock main's workflow_run responder also watches the first installer.
+          # Reserve its exact artifact name for runs that can recover with --failed.
+          name: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && 'ripr-gate-classification' || 'ripr-qualification-gate-classification' }}
           path: ripr-gate-classification.env
           retention-days: 1
           if-no-files-found: ignore
@@ -2312,3 +2445,36 @@ jobs:
           path: ripr-lane-log-tail.txt
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Require complete current GitHub-hosted group proof
+        id: native_result
+        if: always() && github.event_name == 'merge_group'
+        env:
+          NATIVE_NEEDS: ${{ toJSON(needs) }}
+          TERMINAL_RESULT: ${{ steps.native_decision.outcome }}
+        run: python3 -IB scripts/ci/routed_group_proof.py verify ripr
+      - name: Require successful hosted work for a paid PR or landed push
+        if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
+        env:
+          WORKER_RESULT: ${{ needs.ripr-github.result }}
+        run: test "$WORKER_RESULT" = success
+
+      - name: Verify fresh maintainer opt-in for this preview
+        id: bootstrap
+        if: success() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Derive the policy ref from protected main; prior job steps cannot nominate it.
+          export GH_HOST=github.com
+          policy_ref=$(gh api repos/EffortlessMetrics/perl-lsp-swarm/branches/main --jq 'select(.protected == true and .name == "main") | .commit.sha')
+          [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
+          if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
+            [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
+            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
+          fi
+          policy=$(mktemp)
+          trap 'rm -f "$policy"' EXIT
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
+          python3 -IB "$policy"

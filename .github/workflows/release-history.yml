@@ -1,8 +1,16 @@
 name: Release History
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Completed native contract on this group and attempt
+        value: >-
+          ${{ jobs.release-history.outputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
   workflow_dispatch:
   pull_request:
+    branches-ignore: [main]
     paths:
       - ".github/workflows/release-history.yml"
       - "rust-toolchain.toml"
@@ -42,7 +50,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: release-history-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
 
 jobs:
@@ -51,6 +59,8 @@ jobs:
     runs-on: ubuntu-latest
     # Leave room for a cold xtask build when the cache misses.
     timeout-minutes: 20
+    outputs:
+      group_subject: ${{ steps.portfolio_receipt.outputs.subject }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -117,3 +127,14 @@ jobs:
 
       - name: Run release-history provenance checks
         run: just ci-release-history
+
+      - name: Record completed native PR contract
+        id: portfolio_receipt
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"

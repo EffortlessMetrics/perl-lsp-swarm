@@ -2,14 +2,21 @@
 PR title convention: end with a real issue ref, e.g.
   fix(crate): description (#NNNN)
 
-Replace NNNN with the tracking issue number this PR addresses. If you cannot
-determine it, use (#0000). When the title contains only zero-valued references,
-validate-title passes and flags the PR with needs-issue-link. Before merge, replace
-the placeholder in the title with the real issue reference (see #15351).
-Never guess an issue number.
-A nonzero reference such as (#9999) takes the ordinary issue lookup path.
-If the lookup fails, validate-title warns and still passes. For a non-exempt
-PR, a title without an issue reference fails the check.
+Replace NNNN with the tracking issue number. If it is unknown, use (#0000).
+The read-only queue-admission title check accepts this placeholder. Before
+merge, replace it with the real issue number. Never guess an issue number.
+A non-exempt title without an issue reference fails admission.
+
+To reconcile title feedback and the needs-issue-link label, a maintainer can
+run the PR Title Check workflow from main with pr_number and expected_head_sha
+(the current PR head). Run it for a placeholder to add the label, and again
+after correcting the title to clear it. Title edits alone do not run the writer.
+
+The queue-admission and native title checks currently support same-repository
+PR branches. Fork PRs do not have a qualified title route into this queue.
+The product repository's PR head and merge refs identify the current preview.
+Its branch activity does not establish a fork head's identity when it entered
+a squash queue, and a fork's PR workflow can change its own admission job.
 
 A PR owns one coherent acceptance-and-rollback claim. Complete the sections
 that apply to that claim. Use "N/A" where a repository-specific proof surface

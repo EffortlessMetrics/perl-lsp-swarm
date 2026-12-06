@@ -1338,7 +1338,6 @@ gh() {
   local expected_artifact_zip_url="repos/${FAKE_REPOSITORY}/actions/artifacts/${FAKE_ARTIFACT_ID}/zip"
   local expected_run_url="repos/${FAKE_REPOSITORY}/actions/runs/${FAKE_RUN_ID}"
   local expected_jobs_url="repos/${FAKE_REPOSITORY}/actions/runs/${FAKE_RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100"
-  local expected_source_ref_url="repos/${FAKE_REPOSITORY}/git/ref/heads%2Ffixture"
   local expected_rerun_url="repos/${FAKE_REPOSITORY}/actions/runs/${FAKE_RUN_ID}/rerun-failed-jobs"
   printf '%s %s\n' "$method" "$url" >> "$FAKE_API_CALLS"
   if [ "$url" = "$expected_artifacts_url" ]; then
@@ -1368,10 +1367,6 @@ gh() {
       [ "$method" = "GET" ] || return 1
       printf '{"jobs":[{"id":97001,"name":"ripr+ on GitHub Hosted"}]}\n' > "$FAKE_LIVE_RESPONSE"
       jq -r "$jq_selector" "$FAKE_LIVE_RESPONSE"
-  elif [ "$url" = "$expected_source_ref_url" ]; then
-      [ "$method" = "GET" ] || return 1
-      printf '{"object":{"sha":"%s"}}\n' "$HEAD_SHA" > "$FAKE_LIVE_RESPONSE"
-      jq -r "$jq_selector" "$FAKE_LIVE_RESPONSE"
   elif [ "$url" = "$expected_rerun_url" ]; then
       [ "$method" = "POST" ] || return 1
       : > "$FAKE_POST_CALLED"
@@ -1392,9 +1387,7 @@ gh() {
         .env("RUN_ID", "4242")
         .env("RUN_ATTEMPT", run_attempt)
         .env("HEAD_SHA", "0123456789abcdef0123456789abcdef01234567")
-        .env("SOURCE_EVENT", "pull_request")
-        .env("SOURCE_REPOSITORY", "EffortlessMetrics/perl-lsp-swarm")
-        .env("SOURCE_BRANCH", "fixture")
+        .env("SOURCE_EVENT", "push")
         .env("FAKE_ARTIFACT_MODE", artifact_mode)
         .env("FAKE_ARTIFACTS_JSON", artifact_response_with_id(artifact_mode, artifact_id))
         .env("FAKE_ARTIFACT_RESPONSE", &artifact_response_file)
@@ -1439,7 +1432,7 @@ gh() {
 }
 
 #[test]
-fn ripr_workflow_runs_on_ready_for_review_without_path_filter()
+fn ripr_workflow_runs_on_exact_admission_and_native_groups_without_path_filter()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = project_root()?;
     let workflow = fs::read_to_string(root.join(".github/workflows/ripr.yml"))?;
@@ -1454,19 +1447,23 @@ fn ripr_workflow_runs_on_ready_for_review_without_path_filter()
         !workflow.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}"),
         "RIPR must not turn normal PR synchronization into a cancelled no-verdict"
     );
-    assert!(
-        workflow.contains("types: [opened, synchronize, reopened, ready_for_review]"),
-        "ripr.yml must rerun when a draft PR becomes ready for review because the job skips draft PRs"
+    let parsed: Value = serde_yaml_ng::from_str(&workflow)?;
+    let events = &parsed["on"];
+    assert_eq!(
+        events["pull_request"],
+        serde_yaml_ng::from_str::<Value>("branches: [main]\ntypes: [labeled]")?,
+        "ordinary PR lifecycle events must not request paid proof"
     );
-    assert!(
-        !workflow.contains("\n    paths:"),
-        "ripr.yml must not path-filter the ready-for-review proof run"
+    assert_eq!(
+        events["merge_group"],
+        serde_yaml_ng::from_str::<Value>("branches: [main]\ntypes: [checks_requested]")?
     );
+    let router = workflow_job_if("route-ripr")?;
     assert!(
-        workflow.contains(
-            "(github.event.pull_request.draft != true || github.event_name != 'pull_request')"
-        ),
-        "ripr.yml may skip draft PRs while they are still draft"
+        router.contains("github.event.pull_request.draft == false")
+            && router.contains("github.run_attempt == 1")
+            && router
+                .contains("startsWith(github.event.label.name, format('boot-{0}-', github.sha))")
     );
     let gate_step = workflow_step(&workflow, "Enforce new RIPR gap quality gate")
         .ok_or("missing RIPR gate step")?;
@@ -2180,7 +2177,7 @@ ci-disk-guard() {
 }
 
 #[test]
-fn ripr_docs_describe_unfiltered_ready_for_review_receipt_routing()
+fn ripr_docs_describe_exact_admission_and_event_specific_recovery()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = project_root()?;
     let docs = fs::read_to_string(root.join("docs/ci/ripr.md"))?;
@@ -2198,8 +2195,9 @@ fn ripr_docs_describe_unfiltered_ready_for_review_receipt_routing()
         "RIPR docs must describe the promoted new-gap blocking posture without final total-zero enforcement"
     );
     assert!(
-        when_it_runs.contains("Every PR targeting `master` or `main`"),
-        "RIPR docs must describe the workflow as an every-PR proof run"
+        when_it_runs.contains("fresh maintainer label bound to its current merge preview")
+            && when_it_runs.contains("Native `merge_group`"),
+        "RIPR docs must describe explicit preview admission and native group runs"
     );
     assert!(
         when_it_runs.contains("No path filter is applied")
@@ -2209,8 +2207,10 @@ fn ripr_docs_describe_unfiltered_ready_for_review_receipt_routing()
         "RIPR docs must make docs/policy/workflow-only PR coverage explicit"
     );
     assert!(
-        when_it_runs.contains("ready_for_review"),
-        "RIPR docs must say draft PRs run the workflow when they become ready"
+        when_it_runs.contains("`ready_for_review` leave these workers idle")
+            && behavior.contains("fresh preview-bound label after removing its old")
+            && behavior.contains("budget-approved full attempt"),
+        "RIPR docs must distinguish an ordinary Ready transition, a fresh PR request, and a full group retry"
     );
     assert!(
         behavior.contains("target/ripr/pr/")
@@ -2303,7 +2303,9 @@ fn ripr_infra_retry_is_bounded_and_gate_classified() -> Result<()> {
         .ok_or_else(|| anyhow!("missing classification upload"))?;
     assert!(
         upload_step.contains("if: failure()")
-            && upload_step.contains("name: ripr-gate-classification")
+            && upload_step.contains(
+                "&& 'ripr-gate-classification' || 'ripr-qualification-gate-classification'"
+            )
             && upload_step.contains("if-no-files-found: ignore"),
         "the upload must keep tolerating the rare exits that precede any lane classification"
     );
@@ -2345,10 +2347,7 @@ fn ripr_infra_retry_is_bounded_and_gate_classified() -> Result<()> {
             && retry.contains("actions/runs/${RUN_ID}/rerun-failed-jobs"),
         "ripr-infra-retry must rerun failed jobs of the event run id, not an artifact-provided id"
     );
-    // Artifact/run coherence is proven by the recorded run id, not by head
-    // SHA: for pull_request runs the gate's GITHUB_SHA is the evaluated
-    // refs/pull/<n>/merge commit while workflow_run.head_sha is the PR branch
-    // tip, so a head comparison would skip every genuine PR eviction.
+    // A maintenance artifact binds both the evaluated commit and the exact run.
     assert!(
         retry.contains("[ \"${gate_run_id}\" != \"${RUN_ID}\" ]"),
         "ripr-infra-retry must verify the classification run id matches the event run"
@@ -2364,8 +2363,8 @@ fn ripr_infra_retry_is_bounded_and_gate_classified() -> Result<()> {
         "ripr-infra-retry must bind GH_TOKEN to the production workflow token"
     );
     assert!(
-        !retry.contains("[ \"${gate_head}\" != \"${HEAD_SHA}\" ]"),
-        "ripr-infra-retry must not gate the retry on a head-SHA comparison (merge ref vs branch tip)"
+        retry.contains("\"$gate_head\" != \"$HEAD_SHA\""),
+        "a maintenance retry must bind the classified and event SHAs"
     );
 
     let (missing, missing_output, missing_posted) = run_retry_case("missing", "1")?;

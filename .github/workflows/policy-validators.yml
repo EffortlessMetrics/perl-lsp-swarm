@@ -10,7 +10,16 @@
 name: Policy Validators
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Completed native contract on this group and attempt
+        value: >-
+          ${{ jobs.validate-hosted.outputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && jobs.validate-result.outputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
   pull_request:
+    branches-ignore: [main]
     paths:
       - 'policy/**'
       - '.ci/gate-policy.yaml'
@@ -115,17 +124,13 @@ permissions:
 jobs:
   validate:
     name: Validate CI policy ledgers (self-hosted)
-    # Trusted self-hosted capacity stays off forks and bot PRs; those are
-    # proven by the hosted lane alone. A queued-forever nano (outage) is
-    # tolerated: only the diagnostic job polls it with a deadline; the
-    # required verdict depends solely on the identical hosted validation.
+    # Manual parity checks compare the same validators on both runners.
     if: >-
-      github.event_name != 'pull_request' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event_name != 'merge_group' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.pull_request.user.type != 'Bot' &&
         !startsWith(github.event.pull_request.user.login, 'dependabot') &&
         !startsWith(github.event.pull_request.user.login, 'app/') &&
-        !endsWith(github.event.pull_request.user.login, '[bot]'))
+        !endsWith(github.event.pull_request.user.login, '[bot]')))
     runs-on:
       group: em-ci-nano
       labels: [self-hosted, linux, x64, em-ci, trusted-pr, workflow-nano]
@@ -234,6 +239,8 @@ jobs:
     # failover the way a needs-gated lane would.
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      group_subject: ${{ steps.portfolio_receipt.outputs.subject }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -333,6 +340,19 @@ jobs:
         run: |
           python3 scripts/ci/test_verify_homebrew_formula_digests.py
 
+      - name: Record completed native PR contract
+        id: portfolio_receipt
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          GROUP: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GROUP" == "$GITHUB_SHA" && "$BASE" != "$GROUP" ]]
+          [[ "$(git rev-parse HEAD)" == "$GROUP" ]]
+          printf 'subject=%s:%s:%s:%s\n' "$BASE" "$GROUP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
   validate-result:
     name: Validate CI policy ledgers
     # Every pair in the shared decision table passes exactly when hosted
@@ -343,6 +363,8 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      group_subject: ${{ steps.portfolio_receipt.outputs.subject }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -365,11 +387,24 @@ jobs:
           # Full agreement/divergence/failover diagnostics follow separately.
           python3 scripts/ci/policy_validators_aggregate.py "unobserved" "$HOSTED_RESULT"
 
+      - name: Bind successful native policy aggregate
+        id: portfolio_receipt
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+          HOSTED_RESULT: ${{ needs.validate-hosted.result }}
+          HOSTED_SUBJECT: ${{ needs.validate-hosted.outputs.group_subject }}
+        run: |
+          set -euo pipefail
+          [[ "$HOSTED_RESULT" == success && "$HOSTED_SUBJECT" == "$SUBJECT" ]]
+          printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"
+
   validate-diagnostics:
     name: Policy Validators lane diagnostics
     needs:
       - validate-hosted
-    if: always()
+    if: always() && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

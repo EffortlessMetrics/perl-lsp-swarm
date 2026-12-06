@@ -79,6 +79,7 @@ class Job(NamedTuple):
     condition_class: str
     reusable_workflow: str | None = None
     source_shape_supported: bool = True
+    name_expression: str | None = None
 
 
 class Workflow(NamedTuple):
@@ -292,6 +293,7 @@ def _read_job(lines: list[str], start: int, end: int, job_id: str) -> Job:
     # GitHub uses the job ID as the check name when a direct `name:` field is absent.
     name: str | None = job_id
     name_static = True
+    name_expression = None
     continue_on_error: bool | None = False
     continue_static = True
     condition: str | None = None
@@ -323,6 +325,7 @@ def _read_job(lines: list[str], start: int, end: int, job_id: str) -> Job:
             raw, index = _collect_block_value(lines, index, end, 4)
             name_static = bool(raw) and "${{" not in raw
             name = _unquote(raw) if name_static else None
+            name_expression = None if name_static else _unquote(raw)
             continue
         if key == "continue-on-error":
             raw, index = _collect_block_value(lines, index, end, 4)
@@ -345,6 +348,7 @@ def _read_job(lines: list[str], start: int, end: int, job_id: str) -> Job:
         job_id=job_id,
         name=name,
         name_static=name_static,
+        name_expression=name_expression,
         continue_on_error=continue_on_error,
         continue_static=continue_static,
         condition=condition,
@@ -479,6 +483,42 @@ def read_workflow_catalog(root: Path) -> dict[str, Workflow]:
     return catalog
 
 
+# The admission job changes its display name on an irrelevant label so that
+# a skipped job cannot satisfy title validation. Its complete guard and
+# workflow body are pinned together; any change requires reviewing both.
+ADMISSION_WORKFLOW = ".github/workflows/pr-title-admission.yml"
+ADMISSION_SHA256 = "1650ff56906b4e745d3e3abf571ba965160eb219be745407f722261813551298"
+EVENT_NAME_SWITCH = re.compile(
+    r"\$\{\{\s*github\.event_name\s*==\s*'([a-z_]+)'\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\}\}"
+)
+
+
+def emitted_name(workflow: Workflow, job: Job, event: str) -> str | None:
+    if job.name_static:
+        return job.name
+    if (workflow.path == ADMISSION_WORKFLOW and job.job_id == "validate-title"
+            and workflow.sha256 == ADMISSION_SHA256 and event == "pull_request"):
+        return "validate-title"
+    # These three reviewed workflows expose these product names on a verified
+    # first-install PR only after the matching subject/router job succeeds.
+    sources = {
+        ".github/workflows/ci.yml": "needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true'",
+        ".github/workflows/em-ci-routed-rust.yml": "needs.route-rust-small.result == 'success' && needs.route-rust-small.outputs.reason == 'verified_bootstrap'",
+        ".github/workflows/ripr.yml": "needs.route-ripr.result == 'success' && needs.route-ripr.outputs.reason == 'verified_bootstrap'",
+    }
+    if workflow.path in sources:
+        prefix = "${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.run_attempt == 1 && " + sources[workflow.path] + ")) && "
+        expression = job.name_expression or ""
+        if expression.startswith(prefix):
+            names = re.fullmatch(r"'([^']+)' \|\| '([^']+)' \}\}", expression[len(prefix):])
+            if names:
+                return names[1] if event in {"merge_group", "pull_request"} else names[2]
+    switch = EVENT_NAME_SWITCH.fullmatch(job.name_expression or "")
+    if switch:
+        return switch[2] if event == switch[1] else switch[3]
+    return None
+
+
 def build_producer_index(
     workflows: dict[str, Workflow],
 ) -> dict[str, dict[str, list[tuple[str, str]]]]:
@@ -486,10 +526,13 @@ def build_producer_index(
     index: dict[str, dict[str, list[tuple[str, str]]]] = {}
     for workflow in workflows.values():
         for job in workflow.jobs.values():
-            if job.name_static and job.name:
-                for event in workflow.events:
-                    producers_for_event = index.setdefault(job.name, {}).setdefault(event, [])
-                    producers_for_event.append((workflow.path, job.job_id))
+            for event in workflow.events:
+                name = emitted_name(workflow, job, event)
+                # Unknown dynamic names cannot own a required context. Count
+                # any quoted alternatives as possible duplicates of its owner.
+                possible = [name] if name else set(re.findall(r"'([^']+)'", job.name_expression or ""))
+                for candidate in possible:
+                    index.setdefault(candidate, {}).setdefault(event, []).append((workflow.path, job.job_id))
     for producers_by_event in index.values():
         for producers in producers_by_event.values():
             producers.sort()
@@ -675,10 +718,12 @@ def validate_context(
         findings.append(Finding("workflow_job_missing", name, f"{workflow}:{job_id}"))
         return findings, True
 
-    if not job.name_static or job.name is None:
-        findings.append(Finding("job_name_not_static", name, f"{workflow}:{job_id} must emit a static direct name"))
-    elif job.name != name:
-        findings.append(Finding("context_name_mismatch", name, f"workflow emits {job.name!r}"))
+    for event in sorted(set(declared_events)):
+        emitted = emitted_name(workflow_data, job, event)
+        if emitted is None:
+            findings.append(Finding("job_name_not_static", name, f"{workflow}:{job_id} has no verified name on {event}"))
+        elif emitted != name:
+            findings.append(Finding("context_name_mismatch", name, f"workflow emits {emitted!r} on {event}"))
 
     actual_producers = producers.get(name, {})
     expected_producer = (workflow, job_id)

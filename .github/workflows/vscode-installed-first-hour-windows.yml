@@ -1,10 +1,22 @@
 name: VS Code Installed First-Hour Windows
 
 on:
+  workflow_call:
+    inputs:
+      protected_main:
+        description: Protected main used by the cumulative path selector
+        type: string
+        required: true
+    outputs:
+      subject:
+        description: Completed native contract on this group and attempt
+        value: >-
+          ${{ jobs.installed-first-hour-windows.outputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
   pull_request:
     # The installed-byte leaf stacks on #16981 until its observer lands.
     # Remove this temporary base when #16991 retargets to main.
-    branches: [main, master, codex/6056-installed-identity]
+    branches: [master, codex/6056-installed-identity]
     paths:
       - 'vscode-extension/**'
       - 'crates/perl-lsp*/**'
@@ -17,7 +29,7 @@ on:
       - 'scripts/ci/test_qualified_definition_protocol_probe.py'
 
 concurrency:
-  group: vscode-installed-first-hour-windows-${{ github.event.pull_request.number }}
+  group: vscode-installed-first-hour-windows-${{ github.event.merge_group.head_sha || github.event.pull_request.number }}
   cancel-in-progress: false
 
 permissions:
@@ -34,13 +46,30 @@ jobs:
       run:
         working-directory: vscode-extension
 
+    outputs:
+      group_subject: ${{ steps.portfolio_receipt.outputs.subject }}
     steps:
       - name: Checkout exact pull-request head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
+
+      - name: Verify the cumulative package inventory base
+        if: github.event_name == 'merge_group'
+        working-directory: .
+        shell: bash
+        env:
+          PROTECTED: ${{ inputs.protected_main }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PROTECTED" =~ ^[0-9a-f]{40}$ && "$GROUP_BASE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')" == "$PROTECTED" ]]
+          git merge-base --is-ancestor "$PROTECTED" "$GROUP_BASE"
+          git merge-base --is-ancestor "$GROUP_BASE" "$GITHUB_SHA"
 
       - name: Install Perl
         uses: shogo82148/actions-setup-perl@8b574cdc2dffdae49f803204a4f2b716a2fa1db7  # v1.44.2
@@ -66,7 +95,7 @@ jobs:
         shell: pwsh
         env:
           QUALIFIED_DEFINITION_BINARY: ${{ runner.temp }}/perl-lsp-first-hour-target/release/perllsp.exe
-          QUALIFIED_DEFINITION_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          QUALIFIED_DEFINITION_SOURCE_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
           python scripts/ci/test_qualified_definition_protocol_probe.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -81,8 +110,8 @@ jobs:
           PERL_LSP_FIRST_HOUR_SERVER_PATH: ${{ runner.temp }}/perl-lsp-first-hour-target/release/perllsp.exe
           PERL_LSP_DAP_PATH: ${{ runner.temp }}/perl-lsp-first-hour-target/release/perl-dap.exe
           PERL_LSP_PACKAGE_BASE_MODE: pull_request
-          PERL_LSP_PACKAGE_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PERL_LSP_SERVER_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          PERL_LSP_PACKAGE_PR_BASE_SHA: ${{ inputs.protected_main || github.event.pull_request.base.sha }}
+          PERL_LSP_SERVER_SOURCE_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
           PERL_LSP_SMOKE_SOURCE_LABEL: hosted-windows-installed-first-hour
           PERL_LSP_SMOKE_RECEIPTS_DIR: ${{ github.workspace }}/target/receipts/vscode-smoke/installed-first-hour-windows
         run: npm run test:published:local
@@ -91,7 +120,18 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: vscode-installed-first-hour-windows-${{ github.event.pull_request.head.sha }}
+          name: vscode-installed-first-hour-windows-${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
           path: target/receipts/vscode-smoke/installed-first-hour-windows/**
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Record completed native PR contract
+        id: portfolio_receipt
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"

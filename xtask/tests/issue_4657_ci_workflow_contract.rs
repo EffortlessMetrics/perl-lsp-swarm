@@ -11,7 +11,11 @@ const WORKFLOW_POLICY_COMMAND: &str =
     "        run: cargo test -p xtask --bin xtask --locked -- workflow_policy_lint";
 const WORKFLOW_POLICY_STEP: &str =
     "      - name: Workflow policy CLI wiring (required merge surface)";
-const REQUIRED_JOB_IF: &str = "    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'";
+const REQUIRED_JOB_IF: &str = r#"    if: >-
+      (github.event_name != 'pull_request' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
+      (always())"#;
+
+const COMPILE_NAME: &str = "name: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) && 'Compile All Targets (bit-rot guard)' || 'Manual compile all targets' }}";
 
 use serde_yaml_ng::Value;
 
@@ -80,7 +84,16 @@ fn required_step_wiring(
     expected_command: &str,
 ) -> Result<(), &'static str> {
     let job = job_block(workflow, "check-all-targets").ok_or("required job is absent")?;
-    if job.lines().filter(|line| *line == REQUIRED_JOB_IF).count() != 1 {
+    let parsed: Value = serde_yaml_ng::from_str(workflow).map_err(|_| "invalid workflow")?;
+    let gate = &parsed["jobs"]["check-all-targets"];
+    let expected =
+        serde_yaml_ng::to_value(["draft-pr-check", "preflight-latest-check", "conflict-markers"])
+            .map_err(|_| "missing gate prerequisites")?;
+    if job.matches(REQUIRED_JOB_IF).count() != 1
+        || gate["needs"] != expected
+        || gate["steps"][0]["name"].as_str()
+            != Some("Require the exact CI subject and both prerequisites")
+    {
         return Err("required job reachability changed");
     }
     if job.lines().any(|line| {
@@ -405,7 +418,7 @@ fn compile_all_targets_checks_out_the_integration_subject() -> Result<(), Box<dy
     // Guard the extractor itself: a silently-empty block would make the
     // assertion below pass for the wrong reason.
     assert!(
-        job.contains("name: Compile All Targets (bit-rot guard)")
+        job.contains(COMPILE_NAME)
             && job.contains("actions/checkout@"),
         "check-all-targets block was not extracted correctly; got:\n{job}"
     );
@@ -432,11 +445,25 @@ fn ci_workflows_keep_issue_4657_hardening() -> Result<(), Box<dyn std::error::Er
         !required_checks.contains("parser-ratchet.yml"),
         "required-check policy must not reference the absent parser-ratchet workflow"
     );
+    let routed: Value = serde_yaml_ng::from_str(&routed_rust)?;
+    let events = &routed["on"];
+    assert_eq!(events["pull_request"]["types"], serde_yaml_ng::to_value(["labeled"])?);
+    assert_eq!(events["merge_group"]["types"], serde_yaml_ng::to_value(["checks_requested"])?);
+    let route = &routed["jobs"]["route-rust-small"];
+    let steps = route["steps"].as_sequence().ok_or("missing router steps")?;
+    let native = steps
+        .iter()
+        .find(|step| step["id"].as_str() == Some("native_group"))
+        .ok_or("missing native route")?;
+    assert_eq!(native["if"].as_str(), Some("github.event_name == 'merge_group'"));
+    assert!(native["run"].as_str().is_some_and(
+        |s| s.contains("target=github") && s.contains("reason=native_group_github_hosted")
+    ));
     assert!(
-        routed_rust.contains(
-            "if: github.event.pull_request.draft != true || github.event_name != 'pull_request'"
-        ),
-        "Rust Small routing must skip draft pull requests while allowing ready_for_review"
+        route["if"]
+            .as_str()
+            .is_some_and(|s| s.contains("github.event.pull_request.draft == false")
+                && s.contains("github.event.action == 'labeled'"))
     );
     assert!(
         routed_rust.contains("if [ \"$ROUTE_RESULT\" = \"skipped\" ]; then")
@@ -532,7 +559,7 @@ fn compile_all_targets_budget_envelope_stays_witnessed() -> Result<(), Box<dyn s
     let job = job_block(&ci, "check-all-targets")
         .ok_or("ci.yml no longer defines a `check-all-targets` job")?;
     assert!(
-        job.contains("name: Compile All Targets (bit-rot guard)")
+        job.contains(COMPILE_NAME)
             && job.contains("\n    timeout-minutes: 35\n"),
         "job `check-all-targets.timeout-minutes` drifted from 35 (raised \
          from 25 after job 105961871648 cancelled in a contract step with \
@@ -614,7 +641,7 @@ fn compile_all_targets_is_owned_by_the_dedicated_job_not_a_shard()
          bit-rot property",
     )?;
     assert!(
-        job.contains("name: Compile All Targets (bit-rot guard)")
+        job.contains(COMPILE_NAME)
             && job.contains("\n        run: just check-all-targets\n"),
         "the standalone bit-rot owner must keep executing `just \
          check-all-targets`: dropping the shard copy is only valid while this \

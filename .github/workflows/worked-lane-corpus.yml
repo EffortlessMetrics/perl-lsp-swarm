@@ -10,7 +10,7 @@ name: Worked Lane Corpus
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, '!main']  # Retain owned paths for native group selection.
     paths:
       - '.github/workflows/worked-lane-corpus.yml'
       - 'docs/agents/README.md'
