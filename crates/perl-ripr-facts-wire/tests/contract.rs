@@ -517,6 +517,7 @@ fn positive_fixture_ranges_fit_their_source_content() {
         packet.facts.changes[0].anchor.range.byte.clone(),
         must_some(packet.facts.semantic_boundaries[0].anchor.clone()).range.byte,
     ] {
+        assert!(range.start_byte <= range.end_byte, "lib range {range:?} is inverted");
         assert!(range.end_byte <= lib_len, "lib range {range:?} exceeds fixture source");
     }
     for range in [
@@ -524,6 +525,7 @@ fn positive_fixture_ranges_fit_their_source_content() {
         packet.facts.subtests[0].anchor.range.byte.clone(),
         packet.facts.oracles[0].anchor.range.byte.clone(),
     ] {
+        assert!(range.start_byte <= range.end_byte, "test range {range:?} is inverted");
         assert!(range.end_byte <= test_len, "test range {range:?} exceeds fixture source");
     }
     assert_eq!(packet.facts.owners[0].anchor.range.byte.end_byte, 41);
