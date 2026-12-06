@@ -1,6 +1,8 @@
 name: EM CI Routed Rust
 
 on:
+  push:
+    branches: [main, master]
   pull_request:
     branches: [main]
     types: [labeled]
@@ -28,7 +30,7 @@ permissions:
 
 # Keep manual runs on their existing ref and native pending work on its own G.
 concurrency:
-  group: em-ci-routed-rust-${{ github.repository }}-${{ github.event_name == 'merge_group' && format('native-{0}', github.sha) || github.ref }}
+  group: em-ci-routed-rust-${{ github.repository }}-${{ github.event_name == 'merge_group' && format('native-{0}', github.sha) || github.event_name == 'push' && format('push-{0}', github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
 
 env:
@@ -51,10 +53,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      target: ${{ steps.install_route.outputs.target || steps.native_group.outputs.target || steps.route.outputs.target }}
-      reason: ${{ steps.install_route.outputs.reason || steps.native_group.outputs.reason || steps.route.outputs.reason }}
-      error: ${{ steps.install_route.outputs.error || steps.native_group.outputs.error || steps.route.outputs.error }}
-      fallback_allowed: ${{ steps.install_route.outputs.fallback_allowed || steps.native_group.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
+      target: ${{ steps.install_route.outputs.target || steps.native_group.outputs.target || steps.landed_push.outputs.target || steps.route.outputs.target }}
+      reason: ${{ steps.install_route.outputs.reason || steps.native_group.outputs.reason || steps.landed_push.outputs.reason || steps.route.outputs.reason }}
+      error: ${{ steps.install_route.outputs.error || steps.native_group.outputs.error || steps.landed_push.outputs.error || steps.route.outputs.error }}
+      fallback_allowed: ${{ steps.install_route.outputs.fallback_allowed || steps.native_group.outputs.fallback_allowed || steps.landed_push.outputs.fallback_allowed || steps.route.outputs.fallback_allowed }}
     steps:
       - name: Verify fresh maintainer opt-in for this preview
         id: bootstrap
@@ -69,7 +71,7 @@ jobs:
           [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
           if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
             [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
-            policy_ref=bd06523aef1618fc900fecca3d52bee740c40dc1
+            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
           fi
           policy=$(mktemp)
           trap 'rm -f "$policy"' EXIT
@@ -95,6 +97,25 @@ jobs:
           {
             echo 'target=github'
             echo 'reason=native_group_github_hosted'
+            echo 'error=false'
+            echo 'fallback_allowed=true'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Select the GitHub-hosted worker for every landed push
+        id: landed_push
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/master ]]
+          jq -e --arg head "$GITHUB_SHA" --arg ref "$GITHUB_REF" '
+            .ref == $ref and .after == $head and .deleted == false and
+            ([.before, .after] | all(type == "string" and test("^[0-9a-f]{40}$") and . != ("0" * 40))) and
+            .before != .after
+          ' "$GITHUB_EVENT_PATH" >/dev/null
+          {
+            echo 'target=github'
+            echo 'reason=landed_push_github_hosted'
             echo 'error=false'
             echo 'fallback_allowed=true'
           } >> "$GITHUB_OUTPUT"
@@ -249,7 +270,7 @@ jobs:
     needs: route-rust-small
     if: >-
       (github.event_name != 'pull_request') &&
-      (github.event_name != 'merge_group' && needs.route-rust-small.result == 'success' &&
+      (github.event_name != 'merge_group' && github.event_name != 'push' && needs.route-rust-small.result == 'success' &&
       needs.route-rust-small.outputs.target == 'cx53')
     runs-on:
       group: em-ci-small
@@ -416,7 +437,7 @@ jobs:
     needs: route-rust-small
     if: >-
       (github.event_name != 'pull_request') &&
-      (github.event_name != 'merge_group' && needs.route-rust-small.result == 'success' &&
+      (github.event_name != 'merge_group' && github.event_name != 'push' && needs.route-rust-small.result == 'success' &&
       needs.route-rust-small.outputs.target == 'cx43')
     runs-on:
       group: em-ci-small
@@ -610,7 +631,7 @@ jobs:
           [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
           if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
             [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
-            policy_ref=bd06523aef1618fc900fecca3d52bee740c40dc1
+            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
           fi
           policy=$(mktemp)
           trap 'rm -f "$policy"' EXIT
@@ -674,7 +695,7 @@ jobs:
     # do NOT trigger the fallback — that case needs ops investigation, not a workaround.
     if: >-
       (github.event_name != 'pull_request') &&
-      (github.event_name != 'merge_group' && always() &&
+      (github.event_name != 'merge_group' && github.event_name != 'push' && always() &&
       needs.route-rust-small.result == 'success' &&
       (
         (needs.route-rust-small.outputs.target == 'cx53' && needs.rust-small-cx53.result == 'failure' && needs.rust-small-cx53.outputs.preflight_ok == 'false') ||
@@ -1428,8 +1449,8 @@ jobs:
           NATIVE_NEEDS: ${{ toJSON(needs) }}
           TERMINAL_RESULT: ${{ steps.native_decision.outcome }}
         run: python3 -IB scripts/ci/routed_group_proof.py verify rust-small
-      - name: Require successful hosted work for the verified first installation
-        if: always() && github.event_name == 'pull_request'
+      - name: Require successful hosted work for a paid PR or landed push
+        if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
         env:
           WORKER_RESULT: ${{ needs.rust-small-github.result }}
         run: test "$WORKER_RESULT" = success
@@ -1447,7 +1468,7 @@ jobs:
           [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
           if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
             [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
-            policy_ref=bd06523aef1618fc900fecca3d52bee740c40dc1
+            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
           fi
           policy=$(mktemp)
           trap 'rm -f "$policy"' EXIT

@@ -1,7 +1,9 @@
 name: CI
 
-# Product qualification runs on the native queue commit.
+# Test native queue commits and every landed main/master commit independently.
 on:
+  push:
+    branches: [main, master]
   pull_request:
     branches: [main]
     types: [labeled]
@@ -19,7 +21,7 @@ on:
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.sha }}-${{ github.event_name }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.sha }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
 
 permissions:
@@ -30,7 +32,7 @@ env:
   ADMISSION_BASE: ${{ github.event.pull_request.base.sha }}
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  CI_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || inputs.base_sha }}
+  CI_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || inputs.base_sha }}
 
 jobs:
   draft-pr-check:
@@ -63,7 +65,7 @@ jobs:
           [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
           if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
             [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
-            policy_ref=bd06523aef1618fc900fecca3d52bee740c40dc1
+            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
           fi
           policy=$(mktemp)
           trap 'rm -f "$policy"' EXIT
@@ -97,6 +99,13 @@ jobs:
               ;;
             pull_request)
               [[ "$BOOTSTRAP_SUBJECT" == "$CI_BASE:$PR_HEAD:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
+              ;;
+            push)
+              [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/master ]]
+              [[ "$CI_BASE" =~ ^[0-9a-f]{40}$ && ! "$CI_BASE" =~ ^0+$ && "$CI_BASE" != "$GITHUB_SHA" ]]
+              jq -e --arg base "$CI_BASE" --arg head "$GITHUB_SHA" --arg ref "$GITHUB_REF" '
+                .ref == $ref and .before == $base and .after == $head and .deleted == false
+              ' "$GITHUB_EVENT_PATH" >/dev/null
               ;;
             workflow_dispatch)
               [[ "$REQUESTED_HEAD" == "$GITHUB_SHA" && "$REQUESTED_BASE" == "$CI_BASE" && "$REQUESTED_BASE" =~ ^[0-9a-f]{40}$ && ! "$REQUESTED_BASE" =~ ^0+$ ]]
@@ -151,8 +160,10 @@ jobs:
     name: CI scope platform overrides
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [draft-pr-check, preflight-latest-check]
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
     if: >-
+      !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+      (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
       (github.event_name != 'pull_request') &&
       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
     outputs:
@@ -296,7 +307,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     continue-on-error: true
-    needs: [draft-pr-check, preflight-latest-check]
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
     if: >-
       (github.event_name != 'pull_request') &&
       ((github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
@@ -425,7 +436,7 @@ jobs:
           [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
           if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
             [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
-            policy_ref=bd06523aef1618fc900fecca3d52bee740c40dc1
+            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
           fi
           policy=$(mktemp)
           trap 'rm -f "$policy"' EXIT
@@ -470,7 +481,7 @@ jobs:
           [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
           if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
             [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
-            policy_ref=bd06523aef1618fc900fecca3d52bee740c40dc1
+            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
           fi
           policy=$(mktemp)
           trap 'rm -f "$policy"' EXIT
@@ -483,14 +494,14 @@ jobs:
     name: Public API Surface (facade PR)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    needs: [draft-pr-check, preflight-latest-check]
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
     if: >-
-      (github.event_name != 'pull_request') &&
-      (github.event_name == 'merge_group' &&
-      needs.draft-pr-check.outputs.run_ci == 'true' &&
-      needs.preflight-latest-check.outputs.is_latest == 'true')
+      !cancelled() &&
+      ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) ||
+       (github.event_name == 'merge_group' && needs.conflict-markers.result == 'success' &&
+        needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'))
     env:
-      RUN_API_RATCHET: ${{ needs.draft-pr-check.outputs.api_scope == 'true' }}
+      RUN_API_RATCHET: ${{ github.event_name == 'push' || needs.draft-pr-check.outputs.api_scope == 'true' }}
     permissions:
       contents: read
     steps:
@@ -587,7 +598,7 @@ jobs:
     # must still fail the job (#17208); continue-on-error hid them as success.
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    needs: [draft-pr-check, preflight-latest-check]
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
     if: >-
       (github.event_name != 'pull_request') &&
       (github.event_name == 'merge_group' &&
@@ -692,8 +703,10 @@ jobs:
     # green PR. The deterministic base (CI Gate shards + the two required lanes)
     # is the real gate.
     continue-on-error: true
-    needs: [draft-pr-check, preflight-latest-check]
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
     if: >-
+      !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+      (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
       (github.event_name != 'pull_request') &&
       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
     # #11943 bound arm: the tier's single CARGO_TARGET_DIR measured 83 GiB on
@@ -1186,8 +1199,10 @@ jobs:
     timeout-minutes: 75
     # Advisory like pr-smoke: a pr-fast flake must not present as hard red.
     continue-on-error: true
-    needs: [draft-pr-check, preflight-latest-check]
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
     if: >-
+      !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+      (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
       (github.event_name != 'pull_request') &&
       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
     # #19045: sibling of pr-smoke that runs the pr_fast tier without the
@@ -2353,8 +2368,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # UX suite does not consume pr-smoke artifacts/results; parallelize after preflight.
-    needs: [draft-pr-check, preflight-latest-check]
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
     if: >-
+      !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+      (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
       (github.event_name != 'pull_request') &&
       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
     # Run on every PR push — advisory UX regression evidence (not branch-protection
@@ -2616,7 +2633,7 @@ jobs:
           PREFLIGHT_SUBJECT: ${{ needs.preflight-latest-check.outputs.subject }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_EVENT_NAME" == merge_group || "$GITHUB_EVENT_NAME" == workflow_dispatch || "$GITHUB_EVENT_NAME" == pull_request ]]
+          [[ "$GITHUB_EVENT_NAME" == merge_group || "$GITHUB_EVENT_NAME" == workflow_dispatch || "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == pull_request ]]
           [[ "$CONFLICT_RESULT" == success && "$CONFLICT_SUBJECT" == "$CI_BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
           [[ "$GUARD_RESULT" == success && "$PREFLIGHT_RESULT" == success && "$RUN_CI" == true && "$IS_LATEST" == true ]]
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && ! "$GITHUB_SHA" =~ ^0+$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
@@ -2641,7 +2658,7 @@ jobs:
           [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
           if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
             [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
-            policy_ref=bd06523aef1618fc900fecca3d52bee740c40dc1
+            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
           fi
           policy=$(mktemp)
           trap 'rm -f "$policy"' EXIT
@@ -2694,7 +2711,7 @@ jobs:
           [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
           if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
             [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
-            policy_ref=bd06523aef1618fc900fecca3d52bee740c40dc1
+            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
           fi
           policy=$(mktemp)
           trap 'rm -f "$policy"' EXIT
@@ -2707,15 +2724,17 @@ jobs:
     name: LSP Memory Smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [draft-pr-check, preflight-latest-check]
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
     if: >-
+      !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+      (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
       (github.event_name != 'pull_request') &&
       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref_name }}
+          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)

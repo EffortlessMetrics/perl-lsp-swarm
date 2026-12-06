@@ -63,6 +63,9 @@ async function exercise(mode, title='ci: update (#42)', extra=[], actor='maintai
   github.paginate={async *iterator() {
     yield ok([{event:'labeled',actor:{login:actor},label}]);
     if(mode==='phase-withdrawn') yield ok([{event:'unlabeled',actor:{login:actor},label}]);
+    if(mode==='phase-late-reapply' && prReads===2) {
+      yield ok([{event:'unlabeled',actor:{login:actor},label}, {event:'labeled',actor:{login:actor},label}]);
+    }
     if(mode==='phase-repeat') yield ok([{event:'labeled',actor:{login:actor},label}]);
   }};
   const info=[];
@@ -132,5 +135,8 @@ test('actual advisory Bash and summary keep the independent outcome on the same 
 test('same title job evaluates the preview-bound shadow without a second runner', async () => {
   await exercise('phase-ok');
   for (const mode of ['phase-triage','phase-repeat','phase-withdrawn','phase-source']) await assert.rejects(exercise(mode));
+  const outputs = {};
+  await assert.rejects(exercise('phase-late-reapply','title (#42)',[],'maintainer',outputs), /withdrawn/);
+  assert.deepEqual(outputs,{});
   await assert.rejects(exercise('phase-ok','title without an issue'), /failed protected policy/);
 });

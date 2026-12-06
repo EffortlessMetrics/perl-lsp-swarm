@@ -195,8 +195,10 @@ def validate_contract(workflow: dict[str, Any], policy: dict[str, object]) -> No
     for event in ("merge_group", "workflow_dispatch"):
         if event not in triggers:
             raise AssertionError(f"workflow must report on {event}")
-    if set(triggers) - {"merge_group", "workflow_dispatch", "pull_request"}:
-        raise AssertionError("formatter CI must not allocate on ordinary PRs or pushes")
+    if set(triggers) - {"merge_group", "workflow_dispatch", "pull_request", "push"}:
+        raise AssertionError("formatter workflow has an unsupported trigger")
+    if triggers.get("push") != {"branches": ["main", "master"]}:
+        raise AssertionError("formatter must run for every landed main and master push")
     if "pull_request" in triggers and triggers["pull_request"] != {"branches": ["main"], "types": ["labeled"]}:
         raise AssertionError("shared CI may subscribe only to labeled main PRs")
     group = triggers["merge_group"]
@@ -211,7 +213,7 @@ def validate_contract(workflow: dict[str, Any], policy: dict[str, object]) -> No
     if job.get("continue-on-error") == "true":
         raise AssertionError("formatter job must fail on formatter or instrument failure")
     # Once CI also receives the install label, formatting still belongs solely
-    # to merge groups and manual runs. The formatter has no upstream dependency.
+    # to groups, manual runs and landed maintenance pushes. It is independent.
     allowed_guards = {"github.event_name != 'pull_request'"}
     if "pull_request" not in triggers:
         allowed_guards.add(None)
@@ -521,7 +523,7 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
         for leaked in ("group", "cancel-in-progress", "contents", "CARGO_TERM_COLOR"):
             self.assertNotIn(leaked, triggers)
         self.assertEqual(
-            set(triggers) - {"pull_request"}, {"merge_group", "workflow_dispatch"}
+            set(triggers) - {"pull_request"}, {"merge_group", "workflow_dispatch", "push"}
         )
 
     # The next four tests are a deliberate 2x2: {paths, paths-ignore} x
@@ -530,6 +532,14 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
     # load_triggers, key in validate_contract. The full matrix is what detects
     # that separation breaking, and it costs four assertions. If you prune
     # these, prune to a diagonal deliberately; do not drop an axis.
+    def test_missing_or_narrowed_landed_push_fails_closed(self) -> None:
+        original = "  push:\n    branches: [main, master]\n"
+        for replacement in ("", "  push: {}\n", "  push:\n    branches: [main]\n"):
+            source = self.workflow_text.replace(original, replacement)
+            self.assertNotEqual(source, self.workflow_text)
+            with self.assertRaisesRegex(AssertionError, "every landed"):
+                self.validate_source(source, self.policy_text)
+
     def test_docs_only_path_filter_fails_closed(self) -> None:
         # Regression: trigger bodies parsed as empty dicts, so validate_contract's
         # docs-only guard was unreachable on real source no matter what it said.

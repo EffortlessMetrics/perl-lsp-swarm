@@ -350,25 +350,12 @@ producer = "repository-job"
 workflow = ".github/workflows/ci.yml"
 job = "public-api-pr"
 workflow_result = "propagate"
-events = ["merge_group"]
+events = ["merge_group", "push"]
 required = false
 policy_role = "advisory"
 applicability = "conditional"
 enforcement = "neither"
-reason = "The native group runs the facade check against its cumulative base-to-group scope."
-
-[[checks]]
-name = "Public API Surface (facade PR)"
-producer = "repository-job"
-workflow = ".github/workflows/ci-landed.yml"
-job = "public-api-pr"
-workflow_result = "propagate"
-events = ["push"]
-required = false
-policy_role = "advisory"
-applicability = "always-or-scoped-noop"
-enforcement = "neither"
-reason = "Every landed main or master SHA runs the public API baseline check."
+reason = "Every landed main/master push runs the full facade check. Native groups use cumulative protected scope after a successful conflict scan."
 
 [[checks]]
 name = "Semver Compatibility (facade PR)"

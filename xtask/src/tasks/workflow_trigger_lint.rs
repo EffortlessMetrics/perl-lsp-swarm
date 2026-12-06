@@ -16,7 +16,7 @@ use crate::utils::project_root;
 // renewing the pin alongside the admission's behavioral tests.
 const TITLE_ADMISSION: &str = ".github/workflows/pr-title-admission.yml";
 const TITLE_ADMISSION_SHA256: &str =
-    "2dc6131c6ac8bd38eb94b29bee987113b1c19a877966d2d98cd851e3b6c00500";
+    "1650ff56906b4e745d3e3abf571ba965160eb219be745407f722261813551298";
 
 const REQUIRED_CANCEL_IN_PROGRESS: &str =
     "${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}";
@@ -425,6 +425,13 @@ fn evaluate_required_entry(
     )
 }
 
+fn matches_sha256(source: Option<&[u8]>, expected: &str) -> bool {
+    source.is_some_and(|bytes| {
+        Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+            == expected
+    })
+}
+
 fn evaluate_scoped_entry(
     name: &str,
     workflow: String,
@@ -444,28 +451,24 @@ fn evaluate_scoped_entry(
         && required
         && name == "validate-title"
         && events.is_some_and(|events| events == ["pull_request"])
-        && source.is_some_and(|bytes| {
-            Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>()
-                == TITLE_ADMISSION_SHA256
-        });
+        && matches_sha256(source, TITLE_ADMISSION_SHA256);
 
     // Only the reviewed, preview-bound opt-in may select real PR workers.
     // Any changed source must earn a fresh digest against the bootstrap event tests.
-    let bootstrap_digest = match workflow {
+    let bootstrap_digest = match workflow.as_str() {
         ".github/workflows/ci.yml" => {
-            Some("247700a263743ff127432aafc16567db15ba6342cb083ac15c42c5e2a63c0b79")
+            Some("6607efe12d0a26ea777202b8fe61ddd62e5acad37540bfea76e3e18995384e67")
         }
         ".github/workflows/em-ci-routed-rust.yml" => {
-            Some("680c02e85b5bc24eae2cc1eb5997b28db96919dd4c7ae4511944b1dd8aea9ab6")
+            Some("1c794d5d8db0a67a253184eee3b07ad32ff624ffcf474374a7fd7d7c33d46fb8")
         }
         ".github/workflows/ripr.yml" => {
-            Some("f1ec0c02628becab7ca4edb5bb48292df8208cd0fea3d85bd17d43b6e6e74116")
+            Some("5bd9b93c53c374e1edae013346c4e70f7c20a85fbe9749778127faccc1f8fb32")
         }
         _ => None,
     };
-    let reviewed_bootstrap = bootstrap_digest.is_some_and(|expected| {
-        source.is_some_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == expected)
-    });
+    let reviewed_bootstrap =
+        bootstrap_digest.is_some_and(|expected| matches_sha256(source, expected));
 
     if required {
         if workflow_yaml.is_none() {

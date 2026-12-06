@@ -171,6 +171,49 @@ class QueueShadow(unittest.TestCase):
         self.assertEqual([op for op,_,_ in p.writes],["POST","PATCH"])
         self.assertEqual(p.shadow["check_runs"][0]["conclusion"],"failure")
 
+    def test_retired_group_revokes_only_its_previous_authenticated_success(self):
+        def new_observer(p):
+            p.env.update(GITHUB_SHA="c"*40, GITHUB_WORKFLOW_SHA="c"*40)
+            p.base["commit"]["sha"]="c"*40
+
+        for mutate in (lambda p:p.ref["object"].update(sha=B),
+                       lambda p:p.base["commit"].update(sha=G),
+                       lambda p:p.reads.pop("git/ref/heads/" + BRANCH),
+                       new_observer):
+            p=Provider()
+            p.fire()
+            mutate(p)
+            with self.assertRaises((q.Refused,KeyError)):
+                p.fire()
+            self.assertEqual([method for method,_,_ in p.writes],["POST","PATCH"])
+            self.assertEqual(p.shadow["check_runs"][0]["conclusion"],"failure")
+
+        p=Provider()
+        p.fire()
+        p.shadow["check_runs"][0]["external_id"]="foreign"
+        new_observer(p)
+        with self.assertRaises(q.Refused):
+            p.fire()
+        self.assertEqual([method for method,_,_ in p.writes],["POST"])
+
+    def test_retry_after_final_ref_check_denies_new_and_revokes_old_success(self):
+        for previous in (True,False):
+            p=Provider()
+            if previous:
+                p.fire()
+            original=p.call
+            main_reads=0
+            def call(path,*args):
+                nonlocal main_reads
+                if path=="branches/main":
+                    main_reads+=1
+                    if main_reads==2:
+                        p.runs["ci.yml"]["run_attempt"]=2
+                return original(path,*args)
+            with self.assertRaisesRegex(q.Refused,"before publication"):
+                q.reconcile(p.env,p.event,call,lambda base,group:None)
+            self.assertEqual([method for method,_,_ in p.writes],["POST","PATCH"] if previous else [])
+
     def test_late_head_change_and_foreign_shadow_fail_closed(self):
         p=Provider()
         with self.assertRaises(q.Refused):
@@ -191,7 +234,8 @@ class QueueShadow(unittest.TestCase):
             git("config","user.name","test")
             git("config","user.email","fixture@example.invalid")
             (repo/"justfile").write_text("original\n")
-            git("add","justfile")
+            (repo/"rustfmt.toml").write_text("edition = \"2021\"\n")
+            git("add","justfile","rustfmt.toml")
             git("commit","-qm","protected baseline")
             base=git("rev-parse","HEAD")
             (repo/"product.txt").write_text("candidate\n")
@@ -201,6 +245,10 @@ class QueueShadow(unittest.TestCase):
             (repo/"justfile").write_text("changed\n")
             git("commit","-qam","control")
             changed=git("rev-parse","HEAD")
+            git("checkout","-q",group)
+            (repo/"rustfmt.toml").write_text("edition = \"2024\"\n")
+            git("commit","-qam","formatter control only")
+            fmt=git("rev-parse","HEAD")
             git("checkout","-q",base)
             original=os.getcwd()
             os.chdir(repo)
@@ -211,6 +259,8 @@ class QueueShadow(unittest.TestCase):
                     q.compare_sources(base,group)
                     with self.assertRaises(q.Refused):
                         q.compare_sources(base,changed)
+                    with self.assertRaises(q.Refused):
+                        q.compare_sources(base,fmt)
             finally:
                 os.chdir(original)
 

@@ -15,9 +15,8 @@
 # workflow_run event for the retried completion arrives with run_attempt >= 2.
 # Deliveries are serialized per source run (concurrency group + live re-read
 # before arming) so duplicate events cannot double-arm the single retry.
-# Pull-request recovery additionally requires the event's source SHA to remain
-# the tip of its source repository/branch. Push/manual/history recovery keeps
-# the existing policy; evaluated merge freshness and PR admission are separate.
+# A pull request requires a new labeled request. A native group requires a
+# fresh full attempt. Only maintenance events can reuse successful jobs.
 #
 # Security posture: this workflow runs in the default-branch context with an
 # actions:write token, so it must never check out or execute candidate code.
@@ -52,7 +51,11 @@ concurrency:
 jobs:
   retry-on-eviction:
     name: Bounded retry on infra-no-proof
-    if: github.event.workflow_run.conclusion == 'failure'
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      (github.event.workflow_run.event == 'push' ||
+       github.event.workflow_run.event == 'workflow_dispatch' ||
+       github.event.workflow_run.event == 'schedule')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -64,8 +67,6 @@ jobs:
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           SOURCE_EVENT: ${{ github.event.workflow_run.event }}
-          SOURCE_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
-          SOURCE_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
 
@@ -78,6 +79,11 @@ jobs:
               for line in "$@"; do echo "- ${line}"; done
             } >> "$GITHUB_STEP_SUMMARY"
           }
+
+          case "${SOURCE_EVENT:-}" in
+            push|workflow_dispatch|schedule) ;;
+            *) echo "::notice::No maintenance retry for this source event."; exit 0 ;;
+          esac
 
           # Bound: exactly one automatic retry. A retried completion arrives
           # here with run_attempt >= 2 and takes the manual path instead.
@@ -126,23 +132,16 @@ jobs:
           lane_name=$(grep -oE '^lane_name=.+$' "${classification_file}" | cut -d= -f2- || true)
           lane_job_id=$(grep -oE '^lane_job_id=[0-9]+$' "${classification_file}" | cut -d= -f2 || true)
 
-          # Sanity: the artifact must describe THIS run. The evaluated SHA
-          # must be present as an exact 40-hex value, but the API's run/job
-          # head_sha is the PR branch tip, not the evaluated PR merge ref.
-          # Never treat those distinct SHA domains as interchangeable.
+          # Maintenance runs and their classification must describe the same commit.
           if [ -z "${gate_head}" ]; then
             echo "::notice::classification lacks a valid evaluated SHA — no automatic retry."
             summary "decision: \`skip (missing evaluated SHA)\`"
             exit 0
           fi
-          # Compare the recorded
-          # run id — not the head SHA: for pull_request runs the gate's
-          # GITHUB_SHA is the evaluated refs/pull/<n>/merge commit while
-          # workflow_run.head_sha is the PR branch tip, so a head comparison
-          # would skip every genuine PR eviction (verified on run
-          # 32969627737: event head_sha == PR branch tip, gate head == merge
-          # ref). rerun-failed-jobs re-runs the same run and therefore the
-          # same evaluated tree regardless of which identity names it.
+          if [[ "$gate_head" != "$HEAD_SHA" || "$gate_head" =~ ^0+$ ]]; then
+            summary "decision: \`skip (classification differs from the maintenance head)\`"
+            exit 0
+          fi
           if [ -z "${gate_run_id}" ] || [ "${gate_run_id}" != "${RUN_ID}" ]; then
             echo "::notice::classification run id (${gate_run_id:-invalid}) does not match event run ${RUN_ID} — no automatic retry."
             summary "decision: \`skip (run-id mismatch between classification and event)\`"
@@ -196,40 +195,6 @@ jobs:
             exit 0
           fi
 
-          # Only PR-origin automatic recovery needs source-branch freshness.
-          # Read the exact ref in the event's SOURCE repository, including a
-          # fork; do not guess a PR association or substitute the base repo.
-          # HEAD_SHA is the event's branch SHA, never gate_head's merge SHA.
-          if [ -z "${SOURCE_EVENT:-}" ]; then
-            echo "::notice::source event identity missing — freshness NOT_PROVEN; no automatic retry."
-            summary "decision: \`skip (source event identity missing)\`"
-            exit 0
-          fi
-          if [ "${SOURCE_EVENT}" = "pull_request" ]; then
-            if [[ ! "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ||
-                  ! "${SOURCE_REPOSITORY:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ||
-                  -z "${SOURCE_BRANCH:-}" ]]; then
-              echo "::notice::PR source identity missing or malformed — freshness NOT_PROVEN; no automatic retry."
-              summary "decision: \`skip (PR source identity missing or malformed)\`"
-              exit 0
-            fi
-            source_ref=$(jq -jn --arg branch "${SOURCE_BRANCH}" '"heads/" + $branch | @uri')
-            if ! live_source_head=$(gh api "repos/${SOURCE_REPOSITORY}/git/ref/${source_ref}" \
-              --jq '.object.sha' 2>/dev/null) ||
-              [[ ! "${live_source_head}" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "::notice::PR source ref unavailable — freshness NOT_PROVEN; no automatic retry."
-              summary "decision: \`skip (PR source ref unavailable)\`"
-              exit 0
-            fi
-            if [ "${live_source_head}" != "${HEAD_SHA}" ]; then
-              echo "::notice::PR source head ${HEAD_SHA} is superseded by ${live_source_head}; no automatic retry."
-              summary "decision: \`skip (superseded PR source head)\`" \
-                      "current source head: \`${live_source_head}\`"
-              exit 0
-            fi
-          fi
-          # Freshness is observed immediately before POST, not an atomic lease:
-          # the rerun API has no expected-source-head precondition.
           echo "::notice::gate classified run ${RUN_ID} as infra-no-proof (lane: ${lane_name:-unknown}, job: ${lane_job_id:-unknown}); re-running failed jobs for the same evaluated tree."
           gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs"
 

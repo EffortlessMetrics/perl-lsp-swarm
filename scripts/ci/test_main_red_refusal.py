@@ -391,11 +391,12 @@ class MainRedRefusalWorkflowTests(unittest.TestCase):
             probe,
         )
         # Native proof has an exact queue candidate on G. A landed push has
-        # no distinct candidate and must not start another routed proof.
+        # no distinct candidate to use in a refusal comparison. Its hosted
+        # product work still runs on the actual landed SHA.
         on_start = self.workflow.index("\non:\n")
         permissions_start = self.workflow.index("\npermissions:\n")
         triggers = self.workflow[on_start:permissions_start]
-        self.assertNotIn("  push:", triggers)
+        self.assertIn("  push:\n    branches: [main, master]", triggers)
         self.assertIn("  merge_group:", triggers)
         binding = next(
             line for line in probe.splitlines() if line.strip().startswith("CANDIDATE_SHA:")

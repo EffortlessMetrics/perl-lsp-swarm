@@ -310,6 +310,13 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(service.request("actions/jobs/1/logs",download=True,limit=5),b"proof")
         second=service.http.open.call_args_list[-1].args[0]
         self.assertEqual(dict(second.header_items()),{})
+        for headers, payload in (({"Content-Length": "6"}, b"proof"), ({}, b"proof!")):
+            with self.subTest(headers=headers):
+                response = io.BytesIO(payload)
+                response.headers = headers
+                service.http.open.side_effect = [error, response]
+                with self.assertRaisesRegex(ValueError, "response exceeds byte limit"):
+                    service.request("actions/jobs/1/logs", download=True, limit=5)
         for location in ("http://example.blob.core.windows.net/a","https://example.invalid/a"):
             service.http.open.side_effect=[HTTPError("",302,"redirect",{"Location":location},None)]
             with self.assertRaises(ValueError):service.request("actions/jobs/1/logs",download=True,limit=5)

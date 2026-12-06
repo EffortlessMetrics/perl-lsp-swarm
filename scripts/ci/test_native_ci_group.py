@@ -14,7 +14,6 @@ from scripts.ci.test_native_facade_group_scope import NativeGitFixture
 ROOT = Path(__file__).resolve().parents[2]
 FLOW = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_bytes())
 JOBS = FLOW['jobs']
-LANDED = yaml.safe_load((ROOT / '.github/workflows/ci-landed.yml').read_bytes())
 
 
 class NativeCI(NativeGitFixture):
@@ -49,15 +48,13 @@ class NativeCI(NativeGitFixture):
             self.assertIn('scripts/ci/verify_bootstrap_pr.py', step['run'])
 
     def test_entry_and_landed_obligations(self):
-        self.assertEqual(set(FLOW[True]),{'pull_request','merge_group','workflow_dispatch'})
+        self.assertEqual(set(FLOW[True]),{'pull_request','merge_group','workflow_dispatch','push'})
         self.assertEqual(FLOW[True]['pull_request'],{'branches':['main'],'types':['labeled']})
         self.assertEqual(JOBS['draft-pr-check']['steps'][-1]['run'],'python3 -I scripts/ci/facade_group_scope.py')
-        self.assertEqual(LANDED[True],{'push':{'branches':['main','master']}})
-        self.assertEqual(set(LANDED['jobs']), {'public-api-pr','source-commit-api-ledger'})
+        self.assertEqual(FLOW[True]['push'], {'branches':['main','master']})
         for job,command in [('public-api-pr','just public-api-check'),
                             ('source-commit-api-ledger','python3 scripts/ci/check_source_commit_api.py')]:
-            for jobs in (JOBS,LANDED['jobs']):
-                self.assertTrue(any(command in step.get('run','') for step in jobs[job]['steps']))
+            self.assertTrue(any(command in step.get('run','') for step in JOBS[job]['steps']))
         for job in ('check-all-targets','conflict-markers'):
             self.assertIn("github.event_name != 'pull_request'", JOBS[job]['if'])
             self.assertIn('always()', JOBS[job]['if'])
@@ -69,6 +66,33 @@ class NativeCI(NativeGitFixture):
         self.assertNotIn('workflow-security-group', JOBS)
         self.assertEqual(set(JOBS['check-all-targets']['needs']),
                          {'draft-pr-check', 'preflight-latest-check', 'conflict-markers'})
+
+    def test_actual_landed_push_guard_and_compile_prerequisites(self):
+        # A new squash after failed queue work, a multi-commit update and a
+        # same-SHA landing each run against the actual branch transition.
+        group = self.head
+        self.git('reset', '--hard', self.base)
+        self.write('docs/field-note.md', 'squashed change after failed group\n')
+        squash = self.commit('landed squash')
+        self.write('docs/field-note.md', 'additional direct maintenance\n')
+        direct = self.commit('direct maintenance')
+        for branch, head in [('main', squash), ('main', direct), ('master', group)]:
+            with self.subTest(branch=branch, head=head):
+                ref = 'refs/heads/' + branch
+                event = dict(ref=ref, before=self.base, after=head, deleted=False)
+                env = dict(GITHUB_EVENT_NAME='push', GITHUB_REF=ref, GITHUB_SHA=head, CI_BASE=self.base)
+                self.assertEqual(self.step('draft-pr-check', 'guard', env, event).returncode, 0)
+                subject = f'{self.base}:{head}:29:2'
+                self.assertEqual(self.output.read_text(), f'subject={subject}\nrun_ci=true\n')
+                env.update(GUARD_SUBJECT=subject, RUN_CI='true', API_SCOPE='')
+                self.assertEqual(self.step('preflight-latest-check', 0, env, event).returncode, 0)
+                env.update(GUARD_RESULT='success', PREFLIGHT_RESULT='success', IS_LATEST='true',
+                           PREFLIGHT_SUBJECT=subject, CONFLICT_SUBJECT=subject, CONFLICT_RESULT='success')
+                self.assertEqual(self.step('check-all-targets', 0, env, event).returncode, 0)
+                for key, value in [('before', head), ('after', self.base), ('ref', 'refs/heads/unrelated'), ('deleted', True)]:
+                    self.assertNotEqual(self.step('draft-pr-check', 'guard', env, event | {key:value}).returncode, 0)
+                    self.assertEqual(self.output.read_text(), '')
+                self.assertNotEqual(self.step('check-all-targets', 0, env | {'CONFLICT_SUBJECT': group}, event).returncode, 0)
 
     def test_native_admission_and_attempt(self):
         good=self.step('draft-pr-check','guard')

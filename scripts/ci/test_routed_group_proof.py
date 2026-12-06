@@ -104,16 +104,40 @@ class RoutedGroupProof(unittest.TestCase):
                            RIPR_GATE_DEADLINE_EPOCH="4102444800")
             self.shell(step(self.jobs[self.result], "native_decision")["run"], **context)
             proof = next(s["run"] for s in self.jobs[self.result]["steps"]
-                         if s.get("name") == "Require successful hosted work for the verified first installation")
+                         if s.get("name") == "Require successful hosted work for a paid PR or landed push")
             self.shell(proof, WORKER_RESULT="success")
             for result in ("skipped", "failure", "cancelled", ""):
                 self.shell(proof, good=False, WORKER_RESULT=result)
+
+    def test_landed_push_route_and_earned_verdict(self):
+        for lane in CASES:
+            self.load(lane)
+            self.assertEqual(set(self.flow[True]['push']['branches']), {'main', 'master'})
+            route = step(self.jobs[self.route], 'landed_push')
+            self.assertEqual(route['if'], "github.event_name == 'push'")
+            for field in ('target', 'reason', 'fallback_allowed'):
+                self.assertIn(f'steps.landed_push.outputs.{field}', self.jobs[self.route]['outputs'][field])
+            proof = next(s for s in self.jobs[self.result]['steps'] if 'successful hosted work' in s.get('name', ''))
+            self.assertIn("github.event_name == 'push'", proof['if'])
+            for ref in ('refs/heads/main', 'refs/heads/master'):
+                event = dict(ref=ref, before=self.base, after=self.head, deleted=False)
+                self.event_file.write_text(json.dumps(event))
+                result = self.shell(route['run'], GITHUB_EVENT_NAME='push', GITHUB_REF=ref)
+                self.assertEqual(result, dict(target='github', reason='landed_push_github_hosted',
+                                              fallback_allowed='true', error='false'))
+                self.shell(proof['run'], WORKER_RESULT='success')
+                for status in ('failure', 'skipped', 'cancelled', ''):
+                    self.shell(proof['run'], good=False, WORKER_RESULT=status)
+                for key, value in [('ref', 'refs/heads/other'), ('after', self.base), ('before', '0'*40), ('deleted', True)]:
+                    self.event_file.write_text(json.dumps(event | {key:value}))
+                    self.shell(route['run'], good=False, GITHUB_EVENT_NAME='push', GITHUB_REF=ref)
+                    self.assertEqual(self.output.read_text(), '')
 
     def test_event_and_hosted_selection(self):
         for lane in CASES:
             self.load(lane)
             events = self.flow[True]
-            self.assertEqual(set(events), {"pull_request", "merge_group", "workflow_dispatch"} | ({"schedule"} if lane == "ripr" else set()))
+            self.assertEqual(set(events), {"pull_request", "merge_group", "workflow_dispatch", "push"} | ({"schedule"} if lane == "ripr" else set()))
             self.assertEqual(events["merge_group"], {"types": ["checks_requested"], "branches": ["main"]})
             self.assertEqual(events["pull_request"], {"types":["labeled"],"branches":["main"]})
             if lane == "ripr":
@@ -126,6 +150,7 @@ class RoutedGroupProof(unittest.TestCase):
             self.assertIn("github.event_name != 'pull_request'", self.jobs[self.result]["if"])
             for other in set(self.jobs[self.result]["needs"]) - {self.route, self.hosted}:
                 self.assertIn("github.event_name != 'merge_group'", self.jobs[other]["if"])
+                self.assertIn("github.event_name != 'push'", self.jobs[other]["if"])
             for job in (self.jobs[self.hosted], self.jobs[self.result]):
                 checkout = next(s for s in job["steps"] if "checkout@" in s.get("uses", ""))
                 self.assertIs(checkout["with"]["persist-credentials"], False)

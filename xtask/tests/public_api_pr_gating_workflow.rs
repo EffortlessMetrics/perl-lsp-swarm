@@ -315,6 +315,7 @@ fn scenario_vars(scenario: &ApiRatchetScenario) -> std::collections::BTreeMap<St
     let mut vars = std::collections::BTreeMap::new();
     vars.insert("github.event_name".into(), scenario.event.into());
     vars.insert("github.ref".into(), scenario.git_ref.into());
+    vars.insert("needs.conflict-markers.result".into(), "success".into());
     vars.insert("needs.draft-pr-check.outputs.run_ci".into(), bool_word(scenario.run_ci).into());
     vars.insert(
         "needs.draft-pr-check.outputs.api_scope".into(),
@@ -458,6 +459,9 @@ fn parse_primary_value(
     vars: &std::collections::BTreeMap<String, String>,
 ) -> Result<String, String> {
     cursor.skip_ws();
+    if cursor.take("!cancelled()") {
+        return Ok(bool_word(vars.get("cancelled").is_none_or(|status| status != "true")).into());
+    }
     if cursor.take("(") {
         let value = parse_or(cursor, vars)?;
         if !cursor.take(")") {
@@ -827,8 +831,9 @@ fn ci_yml_runs_both_compatibility_rails_on_merge_groups() -> Result<(), Box<dyn 
         "semver-pr must pin the same cargo-semver-checks version as the nightly lane"
     );
     assert!(
-        job_section(&read(&root, ".github/workflows/ci-landed.yml")?, "public-api-pr")
-            .is_some_and(|landed| landed.contains("run: just public-api-check")),
+        admits_landed_push(&workflow, "refs/heads/main")
+            && admits_landed_push(&workflow, "refs/heads/master")
+            && public_api.contains("run: just public-api-check"),
         "public-api-pr must admit push so landed SHAs are ratcheted (#16815)"
     );
     assert!(
@@ -896,19 +901,18 @@ fn registry_records_the_new_advisory_contexts() -> Result<(), Box<dyn std::error
                 .any(|name| row.lines().any(|line| line == format!("name = \"{name}\"")))
         })
         .collect();
-    assert_eq!(rows.len(), 3, "each facade producer must have exactly one event registration");
+    assert_eq!(rows.len(), 2, "each facade producer must have exactly one registration");
 
-    for (context, workflow, job, event, applicability) in [
-        (public_api, "ci.yml", "public-api-pr", "merge_group", "conditional"),
-        (public_api, "ci-landed.yml", "public-api-pr", "push", "always-or-scoped-noop"),
-        (semver, "ci.yml", "semver-pr", "merge_group", "conditional"),
+    for (context, job, events) in [
+        (public_api, "public-api-pr", r#"["merge_group", "push"]"#),
+        (semver, "semver-pr", r#"["merge_group"]"#),
     ] {
         let expected = [
             format!("name = \"{context}\""),
-            format!("workflow = \".github/workflows/{workflow}\""),
+            String::from("workflow = \".github/workflows/ci.yml\""),
             format!("job = \"{job}\""),
-            format!("events = [\"{event}\"]"),
-            format!("applicability = \"{applicability}\""),
+            format!("events = {events}"),
+            String::from("applicability = \"conditional\""),
         ];
         assert!(
             rows.iter().any(|row| {
@@ -923,7 +927,7 @@ fn registry_records_the_new_advisory_contexts() -> Result<(), Box<dyn std::error
                     .iter()
                     .all(|field| row.lines().any(|line| line == *field))
             }),
-            "{context} must bind its advisory {workflow}:{job} producer on {event}"
+            "{context} must bind its advisory ci.yml {job} producer on {events}"
         );
     }
 
@@ -1116,26 +1120,30 @@ fn public_api_pr_live_workflow_covers_the_event_matrix() -> Result<(), Box<dyn s
         ApiRatchetScenario { is_latest: false, ..group },
         ApiRatchetOutcome::Skip,
     )?;
-    let landed = read(&project_root()?, ".github/workflows/ci-landed.yml")?;
-    let landed_rail = job_section(&landed, "public-api-pr").ok_or("missing landed ratchet")?;
     let push_ref = "refs/heads/main";
-    assert!(admits_landed_push(&landed, push_ref));
-    assert!(!admits_landed_push(&landed, "refs/heads/release"));
+    assert!(admits_landed_push(&workflow, push_ref));
+    assert!(!admits_landed_push(&workflow, "refs/heads/release"));
     let release_only = "\non:\n  push:\n    branches: [release]\njobs:\n";
     assert!(admits_landed_push(release_only, "refs/heads/release"));
     assert!(!admits_landed_push(release_only, push_ref));
+    let predicate = active_if_expression(public_api).ok_or("missing event gate")?;
     for scope in [false, true] {
-        expect_outcome(
-            landed_rail,
-            ApiRatchetScenario { event: "push", git_ref: push_ref, api_scope: scope, ..group },
-            ApiRatchetOutcome::FullCheck,
-        )?;
+        for git_ref in [push_ref, "refs/heads/master"] {
+            let pushed = ApiRatchetScenario { event: "push", git_ref, api_scope: scope, ..group };
+            expect_outcome(public_api, pushed, ApiRatchetOutcome::FullCheck)?;
+            let mut vars = evaluate_env_vars(public_api, &pushed)?;
+            vars.insert("needs.conflict-markers.result".into(), "failure".into());
+            assert!(eval_github_expr(&predicate, &vars)?, "main maintenance still runs");
+            vars.insert("github.event_name".into(), "merge_group".into());
+            assert!(!eval_github_expr(&predicate, &vars)?, "group must await successful scan");
+            vars.insert("github.event_name".into(), "push".into());
+            vars.insert("cancelled".into(), "true".into());
+            assert!(!eval_github_expr(&predicate, &vars)?, "respect cancellation");
+        }
     }
-    for rail in [public_api, landed_rail] {
-        assert!(rail.contains("ref: ${{ github.sha }}"));
-        assert!(rail.contains("TESTED_SHA: ${{ github.sha }}"));
-        assert!(rail.contains("test \"$(git rev-parse 'HEAD^{commit}')\" = \"$TESTED_SHA\""));
-    }
+    assert!(public_api.contains("ref: ${{ github.sha }}"));
+    assert!(public_api.contains("TESTED_SHA: ${{ github.sha }}"));
+    assert!(public_api.contains("test \"$(git rev-parse 'HEAD^{commit}')\" = \"$TESTED_SHA\""));
     for step in parse_job_steps(public_api) {
         if let Some(expr) = step.if_expr.as_deref()
             && !expr.contains("env.RUN_API_RATCHET")

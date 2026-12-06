@@ -44,7 +44,7 @@ ROOTS = {
 REQUIRED = {"Compile All Targets (bit-rot guard)", "Conflict marker check",
             "Perl LSP Rust Small Result", "ripr+ New Gap Gate", "validate-title"}
 CONTROLS = [".github", ".ci", ".cargo", "ci", "scripts", "xtask", "policy", "justfile",
-            "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ":(glob)crates/xtask*/**"]
+            "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "rustfmt.toml", ":(glob)crates/xtask*/**"]
 
 
 class Refused(ValueError):
@@ -170,21 +170,23 @@ def snapshot(get, group, branch):
 
 
 def reconcile(env, event, call=api, compare=compare_sources):
-    b, group, branch = env["GITHUB_SHA"], event["workflow_run"]["head_sha"], event["workflow_run"]["head_branch"]
     run = event["workflow_run"]
+    group, branch = run["head_sha"], run["head_branch"]
+    match = re.fullmatch(r"gh-readonly-queue/main/pr-[1-9][0-9]*-(" + SHA + r")", branch)
+    require(match, "wrong singleton queue ref")
+    b = match[1]
+    observer = env["GITHUB_SHA"]
     require(env["GITHUB_EVENT_NAME"] == "workflow_run" and env["GITHUB_REF"] == "refs/heads/main" and
             env["GITHUB_REPOSITORY"] == REPO and env["GITHUB_REPOSITORY_ID"] == str(ID) and
             env["GITHUB_WORKFLOW_REF"] == REPO + "/" + PUBLISHER + "@refs/heads/main" and
-            env["GITHUB_WORKFLOW_SHA"] == b and event["repository"]["id"] == ID and
+            env["GITHUB_WORKFLOW_SHA"] == observer and re.fullmatch(SHA, observer) and event["repository"]["id"] == ID and
             event["action"] in ("in_progress", "completed") and run["event"] == "merge_group" and
             run["repository"]["id"] == run["head_repository"]["id"] == ID and
             re.fullmatch(SHA, b) and re.fullmatch(SHA, group) and group != b and "0"*40 not in (b, group) and
-            re.fullmatch(r"gh-readonly-queue/main/pr-[1-9][0-9]*-" + b, branch) and
             run["path"] in {".github/workflows/" + name for name in ROOTS}, "wrong protected observer event")
     observed = call(f"actions/runs/{int(run['id'])}")
     require(all(observed[k] == run[k] for k in ("id","path","head_sha","head_branch","event","workflow_id"))
             and observed["repository"]["id"] == observed["head_repository"]["id"] == ID, "wrong upstream run")
-    current(call, b, group, branch)
     key = f"queue-phase-shadow/v1/{b}/{group}"
     url = SITE + "/actions/runs/" + str(int(env["GITHUB_RUN_ID"]))
     existing = matching_checks(call, group, NAME)
@@ -196,19 +198,25 @@ def reconcile(env, event, call=api, compare=compare_sources):
         publisher = call("actions/runs/" + owner[1])
         require(publisher["path"] == PUBLISHER and publisher["event"] == "workflow_run"
                 and publisher["head_sha"] == b and publisher["repository"]["id"] == ID, "unrecognized publisher")
+    # Only a proven prior shadow for this exact B:G may be revoked after retirement.
     try:
+        require(observer == b, "protected observer advanced beyond the group base")
+        current(call, b, group, branch)
         compare(b, group)
         first = snapshot(call, group, branch)
         require(first == snapshot(call, group, branch), "native attempt or selected evidence changed")
-    except Refused as error:
+        current(call, b, group, branch)
+        for run_id in sorted({rid for _, rid, _, _ in first}):
+            live = call(f"actions/runs/{run_id}")
+            require(live["id"] == run_id and live["head_sha"] == group and live["run_attempt"] == 1,
+                    "native run changed or was retried before publication")
+    except (ValueError, KeyError, subprocess.SubprocessError) as error:
         if check and check["conclusion"] == "success":
-            current(call, b, group, branch)
             call("check-runs/" + str(int(check["id"])), "PATCH", {"status":"completed", "conclusion":"failure"})
         if isinstance(error, Pending) and check is None:
             print(error)
             return
         raise
-    current(call, b, group, branch)
     if check:
         require(check["status"] == "completed" and check["conclusion"] == "success",
                 "previous shadow was revoked; use a new group")
