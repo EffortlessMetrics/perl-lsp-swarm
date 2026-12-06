@@ -896,7 +896,7 @@ gates:
 
   - name: clippy_tests_kernel
     tier: pr_fast
-    description: "Clippy --all-targets on the known-clean staged cohort (37/48 crates): required within the pr_fast runner for test/bench/example code in these crates (#11736)"
+    description: "Clippy --all-targets on the known-clean staged cohort (38/49 crates): required within the pr_fast runner for test/bench/example code in these crates (#11736)"
     required: true
     # (#11736): The workspace lints in Cargo.toml deny `unwrap_used`, `expect_used`,
     # and `panic` but the existing clippy gates use `--lib` only, so these denials
@@ -1002,7 +1002,9 @@ gates:
     # residual lane owns its clippy status, so that selector is not restored.
     #   2026-09-16 batch (measured clean, no fixes needed, PR #15028):
     #     perl-operation-trace — new Tier-1 leaf crate; passes the exact kernel
-    #     command locally on the integrated candidate head. The partition check
+    #     command locally on the integrated candidate head.
+    #   2026-11-29 batch (#9274): perl-ripr-facts-wire — new dependency-light
+    #     typed wire crate; joins in the same PR that adds it to the workspace. The partition check
     #     (msrv_authority_sync / gate-policy) requires every workspace package
     #     to carry a clippy all-target disposition, so the crate joins the
     #     cohort in the same PR that adds it to the workspace.
@@ -1045,6 +1047,7 @@ gates:
       -p perl-lexer
       -p perl-ci-hygiene
       -p perl-operation-trace
+      -p perl-ripr-facts-wire
       --all-targets --locked
       -- -D warnings -A missing_docs
     # Budget: measured ~80s locally with warm dependencies and cold check

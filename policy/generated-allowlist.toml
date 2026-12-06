@@ -110,3 +110,18 @@ covered_by = [
 ]
 created = "2026-09-07"
 review_after = "2026-12-07"
+
+[[allow]]
+id = "generated-ripr-perl-facts-v2-schema"
+path = "schemas/ripr-perl-facts-v2.schema.json"
+kind = "schema"
+generated_by = "cargo run -p perl-ripr-facts-wire --locked --example print-schema"
+regenerate = "cargo run -p perl-ripr-facts-wire --locked --example print-schema > schemas/ripr-perl-facts-v2.schema.json"
+owner = "ripr/wire-contract"
+reason = "The ripr-perl-facts-v2 JSON Schema is generated from the Rust type authority in perl-ripr-facts-wire (#9274). Freshness is established byte-for-byte by the crate's generated_schema_artifact_is_exact_and_fixture_is_schema_valid test; check-generated only proves declaration."
+covered_by = [
+  "cargo test -p perl-ripr-facts-wire --locked generated_schema_artifact_is_exact_and_fixture_is_schema_valid",
+  "cargo xtask check-generated",
+]
+created = "2026-11-29"
+review_after = "2027-02-27"
