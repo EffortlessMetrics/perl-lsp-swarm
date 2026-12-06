@@ -56,7 +56,7 @@ cargo xtask corpus-audit      # Run corpus audit for coverage analysis
 | `parse-rust` | Parse with pure Rust parser |
 | `bump-version` | Bump version numbers across project |
 | `publish-crates` | Non-publishing package rehearsal; no release-readiness claim |
-| `publish-vscode` | Refuses direct publication; follow the reviewed publication transaction |
+| `publish-vscode` | Refuses direct publication; follow `docs/release/RUNBOOK.md` |
 | `features` | Manage feature catalog and LSP compliance |
 
 ### Features

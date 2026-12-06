@@ -20,6 +20,8 @@ pub const HEXC: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 pub const HEXD: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 pub const HEXE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 pub const HEXF: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+pub const LIB_SOURCE_TEXT: &str = "package App::Discount;\nsub discount { 1 }\n";
+pub const TEST_SOURCE_TEXT: &str = "use Test::More;\nis discount(), 1;\n";
 
 pub fn parse_id<T>(value: Option<T>) -> T {
     must_some_with(value, "test fixture identity uses canonical digest shape")
@@ -52,17 +54,45 @@ pub fn source(root: &WorkspaceRootId, path: &str, content: &str) -> SourceRefere
     }
 }
 
-pub fn range(start_byte: u64, end_byte: u64) -> SourceRange {
+pub fn positioned_range(
+    start_byte: u64,
+    end_byte: u64,
+    start_line: u64,
+    start_column: u64,
+    end_line: u64,
+    end_column: u64,
+) -> SourceRange {
     SourceRange {
         byte: ByteRange { start_byte, end_byte },
         display: Some(DisplayRange {
-            start: DisplayPosition { line: 1, column: 1 },
-            end: DisplayPosition { line: 1, column: end_byte - start_byte + 1 },
+            start: DisplayPosition { line: start_line, column: start_column },
+            end: DisplayPosition { line: end_line, column: end_column },
             line_base: LineBase::One,
             column_base: ColumnBase::One,
             column_encoding: ColumnEncoding::Utf8Bytes,
         }),
     }
+}
+
+pub fn positioned_anchor(
+    id_hex: &str,
+    source: &SourceReference,
+    start: u64,
+    end: u64,
+    start_line: u64,
+    start_column: u64,
+    end_line: u64,
+    end_column: u64,
+) -> SourceAnchor {
+    SourceAnchor {
+        source_anchor_id: parse_id(SourceAnchorId::from_sha256_hex(id_hex)),
+        source: source.clone(),
+        range: positioned_range(start, end, start_line, start_column, end_line, end_column),
+    }
+}
+
+pub fn range(start_byte: u64, end_byte: u64) -> SourceRange {
+    positioned_range(start_byte, end_byte, 1, 1, 1, end_byte - start_byte + 1)
 }
 
 pub fn anchor(id_hex: &str, source: &SourceReference, start: u64, end: u64) -> SourceAnchor {
@@ -132,9 +162,8 @@ pub fn all_classes() -> Vec<FactClass> {
 
 pub fn fixture_packet() -> FactsPacketV2 {
     let (project_id, root_id) = project();
-    let lib =
-        source(&root_id, "lib/App/Discount.pm", "package App::Discount;\nsub discount { 1 }\n");
-    let test_source = source(&root_id, "t/discount.t", "use Test::More;\nis discount(), 1;\n");
+    let lib = source(&root_id, "lib/App/Discount.pm", LIB_SOURCE_TEXT);
+    let test_source = source(&root_id, "t/discount.t", TEST_SOURCE_TEXT);
     let prov = provenance(HEX0, &lib);
     let prov_ref = prov.provenance_id.clone();
     let file_id = parse_id(FileFactId::from_sha256_hex(HEX2));
@@ -145,8 +174,9 @@ pub fn fixture_packet() -> FactsPacketV2 {
     let oracle_id = parse_id(OracleFactId::from_sha256_hex(HEX7));
     let change_id = parse_id(ChangeFactId::from_sha256_hex(HEX8));
 
-    let mut owner = owner_fact(HEX4, HEXA, file_id.clone(), &lib, prov_ref.clone(), 24, 48);
+    let mut owner = owner_fact(HEX4, HEXA, file_id.clone(), &lib, prov_ref.clone(), 23, 41);
     owner.owner_fact_id = owner_id.clone();
+    owner.anchor = positioned_anchor(HEXA, &lib, 23, 41, 2, 1, 2, 19);
 
     FactsPacketV2 {
         schema_version: WireSchemaVersion::V2,
@@ -250,7 +280,7 @@ pub fn fixture_packet() -> FactsPacketV2 {
                 change_id: change_id.clone(),
                 file_ref: file_id.clone(),
                 owner_ref: owner_id.clone(),
-                anchor: anchor(HEXE, &lib, 31, 35),
+                anchor: positioned_anchor(HEXE, &lib, 38, 39, 2, 16, 2, 17),
                 behavior_hint: BehaviorHint::ReturnValue,
                 changed_content: ChangedContent {
                     changed_text_digest: digest("1"),
@@ -264,7 +294,7 @@ pub fn fixture_packet() -> FactsPacketV2 {
                 file_ref: test_file_id.clone(),
                 framework: TestFramework::TestMore,
                 name: "t/discount.t".to_owned(),
-                anchor: anchor(HEXF, &test_source, 0, 20),
+                anchor: positioned_anchor(HEXF, &test_source, 16, 33, 2, 1, 2, 18),
                 runner_hints: vec![RunnerKind::Prove],
                 confidence: Confidence::High,
                 provenance_refs: vec![prov_ref.clone()],
@@ -273,7 +303,7 @@ pub fn fixture_packet() -> FactsPacketV2 {
                 subtest_id: subtest_id.clone(),
                 test_ref: test_id.clone(),
                 name: "discount returns one".to_owned(),
-                anchor: anchor(HEX0, &test_source, 15, 35),
+                anchor: positioned_anchor(HEX0, &test_source, 16, 33, 2, 1, 2, 18),
                 confidence: Confidence::High,
                 provenance_refs: vec![prov_ref.clone()],
             }],
@@ -289,12 +319,12 @@ pub fn fixture_packet() -> FactsPacketV2 {
                     expected_expression: Some("1".to_owned()),
                     observed_sink: Some(ObservedSink {
                         expression: "is".to_owned(),
-                        range: Some(range(15, 35)),
+                        range: Some(positioned_range(16, 18, 2, 1, 2, 3)),
                     }),
                 },
                 relevance: OracleRelevance::ExactSink,
                 observer_domain: None,
-                anchor: anchor(HEX1, &test_source, 15, 35),
+                anchor: positioned_anchor(HEX1, &test_source, 16, 33, 2, 1, 2, 18),
                 confidence: Confidence::High,
                 provenance_refs: vec![prov_ref.clone()],
             }],
@@ -314,7 +344,7 @@ pub fn fixture_packet() -> FactsPacketV2 {
                 kind: SemanticBoundaryKind::DynamicDispatch,
                 file_ref: file_id.clone(),
                 owner_ref: Some(owner_id.clone()),
-                anchor: Some(anchor(HEX4, &lib, 40, 46)),
+                anchor: Some(positioned_anchor(HEX4, &lib, 27, 35, 2, 5, 2, 13)),
                 confidence: Confidence::Medium,
                 provenance_refs: vec![prov_ref.clone()],
             }],

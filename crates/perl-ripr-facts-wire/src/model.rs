@@ -214,7 +214,7 @@ impl JsonSchema for LogicalPath {
             "pattern": "^[^/]+(?:/[^/]+)*$",
             "allOf": [
                 {"not": {"pattern": "\\x5c"}},
-                {"not": {"pattern": "[\\x00-\\x1f\\x7f]"}},
+                {"not": {"pattern": "[\\x00-\\x1f\\x7f\\u0080-\\u009f]"}},
                 {"not": {"pattern": "^[A-Za-z]:"}},
                 {"not": {"pattern": "(?:^|/)\\.\\.?(?:/|$)"}}
             ]

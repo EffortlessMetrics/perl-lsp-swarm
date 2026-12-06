@@ -3,7 +3,7 @@
   "packet_id": "packet:sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "packet_disposition": "complete",
   "integrity": {
-    "schema_digest": "sha256:fbcfdddb97035eee8b37ee41f8969643b20974a4ef300cf6aec78c924255b4ac",
+    "schema_digest": "sha256:c8172390d0b15f48beae93333a05458a610d30dcc055e9f37d27d849f33242fa",
     "packet_digest": null,
     "semantic_fingerprint": null,
     "packet_digest_algorithm": "sha256",
@@ -234,17 +234,17 @@
           },
           "range": {
             "byte": {
-              "start_byte": 24,
-              "end_byte": 48
+              "start_byte": 23,
+              "end_byte": 41
             },
             "display": {
               "start": {
-                "line": 1,
+                "line": 2,
                 "column": 1
               },
               "end": {
-                "line": 1,
-                "column": 25
+                "line": 2,
+                "column": 19
               },
               "line_base": "one",
               "column_base": "one",
@@ -276,17 +276,17 @@
           },
           "range": {
             "byte": {
-              "start_byte": 31,
-              "end_byte": 35
+              "start_byte": 38,
+              "end_byte": 39
             },
             "display": {
               "start": {
-                "line": 1,
-                "column": 1
+                "line": 2,
+                "column": 16
               },
               "end": {
-                "line": 1,
-                "column": 5
+                "line": 2,
+                "column": 17
               },
               "line_base": "one",
               "column_base": "one",
@@ -324,17 +324,17 @@
           },
           "range": {
             "byte": {
-              "start_byte": 0,
-              "end_byte": 20
+              "start_byte": 16,
+              "end_byte": 33
             },
             "display": {
               "start": {
-                "line": 1,
+                "line": 2,
                 "column": 1
               },
               "end": {
-                "line": 1,
-                "column": 21
+                "line": 2,
+                "column": 18
               },
               "line_base": "one",
               "column_base": "one",
@@ -369,17 +369,17 @@
           },
           "range": {
             "byte": {
-              "start_byte": 15,
-              "end_byte": 35
+              "start_byte": 16,
+              "end_byte": 33
             },
             "display": {
               "start": {
-                "line": 1,
+                "line": 2,
                 "column": 1
               },
               "end": {
-                "line": 1,
-                "column": 21
+                "line": 2,
+                "column": 18
               },
               "line_base": "one",
               "column_base": "one",
@@ -408,17 +408,17 @@
             "expression": "is",
             "range": {
               "byte": {
-                "start_byte": 15,
-                "end_byte": 35
+                "start_byte": 16,
+                "end_byte": 18
               },
               "display": {
                 "start": {
-                  "line": 1,
+                  "line": 2,
                   "column": 1
                 },
                 "end": {
-                  "line": 1,
-                  "column": 21
+                  "line": 2,
+                  "column": 3
                 },
                 "line_base": "one",
                 "column_base": "one",
@@ -442,17 +442,17 @@
           },
           "range": {
             "byte": {
-              "start_byte": 15,
-              "end_byte": 35
+              "start_byte": 16,
+              "end_byte": 33
             },
             "display": {
               "start": {
-                "line": 1,
+                "line": 2,
                 "column": 1
               },
               "end": {
-                "line": 1,
-                "column": 21
+                "line": 2,
+                "column": 18
               },
               "line_base": "one",
               "column_base": "one",
@@ -500,17 +500,17 @@
           },
           "range": {
             "byte": {
-              "start_byte": 40,
-              "end_byte": 46
+              "start_byte": 27,
+              "end_byte": 35
             },
             "display": {
               "start": {
-                "line": 1,
-                "column": 1
+                "line": 2,
+                "column": 5
               },
               "end": {
-                "line": 1,
-                "column": 7
+                "line": 2,
+                "column": 13
               },
               "line_base": "one",
               "column_base": "one",

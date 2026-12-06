@@ -2,8 +2,8 @@
 mod fixture_support;
 
 use fixture_support::{
-    HEX0, HEX2, HEX4, HEX5, HEXA, HEXB, all_classes, fixture_packet, owner_fact, parse_id, project,
-    source,
+    HEX0, HEX2, HEX4, HEX5, HEXA, HEXB, LIB_SOURCE_TEXT, TEST_SOURCE_TEXT, all_classes,
+    fixture_packet, owner_fact, parse_id, project, source,
 };
 // The contract suite intentionally exercises the whole flat wire-type surface.
 #[allow(clippy::wildcard_imports)]
@@ -503,6 +503,33 @@ fn positive_fixture_files_round_trip_and_satisfy_generated_schema() {
     assert_eq!(
         partial.facts.limitations[0].code,
         OperationalLimitationCode::Unknown("future_operational_code".to_owned())
+    );
+}
+
+#[test]
+fn positive_fixture_ranges_fit_their_source_content() {
+    let packet = fixture_packet();
+    let lib_len = LIB_SOURCE_TEXT.len() as u64;
+    let test_len = TEST_SOURCE_TEXT.len() as u64;
+
+    for range in [
+        packet.facts.owners[0].anchor.range.byte.clone(),
+        packet.facts.changes[0].anchor.range.byte.clone(),
+        must_some(packet.facts.semantic_boundaries[0].anchor.clone()).range.byte,
+    ] {
+        assert!(range.end_byte <= lib_len, "lib range {range:?} exceeds fixture source");
+    }
+    for range in [
+        packet.facts.tests[0].anchor.range.byte.clone(),
+        packet.facts.subtests[0].anchor.range.byte.clone(),
+        packet.facts.oracles[0].anchor.range.byte.clone(),
+    ] {
+        assert!(range.end_byte <= test_len, "test range {range:?} exceeds fixture source");
+    }
+    assert_eq!(packet.facts.owners[0].anchor.range.byte.end_byte, 41);
+    assert_eq!(
+        packet.facts.semantic_boundaries[0].anchor.as_ref().map(|a| a.range.byte.end_byte),
+        Some(35)
     );
 }
 
