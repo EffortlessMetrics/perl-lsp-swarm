@@ -1,6 +1,6 @@
 //! Capture-numbering conformance matrix tests (issue #7036).
 //!
-//! Loads versioned JSON fixtures under `tests/fixtures/conformance/` with
+//! Loads versioned JSON fixtures under `tests/fixtures/capture_conformance/` with
 //! programme `perl_regex_capture_conformance` and compares expected capture
 //! declarations against [`perl_regex::RegexAnalyzer::analyze_captures`].
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
@@ -62,7 +62,8 @@ struct CaptureFixtureFile {
     rows: Vec<CaptureFixtureRow>,
 }
 
-const FIXTURE_NUMBERING: &str = include_str!("fixtures/conformance/captures_numbering.json");
+const FIXTURE_NUMBERING: &str =
+    include_str!("fixtures/capture_conformance/captures_numbering.json");
 
 fn parse_fixture(json: &str, label: &str) -> CaptureFixtureFile {
     serde_json::from_str(json)
@@ -180,7 +181,8 @@ fn capture_fixture_ids_are_unique_globally() {
 
 #[test]
 fn capture_fixtures_on_disk_match_harness() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conformance");
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/capture_conformance");
     let mut on_disk = std::fs::read_dir(&dir)
         .unwrap_or_else(|err| panic!("read conformance dir: {err}"))
         .filter_map(|entry| entry.ok())
@@ -223,6 +225,11 @@ fn capture_fixture_schema_is_load_bearing() {
                 row.id
             );
             assert_eq!(row.owner_issue, 7036, "{file}/{}", row.id);
+            assert_eq!(
+                row.family, fixture.family,
+                "fixture {file}: row {:?} family {:?} != file family {:?}",
+                row.id, row.family, fixture.family
+            );
             assert!(row.id.starts_with(&row.family), "{file}/{} id must start with family", row.id);
         }
     }
