@@ -1,7 +1,7 @@
 //! Criterion throughput for `ExportSymbolExtractor` on large `qw` export lists.
 //!
-//! Covers the multi-byte delimiter slicing seam exercised by #17988 / #18020; the
-//! crate had correctness tests but no repeatable timing surface (#18031 §3).
+//! Times `ExportSymbolExtractor::extract` on large `our @EXPORT_OK = qw(…)` lists,
+//! including parse-side multi-byte `qw§…§` delimiters (#18031 §3).
 
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
 
@@ -32,11 +32,11 @@ fn exporter_with_export_ok_multibyte_delim(symbol_count: usize) -> String {
     )
 }
 
-fn extract_export_info(source: &str) -> usize {
-    let mut parser = Parser::new(source);
-    let ast = parser.parse().expect("fixture must parse");
-    let info = ExportSymbolExtractor::extract(&ast).expect("exporter fixture must extract");
-    info.optional_export.len()
+fn optional_export_count(ast: &perl_semantic_analyzer::Node) -> usize {
+    ExportSymbolExtractor::extract(ast)
+        .expect("exporter fixture must extract")
+        .optional_export
+        .len()
 }
 
 fn bench_export_qw_extract(c: &mut Criterion) {
@@ -49,7 +49,9 @@ fn bench_export_qw_extract(c: &mut Criterion) {
             BenchmarkId::new("paren_delimiter", count),
             &paren_source,
             |b, src| {
-                b.iter(|| black_box(extract_export_info(src)));
+                let mut parser = Parser::new(src);
+                let ast = parser.parse().expect("fixture must parse");
+                b.iter(|| black_box(optional_export_count(&ast)));
             },
         );
 
@@ -58,7 +60,9 @@ fn bench_export_qw_extract(c: &mut Criterion) {
             BenchmarkId::new("section_delimiter", count),
             &section_source,
             |b, src| {
-                b.iter(|| black_box(extract_export_info(src)));
+                let mut parser = Parser::new(src);
+                let ast = parser.parse().expect("fixture must parse");
+                b.iter(|| black_box(optional_export_count(&ast)));
             },
         );
     }
