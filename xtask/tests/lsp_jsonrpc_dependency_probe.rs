@@ -33,7 +33,7 @@ publish = false
 [workspace]
 
 [dependencies]
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.151"
 "#;
 
@@ -47,8 +47,8 @@ struct ReviewedRegistryPackage {
 const REVIEWED_DIRECT_PACKAGES: &[ReviewedRegistryPackage] = &[
     ReviewedRegistryPackage {
         name: "serde",
-        version: "1.0.229",
-        checksum: "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba",
+        version: "1.0.230",
+        checksum: "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9",
     },
     ReviewedRegistryPackage {
         name: "serde_json",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "{CRATES_IO_REGISTRY_SOURCE}"
 checksum = "{}"
 
