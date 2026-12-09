@@ -1,0 +1,239 @@
+"""Exercise the installed native router, checkout, receipt and terminal scripts."""
+import copy
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[2]
+REPO = "EffortlessMetrics/perl-lsp-swarm"
+REF = "refs/heads/gh-readonly-queue/main/pr-7-fixture"
+CASES = {
+    "rust-small": ("em-ci-routed-rust", "route-rust-small", "rust-small-github", "rust-small-result", "Perl LSP Rust Small Result"),
+    "ripr": ("ripr", "route-ripr", "ripr-github", "ripr", "ripr+ New Gap Gate"),
+}
+
+
+def step(job, step_id):
+    return next(s for s in job["steps"] if s.get("id") == step_id)
+
+
+class RoutedGroupProof(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.work, text=True).strip()
+        git("init", "-q")
+        for key in ("base", "head"):
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "--allow-empty", "-qm", key)
+            setattr(self, key, git("rev-parse", "HEAD"))
+        scripts = self.work / "scripts/ci"
+        scripts.mkdir(parents=True)
+        shutil.copyfile(ROOT / "scripts/ci/routed_group_proof.py", scripts / "routed_group_proof.py")
+        self.output = self.work / "output"
+        self.event_file = self.work / "event.json"
+        self.event = {"action": "checks_requested", "repository": {"full_name": REPO, "id": 1244101844},
+                      "merge_group": {"base_sha": self.base, "head_sha": self.head,
+                                      "base_ref": "refs/heads/main", "head_ref": REF}}
+        self.event_file.write_text(json.dumps(self.event))
+        self.env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME="merge_group",
+                        GITHUB_EVENT_PATH=str(self.event_file), GITHUB_SHA=self.head,
+                        GITHUB_WORKFLOW_SHA=self.head, GITHUB_REF=REF, GITHUB_REPOSITORY=REPO,
+                        GITHUB_REPOSITORY_ID="1244101844", GITHUB_RUN_ID="71", GITHUB_RUN_ATTEMPT="3",
+                        GITHUB_OUTPUT=str(self.output), GITHUB_STEP_SUMMARY=str(self.work / "summary"),
+                        GITHUB_ENV=str(self.work / "env"))
+        self.subject = ":".join((self.base, self.head, "71", "3"))
+
+    def load(self, lane):
+        name, self.route, self.hosted, self.result, self.canonical = CASES[lane]
+        self.flow = yaml.safe_load((ROOT / f".github/workflows/{name}.yml").read_text())
+        self.jobs = self.flow["jobs"]
+        self.env["GITHUB_WORKFLOW_REF"] = f"{REPO}/.github/workflows/{name}.yml@{REF}"
+        self.check = next(s["run"] for s in self.jobs[self.hosted]["steps"]
+                          if "routed_group_proof.py check" in s.get("run", ""))
+        self.record = step(self.jobs[self.hosted], "native_receipt")["run"]
+        self.verify = step(self.jobs[self.result], "native_result")["run"]
+
+    def shell(self, command, *, good=True, **env):
+        self.output.write_text("")
+        result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                                 "gh() { echo 'unexpected API access' >&2; return 97; }\n" + command],
+                                env=self.env | env, cwd=self.work, text=True, capture_output=True, timeout=8)
+        self.assertNotIn("unexpected API access", result.stderr)
+        if good:
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(self.output.read_text(), "")
+        return dict(row.split("=", 1) for row in self.output.read_text().splitlines())
+
+    def produce(self, lane):
+        env = dict(PRODUCT_RESULT="success")
+        if lane == "rust-small":
+            p = self.work / "target/receipts/rust-small-proof.json"
+            data = {"schema_version": "rust_small_proof.v1", "result": "success",
+                    "subject": {"git_sha": self.head, "worktree_dirty": False}}
+        else:
+            p = self.work / "target/receipts/quality/quality-gate-ripr.json"
+            data = {"schema_version": 1, "kind": "quality_gate", "mode": "enforce-new-ripr", "decision": "pass",
+                    "head": self.head, "ripr_pr": {"base_sha": self.base, "receipt_head_sha": self.head}}
+            env.update(UPLOAD_RESULT="success", ARTIFACT_ID="82", FRESH="true")
+        p.parent.mkdir(exist_ok=True, parents=True)
+        p.write_text(json.dumps(data))
+        return p, env
+
+    def test_workflow_bindings(self):
+        for lane in CASES:
+            self.load(lane)
+            hosted = self.jobs[self.hosted]
+            terminal = self.jobs[self.result]
+            route = self.jobs[self.route]
+            if lane == "ripr":
+                self.assertEqual(step(route, "route")["if"], "steps.freshness.outputs.target == ''")
+            for field, expr in route["outputs"].items():
+                self.assertIn(f"steps.route.outputs.{field}", expr)
+            self.assertEqual(hosted["outputs"]["group_receipt"], "${{ steps.native_receipt.outputs.receipt }}")
+            receipt = step(hosted, "native_receipt")
+            self.assertEqual(receipt["if"], "success() && github.event_name == 'merge_group'")
+            product = next(s for s in hosted["steps"] if s.get("name") == "Run Rust small lane") if lane == "rust-small" else step(hosted, "native_product")
+            if lane == "rust-small":
+                self.assertEqual(set(product), {"name", "shell", "run"})
+                self.assertEqual(receipt["env"]["PRODUCT_RESULT"], "${{ job.status }}")
+            else:
+                self.assertEqual(receipt["env"]["PRODUCT_RESULT"], "${{ steps.native_product.outcome }}")
+            self.assertEqual(terminal["name"], self.canonical)
+            self.assertEqual(terminal["if"], "always()")
+            verifier = step(terminal, "native_result")
+            self.assertEqual(verifier["if"], "always() && github.event_name == 'merge_group'")
+            self.assertEqual(verifier["env"], {"NATIVE_NEEDS": "${{ toJSON(needs) }}",
+                                                "TERMINAL_RESULT": "${{ steps.native_decision.outcome }}"})
+            self.assertLess(hosted["steps"].index(product), hosted["steps"].index(receipt))
+            self.assertLess(terminal["steps"].index(step(terminal, "native_decision")), terminal["steps"].index(verifier))
+
+    def test_ordinary_route_and_terminal(self):
+        for lane in CASES:
+            self.load(lane)
+            route = step(self.jobs[self.route], "route")
+            outputs = self.shell(route["run"], GITHUB_EVENT_NAME="pull_request", IS_PULL_REQUEST="true",
+                                 IS_FORK_PR="true", FORCE_TARGET="auto", GH_TOKEN="", ORG="example",
+                                 PR_AUTHOR_LOGIN="fixture", PR_AUTHOR_TYPE="User")
+            self.assertEqual(outputs["target"], "github")
+            self.assertNotEqual(outputs["reason"], "native_group_github_hosted")
+            self.shell(step(self.jobs[self.result], "native_decision")["run"],
+                       GITHUB_EVENT_NAME="pull_request", ROUTE_RESULT="success", ROUTER_TARGET="github",
+                       ROUTER_REASON=outputs["reason"], ROUTER_ERROR="false", IS_DRAFT_PR="false",
+                       GITHUB_RESULT="success", FALLBACK_RESULT="skipped", CX53_RESULT="skipped",
+                       CX43_RESULT="skipped", SELFHOSTED_RESULT="skipped", RIPR_GATE_DEADLINE_EPOCH="4102444800")
+
+    def test_ci_product_subject(self):
+        jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+        self.env["GITHUB_WORKFLOW_REF"] = f"{REPO}/.github/workflows/ci.yml@{REF}"
+        receipts = {}
+        for prerequisite in ("draft-pr-check", "preflight-latest-check"):
+            stamp = step(jobs[prerequisite], "native_subject")
+            self.assertEqual(stamp["if"], "github.event_name == 'merge_group'")
+            self.assertEqual(stamp["env"]["GROUP_BASE"], "${{ github.event.merge_group.base_sha }}")
+            receipts[prerequisite] = self.shell(stamp["run"], GROUP_BASE=self.base)["subject"]
+        for job_name in ("conflict-markers", "check-all-targets"):
+            job = jobs[job_name]
+            check = next(s for s in job["steps"] if "check ci" in s.get("run", ""))
+            self.assertEqual(check["if"], "github.event_name == 'merge_group'")
+            self.assertIn("always()", job["if"])
+            self.assertIn("github.event_name == 'merge_group'", job["if"])
+            self.assertLess(next(i for i,s in enumerate(job["steps"]) if "checkout@" in s.get("uses", "")),
+                            job["steps"].index(check))
+            values = dict(GUARD_RESULT="success", PREFLIGHT_RESULT="success", RUN_CI="true", IS_LATEST="true",
+                          GUARD_SUBJECT=receipts["draft-pr-check"], PREFLIGHT_SUBJECT=receipts["preflight-latest-check"])
+            self.shell(check["run"], **values)
+            for key, bad in (("GUARD_RESULT","skipped"), ("PREFLIGHT_RESULT","failure"), ("RUN_CI",""),
+                             ("GUARD_SUBJECT",""), ("PREFLIGHT_SUBJECT",self.subject + "0"),
+                             ("GITHUB_RUN_ID","72"), ("GITHUB_RUN_ATTEMPT","4"), ("IS_LATEST","false"), ("GITHUB_SHA",self.base), ("GITHUB_WORKFLOW_SHA",self.base)):
+                self.shell(check["run"], good=False, **(values | {key:bad}))
+
+    def test_real_native_entry_and_terminal(self):
+        for lane in CASES:
+            self.load(lane)
+            self.shell(self.check)
+            if lane == "ripr":
+                guard = next(s for s in self.jobs[self.hosted]["steps"] if s.get("name") == "Require immutable RIPR subject")
+                shutil.copyfile(ROOT / "scripts/ci/require-ripr-subject.sh", self.work / "scripts/ci/require-ripr-subject.sh")
+                self.shell(guard["run"], RIPR_BASE_SHA=self.base, RIPR_EVENT_HEAD_SHA=self.head, RIPR_EVALUATED_SHA=self.head)
+            outputs = self.shell(step(self.jobs[self.route], "route")["run"])
+            self.assertEqual(outputs["target"], "github")
+            _, env = self.produce(lane)
+            receipt = self.shell(self.record, **env)["receipt"]
+            needs = {k: {"result": "skipped", "outputs": {}} for k in self.jobs[self.result]["needs"]}
+            needs[self.route] = {"result": "success", "outputs": outputs}
+            needs[self.hosted] = {"result": "success", "outputs": {"group_receipt": receipt}}
+            decision_env = dict(ROUTE_RESULT="success", ROUTER_TARGET="github", ROUTER_REASON=outputs["reason"],
+                                GITHUB_RESULT="success", FALLBACK_RESULT="skipped", CX53_RESULT="skipped",
+                                CX43_RESULT="skipped", SELFHOSTED_RESULT="skipped", IS_DRAFT_PR="false",
+                                RIPR_GATE_DEADLINE_EPOCH="4102444800")
+            self.shell(step(self.jobs[self.result], "native_decision")["run"], **decision_env)
+            def check(rows, success=False, **extra):
+                return self.shell(self.verify, good=success, NATIVE_NEEDS=json.dumps(rows),
+                                  **({"TERMINAL_RESULT": "success"} | extra))
+            self.assertEqual(check(needs, success=True), {"subject": self.subject})
+            for change in ({"GITHUB_RUN_ATTEMPT": "4"}, {"GITHUB_RUN_ID": "72"}, {"TERMINAL_RESULT": "skipped"}):
+                check(needs, **change)
+            for status in ("failure", "skipped", "cancelled"):
+                wrong = copy.deepcopy(needs)
+                wrong[self.hosted]["result"] = status
+                check(wrong)
+            for drop in needs:
+                check({k: v for k, v in needs.items() if k != drop})
+            check(needs | {self.hosted: {"result": "success", "outputs": {}}})
+            other_subject = json.loads(receipt)
+            other_subject["subject"] = ":".join((self.base, "a" * 40, "71", "3"))
+            wrong = copy.deepcopy(needs)
+            wrong[self.hosted]["outputs"]["group_receipt"] = json.dumps(other_subject)
+            check(wrong)
+            wrong = copy.deepcopy(needs)
+            wrong[self.route]["outputs"]["target"] = "selfhosted"
+            check(wrong)
+            wrong = copy.deepcopy(needs)
+            next(v for k, v in wrong.items() if k not in {self.hosted, self.route})["result"] = "success"
+            check(wrong)
+
+    def test_reject_moved_checkout_bad_identity_and_bad_product(self):
+        for lane in CASES:
+            self.load(lane)
+            for key, value in (("GITHUB_EVENT_NAME", "pull_request"), ("GITHUB_SHA", self.base),
+                               ("GITHUB_WORKFLOW_SHA", self.base), ("GITHUB_WORKFLOW_REF", "other@" + REF),
+                               ("GITHUB_REF", "refs/heads/main"), ("GITHUB_REPOSITORY_ID", "1")):
+                self.shell(self.check, good=False, **{key: value})
+            subprocess.run(["git", "checkout", "-q", self.base], cwd=self.work, check=True)
+            self.shell(self.check, good=False)
+            subprocess.run(["git", "checkout", "-q", self.head], cwd=self.work, check=True)
+            wrong = copy.deepcopy(self.event)
+            wrong["merge_group"]["base_sha"] = "a" * 40
+            self.event_file.write_text(json.dumps(wrong))
+            self.shell(self.check, good=False)
+            self.event_file.write_text(json.dumps(self.event))
+            path, env = self.produce(lane)
+            self.shell(self.record, good=False, **(env | {"PRODUCT_RESULT": "failure"}))
+            if lane == "ripr":
+                for change in ({"UPLOAD_RESULT": "skipped"}, {"FRESH": "false"}, {"ARTIFACT_ID": ""}):
+                    self.shell(self.record, good=False, **(env | change))
+                data = json.loads(path.read_text())
+                data["ripr_pr"]["base_sha"] = self.head
+            else:
+                data = json.loads(path.read_text())
+                data["subject"]["git_sha"] = self.base
+            path.write_text(json.dumps(data))
+            self.shell(self.record, good=False, **env)
+            path.unlink()
+            self.shell(self.record, good=False, **env)
+
+
+if __name__ == "__main__":
+    unittest.main()

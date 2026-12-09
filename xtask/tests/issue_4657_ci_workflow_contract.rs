@@ -11,7 +11,11 @@ const WORKFLOW_POLICY_COMMAND: &str =
     "        run: cargo test -p xtask --bin xtask --locked -- workflow_policy_lint";
 const WORKFLOW_POLICY_STEP: &str =
     "      - name: Workflow policy CLI wiring (required merge surface)";
-const REQUIRED_JOB_IF: &str = "    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'";
+// Native groups must enter even with a failed prerequisite so the in-job check can
+// reject it. Other events need successful prerequisites and both affirmative outputs.
+const REQUIRED_JOB_IF: &str = "always() && (github.event_name == 'merge_group' || \
+    (success() && needs.draft-pr-check.outputs.run_ci == 'true' && \
+    needs.preflight-latest-check.outputs.is_latest == 'true'))";
 
 use serde_yaml_ng::Value;
 
@@ -80,7 +84,8 @@ fn required_step_wiring(
     expected_command: &str,
 ) -> Result<(), &'static str> {
     let job = job_block(workflow, "check-all-targets").ok_or("required job is absent")?;
-    if job.lines().filter(|line| *line == REQUIRED_JOB_IF).count() != 1 {
+    let parsed: Value = serde_yaml_ng::from_str(job).map_err(|_| "invalid required job YAML")?;
+    if parsed["check-all-targets"]["if"].as_str() != Some(REQUIRED_JOB_IF) {
         return Err("required job reachability changed");
     }
     if job.lines().any(|line| {
@@ -298,7 +303,10 @@ fn workflow_policy_cli_wiring_is_required() -> Result<(), Box<dyn std::error::Er
         "        run: bash scripts/ci/required-merge-surface.sh",
         "        run: just check-all-targets",
     );
-    let unreachable_job = ci.replace(REQUIRED_JOB_IF, "    if: false");
+    let unreachable_job = ci.replace(
+        "always() && (github.event_name == 'merge_group' ||",
+        "false && (github.event_name == 'merge_group' ||",
+    );
     let optional_job = ci.replacen(
         "  check-all-targets:\n",
         "  check-all-targets:\n    continue-on-error: true\n",
@@ -337,13 +345,21 @@ fn required_cache_harness_wiring_is_independently_enforced()
     assert_eq!(cache_harness_wiring(&ci), Ok(()));
 
     let job = job_block(&ci, "check-all-targets").ok_or("required job is absent")?;
-    let mutated_job = job.replacen(
-        REQUIRED_JOB_IF,
-        "    if: false\n        if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'",
-        1,
-    );
-    let copied_if = ci.replacen(job, &mutated_job, 1);
-    assert!(cache_harness_wiring(&copied_if).is_err());
+    for (old, replacement) in [
+        ("always()", "success()"),
+        ("github.event_name == 'merge_group'", "github.event_name == 'push'"),
+        ("'merge_group' ||", "'merge_group' &&"),
+        ("(success() &&", "(always() &&"),
+        ("outputs.run_ci == 'true'", "outputs.run_ci == 'false'"),
+        ("outputs.is_latest == 'true'", "outputs.is_latest != 'false'"),
+        // A nested condition cannot make an unreachable job run.
+        ("    if: >-", "    if: false\n    env:\n     COPIED_CONDITION: >-"),
+    ] {
+        let mutated_job = job.replacen(old, replacement, 1);
+        assert_ne!(job, mutated_job, "reachability mutation missed {old}");
+        let mutant = ci.replacen(job, &mutated_job, 1);
+        assert_eq!(cache_harness_wiring(&mutant), Err("required job reachability changed"));
+    }
     let orphaned = ci.replacen(
         "        run: bash scripts/ci/required-merge-surface.sh",
         "        run: echo orphaned",
