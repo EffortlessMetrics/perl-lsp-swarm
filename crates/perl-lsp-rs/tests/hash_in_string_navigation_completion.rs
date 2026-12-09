@@ -36,8 +36,7 @@ fn assert_definition_at_declaration(result: &Value, label: &str) -> TestResult {
 }
 
 fn definition_resolves_to_declaration(doc: &str, uri: &str, label: &str) -> TestResult {
-    let mut harness = LspHarness::new();
-    harness.initialize(None)?;
+    let (mut harness, _workspace) = LspHarness::with_workspace(&[])?;
     harness.open_document(uri, doc)?;
     harness.barrier();
 
@@ -85,8 +84,7 @@ fn definition_inside_quoted_text_still_refused() -> TestResult {
     // to suppress: the cursor is inside a string literal here, not in code
     // after it (#19206 review).
     let doc = "package Foo::Bar;\nmy $m = \"# use Foo::Bar\";\n";
-    let mut harness = LspHarness::new();
-    harness.initialize(None)?;
+    let (mut harness, _workspace) = LspHarness::with_workspace(&[])?;
     harness.open_document("file:///quoted_module.pl", doc)?;
     harness.barrier();
 
@@ -108,8 +106,7 @@ fn definition_inside_quoted_text_still_refused() -> TestResult {
 #[test]
 fn definition_inside_real_comment_still_refused() -> TestResult {
     let doc = "sub target_sub { return 1; }\nmy $x = 1; # target_sub();\n";
-    let mut harness = LspHarness::new();
-    harness.initialize(None)?;
+    let (mut harness, _workspace) = LspHarness::with_workspace(&[])?;
     harness.open_document("file:///real_comment.pl", doc)?;
     harness.barrier();
 
@@ -130,9 +127,16 @@ fn definition_inside_real_comment_still_refused() -> TestResult {
 
 #[test]
 fn completion_after_hash_in_string_offers_symbols() -> TestResult {
-    let doc = "sub target_sub { return 1; }\nmy $sep = \"#\"; targ\n";
-    let mut harness = LspHarness::new();
-    harness.initialize(None)?;
+    completion_offers_target("sub target_sub { return 1; }\nmy $sep = \"#\"; targ\n")
+}
+
+#[test]
+fn completion_after_array_last_index_offers_symbols() -> TestResult {
+    completion_offers_target("sub target_sub { return 1; }\nmy @a = (1,2); my $n = $#a; targ\n")
+}
+
+fn completion_offers_target(doc: &str) -> TestResult {
+    let (mut harness, _workspace) = LspHarness::with_workspace(&[])?;
     harness.open_document("file:///hash_completion.pl", doc)?;
     harness.barrier();
 
@@ -153,7 +157,7 @@ fn completion_after_hash_in_string_offers_symbols() -> TestResult {
         .unwrap_or_default();
     assert!(
         items.iter().any(|item| item.get("label").and_then(Value::as_str) == Some("target_sub")),
-        "completion after \"#\" string must offer target_sub, got: {result}"
+        "completion must offer target_sub in {doc:?}, got: {result}"
     );
     Ok(())
 }
@@ -161,8 +165,7 @@ fn completion_after_hash_in_string_offers_symbols() -> TestResult {
 #[test]
 fn completion_after_hash_in_regex_offers_symbols() -> TestResult {
     let doc = "sub target_sub { return 1; }\nmy $s = \"ab\"; $s =~ s/#.*//; targ\n";
-    let mut harness = LspHarness::new();
-    harness.initialize(None)?;
+    let (mut harness, _workspace) = LspHarness::with_workspace(&[])?;
     harness.open_document("file:///hash_regex_completion.pl", doc)?;
     harness.barrier();
 
@@ -192,8 +195,7 @@ fn completion_at_eof_after_hash_in_string_offers_symbols() -> TestResult {
     // No trailing newline: the cursor is at EOF, so the guard must classify
     // through the empty-range left-hand kind (code), not fail closed.
     let doc = "sub target_sub { return 1; }\nmy $sep = \"#\"; targ";
-    let mut harness = LspHarness::new();
-    harness.initialize(None)?;
+    let (mut harness, _workspace) = LspHarness::with_workspace(&[])?;
     harness.open_document("file:///hash_eof.pl", doc)?;
     harness.barrier();
 
@@ -223,8 +225,7 @@ fn completion_at_eof_inside_real_comment_still_empty() -> TestResult {
     // Paired with the EOF rescue above: the left-hand kind here is a real
     // comment, so the guard must still block.
     let doc = "sub target_sub { return 1; }\nmy $x = 1; # targ";
-    let mut harness = LspHarness::new();
-    harness.initialize(None)?;
+    let (mut harness, _workspace) = LspHarness::with_workspace(&[])?;
     harness.open_document("file:///comment_eof.pl", doc)?;
     harness.barrier();
 
@@ -252,8 +253,7 @@ fn completion_at_eof_inside_real_comment_still_empty() -> TestResult {
 #[test]
 fn completion_inside_real_comment_still_empty() -> TestResult {
     let doc = "sub target_sub { return 1; }\n# targ\n";
-    let mut harness = LspHarness::new();
-    harness.initialize(None)?;
+    let (mut harness, _workspace) = LspHarness::with_workspace(&[])?;
     harness.open_document("file:///comment_completion.pl", doc)?;
     harness.barrier();
 
@@ -274,4 +274,13 @@ fn completion_inside_real_comment_still_empty() -> TestResult {
         .unwrap_or_default();
     assert!(items.is_empty(), "completion inside a real comment must be empty, got: {result}");
     Ok(())
+}
+
+#[test]
+fn definition_after_array_last_index_resolves() -> TestResult {
+    definition_resolves_to_declaration(
+        "sub target_sub { return 1; }\nmy @a = (1,2); my $n = $#a; target_sub();\n",
+        "file:///array_last_index.pl",
+        "definition after $#a",
+    )
 }
