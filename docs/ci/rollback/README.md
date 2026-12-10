@@ -16,7 +16,7 @@ test "$(git rev-parse HEAD)" = "$B"
 test -z "$(git status --porcelain)"
 test "$(git rev-parse "$B:.github/workflows/pr-title-admission.yml")" = 34ba7480f1e0a7062e8139682c148a99092a9e0e
 test "$(git rev-parse "$B:scripts/ci/test_pr_title_admission.js")" = 3d2977ce0616b917a53ef84b63367b8f0dc177e5
-test "$(git rev-parse "$B:scripts/ci/validate_gate_enforcement_contract.py")" = 8776a789719e8fcc35ea8eb371a477fcf429ce2d
+test "$(git rev-parse "$B:scripts/ci/validate_gate_enforcement_contract.py")" = 9d11035bba8df258ff7274403647e48669b259a9
 test "$(git rev-parse "$B:xtask/src/tasks/workflow_trigger_lint.rs")" = 673773b38ac1c078f8ac43809b75fa9a381f7c9a
 test "$(git rev-parse "$B:.github/workflows/queue-phase-shadow.yml")" = e7c71a9dcf726a7092d10aa0fc77fd78c7731810
 test "$(git rev-parse "$B:scripts/ci/queue_phase_shadow.py")" = 4aff77c51ecffb6cc5e1b3afef4b9c470fef6597
@@ -33,7 +33,7 @@ Run the title entry tests, gate enforcement contract and Rust workflow-trigger l
 
 ## Restore full legacy PR CI on deliberate opt-in
 
-Use the source patch shipped beside this procedure on a new clean branch from the installed stage-one B. The patch updates the CI worker selection and its formatter inventory check. It binds the three paid producer files in the source seal and trigger registry. Keeping this file in the repository has no workflow subscription.
+Use the source patch shipped beside this procedure on a new clean branch from the installed stage-one B. The patch updates the CI worker selection and its formatter inventory check. It binds the three paid producer files in the source seal, gate enforcement contract and trigger registry. Keeping this file in the repository has no workflow subscription.
 
 Check the following preimage blob IDs at the installed shadow-free stage-one B. They bind the patch to file contents and survive a protected squash. A different blob needs a fresh comparison and review. The rest of main can move independently.
 
@@ -46,6 +46,7 @@ test "$(git rev-parse "$B:.github/workflows/em-ci-routed-rust.yml")" = 15b5d7f28
 test "$(git rev-parse "$B:.github/workflows/ripr.yml")" = cdc2847776115c7640322cd0a9979c1ad6c62c4f
 test "$(git rev-parse "$B:scripts/ci/hosted_formatter_producers.py")" = ba7f04a608602fc90ea6a211d886c6d2cb8b8cdc
 test "$(git rev-parse "$B:scripts/ci/test_hosted_formatter_producers.py")" = 6eea93ba7806c99ce5678fca8edd5211aa58781b
+test "$(git rev-parse "$B:scripts/ci/validate_gate_enforcement_contract.py")" = 0fddc8aac7f4c8fdb40237be77962f9508cb6b20
 test "$(git rev-parse "$B:xtask/src/tasks/workflow_trigger_lint.rs")" = d67b07bbba318e9aed9bd1deab7c0b735b501858
 git apply --check --index docs/ci/rollback/legacy-pr-qualification.patch
 git apply --index docs/ci/rollback/legacy-pr-qualification.patch

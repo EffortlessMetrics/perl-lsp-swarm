@@ -268,6 +268,23 @@ index 6eea93ba7806c99ce5678fca8edd5211aa58781b..1c38f5938c4ce45162e652018ec040bb
                                    ("scripts/ci/verify_rustfmt_receipt.py", "true")]:
              with self.subTest(changed=changed), self.assertRaisesRegex(AssertionError, "guarded canonical worker"):
                  self.validate(ci=prefix + "  legacy-rust-formatting:" + legacy.replace(original, changed))
+diff --git a/scripts/ci/validate_gate_enforcement_contract.py b/scripts/ci/validate_gate_enforcement_contract.py
+index 0fddc8aac7f4c8fdb40237be77962f9508cb6b20..ceca4f35f1e941bc2d930c17a5f3b3ac3b407c8f 100755
+--- a/scripts/ci/validate_gate_enforcement_contract.py
++++ b/scripts/ci/validate_gate_enforcement_contract.py
+@@ -491,9 +491,9 @@ ADMISSION_SHA256 = "248a2cf116bc0e95f26688d182e1c045ec7b40cbe0f6565b9466b0430837
+ # The branch and event tell us which label can be displayed. The reviewed whole
+ # workflow binds that expression to its router, incumbent worker and terminal.
+ PAID_PRODUCT_WORKFLOW_SHA256 = {
+-    ".github/workflows/ci.yml": "eef0b181a2ee34c49ffddf7d7ca8b3315482fa92d7e62cc4f22919a1f65d9bba",
+-    ".github/workflows/em-ci-routed-rust.yml": "2b72cfdc4480fe59a5cdd9b54bdd5b6783bc09a0c5853235dbe90785005f9c53",
+-    ".github/workflows/ripr.yml": "54052301f605c212b2dcb434861c5e5f27ed374b9f6963946ba624cf1c1128ed",
++    ".github/workflows/ci.yml": "f1e42914adf291f24f6fd9fb48d36efd11112dd33264043b0c465d09617cf902",
++    ".github/workflows/em-ci-routed-rust.yml": "e65c94f704301b79dcf6d5dfc023ed6b16215237e0db2dd049d48515a2e927a7",
++    ".github/workflows/ripr.yml": "725cc9b603b0290f640a3ca9da33eff6a849b22779d177f5cbe2fc6e15864045",
+ }
+ EVENT_NAME_SWITCH = re.compile(
+     r"\$\{\{\s*github\.event_name\s*==\s*'([a-z_]+)'\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\}\}"
 diff --git a/xtask/src/tasks/workflow_trigger_lint.rs b/xtask/src/tasks/workflow_trigger_lint.rs
 index d67b07bbba318e9aed9bd1deab7c0b735b501858..873541c4d695029de0d3e927134fbcfc1b48ca79 100644
 --- a/xtask/src/tasks/workflow_trigger_lint.rs

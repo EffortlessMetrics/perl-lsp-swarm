@@ -158,7 +158,7 @@ index 3d2977ce0616b917a53ef84b63367b8f0dc177e5..b2274adc25892f0112582ee1ed90ba24
 -  assert.deepEqual(outputs, {});
 -});
 diff --git a/scripts/ci/validate_gate_enforcement_contract.py b/scripts/ci/validate_gate_enforcement_contract.py
-index 8776a789719e8fcc35ea8eb371a477fcf429ce2d..bae926c4c006fc53fe127217a1b808d7205c1a5c 100755
+index 9d11035bba8df258ff7274403647e48669b259a9..0fddc8aac7f4c8fdb40237be77962f9508cb6b20 100755
 --- a/scripts/ci/validate_gate_enforcement_contract.py
 +++ b/scripts/ci/validate_gate_enforcement_contract.py
 @@ -487,7 +487,7 @@ def read_workflow_catalog(root: Path) -> dict[str, Workflow]:
@@ -167,9 +167,9 @@ index 8776a789719e8fcc35ea8eb371a477fcf429ce2d..bae926c4c006fc53fe127217a1b808d7
  ADMISSION_WORKFLOW = ".github/workflows/pr-title-admission.yml"
 -ADMISSION_SHA256 = "6849f699bb24339def700848294b6e59bba9e44fb802f6b12458500bef2e7be7"
 +ADMISSION_SHA256 = "248a2cf116bc0e95f26688d182e1c045ec7b40cbe0f6565b9466b0430837b9b2"
- EVENT_NAME_SWITCH = re.compile(
-     r"\$\{\{\s*github\.event_name\s*==\s*'([a-z_]+)'\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\}\}"
- )
+ # The branch and event tell us which label can be displayed. The reviewed whole
+ # workflow binds that expression to its router, incumbent worker and terminal.
+ PAID_PRODUCT_WORKFLOW_SHA256 = {
 diff --git a/xtask/src/tasks/workflow_trigger_lint.rs b/xtask/src/tasks/workflow_trigger_lint.rs
 index 673773b38ac1c078f8ac43809b75fa9a381f7c9a..d67b07bbba318e9aed9bd1deab7c0b735b501858 100644
 --- a/xtask/src/tasks/workflow_trigger_lint.rs
