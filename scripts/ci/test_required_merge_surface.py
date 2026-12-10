@@ -98,7 +98,8 @@ class RequiredMergeSurfaceTests(unittest.TestCase):
         self.assertEqual(steps[2]["id"], "prework")
         steps = steps[:2] + steps[3:]
         self.assertEqual(steps[8]["if"], "success() && github.event_name == 'pull_request'")
-        self.assertIn("verify_bootstrap_pr.py", steps[8]["run"])
+        self.assertIn("verify_bootstrap_pr.py", data["env"]["PAID_PR_ENTRY"])
+        self.assertIn('exec bash --noprofile --norc -c "$PAID_PR_ENTRY"', steps[8]["run"])
         self.assertEqual(steps[0]['name'], 'Require the exact CI subject and both prerequisites')
         self.assertEqual(steps[1]['with']['ref'], '${{ github.sha }}')
         self.assertEqual(steps[2]['name'], 'Verify checkout before compiling')

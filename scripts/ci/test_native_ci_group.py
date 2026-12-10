@@ -41,11 +41,13 @@ class NativeCI(NativeGitFixture):
                               env={**self.env,**(env or {})},capture_output=True,text=True)
 
     def test_ripr_bootstrap_verification_runs_on_each_pr_job(self):
-        jobs = yaml.safe_load((ROOT / '.github/workflows/ripr.yml').read_bytes())['jobs']
+        source = yaml.safe_load((ROOT / '.github/workflows/ripr.yml').read_bytes())
+        jobs = source['jobs']
         for job, step_id in [('route-ripr', 'bootstrap'), ('ripr-github', 'prework')]:
             step = next(s for s in jobs[job]['steps'] if s.get('id') == step_id)
             self.assertEqual(step['if'], "github.event_name == 'pull_request'")
-            self.assertIn('scripts/ci/verify_bootstrap_pr.py', step['run'])
+            self.assertIn('scripts/ci/verify_bootstrap_pr.py', source['env']['PAID_PR_ENTRY'])
+            self.assertIn('exec bash --noprofile --norc -c "$PAID_PR_ENTRY"', step['run'])
 
     def test_entry_and_landed_obligations(self):
         self.assertEqual(set(FLOW[True]),{'pull_request','merge_group','workflow_dispatch','push'})

@@ -34,6 +34,230 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
 
 env:
+  # Shared read-only admission source; each reader pins its literal bytes before execution.
+  PAID_PR_ENTRY: |
+    set -euo pipefail
+    export GH_HOST=github.com
+    policy_ref=$(gh api repos/EffortlessMetrics/perl-lsp-swarm/branches/main --jq 'select(.protected == true and .name == "main") | .commit.sha')
+    [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
+    if [[ "$policy_ref" == 92928657bd97896f741f4cd92971a79dfa70c7f8 ]]; then
+      python3 -IB - <<'LEGACY_REQUEST'
+    # This is the cold route's request selector, embedded in the reviewed workflow.
+    # It selects real work. It never publishes an installed verifier subject.
+    import hashlib
+    import json
+    import os
+    from pathlib import Path
+    import re
+    import subprocess
+
+    env = os.environ
+    repo = "EffortlessMetrics/perl-lsp-swarm"
+    branch = "ci/19326-native-qualification-source"
+    frozen = "92928657bd97896f741f4cd92971a79dfa70c7f8"
+    root = "b04fd1617d27adf2e019a747b8aaaa480e1e3723"
+    scripts = "0035a2813041ccc88f95bfb9a23965327a0ac34d"
+    ci = "a965faef947c0c0cac5d173e27c252f990737889"
+    routes = ("ci.yml", "em-ci-routed-rust.yml", "ripr.yml")
+
+    def require(condition, message):
+        if not condition:
+            raise SystemExit(message)
+
+    def get(path):
+        data = subprocess.check_output(["gh", "api", "--hostname", "github.com", f"repos/{repo}/{path}"])
+        return json.loads(data)
+
+    def tree(oid):
+        row = get("git/trees/" + oid)
+        require(row["sha"] == oid and row["truncated"] is False and isinstance(row["tree"], list),
+                "Protected Git tree incomplete")
+        entries = {entry["path"]: entry for entry in row["tree"]}
+        require(len(entries) == len(row["tree"]), "Ambiguous protected tree")
+        return entries
+
+    def child(oid, name, expected):
+        entry = tree(oid)[name]
+        require((entry["mode"], entry["type"], entry["sha"]) == ("040000", "tree", expected),
+                "Protected tree ancestry differs")
+
+    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
+    pr = event["pull_request"]
+    h, p = env["PR_HEAD"], env["GITHUB_SHA"]
+    actor, label = env["GITHUB_ACTOR"], event["label"]
+    ref = "refs/pull/19705/merge"
+    require(env["GITHUB_EVENT_NAME"] == "pull_request" and event["action"] == "labeled"
+            and event["number"] == 19705 and event["repository"]["id"] == 1244101844
+            and event["repository"]["full_name"] == repo and env["GITHUB_REPOSITORY"] == repo
+            and env["GITHUB_REPOSITORY_ID"] == "1244101844" and env["GITHUB_BASE_REF"] == "main"
+            and env["GITHUB_HEAD_REF"] == branch and env["GITHUB_REF"] == ref
+            and env["GITHUB_WORKFLOW_SHA"] == p and env["GITHUB_RUN_ATTEMPT"] == "1"
+            and env["GITHUB_WORKFLOW_REF"] in {f"{repo}/.github/workflows/{name}@{ref}" for name in routes}
+            and env["ADMISSION_BASE"] == frozen and all(re.fullmatch("[0-9a-f]{40}", s) for s in (h, p))
+            and len({h, p, frozen, "0"*40}) == 4 and re.fullmatch("[1-9][0-9]*", env["GITHUB_RUN_ID"])
+            and actor == event["sender"]["login"] == env["GITHUB_TRIGGERING_ACTOR"]
+            and re.fullmatch("[A-Za-z0-9-]+", actor)
+            and re.fullmatch("boot-" + p + "-[0-9a-f]{4}", label["name"]) and type(label["id"]) is int
+            and label["id"] > 0, "Not the exact first-install request")
+
+    def check_pr(row):
+        require(row["number"] == 19705 and row["state"] == "open" and row["draft"] is False
+                and row["base"]["ref"] == "main" and row["base"]["sha"] == frozen
+                and row["head"]["ref"] == branch and row["head"]["sha"] == h and row["merge_commit_sha"] == p
+                and all(row[key]["repo"]["id"] == 1244101844 and row[key]["repo"]["full_name"] == repo
+                        for key in ("head", "base"))
+                and [(item["id"], item["name"]) for item in row["labels"] if item["name"].startswith("boot-"+p+"-")]
+                    == [(label["id"], label["name"])], "PR or maintainer request changed")
+
+    def live():
+        check_pr(get("pulls/19705"))
+        main = get("branches/main")
+        require(main["protected"] is True and main["name"] == "main" and main["commit"]["sha"] == frozen,
+                "Protected main moved")
+        for path, expected_ref, expected_sha in [("heads/"+branch, "refs/heads/"+branch, h),
+                                                   ("pull/19705/merge", ref, p)]:
+            row = get("git/ref/"+path)
+            require(row["ref"] == expected_ref and row["object"]["type"] == "commit"
+                    and row["object"]["sha"] == expected_sha, "Live PR ref moved")
+        commit = get("git/commits/"+p)
+        require(commit["sha"] == p and [x["sha"] for x in commit["parents"]] == [frozen, h],
+                "Incorrect preview parents")
+        role = get("collaborators/"+actor+"/permission")
+        require(role["user"]["login"] == actor and (role["permission"]=="admin" or role.get("role_name")=="maintain"),
+                "Current actor cannot opt in")
+        history = []
+        for page in range(1, 1001):
+            rows = get(f"issues/19705/events?per_page=100&page={page}")
+            require(isinstance(rows, list), "Opt-in history unavailable")
+            history += [row for row in rows if row.get("event") in ("labeled","unlabeled")
+                        and row.get("label",{}).get("name") == label["name"]]
+            if len(rows) < 100:
+                break
+        else:
+            raise SystemExit("Incomplete opt-in history")
+        require(len(history) == 1 and history[0]["event"] == "labeled" and history[0]["actor"]["login"] == actor
+                and type(history[0]["id"]) is int and history[0]["id"] > 0, "Opt-in absent, withdrawn or reused")
+        return history[0]["id"], commit["tree"]["sha"]
+
+    check_pr(pr)
+    first = live()
+    base_commit = get("git/commits/"+frozen)
+    require(base_commit["sha"] == frozen and base_commit["tree"]["sha"] == root, "Unrecognized frozen base")
+    child(root, "scripts", scripts)
+    child(scripts, "ci", ci)
+    require("verify_bootstrap_pr.py" not in tree(ci), "Protected verifier is present")
+    # Bind the reviewed worker definitions as bytes, independent of Actions' job names.
+    # The one digest literal is normalized to avoid hashing itself. The label separately
+    # binds this authorized execution to the complete provider-issued P.
+    import base64
+    workflow_digest = env["FIRST_INSTALL_WORKFLOWS"]
+    inputs = {
+        "crates": ("040000", "00a7899176643e6c5755c90c98aedd1f917b8115"),
+        ".cargo": ("040000", "6f3cf9ef2ede6ce1753258d12d8f4d8b2e1ff43b"),
+        ".github/actions": ("040000", "bc0876b6ca1735ef4d2a830132f77243dbc61bfa"),
+        "scripts/lib": ("040000", "7be83f73f6f372d69511129ca84f168a05f30207"),
+        "scripts/ci/classify-ripr-lane-termination": ("100755", "06f5b5942f4efd49a6ee89e5f2f9e168010ea058"),
+        "scripts/ci/observe-xtask-build.sh": ("100644", "0daa1a874ff0217dbadcdb1f05be869b342d9c34"),
+        "scripts/ci/preserve-lane-log-tail.sh": ("100755", "45c9e9bb705299877b824d57a653e8fd5d4148f8"),
+        "scripts/ci/require-complete-ripr-check.sh": ("100644", "b44513e54b11cfa1e47392dad28b777ba52abc31"),
+        "scripts/ci/require-ripr-subject.sh": ("100644", "142bd7ead36702e01fafc8dfa358ef2124c484a1"),
+        "scripts/ci/summarize_pr_fast_gates.py": ("100755", "f983162191a7bb7ae398652a509f1742a75d2442"),
+        "scripts/ci/semver_pr_check.sh": ("100755", "c925776c533089b9f5dfc1111653dbced1374b1e"),
+        "scripts/ci/evaluate_ci_gate.py": ("100644", "31fe799cdd7b40a74d08525bbb59b8cdfe1ee4b2"),
+        "scripts/ci/receipts-to-junit.py": ("100755", "fc69376bb8b9cd619323479b1bbee9e2e0976ccf"),
+        ".ci/gate-policy.yaml": ("100644", "74750e88cd1d00ad86b62d243deef5b5c40ab853"),
+        ".ci/pr-smoke-footprint-baseline.json": ("100644", "875536f09c5eb0ee423ba1add7e2ccd1a7bd4fab"),
+        "Cargo.toml": ("100644", "ddb23738fecc1a55a79fa5c695e9c0727e1b28d1"),
+        "Cargo.lock": ("100644", "356783112d007213497032021e13736e729163ee"),
+        "justfile": ("100644", "2e8d562ceeb5e48f3a87c23ca18581ea9315d6f5"),
+        ".cargo/config.toml": ("100644", "60b6c2ae9063f03849b5822a5c4c4a660c794c7d"),
+        "rust-toolchain.toml": ("100644", "4549a6d80f7c2e58594337b7405cdc248d33e061"),
+        "rustfmt.toml": ("100644", "a3659dd40c94f6c9eceea59d5602b5b8557399c1"),
+        "scripts/ci/pr_smoke_disk_guard.py": ("100644", "6b637fe02ca971779f170c2cff68e5eb6da373a0"),
+        "scripts/ci/run_gate_shard.py": ("100644", "aa70576ddd3637540f97074a5d893e3bd8b05bd7"),
+        "scripts/ci/required-merge-surface.sh": ("100644", "e01b521dd4630128cda6795173ad7b4c61084efb"),
+        "xtask/src/tasks/gates.rs": ("100644", "adcc884d9eef94410775251a8c56d56ca65d801e"),
+        "xtask/src/tasks/ci_scope.rs": ("100644", "87bee76ef9ee74f880dc0b4693da088a859782a6"),
+        "xtask/src/tasks/ci_subject.rs": ("100644", "b7119f2c6c1d5d71a6337a429a123362199a6773"),
+        "xtask/src/tasks/inline_completion_quality.rs": ("100644", "46757cc171ca39e0afea1eee8fe30ac85ed013d8"),
+        "xtask/src/tasks/rust_small_proof.rs": ("100644", "c431f402df289de09e84ef13e1fb7522f676bd2a"),
+        "xtask/src/tasks/ripr_evidence.rs": ("100644", "d3ac830e3de116b148589bf58fc5f50471a1bfeb"),
+        "xtask/tests/ci_subject.rs": ("100644", "849be1db696068e1af5b45ca239518917f0311fe"),
+        "scripts/ci/rustfmt_check.py": ("100755", "0f21d19b5f05763d71940cb5bef2bd79bd66083f"),
+        "scripts/ci/verify_rustfmt_receipt.py": ("100644", "cf8413293c47509d95760913eeba176e03489cd5"),
+    }
+    def entries(oid):
+        doc = get("git/trees/" + oid + "?recursive=1")
+        require(doc["sha"] == oid and doc["truncated"] is False and isinstance(doc["tree"], list),
+                "Incomplete worker input tree")
+        result = {entry["path"]:entry for entry in doc["tree"]}
+        require(len(result) == len(doc["tree"]), "Ambiguous worker input tree")
+        return result
+
+    def file_oid(rows, name):
+        row = rows[name]
+        require(row["type"] == "blob" and row["mode"] in ("100644","100755"), "Invalid worker input mode")
+        return row["mode"], row["sha"]
+
+    # H executes PR Fast, P executes Compile and the two routed hosted workers.
+    head_commit = get("git/commits/"+h)
+    require(head_commit["sha"] == h, "Incorrect PR head commit")
+    require(head_commit["tree"]["sha"] == first[1], "The requested head and current preview trees differ")
+    for oid in [first[1]]:
+        files = entries(oid)
+        for name, expected in inputs.items():
+            require((files[name]["mode"], files[name]["sha"]) == tuple(expected) and
+                    files[name]["type"] == ("tree" if expected[0] == "040000" else "blob"), "Changed frozen worker input: " + name)
+        digest = hashlib.sha256()
+        for name in routes:
+            path = ".github/workflows/" + name
+            mode, blob = file_oid(files, path)
+            require(mode == "100644", "Unexpected producer mode")
+            row = get("git/blobs/" + blob)
+            require(row["sha"] == blob and row["encoding"] == "base64", "Wrong producer blob")
+            content = base64.b64decode("".join(row["content"].splitlines()), validate=True)
+            require(len(content) == row["size"] and hashlib.sha1(
+                b"blob "+str(len(content)).encode()+b"\0"+content).hexdigest() == blob, "Corrupt producer bytes")
+            masked, count = re.subn(rb"(?m)^( +export FIRST_INSTALL_WORKFLOWS=')[a-f0-9]{64}('$)", rb'\g<1><seal>\2', content)
+            require(count == (5 if name == "ci.yml" else 3), "Ambiguous producer source seal")
+            digest.update(path.encode() + b"\0" + masked + b"\0")
+        require(digest.hexdigest() == workflow_digest, "First-install worker commands or budgets changed")
+
+    require(live() == first, "Live opt-in, protected base, or preview changed")
+    with open(env["GITHUB_OUTPUT"], "a") as out:
+        print(f"legacy_execution={frozen}:{h}:{p}:{env['GITHUB_RUN_ID']}:1", file=out)
+    LEGACY_REQUEST
+    else
+      python3 -IB - "$policy_ref" <<'INSTALLED_TREE'
+    import json, subprocess, sys
+    def get(path):
+        return json.loads(subprocess.check_output(["gh","api","--hostname","github.com","repos/EffortlessMetrics/perl-lsp-swarm/"+path]))
+    def require(ok):
+        if not ok:
+            raise SystemExit("Installed policy has no complete regular-blob provenance at protected main")
+    base = sys.argv[1]
+    commit = get("git/commits/"+base)
+    require(commit["sha"] == base)
+    oid = commit["tree"]["sha"]
+    for name, mode, kind in (("scripts","040000","tree"), ("ci","040000","tree"),
+                             ("verify_bootstrap_pr.py","100644","blob")):
+        tree = get("git/trees/"+oid)
+        require(tree["sha"] == oid and tree["truncated"] is False and isinstance(tree["tree"], list))
+        rows = [row for row in tree["tree"] if row["path"] == name]
+        require(len(rows) == 1 and (rows[0]["mode"],rows[0]["type"]) == (mode,kind))
+        oid = rows[0]["sha"]
+    require(oid == "7f729f73df1b4c4474f205e86684a27f5229df81")
+    INSTALLED_TREE
+      policy_dir=$(mktemp -d)
+      trap 'rm -rf -- "$policy_dir"' EXIT
+      policy="$policy_dir/verifier.py"
+      gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
+      printf '%s  %s\n' '2770a4af486157a4865671735c40300682bef1b7dfe29bf3b00823052778eda1' "$policy" | sha256sum -c -
+      GITHUB_OUTPUT="$policy_dir/receipt" python3 -IB "$policy"
+      expected="subject=$ADMISSION_BASE:$PR_HEAD:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
+      cmp -s "$policy_dir/receipt" <(printf '%s\n' "$expected") || { echo "::error::Missing exact installed verifier subject" >&2; exit 1; }
+      printf '%s\n' "$expected" >> "$GITHUB_OUTPUT"
+    fi
   ADMISSION_BASE: ${{ github.event.pull_request.base.sha }}
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -47,7 +271,7 @@ jobs:
       github.repository_id == '1244101844' && github.event.pull_request.base.repo.id == 1244101844 &&
       github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.draft == false &&
       github.event.pull_request.base.ref == 'main' && github.sha == github.event.pull_request.merge_commit_sha &&
-      (github.event.pull_request.base.sha != 'c0f1524410e458fc11ecfcec447d89f3155cb3bd' ||
+      (github.event.pull_request.base.sha != '92928657bd97896f741f4cd92971a79dfa70c7f8' ||
         (github.event.number == 19705 && github.head_ref == 'ci/19326-native-qualification-source')) &&
       startsWith(github.event.label.name, format('boot-{0}-', github.sha)))
     runs-on: ubuntu-latest
@@ -66,33 +290,31 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          # Derive the policy ref from protected main; prior job steps cannot nominate it.
-          export GH_HOST=github.com
-          policy_ref=$(gh api repos/EffortlessMetrics/perl-lsp-swarm/branches/main --jq 'select(.protected == true and .name == "main") | .commit.sha')
-          [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
-          if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
-            [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
-            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
-          fi
-          policy_dir=$(mktemp -d)
-          trap 'rm -rf -- "$policy_dir"' EXIT
-          policy="$policy_dir/verifier.py"
-          gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
-          GITHUB_OUTPUT="$policy_dir/receipt" python3 -IB "$policy"
-          expected="subject=$ADMISSION_BASE:$PR_HEAD:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
-          if ! cmp -s "$policy_dir/receipt" <(printf '%s\n' "$expected"); then
-            echo "::error::Protected verifier did not return exactly the current PR subject." >&2
-            exit 1
-          fi
-          printf '%s\n' "$expected" >> "$GITHUB_OUTPUT"
+          printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
+          unset BASH_ENV
+          exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
 
       - name: Select the verified first-install worker
         id: install_route
         if: github.event_name == 'pull_request' && steps.bootstrap.outcome == 'success'
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          INSTALLED_SUBJECT: ${{ steps.bootstrap.outputs.subject }}
+          LEGACY_EXECUTION: ${{ steps.bootstrap.outputs.legacy_execution }}
         run: |
+          set -euo pipefail
+          expected="$ADMISSION_BASE:$PR_HEAD:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
+          if [[ "$ADMISSION_BASE" == 92928657bd97896f741f4cd92971a79dfa70c7f8 ]]; then
+            [[ -z "$INSTALLED_SUBJECT" && "$LEGACY_EXECUTION" == "$expected" ]]
+            reason=legacy_execution
+          else
+            [[ -z "$LEGACY_EXECUTION" && "$INSTALLED_SUBJECT" == "$expected" ]]
+            reason=verified_bootstrap
+          fi
           {
             echo 'target=github'
-            echo 'reason=verified_bootstrap'
+            echo "reason=$reason"
             echo 'error=false'
             echo 'fallback_allowed=true'
           } >> "$GITHUB_OUTPUT"
@@ -634,25 +856,10 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          # Derive the policy ref from protected main; prior job steps cannot nominate it.
-          export GH_HOST=github.com
-          policy_ref=$(gh api repos/EffortlessMetrics/perl-lsp-swarm/branches/main --jq 'select(.protected == true and .name == "main") | .commit.sha')
-          [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
-          if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
-            [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
-            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
-          fi
-          policy_dir=$(mktemp -d)
-          trap 'rm -rf -- "$policy_dir"' EXIT
-          policy="$policy_dir/verifier.py"
-          gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
-          GITHUB_OUTPUT="$policy_dir/receipt" python3 -IB "$policy"
-          expected="subject=$ADMISSION_BASE:$PR_HEAD:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
-          if ! cmp -s "$policy_dir/receipt" <(printf '%s\n' "$expected"); then
-            echo "::error::Protected verifier did not return exactly the current PR subject." >&2
-            exit 1
-          fi
-          printf '%s\n' "$expected" >> "$GITHUB_OUTPUT"
+          printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
+          unset BASH_ENV
+          exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
 
       - name: Check bootstrap preview identity
         if: github.event_name == 'pull_request'
@@ -765,7 +972,7 @@ jobs:
           cargo run -p xtask --profile agent --locked -- rust-small-proof
 
   rust-small-result:
-    name: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.route-rust-small.result == 'success' && needs.route-rust-small.outputs.reason == 'verified_bootstrap')) && 'Perl LSP Rust Small Result' || 'Rust Small maintenance result' }}
+    name: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.route-rust-small.result == 'success' && (needs.route-rust-small.outputs.reason == 'verified_bootstrap' || needs.route-rust-small.outputs.reason == 'legacy_execution'))) && 'Perl LSP Rust Small Result' || 'Rust Small maintenance result' }}
     needs:
       - route-rust-small
       - rust-small-cx53
@@ -773,7 +980,7 @@ jobs:
       - rust-small-github
       - rust-small-fallback
     if: >-
-      (github.event_name != 'pull_request' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.route-rust-small.result == 'success' && needs.route-rust-small.outputs.reason == 'verified_bootstrap')) &&
+      (github.event_name != 'pull_request' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.route-rust-small.result == 'success' && (needs.route-rust-small.outputs.reason == 'verified_bootstrap' || needs.route-rust-small.outputs.reason == 'legacy_execution'))) &&
       (always())
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -1505,22 +1712,7 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          # Derive the policy ref from protected main; prior job steps cannot nominate it.
-          export GH_HOST=github.com
-          policy_ref=$(gh api repos/EffortlessMetrics/perl-lsp-swarm/branches/main --jq 'select(.protected == true and .name == "main") | .commit.sha')
-          [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
-          if [[ "$policy_ref" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]; then
-            [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
-            policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
-          fi
-          policy_dir=$(mktemp -d)
-          trap 'rm -rf -- "$policy_dir"' EXIT
-          policy="$policy_dir/verifier.py"
-          gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
-          GITHUB_OUTPUT="$policy_dir/receipt" python3 -IB "$policy"
-          expected="subject=$ADMISSION_BASE:$PR_HEAD:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
-          if ! cmp -s "$policy_dir/receipt" <(printf '%s\n' "$expected"); then
-            echo "::error::Protected verifier did not return exactly the current PR subject." >&2
-            exit 1
-          fi
-          printf '%s\n' "$expected" >> "$GITHUB_OUTPUT"
+          printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
+          unset BASH_ENV
+          exec bash --noprofile --norc -c "$PAID_PR_ENTRY"

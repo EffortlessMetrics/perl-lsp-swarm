@@ -99,7 +99,9 @@ class RoutedGroupProof(unittest.TestCase):
     def test_confirmed_bootstrap_runs_actual_router_and_result(self):
         for lane in CASES:
             self.load(lane)
-            outputs = self.shell(step(self.jobs[self.route], "install_route")["run"])
+            outputs = self.shell(step(self.jobs[self.route], "install_route")["run"],
+                                 ADMISSION_BASE=self.base, PR_HEAD=self.head, LEGACY_EXECUTION="",
+                                 INSTALLED_SUBJECT=f"{self.base}:{self.head}:{self.head}:71:3")
             self.assertEqual(outputs["reason"], "verified_bootstrap")
             context = dict(GITHUB_EVENT_NAME="pull_request", ROUTE_RESULT="success",
                            ROUTER_TARGET=outputs["target"], ROUTER_REASON=outputs["reason"],
@@ -113,6 +115,22 @@ class RoutedGroupProof(unittest.TestCase):
             self.shell(proof, WORKER_RESULT="success")
             for result in ("skipped", "failure", "cancelled", ""):
                 self.shell(proof, good=False, WORKER_RESULT=result)
+
+    def test_cold_and_installed_routes_cannot_consume_the_other_mode(self):
+        frozen = "92928657bd97896f741f4cd92971a79dfa70c7f8"
+        for lane in CASES:
+            self.load(lane)
+            command = step(self.jobs[self.route], "install_route")["run"]
+            for base in (frozen, self.base):
+                subject = f"{base}:{self.head}:{self.head}:71:1"
+                for installed, legacy in [(subject, ""), ("", subject), (subject, subject),
+                                          ("", ""), ("", subject[:-1]+"2")]:
+                    expected = (installed, legacy) == (("", subject) if base == frozen else (subject, ""))
+                    with self.subTest(lane=lane, base=base, installed=installed, legacy=legacy):
+                        outputs = self.shell(command, good=expected, ADMISSION_BASE=base, PR_HEAD=self.head,
+                                             GITHUB_RUN_ATTEMPT="1", INSTALLED_SUBJECT=installed, LEGACY_EXECUTION=legacy)
+                        if expected:
+                            self.assertEqual(outputs["reason"], "legacy_execution" if base == frozen else "verified_bootstrap")
 
     def test_landed_push_route_and_earned_verdict(self):
         for lane in CASES:

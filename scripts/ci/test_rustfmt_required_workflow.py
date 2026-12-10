@@ -138,7 +138,7 @@ def load_workflow(text: str | None = None) -> dict[str, Any]:
             # Any top-level key ends the previous section, so `concurrency`,
             # `permissions`, and `env` children cannot be mistaken for jobs.
             section = parsed.key if parsed.key == "jobs" else ""
-        elif section in {"jobs", "other-job"} and parsed and parsed.indent == 2:
+        elif section in {"jobs", "other-job", "formatter"} and parsed and parsed.indent == 2:
             section = "formatter" if parsed.key == JOB_ID else "other-job"
         elif section == "formatter" and parsed:
             value = yaml_structure._strip_scalar(parsed.value)
