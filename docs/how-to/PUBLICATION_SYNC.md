@@ -239,8 +239,8 @@ cargo xtask publication-sync plan \
 
 `plan` is read-only. It validates the manifest against
 `schemas/publication_sync_manifest.v1.schema.json`, verifies every declared
-release-input digest, proves the declared reconciliation receipt passed and
-reconciled exactly this `S` against this `R`, checks each projection row, and
+release-input digest, checks that the declared reconciliation receipt claims it
+passed and binds exactly this `S` to this `R`, checks each projection row, and
 emits a deterministic `pass|blocked|not_proven` receipt carrying the canonical
 manifest digest. It changes no branch, worktree, or tree.
 
@@ -598,8 +598,17 @@ Current ceiling: a valid source shape deterministically returns
 `source_profile_not_proven` / NOT_PROVEN. The source fixture contains shape-only
 digest placeholders; it is not evidence, a product qualification or a live
 observation. Digests alone never authenticate their producer. Self-declared
-control/result strings have no authority. Missing, stale, cross-subject,
-inaccessible or unauthenticated required evidence must remain blocked.
+control/result strings have no authority.
+
+Two statements about evidence, kept apart because they are not the same claim.
+*Today:* a valid source shape returns `source_profile_not_proven` before any
+declared input is read, so missing, stale, cross-subject, inaccessible or
+unauthenticated evidence does not produce `blocked` — it is never reached, and
+the verdict is NOT_PROVEN whatever that evidence looks like. *Under the
+admission rule this profile is staged for:* each of those conditions must keep
+a source manifest out of `pass`. Reading the second as a description of current
+behaviour would credit the planner with an evidence judgement it does not yet
+make.
 
 Enabling source success requires landed producer validation and reviewed
 trusted-base policy, complete reconciliation/required-port survival, independent
