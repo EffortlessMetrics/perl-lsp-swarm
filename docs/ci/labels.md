@@ -96,8 +96,10 @@ authorization boundary. On PRs targeting `main`, the nightly, tokmd and Perl ver
 workflows start their optional work when a maintainer applies its matching label to a
 non-draft PR. To request the same lane on an updated head, remove and reapply its label.
 Adding `queue-admission` does not start these lanes. On `master`, existing labels
-continue to select their lanes on ordinary non-draft PR updates. Workflow concurrency
-cancels stale-head work on `synchronize`.
+continue to select their lanes on ordinary non-draft PR updates. On `synchronize`, tokmd and the Perl version matrix cancel stale-head work
+in their shared PR concurrency group. Each explicitly requested nightly lane
+on a PR targeting `main` has its own concurrency group and can continue
+after another push.
 
 Coverage is not PR-label triggered. Use the scheduled/manual coverage workflow
 when coverage diagnostics are needed.
