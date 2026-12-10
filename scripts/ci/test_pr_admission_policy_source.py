@@ -17,8 +17,79 @@ PATH = "scripts/ci/verify_bootstrap_pr.py"
 
 
 class AdmissionPolicySource(unittest.TestCase):
+    def test_all_six_paid_readers_require_one_exact_receipt(self):
+        sites = {
+            "em-ci-routed-rust.yml": ("route-rust-small", "rust-small-github", "rust-small-result"),
+            "ripr.yml": ("route-ripr", "ripr-github", "ripr"),
+        }
+        base, head, preview = (char * 40 for char in "bac")
+        subject = f"subject={base}:{head}:{preview}:987:1\n"
+        cases = {
+            "valid": (subject, 0),
+            "missing": ("", 0),
+            "wrong base": (subject.replace(base, "d" * 40), 0),
+            "wrong head": (subject.replace(head, "d" * 40), 0),
+            "wrong preview": (subject.replace(preview, "d" * 40), 0),
+            "wrong run": (subject.replace(":987:", ":986:"), 0),
+            "wrong attempt": (subject.replace(":1\n", ":2\n"), 0),
+            "extra field": (subject + "other=1\n", 0),
+            "duplicate subject": (subject * 2, 0),
+            "extra newline": (subject + "\n", 0),
+            "missing newline": (subject.rstrip("\n"), 0),
+            "invalid bytes": (subject + "\x00", 0),
+            "failed after write": (subject, 9),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            gh = temp / "gh"
+            gh.write_text("""#!/bin/sh
+set -eu
+case "$2" in
+    repos/EffortlessMetrics/perl-lsp-swarm/branches/main) echo "$ADMISSION_BASE" ;;
+    -H)
+        test "$4" = "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$ADMISSION_BASE"
+        cat "$FIXTURE_POLICY" ;;
+    *) exit 2 ;;
+esac
+""")
+            gh.chmod(0o755)
+            policy = temp / "policy.py"
+            policy.write_text("""import os
+from pathlib import Path
+with Path(os.environ["GITHUB_OUTPUT"]).open("ab") as output:
+    output.write(Path(os.environ["FIXTURE_BYTES"]).read_bytes())
+raise SystemExit(int(os.environ["FIXTURE_EXIT"]))
+""")
+            output, payload = temp / "output", temp / "payload"
+            for filename, jobs in sites.items():
+                workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_bytes())
+                for job, step_id in zip(jobs, ("bootstrap", "prework", "bootstrap")):
+                    loader = next(s for s in workflow["jobs"][job]["steps"] if s.get("id") == step_id)
+                    condition = "github.event_name == 'pull_request'"
+                    if job == jobs[-1]:
+                        condition = "success() && " + condition
+                    self.assertEqual(loader["if"], condition)
+                    self.assertNotIn("continue-on-error", loader)
+                    self.assertNotIn("continue-on-error", workflow["jobs"][job])
+                    for case, (data, status) in cases.items():
+                        with self.subTest(workflow=filename, job=job, case=case):
+                            output.write_bytes(b"")
+                            payload.write_bytes(data.encode())
+                            env = dict(PATH=f"{temp}:{os.environ['PATH']}", ADMISSION_BASE=base,
+                                       PR_HEAD=head, GITHUB_SHA=preview, GITHUB_RUN_ID="987",
+                                       GITHUB_RUN_ATTEMPT="1", GITHUB_OUTPUT=str(output),
+                                       FIXTURE_POLICY=str(policy), FIXTURE_BYTES=str(payload),
+                                       FIXTURE_EXIT=str(status))
+                            proc = subprocess.run(["bash", "-c", loader["run"]], env=env,
+                                                  cwd=temp, capture_output=True, text=True)
+                            self.assertEqual(proc.returncode == 0, case == "valid", proc.stderr)
+                            self.assertEqual(output.read_bytes(), subject.encode() if case == "valid" else b"")
+                    with self.subTest(workflow=filename, job=job, case="head wiring"):
+                        self.assertEqual(loader["env"].get("PR_HEAD"), "${{ github.event.pull_request.head.sha }}")
+
+
     def test_all_verified_jobs_load_the_same_protected_policy(self):
-        commands = set()
+        sources = {}
         total = 0
         for workflow in sorted(ROUTES):
             source = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_bytes())
@@ -28,10 +99,15 @@ class AdmissionPolicySource(unittest.TestCase):
                       if step.get("id") in {"bootstrap", "prework"}]
             self.assertEqual(len(guards), 5 if workflow == "ci.yml" else 3)
             total += len(guards)
-            commands.update(guards)
+            self.assertEqual(len(set(guards)), 1)
+            sources[workflow] = guards[0]
         self.assertEqual(total, 11)
-        self.assertEqual(len(commands), 1)
-        self.exercise_loader(commands.pop())
+        self.assertEqual(sources["em-ci-routed-rust.yml"], sources["ripr.yml"])
+        # The protected base/first-install lookup is identical in every paid caller.
+        selections = {command.split("fi\n", 1)[0] for command in sources.values()}
+        self.assertEqual(len(selections), 1)
+        for command in set(sources.values()):
+            self.exercise_loader(command)
 
     def exercise_loader(self, command):
         with tempfile.TemporaryDirectory() as directory:
@@ -75,7 +151,7 @@ else:
                         (temp / "outputs").write_text("")
                         # A candidate process can export an ordinary environment variable.
                         # Neither that ref nor the deliberately invalid P verifier is authoritative.
-                        env.update(ADMISSION_BASE=b, ADMISSION_POLICY=p, GH_HOST="untrusted.invalid", GITHUB_EVENT_PATH=str(temp/"event"),
+                        env.update(ADMISSION_BASE=b, PR_HEAD=event["pull_request"]["head"]["sha"], ADMISSION_POLICY=p, GH_HOST="untrusted.invalid", GITHUB_EVENT_PATH=str(temp/"event"),
                                    GITHUB_OUTPUT=str(temp/"outputs"))
                         run = subprocess.run(["bash","-c",command], cwd=temp, text=True, capture_output=True,
                                              env={**os.environ,**env,"PATH":str(temp)+":"+os.environ["PATH"]})

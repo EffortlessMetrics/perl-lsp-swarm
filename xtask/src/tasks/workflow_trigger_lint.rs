@@ -460,10 +460,10 @@ fn evaluate_scoped_entry(
             Some("b511d636cf58d932d6f17f094d83fb4755d8b435d03660359a25e1a222cd38bf")
         }
         ".github/workflows/em-ci-routed-rust.yml" => {
-            Some("2440313da9a1b67060f60dc5612dbd15cae0c88bd95776c64930b99ee386052f")
+            Some("a79cbd3f1a07fe2387dc562a6078cbddc3129479dd67266c43c199537f904b2a")
         }
         ".github/workflows/ripr.yml" => {
-            Some("5bd9b93c53c374e1edae013346c4e70f7c20a85fbe9749778127faccc1f8fb32")
+            Some("aa52b6c6713ac158366460de706512864f73b3a9030b2ff0d81ee95b0e26cc24")
         }
         _ => None,
     };

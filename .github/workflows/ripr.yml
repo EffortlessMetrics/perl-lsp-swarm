@@ -99,6 +99,7 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           # Derive the policy ref from protected main; prior job steps cannot nominate it.
@@ -109,10 +110,17 @@ jobs:
             [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
             policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
           fi
-          policy=$(mktemp)
-          trap 'rm -f "$policy"' EXIT
+          policy_dir=$(mktemp -d)
+          trap 'rm -rf -- "$policy_dir"' EXIT
+          policy="$policy_dir/verifier.py"
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
-          python3 -IB "$policy"
+          GITHUB_OUTPUT="$policy_dir/receipt" python3 -IB "$policy"
+          expected="subject=$ADMISSION_BASE:$PR_HEAD:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
+          if ! cmp -s "$policy_dir/receipt" <(printf '%s\n' "$expected"); then
+            echo "::error::Protected verifier did not return exactly the current PR subject." >&2
+            exit 1
+          fi
+          printf '%s\n' "$expected" >> "$GITHUB_OUTPUT"
 
       # #16141: a run whose snapshot of the pull request head is no longer the
       # live head cannot produce a verdict anyone will merge. A check run
@@ -751,6 +759,7 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           # Derive the policy ref from protected main; prior job steps cannot nominate it.
@@ -761,10 +770,17 @@ jobs:
             [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
             policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
           fi
-          policy=$(mktemp)
-          trap 'rm -f "$policy"' EXIT
+          policy_dir=$(mktemp -d)
+          trap 'rm -rf -- "$policy_dir"' EXIT
+          policy="$policy_dir/verifier.py"
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
-          python3 -IB "$policy"
+          GITHUB_OUTPUT="$policy_dir/receipt" python3 -IB "$policy"
+          expected="subject=$ADMISSION_BASE:$PR_HEAD:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
+          if ! cmp -s "$policy_dir/receipt" <(printf '%s\n' "$expected"); then
+            echo "::error::Protected verifier did not return exactly the current PR subject." >&2
+            exit 1
+          fi
+          printf '%s\n' "$expected" >> "$GITHUB_OUTPUT"
 
       - name: Require immutable RIPR subject
         shell: bash
@@ -2464,6 +2480,7 @@ jobs:
         if: success() && github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           # Derive the policy ref from protected main; prior job steps cannot nominate it.
@@ -2474,7 +2491,14 @@ jobs:
             [[ "$GITHUB_REF" == refs/pull/19705/merge && "$GITHUB_HEAD_REF" == 'ci/19326-native-qualification-source' ]]
             policy_ref=0a18388ccb567da90bac3004c52aff1153a0d204
           fi
-          policy=$(mktemp)
-          trap 'rm -f "$policy"' EXIT
+          policy_dir=$(mktemp -d)
+          trap 'rm -rf -- "$policy_dir"' EXIT
+          policy="$policy_dir/verifier.py"
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
-          python3 -IB "$policy"
+          GITHUB_OUTPUT="$policy_dir/receipt" python3 -IB "$policy"
+          expected="subject=$ADMISSION_BASE:$PR_HEAD:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
+          if ! cmp -s "$policy_dir/receipt" <(printf '%s\n' "$expected"); then
+            echo "::error::Protected verifier did not return exactly the current PR subject." >&2
+            exit 1
+          fi
+          printf '%s\n' "$expected" >> "$GITHUB_OUTPUT"
