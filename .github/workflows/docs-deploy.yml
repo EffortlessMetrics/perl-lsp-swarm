@@ -122,16 +122,23 @@ jobs:
     runs-on: ubuntu-24.04
     needs: build
     steps:
-      - name: Check whether GitHub Pages is enabled
+      - name: Recheck the protected tip and Pages immediately before publication
         id: pages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -eu
+          set -euo pipefail
+          live=$(gh api --hostname github.com repos/EffortlessMetrics/perl-lsp-swarm/branches/main \
+            --jq 'select(.name == "main" and .protected == true) | .commit.sha')
+          if [[ "$live" != "$GITHUB_SHA" ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "The protected main tip has moved; skipping publication."
+            exit 0
+          fi
           status_code="$(curl -sS -o /dev/null -w '%{http_code}' \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${{ github.repository }}/pages")"
+            "https://api.github.com/repos/EffortlessMetrics/perl-lsp-swarm/pages")"
 
           if [ "${status_code}" = "200" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
