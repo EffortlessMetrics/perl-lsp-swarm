@@ -19,7 +19,7 @@
   },
   "ledger": "docs/swarm/source-syncs/0.18.0-reconciliation.json",
   "verdict": "pass",
-  "population_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "population_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "target_unique_commits": [],
   "excluded_merge_commits": [],
   "excluded_merge_ancestry": [],

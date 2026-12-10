@@ -1315,6 +1315,70 @@ mod tests {
         );
     }
 
+    /// The publication-sync reconciliation fixture claims to be output of this
+    /// producer, so its `population_digest` must be the digest this producer
+    /// would actually write for the population it carries. It shipped an
+    /// all-zeroes placeholder beside an empty `target_unique_commits`, which
+    /// `compute_population_digest` cannot emit — an empty population feeds the
+    /// hasher nothing and hashes to e3b0c442…. Nothing caught it: the planner
+    /// that consumes the fixture validates only that the digest is 64
+    /// characters of lowercase hex.
+    ///
+    /// The expected value comes from calling this producer rather than from a
+    /// literal or a reimplementation of the algorithm, so the control cannot
+    /// agree with a changed digest format by construction.
+    #[test]
+    fn the_publication_sync_reconciliation_fixture_carries_a_producible_digest() -> Result<()> {
+        const FIXTURE: &[u8] =
+            include_bytes!("../../../fixtures/publication_sync/reconciliation_receipt.json");
+
+        let receipt: serde_json::Value = serde_json::from_slice(FIXTURE)?;
+        let rows = receipt
+            .get("target_unique_commits")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| eyre!("the fixture has no target_unique_commits array"))?;
+        let population: Vec<CherryCommit> = rows
+            .iter()
+            .map(|row| CherryCommit {
+                commit: row
+                    .get("commit")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                subject: row
+                    .get("subject")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                parents: row
+                    .get("parents")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|parents| {
+                        parents
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect();
+
+        let declared = receipt
+            .get("population_digest")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| eyre!("the fixture has no population_digest"))?;
+        let producible = compute_population_digest(&population);
+        if declared != producible {
+            return Err(eyre!(
+                "the fixture declares population_digest {declared}, but this producer would write \
+                 {producible} for its {} recorded commit(s)",
+                population.len()
+            ));
+        }
+        Ok(())
+    }
+
     #[test]
     fn product_path_heuristic_flags_runtime_and_test_work() {
         for path in [

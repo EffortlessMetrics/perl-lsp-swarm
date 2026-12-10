@@ -11,7 +11,7 @@
     {
       "id": "reconciliation",
       "path": "docs/swarm/source-syncs/0.18.0-reconciliation-receipt.json",
-      "digest": "sha256:288dc1556e3b11bd941cea6c6f51ec8ff7c3f9a0356823a671fbb90e28a9863e"
+      "digest": "sha256:a3eec0da92fbc9b4e9c7d9c27e16c8348ffb5b9b5343f2f63f2d1c0f0e2d4af2"
     },
     {
       "id": "prepared_topology",
