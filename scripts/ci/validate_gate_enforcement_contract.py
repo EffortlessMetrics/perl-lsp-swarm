@@ -488,6 +488,13 @@ def read_workflow_catalog(root: Path) -> dict[str, Workflow]:
 # workflow body are pinned together; any change requires reviewing both.
 ADMISSION_WORKFLOW = ".github/workflows/pr-title-admission.yml"
 ADMISSION_SHA256 = "6849f699bb24339def700848294b6e59bba9e44fb802f6b12458500bef2e7be7"
+# The branch and event tell us which label can be displayed. The reviewed whole
+# workflow binds that expression to its router, incumbent worker and terminal.
+PAID_PRODUCT_WORKFLOW_SHA256 = {
+    ".github/workflows/ci.yml": "eef0b181a2ee34c49ffddf7d7ca8b3315482fa92d7e62cc4f22919a1f65d9bba",
+    ".github/workflows/em-ci-routed-rust.yml": "2b72cfdc4480fe59a5cdd9b54bdd5b6783bc09a0c5853235dbe90785005f9c53",
+    ".github/workflows/ripr.yml": "54052301f605c212b2dcb434861c5e5f27ed374b9f6963946ba624cf1c1128ed",
+}
 EVENT_NAME_SWITCH = re.compile(
     r"\$\{\{\s*github\.event_name\s*==\s*'([a-z_]+)'\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\}\}"
 )
@@ -506,7 +513,7 @@ def emitted_name(workflow: Workflow, job: Job, event: str) -> str | None:
         ".github/workflows/em-ci-routed-rust.yml": "needs.route-rust-small.result == 'success' && (needs.route-rust-small.outputs.reason == 'verified_bootstrap' || needs.route-rust-small.outputs.reason == 'legacy_execution')",
         ".github/workflows/ripr.yml": "needs.route-ripr.result == 'success' && (needs.route-ripr.outputs.reason == 'verified_bootstrap' || needs.route-ripr.outputs.reason == 'legacy_execution')",
     }
-    if workflow.path in sources:
+    if workflow.path in sources and workflow.sha256 == PAID_PRODUCT_WORKFLOW_SHA256[workflow.path]:
         prefix = "${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.run_attempt == 1 && " + sources[workflow.path] + ")) && "
         expression = job.name_expression or ""
         if expression.startswith(prefix):

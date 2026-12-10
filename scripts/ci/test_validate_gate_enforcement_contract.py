@@ -376,6 +376,8 @@ class ContractTests(unittest.TestCase):
             job = flow.jobs[job_id]
             for event in ("merge_group", "pull_request"):
                 self.assertEqual(contract.emitted_name(flow, job, event), context)
+                self.assertIsNone(contract.emitted_name(flow._replace(sha256="0" * 64), job, event))
+                self.assertIsNone(contract.emitted_name(flow._replace(path="other.yml"), job, event))
                 for source, replacement in [("'legacy_execution'", "'unknown'"),
                                             (".result == 'success'", ".result != 'failure'"),
                                             ("github.run_attempt == 1", "true")]:
