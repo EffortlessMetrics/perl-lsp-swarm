@@ -17,7 +17,7 @@ test -z "$(git status --porcelain)"
 test "$(git rev-parse "$B:.github/workflows/pr-title-admission.yml")" = 34ba7480f1e0a7062e8139682c148a99092a9e0e
 test "$(git rev-parse "$B:scripts/ci/test_pr_title_admission.js")" = 3d2977ce0616b917a53ef84b63367b8f0dc177e5
 test "$(git rev-parse "$B:scripts/ci/validate_gate_enforcement_contract.py")" = 8776a789719e8fcc35ea8eb371a477fcf429ce2d
-test "$(git rev-parse "$B:xtask/src/tasks/workflow_trigger_lint.rs")" = b00c6f3ba6d4a3eebec0b221e75d0cc8e9c2479b
+test "$(git rev-parse "$B:xtask/src/tasks/workflow_trigger_lint.rs")" = 673773b38ac1c078f8ac43809b75fa9a381f7c9a
 test "$(git rev-parse "$B:.github/workflows/queue-phase-shadow.yml")" = e7c71a9dcf726a7092d10aa0fc77fd78c7731810
 test "$(git rev-parse "$B:scripts/ci/queue_phase_shadow.py")" = 4aff77c51ecffb6cc5e1b3afef4b9c470fef6597
 test "$(git rev-parse "$B:scripts/ci/test_queue_phase_shadow.py")" = fa359923d218636d8ce587c34e0bdd364d55ae63
@@ -33,25 +33,28 @@ Run the title entry tests, gate enforcement contract and Rust workflow-trigger l
 
 ## Restore full legacy PR CI on deliberate opt-in
 
-Use the source patch shipped beside this procedure on a new clean branch from the installed stage-one B. It is a patch to the CI workflow, its native, Codecov and merge-surface regression tests and the existing workflow-trigger source digest. Keeping this file in the repository has no workflow subscription.
+Use the source patch shipped beside this procedure on a new clean branch from the installed stage-one B. The patch updates the CI worker selection and its formatter inventory check. It binds the three paid producer files in the source seal and trigger registry. Keeping this file in the repository has no workflow subscription.
 
-Check the five preimage blob IDs at the installed shadow-free stage-one B. They bind the patch to file contents and survive a protected squash. A different blob needs a fresh comparison and review. The rest of main can move independently.
+Check the following preimage blob IDs at the installed shadow-free stage-one B. They bind the patch to file contents and survive a protected squash. A different blob needs a fresh comparison and review. The rest of main can move independently.
 
 ```sh
 set -eu
 test "$(git rev-parse HEAD)" = "$B"
 test -z "$(git status --porcelain)"
-test "$(git rev-parse "$B:.github/workflows/ci.yml")" = 40f11f405926d4c7ab9b818bf876c79955de12ec
-test "$(git rev-parse "$B:scripts/ci/test_native_ci_group.py")" = 3152676323edcc6922466c3c2a1bb5a5bf2312ed
-test "$(git rev-parse "$B:xtask/src/tasks/workflow_trigger_lint.rs")" = 0924891de038400115cca329ddc98510de3a36f8
-test "$(git rev-parse "$B:scripts/ci/test_codecov_test_results_workflows.py")" = 7950dfa46c9da4c89639a01a3279afdcc98b84ed
-test "$(git rev-parse "$B:scripts/ci/test_required_merge_surface.py")" = f1600d31307f1e57e30b6ed5800be04c198d9baa
+test "$(git rev-parse "$B:.github/workflows/ci.yml")" = 8a24cb8a4699e8f51b2930e7d498754e75fb6a6e
+test "$(git rev-parse "$B:.github/workflows/em-ci-routed-rust.yml")" = 15b5d7f288795ec3802fc6b25ef23dbde161e4b5
+test "$(git rev-parse "$B:.github/workflows/ripr.yml")" = cdc2847776115c7640322cd0a9979c1ad6c62c4f
+test "$(git rev-parse "$B:scripts/ci/hosted_formatter_producers.py")" = ba7f04a608602fc90ea6a211d886c6d2cb8b8cdc
+test "$(git rev-parse "$B:scripts/ci/test_hosted_formatter_producers.py")" = 6eea93ba7806c99ce5678fca8edd5211aa58781b
+test "$(git rev-parse "$B:xtask/src/tasks/workflow_trigger_lint.rs")" = d67b07bbba318e9aed9bd1deab7c0b735b501858
 git apply --check --index docs/ci/rollback/legacy-pr-qualification.patch
 git apply --index docs/ci/rollback/legacy-pr-qualification.patch
 git diff --cached --stat
 ```
 
-The patch restores the incumbent platform resolver, scoped Windows smoke, repository contract, public API and semver checks, PR smoke, independent PR-fast worker, eight merge-gate shards, CI Gate reducer, UX tests, and memory smoke to the paid PR lane. Their original commands and the independent Rust and RIPR producers stay in place. A separate Legacy public API qualification worker runs the full facade command on each approved preview. The registered public API producer stays on native groups and main/master pushes. Semver also runs in full on the approved preview. The separately required Rust Small worker enforces formatting on the paid preview. The canonical formatter receipt remains on its protected native and landed routes. The incumbent platform, Windows, repository contract, PR-fast, UX and memory workers check out H. The facade, semver, shards and Compile use P. Compile requires an exact H output after the substantive step succeeds in each of the three advisory jobs (repository contract and both PR-fast workers). A missing or stale output fails the join. The existing compile verdict additionally requires every restored substantive worker to succeed and the Windows verdict to agree with the scope. The CI Gate reducer consumes the compile result. The three Codecov upload steps explicitly exclude pull requests. Native G keeps its original commands and verdicts. Its compile worker may wait for the legacy CI dependencies shared with the PR route.
+On a paid PR, the subject guard publishes the exact base, head, preview, run and attempt after the applicable verifier has succeeded. The incumbent worker predicates consume that receipt on each authorized PR. On the installed bridge, only the protected-base verifier supplies it. The frozen first-install check remains restricted to its reviewed installer, base, worker definitions and label occurrence.
+
+The full paid lane runs the platform resolver, scoped Windows smoke, repository contract, public API, semver, both PR-fast jobs, eight merge-gate shards, CI Gate reducer, formatting, UX and memory smoke. Their commands, checkouts and budgets remain those of the first-install lane. The existing `First-install Rust formatting` check also runs on these paid PRs. The inventory check still verifies its exact admission condition and every canonical formatter step. The two PR-fast jobs report their own results. Compile, Conflict marker check, Rust Small and RIPR keep their own verdicts. Native merge groups and landed pushes retain their independent producers.
 
 Ordinary Draft, synchronize and Ready continue to select zero product PR jobs. After withdrawal lands, the optional read-only `queue-admission` label supplies the title when the protected B and preview P carry the same ordinary title workflow. A fresh `boot-<40-hex P>-<4-hex nonce>` from an authorized maintainer supplies the paid checks on that preview following exact live B/H/P and branch verification. Missing authorization fails the three initial verifier jobs before product workers start. Keep native coverage for the remaining advisory workflows. Reverting the repository wholesale to historical stock would also restore its ordinary PR triggers.
 
@@ -72,4 +75,4 @@ python3 -m unittest scripts.ci.test_pr_admission_policy_source scripts.ci.test_v
 node --test scripts/ci/test_pr_title_admission.js scripts/ci/test_merge_group_title_workflow.js
 ```
 
-Review the generated changes, run the actual compile/required-merge-surface commands under normal admission, and reprice the new PR, singleton G and landing from the final tree. Apply labels only after exact review and funding. The legacy PR route alone selected 27 GitHub-hosted jobs on the tested change and 28 on a Windows seam, with configured deadlines totaling 887 and 932 minutes respectively. Title, passive metadata, group, landing, retries and any future changes are additional. If B/H/P or authorization changes, stop, remove the PR from the queue if necessary, cancel matching in-flight runs and rebind before a different attempt.
+Review the generated changes, run the actual compile/required-merge-surface commands under normal admission, and reprice the new PR, singleton G and landing from the final tree. Apply labels only after exact review and funding. The legacy PR route alone selected 28 GitHub-hosted jobs on the tested change and 29 on a Windows seam, with configured deadlines totaling 897 and 942 minutes respectively. Title, passive metadata, group, landing, retries and any future changes are additional. If B/H/P or authorization changes, stop, remove the PR from the queue if necessary, cancel matching in-flight runs and rebind before a different attempt.
