@@ -41,7 +41,7 @@ Check the following preimage blob IDs at the installed shadow-free stage-one B. 
 set -eu
 test "$(git rev-parse HEAD)" = "$B"
 test -z "$(git status --porcelain)"
-test "$(git rev-parse "$B:.ci/ci-cache/cache-inventory.v1.json")" = e5f3983a4dcb11d3c715e8d30425e97a295e3ca5
+test "$(git rev-parse "$B:.ci/ci-cache/cache-inventory.v1.json")" = 3eb16ee1053fc07be77c91556026e53caf652af7
 test "$(git rev-parse "$B:.github/workflows/ci.yml")" = 8a24cb8a4699e8f51b2930e7d498754e75fb6a6e
 test "$(git rev-parse "$B:.github/workflows/em-ci-routed-rust.yml")" = 15b5d7f288795ec3802fc6b25ef23dbde161e4b5
 test "$(git rev-parse "$B:.github/workflows/ripr.yml")" = cdc2847776115c7640322cd0a9979c1ad6c62c4f
