@@ -1,5 +1,5 @@
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index 515dd1eb50e2a6de889ebae3cea8773a05536f34..adef14e132bb7dc9010faf9b14b6eb7835065611 100644
+index 40f11f405926d4c7ab9b818bf876c79955de12ec..5333ad65e1224330dca99360fd0d403834cb7f75 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
 @@ -168,7 +168,7 @@ jobs:
@@ -531,15 +531,15 @@ index f1600d31307f1e57e30b6ed5800be04c198d9baa..52cb1950bd1dd1ee4346d996a22445ff
          steps = steps[:2] + steps[3:]
          self.assertEqual(steps[8]["if"], "success() && github.event_name == 'pull_request'")
 diff --git a/xtask/src/tasks/workflow_trigger_lint.rs b/xtask/src/tasks/workflow_trigger_lint.rs
-index bd7a1b1ca7a31964dfb40a748c6594ca2ffca9c1..5949e3565e22c4caa563a80b9688a664bdfc072a 100644
+index 0924891de038400115cca329ddc98510de3a36f8..31ce4bb8da0dd9e27f0d5737dbf2a4a6a647906e 100644
 --- a/xtask/src/tasks/workflow_trigger_lint.rs
 +++ b/xtask/src/tasks/workflow_trigger_lint.rs
 @@ -457,7 +457,7 @@ fn evaluate_scoped_entry(
      // Any changed source must earn a fresh digest against the bootstrap event tests.
      let bootstrap_digest = match workflow.as_str() {
          ".github/workflows/ci.yml" => {
--            Some("ed61efa3239eaeda5a7de88469249a75d4ad6d3fc7a393dbde01a323e9b6880a")
-+            Some("d57feecc3bd9019c6be3192d8ada06bd439395088f1524fa50f500674a2adefc")
+-            Some("b511d636cf58d932d6f17f094d83fb4755d8b435d03660359a25e1a222cd38bf")
++            Some("364c1a7a68ed78d683e298337bcd629c0995afd45891cc08c48f81a9402b120c")
          }
          ".github/workflows/em-ci-routed-rust.yml" => {
-             Some("1c794d5d8db0a67a253184eee3b07ad32ff624ffcf474374a7fd7d7c33d46fb8")
+             Some("2440313da9a1b67060f60dc5612dbd15cae0c88bd95776c64930b99ee386052f")

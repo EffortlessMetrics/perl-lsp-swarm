@@ -805,6 +805,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
+          REPAIR_BRANCH: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref || '' }}
           CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || '' }}
           # pull_request executes ci.yml from the synthetic merge tree
           # (github.sha), not the PR head. A base-only ci.yml advancement
@@ -816,6 +817,12 @@ jobs:
           probe_dir="$(mktemp -d)"
           trap 'rm -rf "$probe_dir"' EXIT
 
+          candidate_filter=latest
+          if [ "$EVENT_NAME" = pull_request ]; then
+            # A PR repair needs the dispatch receipt, even if another event at
+            # H reported the same check name. G keeps its current-attempt view.
+            candidate_filter=all
+          fi
           api_ok=true
           TRUSTED_SCRIPT_AVAILABLE=false
           read_main_sha() {
@@ -831,6 +838,33 @@ jobs:
               -H "X-GitHub-Api-Version: 2022-11-28" \
               "repos/${REPOSITORY}/contents/.github/workflows/ci.yml?ref=$1" \
               --jq '.sha' 2>"$probe_dir/workflow-$2.err"
+          }
+
+          # PR shards come from the dedicated repair dispatch. Verify both the
+          # workflow executed on H and its provider-recorded comparison base.
+          read_candidate_workflow_runs() {
+            local dispatch_blob=''
+            if [ "$EVENT_NAME" = pull_request ] && [ -n "$REPAIR_BRANCH" ]; then
+              dispatch_blob=$(read_workflow_sha "$CANDIDATE_SHA" dispatch) || dispatch_blob=''
+            fi
+            (
+              set -o pipefail
+              gh api --paginate --slurp \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${CANDIDATE_SHA}&per_page=100" |
+                jq --arg event "$EVENT_NAME" --arg branch "$REPAIR_BRANCH" \
+                  --arg dispatch "$dispatch_blob" --arg canonical "$MAIN_WORKFLOW_SHA" \
+                  --arg title "CI repair ${MAIN_SHA_BEFORE}..${CANDIDATE_SHA}" \
+                  --arg head "$CANDIDATE_SHA" '
+                    [.[].workflow_runs[] | select(.head_sha == $head)] |
+                    if $event == "merge_group" then map(select(.event == "merge_group"))
+                    else map(select($event == "pull_request" and .event == "workflow_dispatch" and
+                      $branch != "" and .head_branch == $branch and .display_title == $title and
+                      $dispatch != "" and $dispatch == $canonical))
+                      | [max_by(.id) | select(. != null and .status == "completed" and .run_attempt == 1)]
+                    end | [{workflow_runs: .}]'
+            )
           }
 
           # Read the branch immediately before and immediately after the
@@ -862,7 +896,7 @@ jobs:
             gh api --paginate --slurp \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              "repos/${REPOSITORY}/commits/${MAIN_SHA_BEFORE}/check-runs?per_page=100" \
+              "repos/${REPOSITORY}/commits/${MAIN_SHA_BEFORE}/check-runs?filter=all&per_page=100" \
               >"$probe_dir/main-runs.json" 2>"$probe_dir/main-runs.err" || {
                 : >"$probe_dir/main-runs.json"
                 api_ok=false
@@ -870,7 +904,7 @@ jobs:
             gh api --paginate --slurp \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${MAIN_SHA_BEFORE}&per_page=100" \
+              "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${MAIN_SHA_BEFORE}&event=push&branch=main&per_page=100" \
               >"$probe_dir/main-workflow-runs.json" 2>"$probe_dir/main-workflow-runs.err" || {
                 : >"$probe_dir/main-workflow-runs.json"
                 api_ok=false
@@ -878,16 +912,12 @@ jobs:
             gh api --paginate --slurp \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              "repos/${REPOSITORY}/commits/${CANDIDATE_SHA}/check-runs?per_page=100" \
+              "repos/${REPOSITORY}/commits/${CANDIDATE_SHA}/check-runs?filter=${candidate_filter}&per_page=100" \
               >"$probe_dir/candidate-runs.json" 2>"$probe_dir/candidate-runs.err" || {
                 : >"$probe_dir/candidate-runs.json"
                 api_ok=false
               }
-            gh api --paginate --slurp \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${CANDIDATE_SHA}&per_page=100" \
-              >"$probe_dir/candidate-workflow-runs.json" 2>"$probe_dir/candidate-workflow-runs.err" || {
+            read_candidate_workflow_runs >"$probe_dir/candidate-workflow-runs.json" 2>"$probe_dir/candidate-workflow-runs.err" || {
                 : >"$probe_dir/candidate-workflow-runs.json"
                 api_ok=false
               }
@@ -948,15 +978,11 @@ jobs:
             gh api --paginate --slurp \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              "repos/${REPOSITORY}/commits/${CANDIDATE_SHA}/check-runs?per_page=100" \
+              "repos/${REPOSITORY}/commits/${CANDIDATE_SHA}/check-runs?filter=${candidate_filter}&per_page=100" \
               >"$probe_dir/candidate-runs.json" 2>"$probe_dir/candidate-runs.err" || {
                 : >"$probe_dir/candidate-runs.json"
               }
-            gh api --paginate --slurp \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${CANDIDATE_SHA}&per_page=100" \
-              >"$probe_dir/candidate-workflow-runs.json" 2>"$probe_dir/candidate-workflow-runs.err" || {
+            read_candidate_workflow_runs >"$probe_dir/candidate-workflow-runs.json" 2>"$probe_dir/candidate-workflow-runs.err" || {
                 : >"$probe_dir/candidate-workflow-runs.json"
               }
             CANDIDATE_WORKFLOW_SHA=""
@@ -973,7 +999,7 @@ jobs:
             run_refusal --final
             refusal_status=$?
           fi
-          if [ "$refusal_status" -eq 1 ]; then
+          if [ "$refusal_status" -ne 0 ]; then
             exit 1
           fi
 

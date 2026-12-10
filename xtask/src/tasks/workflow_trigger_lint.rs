@@ -457,10 +457,10 @@ fn evaluate_scoped_entry(
     // Any changed source must earn a fresh digest against the bootstrap event tests.
     let bootstrap_digest = match workflow.as_str() {
         ".github/workflows/ci.yml" => {
-            Some("ed61efa3239eaeda5a7de88469249a75d4ad6d3fc7a393dbde01a323e9b6880a")
+            Some("b511d636cf58d932d6f17f094d83fb4755d8b435d03660359a25e1a222cd38bf")
         }
         ".github/workflows/em-ci-routed-rust.yml" => {
-            Some("1c794d5d8db0a67a253184eee3b07ad32ff624ffcf474374a7fd7d7c33d46fb8")
+            Some("2440313da9a1b67060f60dc5612dbd15cae0c88bd95776c64930b99ee386052f")
         }
         ".github/workflows/ripr.yml" => {
             Some("5bd9b93c53c374e1edae013346c4e70f7c20a85fbe9749778127faccc1f8fb32")

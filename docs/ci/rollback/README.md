@@ -17,7 +17,7 @@ test -z "$(git status --porcelain)"
 test "$(git rev-parse "$B:.github/workflows/pr-title-admission.yml")" = 34ba7480f1e0a7062e8139682c148a99092a9e0e
 test "$(git rev-parse "$B:scripts/ci/test_pr_title_admission.js")" = 3d2977ce0616b917a53ef84b63367b8f0dc177e5
 test "$(git rev-parse "$B:scripts/ci/validate_gate_enforcement_contract.py")" = 8776a789719e8fcc35ea8eb371a477fcf429ce2d
-test "$(git rev-parse "$B:xtask/src/tasks/workflow_trigger_lint.rs")" = 4d375939d66acd2ffa6fe32109bbc71668f2bc4f
+test "$(git rev-parse "$B:xtask/src/tasks/workflow_trigger_lint.rs")" = b00c6f3ba6d4a3eebec0b221e75d0cc8e9c2479b
 test "$(git rev-parse "$B:.github/workflows/queue-phase-shadow.yml")" = e7c71a9dcf726a7092d10aa0fc77fd78c7731810
 test "$(git rev-parse "$B:scripts/ci/queue_phase_shadow.py")" = 4aff77c51ecffb6cc5e1b3afef4b9c470fef6597
 test "$(git rev-parse "$B:scripts/ci/test_queue_phase_shadow.py")" = fa359923d218636d8ce587c34e0bdd364d55ae63
@@ -41,9 +41,9 @@ Check the five preimage blob IDs at the installed shadow-free stage-one B. They 
 set -eu
 test "$(git rev-parse HEAD)" = "$B"
 test -z "$(git status --porcelain)"
-test "$(git rev-parse "$B:.github/workflows/ci.yml")" = 515dd1eb50e2a6de889ebae3cea8773a05536f34
+test "$(git rev-parse "$B:.github/workflows/ci.yml")" = 40f11f405926d4c7ab9b818bf876c79955de12ec
 test "$(git rev-parse "$B:scripts/ci/test_native_ci_group.py")" = 3152676323edcc6922466c3c2a1bb5a5bf2312ed
-test "$(git rev-parse "$B:xtask/src/tasks/workflow_trigger_lint.rs")" = bd7a1b1ca7a31964dfb40a748c6594ca2ffca9c1
+test "$(git rev-parse "$B:xtask/src/tasks/workflow_trigger_lint.rs")" = 0924891de038400115cca329ddc98510de3a36f8
 test "$(git rev-parse "$B:scripts/ci/test_codecov_test_results_workflows.py")" = 7950dfa46c9da4c89639a01a3279afdcc98b84ed
 test "$(git rev-parse "$B:scripts/ci/test_required_merge_surface.py")" = f1600d31307f1e57e30b6ed5800be04c198d9baa
 git apply --check --index docs/ci/rollback/legacy-pr-qualification.patch

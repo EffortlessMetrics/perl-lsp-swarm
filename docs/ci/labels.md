@@ -53,8 +53,12 @@ independently budgeted maintainer
 dispatch of CI on the repair branch can supply the genuine candidate shards.
 Use the current protected base and exact branch head as the dispatch inputs.
 Wait for the matching shards on that head before requesting the boot checks.
-The refusal protocol rejects red candidate shards and differing workflow
-bytes. A change to `ci.yml` itself requires the protected baseline to be
+The reader checks matching workflow bytes on the protected base, dispatch
+head and effective PR preview. It accepts the latest matching CI dispatch
+on the same repair branch after completion of its first attempt. Its Actions
+run name records the exact comparison base and head. A fresh full dispatch
+is required after a retry. Ordinary PR results cannot supply repair shards.
+A red repair shard remains blocking. A change to `ci.yml` itself requires the protected baseline to be
 repaired first when a recorded main shard is red.
 
 On a native merge group, use **Re-run all jobs** only if a fresh full attempt

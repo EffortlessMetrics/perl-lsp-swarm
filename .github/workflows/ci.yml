@@ -1,4 +1,6 @@
 name: CI
+# The repair reader checks the dispatch base and head recorded by Actions.
+run-name: ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && format('CI repair {0}..{1}', inputs.base_sha, github.sha) || '' }}
 
 # Test native queue commits and every landed main/master commit independently.
 on:

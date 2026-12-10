@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from typing import Any
@@ -442,7 +446,7 @@ class MainRedRefusalWorkflowTests(unittest.TestCase):
         self.assertIn("--main-workflow-sha", probe)
         self.assertIn("--candidate-workflow-sha", probe)
         self.assertIn("EFFECTIVE_WORKFLOW_TREE:", probe)
-        self.assertNotIn('read_workflow_sha "$CANDIDATE_SHA"', probe)
+        self.assertNotIn('CANDIDATE_WORKFLOW_SHA="$(read_workflow_sha "$CANDIDATE_SHA"', probe)
         self.assertIn("contents/scripts/ci/main_red_refusal.py?ref=${MAIN_SHA_BEFORE}", probe)
         self.assertIn('python3 "$TRUSTED_SCRIPT"', probe)
         self.assertIn("TRUSTED_SCRIPT_AVAILABLE", probe)
@@ -467,7 +471,7 @@ class MainRedRefusalWorkflowTests(unittest.TestCase):
         self.assertIn("github.event.merge_group.head_sha", effective_binding)
         self.assertNotIn("github.event.pull_request.head.sha", effective_binding)
         self.assertIn('read_workflow_sha "$EFFECTIVE_WORKFLOW_TREE"', probe)
-        self.assertNotIn('read_workflow_sha "$CANDIDATE_SHA"', probe)
+        self.assertNotIn('CANDIDATE_WORKFLOW_SHA="$(read_workflow_sha "$CANDIDATE_SHA"', probe)
         self.assertEqual(probe.count('read_workflow_sha "$EFFECTIVE_WORKFLOW_TREE"'), 2)
         self.assertEqual(probe.count('if [ -n "${EFFECTIVE_WORKFLOW_TREE:-}" ]; then'), 2)
         self.assertIn("commits/${CANDIDATE_SHA}/check-runs", probe)
@@ -477,9 +481,112 @@ class MainRedRefusalWorkflowTests(unittest.TestCase):
         probe_start = self.workflow.index("      - name: Probe main-red refusal")
         evaluate_start = self.workflow.index("      - name: Evaluate routed result")
         probe = self.workflow[probe_start:evaluate_start]
-        self.assertIn('if [ "$refusal_status" -eq 1 ]; then', probe)
+        self.assertIn('if [ "$refusal_status" -ne 0 ]; then', probe)
         self.assertIn("exit 1", probe)
         self.assertNotIn("continue-on-error: false", probe)
+
+
+class RepairDispatchEntryTests(unittest.TestCase):
+    """Exercise the workflow shell with the real protected refusal classifier."""
+
+    def test_canonical_workflow_for_each_candidate_event(self) -> None:
+        workflow = WORKFLOW.read_text()
+        block = workflow.split("      - name: Probe main-red refusal", 1)[1]
+        shell = textwrap.dedent(block.split("        run: |\n", 1)[1].split("      # #16187:", 1)[0])
+        base, head, preview = ("a" * 40, "b" * 40, "c" * 40)
+        canonical, older = "d" * 40, "e" * 40
+        cases = [
+            # Ordinary PR results cannot substitute for a dedicated repair dispatch.
+            ("pull_request", "pull_request", older, "repair", "success", False),
+            ("pull_request", "workflow_dispatch", canonical, "repair", "success", True),
+            ("pull_request", "workflow_dispatch", older, "repair", "success", False),
+            ("pull_request", "workflow_dispatch", "", "repair", "success", False),
+            ("pull_request", "workflow_dispatch", canonical, "another", "success", False),
+            ("pull_request", "workflow_dispatch", canonical, "repair", "failure", False),
+            ("pull_request", "push", canonical, "repair", "success", False),
+            ("pull_request", "workflow_dispatch", canonical, "wrong-base", "success", False),
+            ("pull_request", "workflow_dispatch", canonical, "other-head", "success", False),
+            ("pull_request", "workflow_dispatch", canonical, "missing-title", "success", False),
+            ("pull_request", "workflow_dispatch", canonical, "superseded", "success", False),
+            ("pull_request", "workflow_dispatch", canonical, "retried", "success", False),
+            ("merge_group", "merge_group", canonical, "queue", "success", True),
+            ("merge_group", "workflow_dispatch", canonical, "repair", "success", False),
+        ]
+        for event, origin, blob, branch, conclusion, accepted in cases:
+            with self.subTest(event=event, origin=origin, blob=blob, branch=branch, conclusion=conclusion):
+                with tempfile.TemporaryDirectory() as directory:
+                    work = Path(directory)
+                    def write(name, value):
+                        (work / name).write_text(json.dumps(value))
+
+                    def checks(sha, result, run_id):
+                        return [dict(check_runs=[
+                            run(refusal.SHARD_NAMES[0], sha, conclusion=result, run_id=run_id)
+                        ])]
+
+                    def listing(sha, trigger, source, run_id):
+                        row = dict(id=run_id, head_sha=sha, event=trigger, head_branch=source,
+                                   status="completed", run_attempt=1, display_title=f"CI repair {base}..{head}")
+                        overrides = {
+                            "wrong-base": dict(display_title=f"CI repair {preview}..{head}"),
+                            "other-head": dict(display_title=f"CI repair {base}..{preview}"),
+                            "missing-title": dict(display_title="CI"),
+                            "retried": dict(run_attempt=2),
+                        }
+                        if source in overrides:
+                            row.update(head_branch="repair", **overrides[source])
+                        if source == "superseded":
+                            row["head_branch"] = "repair"
+                            return [dict(workflow_runs=[row, row | dict(id=91, status="queued")])]
+                        return [dict(workflow_runs=[row])]
+
+                    write("protected-source", {"content": base64.b64encode(MODULE_PATH.read_bytes()).decode()})
+                    # The later manual green on B must not hide the landed push's red.
+                    main_checks = checks(base, "failure", 1)
+                    main_checks[0]["check_runs"].extend(checks(base, "success", 7)[0]["check_runs"])
+                    write("main-runs", main_checks)
+                    write("latest-main-runs", checks(base, "success", 7))
+                    write("main-workflow", listing(base, "push", "main", 1))
+                    write("all-main-workflows", [
+                        *listing(base, "push", "main", 1), *listing(base, "workflow_dispatch", "other", 7)
+                    ])
+                    write("candidate-runs", checks(head, conclusion, 2))
+                    write("candidate-workflow", listing(head, origin, branch, 2))
+                    # On polling, return a real failure on the expected event.
+                    # This terminates the wait immediately without weakening the shell.
+                    write("polled-runs", checks(head, "failure", 3))
+                    write("polled-workflow", listing(head, "merge_group" if event == "merge_group" else "workflow_dispatch", "repair", 3))
+                    gh = work / "gh"
+                    gh.write_text("""#!/bin/bash
+set -eu
+case "$*" in
+  *"/git/ref/heads/main"*) echo "$BASE" ;;
+  *"contents/.github/workflows/ci.yml?ref=$BASE"*) echo "$CANONICAL" ;;
+  *"contents/.github/workflows/ci.yml?ref=$PREVIEW"*) echo "$CANONICAL" ;;
+  *"contents/.github/workflows/ci.yml?ref=$HEAD_SHA"*) if [ -f polled ]; then echo "$CANONICAL"; else test -n "$HEAD_BLOB" && echo "$HEAD_BLOB"; fi ;;
+  *"/contents/scripts/ci/main_red_refusal.py?ref=$BASE"*) cat protected-source ;;
+  *"/commits/$BASE/check-runs?filter=all"*) cat main-runs ;;
+  *"/commits/$BASE/check-runs"*) cat latest-main-runs ;;
+  *"/commits/$HEAD_SHA/check-runs?filter=latest"*) test "$EVENT_NAME" = merge_group && cat candidate-runs ;;
+  *"/commits/$HEAD_SHA/check-runs?filter=all"*) test "$EVENT_NAME" = pull_request && cat candidate-runs ;;
+  *"ci.yml/runs?head_sha=$BASE&event=push&branch=main&"*) cat main-workflow ;;
+  *"ci.yml/runs?head_sha=$BASE"*) cat all-main-workflows ;;
+  *"ci.yml/runs?head_sha=$HEAD_SHA"*) cat candidate-workflow ;;
+  *) exit 45 ;;
+esac
+""")
+                    gh.chmod(0o755)
+                    sleep = work / "sleep"
+                    sleep.write_text("#!/bin/sh\ntouch polled && cp polled-runs candidate-runs && cp polled-workflow candidate-workflow\n")
+                    sleep.chmod(0o755)
+                    result = subprocess.run(["bash", "-c", shell], cwd=work, capture_output=True,
+                        text=True, timeout=10, env=dict(PATH=str(work) + os.pathsep + os.environ["PATH"],
+                            BASE=base, HEAD_SHA=head, PREVIEW=preview, CANONICAL=canonical,
+                            HEAD_BLOB=blob, EVENT_NAME=event, REPOSITORY="fixture/repo",
+                            CANDIDATE_SHA=head, REPAIR_BRANCH="repair" if event=="pull_request" else "",
+                            EFFECTIVE_WORKFLOW_TREE=preview if event=="pull_request" else head))
+                    self.assertEqual(result.returncode==0, accepted, result.stdout + result.stderr)
+                    self.assertIn("main-red refusal", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

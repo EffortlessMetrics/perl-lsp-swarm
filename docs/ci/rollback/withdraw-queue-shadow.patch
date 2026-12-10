@@ -171,7 +171,7 @@ index 8776a789719e8fcc35ea8eb371a477fcf429ce2d..bae926c4c006fc53fe127217a1b808d7
      r"\$\{\{\s*github\.event_name\s*==\s*'([a-z_]+)'\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\}\}"
  )
 diff --git a/xtask/src/tasks/workflow_trigger_lint.rs b/xtask/src/tasks/workflow_trigger_lint.rs
-index 4d375939d66acd2ffa6fe32109bbc71668f2bc4f..bd7a1b1ca7a31964dfb40a748c6594ca2ffca9c1 100644
+index b00c6f3ba6d4a3eebec0b221e75d0cc8e9c2479b..0924891de038400115cca329ddc98510de3a36f8 100644
 --- a/xtask/src/tasks/workflow_trigger_lint.rs
 +++ b/xtask/src/tasks/workflow_trigger_lint.rs
 @@ -16,7 +16,7 @@ use crate::utils::project_root;
