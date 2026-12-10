@@ -89,6 +89,19 @@ def smoke_step_retention_days(name: str) -> int:
 
 
 class DocumentedTimeoutTests(unittest.TestCase):
+    def test_advisory_revival_defers_only_pr_work(self) -> None:
+        job = workflow_job("pr-fast-unblocked")
+        condition = re.findall(r"^    if: >-\n((?:      [^\n]+\n)+)", job, re.M)
+        self.assertEqual(len(condition), 1)
+        self.assertEqual(" ".join(condition[0].split()), (
+            "github.event_name != 'pull_request' && "
+            "needs.draft-pr-check.outputs.run_ci == 'true' && "
+            "needs.preflight-latest-check.outputs.is_latest == 'true'"
+        ))
+        self.assertIn("github.event_name == 'merge_group' && github.event.merge_group.head_sha", job)
+        self.assertIn("Run PR-fast via shared xtask gate runner", job)
+        self.assertIn("Upload PR-fast missing-receipt diagnostics", job)
+
     def test_timeout_classification_matches_installed_jobs(self) -> None:
         doc = (ROOT / "docs/reference/CI_ARCHITECTURE.md").read_text(encoding="utf-8")
         section = doc.split("### Timeout Classification\n", 1)[1].split("\n---", 1)[0]
@@ -225,6 +238,56 @@ class WorkflowGuardTests(unittest.TestCase):
         self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
         self.assertIn(str(90 * GIB), accepted.stdout)
         self.assert_candidate_unchanged()
+
+    def test_preflight_refusal_guidance_is_specific_to_prs(self) -> None:
+        self.assertEqual(self.materialize().returncode, 0)
+        receipt = self.repo / "target/receipts/receipt.json"
+        for event in ("pull_request", "merge_group"):
+            for free in (89, 90):
+                with self.subTest(event=event, free_gib=free):
+                    self.env.update(GITHUB_EVENT_NAME=event, GITHUB_SHA=self.candidate_sha,
+                                    TEST_FREE_BYTES=str(free * GIB))
+                    result = self.run_step("Pre-flight disk budget guard")
+                    self.assertEqual(result.returncode, int(free < 90))
+                    for message in ("product tests did not start", "just pr-fast"):
+                        self.assertEqual(message in result.stdout, event == "pull_request" and free < 90)
+                    self.assertNotIn("artifact", result.stdout)
+                    self.assertNotIn("pr-fast-missing-receipt", result.stdout)
+                    self.assertFalse(receipt.exists())
+        upload, _ = smoke_step("Upload PR-fast missing-receipt diagnostics")
+        self.assertIn("name: pr-fast-missing-receipt-${{ github.sha }}", upload)
+        self.assertIn("hashFiles('target/receipts/receipt.json') == ''", upload)
+
+    def test_summary_links_only_a_successful_current_upload(self) -> None:
+        upload, _ = smoke_step("Upload PR-fast missing-receipt diagnostics")
+        self.assertIn("id: missing_diagnostics", upload)
+        self.assertIn("if-no-files-found: warn", upload)
+        name = "Link uploaded disk refusal diagnostics"
+        metadata, _ = smoke_step(name)
+        self.assertLess(workflow_job("pr-smoke").index("id: missing_diagnostics"),
+                        workflow_job("pr-smoke").index(name))
+        self.assertIn("if: always() && github.event_name == 'pull_request' && "
+                      "steps.pr-smoke-disk-preflight.outcome == 'failure'", metadata)
+        for key, field in (("UPLOAD_OUTCOME", "outcome"), ("ARTIFACT_ID", "outputs.artifact-id"),
+                           ("ARTIFACT_URL", "outputs.artifact-url")):
+            self.assertIn(f"{key}: ${{{{ steps.missing_diagnostics.{field} }}}}", metadata)
+        summary = self.root / "summary"
+        self.env.update(GITHUB_STEP_SUMMARY=str(summary), GITHUB_SERVER_URL="https://github.com",
+                        GITHUB_REPOSITORY="example/fixture", GITHUB_RUN_ID="42")
+        url = "https://github.com/example/fixture/actions/runs/42/artifacts/17"
+        for status, artifact_id, output, linked in (
+            ("success", "17", url, True), ("success", "", "", False),
+            ("failure", "17", url, False), ("skipped", "", "", False),
+            ("success", "17", url.replace("/42/", "/43/"), False),
+            ("success", "17", url + "0", False),
+        ):
+            with self.subTest(status=status, output=output):
+                summary.write_text("")
+                self.env.update(UPLOAD_OUTCOME=status, ARTIFACT_ID=artifact_id, ARTIFACT_URL=output)
+                result = self.run_step(name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(summary.read_text(),
+                                 f"[PR Smoke disk refusal diagnostics]({url})\n" if linked else "")
 
     def test_both_calls_work_when_candidate_helper_is_absent(self) -> None:
         (self.repo / HELPER).unlink()
