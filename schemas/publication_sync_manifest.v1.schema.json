@@ -273,7 +273,8 @@
     "planned_at": {
       "type": "string",
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
-      "description": "UTC date this plan is evaluated against (YYYY-MM-DD). Live-control freshness is judged against this, never against wall-clock now, so two runs over identical inputs reach identical verdicts."
+      "format": "date",
+      "description": "UTC date this plan is evaluated against (YYYY-MM-DD). Live-control freshness is judged against this, never against wall-clock now, so two runs over identical inputs reach identical verdicts. `pattern` carries the shape and `format` the calendar validity: the pattern alone admits 2026-02-31, so a consumer validating with format assertion disabled gets the shape only, and the planner enables it."
     }
   },
   "$defs": {

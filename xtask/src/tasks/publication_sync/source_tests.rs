@@ -21,6 +21,30 @@ fn has_only_finding(receipt: &Receipt, code: &str) {
     assert_eq!(receipt.findings[0].code, code);
 }
 
+/// A source manifest's `planned_at` must be a date that exists, and that has to
+/// be decided at admission because nothing later in this profile looks at it:
+/// a valid source shape returns `source_profile_not_proven` before any declared
+/// input is read, so `2026-02-31` would otherwise be carried in a published
+/// contract no one ever checked. `format: "date"` was already written down here;
+/// it was annotation-only until the planner began asserting formats.
+#[test]
+fn a_source_manifest_dated_to_a_day_that_does_not_exist_is_refused_at_admission() -> Result<()> {
+    let root = tempfile::tempdir()?;
+
+    // Premise: the unmutated fixture reaches the staged ceiling, so the finding
+    // below is the date rather than anything else about this document.
+    let baseline = staged_receipt(&source_value()?, root.path())?;
+    has_only_finding(&baseline, "source_profile_not_proven");
+
+    let mut document = source_value()?;
+    // Shape-valid and calendar-invalid: February has no 31st, so only the
+    // calendar rule can reject it. A pattern of four-two-two digits cannot.
+    document["planned_at"] = json!("2026-02-31");
+    let receipt = staged_receipt(&document, root.path())?;
+    has_only_finding(&receipt, "manifest_schema_violation");
+    Ok(())
+}
+
 /// Real Git identities cannot turn schema-valid source bytes into proof.
 #[test]
 fn real_source_subject_needs_no_release_fields_and_cannot_claim_admission() -> Result<()> {

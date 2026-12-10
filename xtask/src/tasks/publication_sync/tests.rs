@@ -3139,6 +3139,43 @@ fn a_proven_live_control_without_evidence_is_rejected_by_the_schema() -> Result<
     assert_finding(&receipt, "manifest_schema_violation")
 }
 
+/// A release manifest's `planned_at` must be a date that exists. The shape
+/// pattern admits `2026-02-31`, and before formats were asserted such a
+/// manifest passed admission and was only caught further in, when a live
+/// control could not be aged (`live_receipt_date_malformed`) -- a rule the
+/// schema already stated, enforced in the wrong place and only on the paths
+/// that happen to parse the date.
+#[test]
+fn a_manifest_dated_to_a_day_that_does_not_exist_is_refused_at_admission() -> Result<()> {
+    let mut document = clean_value()?;
+    let baseline = schema_violations(&document)?;
+    if !baseline.is_empty() {
+        bail!("the clean fixture already violates its schema: {baseline:?}");
+    }
+
+    document["planned_at"] = json!("2026-02-31");
+    // Premise: the mutation is shape-valid, so the pattern cannot be what
+    // rejects it and serde still accepts the document.
+    let shaped = document["planned_at"].as_str().is_some_and(|date| {
+        date.len() == 10
+            && date.as_bytes()[4] == b'-'
+            && date.as_bytes()[7] == b'-'
+            && date.bytes().filter(u8::is_ascii_digit).count() == 8
+    });
+    if !shaped {
+        bail!("the mutated planned_at is not shape-valid; this control cannot discriminate");
+    }
+    if serde_json::from_value::<Manifest>(document.clone()).is_err() {
+        bail!("serde rejected the date, so this control proves nothing about the schema");
+    }
+
+    let raw = serde_json::to_vec(&document)?;
+    let receipt = build_receipt(&raw, Path::new("."), fixture_checkout, fixture_tree)
+        .unwrap_or_else(|failure| Receipt::unevaluated(failure.manifest_digest, failure.finding));
+    assert_verdict(&receipt, Verdict::NotProven)?;
+    assert_finding(&receipt, "manifest_schema_violation")
+}
+
 /// The identity of the file currently at `path`, so a rename-based publish can
 /// be told apart from an in-place rewrite.
 #[cfg(unix)]

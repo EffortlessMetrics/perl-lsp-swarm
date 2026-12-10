@@ -1456,13 +1456,25 @@ fn build_receipt(
             schema["$defs"][name] = shared["$defs"][name].clone();
         }
     }
-    let validator = jsonschema::validator_for(&schema).map_err(|error| UnevaluatedManifest {
-        manifest_digest: manifest_digest.clone(),
-        finding: finding(
-            "manifest_schema_unreadable",
-            format!("the published manifest schema does not compile: {error}"),
-        ),
-    })?;
+    // Assert `format`, do not merely annotate it. By default this validator
+    // treats `format: "date"` as documentation, so `2026-02-31` satisfies the
+    // shape pattern and reaches evaluation as a date that does not exist. For a
+    // release manifest that is caught later, when a live control cannot be aged
+    // (`live_receipt_date_malformed`); for a source manifest it is never caught
+    // at all, because the profile returns before any date is parsed. Asserting
+    // the keyword moves both to admission, where the rule is already written
+    // down. Exactly one `format` appears across these schemas, so this enables
+    // calendar validation and nothing else.
+    let validator =
+        jsonschema::options().should_validate_formats(true).build(&schema).map_err(|error| {
+            UnevaluatedManifest {
+                manifest_digest: manifest_digest.clone(),
+                finding: finding(
+                    "manifest_schema_unreadable",
+                    format!("the published manifest schema does not compile: {error}"),
+                ),
+            }
+        })?;
 
     let mut violations: Vec<String> = validator
         .iter_errors(&document)
