@@ -71,7 +71,7 @@ class HandoffTests(unittest.TestCase):
         path = cls.folder / f"{artifact['id']}.zip"
         with ZipFile(path, "w") as z:
             for key, value in members.items():
-                z.writestr(key, json.dumps(value))
+                z.writestr(key, value if isinstance(value, bytes) else json.dumps(value))
         data = path.read_bytes()
         artifact.update(digest="sha256:" + hashlib.sha256(data).hexdigest(), size_in_bytes=len(data))
 
@@ -105,6 +105,28 @@ class HandoffTests(unittest.TestCase):
                     obj = obj[key]
                 obj[path[-1]] = value
                 self.check(metadata, 1, "Unverified shard evidence")
+
+    def test_duplicate_keys_in_digest_correct_archive(self):
+        base = self.bundles[1]
+        for prefix, field, first_value in [
+            ("shards/", "status", "fail"),
+            ("shards/", "ci_run_attempt", 2),
+            ("shard-summaries/", "result", "cancelled"),
+            ("shard-summaries/", "overall_status", "failed"),
+        ]:
+            with self.subTest(field=field):
+                members = base.copy()
+                key = next(k for k in members if k.startswith(prefix))
+                marker = json.dumps(field) + ": "
+                raw = json.dumps(members[key])
+                self.assertIn(marker, raw)
+                members[key] = raw.replace(marker, marker + json.dumps(first_value) + ", " + marker, 1).encode()
+                metadata = copy.deepcopy(self.meta)
+                self.write_zip(metadata["artifacts"][0], members)
+                try:
+                    self.check(metadata, 1, "duplicate JSON key")
+                finally:
+                    self.write_zip(self.meta["artifacts"][0], base)
 
     def test_digest_correct_but_incomplete_or_wrong_payload(self):
         index = 1

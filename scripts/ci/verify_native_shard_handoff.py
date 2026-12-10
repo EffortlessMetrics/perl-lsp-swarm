@@ -48,6 +48,18 @@ def unique(records, expected, label):
     return selected
 
 
+def archive_json(archive, member):
+    def unique_keys(pairs):
+        record = {}
+        for key, value in pairs:
+            if key in record:
+                raise ValueError(f"{member}: duplicate JSON key {key!r}")
+            record[key] = value
+        return record
+
+    return json.loads(archive.read(member), object_pairs_hook=unique_keys)
+
+
 def verify_archive(path, artifact, run, lane, commands, contract):
     subject = run["head_sha"]
     with path.open("rb") as source:
@@ -60,7 +72,7 @@ def verify_archive(path, artifact, run, lane, commands, contract):
             summary_path = f"shard-summaries/{lane}.json"
             evidence = {m for m in members if m.startswith(("shards/", "shard-summaries/")) and not m.endswith("/")}
             require(evidence == {summary_path, *(f"shards/{g}.json" for g in commands)}, "incomplete or extra receipt members")
-            summary = json.loads(archive.read(summary_path))
+            summary = archive_json(archive, summary_path)
             matches(summary, schema_version=shard.SCHEMA_VERSION, subject_sha=subject, selected_gates=list(commands))
             matches(summary["summary"], total=len(commands), success=len(commands), non_success=0,
                     non_success_gates=[], overall_status="passed")
@@ -76,7 +88,7 @@ def verify_archive(path, artifact, run, lane, commands, contract):
                 expected = [str(work / "target/debug/xtask"), "gates", "--gate", gate, "--gate-policy",
                             str(work / ".ci/gate-policy.yaml"), "--receipt", "--receipt-path", str(receipt_path)]
                 matches(row, command=expected)
-                receipt = json.loads(archive.read(f"shards/{gate}.json"))
+                receipt = archive_json(archive, f"shards/{gate}.json")
                 status = shard._validate_receipt(receipt, contract=contract, gate=gate, subject_sha=subject)
                 require(status == "pass", f"{gate} did not pass")
                 matches(receipt["summary"], overall_status="pass")

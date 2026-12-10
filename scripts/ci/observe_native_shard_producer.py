@@ -6,22 +6,29 @@ Run trusted code from a reviewed checkout, separately from --checkout (landed SH
 """
 import argparse
 from datetime import datetime
+from email.parser import BytesHeaderParser
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import parse_qs, quote, urlsplit
 from zipfile import BadZipFile
 
 import yaml
 import verify_native_shard_handoff as handoff
 
 
-def api(path, *, raw=False):
+def api(path, *, raw=False, activity_page=False):
     data = subprocess.check_output(
-        ["gh", "api", "--hostname", "github.com", "--method", "GET",
+        ["gh", "api", *(["--include"] if activity_page else []), "--hostname", "github.com", "--method", "GET",
          f"repos/{handoff.REPOSITORY}/{path}"], timeout=60
     )
+    if activity_page:
+        headers, separator, body = data.replace(b"\r\n", b"\n").partition(b"\n\n")
+        handoff.require(separator, "missing activity response headers")
+        fields = BytesHeaderParser().parsebytes(headers.partition(b"\n")[2])
+        return json.loads(body), ", ".join(fields.get_all("Link", []))
     return data.decode() if raw else json.loads(data)
 
 
@@ -43,17 +50,51 @@ def records(fetch, route, key):
     raise ValueError("provider pagination limit")
 
 
-def landing_activity(fetch, subject):
-    for page in range(1, 11):
-        rows = fetch("activity?ref=refs%2Fheads%2Fmain&activity_type=merge_queue_merge"
-                     f"&per_page=100&page={page}")
-        found = [r for r in rows if r["after"] == subject]
-        if found:
-            handoff.require(len(found) == 1, "ambiguous queue activity")
-            return found[0]
-        if len(rows) < 100:
-            break
-    raise ValueError("missing exact queue activity")
+ACTIVITY = "activity?ref=refs%2Fheads%2Fmain&activity_type=merge_queue_merge&direction=desc&per_page=100"
+
+
+def landing_activity(fetch, subject, start, end):
+    """Scan from the newest event through a witness strictly older than start."""
+    handoff.require(start.tzinfo and end.tzinfo and start <= end, "invalid landing time window")
+    route = ACTIVITY
+    cursors = set()
+    ids = set()
+    previous = None
+    found = None
+    for _ in range(10):
+        rows, links = fetch(route, activity_page=True)
+        handoff.require(isinstance(rows, list) and 0 < len(rows) <= 100, "missing activity page")
+        for row in rows:
+            handoff.matches(row, ref="refs/heads/main", activity_type="merge_queue_merge")
+            instant = datetime.fromisoformat(row["timestamp"])
+            handoff.require(instant.tzinfo and (previous is None or instant <= previous),
+                            "unordered activity window")
+            previous = instant
+            activity_id = row["id"]
+            handoff.require(type(activity_id) is int and activity_id > 0 and activity_id not in ids,
+                            "invalid or repeated activity id")
+            ids.add(activity_id)
+            if start <= instant <= end and row["after"] == subject:
+                handoff.require(found is None, "ambiguous queue activity")
+                found = row
+        if previous < start:
+            handoff.require(found is not None, "missing exact queue activity")
+            return found
+        # This endpoint uses opaque Link cursors, not numbered pages. Rebuild
+        # the same scoped GET with only the cursor from GitHub's next link.
+        urls = re.findall(r'<([^>]+)>;\s*rel="next"', links)
+        handoff.require(len(urls) == 1, "unproven activity lower boundary")
+        link = urlsplit(urls[0])
+        paths = {f"/repositories/{handoff.REPOSITORY_ID}/activity", f"/repos/{handoff.REPOSITORY}/activity"}
+        handoff.require(link.scheme == "https" and link.netloc == "api.github.com" and link.path in paths,
+                        "invalid activity continuation")
+        query = parse_qs(link.query, keep_blank_values=True, strict_parsing=True)
+        after = query.pop("after", [])
+        handoff.require(query == parse_qs(urlsplit(ACTIVITY).query), "changed activity cursor scope")
+        handoff.require(len(after) == 1 and after[0] and after[0] not in cursors, "missing or repeated activity cursor")
+        cursors.add(after[0])
+        route = ACTIVITY + "&after=" + quote(after[0], safe="")
+    raise ValueError("activity pagination limit before lower boundary")
 
 
 def upload_proof(job, artifact, run, log):
@@ -100,10 +141,8 @@ def collect(args, fetch=api):
     for record in (run, push):
         for key in ("repository", "head_repository"):
             handoff.matches(record[key], id=handoff.REPOSITORY_ID, full_name=handoff.REPOSITORY)
-    landing = landing_activity(fetch, args.subject)
-    handoff.matches(landing, ref="refs/heads/main", activity_type="merge_queue_merge", after=args.subject)
-    handoff.require(datetime.fromisoformat(run["updated_at"]) <= datetime.fromisoformat(landing["timestamp"])
-                    <= datetime.fromisoformat(push["created_at"]), "landing time mismatch")
+    landing = landing_activity(fetch, args.subject, datetime.fromisoformat(run["updated_at"]),
+                               datetime.fromisoformat(push["created_at"]))
     jobs = records(fetch, f"{route}/attempts/{args.attempt}/jobs", "jobs")
     artifacts = records(fetch, f"{route}/artifacts", "artifacts")
     native_jobs = handoff.unique((j for j in jobs if j["name"].startswith("CI Gate shard (")),

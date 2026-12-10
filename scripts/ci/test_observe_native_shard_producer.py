@@ -26,8 +26,9 @@ class ProducerTests(unittest.TestCase):
         self.pages = {}
         self.pages[self.route] = run
         self.pages["actions/runs/102"] = dict(run, id=102, event="push", head_branch="main", created_at=t[6])
-        self.activity = "activity?ref=refs%2Fheads%2Fmain&activity_type=merge_queue_merge&per_page=100&page=1"
-        self.pages[self.activity] = [dict(after=sha, before="e"*40, ref="refs/heads/main", activity_type="merge_queue_merge", timestamp=t[5])]
+        self.activity = observer.ACTIVITY
+        self.pages[self.activity] = [dict(id=42, after=sha, before="e"*40, ref="refs/heads/main", activity_type="merge_queue_merge", timestamp=t[5])]
+        self.pages[self.activity].append(dict(self.pages[self.activity][0], id=40, after="e"*40, timestamp=t[3]))
         for n, lane in enumerate(sorted(SHARDS), 1):
             job_name = f"CI Gate shard ({lane})"
             name = f"gate-receipt-{lane}-{sha}"
@@ -50,7 +51,7 @@ class ProducerTests(unittest.TestCase):
         self.pages[self.artifacts] = dict(total_count=8, artifacts=artifacts)
 
     def collect(self, pages):
-        return observer.collect(self.args, lambda path, **kwargs: pages[path])
+        return observer.collect(self.args, lambda path, **kwargs: (pages[path], "") if kwargs.get("activity_page") else pages[path])
 
     def test_complete(self):
         self.assertEqual(len(self.collect(self.pages)["jobs"]), 8)
@@ -82,12 +83,44 @@ class ProducerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.collect(pages)
 
+    def test_activity_cursor_window(self):
+        from datetime import datetime
+        match, older = self.pages[self.activity]
+        start = datetime.fromisoformat(self.pages[self.route]["updated_at"])
+        end = datetime.fromisoformat(self.pages["actions/runs/102"]["created_at"])
+        # A match at the lower bound may tie entries on the next page.
+        match = dict(match, timestamp=start.isoformat())
+        first = [match] + [dict(match, id=100+i, after="b"*40) for i in range(99)]
+        base_url = "https://api.github.com/repositories/1244101844/" + self.activity
+        link = f'<{base_url}&after=opaque%2Bcursor>; rel="next"'
+        def scan(second):
+            pages = {self.activity: (first, link), self.activity + "&after=opaque%2Bcursor": second}
+            return observer.landing_activity(lambda path, **kw: pages[path], self.args.subject, start, end)
+        self.assertEqual(scan(([older], "")), match)
+        for second, reason in [
+            (([dict(match, id=234), older], ""), "ambiguous"),
+            (([], ""), "missing activity page"),
+            (([dict(match, id=234, after="c"*40)], ""), "lower boundary"),
+            (([dict(match, id=234, after="c"*40)], link), "repeated activity cursor"),
+            (([dict(match, id=234, after="c"*40)], link.replace("desc", "asc")), "changed activity cursor scope"),
+            (([first[-1], older], ""), "repeated activity id"),
+            (([older, dict(match, id=234)], ""), "unordered"),
+        ]:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                scan(second)
+        def no_boundary(path, **kwargs):
+            index = int(path.split("after=")[-1]) if "&after=" in path else 0
+            return [dict(match, id=400+index, after=self.args.subject if index == 0 else "b"*40)], (
+                f'<{base_url}&after={index+1}>; rel="next"')
+        with self.assertRaisesRegex(ValueError, "pagination limit"):
+            observer.landing_activity(no_boundary, self.args.subject, start, end)
+
     def test_rerun_during_collection(self):
         def fetch(path, **kwargs):
             result = self.pages[path]
             if path == self.route:
                 self.pages[path] = dict(result, run_attempt=3)
-            return result
+            return (result, "") if kwargs.get("activity_page") else result
         with self.assertRaisesRegex(ValueError, "run_attempt"):
             observer.collect(self.args, fetch)
 
