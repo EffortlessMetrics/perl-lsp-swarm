@@ -33,7 +33,7 @@ Run the title entry tests, gate enforcement contract and Rust workflow-trigger l
 
 ## Restore full legacy PR CI on deliberate opt-in
 
-Use the source patch shipped beside this procedure on a new clean branch from the installed stage-one B. The patch updates the CI worker selection and its formatter inventory and cache writer authority checks. It binds the three paid producer files in the source seal, gate enforcement contract and trigger registry. Keeping this file in the repository has no workflow subscription.
+Use the source patch shipped beside this procedure on a new clean branch from the installed stage-one B. The patch updates the CI worker selection and its formatter inventory and cache writer authority checks. The tracked cache inventory records the recovered job conditions. It binds the three paid producer files in the source seal, gate enforcement contract and trigger registry. Keeping this file in the repository has no workflow subscription.
 
 Check the following preimage blob IDs at the installed shadow-free stage-one B. They bind the patch to file contents and survive a protected squash. A different blob needs a fresh comparison and review. The rest of main can move independently.
 
@@ -41,6 +41,7 @@ Check the following preimage blob IDs at the installed shadow-free stage-one B. 
 set -eu
 test "$(git rev-parse HEAD)" = "$B"
 test -z "$(git status --porcelain)"
+test "$(git rev-parse "$B:.ci/ci-cache/cache-inventory.v1.json")" = e5f3983a4dcb11d3c715e8d30425e97a295e3ca5
 test "$(git rev-parse "$B:.github/workflows/ci.yml")" = 8a24cb8a4699e8f51b2930e7d498754e75fb6a6e
 test "$(git rev-parse "$B:.github/workflows/em-ci-routed-rust.yml")" = 15b5d7f288795ec3802fc6b25ef23dbde161e4b5
 test "$(git rev-parse "$B:.github/workflows/ripr.yml")" = cdc2847776115c7640322cd0a9979c1ad6c62c4f

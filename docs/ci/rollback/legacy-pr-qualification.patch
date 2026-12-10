@@ -1,3 +1,79 @@
+diff --git a/.ci/ci-cache/cache-inventory.v1.json b/.ci/ci-cache/cache-inventory.v1.json
+index e5f3983a4dcb11d3c715e8d30425e97a295e3ca5..122c122586da28b4fb7e9149aad8fc1e2cf8c6bb 100644
+--- a/.ci/ci-cache/cache-inventory.v1.json
++++ b/.ci/ci-cache/cache-inventory.v1.json
+@@ -684,7 +684,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -718,7 +718,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "(github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "(github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -752,7 +752,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -786,7 +786,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -820,7 +820,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -888,7 +888,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "(github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "(github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -922,7 +922,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "(github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && ((github.event_name == 'merge_group' || github.event_name == 'pull_request') && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "(github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && ((github.event_name == 'merge_group' || github.event_name == 'pull_request') && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": "(github.event_name == 'pull_request' || needs.draft-pr-check.outputs.api_scope == 'true')",
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -956,7 +956,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
 index 8a24cb8a4699e8f51b2930e7d498754e75fb6a6e..09b89f35c6c0135a5da807f6bca1bd5148c916e4 100644
 --- a/.github/workflows/ci.yml
