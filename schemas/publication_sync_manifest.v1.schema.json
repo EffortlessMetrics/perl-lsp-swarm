@@ -53,10 +53,97 @@
     "inputs": {
       "type": "array",
       "minItems": 6,
-      "description": "Digest-bound release inputs. Every required id must appear exactly once.",
+      "maxItems": 6,
+      "description": "Digest-bound release inputs. Every required id must appear exactly once, which the keywords below carry rather than only this sentence.",
       "items": {
         "$ref": "#/$defs/input"
-      }
+      },
+      "allOf": [
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "reconciliation"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "minContains": 1,
+          "maxContains": 1
+        },
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "prepared_topology"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "minContains": 1,
+          "maxContains": 1
+        },
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "release_note_catalog"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "minContains": 1,
+          "maxContains": 1
+        },
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "published_api_audit"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "minContains": 1,
+          "maxContains": 1
+        },
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "public_claims"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "minContains": 1,
+          "maxContains": 1
+        },
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "release_integrity"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "minContains": 1,
+          "maxContains": 1
+        }
+      ]
     },
     "paths": {
       "type": "array",
@@ -455,7 +542,39 @@
           "maximum": 365,
           "description": "How old a live observation may be, relative to planned_at, and still prove this control."
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "result": {
+                "const": "proven"
+              }
+            },
+            "required": [
+              "result"
+            ]
+          },
+          "then": {
+            "properties": {
+              "evidence": {
+                "contains": {
+                  "properties": {
+                    "kind": {
+                      "const": "live_receipt"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "minContains": 1
+              }
+            }
+          }
+        }
+      ],
+      "description": "Only a live_receipt can prove a live control, so a proven result must carry one. `items` alone admits `proven` beside an empty evidence array, which the planner rejects and schema-only validation would have accepted."
     },
     "evidence": {
       "type": "object",
@@ -487,9 +606,52 @@
               "type": "null"
             }
           ],
-          "description": "Required for live_receipt, which the planner resolves and hashes; null for repository_source and review_ruling, whose references are documents and rulings rather than observed artifacts."
+          "description": "Required for live_receipt, which the planner resolves and hashes; null for repository_source and review_ruling, whose references are documents and rulings rather than observed artifacts. The clauses below carry that rule rather than only this sentence."
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "live_receipt"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "digest": {
+                "$ref": "#/$defs/digest"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "repository_source",
+                  "review_ruling"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "digest": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
     },
     "result": {
       "enum": [

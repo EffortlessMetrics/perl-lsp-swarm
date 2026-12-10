@@ -2992,6 +2992,115 @@ fn replacing_a_group_readable_receipt_keeps_its_group_bit_under_a_restrictive_ma
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Schema keywords for rules the descriptions already state
+// ---------------------------------------------------------------------------
+
+/// `inputs` documents an exactly-once six-id contract and the planner enforces
+/// it (`input_duplicate`, `input_required_missing`, over a closed `InputId`
+/// enum), but `minItems: 6` plus `items` admitted six entries that repeat one
+/// id and omit another. Every id still matches the enum and the count is still
+/// six, so only the exactly-once rule can reject it — and schema-only
+/// validation, the published admission boundary for anyone not running this
+/// planner, would have passed it. Same gap, same remedy, as the invariants
+/// list in `a_duplicated_invariant_id_is_rejected_by_the_schema`.
+#[test]
+fn a_duplicated_release_input_id_is_rejected_by_the_schema() -> Result<()> {
+    let mut document = clean_value()?;
+    let inputs = document["inputs"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| eyre!("the clean fixture's inputs are not an array"))?;
+    if inputs.len() < 2 {
+        bail!("the clean fixture carries too few inputs for this control");
+    }
+
+    let mut duplicated = inputs.clone();
+    duplicated[1]["id"] = inputs[0]["id"].clone();
+    document["inputs"] = Value::Array(duplicated);
+
+    if serde_json::from_value::<Manifest>(document.clone()).is_err() {
+        bail!("serde rejected the duplicate, so this control proves nothing about the schema");
+    }
+
+    let raw = serde_json::to_vec(&document)?;
+    let receipt = build_receipt(&raw, Path::new("."), fixture_checkout, fixture_tree)
+        .unwrap_or_else(|failure| Receipt::unevaluated(failure.manifest_digest, failure.finding));
+    assert_verdict(&receipt, Verdict::NotProven)?;
+    assert_finding(&receipt, "manifest_schema_violation")
+}
+
+/// The `evidence` definition's description says a digest is required for
+/// `live_receipt` and null for the document roles, but it encoded only
+/// `oneOf [digest, null]` for every role alike. A `live_receipt` could
+/// therefore declare no digest at all, which is the one role whose artifact the
+/// planner resolves and hashes — the evidence a live control is proven by.
+#[test]
+fn a_live_receipt_without_a_digest_is_rejected_by_the_schema() -> Result<()> {
+    let mut document = clean_value()?;
+    document["live_controls"]["branch_rules"]["evidence"][0]["digest"] = Value::Null;
+
+    if serde_json::from_value::<Manifest>(document.clone()).is_err() {
+        bail!("serde rejected the null digest, so this control proves nothing about the schema");
+    }
+
+    let raw = serde_json::to_vec(&document)?;
+    let receipt = build_receipt(&raw, Path::new("."), fixture_checkout, fixture_tree)
+        .unwrap_or_else(|failure| Receipt::unevaluated(failure.manifest_digest, failure.finding));
+    assert_verdict(&receipt, Verdict::NotProven)?;
+    assert_finding(&receipt, "manifest_schema_violation")
+}
+
+/// The other half of the same rule: a document role carrying a digest implies
+/// an observed artifact it does not have. Without the role-specific clauses a
+/// `repository_source` could present one and pass schema-only validation,
+/// which would let a checked-in file read as a hashed observation.
+#[test]
+fn a_document_role_carrying_a_digest_is_rejected_by_the_schema() -> Result<()> {
+    let mut document = clean_value()?;
+    let borrowed = document["live_controls"]["branch_rules"]["evidence"][0]["digest"].clone();
+    if !borrowed.is_string() {
+        bail!(
+            "the fixture's live_receipt digest is not a string; this control cannot discriminate"
+        );
+    }
+    document["invariants"][0]["evidence"][0]["digest"] = borrowed;
+
+    if serde_json::from_value::<Manifest>(document.clone()).is_err() {
+        bail!("serde rejected the added digest, so this control proves nothing about the schema");
+    }
+
+    let raw = serde_json::to_vec(&document)?;
+    let receipt = build_receipt(&raw, Path::new("."), fixture_checkout, fixture_tree)
+        .unwrap_or_else(|failure| Receipt::unevaluated(failure.manifest_digest, failure.finding));
+    assert_verdict(&receipt, Verdict::NotProven)?;
+    assert_finding(&receipt, "manifest_schema_violation")
+}
+
+/// Only a `live_receipt` can prove a live control, so `proven` beside an empty
+/// evidence array is a claim with nothing behind it. The planner rejects it;
+/// the schema's unconstrained `evidence` array accepted it, so a consumer
+/// validating against the published contract alone would have admitted an
+/// unevidenced live control.
+#[test]
+fn a_proven_live_control_without_evidence_is_rejected_by_the_schema() -> Result<()> {
+    let mut document = clean_value()?;
+    if document["live_controls"]["branch_rules"]["result"].as_str() != Some("proven") {
+        bail!("the fixture's branch_rules control is not proven; this control cannot discriminate");
+    }
+    document["live_controls"]["branch_rules"]["evidence"] = Value::Array(Vec::new());
+
+    if serde_json::from_value::<Manifest>(document.clone()).is_err() {
+        bail!("serde rejected the empty evidence, so this control proves nothing about the schema");
+    }
+
+    let raw = serde_json::to_vec(&document)?;
+    let receipt = build_receipt(&raw, Path::new("."), fixture_checkout, fixture_tree)
+        .unwrap_or_else(|failure| Receipt::unevaluated(failure.manifest_digest, failure.finding));
+    assert_verdict(&receipt, Verdict::NotProven)?;
+    assert_finding(&receipt, "manifest_schema_violation")
+}
+
 /// The identity of the file currently at `path`, so a rename-based publish can
 /// be told apart from an in-place rewrite.
 #[cfg(unix)]
