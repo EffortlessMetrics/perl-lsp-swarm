@@ -2762,6 +2762,11 @@ fn a_receipt_is_published_atomically() -> Result<()> {
     fs::create_dir_all(root.path().join("receipts"))?;
     fs::write(&receipt_path, "{ truncated")?;
     let stale_identity = file_identity(&receipt_path)?;
+    #[cfg(unix)]
+    let destination_mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(&receipt_path)?.permissions().mode() & 0o777
+    };
 
     let manifest: Manifest = serde_json::from_value(document.clone())?;
     let digest = canonical_digest(&document)?;
@@ -2796,14 +2801,129 @@ fn a_receipt_is_published_atomically() -> Result<()> {
         }
     }
 
-    // A temporary file is created 0600; the direct write this replaced produced
-    // a normal readable artifact, and other tooling consumes the receipt.
+    // Staging is created 0600, so publishing over an existing receipt must not
+    // leave the destination narrower than it was; it must also not widen it,
+    // which `replacing_a_restricted_receipt_preserves_its_permissions` pins
+    // from the other side. Compared against the mode this destination actually
+    // had rather than a literal, so the control holds under any creation mask.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = fs::metadata(&receipt_path)?.permissions().mode() & 0o777;
-        if mode != 0o644 {
-            bail!("the published receipt is mode {mode:o}, not 644");
+        if mode != destination_mode {
+            bail!(
+                "the published receipt is mode {mode:o}; the destination it replaced was \
+                 {destination_mode:o}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Replacing an operator-restricted receipt must not widen it. `write_receipt`
+/// forced 0644 unconditionally, so a 0600 receipt in a shared directory became
+/// group- and world-readable on the next plan — a disclosure performed by a
+/// read-only planner, against an access decision the operator had made
+/// deliberately.
+#[test]
+#[cfg(unix)]
+fn replacing_a_restricted_receipt_preserves_its_permissions() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join("shared");
+    fs::create_dir_all(&directory)?;
+    let receipt_path = directory.join("receipt.json");
+    fs::write(&receipt_path, "{ stale")?;
+    fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600))?;
+
+    // Premise: the destination really is restricted going in. Without this the
+    // test would pass on a runner whose mask produces 0600 anyway.
+    let before = fs::metadata(&receipt_path)?.permissions().mode() & 0o777;
+    if before != 0o600 {
+        bail!("the fixture destination is mode {before:o}, not 600; the control is vacuous");
+    }
+
+    let receipt = build_receipt(b"{ not json", Path::new("."), fixture_checkout, fixture_tree)
+        .unwrap_or_else(|failure| Receipt::unevaluated(failure.manifest_digest, failure.finding));
+    write_receipt(&receipt_path, &receipt)?;
+
+    let after = fs::metadata(&receipt_path)?.permissions().mode() & 0o777;
+    if after != 0o600 {
+        bail!("publishing widened the restricted receipt from 600 to {after:o}");
+    }
+    // And it really was republished, so the permission check is about a write
+    // that happened rather than about a file nothing touched.
+    let written: Value = serde_json::from_slice(&fs::read(&receipt_path)?)?;
+    if written.get("verdict").is_none() {
+        bail!("the receipt was not replaced, so this proves nothing about publishing");
+    }
+    Ok(())
+}
+
+/// A new receipt must land at whatever the creation mask allows, not at a fixed
+/// mode. Staging goes through `NamedTempFile`, which creates at 0600 whatever
+/// the mask says, so the published mode is chosen in code — and choosing 0644
+/// unconditionally ignored the mask: under `umask 077` an ordinary create would
+/// have produced 0600.
+///
+/// The mask is process-wide, so setting it in-process would leak into every
+/// other test in this binary. This re-executes only this test in a child shell
+/// under `umask 077`, and the child writes a control file beside the receipt so
+/// the parent can prove the mask actually applied instead of assuming it.
+#[test]
+#[cfg(unix)]
+fn a_new_receipt_is_created_under_the_creation_mask() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const CHILD_DIR: &str = "PUBLICATION_SYNC_UMASK_CHILD_DIR";
+    const THIS_TEST: &str =
+        "tasks::publication_sync::tests::a_new_receipt_is_created_under_the_creation_mask";
+
+    // The child half, running under the shell's `umask 077`.
+    if let Ok(directory) = std::env::var(CHILD_DIR) {
+        let directory = PathBuf::from(directory);
+        fs::write(directory.join("control"), b"control\n")?;
+        let receipt = build_receipt(b"{ not json", Path::new("."), fixture_checkout, fixture_tree)
+            .unwrap_or_else(|failure| {
+                Receipt::unevaluated(failure.manifest_digest, failure.finding)
+            });
+        write_receipt(&directory.join("receipt.json"), &receipt)?;
+        return Ok(());
+    }
+
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join("out");
+    fs::create_dir_all(&directory)?;
+
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("umask 077; exec \"$0\" --exact \"$1\" --nocapture --test-threads=1")
+        .arg(std::env::current_exe()?)
+        .arg(THIS_TEST)
+        .env(CHILD_DIR, &directory)
+        .status()?;
+    if !status.success() {
+        bail!("the umask 077 child did not succeed: {status}");
+    }
+
+    let control = fs::metadata(directory.join("control"))?.permissions().mode() & 0o777;
+    if control != 0o600 {
+        bail!(
+            "the child's control file is mode {control:o}, so umask 077 never applied and this \
+             control cannot discriminate"
+        );
+    }
+    let published = fs::metadata(directory.join("receipt.json"))?.permissions().mode() & 0o777;
+    if published != 0o600 {
+        bail!("under umask 077 the published receipt is mode {published:o}, not 600");
+    }
+
+    // The file used to measure the mask must not survive beside the receipt.
+    for entry in fs::read_dir(&directory)? {
+        let name = entry?.file_name();
+        if name != "control" && name != "receipt.json" {
+            bail!("publishing left {} behind in the receipt directory", name.to_string_lossy());
         }
     }
     Ok(())

@@ -3294,14 +3294,26 @@ fn write_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
         .flush()
         .with_context(|| format!("flushing publication-sync receipt {}", path.display()))?;
 
-    // A temporary file is created 0600 so its contents are never briefly
-    // world-readable. The receipt is a published artifact other tooling reads,
-    // and the direct write this replaced produced a normal 0644 file, so widen
-    // it back before publishing rather than silently narrowing the artifact.
+    // Publishing must not decide for the operator who can read the receipt.
+    // `NamedTempFile` creates at 0600 whatever the creation mask says, so
+    // neither of the simple options is right: keeping 0600 silently narrows a
+    // published artifact other tooling consumes, and forcing a fixed 0644
+    // both ignores the mask on a new receipt — under `umask 077` an ordinary
+    // create would have produced 0600 — and widens a destination the operator
+    // deliberately restricted, turning a 0600 receipt into a group- and
+    // world-readable one on replacement. That last case is the damaging one:
+    // for a plan written into a shared directory it discloses the artifact.
+    //
+    // So take the destination's own mode when replacing one, and otherwise
+    // whatever an ordinary create would have produced in this directory.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        staged.as_file().set_permissions(fs::Permissions::from_mode(0o644)).with_context(|| {
+        let mode = match fs::metadata(path) {
+            Ok(destination) => destination.permissions().mode() & 0o7777,
+            Err(_) => mode_an_ordinary_create_would_use(directory)?,
+        };
+        staged.as_file().set_permissions(fs::Permissions::from_mode(mode)).with_context(|| {
             format!("setting permissions on publication-sync receipt {}", path.display())
         })?;
     }
@@ -3327,6 +3339,43 @@ fn write_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
         eyre!("publishing publication-sync receipt {}: {error}", path.display())
     })?;
     Ok(())
+}
+
+/// The mode an ordinary `File::create` would produce in `directory` under this
+/// process's creation mask.
+///
+/// Measured by creating one short-lived file rather than by calling `umask`,
+/// which cannot be read without also setting it and would therefore race every
+/// other thread in the process. The probe lands in the directory the receipt is
+/// about to be staged in, which the caller has already created and written to,
+/// so it adds no new failure mode; it is removed before the mode is returned.
+#[cfg(unix)]
+fn mode_an_ordinary_create_would_use(directory: &Path) -> Result<u32> {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Keeps two probes in one process from colliding on `create_new`.
+    static PROBE: AtomicU64 = AtomicU64::new(0);
+
+    let probe = directory.join(format!(
+        ".publication-sync-mode-probe-{}-{}",
+        std::process::id(),
+        PROBE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .with_context(|| format!("probing the creation mask in {}", directory.display()))?;
+    let mode = file.metadata().map(|metadata| metadata.permissions().mode() & 0o7777);
+    drop(file);
+    // Remove it whether or not the mode could be read: the probe must never
+    // survive as a second artifact beside the receipt.
+    let removed = fs::remove_file(&probe);
+    let mode = mode
+        .with_context(|| format!("reading the creation-mask probe in {}", directory.display()))?;
+    removed.with_context(|| format!("removing the creation-mask probe {}", probe.display()))?;
+    Ok(mode)
 }
 
 #[cfg(test)]
