@@ -89,16 +89,18 @@ esac
         proc, output = self.attempt("push")
         self.assertEqual((proc.returncode,output),(0,f"publish={self.head}\n"),proc.stderr)
 
-    def test_prior_renderer_change_is_a_publication_input_and_unknown_pin_is_refused(self):
+    def test_renderer_transition_requires_explicit_manual_intent(self):
         path = ".github/workflows/docs-deploy.yml"
         original = (self.work / path).read_text()
-        for prior_pin, allowed in [("0.4.39", True), ("floating", False)]:
+        for prior_pin, known in [("0.4.39", True), ("floating", False)]:
             previous = self.change(path, original.replace("0.4.40",prior_pin))
             self.head = self.change(path, original)
             self.branch.write_text(json.dumps(dict(name="main",protected=True,commit=dict(sha=self.head))))
             proc, output = self.attempt("push",before=previous)
-            self.assertEqual(proc.returncode == 0, allowed, proc.stderr)
-            self.assertEqual(output, f"publish={self.head}\n" if allowed else "")
+            self.assertEqual(proc.returncode == 0, known, proc.stderr)
+            self.assertEqual(output, "")
+            proc, output = self.attempt("workflow_dispatch")
+            self.assertEqual((proc.returncode,output),(0,f"publish={self.head}\n"),proc.stderr)
 
     def test_manual_confirmation_binds_exact_live_tip(self):
         proc, output = self.attempt("workflow_dispatch")
