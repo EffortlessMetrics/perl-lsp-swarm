@@ -196,11 +196,23 @@ class PublisherTests(unittest.TestCase):
             group=commit("docs/note.md","note")
             check(predecessor,group,"selected")
 
+            # A replaced protected evaluator must fail even when it would exit zero.
+            altered = commit("scripts/ci/group_pr_portfolio.py", "raise SystemExit(0)\n")
+            git("update-ref", "refs/remotes/origin/main", altered)
+            child = commit("docs/note.md", "next")
+            with self.assertRaises(subprocess.CalledProcessError):
+                check(altered, child, "excluded")
+
     def test_stock_install_runs_actual_selector_without_a_publishable_scope(self):
+        self.check_cold_selector("c0f1524410e458fc11ecfcec447d89f3155cb3bd")
+
+    def test_frozen_929_install_runs_actual_selector_without_a_publishable_scope(self):
+        self.check_cold_selector("92928657bd97896f741f4cd92971a79dfa70c7f8")
+
+    def check_cold_selector(self, stock):
         steps = wf("native-pr-contracts")["jobs"]["select"]["steps"]
         witness = next(s["run"] for s in steps if s.get("name") == "Record protected Trivy scope")
         select = next(s["run"] for s in steps if s.get("id") == "scope")
-        stock = "c0f1524410e458fc11ecfcec447d89f3155cb3bd"
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "fixture"
@@ -270,6 +282,21 @@ class PublisherTests(unittest.TestCase):
             payload = json.loads(event.read_bytes())
             payload["merge_group"]["base_sha"] = group
             event.write_text(json.dumps(payload))
+            self.assertNotEqual(execute(witness, env).returncode, 0)
+
+            env = group_environment(stock, group)
+            self.assertNotEqual(execute(witness, env | {"GITHUB_WORKFLOW_REF": "wrong"}).returncode, 0)
+            path = "scripts/ci/group_pr_portfolio.py"
+            (root / path).chmod(0o755)
+            git("add", path)
+            wrong_mode = git("commit-tree", git("write-tree"), "-p", stock, "-m", "different selector mode")
+            self.assertNotEqual(execute(witness, group_environment(stock, wrong_mode)).returncode, 0)
+            group_environment(stock, group)
+            (root / path).write_text("raise SystemExit(0)\n")
+            git("add", path)
+            altered = git("commit-tree", git("write-tree"), "-p", stock, "-m", "changed cold evaluator")
+            self.assertNotEqual(execute(witness, group_environment(stock, altered)).returncode, 0)
+            git("update-ref", "-d", "refs/remotes/origin/main")
             self.assertNotEqual(execute(witness, env).returncode, 0)
 
             # A subsequent otherwise valid group with the same missing policy must fail.

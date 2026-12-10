@@ -39,12 +39,22 @@ jobs:
         run: |
           set -euo pipefail
           protected="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"
-          listing="$(git ls-tree "$protected" -- scripts/ci/group_pr_portfolio.py)"
+          path=scripts/ci/group_pr_portfolio.py
+          listing="$(git ls-tree "$protected" -- "$path")"
+          source="$protected"
+          module="$RUNNER_TEMP/protected_trivy_scope.py"
           if [[ -z "$listing" ]]; then
-            # Only the stock installer predates the protected scope evaluator.
-            # Keep its native scans, without certifying their SARIF for publication.
-            [[ "$protected" == c0f1524410e458fc11ecfcec447d89f3155cb3bd ]]
+            # Only these exact pre-install trees lack a protected evaluator.
+            # The frozen reviewed selector can run advisories, but cannot certify publication.
+            case "$protected" in
+              c0f1524410e458fc11ecfcec447d89f3155cb3bd) ;;
+              92928657bd97896f741f4cd92971a79dfa70c7f8)
+                [[ "$GITHUB_REF" == "refs/heads/gh-readonly-queue/main/pr-19705-$protected" ]] ;;
+              *) exit 1 ;;
+            esac
             [[ "$GITHUB_REPOSITORY_ID" == 1244101844 && "$GITHUB_EVENT_NAME" == merge_group ]]
+            [[ "$GITHUB_REPOSITORY" == EffortlessMetrics/perl-lsp-swarm ]]
+            [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/native-pr-contracts.yml@$GITHUB_REF" ]]
             [[ "$GITHUB_SHA" == "$GITHUB_WORKFLOW_SHA" && "$GITHUB_SHA" == "$(git rev-parse HEAD)" ]]
             [[ "$(git show -s --format=%P HEAD)" == "$protected" ]]
             [[ "$GITHUB_REF" =~ ^refs/heads/gh-readonly-queue/main/pr-[1-9][0-9]*-${protected}$ ]]
@@ -52,12 +62,17 @@ jobs:
               .action == "checks_requested" and .merge_group.base_ref == "refs/heads/main" and
               .merge_group.base_sha == $base and .merge_group.head_sha == $group and .merge_group.head_ref == $ref
             ' "$GITHUB_EVENT_PATH" >/dev/null
+            source="$GITHUB_SHA"
+            listing="$(git ls-tree "$source" -- "$path")"
+          fi
+          [[ "${listing%% *}" == 100644 ]]
+          git show "$source:$path" > "$module"
+          # Review the selector again when changing its roster or matching semantics.
+          printf '%s  %s\n' e5accbabd014ba46c3a58e356ff1301bde97a219caf19a4d888ceae1e2c07ca3 "$module" | sha256sum --check --status
+          if [[ "$source" != "$protected" ]]; then
             echo "NATIVE_TRIVY_SCOPE_UNAVAILABLE_V1 stock protected main predates the publisher"
             exit 0
           fi
-          [[ "${listing%% *}" == 100644 ]]
-          module="$RUNNER_TEMP/protected_trivy_scope.py"
-          git show "$protected:scripts/ci/group_pr_portfolio.py" > "$module"
           python3 -IB - "$module" "$protected" <<'PYTHON'
           import importlib.util, sys
           spec = importlib.util.spec_from_file_location("protected_scope", sys.argv[1])
@@ -72,9 +87,9 @@ jobs:
           PYTHON
       - name: Select contracts on the base and group
         id: scope
-        run: python3 -B -m scripts.ci.group_pr_portfolio select
+        run: python3 -IB "$RUNNER_TEMP/protected_trivy_scope.py" select
       - name: Run selected local contracts
-        run: python3 -B -m scripts.ci.group_pr_portfolio local
+        run: python3 -IB "$RUNNER_TEMP/protected_trivy_scope.py" local
 
   pr-portfolio-agent-flow-control-plane:
     needs: select
