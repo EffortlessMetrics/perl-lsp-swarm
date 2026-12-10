@@ -311,6 +311,22 @@ fn clean_fixture_conforms_to_the_published_schema() -> Result<()> {
     Ok(())
 }
 
+/// Schema violations in `document`, as reported by the published schema alone.
+///
+/// Used by the keyword controls below to assert their own baseline: a mutation
+/// only isolates the rule it targets if the document validated before it was
+/// applied, so each control proves the unmutated fixture passes rather than
+/// assuming it.
+fn schema_violations(document: &Value) -> Result<Vec<String>> {
+    let schema: Value = serde_json::from_str(SCHEMA).context("parsing the manifest schema")?;
+    let validator =
+        jsonschema::validator_for(&schema).map_err(|error| eyre!("compiling schema: {error}"))?;
+    Ok(validator
+        .iter_errors(document)
+        .map(|error| format!("{}: {error}", error.instance_path()))
+        .collect())
+}
+
 // ---------------------------------------------------------------------------
 // Closed vocabularies fail closed
 // ---------------------------------------------------------------------------
@@ -3007,6 +3023,12 @@ fn replacing_a_group_readable_receipt_keeps_its_group_bit_under_a_restrictive_ma
 #[test]
 fn a_duplicated_release_input_id_is_rejected_by_the_schema() -> Result<()> {
     let mut document = clean_value()?;
+    // Premise: the unmutated fixture validates, so only the duplicate below can
+    // be the reason the schema rejects what follows.
+    let baseline = schema_violations(&document)?;
+    if !baseline.is_empty() {
+        bail!("the clean fixture already violates its schema: {baseline:?}");
+    }
     let inputs = document["inputs"]
         .as_array()
         .cloned()
@@ -3038,6 +3060,18 @@ fn a_duplicated_release_input_id_is_rejected_by_the_schema() -> Result<()> {
 #[test]
 fn a_live_receipt_without_a_digest_is_rejected_by_the_schema() -> Result<()> {
     let mut document = clean_value()?;
+    let baseline = schema_violations(&document)?;
+    if !baseline.is_empty() {
+        bail!("the clean fixture already violates its schema: {baseline:?}");
+    }
+    // Premise: the entry being stripped really is a live_receipt. If that role
+    // drifted, `proven` would already be schema-invalid under the live-control
+    // rule and this control would pass without exercising the digest rule at
+    // all.
+    let kind = document["live_controls"]["branch_rules"]["evidence"][0]["kind"].as_str();
+    if kind != Some("live_receipt") {
+        bail!("the fixture's branch_rules evidence[0] is {kind:?}, not a live_receipt");
+    }
     document["live_controls"]["branch_rules"]["evidence"][0]["digest"] = Value::Null;
 
     if serde_json::from_value::<Manifest>(document.clone()).is_err() {
@@ -3085,6 +3119,10 @@ fn a_document_role_carrying_a_digest_is_rejected_by_the_schema() -> Result<()> {
 #[test]
 fn a_proven_live_control_without_evidence_is_rejected_by_the_schema() -> Result<()> {
     let mut document = clean_value()?;
+    let baseline = schema_violations(&document)?;
+    if !baseline.is_empty() {
+        bail!("the clean fixture already violates its schema: {baseline:?}");
+    }
     if document["live_controls"]["branch_rules"]["result"].as_str() != Some("proven") {
         bail!("the fixture's branch_rules control is not proven; this control cannot discriminate");
     }
