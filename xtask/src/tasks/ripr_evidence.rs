@@ -9202,6 +9202,11 @@ const fn compute() -> bool {
     }
 
     #[cfg(target_os = "linux")]
+    const TEST_RUN_TOKEN: &str = "801/1/101";
+    #[cfg(target_os = "linux")]
+    const OTHER_JOB_TOKEN: &str = "801/1/102";
+
+    #[cfg(target_os = "linux")]
     fn ripr_plus_checkpoint_fixture()
     -> Result<(tempfile::TempDir, tempfile::TempDir, RiprPlusOptions, PathBuf)> {
         let repo = tempfile::tempdir()?;
@@ -9246,6 +9251,10 @@ const fn compute() -> bool {
             .args(["--exact", &format!("tasks::ripr_evidence::tests::{name}"), "--nocapture"])
             .current_dir(repo.path())
             .env(CHILD, name)
+            .env("GITHUB_EVENT_NAME", "merge_group")
+            .env("GITHUB_RUN_ID", "801")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env_remove("PR_HEAD_SHA")
             .env("PERL_LSP_RIPR_CHECKPOINT_REPO", repo.path())
             .env("PERL_LSP_RIPR_CHECKPOINT_TOOLS", tools.path())
             .env("PERL_LSP_RIPR_CHECKPOINT_BINARY", &binary)
@@ -9282,7 +9291,7 @@ const fn compute() -> bool {
             false,
             Some(&checkpoint),
             None,
-            Some("run-one"),
+            Some(TEST_RUN_TOKEN),
         )?;
         assert_eq!(calls()?, 2);
         ripr_plus_at(
@@ -9292,7 +9301,7 @@ const fn compute() -> bool {
             false,
             None,
             Some(&checkpoint),
-            Some("run-one"),
+            Some(TEST_RUN_TOKEN),
         )?;
         assert_eq!(calls()?, 2, "same-run verification must not launch either sensor");
         // This control is the old generation + --check behavior: a full check
@@ -9309,7 +9318,7 @@ const fn compute() -> bool {
             true,
             Some(&checkpoint),
             None,
-            Some("run-two"),
+            Some(OTHER_JOB_TOKEN),
         )?;
         assert_eq!(calls()?, 8, "a cache hit earns its checkpoint through a full check");
         ripr_plus_at(
@@ -9319,7 +9328,7 @@ const fn compute() -> bool {
             false,
             None,
             Some(&checkpoint),
-            Some("run-two"),
+            Some(OTHER_JOB_TOKEN),
         )?;
         assert_eq!(calls()?, 8);
 
@@ -9333,7 +9342,7 @@ const fn compute() -> bool {
                 false,
                 None,
                 Some(&checkpoint),
-                Some("run-two")
+                Some(OTHER_JOB_TOKEN)
             )
             .is_err()
         );
@@ -9346,7 +9355,7 @@ const fn compute() -> bool {
                 true,
                 Some(&checkpoint),
                 None,
-                Some("run-three")
+                Some("801/1/103")
             )
             .is_err()
         );
@@ -9374,7 +9383,7 @@ const fn compute() -> bool {
         let checkpoint = tools.join("checkpoint.json");
         let calls =
             || -> Result<usize> { Ok(fs::read_to_string(tools.join("calls"))?.lines().count()) };
-        ripr_plus_at(&repo, &options, receipt, false, Some(&checkpoint), None, Some("run"))?;
+        ripr_plus_at(&repo, &options, receipt, false, Some(&checkpoint), None, Some(TEST_RUN_TOKEN))?;
         for (index, changed) in [
             RiprPlusOptions { root: "./".into(), ..options.clone() },
             RiprPlusOptions {
@@ -9386,7 +9395,7 @@ const fn compute() -> bool {
         .enumerate()
         {
             assert!(
-                ripr_plus_at(&repo, changed, receipt, false, None, Some(&checkpoint), Some("run"))
+                ripr_plus_at(&repo, changed, receipt, false, None, Some(&checkpoint), Some(TEST_RUN_TOKEN))
                     .is_err()
             );
             assert_eq!(
@@ -9405,9 +9414,9 @@ const fn compute() -> bool {
             root: "./".into(),
             suppressions: "./policy/ripr-suppressions.toml".into(),
         };
-        ripr_plus_at(&repo, &aliases, receipt, false, Some(&checkpoint), None, Some("run"))?;
+        ripr_plus_at(&repo, &aliases, receipt, false, Some(&checkpoint), None, Some(TEST_RUN_TOKEN))?;
         assert_eq!(calls()?, 8);
-        ripr_plus_at(&repo, &aliases, receipt, false, None, Some(&checkpoint), Some("run"))?;
+        ripr_plus_at(&repo, &aliases, receipt, false, None, Some(&checkpoint), Some(TEST_RUN_TOKEN))?;
         assert_eq!(calls()?, 8, "matching rendered spellings retain the fast path");
         ripr_plus_at(&repo, &aliases, receipt, true, None, None, None)?;
         assert_eq!(calls()?, 10, "matching rendered spellings also pass the ordinary check");
@@ -9434,7 +9443,7 @@ const fn compute() -> bool {
             false,
             Some(&checkpoint),
             None,
-            Some("run"),
+            Some(TEST_RUN_TOKEN),
         )?;
         let verify = |token| {
             ripr_plus_at(
@@ -9447,19 +9456,19 @@ const fn compute() -> bool {
                 Some(token),
             )
         };
-        assert!(verify("another-run").is_err());
+        assert!(verify(OTHER_JOB_TOKEN).is_err());
         for path in ["tracked.txt", "policy/ripr-suppressions.toml", "ripr.toml"] {
             let full = repo.as_path().join(path);
             let original = fs::read(&full)?;
             fs::write(&full, b"different bytes")?;
-            assert!(verify("run").is_err(), "changed input {path} must invalidate");
+            assert!(verify(TEST_RUN_TOKEN).is_err(), "changed input {path} must invalidate");
             fs::write(&full, original)?;
         }
         let producer = fs::read(&binary)?;
         fs::write(&binary, b"#!/bin/sh\nexit 17\n")?;
-        assert!(verify("run").is_err(), "changing the actual producer must invalidate");
+        assert!(verify(TEST_RUN_TOKEN).is_err(), "changing the actual producer must invalidate");
         fs::write(&binary, &producer)?;
-        verify("run")?;
+        verify(TEST_RUN_TOKEN)?;
         fs::write(&binary, b"#!/bin/sh\nexit 17\n")?;
         assert!(
             ripr_plus_at(
@@ -9469,7 +9478,7 @@ const fn compute() -> bool {
                 false,
                 Some(&checkpoint),
                 None,
-                Some("run")
+                Some(TEST_RUN_TOKEN)
             )
             .is_err()
         );
@@ -9479,7 +9488,7 @@ const fn compute() -> bool {
         );
         fs::write(&binary, producer)?;
         assert!(
-            verify("run").is_err(),
+            verify(TEST_RUN_TOKEN).is_err(),
             "restoring producer cannot revive an invalidated checkpoint"
         );
         Ok(())
@@ -9507,7 +9516,7 @@ const fn compute() -> bool {
             false,
             Some(&checkpoint),
             None,
-            Some("run"),
+            Some(TEST_RUN_TOKEN),
         )
         .err()
         .ok_or_else(|| eyre!("changing source unexpectedly received a checkpoint"))?;

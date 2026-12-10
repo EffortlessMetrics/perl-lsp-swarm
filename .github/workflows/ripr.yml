@@ -469,7 +469,7 @@ jobs:
             -e RIPR_GIT_REV="$RIPR_GIT_REV" \
             -e RIPR_MAX_DIFF_INDEX_FILES="$RIPR_MAX_DIFF_INDEX_FILES" \
             -e RIPR_BASE_SHA -e RIPR_EVENT_HEAD_SHA -e RIPR_EVALUATED_SHA \
-            -e GITHUB_EVENT_NAME \
+            -e GITHUB_EVENT_NAME -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
             -e PR_HEAD_SHA="$PR_HEAD_SHA" \
             -e RIPR_FRESHNESS_HANDOFF=/freshness \
             -e RIPR_FRESHNESS_TOKEN="$RIPR_FRESHNESS_TOKEN" \

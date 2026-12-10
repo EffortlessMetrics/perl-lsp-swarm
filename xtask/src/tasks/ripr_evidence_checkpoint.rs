@@ -40,9 +40,11 @@ pub(super) fn capture(
     if !cfg!(target_os = "linux") {
         bail!("same-run RIPR+ checkpoints are qualified only for Linux CI");
     }
-    if token.is_empty() {
-        bail!("same-run RIPR+ verification needs a nonempty run token");
-    }
+    let job = job_identity(token, |name| match env::var(name) {
+        Ok(value) => Ok(value),
+        Err(env::VarError::NotPresent) => Ok(String::new()),
+        Err(error) => Err(error).with_context(|| format!("cannot read checkpoint {name}")),
+    })?;
     let repo = repo.canonicalize()?;
     let working_directory = env::current_dir()?.canonicalize()?;
     require_repository_root(&repo, root, &working_directory)?;
@@ -79,8 +81,8 @@ pub(super) fn capture(
         bail!("same-run RIPR+ requires an absolute Cargo home");
     }
     Ok(json!({
-        "schema_version": 1,
-        "run_token": token,
+        "schema_version": 2,
+        "job": job,
         "repository": repo,
         "working_directory": working_directory,
         "head": super::current_head(&repo)?,
@@ -100,6 +102,49 @@ pub(super) fn capture(
         "environment_sha256": environment_digest(env::vars_os()),
         "cargo_configuration_sha256": cargo_configuration_digest(&repo, &cargo_home)?,
         "helpers": [helper_identity("git", &repo)?, helper_identity("cargo", &repo)?, helper_identity("rustc", &repo)?],
+    }))
+}
+
+// Checkpoint producers and consumers are separate steps of the same job.
+// Bind stable workflow operands explicitly; do not hash per-step GitHub state.
+fn job_identity(token: &str, read: impl Fn(&str) -> Result<String>) -> Result<Value> {
+    let event = read("GITHUB_EVENT_NAME")?;
+    let run = read("GITHUB_RUN_ID")?;
+    let attempt = read("GITHUB_RUN_ATTEMPT")?;
+    let pr_head = read("PR_HEAD_SHA")?;
+    let positive_decimal = |value: &str| {
+        value.bytes().all(|byte| byte.is_ascii_digit())
+            && value.bytes().any(|byte| byte != b'0')
+    };
+    let mut fields = token.split('/');
+    if !positive_decimal(&run)
+        || !positive_decimal(&attempt)
+        || fields.next() != Some(run.as_str())
+        || fields.next() != Some(attempt.as_str())
+        || !fields.next().is_some_and(|job| !job.is_empty())
+        || fields.next().is_some()
+    {
+        bail!("same-run RIPR+ token must match the live GitHub run and attempt");
+    }
+    match event.as_str() {
+        "pull_request" => {
+            if pr_head.len() != 40
+                || !pr_head.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || pr_head != read("RIPR_EVENT_HEAD_SHA")?
+            {
+                bail!("same-run RIPR+ requires the live raw pull-request head");
+            }
+        }
+        "merge_group" | "push" | "workflow_dispatch" if pr_head.is_empty() => {}
+        _ => bail!("same-run RIPR+ event and raw pull-request head disagree"),
+    }
+    Ok(json!({
+        "event": event,
+        "run_id": run,
+        "run_attempt": attempt,
+        "raw_pr_head": pr_head,
+        // The third field distinguishes jobs in the same run/attempt.
+        "run_token": token,
     }))
 }
 
@@ -452,6 +497,41 @@ mod tests {
 
     #[test]
     fn ripr_plus_checkpoint_binds_analysis_environment_and_external_cargo_inputs() -> Result<()> {
+        let pr_head = "1111111111111111111111111111111111111111";
+        let other_head = "2222222222222222222222222222222222222222";
+        let fixed_token = "801/1/local";
+        let identity = |event: &str, run: &str, attempt: &str, raw: &str, event_head: &str| {
+            job_identity(fixed_token, |key| {
+                Ok(match key {
+                    "GITHUB_EVENT_NAME" => event,
+                    "GITHUB_RUN_ID" => run,
+                    "GITHUB_RUN_ATTEMPT" => attempt,
+                    "PR_HEAD_SHA" => raw,
+                    "RIPR_EVENT_HEAD_SHA" => event_head,
+                    _ => "",
+                }
+                .to_owned())
+            })
+        };
+        let baseline = identity("pull_request", "801", "1", pr_head, pr_head)?;
+        assert!(identity("pull_request", "802", "1", pr_head, pr_head).is_err());
+        assert!(identity("pull_request", "801", "2", pr_head, pr_head).is_err());
+        assert!(identity("pull_request", "801", "1", "", pr_head).is_err());
+        assert!(identity("pull_request", "801", "1", other_head, pr_head).is_err());
+        assert!(identity("merge_group", "801", "1", pr_head, pr_head).is_err());
+        let moved_head = identity("pull_request", "801", "1", other_head, other_head)?;
+        let merge_group = identity("merge_group", "801", "1", "", pr_head)?;
+        let push = identity("push", "801", "1", "", pr_head)?;
+        let temp = tempfile::tempdir()?;
+        let receipt = temp.path().join("receipt.json");
+        let marker = temp.path().join("checkpoint.json");
+        fs::write(&receipt, b"fixture")?;
+        publish(&marker, &baseline, &receipt, b"fixture")?;
+        verify(&marker, &baseline, &receipt)?;
+        assert!(verify(&marker, &moved_head, &receipt).is_err());
+        publish(&marker, &merge_group, &receipt, b"fixture")?;
+        assert!(verify(&marker, &push, &receipt).is_err());
+
         let empty = environment_digest([]);
         for name in [
             "CARGO_BUILD_TARGET",

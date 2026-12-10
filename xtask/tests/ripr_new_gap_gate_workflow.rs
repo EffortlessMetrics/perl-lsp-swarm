@@ -1954,6 +1954,14 @@ fn ripr_append_summary_suppresses_stale_files_without_freshness_handoff() -> Res
 
 #[test]
 fn ripr_validation_requires_freshness_before_invoking_consumers() -> Result<()> {
+    let docker = workflow_run_block("ripr-selfhosted", "Run ripr evidence and gate (Docker)")?;
+    ensure!(
+        docker.lines().any(|line| {
+            line.trim_end_matches('\\').trim()
+                == "-e GITHUB_EVENT_NAME -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT"
+        }),
+        "self-hosted checkpoint Docker must receive the live GitHub event/run/attempt"
+    );
     let sandbox = tempfile::tempdir()?;
     install_subject_guard(sandbox.path())?;
     let calls = sandbox.path().join("cargo-calls");
