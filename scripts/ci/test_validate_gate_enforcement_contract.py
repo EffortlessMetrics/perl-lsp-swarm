@@ -618,6 +618,33 @@ class ContractTests(unittest.TestCase):
         self.assertIn("job_unreachable", codes)
         self.assertIn("required_event_path_filtered", codes)
 
+    def test_quoted_workflow_trigger_cannot_hide_required_path_filter(self) -> None:
+        for key in ('"paths"', "'paths-ignore'"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                workflow = WORKFLOW.replace("on:\n", '"on":\n').replace(
+                    "  pull_request:\n", f'  pull_request:\n    {key}: ["src/**"]\n'
+                )
+                policy = fixture(root, REQUIRED, workflow=workflow)
+                result = contract.validate(root, policy)
+                self.assertIn(
+                    "required_event_path_filtered",
+                    {finding["code"] for finding in result["findings"]},
+                )
+
+    def test_inline_event_configuration_cannot_hide_required_path_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflow = WORKFLOW.replace("on:\n", '"on":\n').replace(
+                "  pull_request:\n", '  pull_request: {paths: ["src/**"]}\n'
+            )
+            policy = fixture(root, REQUIRED, workflow=workflow)
+            result = contract.validate(root, policy)
+            self.assertIn(
+                "unresolved_producer_events",
+                {finding["code"] for finding in result["findings"]},
+            )
+
     def test_conditional_applicability_must_match_observed_job_condition(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -679,6 +706,42 @@ class ContractTests(unittest.TestCase):
             "duplicate_emitted_context",
             {finding["code"] for finding in result["findings"]},
         )
+
+    def test_quoted_trigger_cannot_hide_a_duplicate_producer(self) -> None:
+        for trigger in ('"on": [pull_request]', "'on':\n  pull_request: {}"):
+            with self.subTest(trigger=trigger), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                policy = fixture(root, REQUIRED)
+                duplicate = root / ".github/workflows/duplicate.yml"
+                duplicate.write_text(
+                    f"{trigger}\njobs:\n  second:\n    name: Compile All Targets\n"
+                    "    runs-on: ubuntu-latest\n    steps:\n      - run: 'true'\n",
+                    encoding="utf-8",
+                )
+                commit_all(root, "quoted trigger duplicate")
+                result = contract.validate(root, policy)
+                self.assertIn(
+                    "duplicate_emitted_context",
+                    {finding["code"] for finding in result["findings"]},
+                )
+
+    def test_unresolved_trigger_refuses_a_registered_context_emitter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = fixture(root, REQUIRED)
+            duplicate = root / ".github/workflows/duplicate.yml"
+            duplicate.write_text(
+                '"on": {pull_request: {}}\njobs:\n  second:\n'
+                "    name: Compile All Targets\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: 'true'\n",
+                encoding="utf-8",
+            )
+            commit_all(root, "unresolved trigger duplicate")
+            result = contract.validate(root, policy)
+            self.assertIn(
+                "unresolved_producer_events",
+                {finding["code"] for finding in result["findings"]},
+            )
 
     def test_disjoint_event_producers_are_registered_without_collision(self) -> None:
         base_workflow = WORKFLOW.replace(

@@ -60,6 +60,8 @@ CHECK_ENTRY_FIELDS = frozenset(
     }
 )
 EVENT_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+TRIGGER_KEY = re.compile(r"""^(?:on|'on'|"on")[ \t]*:""")
+UNSUPPORTED_EVENT = "<unsupported>"
 JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_.-]+):\s*(?:#.*)?$")
 
 
@@ -359,7 +361,7 @@ def _parse_events(lines: list[str]) -> tuple[frozenset[str], frozenset[str]]:
         (
             index
             for index, line in enumerate(lines)
-            if _indent(line) == 0 and line.startswith("on:")
+            if TRIGGER_KEY.match(line)
         ),
         None,
     )
@@ -370,13 +372,16 @@ def _parse_events(lines: list[str]) -> tuple[frozenset[str], frozenset[str]]:
     if inline:
         if inline.startswith("[") and inline.endswith("]"):
             events = {
-                item.strip().strip("'\"")
+                _unquote(item)
                 for item in inline[1:-1].split(",")
                 if item.strip()
             }
         else:
             events = {_unquote(inline)}
-        return frozenset(events), frozenset()
+        return frozenset(
+            event if EVENT_NAME.fullmatch(event) else UNSUPPORTED_EVENT
+            for event in events
+        ), frozenset()
 
     end = next(
         (
@@ -394,17 +399,17 @@ def _parse_events(lines: list[str]) -> tuple[frozenset[str], frozenset[str]]:
             continue
         indent = _indent(line)
         stripped = line.strip()
-        if indent == 2 and ":" in stripped:
-            key = stripped.split(":", 1)[0].strip().strip("'\"")
-            if EVENT_NAME.fullmatch(key):
+        raw_key, separator, raw_value = stripped.partition(":")
+        key = _unquote(raw_key)
+        if indent == 2:
+            config = _strip_inline_comment(raw_value).strip()
+            if separator and EVENT_NAME.fullmatch(key) and config in {"", "{}"}:
                 current_event = key
                 events.add(key)
             else:
                 current_event = None
-                events.add("<unsupported>")
-        elif indent == 2:
-            events.add("<unsupported>")
-        elif indent >= 4 and current_event and stripped.split(":", 1)[0] in {
+                events.add(UNSUPPORTED_EVENT)
+        elif indent >= 4 and current_event and separator and key in {
             "paths",
             "paths-ignore",
         }:
@@ -482,12 +487,12 @@ def read_workflow_catalog(root: Path) -> dict[str, Workflow]:
 def build_producer_index(
     workflows: dict[str, Workflow],
 ) -> dict[str, dict[str, list[tuple[str, str]]]]:
-    """Index static context emitters by context and actual trigger event."""
+    """Index static context emitters by event, retaining unresolved triggers."""
     index: dict[str, dict[str, list[tuple[str, str]]]] = {}
     for workflow in workflows.values():
         for job in workflow.jobs.values():
             if job.name_static and job.name:
-                for event in workflow.events:
+                for event in workflow.events or {UNSUPPORTED_EVENT}:
                     producers_for_event = index.setdefault(job.name, {}).setdefault(event, [])
                     producers_for_event.append((workflow.path, job.job_id))
     for producers_by_event in index.values():
@@ -877,6 +882,16 @@ def validate(root: Path, policy_path: Path, *, qualification_sources: Iterable[s
 
     for name in sorted(registered_names):
         for event, event_producers in sorted(producer_index.get(name, {}).items()):
+            if event == UNSUPPORTED_EVENT:
+                findings.append(
+                    Finding(
+                        "unresolved_producer_events",
+                        name,
+                        "cannot determine trigger events for static producer(s) "
+                        + ", ".join(f"{path}:{job}" for path, job in event_producers),
+                    )
+                )
+                continue
             if (name, event) in registered_events:
                 continue
             if len(event_producers) > 1:
