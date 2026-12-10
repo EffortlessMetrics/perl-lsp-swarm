@@ -2502,6 +2502,7 @@ jobs:
         shell: bash
         env:
           NEEDS_JSON: ${{ toJson(needs) }}
+          COMPILE_BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.sha }}
           EVENT_NAME: ${{ github.event_name }}
           PULL_REQUEST_DRAFT: ${{ github.event.pull_request.draft }}
         run: python3 scripts/ci/evaluate_ci_gate.py
@@ -2759,7 +2760,29 @@ jobs:
     if: >-
       always() && (github.event_name == 'merge_group' ||
       (success() && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'))
+    outputs:
+      phase_subject: ${{ steps.phase.outputs.subject }}
     steps:
+      - name: Admit the current PR preview
+        id: admission
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$GITHUB_REF" == "refs/pull/$PR_NUMBER/merge" ]]
+          gh api "repos/$GITHUB_REPOSITORY/commits/refs/pull/$PR_NUMBER/merge" |
+            jq -se --arg b "$BASE_SHA" --arg h "$HEAD_SHA" --arg p "$GITHUB_SHA" '
+              all([$b,$h,$p][]; test("^[a-f0-9]{40}$")) and
+              length == 1 and (.[0] | .sha == $p and
+                (.parents | type == "array" and length == 2 and
+                  all(.[]; type == "object" and (.sha | type == "string")) and
+                  map(.sha) == [$b,$h]))' >/dev/null
+
       # INTENTIONAL: no `ref:` override here — see #9594.
       #
       # For a pull_request event the workflow *definition* comes from the base
@@ -2779,11 +2802,13 @@ jobs:
       # `non-rust inventory --check`, whose newly-added-path ratchet needs
       # `origin/main` (or `HEAD^`) to resolve and fails closed in CI otherwise.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: github.event_name != 'pull_request' || github.base_ref != 'main'
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
 
       - name: Verify native CI checkout and prerequisites
+        id: native
         if: github.event_name == 'merge_group'
         env:
           GUARD_SUBJECT: ${{ needs.draft-pr-check.outputs.group_subject }}
@@ -2795,16 +2820,19 @@ jobs:
         run: python3 -IB scripts/ci/routed_group_proof.py check ci
 
       - name: Install Rust toolchain
+        if: github.event_name != 'pull_request' || github.base_ref != 'main'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
         with:
           toolchain: 1.100.0
 
       - name: Install just
+        if: github.event_name != 'pull_request' || github.base_ref != 'main'
         uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8  # v2.87.28
         with:
           tool: just
 
       - name: Cache cargo dependencies
+        if: github.event_name != 'pull_request' || github.base_ref != 'main'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           cache-on-failure: true
@@ -2813,6 +2841,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
 
       - name: Compile all targets (catches integration-test + bench bit-rot)
+        if: github.event_name != 'pull_request' || github.base_ref != 'main'
+        id: compile
         run: just check-all-targets
 
       # #17349: routed xtask library failures can prevent this integration
@@ -2820,7 +2850,52 @@ jobs:
       # require the real workflow assertion and both positive/negative controls.
       # #19262: the complete local admission target and this CI job share one producer.
       - name: Required merge surface
+        if: github.event_name != 'pull_request' || github.base_ref != 'main'
+        id: surface
         run: bash scripts/ci/required-merge-surface.sh
+
+      - name: Verify compile phase
+        id: phase
+        if: always()
+        env:
+          ADMISSION: ${{ steps.admission.outcome }}
+          NATIVE: ${{ steps.native.outcome }}
+          COMPILE: ${{ steps.compile.outcome }}
+          SURFACE: ${{ steps.surface.outcome }}
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE" =~ ^[a-f0-9]{40}$ && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          phase=$GITHUB_EVENT_NAME
+          if [[ "$phase" == pull_request && "$GITHUB_BASE_REF" == main ]]; then phase=pr-admission; fi
+          case "$phase" in
+            pr-admission)
+              [[ "$ADMISSION:$NATIVE:$COMPILE:$SURFACE" == success:skipped:skipped:skipped ]]
+              echo 'PR admission only. Product compilation is deferred to the queue.'
+              ;;
+            merge_group|push|workflow_dispatch|pull_request)
+              [[ "$ADMISSION:$COMPILE:$SURFACE" == skipped:success:success ]]
+              if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+                [[ "$NATIVE" == success ]]
+                git merge-base --is-ancestor "$BASE" "$GITHUB_SHA"
+              else
+                [[ "$NATIVE" == skipped ]]
+              fi
+              [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+              producer=scripts/ci/required-merge-surface.sh
+              count=$(grep -c '^# required merge surface command [0-9]*:' "$producer")
+              digest=$(sha256sum "$producer" | cut -d' ' -f1)
+              jq -se --arg sha "$GITHUB_SHA" --arg digest "$digest" --argjson count "$count" '
+                length == 1 and (.[0] | .schema_version == 1 and .kind == "required_merge_surface_admission" and
+                .result == "pass" and .exit_code == 0 and .tracked_tree_clean == true and
+                .head == $sha and .head_at_receipt == $sha and .script_sha256 == $digest and
+                $count >= 39 and .commands_required == $count and .commands_attempted == $count)
+              ' target/receipts/required-merge-surface.json >/dev/null
+              ;;
+            *) exit 1 ;;
+          esac
+          echo "subject=$phase:$BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
 
   lsp-memory-smoke:

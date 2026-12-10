@@ -149,10 +149,16 @@ fn required_step_wiring(
             return Err("required command is missing from the shared producer");
         }
     }
+    let phase_guards = step.iter().filter(|line| yaml_key(line) == Some("if")).collect::<Vec<_>>();
+    let product_phase =
+        "        if: github.event_name != 'pull_request' || github.base_ref != 'main'";
+    if phase_guards.len() != 1 || *phase_guards[0] != product_phase {
+        return Err("required contract must execute on every product phase");
+    }
     if step.iter().any(|line| {
         line.starts_with("        ")
             && !line.starts_with("          ")
-            && matches!(yaml_key(line), Some("if" | "continue-on-error"))
+            && yaml_key(line) == Some("continue-on-error")
     }) {
         return Err("required contract step became conditional or optional");
     }
@@ -398,41 +404,63 @@ fn required_cache_harness_wiring_is_independently_enforced()
     Ok(())
 }
 
-/// #9594: the bit-rot guard must not pin the pull-request head SHA.
-///
-/// For a `pull_request` event the workflow definition comes from the base
-/// branch. Pinning `head.sha` runs base's step list against the candidate's
-/// tree, so a commit that adds a required step together with the file it needs
-/// makes this required check fail on every older branch — on branch age rather
-/// than on content. Checking out the event's own ref keeps the definition and
-/// the tree one integration subject.
+/// #9594: require the product checkout to use the event's integration subject.
+fn product_checkout_uses_event_ref(steps: &[Value]) -> bool {
+    let mut checkouts = steps.iter().filter(|step| {
+        step["uses"].as_str().is_some_and(|action| action.starts_with("actions/checkout@"))
+    });
+    let Some(checkout) = checkouts.next() else {
+        return false;
+    };
+    if checkouts.next().is_some() {
+        return false;
+    }
+    let Some(inputs) = checkout.get("with") else {
+        return true;
+    };
+    let Some(inputs) = inputs.as_mapping() else {
+        return false;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    inputs.keys().all(|key| {
+        key.as_str().is_some_and(|name| {
+            !name.eq_ignore_ascii_case("ref") && seen.insert(name.to_ascii_lowercase())
+        })
+    })
+}
+
 #[test]
 fn compile_all_targets_checks_out_the_integration_subject() -> Result<(), Box<dyn std::error::Error>>
 {
-    let root = project_root()?;
-    // Normalize to LF: `job_block` anchors on "\n  <job>:\n", which a CRLF
-    // checkout would never match, turning a real contract check into a
-    // confusing "job not found" error on Windows.
-    let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))?.replace("\r\n", "\n");
+    let ci = fs::read_to_string(project_root()?.join(".github/workflows/ci.yml"))?;
+    let workflow: Value = serde_yaml_ng::from_str(&ci)?;
+    let steps = workflow["jobs"]["check-all-targets"]["steps"].as_sequence().ok_or("no steps")?;
+    assert!(product_checkout_uses_event_ref(steps));
 
-    let job = job_block(&ci, "check-all-targets")
-        .ok_or("ci.yml no longer defines a `check-all-targets` job")?;
+    Ok(())
+}
 
-    // Guard the extractor itself: a silently-empty block would make the
-    // assertion below pass for the wrong reason.
-    assert!(
-        job.contains("name: Compile All Targets (bit-rot guard)")
-            && job.contains("actions/checkout@"),
-        "check-all-targets block was not extracted correctly; got:\n{job}"
-    );
-
-    assert!(
-        !job.contains("pull_request.head.sha"),
-        "the required `Compile All Targets (bit-rot guard)` job must not pin the PR head SHA \
-         (#9594): the workflow definition comes from the base branch, so a head-pinned tree \
-         fails on branch age rather than on content. Extracted job:\n{job}"
-    );
-
+#[test]
+fn checkout_input_names_are_case_insensitive() -> Result<(), Box<dyn std::error::Error>> {
+    for (keys, expected) in [
+        (vec!["FeTcH-DePtH"], true),
+        (vec!["Token", "Fetch-Depth"], true),
+        (vec!["ref"], false),
+        (vec!["Ref"], false),
+        (vec!["REF"], false),
+        (vec!["rEf"], false),
+        (vec!["Ref", "REF"], false),
+        (vec!["Token", "TOKEN"], false),
+    ] {
+        let mut steps: Vec<Value> = serde_yaml_ng::from_str(
+            "- run: echo admission\n  env:\n    HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n- uses: actions/checkout@v7\n  with: {}",
+        )?;
+        for key in &keys {
+            steps[1]["with"][*key] =
+                Value::String("${{ github.event.pull_request.head.sha }}".into());
+        }
+        assert_eq!(product_checkout_uses_event_ref(&steps), expected, "{keys:?}");
+    }
     Ok(())
 }
 

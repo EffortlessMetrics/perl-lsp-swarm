@@ -343,9 +343,38 @@ class AggregateWiringTests(unittest.TestCase):
         Every assertion in the test above passes against that classifier;
         this is what stops it.
         """
-        _, out = self._exit_status(applicable_needs())
+        needs = applicable_needs()
+        needs["check-all-targets"]["outputs"]["phase_subject"] = f"pr-admission:{NEWER_HEAD}:{TESTED_HEAD}:7:1"
+        status, out = self._exit_status(needs, GITHUB_BASE_REF="main", COMPILE_BASE=NEWER_HEAD,
+                                        GITHUB_SHA=TESTED_HEAD, GITHUB_RUN_ID="7", GITHUB_RUN_ATTEMPT="1")
+        self.assertEqual(status, 0)
+        self.assertIn("PR admission only", out)
 
         self.assertIsNone(self._annotation_command(out))
+
+    def test_native_compile_output_cannot_be_borrowed_from_another_phase_or_attempt(self):
+        expected = f"merge_group:{NEWER_HEAD}:{TESTED_HEAD}:7:2"
+        for subject in [expected, "", expected.replace("merge_group", "pr-admission"),
+                        expected.replace(NEWER_HEAD, TESTED_HEAD), expected[:-1] + "1"]:
+            with self.subTest(subject=subject):
+                needs = applicable_needs()
+                for job in ("draft-pr-check", "preflight-latest-check"):
+                    needs[job]["outputs"]["group_subject"] = expected.split(":", 1)[1]
+                needs["check-all-targets"]["outputs"]["phase_subject"] = subject
+                status, _ = self._exit_status(needs, EVENT_NAME="merge_group", COMPILE_BASE=NEWER_HEAD,
+                                              GITHUB_SHA=TESTED_HEAD, GITHUB_RUN_ID="7", GITHUB_RUN_ATTEMPT="2")
+                self.assertEqual(status == 0, subject == expected)
+
+    def test_native_aggregate_rejects_contradictory_guard_receipt(self):
+        needs = applicable_needs()
+        subject = f"{NEWER_HEAD}:{TESTED_HEAD}:7:2"
+        needs["check-all-targets"]["outputs"]["phase_subject"] = f"merge_group:{subject}"
+        needs["draft-pr-check"]["outputs"]["group_subject"] = subject
+        needs["preflight-latest-check"]["outputs"]["group_subject"] = subject[:-1] + "1"
+        status, summary = self._exit_status(needs, EVENT_NAME="merge_group", COMPILE_BASE=NEWER_HEAD,
+                                            GITHUB_SHA=TESTED_HEAD, GITHUB_RUN_ID="7", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(status, 1)
+        self.assertIn("native prerequisites disagree", summary)
 
     def test_the_annotation_and_the_exit_code_cannot_disagree(self) -> None:
         """The binding, across every shape this classifier can reach.

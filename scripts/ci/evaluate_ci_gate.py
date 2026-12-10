@@ -340,6 +340,27 @@ def main() -> int:
             latest_head=os.environ.get("LATEST_HEAD_SHA", "").strip(),
             replacement_run=os.environ.get("REPLACEMENT_RUN_ID", "").strip(),
         )
+        if verdict.status == "success":
+            event = os.environ.get("EVENT_NAME", "")
+            base = os.environ.get("COMPILE_BASE", "")
+            sha = os.environ.get("GITHUB_SHA", "")
+            run = os.environ.get("GITHUB_RUN_ID", "")
+            attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+            admission = event == "pull_request" and os.environ.get("GITHUB_BASE_REF") == "main"
+            phase = "pr-admission" if admission else event
+            expected = ":".join((phase, base, sha, run, attempt))
+            if (event not in {"pull_request", "merge_group", "push", "workflow_dispatch"}
+                    or not all(_OBJECT_NAME.fullmatch(value) for value in (base, sha))
+                    or not all(re.fullmatch(r"[1-9][0-9]*", value) for value in (run, attempt))
+                    or _output(raw_needs, "check-all-targets", "phase_subject") != expected):
+                verdict = Verdict("failure", "compile phase evidence missing or stale")
+            elif event == "merge_group" and any(
+                _output(raw_needs, job, "group_subject") != ":".join((base, sha, run, attempt))
+                for job in ("draft-pr-check", "preflight-latest-check")
+            ):
+                verdict = Verdict("failure", "native prerequisites disagree with the compile subject")
+            elif admission:
+                verdict = Verdict("success", "PR admission only; compile and merge-surface proof deferred")
         summary = render_summary(raw_needs, verdict)
     except (json.JSONDecodeError, ValueError) as error:
         verdict = Verdict("failure", f"aggregate input was malformed: {error}")

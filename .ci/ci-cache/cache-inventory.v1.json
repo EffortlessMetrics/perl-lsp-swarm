@@ -586,7 +586,7 @@
       "candidate_event_reachability": "reachable",
       "executed_subject": "candidate",
       "job_condition": "always() && (github.event_name == 'merge_group' || (success() && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'))",
-      "step_condition": null,
+      "step_condition": "github.event_name != 'pull_request' || github.base_ref != 'main'",
       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
       "save_authority_source": "ref_guard",
       "payload_class": "cargo_target",

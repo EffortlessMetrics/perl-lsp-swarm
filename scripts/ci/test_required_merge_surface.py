@@ -94,11 +94,97 @@ class RequiredMergeSurfaceTests(unittest.TestCase):
     def test_ci_retains_setup_compile_and_exactly_one_shared_producer(self):
         data = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
         steps = data['jobs']['check-all-targets']['steps']
-        self.assertEqual(len(steps), 6)
-        self.assertEqual(steps[4]['name'], 'Compile all targets (catches integration-test + bench bit-rot)')
-        self.assertEqual(steps[4]['run'], 'just check-all-targets')
-        self.assertEqual(steps[5]['run'], 'bash scripts/ci/required-merge-surface.sh')
+        self.assertEqual(len(steps), 9)
+        self.assertEqual(steps[0]['if'], "github.event_name == 'pull_request' && github.base_ref == 'main'")
+        self.assertEqual(steps[2]['if'], "github.event_name == 'merge_group'")
+        for index in [1, 3, 4, 5, 6, 7]:
+            self.assertEqual(steps[index]['if'], "github.event_name != 'pull_request' || github.base_ref != 'main'")
+            self.assertNotIn('continue-on-error', steps[index])
+        self.assertEqual(steps[6]['run'], 'just check-all-targets')
+        self.assertEqual(steps[7]['run'], 'bash scripts/ci/required-merge-surface.sh')
+        self.assertEqual(steps[8]['if'], 'always()')
         self.assertEqual(sum(s.get('name', '').endswith('(required merge surface)') for s in steps), 0)
+
+    def test_pull_request_preview_reads_the_ordered_merge_parents(self):
+        job = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['check-all-targets']
+        command = next(step['run'] for step in job['steps'] if step.get('id') == 'admission')
+        base, head, preview = ('a' * 40, 'b' * 40, 'c' * 40)
+        args = dict(PR_NUMBER='12', GITHUB_REF='refs/pull/12/merge', GITHUB_REPOSITORY='owner/repo',
+                    BASE_SHA=base, HEAD_SHA=head, GITHUB_SHA=preview)
+        body = json.dumps(dict(sha=preview, parents=[{'sha': base}, {'sha': head}]))
+        stub = ('gh() { [[ "$1" == api && "$2" == repos/owner/repo/commits/refs/pull/12/merge ]] '
+                '&& printf "%s" "$REPLY" && return "$API_RC"; }\n')
+        malformed_parents = [
+            {'first': {'sha': base}, 'second': {'sha': head}},
+            [], [{'sha': base}], [{'sha': base}, {'sha': head}, {'sha': head}],
+            [{'sha': head}, {'sha': base}], [base, head], [{'sha': base}, {}],
+            [{'sha': base}, {'sha': 17}], None,
+        ]
+        for reply, rc, override, valid in [
+            *((json.dumps(dict(sha=preview, parents=value)), '0', {}, False) for value in malformed_parents),
+            (body, '0', {}, True), ('', '0', {}, False), (body, '1', {}, False),
+            (body, '0', {'HEAD_SHA': base}, False), (body, '0', {'BASE_SHA': head}, False),
+            (body, '0', {'GITHUB_SHA': head}, False), (body, '0', {'GITHUB_REF': 'refs/heads/main'}, False),
+        ]:
+            with self.subTest(reply=reply, rc=rc, override=override):
+                result = subprocess.run(['bash', '-c', stub + command], capture_output=True,
+                                        env=dict(os.environ, **args, REPLY=reply, API_RC=rc) | override)
+                self.assertEqual(result.returncode == 0, valid)
+
+    def test_compile_terminal_checks_current_product_and_separates_admission(self):
+        import hashlib
+        job = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['check-all-targets']
+        command = next(step['run'] for step in job['steps'] if step.get('id') == 'phase')
+        sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+        base = subprocess.check_output(['git', 'rev-parse', 'HEAD^'], cwd=ROOT, text=True).strip()
+        count = len(producer_commands())
+        receipt = dict(schema_version=1, kind='required_merge_surface_admission', result='pass',
+                       exit_code=0, tracked_tree_clean=True, head=sha, head_at_receipt=sha,
+                       script_sha256=hashlib.sha256(SCRIPT.read_bytes()).hexdigest(),
+                       commands_attempted=count, commands_required=count)
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / 'scripts/ci').mkdir(parents=True)
+            shutil.copy(SCRIPT, work / 'scripts/ci')
+            out = work / 'output'
+            path = work / 'target/receipts/required-merge-surface.json'
+            path.parent.mkdir(parents=True)
+            git_dir = subprocess.check_output(['git', 'rev-parse', '--absolute-git-dir'],
+                                              cwd=ROOT, text=True).strip()
+            env = dict(os.environ, GIT_DIR=git_dir, GITHUB_EVENT_NAME='merge_group', BASE=base,
+                       GITHUB_SHA=sha, GITHUB_RUN_ID='72', GITHUB_RUN_ATTEMPT='3',
+                       GITHUB_BASE_REF='', ADMISSION='skipped', NATIVE='success', COMPILE='success',
+                       SURFACE='success', GITHUB_OUTPUT=str(out))
+
+            def check(changes, accepted, packet=receipt):
+                path.unlink(missing_ok=True)
+                if packet is not None:
+                    path.write_text(json.dumps(packet))
+                out.write_text('')
+                result = subprocess.run(['bash', '-c', command], env=env | changes,
+                                        cwd=work, text=True, capture_output=True)
+                self.assertEqual(result.returncode == 0, accepted, (changes, result.stderr))
+                self.assertEqual(bool(out.read_text()), accepted)
+                return out.read_text()
+
+            self.assertIn(f'merge_group:{base}:{sha}:72:3', check({}, True))
+            for key in ['NATIVE', 'COMPILE', 'SURFACE']:
+                for bad in ['', 'skipped', 'cancelled', 'failure']:
+                    check({key: bad}, False)
+            for change in [{'ADMISSION': 'success'}, {'GITHUB_SHA': base}, {'BASE': 'a' * 40}]:
+                check(change, False)
+            check({}, False, None)
+            for key, value in [('head', base), ('head_at_receipt', base), ('commands_attempted', 38),
+                               ('commands_required', 38), ('script_sha256', ''), ('exit_code', 1),
+                               ('tracked_tree_clean', False), ('result', 'not_proven')]:
+                check({}, False, receipt | {key: value})
+            for event in ('push', 'workflow_dispatch', 'pull_request'):
+                check(dict(GITHUB_EVENT_NAME=event, GITHUB_BASE_REF='master', NATIVE='skipped'), True)
+            pr = dict(GITHUB_EVENT_NAME='pull_request', GITHUB_BASE_REF='main', ADMISSION='success',
+                      COMPILE='skipped', SURFACE='skipped', NATIVE='skipped')
+            self.assertIn('pr-admission:', check(pr, True, None))
+            check(pr | {'ADMISSION': 'failure'}, False)
+            check(pr | {'COMPILE': 'success'}, False)
 
     def test_admission_route_is_separate_from_pr_fast_and_non_skippable(self):
         justfile = (ROOT / 'justfile').read_text(encoding='utf-8')
