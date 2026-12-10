@@ -3370,8 +3370,13 @@ fn write_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
 /// receipt's bytes stay at tempfile's private 0600 until the final mode is
 /// applied, so they are never briefly readable by anyone the destination would
 /// not have allowed. It lands in the directory staging already uses — which the
-/// caller has created and written to — so it adds no new failure mode, and
-/// `NamedTempFile` removes it on drop, including on an early return here.
+/// caller has created and written to — so it adds no new failure mode.
+///
+/// The probe is removed through `close` rather than by dropping it:
+/// `NamedTempFile`'s `Drop` discards a failed unlink, so dropping would let
+/// this return a mode while leaving a second artifact beside the receipt, and
+/// `close` returns that error instead. An early return above still removes the
+/// probe on drop, which is the case where there is no mode to return anyway.
 #[cfg(unix)]
 fn mode_an_ordinary_create_would_use(directory: &Path) -> Result<u32> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -3380,14 +3385,14 @@ fn mode_an_ordinary_create_would_use(directory: &Path) -> Result<u32> {
         .permissions(fs::Permissions::from_mode(0o666))
         .tempfile_in(directory)
         .with_context(|| format!("probing the creation mask in {}", directory.display()))?;
-    let granted = probe
-        .as_file()
-        .metadata()
-        .with_context(|| format!("reading the creation-mask probe in {}", directory.display()))?
-        .permissions()
-        .mode()
-        & 0o777;
-    drop(probe);
+    let granted = probe.as_file().metadata().map(|metadata| metadata.permissions().mode() & 0o777);
+    // Remove it whether or not the mode could be read, and report either
+    // failure rather than silently preferring one.
+    let closed = probe.close();
+    let granted = granted
+        .with_context(|| format!("reading the creation-mask probe in {}", directory.display()))?;
+    closed
+        .with_context(|| format!("removing the creation-mask probe in {}", directory.display()))?;
     Ok(granted)
 }
 
