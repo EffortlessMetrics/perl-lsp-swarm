@@ -1463,8 +1463,10 @@ fn build_receipt(
     // (`live_receipt_date_malformed`); for a source manifest it is never caught
     // at all, because the profile returns before any date is parsed. Asserting
     // the keyword moves both to admission, where the rule is already written
-    // down. Exactly one `format` appears across these schemas, so this enables
-    // calendar validation and nothing else.
+    // down. Every `format` in these schemas is a date -- three of them, one per
+    // schema -- so this enables calendar validation and nothing else. A
+    // non-date `format` added later would start being asserted too, which is
+    // the scope to re-check before adding one.
     let validator =
         jsonschema::options().should_validate_formats(true).build(&schema).map_err(|error| {
             UnevaluatedManifest {
