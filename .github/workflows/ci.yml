@@ -997,7 +997,13 @@ jobs:
           python3 "$PR_SMOKE_DISK_GUARD" preflight \
             --workspace-path . \
             --target-dir "${CARGO_TARGET_DIR:-target}" \
-            --baseline-path "$PR_SMOKE_BASELINE_PATH"
+            --baseline-path "$PR_SMOKE_BASELINE_PATH" || {
+            status=$?
+            if [[ "${GITHUB_EVENT_NAME:-}" == pull_request ]]; then
+              echo "::error::PR Smoke product tests did not start. See the disk guard output above. Run locally from the repository root: just pr-fast"
+            fi
+            exit "$status"
+          }
 
       - name: Warm xtask
         run: cargo build -p xtask --locked
@@ -1252,6 +1258,7 @@ jobs:
       # When the tier never produced receipt.json, publish diagnostics under a
       # name that does not impersonate a completed pr-fast run (#17915).
       - name: Upload PR-fast missing-receipt diagnostics
+        id: missing_diagnostics
         if: always() && hashFiles('target/receipts/receipt.json') == ''
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
         with:
@@ -1264,6 +1271,19 @@ jobs:
             target/receipts/pr-fast-failure-digest.md
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Link uploaded disk refusal diagnostics
+        if: always() && github.event_name == 'pull_request' && steps.pr-smoke-disk-preflight.outcome == 'failure'
+        shell: bash
+        env:
+          UPLOAD_OUTCOME: ${{ steps.missing_diagnostics.outcome }}
+          ARTIFACT_ID: ${{ steps.missing_diagnostics.outputs.artifact-id }}
+          ARTIFACT_URL: ${{ steps.missing_diagnostics.outputs.artifact-url }}
+        run: |
+          if [[ "$UPLOAD_OUTCOME" == success && "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ &&
+                "$ARTIFACT_URL" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts/$ARTIFACT_ID" ]]; then
+            printf '[PR Smoke disk refusal diagnostics](%s)\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Summarize PR-fast gate failures
         if: always()
@@ -1330,7 +1350,10 @@ jobs:
     # Advisory like pr-smoke: a pr-fast flake must not present as hard red.
     continue-on-error: true
     needs: [draft-pr-check, preflight-latest-check]
-    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    # The advisory revival runs on the combined group; PR Smoke still supplies PR feedback.
+    if: >-
+      github.event_name != 'pull_request' &&
+      needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
     # #19045: sibling of pr-smoke that runs the pr_fast tier without the
     # fatal pre-flight floor, so the tier emits verdicts again. pr-smoke
     # keeps its fatal guard for comparison; revert is deleting this job.
