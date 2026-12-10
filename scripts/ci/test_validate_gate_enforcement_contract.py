@@ -368,6 +368,21 @@ class ContractTests(unittest.TestCase):
             index = contract.build_producer_index({workflow.path: workflow, changed.path + "#copy": changed})
             self.assertEqual(2, len(index["validate-title"]["pull_request"]))
 
+    def test_paid_routed_names_require_the_exact_successful_router_and_reason(self) -> None:
+        for path, job_id, context in [
+                (".github/workflows/em-ci-routed-rust.yml", "rust-small-result", "Perl LSP Rust Small Result"),
+                (".github/workflows/ripr.yml", "ripr", "ripr+ New Gap Gate")]:
+            flow = contract.read_workflow(ROOT, path)
+            job = flow.jobs[job_id]
+            for event in ("merge_group", "pull_request"):
+                self.assertEqual(contract.emitted_name(flow, job, event), context)
+                for source, replacement in [("'legacy_execution'", "'unknown'"),
+                                            (".result == 'success'", ".result != 'failure'"),
+                                            ("github.run_attempt == 1", "true")]:
+                    changed = job._replace(name_expression=job.name_expression.replace(source, replacement))
+                    self.assertIsNone(contract.emitted_name(flow, changed, event))
+            self.assertNotEqual(contract.emitted_name(flow, job, "push"), context)
+
     def test_manual_job_name_cannot_supply_the_native_context(self) -> None:
         switch = "${{ github.event_name == 'merge_group' && 'Compile All Targets' || 'Manual compile' }}"
         source = WORKFLOW.replace("name: Compile All Targets", "name: " + switch)

@@ -503,8 +503,8 @@ def emitted_name(workflow: Workflow, job: Job, event: str) -> str | None:
     # first-install PR only after the matching subject/router job succeeds.
     sources = {
         ".github/workflows/ci.yml": "needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true'",
-        ".github/workflows/em-ci-routed-rust.yml": "needs.route-rust-small.result == 'success' && needs.route-rust-small.outputs.reason == 'verified_bootstrap'",
-        ".github/workflows/ripr.yml": "needs.route-ripr.result == 'success' && needs.route-ripr.outputs.reason == 'verified_bootstrap'",
+        ".github/workflows/em-ci-routed-rust.yml": "needs.route-rust-small.result == 'success' && (needs.route-rust-small.outputs.reason == 'verified_bootstrap' || needs.route-rust-small.outputs.reason == 'legacy_execution')",
+        ".github/workflows/ripr.yml": "needs.route-ripr.result == 'success' && (needs.route-ripr.outputs.reason == 'verified_bootstrap' || needs.route-ripr.outputs.reason == 'legacy_execution')",
     }
     if workflow.path in sources:
         prefix = "${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.run_attempt == 1 && " + sources[workflow.path] + ")) && "
