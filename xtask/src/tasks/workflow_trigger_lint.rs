@@ -16,7 +16,7 @@ use crate::utils::project_root;
 // renewing the pin alongside the admission's behavioral tests.
 const TITLE_ADMISSION: &str = ".github/workflows/pr-title-admission.yml";
 const TITLE_ADMISSION_SHA256: &str =
-    "1650ff56906b4e745d3e3abf571ba965160eb219be745407f722261813551298";
+    "6849f699bb24339def700848294b6e59bba9e44fb802f6b12458500bef2e7be7";
 
 const REQUIRED_CANCEL_IN_PROGRESS: &str =
     "${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}";
@@ -457,7 +457,7 @@ fn evaluate_scoped_entry(
     // Any changed source must earn a fresh digest against the bootstrap event tests.
     let bootstrap_digest = match workflow.as_str() {
         ".github/workflows/ci.yml" => {
-            Some("6607efe12d0a26ea777202b8fe61ddd62e5acad37540bfea76e3e18995384e67")
+            Some("ed61efa3239eaeda5a7de88469249a75d4ad6d3fc7a393dbde01a323e9b6880a")
         }
         ".github/workflows/em-ci-routed-rust.yml" => {
             Some("1c794d5d8db0a67a253184eee3b07ad32ff624ffcf474374a7fd7d7c33d46fb8")

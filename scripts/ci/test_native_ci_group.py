@@ -94,6 +94,34 @@ class NativeCI(NativeGitFixture):
                     self.assertEqual(self.output.read_text(), '')
                 self.assertNotEqual(self.step('check-all-targets', 0, env | {'CONFLICT_SUBJECT': group}, event).returncode, 0)
 
+    def test_preflight_refuses_a_base_move_since_the_bootstrap_guard(self):
+        gh = self.repo / 'gh'
+        gh.write_text("""#!/bin/bash
+set -eu
+[[ "$1:$2:$3:$4:$5" == api:--hostname:github.com:repos/EffortlessMetrics/perl-lsp-swarm/branches/main:--jq ]]
+jq -r "$6" provider.json
+exit "${PROVIDER_EXIT:-0}"
+""")
+        gh.chmod(0o755)
+        env = dict(GITHUB_EVENT_NAME='pull_request', PR_HEAD=self.head, CI_BASE=self.base,
+                   BOOTSTRAP_SUBJECT=f'{self.base}:{self.head}:{self.head}:29:2',
+                   GUARD_SUBJECT=self.subject, RUN_CI='true', API_SCOPE='',
+                   PATH=str(self.repo) + os.pathsep + os.environ['PATH'])
+        result = self.step('draft-pr-check', 'guard', env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for base, name, protected, status, ok in [
+            (self.base, 'main', True, '0', True), (self.head, 'main', True, '0', False),
+            (self.base, 'master', True, '0', False), (self.base, 'main', False, '0', False),
+            (self.base, 'main', True, '1', False), ('', 'main', True, '0', False),
+        ]:
+            with self.subTest(base=base, name=name, protected=protected, status=status):
+                (self.repo / 'provider.json').write_text(json.dumps(
+                    dict(name=name, protected=protected, commit={'sha':base})))
+                result = self.step('preflight-latest-check', 'check', env | {'PROVIDER_EXIT':status})
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                self.assertEqual(self.output.read_text(),
+                                 f'subject={self.subject}\nis_latest=true\n' if ok else '')
+
     def test_native_admission_and_attempt(self):
         good=self.step('draft-pr-check','guard')
         self.assertEqual(good.returncode,0,good.stderr)

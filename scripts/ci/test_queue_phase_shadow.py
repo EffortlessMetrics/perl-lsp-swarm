@@ -81,7 +81,8 @@ class Provider:
             return deepcopy(self.reads[path])
         self.writes.append((method,path,body))
         if method=="PATCH":
-            assert path=="check-runs/88" and body=={"status":"completed","conclusion":"failure"}
+            assert path=="check-runs/88" and body["status"]=="completed"
+            assert body["conclusion"] in ("success", "failure", "action_required")
             self.shadow["check_runs"][0].update(body)
             return deepcopy(self.shadow["check_runs"][0])
         assert path=="check-runs" and method=="POST" and body["name"]==q.NAME and body["head_sha"]==G
@@ -170,6 +171,43 @@ class QueueShadow(unittest.TestCase):
             p.fire()
         self.assertEqual([op for op,_,_ in p.writes],["POST","PATCH"])
         self.assertEqual(p.shadow["check_runs"][0]["conclusion"],"failure")
+
+    def test_authenticated_timeout_recovers_only_after_current_proof(self):
+        def timeout(base, group):
+            raise subprocess.TimeoutExpired("git fetch", 12)
+
+        for change in ("unchanged", "retried", "ref moved"):
+            with self.subTest(change=change):
+                p=Provider()
+                p.fire()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    p.fire(timeout)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    p.fire(timeout)
+                if change == "unchanged":
+                    p.fire()
+                    expected="success"
+                else:
+                    p.runs["ci.yml"]["run_attempt"] = 2 if change == "retried" else 1
+                    p.ref["object"]["sha"] = B if change == "ref moved" else G
+                    with self.assertRaises(q.Refused):
+                        p.fire()
+                    p.runs["ci.yml"]["run_attempt"]=1
+                    p.ref["object"]["sha"]=G
+                    with self.assertRaisesRegex(q.Refused, "previous shadow was revoked"):
+                        p.fire()
+                    expected="failure"
+                self.assertEqual([body["conclusion"] for _,_,body in p.writes],
+                                 ["success", "action_required", expected])
+        p=Provider()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            p.fire(timeout)
+        self.assertEqual(p.writes,[])
+        p.fire()
+        p.shadow["check_runs"][0].update(conclusion="action_required", output={"title": "other"})
+        with self.assertRaisesRegex(q.Refused, "previous shadow was revoked"):
+            p.fire()
+        self.assertEqual(len(p.writes), 1)
 
     def test_retired_group_revokes_only_its_previous_authenticated_success(self):
         def new_observer(p):

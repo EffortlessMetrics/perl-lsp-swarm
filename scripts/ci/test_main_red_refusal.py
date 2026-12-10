@@ -272,6 +272,24 @@ class MainRedRefusalBehaviorTests(unittest.TestCase):
         self.assertIn("not comparable", " ".join(decision.warnings))
         self.assertTrue(refusal.finalize(decision).blocks)
 
+    def test_branch_dispatch_can_supply_only_exact_head_canonical_shards(self) -> None:
+        # The workflow-specific Actions listing is scoped to ci.yml. Its event
+        # may be workflow_dispatch, but its head and actual shard checks must agree.
+        subject = "candidate-head"
+        canonical = refusal.workflow_run_ids({"workflow_runs":[
+            {"event":"workflow_dispatch", "head_sha":subject, "id":81},
+            {"event":"workflow_dispatch", "head_sha":"earlier-head", "id":82},
+        ]}, subject)
+        self.assertEqual(canonical, {81})
+        for run_id, outcome, accepted in [(81, "success", True), (81, "failure", False),
+                                           (82, "success", False)]:
+            with self.subTest(run_id=run_id, outcome=outcome):
+                verdict = self.evaluate(main=all_shards("main-sha", conclusion="failure"),
+                    candidate=[run(name, subject, conclusion=outcome, run_id=run_id)
+                               for name in refusal.SHARD_NAMES],
+                    subject=subject, candidate_workflow_run_ids=canonical)
+                self.assertEqual(refusal.finalize(verdict).blocks, not accepted)
+
     def test_pr_authored_ci_yml_change_is_not_comparable(self) -> None:
         decision = self.evaluate(
             main=all_shards("main-sha", conclusion="failure"),

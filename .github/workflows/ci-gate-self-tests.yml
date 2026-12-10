@@ -410,8 +410,8 @@ jobs:
   isolated-fixture-self-tests:
     name: Isolated CLI fixture self-tests
     runs-on: ubuntu-24.04
-    # Retain the nine original deadlines and their combined runner ceiling.
-    timeout-minutes: 85
+    # Keep all 85 suite minutes, with five more for checkout, summaries and the receipt.
+    timeout-minutes: 90
     outputs:
       group_subject: ${{ steps.group_receipt.outputs.subject }}
     steps:

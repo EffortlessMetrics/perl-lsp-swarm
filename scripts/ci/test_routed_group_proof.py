@@ -10,6 +10,11 @@ import unittest
 
 import yaml
 
+if __package__:
+    from .test_ripr_cache_authority_15055 import evaluate_guard
+else:
+    from test_ripr_cache_authority_15055 import evaluate_guard
+
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO = "EffortlessMetrics/perl-lsp-swarm"
@@ -118,9 +123,21 @@ class RoutedGroupProof(unittest.TestCase):
             for field in ('target', 'reason', 'fallback_allowed'):
                 self.assertIn(f'steps.landed_push.outputs.{field}', self.jobs[self.route]['outputs'][field])
             proof = next(s for s in self.jobs[self.result]['steps'] if 'successful hosted work' in s.get('name', ''))
-            self.assertIn("github.event_name == 'push'", proof['if'])
+            self.assertIn(self.hosted, self.jobs[self.result]['needs'])
+            self.assertEqual(proof['env']['WORKER_RESULT'], '${{ needs.' + self.hosted + '.result }}')
+            # The job admits paid PRs before this step. Evaluate the complete
+            # step condition including a case where earlier work failed.
+            self.assertIn("always()", proof['if'])
+            for name, action, expected in [
+                ('push', '', True), ('pull_request', 'labeled', True),
+                ('merge_group', 'checks_requested', False), ('workflow_dispatch', '', False)
+            ]:
+                condition = proof['if'].replace('always()', 'True')
+                condition = condition.replace("github.event.action == 'labeled'", str(action == 'labeled'))
+                ref = 'refs/pull/7/merge' if name == 'pull_request' else 'refs/heads/main'
+                self.assertEqual(evaluate_guard(condition, event=name, ref=ref, seed=False), expected, (lane, name))
             for ref in ('refs/heads/main', 'refs/heads/master'):
-                event = dict(ref=ref, before=self.base, after=self.head, deleted=False)
+                event = dict(ref=ref, before=self.base, after=self.head, created=False, deleted=False)
                 self.event_file.write_text(json.dumps(event))
                 result = self.shell(route['run'], GITHUB_EVENT_NAME='push', GITHUB_REF=ref)
                 self.assertEqual(result, dict(target='github', reason='landed_push_github_hosted',
@@ -128,6 +145,9 @@ class RoutedGroupProof(unittest.TestCase):
                 self.shell(proof['run'], WORKER_RESULT='success')
                 for status in ('failure', 'skipped', 'cancelled', ''):
                     self.shell(proof['run'], good=False, WORKER_RESULT=status)
+                # A newly created ref has no previous commit for the differential RIPR gate.
+                self.event_file.write_text(json.dumps(event | {'before': '0'*40, 'created': True}))
+                self.shell(route['run'], good=False, GITHUB_EVENT_NAME='push', GITHUB_REF=ref)
                 for key, value in [('ref', 'refs/heads/other'), ('after', self.base), ('before', '0'*40), ('deleted', True)]:
                     self.event_file.write_text(json.dumps(event | {key:value}))
                     self.shell(route['run'], good=False, GITHUB_EVENT_NAME='push', GITHUB_REF=ref)

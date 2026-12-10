@@ -1128,15 +1128,16 @@ fn public_api_pr_live_workflow_covers_the_event_matrix() -> Result<(), Box<dyn s
     assert!(!admits_landed_push(release_only, push_ref));
     let predicate = active_if_expression(public_api).ok_or("missing event gate")?;
     for scope in [false, true] {
+        let queued = ApiRatchetScenario { api_scope: scope, ..group };
+        let mut vars = evaluate_env_vars(public_api, &queued)?;
+        vars.insert("needs.conflict-markers.result".into(), "failure".into());
+        assert!(!eval_github_expr(&predicate, &vars)?, "group must await successful scan");
         for git_ref in [push_ref, "refs/heads/master"] {
             let pushed = ApiRatchetScenario { event: "push", git_ref, api_scope: scope, ..group };
             expect_outcome(public_api, pushed, ApiRatchetOutcome::FullCheck)?;
             let mut vars = evaluate_env_vars(public_api, &pushed)?;
             vars.insert("needs.conflict-markers.result".into(), "failure".into());
             assert!(eval_github_expr(&predicate, &vars)?, "main maintenance still runs");
-            vars.insert("github.event_name".into(), "merge_group".into());
-            assert!(!eval_github_expr(&predicate, &vars)?, "group must await successful scan");
-            vars.insert("github.event_name".into(), "push".into());
             vars.insert("cancelled".into(), "true".into());
             assert!(!eval_github_expr(&predicate, &vars)?, "respect cancellation");
         }

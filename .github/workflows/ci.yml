@@ -142,13 +142,17 @@ jobs:
       - id: check
         shell: bash
         env:
+          GH_TOKEN: ${{ github.event_name == 'pull_request' && github.token || '' }}
           GUARD_SUBJECT: ${{ needs.draft-pr-check.outputs.subject }}
           API_SCOPE: ${{ needs.draft-pr-check.outputs.api_scope }}
           RUN_CI: ${{ needs.draft-pr-check.outputs.run_ci }}
         run: |
           set -euo pipefail
           [[ "$RUN_CI" == true && "$GUARD_SUBJECT" == "$CI_BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
-          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base=$(gh api --hostname github.com repos/EffortlessMetrics/perl-lsp-swarm/branches/main --jq 'select(.protected == true and .name == "main") | .commit.sha')
+            [[ "$base" =~ ^[0-9a-f]{40}$ && "$base" == "$CI_BASE" ]]
+          elif [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
             [[ "$API_SCOPE" == true || "$API_SCOPE" == false ]]
           fi
           echo "subject=$GUARD_SUBJECT" >> "$GITHUB_OUTPUT"

@@ -1,8 +1,8 @@
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index 158863b260..d347e37756 100644
+index 515dd1eb50e2a6de889ebae3cea8773a05536f34..adef14e132bb7dc9010faf9b14b6eb7835065611 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
-@@ -164,7 +164,7 @@ jobs:
+@@ -168,7 +168,7 @@ jobs:
      if: >-
        !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
        (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
@@ -11,7 +11,7 @@ index 158863b260..d347e37756 100644
        (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
      outputs:
        windows_runner: ${{ steps.scope.outputs.windows_runner }}
-@@ -226,7 +226,6 @@ jobs:
+@@ -230,7 +230,6 @@ jobs:
      timeout-minutes: 45
      needs: [platform-overrides]
      if: >-
@@ -19,7 +19,7 @@ index 158863b260..d347e37756 100644
        (needs.platform-overrides.outputs.windows_runner == 'true')
      steps:
        - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-@@ -309,12 +308,14 @@ jobs:
+@@ -313,12 +312,14 @@ jobs:
      continue-on-error: true
      needs: [draft-pr-check, preflight-latest-check, conflict-markers]
      if: >-
@@ -35,7 +35,7 @@ index 158863b260..d347e37756 100644
      steps:
        - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
          with:
-@@ -343,6 +344,7 @@ jobs:
+@@ -347,6 +348,7 @@ jobs:
            shared-key: ci-contract-${{ hashFiles('Cargo.lock') }}
            save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
        - name: Run Repository Contract
@@ -43,7 +43,7 @@ index 158863b260..d347e37756 100644
          env:
            SUBJECT_BASE_SHA: ${{ inputs.base_sha || '' }}
            SUBJECT_HEAD_SHA: ${{ inputs.head_sha || '' }}
-@@ -384,6 +386,17 @@ jobs:
+@@ -388,6 +390,17 @@ jobs:
              target/ci-contract/changed-files.txt
            if-no-files-found: warn
            retention-days: 7
@@ -61,7 +61,7 @@ index 158863b260..d347e37756 100644
 
    conflict-markers:
      name: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) && 'Conflict marker check' || 'Manual conflict marker check' }}
-@@ -592,6 +605,73 @@ jobs:
+@@ -596,6 +609,73 @@ jobs:
          # Uses cargo public-api --simplified to omit blanket-impl noise; baselines in .ci/public-api-baselines/
          run: just public-api-check
 
@@ -135,7 +135,7 @@ index 158863b260..d347e37756 100644
    semver-pr:
      name: Semver Compatibility (facade PR)
      # Advisory per #2266: not in the merge-gate required set. Detected breaks
-@@ -600,15 +680,15 @@ jobs:
+@@ -604,15 +684,15 @@ jobs:
      timeout-minutes: 25
      needs: [draft-pr-check, preflight-latest-check, conflict-markers]
      if: >-
@@ -154,7 +154,7 @@ index 158863b260..d347e37756 100644
          shell: bash
          run: |
            {
-@@ -620,20 +700,20 @@ jobs:
+@@ -624,20 +704,20 @@ jobs:
            echo "::notice::semver scoped-noop: no facade crate or baseline surface changed."
 
        - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -178,7 +178,7 @@ index 158863b260..d347e37756 100644
          uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
          with:
            key: semver-${{ hashFiles('Cargo.lock') }}
-@@ -641,11 +721,11 @@ jobs:
+@@ -645,11 +725,11 @@ jobs:
            save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
 
        - name: Install cargo-semver-checks
@@ -192,7 +192,7 @@ index 158863b260..d347e37756 100644
          # Release tags live on EffortlessMetrics/perl-lsp; swarm origin has none
          # (same wiring as the meta shard).
          run: |
-@@ -653,7 +733,7 @@ jobs:
+@@ -657,7 +737,7 @@ jobs:
 
        - name: Determine baseline tag
          id: baseline
@@ -201,7 +201,7 @@ index 158863b260..d347e37756 100644
          run: |
            BASELINE=$(git tag | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1) || true
            if [ -z "${BASELINE:-}" ]; then
-@@ -665,7 +745,7 @@ jobs:
+@@ -669,7 +749,7 @@ jobs:
            fi
 
        - name: Check API-ratcheted crates against baseline
@@ -210,7 +210,7 @@ index 158863b260..d347e37756 100644
          env:
            SEMVER_BASELINE: ${{ steps.baseline.outputs.baseline }}
          # Crate set and fail-closed guards live in scripts/ci/semver_pr_check.sh
-@@ -707,7 +787,7 @@ jobs:
+@@ -711,7 +791,7 @@ jobs:
      if: >-
        !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
        (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
@@ -219,7 +219,7 @@ index 158863b260..d347e37756 100644
        (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
      # #11943 bound arm: the tier's single CARGO_TARGET_DIR measured 83 GiB on
      # cold-cache branches (runs 32697324730 / 32697144932) against ~83-84 GiB of
-@@ -746,6 +826,8 @@ jobs:
+@@ -750,6 +830,8 @@ jobs:
        # filesystem (hosted `df` shows /mnt on /dev/root, so the old /mnt
        # redirection was capacity-neutral; it only guaranteed a cold tree).
        CARGO_TARGET_DIR: target
@@ -228,7 +228,7 @@ index 158863b260..d347e37756 100644
      steps:
        - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
          with:
-@@ -1170,7 +1252,7 @@ jobs:
+@@ -1174,7 +1256,7 @@ jobs:
              --suite-name pr-fast
 
        - name: Upload PR-fast test results to Codecov
@@ -237,7 +237,7 @@ index 158863b260..d347e37756 100644
          continue-on-error: true
          uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
          with:
-@@ -1184,6 +1266,17 @@ jobs:
+@@ -1188,6 +1270,17 @@ jobs:
        # parallel check-all-targets job (just check-all-targets), which runs
        # cargo check --workspace --all-targets --locked independently of pr-smoke.
        # Adding a redundant fallback here would duplicate that work without gain.
@@ -255,7 +255,7 @@ index 158863b260..d347e37756 100644
 
    # ── Source-commit API ledger on the evaluated combined/landed tree (#15965)
    # The meta shard already runs `source_commit_api_check`, but PR-head
-@@ -1203,7 +1296,7 @@ jobs:
+@@ -1207,7 +1300,7 @@ jobs:
      if: >-
        !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
        (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
@@ -264,7 +264,7 @@ index 158863b260..d347e37756 100644
        (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
      # #19045: sibling of pr-smoke that runs the pr_fast tier without the
      # fatal pre-flight floor, so the tier emits verdicts again. pr-smoke
-@@ -1213,6 +1306,8 @@ jobs:
+@@ -1217,6 +1310,8 @@ jobs:
        CARGO_PROFILE_DEV_DEBUG: line-tables-only
        CARGO_PROFILE_TEST_DEBUG: line-tables-only
        CARGO_TARGET_DIR: target
@@ -273,7 +273,7 @@ index 158863b260..d347e37756 100644
      steps:
        - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
          with:
-@@ -1655,6 +1750,17 @@ jobs:
+@@ -1659,6 +1754,17 @@ jobs:
              --input target/receipts/receipt.json \
              --output target/test-results/pr-fast-junit.xml \
              --suite-name pr-fast
@@ -291,7 +291,7 @@ index 158863b260..d347e37756 100644
 
    source-commit-api-ledger:
      name: Source-commit API ledger (combined tree)
-@@ -1718,7 +1824,7 @@ jobs:
+@@ -1722,7 +1828,7 @@ jobs:
      # + conflict guard to reduce end-to-end merge-gate wall time.
      needs: [draft-pr-check, conflict-markers, preflight-latest-check]
      if: >-
@@ -300,7 +300,7 @@ index 158863b260..d347e37756 100644
        (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
      strategy:
        fail-fast: false
-@@ -2095,7 +2201,7 @@ jobs:
+@@ -2099,7 +2205,7 @@ jobs:
            if-no-files-found: warn
 
        - name: Upload gate shard test results to Codecov
@@ -309,7 +309,7 @@ index 158863b260..d347e37756 100644
          continue-on-error: true
          uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
          with:
-@@ -2241,7 +2347,7 @@ jobs:
+@@ -2245,7 +2351,7 @@ jobs:
      # successful by GitHub protection. The classifier emits explicit scoped
      # no-ops for draft/superseded routes and fails closed otherwise.
      if: >-
@@ -318,7 +318,7 @@ index 158863b260..d347e37756 100644
        (always())
      steps:
        - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-@@ -2372,7 +2478,7 @@ jobs:
+@@ -2376,7 +2482,7 @@ jobs:
      if: >-
        !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
        (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
@@ -327,7 +327,7 @@ index 158863b260..d347e37756 100644
        (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
      # Run on every PR push — advisory UX regression evidence (not branch-protection
      # required; see .ci/policies/required-checks.toml for this job).
-@@ -2538,7 +2644,7 @@ jobs:
+@@ -2542,7 +2648,7 @@ jobs:
              --suite-name ux-regression
 
        - name: Upload UX regression test results to Codecov
@@ -336,7 +336,7 @@ index 158863b260..d347e37756 100644
          continue-on-error: true
          uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
          with:
-@@ -2615,7 +2721,7 @@ jobs:
+@@ -2619,7 +2725,7 @@ jobs:
      # for the grown contract tail.
      # Same shape as #5425: raise the knob when runners/base outgrow it.
      timeout-minutes: 35
@@ -345,7 +345,7 @@ index 158863b260..d347e37756 100644
      if: >-
        (github.event_name != 'pull_request' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
        (always())
-@@ -2665,6 +2771,34 @@ jobs:
+@@ -2669,6 +2775,34 @@ jobs:
            gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
            python3 -IB "$policy"
 
@@ -380,7 +380,7 @@ index 158863b260..d347e37756 100644
        - name: Verify checkout before compiling
          shell: bash
          run: |
-@@ -2728,7 +2862,7 @@ jobs:
+@@ -2732,7 +2866,7 @@ jobs:
      if: >-
        !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
        (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
@@ -390,7 +390,7 @@ index 158863b260..d347e37756 100644
      steps:
        - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 diff --git a/scripts/ci/test_codecov_test_results_workflows.py b/scripts/ci/test_codecov_test_results_workflows.py
-index 7950dfa46c..c8d5b54fb4 100644
+index 7950dfa46c9da4c89639a01a3279afdcc98b84ed..c8d5b54fb4e09d52c62139ea931b3ed48be624ec 100644
 --- a/scripts/ci/test_codecov_test_results_workflows.py
 +++ b/scripts/ci/test_codecov_test_results_workflows.py
 @@ -16,21 +16,21 @@ CONTRACT_WORKFLOW = ROOT / ".github/workflows/workflow-contracts-advisory.yml"
@@ -438,7 +438,7 @@ index 7950dfa46c..c8d5b54fb4 100644
          self.mutate("Upload gate shard test results to Codecov", "continue-on-error", "false")
          self.assert_rejected()
 diff --git a/scripts/ci/test_native_ci_group.py b/scripts/ci/test_native_ci_group.py
-index 65b7fca421..927ded0efd 100644
+index 3152676323edcc6922466c3c2a1bb5a5bf2312ed..adf174c98dbf7e115632f795c3dc04cfc250af0b 100644
 --- a/scripts/ci/test_native_ci_group.py
 +++ b/scripts/ci/test_native_ci_group.py
 @@ -65,7 +65,10 @@ class NativeCI(NativeGitFixture):
@@ -453,9 +453,9 @@ index 65b7fca421..927ded0efd 100644
 
      def test_actual_landed_push_guard_and_compile_prerequisites(self):
          # A new squash after failed queue work, a multi-commit update and a
-@@ -94,6 +97,57 @@ class NativeCI(NativeGitFixture):
-                     self.assertEqual(self.output.read_text(), '')
-                 self.assertNotEqual(self.step('check-all-targets', 0, env | {'CONFLICT_SUBJECT': group}, event).returncode, 0)
+@@ -122,6 +125,57 @@ exit "${PROVIDER_EXIT:-0}"
+                 self.assertEqual(self.output.read_text(),
+                                  f'subject={self.subject}\nis_latest=true\n' if ok else '')
 
 +
 +    def test_advisory_legacy_pr_worker_checks_the_tested_head(self):
@@ -512,7 +512,7 @@ index 65b7fca421..927ded0efd 100644
          good=self.step('draft-pr-check','guard')
          self.assertEqual(good.returncode,0,good.stderr)
 diff --git a/scripts/ci/test_required_merge_surface.py b/scripts/ci/test_required_merge_surface.py
-index f1600d3130..52cb1950bd 100644
+index f1600d31307f1e57e30b6ed5800be04c198d9baa..52cb1950bd1dd1ee4346d996a22445ff0e05a2a9 100644
 --- a/scripts/ci/test_required_merge_surface.py
 +++ b/scripts/ci/test_required_merge_surface.py
 @@ -94,7 +94,13 @@ class RequiredMergeSurfaceTests(unittest.TestCase):
@@ -531,15 +531,15 @@ index f1600d3130..52cb1950bd 100644
          steps = steps[:2] + steps[3:]
          self.assertEqual(steps[8]["if"], "success() && github.event_name == 'pull_request'")
 diff --git a/xtask/src/tasks/workflow_trigger_lint.rs b/xtask/src/tasks/workflow_trigger_lint.rs
-index 890a06917b..7cc1db3a5e 100644
+index bd7a1b1ca7a31964dfb40a748c6594ca2ffca9c1..5949e3565e22c4caa563a80b9688a664bdfc072a 100644
 --- a/xtask/src/tasks/workflow_trigger_lint.rs
 +++ b/xtask/src/tasks/workflow_trigger_lint.rs
 @@ -457,7 +457,7 @@ fn evaluate_scoped_entry(
      // Any changed source must earn a fresh digest against the bootstrap event tests.
      let bootstrap_digest = match workflow.as_str() {
          ".github/workflows/ci.yml" => {
--            Some("6607efe12d0a26ea777202b8fe61ddd62e5acad37540bfea76e3e18995384e67")
-+            Some("4fedef43d08608583e1c083b32a7b4e8789104c9bcce1a4103bb882cd7805a30")
+-            Some("ed61efa3239eaeda5a7de88469249a75d4ad6d3fc7a393dbde01a323e9b6880a")
++            Some("d57feecc3bd9019c6be3192d8ada06bd439395088f1524fa50f500674a2adefc")
          }
          ".github/workflows/em-ci-routed-rust.yml" => {
              Some("1c794d5d8db0a67a253184eee3b07ad32ff624ffcf474374a7fd7d7c33d46fb8")

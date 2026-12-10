@@ -20,7 +20,7 @@ existing `ci:*` labels already used in some workflows.
 ## Native queue qualification on main
 
 Apply `queue-admission` to a non-draft, same-repository PR to request the
-read-only title and current-head check. The other four required checks use
+read-only title and current-head check. The four required product and conflict checks use
 their original GitHub-hosted workers on the current PR merge preview. This
 applies to a later change or rollback PR as well. After a separate budget
 decision, a maintainer can request these checks
@@ -34,14 +34,40 @@ run cannot authorize the workers.
 
 Each check reads its verifier from the exact protected main commit that forms
 the first parent of the preview. Moving main, the source branch, or the
-preview invalidates the request. Stock main lacks this verifier. Only #19705
-on `ci/19326-native-qualification-source` can install it from stock, using
-the immutable verifier at `0a18388ccb567da90bac3004c52aff1153a0d204`.
+preview invalidates the request. At protected main `92928657`, the verifier
+file is absent. The historical fallback in the installer accepts only base
+`c0f15244`. A boot label on the current preview therefore cannot authorize
+qualification. [The protected precursor](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/19712)
+proposes installing the scoped verifier through the existing four checks.
+After a protected landing, verify the file on the actual new base, regenerate
+the preview, and recheck its parents before requesting paid work.
+
+CI reads protected main again before authorizing downstream bootstrap jobs.
+This is a point-in-time check. Main can move immediately afterward. The
+workers verify the current base, source branch, preview and opt-in again
+before product work and when reporting the result.
+
+If a landed CI Gate shard is red, verify that protected main, the repair
+branch head and its merge preview have identical `ci.yml` bytes. An
+independently budgeted maintainer
+dispatch of CI on the repair branch can supply the genuine candidate shards.
+Use the current protected base and exact branch head as the dispatch inputs.
+Wait for the matching shards on that head before requesting the boot checks.
+The refusal protocol rejects red candidate shards and differing workflow
+bytes. A change to `ci.yml` itself requires the protected baseline to be
+repaired first when a recorded main shard is red.
 
 On a native merge group, use **Re-run all jobs** only if a fresh full attempt
 fits the approved budget. The result verifies the group SHA, run and attempt
 for every selected proof. Re-running only failed jobs can retain receipts
 from the previous attempt and will fail qualification.
+
+Direct push qualification for Rust Small and RIPR covers updates to existing
+`main` and `master` refs. The landed route requires the previous commit SHA
+and runs the hosted worker on the new tip. Creating either branch supplies
+an all-zero previous SHA, so the routers refuse the event. RIPR requires a
+real comparison commit to qualify the change. Branch creation earns no landed
+verdict.
 
 ## Lane-trigger labels
 

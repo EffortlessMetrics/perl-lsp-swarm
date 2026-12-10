@@ -80,24 +80,25 @@ jobs:
                 'Protected base, labeled head, or current PR preview changed');
               return {headRef:pr.head.ref, title:pr.title, user:{login:pr.user.login}, labels:pr.labels.map(row => row.name).sort()};
             }
+            async function verifyAdmissionDefinition() {
+              const blobs = await Promise.all([b,p].map(ref =>
+                github.rest.repos.getContent({owner,repo,path,ref}).then(({data}) => {
+                  requireProof(data.type === 'file' && data.path === path && /^[a-f0-9]{40}$/.test(data.sha),
+                    'Cannot bind admission workflow');
+                  return data.sha;
+                })));
+              requireProof(blobs[0] === blobs[1], 'Admission source differs from protected main');
+            }
             async function verifyShadowAuthority() {
               if (label.name === 'queue-admission') return;
               requireProof(payload.sender.login === context.actor &&
                 process.env.GITHUB_TRIGGERING_ACTOR === context.actor, 'Unexpected phase label actor');
-              const blobs = await Promise.all([b,p].map(ref =>
-                github.rest.repos.getContent({owner,repo,path,ref}).then(({data}) => {
-                  requireProof(data.type === 'file' && data.path === path && /^[a-f0-9]{40}$/.test(data.sha),
-                    'Cannot bind phase admission workflow');
-                  return data.sha;
-                })));
-              requireProof(blobs[0] === blobs[1], 'Phase admission source differs from protected main');
               const {data:permission} = await github.rest.repos.getCollaboratorPermissionLevel({
                 owner, repo, username:context.actor});
               requireProof(permission.user.login === context.actor &&
                 (permission.permission === 'admin' || permission.role_name === 'maintain'), 'Phase label requires a maintainer');
             }
             async function verifyShadowOccurrence() {
-              if (label.name === 'queue-admission') return;
               let occurrences = 0;
               for await (const page of github.paginate.iterator(github.rest.issues.listEvents, {
                 owner, repo, issue_number:number, per_page:100})) {
@@ -130,10 +131,17 @@ jobs:
             requireProof(createHash('sha256').update(source).digest('hex') ===
               'ccf085d5bf32880edd399b25915157fdd17bf63fafa4aca34ed41cb93c1d9fd0', 'Unreviewed title validator');
             const verdict = vm.runInNewContext(source + '\nvalidateTitle(pr)', {pr:first}, {timeout:1000});
+            await verifyAdmissionDefinition();
             await verifyShadowAuthority();
-            requireProof(JSON.stringify(await current()) === JSON.stringify(first),
-              'Title, exemptions, or PR subject changed during validation');
-            await verifyShadowOccurrence();
+            async function requireCurrentSubject() {
+              requireProof(JSON.stringify(await current()) === JSON.stringify(first),
+                'Title, exemptions, or PR subject changed during validation');
+            }
+            await requireCurrentSubject();
+            if (label.name !== 'queue-admission') {
+              await verifyShadowOccurrence();
+              await requireCurrentSubject();
+            }
             core.setOutput('head_ref', first.headRef);
             requireProof(verdict.ok === true || context.actor === 'dependabot[bot]', 'PR title failed protected policy');
             core.info('Validated PR #' + number + ' on head ' + h + ' and preview ' + p);

@@ -47,6 +47,9 @@ CONTROLS = [".github", ".ci", ".cargo", "ci", "scripts", "xtask", "policy", "jus
             "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "rustfmt.toml", ":(glob)crates/xtask*/**"]
 
 
+TIMEOUT_TITLE = "Native evidence read timed out"
+
+
 class Refused(ValueError):
     pass
 
@@ -210,23 +213,41 @@ def reconcile(env, event, call=api, compare=compare_sources):
             live = call(f"actions/runs/{run_id}")
             require(live["id"] == run_id and live["head_sha"] == group and live["run_attempt"] == 1,
                     "native run changed or was retried before publication")
-    except (ValueError, KeyError, subprocess.SubprocessError) as error:
+    except subprocess.TimeoutExpired:
+        # Invalidate an old success until a complete current read can restore it.
         if check and check["conclusion"] == "success":
+            updated = call("check-runs/" + str(int(check["id"])), "PATCH", {
+                "status": "completed", "conclusion": "action_required",
+                "output": {"title": TIMEOUT_TITLE, "summary": "A later callback must revalidate this group."}})
+            require(updated["id"] == check["id"] and updated["conclusion"] == "action_required",
+                    "unexpected timeout update receipt")
+        raise
+    except (ValueError, KeyError, subprocess.SubprocessError) as error:
+        if check and check["conclusion"] in ("success", "action_required"):
             call("check-runs/" + str(int(check["id"])), "PATCH", {"status":"completed", "conclusion":"failure"})
         if isinstance(error, Pending) and check is None:
             print(error)
             return
         raise
+    output = {"title": "Verified current native product checks",
+              "summary": "\n".join(f"- {name}: {SITE}/actions/runs/{rid}/job/{jid}" for _,rid,name,jid in first)}
     if check:
-        require(check["status"] == "completed" and check["conclusion"] == "success",
+        require(check["status"] == "completed", "unexpected shadow check status")
+        if check["conclusion"] == "success":
+            return
+        require(check["conclusion"] == "action_required" and (check.get("output") or {}).get("title") == TIMEOUT_TITLE,
                 "previous shadow was revoked; use a new group")
-        return
-    body = {"name":NAME, "head_sha":group, "status":"completed", "conclusion":"success",
-            "details_url":url, "external_id":key, "output":{"title":"Verified current native product checks",
-            "summary":"\n".join(f"- {name}: {SITE}/actions/runs/{rid}/job/{jid}" for _,rid,name,jid in first)}}
-    result = call("check-runs", "POST", body)
-    require(app_check(result, NAME, group) and result["external_id"] == key and result["details_url"] == url
-            and result["conclusion"] == "success", "unexpected shadow publication receipt")
+        result = call("check-runs/" + str(int(check["id"])), "PATCH",
+                      {"status": "completed", "conclusion": "success", "output": output})
+        require(result["id"] == check["id"] and result["details_url"] == check["details_url"],
+                "unexpected shadow update receipt")
+    else:
+        body = {"name":NAME, "head_sha":group, "status":"completed", "conclusion":"success",
+                "details_url":url, "external_id":key, "output":output}
+        result = call("check-runs", "POST", body)
+        require(result["details_url"] == url, "unexpected shadow publication URL")
+    require(app_check(result, NAME, group) and result["external_id"] == key and
+            result["status"] == "completed" and result["conclusion"] == "success", "unexpected shadow publication receipt")
 
 
 if __name__ == "__main__":

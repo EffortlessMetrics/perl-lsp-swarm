@@ -33,9 +33,11 @@ async function exercise(mode, title='ci: update (#42)', extra=[], actor='maintai
     getCollaboratorPermissionLevel:async () => ok({user:{login:actor},permission:'write',role_name:mode==='phase-triage'?'triage':'maintain'}),
     getBranch:async () => ok({name:'main',protected:mode!=='unprotected',commit:{sha:b}}),
     getContent:async ({path,ref}) => {
-      if (shadow && path === '.github/workflows/pr-title-admission.yml') {
+      if (path === '.github/workflows/pr-title-admission.yml') {
         assert.ok(ref===b||ref===p);
-        return ok({type:'file',path,sha:mode==='phase-source' && ref===p?h:b});
+        if (mode === 'absent-definition' && ref === b) throw Error('Protected definition missing');
+        const changed = mode === 'phase-source' || mode === 'candidate-definition';
+        return ok({type:'file',path,sha:changed && ref===p?h:b});
       }
       assert.equal(path,policyPath); assert.equal(ref,b); contentReads++;
       const bytes=mode==='changed-policy'?Buffer.from(policy.toString().replace("title.matchAll", "title.matchNone")):policy;
@@ -62,6 +64,7 @@ async function exercise(mode, title='ci: update (#42)', extra=[], actor='maintai
   github.rest.issues={listEvents(){}};
   github.paginate={async *iterator() {
     yield ok([{event:'labeled',actor:{login:actor},label}]);
+    if (mode === 'phase-title-edit') pr.title = 'title changed during history read';
     if(mode==='phase-withdrawn') yield ok([{event:'unlabeled',actor:{login:actor},label}]);
     if(mode==='phase-late-reapply' && prReads===2) {
       yield ok([{event:'unlabeled',actor:{login:actor},label}, {event:'labeled',actor:{login:actor},label}]);
@@ -70,13 +73,19 @@ async function exercise(mode, title='ci: update (#42)', extra=[], actor='maintai
   }};
   const info=[];
   await run(require,context,github,{info:message=>info.push(message),setOutput:(k,v)=>{outputs[k]=v;}},{env});
-  assert.equal(prReads,2);assert.equal(contentReads,1);assert.equal(info.length,1);
+  assert.equal(prReads,shadow ? 3 : 2);assert.equal(contentReads,1);assert.equal(info.length,1);
 }
 test('runs the protected title verdict with its existing exemptions',async () => {
   for (const title of ['ci: update (#42)','ci: clarify (#000)','v1.2.3']) await exercise('ok',title);
   await exercise('ok','no issue',[{name:'skip-title-check',id:100}]);
   await exercise('ok','no issue',[],'dependabot[bot]');
   await assert.rejects(exercise('ok','no issue'), /failed protected policy/);
+});
+test('ordinary admission requires the consumer on both protected base and preview', async () => {
+  await assert.rejects(exercise('absent-definition'), /Protected definition missing/);
+  await assert.rejects(exercise('candidate-definition'), /source differs from protected main/);
+  await exercise('ok', 'ci: retain checked consumer (#42)');
+  await assert.rejects(exercise('ok', 'missing issue'), /failed protected policy/);
 });
 test('rejects stale metadata, changed policy, and the wrong event or preview',async () => {
   for(const mode of ['target','wrong-workflow','retry','unprotected','changed-policy','wrong-blob',
@@ -139,4 +148,11 @@ test('same title job evaluates the preview-bound shadow without a second runner'
   await assert.rejects(exercise('phase-late-reapply','title (#42)',[],'maintainer',outputs), /withdrawn/);
   assert.deepEqual(outputs,{});
   await assert.rejects(exercise('phase-ok','title without an issue'), /failed protected policy/);
+});
+
+test('refuses a title edited while the phase label history is being read', async () => {
+  const outputs = {};
+  await assert.rejects(exercise('phase-title-edit', 'title (#42)', [], 'maintainer', outputs),
+    /Title, exemptions, or PR subject changed/);
+  assert.deepEqual(outputs, {});
 });

@@ -89,7 +89,8 @@ class NativeGateSelfTests(unittest.TestCase):
         steps = doc['jobs'][PACK]['steps']
         fixtures = {step['id']: step for step in steps if step.get('shell') == SHELL}
         self.assertEqual({key: step['run'].strip() for key, step in fixtures.items()}, FIXTURES)
-        self.assertEqual(doc['jobs'][PACK]['timeout-minutes'], sum(s['timeout-minutes'] for s in fixtures.values()))
+        suite_minutes = sum(step['timeout-minutes'] for step in fixtures.values())
+        self.assertGreaterEqual(doc['jobs'][PACK]['timeout-minutes'] - suite_minutes, 5)
         joined = steps[-1]
         self.assertEqual(set(joined['env']), {'EXPECTED'} | {key.upper() for key in fixtures})
         for key, step in fixtures.items():
@@ -102,6 +103,8 @@ class NativeGateSelfTests(unittest.TestCase):
             (repo / 'scripts/ci').mkdir(parents=True)
             receipt_path = Path(COMMAND.split()[-1])
             (repo / receipt_path).write_bytes((ROOT / receipt_path).read_bytes())
+            (repo / '.gitattributes').write_text('*.sh text eol=lf\n')
+            (repo / 'check.sh').write_bytes(b'echo fixture\n')
             subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
             subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
             subprocess.run(['git', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
@@ -119,6 +122,21 @@ class NativeGateSelfTests(unittest.TestCase):
                 output.write_text('')
                 return subprocess.run(argv, cwd=repo, env=variables, text=True, capture_output=True)
 
+            # A user template can override tracked LF attributes during checkout.
+            template = path / 'template'
+            (template / 'info').mkdir(parents=True)
+            (template / 'info/attributes').write_text('*.sh text eol=crlf\n')
+            command.write_text('git show HEAD:check.sh | cmp - check.sh\n')
+            shell = ['bash', ROOT / SHELL.split()[1], str(command)]
+            config = path / 'gitconfig'
+            subprocess.run(['git', 'config', '--file', str(config), 'init.templateDir', str(template)],
+                           check=True)
+            for inherited in ({'GIT_TEMPLATE_DIR': str(template)}, {'GIT_CONFIG_GLOBAL': str(config)}):
+                with self.subTest(inherited=inherited):
+                    result = run(shell, env | inherited)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text(), f'subject={subject}\n')
+
             # Each invocation has a private checkout, Git refs, scratch and home.
             # No GitHub command file is available to the tested process.
             marker = 'native-self-test-scratch'
@@ -126,7 +144,6 @@ class NativeGateSelfTests(unittest.TestCase):
                                f'touch {marker} "$HOME/{marker}"\n'
                                'git update-ref refs/test/private HEAD\n'
                                'test -z "${GITHUB_OUTPUT:-}" && test -z "${GITHUB_ENV:-}"\n')
-            shell = ['bash', ROOT / SHELL.split()[1], str(command)]
             for _ in range(2):
                 result = run(shell, env)
                 self.assertEqual(result.returncode, 0, result.stderr)

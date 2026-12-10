@@ -1,0 +1,185 @@
+diff --git a/.github/workflows/pr-title-admission.yml b/.github/workflows/pr-title-admission.yml
+index 34ba7480f1e0a7062e8139682c148a99092a9e0e..ee7ce8f53ac1ba9198075d0b2caf40a5542cb937 100644
+--- a/.github/workflows/pr-title-admission.yml
++++ b/.github/workflows/pr-title-admission.yml
+@@ -13,15 +13,15 @@ jobs:
+   validate-title:
+     name: >-
+       ${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+-      (github.event.label.name == 'queue-admission' || github.event.label.name == format('phase-{0}', github.sha)) && github.event.pull_request.draft == false &&
++      github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false &&
+       github.run_attempt == 1 && github.repository == 'EffortlessMetrics/perl-lsp-swarm' &&
+       github.repository_id == '1244101844' && github.event.pull_request.base.repo.id == 1244101844 &&
+       github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.base.ref == 'main' &&
+       github.sha == github.event.pull_request.merge_commit_sha && github.sha != github.event.pull_request.base.sha &&
+-      github.sha != github.event.pull_request.head.sha && github.event.pull_request.head.sha != github.event.pull_request.base.sha) && (github.event.label.name == 'queue-admission' && 'validate-title' || 'Queue phase result') || 'Title admission (inactive)' }}
++      github.sha != github.event.pull_request.head.sha && github.event.pull_request.head.sha != github.event.pull_request.base.sha) && 'validate-title' || 'Title admission (inactive)' }}
+     if: >-
+       ${{ github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+-      (github.event.label.name == 'queue-admission' || github.event.label.name == format('phase-{0}', github.sha)) && github.event.pull_request.draft == false &&
++      github.event.label.name == 'queue-admission' && github.event.pull_request.draft == false &&
+       github.run_attempt == 1 && github.repository == 'EffortlessMetrics/perl-lsp-swarm' &&
+       github.repository_id == '1244101844' && github.event.pull_request.base.repo.id == 1244101844 &&
+       github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.base.ref == 'main' &&
+@@ -51,7 +51,7 @@ jobs:
+               payload.repository.id === id && payload.repository.full_name === repository &&
+               Number.isSafeInteger(number) && number > 0 && eventPR.number === number &&
+               eventPR.draft === false && eventPR.base.ref === 'main' && eventPR.base.repo.id === id &&
+-              eventPR.head.repo.id === id && (label.name === 'queue-admission' || label.name === 'phase-' + p) && Number.isSafeInteger(label.id) &&
++              eventPR.head.repo.id === id && label.name === 'queue-admission' && Number.isSafeInteger(label.id) &&
+               label.id > 0 && context.ref === ref && process.env.GITHUB_WORKFLOW_SHA === p &&
+               process.env.GITHUB_WORKFLOW_REF === repository + '/' + path + '@' + ref &&
+               [b,h,p].every(v => /^[0-9a-f]{40}$/.test(v) && !/^0+$/.test(v)) &&
+@@ -89,28 +89,6 @@ jobs:
+                 })));
+               requireProof(blobs[0] === blobs[1], 'Admission source differs from protected main');
+             }
+-            async function verifyShadowAuthority() {
+-              if (label.name === 'queue-admission') return;
+-              requireProof(payload.sender.login === context.actor &&
+-                process.env.GITHUB_TRIGGERING_ACTOR === context.actor, 'Unexpected phase label actor');
+-              const {data:permission} = await github.rest.repos.getCollaboratorPermissionLevel({
+-                owner, repo, username:context.actor});
+-              requireProof(permission.user.login === context.actor &&
+-                (permission.permission === 'admin' || permission.role_name === 'maintain'), 'Phase label requires a maintainer');
+-            }
+-            async function verifyShadowOccurrence() {
+-              let occurrences = 0;
+-              for await (const page of github.paginate.iterator(github.rest.issues.listEvents, {
+-                owner, repo, issue_number:number, per_page:100})) {
+-                for (const row of page.data) {
+-                  if (!['labeled','unlabeled'].includes(row.event) || row.label?.name !== label.name) continue;
+-                  requireProof(row.event === 'labeled' && row.actor?.login === context.actor,
+-                    'Phase admission was withdrawn or applied by another actor');
+-                  occurrences++;
+-                }
+-              }
+-              requireProof(occurrences === 1, 'Phase admission must have one fresh label event');
+-            }
+             const first = await current();
+             const {data:commit} = await github.rest.git.getCommit({owner, repo, commit_sha:p});
+             requireProof(commit.sha === p && commit.parents.length === 2 &&
+@@ -132,16 +110,8 @@ jobs:
+               'ccf085d5bf32880edd399b25915157fdd17bf63fafa4aca34ed41cb93c1d9fd0', 'Unreviewed title validator');
+             const verdict = vm.runInNewContext(source + '\nvalidateTitle(pr)', {pr:first}, {timeout:1000});
+             await verifyAdmissionDefinition();
+-            await verifyShadowAuthority();
+-            async function requireCurrentSubject() {
+-              requireProof(JSON.stringify(await current()) === JSON.stringify(first),
+-                'Title, exemptions, or PR subject changed during validation');
+-            }
+-            await requireCurrentSubject();
+-            if (label.name !== 'queue-admission') {
+-              await verifyShadowOccurrence();
+-              await requireCurrentSubject();
+-            }
++            requireProof(JSON.stringify(await current()) === JSON.stringify(first),
++              'Title, exemptions, or PR subject changed during validation');
+             core.setOutput('head_ref', first.headRef);
+             requireProof(verdict.ok === true || context.actor === 'dependabot[bot]', 'PR title failed protected policy');
+             core.info('Validated PR #' + number + ' on head ' + h + ' and preview ' + p);
+diff --git a/scripts/ci/test_pr_title_admission.js b/scripts/ci/test_pr_title_admission.js
+index 3d2977ce0616b917a53ef84b63367b8f0dc177e5..b2274adc25892f0112582ee1ed90ba24859dbeb6 100644
+--- a/scripts/ci/test_pr_title_admission.js
++++ b/scripts/ci/test_pr_title_admission.js
+@@ -14,29 +14,27 @@ const policyPath = '.github/workflows/pr-title-check.yml';
+ const policy = fs.readFileSync(path.join(workflows, 'pr-title-check.yml'));
+ const b = 'b'.repeat(40), h = 'c'.repeat(40), p = 'd'.repeat(40);
+ const repo = {id:1244101844, full_name:'EffortlessMetrics/perl-lsp-swarm'};
++const label = {id:22, name:'queue-admission'};
+ const ok = data => ({data});
+
+ async function exercise(mode, title='ci: update (#42)', extra=[], actor='maintainer', outputs={}, headRef='topic/plan') {
+-  const shadow = mode.startsWith('phase-');
+-  const label = {id:22, name:shadow?'phase-'+p:'queue-admission'};
+   const pr = {number:17, id:700, node_id:'PR_700', state:'open', draft:false, title, user:{login:'author'},
+     base:{repo, sha:b, ref:'main'}, head:{repo, sha:h, ref:headRef}, merge_commit_sha:p, labels:[label,...extra]};
+   if (mode === 'fork') pr.head.repo = {id: 29, full_name: 'fork-owner/perl-lsp-swarm'};
+   const ref = 'refs/pull/17/merge';
+   const context = {repo:{owner:'EffortlessMetrics', repo:'perl-lsp-swarm'},actor,
+     eventName:mode==='target'?'pull_request_target':'pull_request',sha:p,ref,
+-    payload:{sender:{login:actor},action:'labeled',label,number:17,repository:repo,pull_request:structuredClone(pr)}};
+-  const env = {GITHUB_TRIGGERING_ACTOR:actor,GITHUB_WORKFLOW_REF:repo.full_name+'/.github/workflows/pr-title-admission.yml@'+ref,
++    payload:{action:'labeled',label,number:17,repository:repo,pull_request:structuredClone(pr)}};
++  const env = {GITHUB_WORKFLOW_REF:repo.full_name+'/.github/workflows/pr-title-admission.yml@'+ref,
+     GITHUB_WORKFLOW_SHA:mode==='wrong-workflow'?h:p,GITHUB_RUN_ATTEMPT:mode==='retry'?'2':'1'};
+   let prReads=0, contentReads=0;
+   const github={rest:{repos:{
+-    getCollaboratorPermissionLevel:async () => ok({user:{login:actor},permission:'write',role_name:mode==='phase-triage'?'triage':'maintain'}),
+     getBranch:async () => ok({name:'main',protected:mode!=='unprotected',commit:{sha:b}}),
+     getContent:async ({path,ref}) => {
+       if (path === '.github/workflows/pr-title-admission.yml') {
+         assert.ok(ref===b||ref===p);
+         if (mode === 'absent-definition' && ref === b) throw Error('Protected definition missing');
+-        const changed = mode === 'phase-source' || mode === 'candidate-definition';
++        const changed = mode === 'candidate-definition';
+         return ok({type:'file',path,sha:changed && ref===p?h:b});
+       }
+       assert.equal(path,policyPath); assert.equal(ref,b); contentReads++;
+@@ -61,19 +59,9 @@ async function exercise(mode, title='ci: update (#42)', extra=[], actor='maintai
+       assert.equal(commit_sha,p);
+       return ok({sha:p,parents:[{sha:b},{sha:mode==='wrong-parents'?b:h}]});
+     }}}};
+-  github.rest.issues={listEvents(){}};
+-  github.paginate={async *iterator() {
+-    yield ok([{event:'labeled',actor:{login:actor},label}]);
+-    if (mode === 'phase-title-edit') pr.title = 'title changed during history read';
+-    if(mode==='phase-withdrawn') yield ok([{event:'unlabeled',actor:{login:actor},label}]);
+-    if(mode==='phase-late-reapply' && prReads===2) {
+-      yield ok([{event:'unlabeled',actor:{login:actor},label}, {event:'labeled',actor:{login:actor},label}]);
+-    }
+-    if(mode==='phase-repeat') yield ok([{event:'labeled',actor:{login:actor},label}]);
+-  }};
+   const info=[];
+   await run(require,context,github,{info:message=>info.push(message),setOutput:(k,v)=>{outputs[k]=v;}},{env});
+-  assert.equal(prReads,shadow ? 3 : 2);assert.equal(contentReads,1);assert.equal(info.length,1);
++  assert.equal(prReads,2);assert.equal(contentReads,1);assert.equal(info.length,1);
+ }
+ test('runs the protected title verdict with its existing exemptions',async () => {
+   for (const title of ['ci: update (#42)','ci: clarify (#000)','v1.2.3']) await exercise('ok',title);
+@@ -140,19 +128,3 @@ test('actual advisory Bash and summary keep the independent outcome on the same
+     }
+   } finally { fs.rmSync(outputDir,{recursive:true,force:true}); }
+ });
+-
+-test('same title job evaluates the preview-bound shadow without a second runner', async () => {
+-  await exercise('phase-ok');
+-  for (const mode of ['phase-triage','phase-repeat','phase-withdrawn','phase-source']) await assert.rejects(exercise(mode));
+-  const outputs = {};
+-  await assert.rejects(exercise('phase-late-reapply','title (#42)',[],'maintainer',outputs), /withdrawn/);
+-  assert.deepEqual(outputs,{});
+-  await assert.rejects(exercise('phase-ok','title without an issue'), /failed protected policy/);
+-});
+-
+-test('refuses a title edited while the phase label history is being read', async () => {
+-  const outputs = {};
+-  await assert.rejects(exercise('phase-title-edit', 'title (#42)', [], 'maintainer', outputs),
+-    /Title, exemptions, or PR subject changed/);
+-  assert.deepEqual(outputs, {});
+-});
+diff --git a/scripts/ci/validate_gate_enforcement_contract.py b/scripts/ci/validate_gate_enforcement_contract.py
+index 8776a789719e8fcc35ea8eb371a477fcf429ce2d..bae926c4c006fc53fe127217a1b808d7205c1a5c 100755
+--- a/scripts/ci/validate_gate_enforcement_contract.py
++++ b/scripts/ci/validate_gate_enforcement_contract.py
+@@ -487,7 +487,7 @@ def read_workflow_catalog(root: Path) -> dict[str, Workflow]:
+ # a skipped job cannot satisfy title validation. Its complete guard and
+ # workflow body are pinned together; any change requires reviewing both.
+ ADMISSION_WORKFLOW = ".github/workflows/pr-title-admission.yml"
+-ADMISSION_SHA256 = "6849f699bb24339def700848294b6e59bba9e44fb802f6b12458500bef2e7be7"
++ADMISSION_SHA256 = "248a2cf116bc0e95f26688d182e1c045ec7b40cbe0f6565b9466b0430837b9b2"
+ EVENT_NAME_SWITCH = re.compile(
+     r"\$\{\{\s*github\.event_name\s*==\s*'([a-z_]+)'\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\}\}"
+ )
+diff --git a/xtask/src/tasks/workflow_trigger_lint.rs b/xtask/src/tasks/workflow_trigger_lint.rs
+index 4d375939d66acd2ffa6fe32109bbc71668f2bc4f..bd7a1b1ca7a31964dfb40a748c6594ca2ffca9c1 100644
+--- a/xtask/src/tasks/workflow_trigger_lint.rs
++++ b/xtask/src/tasks/workflow_trigger_lint.rs
+@@ -16,7 +16,7 @@ use crate::utils::project_root;
+ // renewing the pin alongside the admission's behavioral tests.
+ const TITLE_ADMISSION: &str = ".github/workflows/pr-title-admission.yml";
+ const TITLE_ADMISSION_SHA256: &str =
+-    "6849f699bb24339def700848294b6e59bba9e44fb802f6b12458500bef2e7be7";
++    "248a2cf116bc0e95f26688d182e1c045ec7b40cbe0f6565b9466b0430837b9b2";
+
+ const REQUIRED_CANCEL_IN_PROGRESS: &str =
+     "${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}";
