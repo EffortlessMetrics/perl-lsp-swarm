@@ -252,6 +252,19 @@ index ba7f04a608602fc90ea6a211d886c6d2cb8b8cdc..c8f0c2c0893acea968c4e1a5cea20e79
          for job_id, body in jobs.items():
              if not job_hosts_formatter_producer(body):
                  continue
+diff --git a/scripts/ci/test_cache_writer_authority_13924.py b/scripts/ci/test_cache_writer_authority_13924.py
+index b3bd36a7405bcb98388c3f1d99c73be4d5e5e5c2..2e61bbba56051e4dcef59b5266c6adfb450ef513 100644
+--- a/scripts/ci/test_cache_writer_authority_13924.py
++++ b/scripts/ci/test_cache_writer_authority_13924.py
+@@ -38,7 +38,7 @@ EXPECTED_CACHES = {
+ # Keep admission and restoration distinct from the protected branch save rule.
+ # A paid PR can restore only after the router binds the complete current subject.
+ PR_SUBJECT = (
+-    "needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', "
++    "needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', "
+     "github.event.pull_request.base.sha, github.event.pull_request.head.sha, "
+     "github.sha, github.run_id, github.run_attempt)"
+ )
 diff --git a/scripts/ci/test_hosted_formatter_producers.py b/scripts/ci/test_hosted_formatter_producers.py
 index 6eea93ba7806c99ce5678fca8edd5211aa58781b..1c38f5938c4ce45162e652018ec040bb784734ed 100644
 --- a/scripts/ci/test_hosted_formatter_producers.py

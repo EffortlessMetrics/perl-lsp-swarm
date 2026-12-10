@@ -33,7 +33,7 @@ Run the title entry tests, gate enforcement contract and Rust workflow-trigger l
 
 ## Restore full legacy PR CI on deliberate opt-in
 
-Use the source patch shipped beside this procedure on a new clean branch from the installed stage-one B. The patch updates the CI worker selection and its formatter inventory check. It binds the three paid producer files in the source seal, gate enforcement contract and trigger registry. Keeping this file in the repository has no workflow subscription.
+Use the source patch shipped beside this procedure on a new clean branch from the installed stage-one B. The patch updates the CI worker selection and its formatter inventory and cache writer authority checks. It binds the three paid producer files in the source seal, gate enforcement contract and trigger registry. Keeping this file in the repository has no workflow subscription.
 
 Check the following preimage blob IDs at the installed shadow-free stage-one B. They bind the patch to file contents and survive a protected squash. A different blob needs a fresh comparison and review. The rest of main can move independently.
 
@@ -45,6 +45,7 @@ test "$(git rev-parse "$B:.github/workflows/ci.yml")" = 8a24cb8a4699e8f51b2930e7
 test "$(git rev-parse "$B:.github/workflows/em-ci-routed-rust.yml")" = 15b5d7f288795ec3802fc6b25ef23dbde161e4b5
 test "$(git rev-parse "$B:.github/workflows/ripr.yml")" = cdc2847776115c7640322cd0a9979c1ad6c62c4f
 test "$(git rev-parse "$B:scripts/ci/hosted_formatter_producers.py")" = ba7f04a608602fc90ea6a211d886c6d2cb8b8cdc
+test "$(git rev-parse "$B:scripts/ci/test_cache_writer_authority_13924.py")" = b3bd36a7405bcb98388c3f1d99c73be4d5e5e5c2
 test "$(git rev-parse "$B:scripts/ci/test_hosted_formatter_producers.py")" = 6eea93ba7806c99ce5678fca8edd5211aa58781b
 test "$(git rev-parse "$B:scripts/ci/validate_gate_enforcement_contract.py")" = 0fddc8aac7f4c8fdb40237be77962f9508cb6b20
 test "$(git rev-parse "$B:xtask/src/tasks/workflow_trigger_lint.rs")" = d67b07bbba318e9aed9bd1deab7c0b735b501858
