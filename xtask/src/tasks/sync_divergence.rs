@@ -1332,42 +1332,41 @@ mod tests {
         const FIXTURE: &[u8] =
             include_bytes!("../../../fixtures/publication_sync/reconciliation_receipt.json");
 
-        let receipt: serde_json::Value = serde_json::from_slice(FIXTURE)?;
-        let rows = receipt
-            .get("target_unique_commits")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| eyre!("the fixture has no target_unique_commits array"))?;
-        let population: Vec<CherryCommit> = rows
-            .iter()
+        /// One recorded commit, with every field required and strictly typed.
+        ///
+        /// Deliberately not parsed field-by-field out of a `Value`: reading
+        /// `commit` and `subject` with a defaulting accessor would turn a
+        /// missing or mistyped field into an empty string and a malformed
+        /// `parents` entry into a silently shorter list, so a fixture
+        /// `sync-divergence` could never emit would still be hashed and
+        /// certified by the control below — the very thing this control exists
+        /// to catch.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct FixtureCommit {
+            commit: String,
+            subject: String,
+            parents: Vec<String>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct FixtureReceipt {
+            population_digest: String,
+            target_unique_commits: Vec<FixtureCommit>,
+        }
+
+        let FixtureReceipt { population_digest: declared, target_unique_commits } =
+            serde_json::from_slice(FIXTURE)
+                .context("the reconciliation fixture is not a receipt this producer could emit")?;
+        let population: Vec<CherryCommit> = target_unique_commits
+            .into_iter()
             .map(|row| CherryCommit {
-                commit: row
-                    .get("commit")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                subject: row
-                    .get("subject")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                parents: row
-                    .get("parents")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|parents| {
-                        parents
-                            .iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                commit: row.commit,
+                subject: row.subject,
+                parents: row.parents,
             })
             .collect();
 
-        let declared = receipt
-            .get("population_digest")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| eyre!("the fixture has no population_digest"))?;
         let producible = compute_population_digest(&population);
         if declared != producible {
             return Err(eyre!(
