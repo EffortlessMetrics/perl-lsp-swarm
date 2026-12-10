@@ -890,10 +890,11 @@ class GateShardTests(unittest.TestCase):
     ) -> None:
         workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertEqual([], source_commit_api_combined_tree_wiring_errors(workflow))
+        job = workflow_job_block(workflow, COMBINED_TREE_JOB)
         mutants = {
             "drop-merge-group-trigger": workflow.replace("  merge_group: {}\n", "", 1),
             "drop-merge-group-if": workflow.replace(
-                "github.event_name == 'merge_group' ||\n", "", 1
+                job, job.replace("github.event_name == 'merge_group' ||\n", "", 1), 1
             ),
             "drop-push-if": workflow.replace(
                 "(github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))",
