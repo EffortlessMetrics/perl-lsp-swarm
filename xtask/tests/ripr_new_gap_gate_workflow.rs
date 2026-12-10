@@ -699,6 +699,7 @@ fn artifact_response_with_id(fixture: &str, artifact_id: &str) -> String {
 }
 
 fn run_router_case(
+    event: &str,
     is_fork_pr: &str,
     gh_token: &str,
     runner_fixture: &str,
@@ -713,6 +714,7 @@ fn run_router_case(
     require_real_jq()?;
     let fake = r#"
 curl() {
+  touch "$FAKE_CURL_REQUEST" || return 1
   local output=""
   local status_format=""
   local endpoint=""
@@ -757,6 +759,7 @@ curl() {
     let mut child = Command::new(bash_executable())
         .args(["--noprofile", "--norc", "-s"])
         .current_dir(sandbox.path())
+        .env("GITHUB_EVENT_NAME", event)
         .env("IS_FORK_PR", is_fork_pr)
         .env("PR_AUTHOR_LOGIN", "human")
         .env("PR_AUTHOR_TYPE", "User")
@@ -787,9 +790,25 @@ curl() {
     );
     let route_output = fs::read_to_string(&output_file)
         .with_context(|| format!("reading router output {}", output_file.display()))?;
-    let curl_request_text = fs::read_to_string(&curl_request)
-        .with_context(|| format!("reading fake curl request {}", curl_request.display()))?;
+    let curl_request_text = if event == "merge_group" {
+        ensure!(!curl_request.exists(), "native route queried runner discovery");
+        String::new()
+    } else {
+        fs::read_to_string(&curl_request)
+            .with_context(|| format!("reading fake curl request {}", curl_request.display()))?
+    };
     Ok((output, format!("{combined}\n{route_output}\n{curl_request_text}")))
+}
+
+#[test]
+fn native_router_uses_hosted_without_runner_discovery() -> Result<()> {
+    let (route, output) = run_router_case("merge_group", "false", "runner-token", "ready", "200")?;
+    ensure!(route.status.success(), "native router failed: {output}");
+    for expected in ["target=github", "reason=native_group_github_hosted", "fallback_allowed=true"]
+    {
+        ensure!(output.lines().any(|line| line == expected), "missing {expected}: {output}");
+    }
+    Ok(())
 }
 
 fn run_preflight_case(
@@ -2028,7 +2047,7 @@ ci-disk-guard() {
     );
 
     let (self_hosted_route, self_hosted_output) =
-        run_router_case("false", "runner-token", "ready", "200")?;
+        run_router_case("pull_request", "false", "runner-token", "ready", "200")?;
     if !self_hosted_route.status.success()
         || !self_hosted_output.contains("target=selfhosted")
         || !self_hosted_output.contains("reason=rust_standard_capacity_online")
@@ -2044,7 +2063,8 @@ ci-disk-guard() {
             "router must select the eligible runner from a realistic response through its real run block:\n{self_hosted_output}"
         );
     }
-    let (busy_route, busy_output) = run_router_case("false", "runner-token", "busy-only", "200")?;
+    let (busy_route, busy_output) =
+        run_router_case("pull_request", "false", "runner-token", "busy-only", "200")?;
     if !busy_route.status.success()
         || !busy_output.contains("target=selfhosted")
         || !busy_output.contains("reason=rust_standard_capacity_online")
@@ -2055,7 +2075,7 @@ ci-disk-guard() {
         );
     }
     let (missing_label_route, missing_label_output) =
-        run_router_case("false", "runner-token", "missing-label-only", "200")?;
+        run_router_case("pull_request", "false", "runner-token", "missing-label-only", "200")?;
     if !missing_label_route.status.success()
         || !missing_label_output.contains("target=github")
         || !missing_label_output.contains("reason=no_rust_standard_capacity_online")
@@ -2065,7 +2085,8 @@ ci-disk-guard() {
             "a runner missing a required label must not be routed to self-hosted:\n{missing_label_output}"
         );
     }
-    let (hosted_route, hosted_output) = run_router_case("false", "runner-token", "ready", "503")?;
+    let (hosted_route, hosted_output) =
+        run_router_case("pull_request", "false", "runner-token", "ready", "503")?;
     if !hosted_route.status.success()
         || !hosted_output.contains("target=github")
         || !hosted_output.contains("reason=runner_api_failed")

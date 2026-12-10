@@ -52,6 +52,7 @@ jobs:
     timeout-minutes: 1
     outputs:
       run_ci: ${{ steps.guard.outputs.run_ci }}
+      group_subject: ${{ steps.native_subject.outputs.subject }}
       # #2266: true when the PR diff touches a published facade crate surface
       # or the committed public-API baseline set. Consumed by the
       # public-api-pr / semver-pr compatibility rails below.
@@ -270,6 +271,15 @@ jobs:
             fi
           fi
 
+      - name: Bind prerequisite to the native group attempt
+        id: native_subject
+        if: github.event_name == 'merge_group'
+        env:
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          [[ "$GROUP_BASE" =~ ^[0-9a-f]{40}$ ]]
+          echo "subject=$GROUP_BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
   # ── Preflight: skip superseded SHAs to save cost ─────────────────────
   preflight-latest-check:
     name: Preflight — is this SHA latest?
@@ -279,6 +289,7 @@ jobs:
     if: needs.draft-pr-check.outputs.run_ci == 'true'
     outputs:
       is_latest: ${{ steps.check.outputs.is_latest }}
+      group_subject: ${{ steps.native_subject.outputs.subject }}
     steps:
       - name: Check if this SHA is latest on the ref
         id: check
@@ -309,6 +320,15 @@ jobs:
             echo "is_latest=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Superseded by $LATEST — skipping remaining jobs to save cost"
           fi
+
+      - name: Bind prerequisite to the native group attempt
+        id: native_subject
+        if: github.event_name == 'merge_group'
+        env:
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          [[ "$GROUP_BASE" =~ ^[0-9a-f]{40}$ ]]
+          echo "subject=$GROUP_BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   # Resolve platform widening once on Linux so the Windows job is allocated
   # only when ci-scope identifies a known portability seam.
@@ -546,14 +566,12 @@ jobs:
     # - draft PR: run_ci is 'false' and the skipped preflight's is_latest is '',
     #   so the needs branch is false and only the draft branch fires.
     # - non-draft PR: run_ci='true' and is_latest='true'; the needs branch fires.
-    # - merge_group and push: the draft branch is false (`pull_request.draft` is
-    #   unset), so the needs branch is the only route; it fires because
-    #   is_latest='true' unless a superseded push SHA is skipped.
-    # Dropping either branch silently removes draft or push/merge_group runs;
-    # xtask/tests/draft_pr_feedback_contract.rs asserts both branches.
+    # - merge groups always reach the in-job prerequisite and exact checkout checks.
+    # - push uses the needs branch, which excludes superseded SHAs.
     if: >-
       always() &&
       (
+        github.event_name == 'merge_group' ||
         (github.event_name == 'pull_request' && github.event.pull_request.draft == true) ||
         (
           needs.draft-pr-check.outputs.run_ci == 'true' &&
@@ -564,6 +582,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref_name }}
+      - name: Verify native CI checkout and prerequisites
+        if: github.event_name == 'merge_group'
+        env:
+          GUARD_SUBJECT: ${{ needs.draft-pr-check.outputs.group_subject }}
+          PREFLIGHT_SUBJECT: ${{ needs.preflight-latest-check.outputs.group_subject }}
+          GUARD_RESULT: ${{ needs.draft-pr-check.result }}
+          PREFLIGHT_RESULT: ${{ needs.preflight-latest-check.result }}
+          RUN_CI: ${{ needs.draft-pr-check.outputs.run_ci }}
+          IS_LATEST: ${{ needs.preflight-latest-check.outputs.is_latest }}
+        run: python3 -IB scripts/ci/routed_group_proof.py check ci
+
       - name: Check for conflict markers
         run: |
           matches=$(git ls-files -z | xargs -0 grep -lP '^(<{7} |>{7} |={7}$)' 2>/dev/null || true)
@@ -2704,7 +2733,9 @@ jobs:
     # Same shape as #5425: raise the knob when runners/base outgrow it.
     timeout-minutes: 35
     needs: [draft-pr-check, preflight-latest-check]
-    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    if: >-
+      always() && (github.event_name == 'merge_group' ||
+      (success() && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'))
     steps:
       # INTENTIONAL: no `ref:` override here — see #9594.
       #
@@ -2728,6 +2759,17 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
+
+      - name: Verify native CI checkout and prerequisites
+        if: github.event_name == 'merge_group'
+        env:
+          GUARD_SUBJECT: ${{ needs.draft-pr-check.outputs.group_subject }}
+          PREFLIGHT_SUBJECT: ${{ needs.preflight-latest-check.outputs.group_subject }}
+          GUARD_RESULT: ${{ needs.draft-pr-check.result }}
+          PREFLIGHT_RESULT: ${{ needs.preflight-latest-check.result }}
+          RUN_CI: ${{ needs.draft-pr-check.outputs.run_ci }}
+          IS_LATEST: ${{ needs.preflight-latest-check.outputs.is_latest }}
+        run: python3 -IB scripts/ci/routed_group_proof.py check ci
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)

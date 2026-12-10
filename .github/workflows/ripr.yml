@@ -200,6 +200,11 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           }
 
+          if [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ]; then
+            emit "github" "native_group_github_hosted" "true"
+            exit 0
+          fi
+
           # Fork PRs cannot access self-hosted runners -- GitHub blocks secrets.
           if [ "$IS_FORK_PR" = "true" ]; then
             emit "github" "fork_pr" "true"
@@ -666,11 +671,17 @@ jobs:
       RIPR_EVALUATED_SHA: ${{ github.sha }}
       PR_HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
       PR_LABELS: ${{ github.event_name == 'pull_request' && join(github.event.pull_request.labels.*.name, ',') || '' }}
+    outputs:
+      group_receipt: ${{ steps.native_receipt.outputs.receipt }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+
+      - name: Verify native RIPR checkout
+        if: github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/routed_group_proof.py check ripr
 
       - name: Require immutable RIPR subject
         shell: bash
@@ -1011,6 +1022,7 @@ jobs:
         run: cargo xtask ripr-review-comments --base "$RIPR_BASE_SHA" --head "$RIPR_EVALUATED_SHA" --pr-head "$PR_HEAD_SHA" --check
 
       - name: Enforce new RIPR gap quality gate
+        id: native_product
         if: always()
         run: |
           marker="$RIPR_FRESHNESS_HANDOFF/clear-succeeded"
@@ -1082,6 +1094,7 @@ jobs:
           fi
 
       - name: Upload ripr PR evidence
+        id: native_artifact
         if: always() && steps.ripr-freshness-result.outputs.ready == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
         with:
@@ -1118,12 +1131,23 @@ jobs:
       # PRs. docs/ci/cache-policy.md § "Exact-head RIPR+ receipt
       # memoization" records the reviewed compensating controls for this
       # candidate-reachable writer.
+      - name: Bind completed product proof to the native group attempt
+        id: native_receipt
+        if: success() && github.event_name == 'merge_group'
+        env:
+          PRODUCT_RESULT: ${{ steps.native_product.outcome }}
+          FRESH: ${{ steps.ripr-freshness-result.outputs.ready }}
+          UPLOAD_RESULT: ${{ steps.native_artifact.outcome }}
+          ARTIFACT_ID: ${{ steps.native_artifact.outputs.artifact-id }}
+        run: python3 -IB scripts/ci/routed_group_proof.py record ripr
+
       - name: Save memoized ripr-plus receipt
         if: success() && hashFiles('target/receipts/quality/.ripr-plus-fresh') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: target/receipts/quality/ripr-plus.json
           key: ripr-plus-receipt-v1-${{ env.RIPR_VERSION }}-${{ github.sha }}-${{ hashFiles('policy/ripr-suppressions.toml') }}
+
 
   # -------------------------------------------------------------------------
   # 2d. ripr disk-full failover -- runs ripr on GitHub-hosted when the primary
@@ -1646,6 +1670,7 @@ jobs:
           persist-credentials: false
 
       - name: Evaluate routed result
+        id: native_decision
         shell: bash
         env:
           CHECK_NAME: ripr+ New Gap Gate
@@ -2283,6 +2308,14 @@ jobs:
 
           echo "RIPR_GATE_VERDICT=success"
           echo "ripr+ New Gap Gate: success (runner: ${ROUTER_TARGET:-unknown}, reason: ${ROUTER_REASON:-unknown})"
+
+      - name: Require complete current GitHub-hosted group proof
+        id: native_result
+        if: always() && github.event_name == 'merge_group'
+        env:
+          NATIVE_NEEDS: ${{ toJSON(needs) }}
+          TERMINAL_RESULT: ${{ steps.native_decision.outcome }}
+        run: python3 -IB scripts/ci/routed_group_proof.py verify ripr
 
       # #6807 slice 2 + #16431: every classified lane failure leaves
       # ripr-gate-classification.env (infra-no-proof or ripr-failure with a
