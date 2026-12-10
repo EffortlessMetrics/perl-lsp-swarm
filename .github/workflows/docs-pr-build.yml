@@ -19,6 +19,12 @@ on:
       - 'scripts/ci/validate_book_copy_freshness.sh'
       - 'scripts/ci/rewrite_book_source_links.py'
       - 'scripts/tests/test-validate-book-copy-freshness.sh'
+      # The fenced-json example check must run when the checker itself
+      # changes, not only when the documents it governs change -- otherwise
+      # the check is not load-bearing on its own subject file (same rule as
+      # #5425).
+      - 'scripts/ci/validate_doc_json_examples.py'
+      - 'scripts/tests/test_validate_doc_json_examples.py'
       - '.github/workflows/docs-deploy.yml'
       - '.github/workflows/docs-pr-build.yml'
 
@@ -59,6 +65,17 @@ jobs:
         run: |
           bash scripts/tests/test-validate-book-copy-freshness.sh
           bash scripts/ci/validate_book_copy_freshness.sh
+
+      # A fenced ```json example that is not valid JSON cannot be copied as
+      # written (#16940). The rule is deliberately narrow: a trailing comma,
+      # not "every json block must be strict JSON", because documentation
+      # uses partial json (bare fragments, elision markers, //-annotated
+      # blocks) that is correct as written. Runs against the committed tree,
+      # so it reports repository content only.
+      - name: Validate fenced json examples
+        run: |
+          python3 scripts/tests/test_validate_doc_json_examples.py
+          python3 scripts/ci/validate_doc_json_examples.py
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
