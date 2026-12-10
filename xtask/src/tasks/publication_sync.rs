@@ -3310,8 +3310,23 @@ fn write_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = match fs::metadata(path) {
-            Ok(destination) => destination.permissions().mode() & 0o7777,
-            Err(_) => mode_an_ordinary_create_would_use(directory)?,
+            // Replacing a regular receipt: keep exactly the bits it carries.
+            Ok(destination) if destination.is_file() => destination.permissions().mode() & 0o777,
+            // Anything else at the destination is not a receipt whose
+            // permissions could be preserved, and the rename below decides
+            // whether it can be replaced at all.
+            Ok(_) => mode_an_ordinary_create_would_use(directory)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                mode_an_ordinary_create_would_use(directory)?
+            }
+            // A destination that exists but cannot be inspected must not be
+            // treated as absent: publishing it with a fresh mode would be
+            // exactly the widening this guard exists to prevent.
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("reading the mode of the receipt destination {}", path.display())
+                });
+            }
         };
         staged.as_file().set_permissions(fs::Permissions::from_mode(mode)).with_context(|| {
             format!("setting permissions on publication-sync receipt {}", path.display())
@@ -3341,41 +3356,39 @@ fn write_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
     Ok(())
 }
 
-/// The mode an ordinary `File::create` would produce in `directory` under this
+/// The mode an ordinary create would produce in `directory` under this
 /// process's creation mask.
 ///
-/// Measured by creating one short-lived file rather than by calling `umask`,
-/// which cannot be read without also setting it and would therefore race every
-/// other thread in the process. The probe lands in the directory the receipt is
-/// about to be staged in, which the caller has already created and written to,
-/// so it adds no new failure mode; it is removed before the mode is returned.
+/// Measured rather than computed: `umask` cannot be read without also setting
+/// it, so asking the kernel for the current mask would race every other thread
+/// in this process. `Builder::permissions` hands the mode to `open(2)`
+/// (tempfile 3.27's unix `create_named` calls `open_options.mode(..)`), and
+/// `open` applies the creation mask to it, so the mode the probe is granted is
+/// by construction the mode an ordinary create would have been granted.
+///
+/// The probe is deliberately empty and separate from the staging file: the
+/// receipt's bytes stay at tempfile's private 0600 until the final mode is
+/// applied, so they are never briefly readable by anyone the destination would
+/// not have allowed. It lands in the directory staging already uses — which the
+/// caller has created and written to — so it adds no new failure mode, and
+/// `NamedTempFile` removes it on drop, including on an early return here.
 #[cfg(unix)]
 fn mode_an_ordinary_create_would_use(directory: &Path) -> Result<u32> {
     use std::os::unix::fs::PermissionsExt as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// Keeps two probes in one process from colliding on `create_new`.
-    static PROBE: AtomicU64 = AtomicU64::new(0);
-
-    let probe = directory.join(format!(
-        ".publication-sync-mode-probe-{}-{}",
-        std::process::id(),
-        PROBE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
+    let probe = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(directory)
         .with_context(|| format!("probing the creation mask in {}", directory.display()))?;
-    let mode = file.metadata().map(|metadata| metadata.permissions().mode() & 0o7777);
-    drop(file);
-    // Remove it whether or not the mode could be read: the probe must never
-    // survive as a second artifact beside the receipt.
-    let removed = fs::remove_file(&probe);
-    let mode = mode
-        .with_context(|| format!("reading the creation-mask probe in {}", directory.display()))?;
-    removed.with_context(|| format!("removing the creation-mask probe {}", probe.display()))?;
-    Ok(mode)
+    let granted = probe
+        .as_file()
+        .metadata()
+        .with_context(|| format!("reading the creation-mask probe in {}", directory.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    drop(probe);
+    Ok(granted)
 }
 
 #[cfg(test)]

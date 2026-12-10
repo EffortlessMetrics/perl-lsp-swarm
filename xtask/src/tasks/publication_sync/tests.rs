@@ -2802,10 +2802,10 @@ fn a_receipt_is_published_atomically() -> Result<()> {
     }
 
     // Staging is created 0600, so publishing over an existing receipt must not
-    // leave the destination narrower than it was; it must also not widen it,
-    // which `replacing_a_restricted_receipt_preserves_its_permissions` pins
-    // from the other side. Compared against the mode this destination actually
-    // had rather than a literal, so the control holds under any creation mask.
+    // leave the destination narrower than it was; the four
+    // `*_under_*mask*` controls below pin both directions across two masks.
+    // Compared against the mode this destination actually had rather than a
+    // literal, so this holds under any creation mask the runner happens to use.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2820,111 +2820,174 @@ fn a_receipt_is_published_atomically() -> Result<()> {
     Ok(())
 }
 
-/// Replacing an operator-restricted receipt must not widen it. `write_receipt`
-/// forced 0644 unconditionally, so a 0600 receipt in a shared directory became
-/// group- and world-readable on the next plan — a disclosure performed by a
-/// read-only planner, against an access decision the operator had made
-/// deliberately.
+// ---------------------------------------------------------------------------
+// Published receipt permissions
+// ---------------------------------------------------------------------------
+
+/// Directory a re-executed child publishes its receipt and control file into.
+/// Set only by `run_receipt_mode_child`, so the worker below stays inert in an
+/// ordinary run.
+#[cfg(unix)]
+const RECEIPT_MODE_CHILD_DIR: &str = "PUBLICATION_SYNC_RECEIPT_MODE_CHILD_DIR";
+
+/// Octal mode the child pre-creates the destination with, so the replacement
+/// cases can be driven. Absent means publish a new receipt.
+#[cfg(unix)]
+const RECEIPT_MODE_CHILD_PRESET: &str = "PUBLICATION_SYNC_RECEIPT_MODE_CHILD_PRESET";
+
+/// The child half of the four permission controls below.
+///
+/// The creation mask is process-wide, so setting it in-process would leak into
+/// every other test in this binary and corrupt a parallel runner. Each case
+/// therefore re-executes exactly this test in its own child shell under its own
+/// `umask`, and the child writes a `control` file beside the receipt so the
+/// parent can prove the mask really applied rather than assuming it.
 #[test]
 #[cfg(unix)]
-fn replacing_a_restricted_receipt_preserves_its_permissions() -> Result<()> {
+fn publishing_a_receipt_under_a_creation_mask_child() -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let root = tempfile::tempdir()?;
-    let directory = root.path().join("shared");
-    fs::create_dir_all(&directory)?;
-    let receipt_path = directory.join("receipt.json");
-    fs::write(&receipt_path, "{ stale")?;
-    fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600))?;
+    let Ok(directory) = std::env::var(RECEIPT_MODE_CHILD_DIR) else {
+        // Not the child half; the four parents below drive this.
+        return Ok(());
+    };
+    let directory = PathBuf::from(directory);
 
-    // Premise: the destination really is restricted going in. Without this the
-    // test would pass on a runner whose mask produces 0600 anyway.
-    let before = fs::metadata(&receipt_path)?.permissions().mode() & 0o777;
-    if before != 0o600 {
-        bail!("the fixture destination is mode {before:o}, not 600; the control is vacuous");
+    // What an ordinary create is granted under this child's mask.
+    fs::write(directory.join("control"), b"control\n")?;
+
+    let receipt_path = directory.join("receipt.json");
+    if let Ok(preset) = std::env::var(RECEIPT_MODE_CHILD_PRESET) {
+        let preset = u32::from_str_radix(&preset, 8)?;
+        fs::write(&receipt_path, "{ stale")?;
+        fs::set_permissions(&receipt_path, fs::Permissions::from_mode(preset))?;
+        // Premise: the destination really carries the mode the case is about.
+        let applied = fs::metadata(&receipt_path)?.permissions().mode() & 0o777;
+        if applied != preset {
+            bail!("the destination was pre-created {applied:o}, not {preset:o}");
+        }
     }
 
     let receipt = build_receipt(b"{ not json", Path::new("."), fixture_checkout, fixture_tree)
         .unwrap_or_else(|failure| Receipt::unevaluated(failure.manifest_digest, failure.finding));
     write_receipt(&receipt_path, &receipt)?;
-
-    let after = fs::metadata(&receipt_path)?.permissions().mode() & 0o777;
-    if after != 0o600 {
-        bail!("publishing widened the restricted receipt from 600 to {after:o}");
-    }
-    // And it really was republished, so the permission check is about a write
-    // that happened rather than about a file nothing touched.
-    let written: Value = serde_json::from_slice(&fs::read(&receipt_path)?)?;
-    if written.get("verdict").is_none() {
-        bail!("the receipt was not replaced, so this proves nothing about publishing");
-    }
     Ok(())
 }
 
-/// A new receipt must land at whatever the creation mask allows, not at a fixed
-/// mode. Staging goes through `NamedTempFile`, which creates at 0600 whatever
-/// the mask says, so the published mode is chosen in code — and choosing 0644
-/// unconditionally ignored the mask: under `umask 077` an ordinary create would
-/// have produced 0600.
-///
-/// The mask is process-wide, so setting it in-process would leak into every
-/// other test in this binary. This re-executes only this test in a child shell
-/// under `umask 077`, and the child writes a control file beside the receipt so
-/// the parent can prove the mask actually applied instead of assuming it.
-#[test]
+/// Run one case: the worker above in a child shell under `umask`, optionally
+/// over a destination pre-created at `preset`. Returns the mode an ordinary
+/// create was granted and the mode the receipt was published with.
 #[cfg(unix)]
-fn a_new_receipt_is_created_under_the_creation_mask() -> Result<()> {
+fn run_receipt_mode_child(umask: &str, preset: Option<u32>) -> Result<(u32, u32)> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    const CHILD_DIR: &str = "PUBLICATION_SYNC_UMASK_CHILD_DIR";
-    const THIS_TEST: &str =
-        "tasks::publication_sync::tests::a_new_receipt_is_created_under_the_creation_mask";
-
-    // The child half, running under the shell's `umask 077`.
-    if let Ok(directory) = std::env::var(CHILD_DIR) {
-        let directory = PathBuf::from(directory);
-        fs::write(directory.join("control"), b"control\n")?;
-        let receipt = build_receipt(b"{ not json", Path::new("."), fixture_checkout, fixture_tree)
-            .unwrap_or_else(|failure| {
-                Receipt::unevaluated(failure.manifest_digest, failure.finding)
-            });
-        write_receipt(&directory.join("receipt.json"), &receipt)?;
-        return Ok(());
-    }
+    const WORKER: &str =
+        "tasks::publication_sync::tests::publishing_a_receipt_under_a_creation_mask_child";
 
     let root = tempfile::tempdir()?;
     let directory = root.path().join("out");
     fs::create_dir_all(&directory)?;
 
-    let status = std::process::Command::new("sh")
+    let mut command = std::process::Command::new("sh");
+    command
         .arg("-c")
-        .arg("umask 077; exec \"$0\" --exact \"$1\" --nocapture --test-threads=1")
+        .arg(format!("umask {umask}; exec \"$0\" --exact \"$1\" --nocapture --test-threads=1"))
         .arg(std::env::current_exe()?)
-        .arg(THIS_TEST)
-        .env(CHILD_DIR, &directory)
-        .status()?;
+        .arg(WORKER)
+        .env(RECEIPT_MODE_CHILD_DIR, &directory);
+    match preset {
+        Some(preset) => command.env(RECEIPT_MODE_CHILD_PRESET, format!("{preset:o}")),
+        // The runner's own environment must not leak a preset into a new-receipt
+        // case and turn it into a replacement case.
+        None => command.env_remove(RECEIPT_MODE_CHILD_PRESET),
+    };
+    let status = command.status()?;
     if !status.success() {
-        bail!("the umask 077 child did not succeed: {status}");
+        bail!("the umask {umask} child did not succeed: {status}");
     }
 
     let control = fs::metadata(directory.join("control"))?.permissions().mode() & 0o777;
-    if control != 0o600 {
-        bail!(
-            "the child's control file is mode {control:o}, so umask 077 never applied and this \
-             control cannot discriminate"
-        );
-    }
     let published = fs::metadata(directory.join("receipt.json"))?.permissions().mode() & 0o777;
-    if published != 0o600 {
-        bail!("under umask 077 the published receipt is mode {published:o}, not 600");
-    }
 
-    // The file used to measure the mask must not survive beside the receipt.
+    // The creation-mask probe is a real file in this directory; it must not
+    // survive as a second artifact beside the receipt.
     for entry in fs::read_dir(&directory)? {
         let name = entry?.file_name();
         if name != "control" && name != "receipt.json" {
             bail!("publishing left {} behind in the receipt directory", name.to_string_lossy());
         }
+    }
+    Ok((control, published))
+}
+
+/// A new receipt must take the creation mask rather than a fixed mode. Staging
+/// goes through `NamedTempFile`, which creates at 0600 whatever the mask says,
+/// so the published mode is chosen in code — and choosing 0644 unconditionally
+/// published a group- and world-readable receipt where an ordinary create would
+/// have produced 0600.
+#[test]
+#[cfg(unix)]
+fn a_new_receipt_under_umask_077_is_published_private() -> Result<()> {
+    let (control, published) = run_receipt_mode_child("077", None)?;
+    if control != 0o600 {
+        bail!("umask 077 never applied in the child: its control file is {control:o}, not 600");
+    }
+    if published != 0o600 {
+        bail!("under umask 077 the published receipt is {published:o}, not 600");
+    }
+    Ok(())
+}
+
+/// The other side of the same property: a permissive mask must not be narrowed
+/// to tempfile's private 0600 either. The receipt is an artifact other tooling
+/// reads, so publishing it unreadable would be its own defect, and a fix that
+/// simply kept the staging mode would pass the 077 case above while failing
+/// here.
+#[test]
+#[cfg(unix)]
+fn a_new_receipt_under_umask_022_is_published_readable() -> Result<()> {
+    let (control, published) = run_receipt_mode_child("022", None)?;
+    if control != 0o644 {
+        bail!("umask 022 never applied in the child: its control file is {control:o}, not 644");
+    }
+    if published != 0o644 {
+        bail!("under umask 022 the published receipt is {published:o}, not 644");
+    }
+    Ok(())
+}
+
+/// Replacement must preserve the destination even where the mask is more
+/// permissive than the receipt already is. This is the disclosure case the
+/// review reported: a 0600 receipt in a shared directory came back 0644 on the
+/// next plan.
+#[test]
+#[cfg(unix)]
+fn replacing_a_private_receipt_keeps_it_private_under_a_permissive_mask() -> Result<()> {
+    let (control, published) = run_receipt_mode_child("022", Some(0o600))?;
+    if control != 0o644 {
+        bail!(
+            "umask 022 never applied in the child: its control file is {control:o}, not 644, so a \
+             preserved 600 below could be the mask rather than preservation"
+        );
+    }
+    if published != 0o600 {
+        bail!("replacing a 600 receipt under umask 022 published it {published:o}, not 600");
+    }
+    Ok(())
+}
+
+/// And preservation must not collapse into "whatever the mask would give".
+/// 0640 is reachable by neither mask-driven path nor the old fixed 0644, so
+/// only genuine preservation of the destination's own bits passes this.
+#[test]
+#[cfg(unix)]
+fn replacing_a_group_readable_receipt_keeps_its_group_bit_under_a_restrictive_mask() -> Result<()> {
+    let (control, published) = run_receipt_mode_child("077", Some(0o640))?;
+    if control != 0o600 {
+        bail!("umask 077 never applied in the child: its control file is {control:o}, not 600");
+    }
+    if published != 0o640 {
+        bail!("replacing a 640 receipt under umask 077 published it {published:o}, not 640");
     }
     Ok(())
 }
