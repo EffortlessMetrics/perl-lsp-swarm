@@ -34,7 +34,7 @@ metadata=$(gh api --hostname github.com "repos/$repo")
 jq -e --arg repo "$repo" '.id == 1244101844 and .full_name == $repo and .has_pages == true' <<< "$metadata" >/dev/null
 site=$(gh api --hostname github.com "repos/$repo/pages")
 jq -e --arg url "https://api.github.com/repos/$repo/pages" \
-  '.url == $url and (.html_url | type == "string" and length > 0)' <<< "$site" >/dev/null
+  '.url == $url and .build_type == "workflow" and (.html_url | type == "string" and length > 0)' <<< "$site" >/dev/null
 branch=$(gh api --hostname github.com "repos/$repo/branches/main")
 jq -e --arg sha "$GITHUB_SHA" '.name == "main" and .protected == true and .commit.sha == $sha' <<< "$branch" >/dev/null
 printf 'publish=%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"

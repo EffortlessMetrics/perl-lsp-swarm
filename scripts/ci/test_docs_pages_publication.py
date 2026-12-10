@@ -33,7 +33,7 @@ class Publication(unittest.TestCase):
         self.branch = self.tmp / "branch.json"
         self.site = self.tmp / "site.json"
         self.site.write_text(json.dumps(dict(url=f"https://api.github.com/repos/{REPO}/pages",
-                                            html_url="https://example.test/")))
+                                            build_type="workflow", html_url="https://example.test/")))
         self.metadata.write_text(json.dumps(dict(id=1244101844, full_name=REPO, has_pages=True)))
         self.tool("mdbook", 'set -eu\ntest "$1:$2" = build:book\nmkdir -p book/book\ncp book/src/* book/book/\n')
         self.tool("gh", f'''set -eu
@@ -106,7 +106,11 @@ esac
             self.assertEqual(output, "")
 
     def test_absent_or_inaccessible_site_cannot_enter_the_environment(self):
-        for record in [None, {}, dict(url="https://api.github.com/repos/elsewhere/docs/pages",
+        correct = json.loads(self.site.read_bytes())
+        missing = dict(correct)
+        del missing["build_type"]
+        for record in [None, {}, missing, dict(correct, build_type="unknown"),
+                       dict(correct, build_type="legacy"), dict(url="https://api.github.com/repos/elsewhere/docs/pages",
                                      html_url="https://elsewhere.test")]:
             if record is None:
                 self.site.unlink()
