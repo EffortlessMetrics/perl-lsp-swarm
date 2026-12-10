@@ -25,11 +25,14 @@ EXCLUDED = {
     b'docs/ci/rollback/legacy-pr-qualification.patch',
     b'docs/ci/rollback/withdraw-queue-shadow.patch',
 }
+COLD_MAIN = '92928657bd97896f741f4cd92971a79dfa70c7f8'
+HELPER = 'scripts/ci/vscode_native_rust_pair.py'
+WORKFLOW = '.github/workflows/vscode-current-source-linux-smoke.yml'
 SUBJECT_FILE = 'native-subject.txt'
 BINARIES = {'perllsp': 'perllsp_sha256', 'perl-dap': 'dap_sha256'}
 
 
-def route():
+def projection():
     tree = subprocess.check_output(['git', 'ls-tree', '-rz', '--full-tree', 'HEAD'])
     digest = hashlib.sha256()
     for record in tree.split(b'\0'):
@@ -37,8 +40,37 @@ def route():
             path = record.split(b'\t', 1)[1]
             if path not in EXCLUDED:
                 digest.update(record + b'\0')
-    reviewed = Path(PROJECTION_FILE).read_text(encoding='ascii')
-    return 'shared' if digest.hexdigest() + '\n' == reviewed else 'per-cell'
+    return digest.hexdigest() + '\n'
+
+
+def controls(commit):
+    records = subprocess.check_output(['git', 'ls-tree', '-z', '--full-tree', commit, '--',
+                                       HELPER, PROJECTION_FILE, WORKFLOW])
+    result = {}
+    for record in records.split(b'\0'):
+        if record:
+            kind, name = record.split(b'\t', 1)
+            result[name.decode('ascii')] = kind
+    return result
+
+
+def route():
+    protected = subprocess.check_output(['git', 'rev-parse', '--verify',
+                                        'refs/remotes/origin/main^{commit}'], text=True).strip()
+    original, candidate = controls(protected), controls('HEAD')
+    if (set(candidate) != {HELPER, PROJECTION_FILE, WORKFLOW} or
+            not all(re.fullmatch(rb'100644 blob [0-9a-f]{40}', kind) for kind in candidate.values())):
+        return 'per-cell'
+    if protected == COLD_MAIN and HELPER not in original and PROJECTION_FILE not in original:
+        # The stock main has no installed verifier. Only normal protected review
+        # can approve these first-install bytes; the proposal is not prior policy.
+        policy = 'HEAD'
+    elif original == candidate:
+        policy = protected
+    else:
+        return 'per-cell'
+    reviewed = subprocess.check_output(['git', 'show', f'{policy}:{PROJECTION_FILE}'], text=True)
+    return 'shared' if projection() == reviewed else 'per-cell'
 
 
 def github_output(key, value):

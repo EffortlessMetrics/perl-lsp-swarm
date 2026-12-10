@@ -78,9 +78,23 @@ jobs:
         run: |
           set -euo pipefail
           python3 -IB scripts/ci/self_test_group_receipt.py
-          git merge-base --is-ancestor 'refs/remotes/origin/main^{commit}' "$EVENT_BASE"
+          protected=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
+          git merge-base --is-ancestor "$protected" "$EVENT_BASE"
           git merge-base --is-ancestor "$EVENT_BASE" "$GITHUB_SHA"
-          python3 -IB scripts/ci/vscode_native_rust_pair.py route
+          helper=scripts/ci/vscode_native_rust_pair.py
+          if [[ $protected == 92928657bd97896f741f4cd92971a79dfa70c7f8 ]]; then
+            python3 -IB "$helper" route
+          else
+            # Execute the installed main's evaluator. An unknown/missing verifier
+            # cannot authorize sharing, including on a later main or rollback.
+            entry=$(git ls-tree "$protected" -- "$helper")
+            if [[ $entry == "100644 blob "*$'\t'"$helper" ]]; then
+              git show "$protected:$helper" > "$RUNNER_TEMP/vscode-rust-policy.py"
+              python3 -IB "$RUNNER_TEMP/vscode-rust-policy.py" route
+            else
+              echo 'route=per-cell' >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
       - name: Install Rust toolchain
         if: steps.source.outputs.route == 'shared'

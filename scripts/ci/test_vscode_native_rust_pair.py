@@ -121,18 +121,54 @@ class NativeRustPairTests(unittest.TestCase):
         # Simulate the Git records, including modes, filenames and NUL boundaries.
         fixture = b'100644 blob ' + b'f'*40 + b'\tcrates/perllsp/build.rs\0'
         digest = hashlib.sha256(fixture).hexdigest()
-        with patch.object(Path, 'read_text', return_value=digest + '\n'):
-            for edit, expected in ((b'', 'shared'), (b'scripts/ci/pages_publish_intent.sh', 'shared'),
-                                   (b'.ci/ci-cache/cache-inventory.v1.json', 'shared'),
-                                   (b'.github/workflows/vscode-current-source-linux-smoke.yml', 'per-cell'),
-                                   (b'vscode-extension/scripts/run-local-vsix-smoke.js', 'per-cell'),
-                                   (b'scripts/ci/vscode_native_rust_pair.py', 'per-cell'),
-                                   (b'.ci/unreviewed', 'per-cell'),
-                                   (b'Cargo.lock', 'per-cell'), (b'.cargo/config.toml', 'per-cell'),
-                                   (b'crates/perllsp/new.rs', 'per-cell')):
-                extra = b'100644 blob ' + b'a'*40 + b'\t' + edit + b'\0' if edit else b''
-                with self.subTest(edit=edit), patch.object(subprocess, 'check_output', return_value=fixture+extra):
-                    self.assertEqual(pair.route(), expected)
+        with patch.object(subprocess, 'check_output', return_value=fixture):
+            self.assertEqual(pair.projection(), digest + '\n')
+        for edit, expected in ((b'', 'shared'), (b'scripts/ci/pages_publish_intent.sh', 'shared'),
+                               (b'.ci/ci-cache/cache-inventory.v1.json', 'shared'),
+                               (b'.github/workflows/vscode-current-source-linux-smoke.yml', 'per-cell'),
+                               (b'vscode-extension/scripts/run-local-vsix-smoke.js', 'per-cell'),
+                               (b'scripts/ci/vscode_native_rust_pair.py', 'per-cell'),
+                               (b'.ci/unreviewed', 'per-cell'),
+                               (b'Cargo.lock', 'per-cell'), (b'.cargo/config.toml', 'per-cell'),
+                               (b'crates/perllsp/new.rs', 'per-cell')):
+            extra = b'100644 blob ' + b'a'*40 + b'\t' + edit + b'\0' if edit else b''
+            with self.subTest(edit=edit), patch.object(subprocess, 'check_output', return_value=fixture+extra):
+                self.assertEqual(pair.projection() == digest + '\n', expected == 'shared')
+
+    def test_warm_candidate_cannot_reseal_a_changed_runtime(self):
+        def git(*args):
+            return subprocess.check_output(['git', *args], cwd=self.root, text=True).strip()
+
+        git('init', '-q')
+        git('config', 'user.name', 'workflow fixture')
+        git('config', 'user.email', 'ci@example.invalid')
+        for name in (pair.HELPER, pair.WORKFLOW, pair.PROJECTION_FILE, 'runtime.rs'):
+            file = self.root / name
+            file.parent.mkdir(exist_ok=True, parents=True)
+            file.write_text('fixture\n')
+            git('add', name)
+        git('commit', '-qm', 'initial projection')
+        import contextlib
+        with contextlib.chdir(self.root):
+            Path(pair.PROJECTION_FILE).write_text(pair.projection())
+            git('add', pair.PROJECTION_FILE)
+            git('commit', '-qm', 'protected installed projection')
+            git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'))
+            self.assertEqual(pair.route(), 'shared')
+            Path('runtime.rs').write_text('changed runtime\n')
+            git('add', 'runtime.rs')
+            git('commit', '-qm', 'candidate runtime')
+            self.assertEqual(pair.route(), 'per-cell')
+            Path(pair.PROJECTION_FILE).write_text(pair.projection())
+            git('add', pair.PROJECTION_FILE)
+            git('commit', '-qm', 'candidate-only reseal')
+            self.assertEqual(pair.route(), 'per-cell')
+            git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'))
+            self.assertEqual(pair.route(), 'shared')
+            git('rm', '-q', pair.PROJECTION_FILE)
+            git('commit', '-qm', 'partial rollback')
+            git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'))
+            self.assertEqual(pair.route(), 'per-cell')
 
     def test_two_process_environments_keep_separate_outcomes_and_one_cargo_target(self):
         producer = JOBS['native-rust']
