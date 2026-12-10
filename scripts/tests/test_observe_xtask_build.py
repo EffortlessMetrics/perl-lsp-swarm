@@ -637,11 +637,15 @@ DIAGNOSTIC
         self.assertIn("produced-fresh head=", marker.read_text())
         self.assertTrue((self.state / "args").exists())
 
-    def test_exact_hit_does_not_publish_a_freshness_marker(self):
+    def test_exact_hit_verifies_the_restored_receipt_without_a_freshness_marker(self):
         result, marker = self.receipt_path(exact=True)
         self.assertEqual(result.returncode, 0, result.stderr[-1000:])
         self.assertFalse(marker.exists())
-        self.assertFalse((self.state / "args").exists())
+        self.assertEqual(
+            (self.state / "args").read_bytes().split(b"\0"),
+            [b"xtask", b"ripr-plus", b"--receipt", b"target/receipts/quality/ripr-plus.json",
+             b"--check", b"--checkpoint", b"handoff/ripr-plus-checkpoint.json", b""],
+        )
 
     def test_failed_fresh_generation_does_not_publish_a_marker(self):
         result, marker = self.receipt_path(exact=False, fail=True)
