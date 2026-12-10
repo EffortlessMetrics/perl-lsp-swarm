@@ -13,27 +13,41 @@ on:
       - 'docs/**'
       - 'book/**'
       - 'scripts/populate-book.sh'
+      - 'scripts/ci/rewrite_book_source_links.py'
+      - 'scripts/ci/pages_publish_intent.sh'
+      - 'scripts/ci/test_docs_pages_publication.py'
       - 'scripts/tests/test-populate-book-roadmap-links.sh'
       - '.github/workflows/docs-deploy.yml'
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: Publish this build to the existing Pages site from protected main
+        type: boolean
+        required: false
+        default: false
 
 # The build is read-only. Deployment authority is confined to this non-PR
 # workflow's deploy job; pull-request proof lives in docs-pr-build.yml.
 permissions:
   contents: read
 
-# Serialize production deployments independently of pull-request builds.
-concurrency:
-  group: pages-deploy
-  cancel-in-progress: true
-
 jobs:
   build:
+    permissions:
+      contents: read
+      pages: read
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      publish: ${{ steps.intent.outputs.publish }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test Pages publication preconditions
+        run: python3 -B scripts/ci/test_docs_pages_publication.py
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
@@ -54,7 +68,7 @@ jobs:
       - name: Install mdBook
         run: |
           cargo install mdbook --version 0.4.40 --locked || true
-          mdbook --version
+          test "$(mdbook --version)" = "mdbook v0.4.40"
 
       - name: Populate documentation
         run: |
@@ -70,7 +84,34 @@ jobs:
         with:
           path: ./book/book
 
+      - name: Verify Pages publication intent
+        id: intent
+        if: >-
+          github.repository == 'EffortlessMetrics/perl-lsp-swarm' &&
+          github.repository_id == '1244101844' && github.ref == 'refs/heads/main' &&
+          github.ref_protected && toJSON(github.event.repository.has_pages) == 'true' &&
+          ((github.event_name == 'workflow_dispatch' && toJSON(inputs.deploy) == 'true') ||
+           (github.event_name == 'push' && github.event.after == github.sha &&
+            toJSON(github.event.forced) == 'false' && toJSON(github.event.deleted) == 'false' &&
+            toJSON(github.event.created) == 'false'))
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/pages_publish_intent.sh
+
   deploy:
+    if: >-
+      needs.build.result == 'success' && needs.build.outputs.publish == github.sha &&
+      github.repository == 'EffortlessMetrics/perl-lsp-swarm' && github.repository_id == '1244101844' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      toJSON(github.event.repository.has_pages) == 'true' &&
+      ((github.event_name == 'workflow_dispatch' && toJSON(inputs.deploy) == 'true') ||
+       (github.event_name == 'push' && github.event.after == github.sha &&
+        toJSON(github.event.forced) == 'false' && toJSON(github.event.deleted) == 'false' &&
+        toJSON(github.event.created) == 'false'))
+    concurrency:
+      group: pages-deploy
+      cancel-in-progress: true
     permissions:
       contents: read
       pages: write
