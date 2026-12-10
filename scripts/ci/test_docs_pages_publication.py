@@ -27,6 +27,11 @@ class Publication(unittest.TestCase):
         (self.work / "book/src/intro.md").write_text("intro")
         (self.work / "chapter.md").write_text("chapter")
         (self.work / ".gitignore").write_text("book/book/\nbook/src/chapter.md\n")
+        job = self.work / ".github/workflows/docs-deploy.yml"
+        job.parent.mkdir(parents=True)
+        job.write_text("      - name: Install mdBook\n        run: |\n"
+                       "          cargo install mdbook --version 0.4.40 --locked || true\n"
+                       "      - name: Populate documentation\n")
         self.before = self.commit()
         self.output = self.tmp / "output"
         self.metadata = self.tmp / "repo.json"
@@ -35,7 +40,7 @@ class Publication(unittest.TestCase):
         self.site.write_text(json.dumps(dict(url=f"https://api.github.com/repos/{REPO}/pages",
                                             build_type="workflow", html_url="https://example.test/")))
         self.metadata.write_text(json.dumps(dict(id=1244101844, full_name=REPO, has_pages=True)))
-        self.tool("mdbook", 'set -eu\ntest "$1:$2" = build:book\nmkdir -p book/book\ncp book/src/* book/book/\n')
+        self.tool("mdbook", 'set -eu\nif [ "$1" = --version ]; then echo "mdbook v0.4.40"; exit 0; fi\ntest "$1:$2" = build:book\nmkdir -p book/book\ncp book/src/* book/book/\n')
         self.tool("gh", f'''set -eu
 test "$1:$2:$3" = "api:--hostname:github.com"
 case "$4" in
@@ -83,6 +88,17 @@ esac
         self.branch.write_text(json.dumps(dict(name="main",protected=True,commit=dict(sha=self.head))))
         proc, output = self.attempt("push")
         self.assertEqual((proc.returncode,output),(0,f"publish={self.head}\n"),proc.stderr)
+
+    def test_prior_renderer_change_is_a_publication_input_and_unknown_pin_is_refused(self):
+        path = ".github/workflows/docs-deploy.yml"
+        original = (self.work / path).read_text()
+        for prior_pin, allowed in [("0.4.39", True), ("floating", False)]:
+            previous = self.change(path, original.replace("0.4.40",prior_pin))
+            self.head = self.change(path, original)
+            self.branch.write_text(json.dumps(dict(name="main",protected=True,commit=dict(sha=self.head))))
+            proc, output = self.attempt("push",before=previous)
+            self.assertEqual(proc.returncode == 0, allowed, proc.stderr)
+            self.assertEqual(output, f"publish={self.head}\n" if allowed else "")
 
     def test_manual_confirmation_binds_exact_live_tip(self):
         proc, output = self.attempt("workflow_dispatch")

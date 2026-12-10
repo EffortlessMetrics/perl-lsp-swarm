@@ -12,15 +12,26 @@ case "$GITHUB_EVENT_NAME" in
     prior=$(mktemp -d "${RUNNER_TEMP:?}/pages-before.XXXXXXXX")
     trap 'git worktree remove --force "$prior" >/dev/null' EXIT
     git worktree add --quiet --detach "$prior" "$BEFORE_SHA"
-    # The link rewriter checks paths throughout the repository. Its baseline
-    # therefore needs the complete previous checkout, using the same renderer.
-    (cd "$prior" && unset GH_TOKEN GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH && bash scripts/populate-book.sh && mdbook build book)
-    if diff --no-dereference --brief --recursive "$prior/book/book" book/book; then
-      echo "Rendered book is unchanged; retaining the current site."
-      exit 0
+    # A renderer upgrade is itself a changed build input. Compare HTML with
+    # one renderer only when the previous build pinned that same version.
+    old_version=$(sed -nE '/^      - name: Install mdBook$/,/^      - name: / {
+      s/^          cargo install mdbook --version ([0-9]+\.[0-9]+\.[0-9]+) --locked( \|\| true)?$/\1/p
+    }' "$prior/.github/workflows/docs-deploy.yml")
+    [[ "$old_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+    renderer=$(mdbook --version)
+    [[ "$renderer" =~ ^mdbook\ v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+    if [[ "$renderer" == "mdbook v$old_version" ]]; then
+      # Link rewriting consults files throughout the previous complete checkout.
+      (cd "$prior" && unset GH_TOKEN GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH && bash scripts/populate-book.sh && mdbook build book)
+      if diff --no-dereference --brief --recursive "$prior/book/book" book/book; then
+        echo "Rendered book is unchanged; retaining the current site."
+        exit 0
+      else
+        status=$?
+        [[ $status == 1 ]] || exit "$status"
+      fi
     else
-      status=$?
-      [[ $status == 1 ]] || exit "$status"
+      echo "The pinned mdBook renderer changed since the previous main revision."
     fi
     ;;
   workflow_dispatch) ;; # The caller requires the explicit boolean deploy input.
