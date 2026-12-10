@@ -1334,19 +1334,26 @@ mod tests {
 
         /// One recorded commit, with every field required and strictly typed.
         ///
-        /// Deliberately not parsed field-by-field out of a `Value`: reading
-        /// `commit` and `subject` with a defaulting accessor would turn a
-        /// missing or mistyped field into an empty string and a malformed
-        /// `parents` entry into a silently shorter list, so a fixture
-        /// `sync-divergence` could never emit would still be hashed and
-        /// certified by the control below — the very thing this control exists
-        /// to catch.
+        /// Mirrors `ReceiptCommit`, the type this producer actually serializes:
+        /// `commit`, `subject` and `classification`, with no `parents`. Modelling
+        /// a different shape would make this control reject the very output it
+        /// claims to validate, and an empty `target_unique_commits` would hide
+        /// that for as long as the fixture stayed empty.
+        ///
+        /// Deliberately not read field-by-field out of a `Value` either: a
+        /// defaulting accessor turns a missing or mistyped `commit` or `subject`
+        /// into an empty string, so a receipt this producer could never emit
+        /// would still be hashed and certified below — the thing this control
+        /// exists to catch.
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct FixtureCommit {
             commit: String,
             subject: String,
-            parents: Vec<String>,
+            /// Present so the producer's real rows are accepted under
+            /// `deny_unknown_fields`. The digest does not read it.
+            #[allow(dead_code)]
+            classification: Option<String>,
         }
 
         #[derive(serde::Deserialize)]
@@ -1355,15 +1362,26 @@ mod tests {
             target_unique_commits: Vec<FixtureCommit>,
         }
 
+        // Premise: this parser accepts a row shaped the way the producer writes
+        // one. Without this the control passes vacuously while the fixture is
+        // empty and would start rejecting valid output the moment it is not.
+        serde_json::from_str::<FixtureCommit>(
+            r#"{"commit": "abc", "subject": "one", "classification": null}"#,
+        )
+        .context("the control's row parser rejects the shape this producer emits")?;
+
         let FixtureReceipt { population_digest: declared, target_unique_commits } =
             serde_json::from_slice(FIXTURE)
                 .context("the reconciliation fixture is not a receipt this producer could emit")?;
+        // `compute_population_digest` hashes `commit` and the normalised
+        // `subject` only, so the `parents` the emitted shape does not carry
+        // cannot affect the digest this control compares.
         let population: Vec<CherryCommit> = target_unique_commits
             .into_iter()
             .map(|row| CherryCommit {
                 commit: row.commit,
                 subject: row.subject,
-                parents: row.parents,
+                parents: Vec::new(),
             })
             .collect();
 
