@@ -36,6 +36,8 @@
 #   J. wrapper resolves the destination from tricky but valid flag salads
 #      (combined shorts, attached -b value); guards the arg parser against
 #      breaking valid invocations.
+#   K. wrapper with a RELATIVE destination — the `.worktrees/<short-slot>`
+#      usage WORKTREE_PROTOCOL.md documents — still provisions hooks.
 #
 # Fully hermetic: a throwaway bare "origin" plus a clone under a tmpdir. The
 # fixture commits its OWN scripts/install-githooks.sh, which both
@@ -554,6 +556,39 @@ elif [[ "$(git -C "$WT_J" rev-parse --abbrev-ref HEAD 2>/dev/null)" != "feat/sal
   fail "wrapper flag salad: worktree branch is not feat/salad"
 else
   pass "wrapper flag salad: destination resolved from combined/attached flags"
+fi
+
+# ── Case K: wrapper with a RELATIVE destination ───────────────────────────
+# WORKTREE_PROTOCOL.md documents `bash scripts/worktree-add.sh -b <branch>
+# .worktrees/<short-slot> origin/main`. The installer runs after
+# `cd "$NEW_WT"`, so a relative destination must be pinned to an absolute path
+# before the installer path is derived, or provisioning fails on every fresh
+# clone that follows the documented usage.
+WT_K_REL=".worktrees/wt-k"
+WT_K="${AGENT_ONE}/${WT_K_REL}"
+BEFORE_K="$(stub_install_count)"
+CASE_K_EXIT=0
+CASE_K_OUT="$(cd "$AGENT_ONE" && bash "$WRAPPER" -b "feature/wt-k" "$WT_K_REL" 2>&1)" || CASE_K_EXIT=$?
+HOOKS_K="$(hooks_dir_of "$WT_K")"
+INSTALLED_K="$HOOKS_K/pre-push"
+INSTALLED_COMMIT_K="$HOOKS_K/pre-commit"
+
+if [[ "$CASE_K_EXIT" -ne 0 ]]; then
+  fail "wrapper relative destination: exited $CASE_K_EXIT: $CASE_K_OUT"
+elif [[ ! -d "$WT_K" ]]; then
+  fail "wrapper relative destination: destination worktree was not created at $WT_K"
+elif [[ "$HOOKS_K" != */wt-k/.githooks ]]; then
+  fail "wrapper relative destination: hooks dir is $HOOKS_K, expected the tree's own .githooks"
+elif ! installed_matches_authority "$INSTALLED_K" "$WT_K/hooks/pre-push"; then
+  fail "wrapper relative destination: installed pre-push does not match hooks/pre-push"
+elif [[ ! -x "$INSTALLED_COMMIT_K" ]]; then
+  fail "wrapper relative destination: installed pre-commit is missing or not executable"
+elif [[ "$(git -C "$WT_K" config --get core.hooksPath)" != ".githooks" ]]; then
+  fail "wrapper relative destination: core.hooksPath is not the installer-managed relative value"
+elif [[ "$(stub_install_count)" -ne $((BEFORE_K + 1)) ]]; then
+  fail "wrapper relative destination: installer did not run exactly once"
+else
+  pass "wrapper relative destination: documented .worktrees/<slot> usage provisions hooks"
 fi
 
 echo ""

@@ -1012,6 +1012,85 @@ fn test_did_close_after_change_storm_drains_background_index_tasks()
     Ok(())
 }
 
+/// Close is only authoritative because the deferred didChange index commit
+/// runs inside the same `indexing_transition_lock` critical section that
+/// `handle_did_close` takes while it evicts the document and drops the index
+/// entry. Holding the lock here must therefore block that commit; without the
+/// guard the task commits immediately and can re-insert a closed document.
+#[cfg(feature = "workspace")]
+#[test]
+fn test_deferred_index_commit_waits_for_indexing_transition_lock()
+-> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        let server = LspServer::new();
+        let uri = "file:///test_transition_lock_gate.pl";
+
+        server.did_open(json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "perl",
+                "version": 1,
+                "text": "package Gate::Lock;\nsub target { 1 }\n1;\n"
+            }
+        }))?;
+
+        // Let the didOpen index task settle before gating the didChange one.
+        for _ in 0..200 {
+            if server.pending_index_task_count.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let transition = server.indexing_transition_lock.lock();
+
+        server.handle_did_change(Some(json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{
+                "text": "package Gate::Lock;\nsub target { 2 }\n1;\n"
+            }]
+        })))?;
+
+        // `handle_did_change` increments `pending_index_task_count` before it
+        // spawns the deferred task, so while this test still holds the lock the
+        // count must stay above zero. Both "never observed pending" and
+        // "already drained" mean the same defect: the deferred commit did not
+        // wait for the lock, so it can re-insert a document `didClose` just
+        // evicted.
+        let mut started = false;
+        for _ in 0..200 {
+            if server.pending_index_task_count.load(Ordering::SeqCst) > 0 {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if !started || server.pending_index_task_count.load(Ordering::SeqCst) == 0 {
+            return Err(
+                "the deferred index commit ran without holding the indexing transition lock".into(),
+            );
+        }
+
+        drop(transition);
+        for _ in 0..200 {
+            if server.pending_index_task_count.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if server.pending_index_task_count.load(Ordering::SeqCst) != 0 {
+            return Err("the deferred index task did not drain once the lock was released".into());
+        }
+
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
+
+    Ok(())
+}
+
 #[test]
 fn test_diagnostics_churn_drains_retained_state_after_close_delete()
 -> Result<(), Box<dyn std::error::Error>> {

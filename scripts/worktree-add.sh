@@ -79,6 +79,23 @@ if [[ -z "$NEW_WT" ]]; then
   exit 1
 fi
 
+# Pin the absolute spelling before anything is derived from it. The installer
+# below runs as `(cd "$NEW_WT" && bash "$INSTALLER")`, and WORKTREE_PROTOCOL.md
+# documents a RELATIVE destination (`.worktrees/<short-slot>`): with a relative
+# NEW_WT the derived installer path is re-resolved against the new worktree
+# instead of the caller's cwd, so hook provisioning fails on every fresh clone
+# that follows the documented usage. Already-absolute destinations are left
+# exactly as the caller spelled them.
+if [[ "$NEW_WT" != /* ]]; then
+  NEW_WT_ABS="$(cd "$NEW_WT" 2>/dev/null && pwd)" || NEW_WT_ABS=""
+  if [[ -z "$NEW_WT_ABS" ]]; then
+    echo "ERROR: worktree created but its path could not be resolved to an absolute path: $NEW_WT" >&2
+    echo "    Fix: cd into the new worktree and run: $INSTALLER_HINT" >&2
+    exit 1
+  fi
+  NEW_WT="$NEW_WT_ABS"
+fi
+
 AUTHORITY="$NEW_WT/hooks/pre-push"
 if [[ ! -f "$AUTHORITY" ]]; then
   echo "worktree-add: no hooks/pre-push authority in $NEW_WT — skipping hook provisioning"

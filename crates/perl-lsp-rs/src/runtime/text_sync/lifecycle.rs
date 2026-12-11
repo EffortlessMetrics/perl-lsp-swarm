@@ -33,71 +33,87 @@ impl LspServer {
                 coordinator.notify_change(uri);
             }
 
-            self.evict_open_document_session_state(uri);
-            self.clear_formatting_receipt_for_close(uri);
-
-            // If the closed document has no backing file on disk it existed only in
-            // the editor buffer (e.g. a new unsaved file or a test virtual document).
-            // Remove it from the workspace index so `workspace/symbol` does not
-            // return stale entries after close.
-            //
-            // For files that do exist on disk, closing the editor buffer leaves the
-            // workspace index intact: the file is still part of the project and a
-            // workspace scan would re-discover it.
-            //
-            // Exception (#8041): when the open session diverged from disk
-            // (external change observed, or external delete recorded), the
-            // retained snapshot would be pre-divergence bytes. Closed-file
-            // authority is stable CURRENT disk source, so drop the old entry
-            // and re-index from a fresh disk read.
-            #[cfg(feature = "workspace")]
+            // Close is authoritative: the didOpen/didChange background index
+            // tasks hold `indexing_transition_lock` across their freshness
+            // check AND their index commit, so holding it here makes eviction
+            // plus the index handoff atomic against them. Either a late task
+            // commits before this critical section (and this removes what it
+            // wrote) or it observes the evicted document and commits nothing.
             {
-                let file_on_disk = source_path_from_uri(uri).map(|p| p.exists()).unwrap_or(false);
-                let session_diverged = matches!(
-                    backing_transition,
-                    Some(BackingFileTransition::Changed | BackingFileTransition::Deleted)
-                );
-                if !file_on_disk {
-                    if let Some(coordinator) = self.coordinator() {
-                        for key in Self::uri_key_variants(uri) {
-                            coordinator.index().remove_file(&key);
+                #[cfg(feature = "workspace")]
+                let _transition = self.indexing_transition_lock.lock();
+
+                self.evict_open_document_session_state(uri);
+                self.clear_formatting_receipt_for_close(uri);
+
+                // If the closed document has no backing file on disk it existed only in
+                // the editor buffer (e.g. a new unsaved file or a test virtual document).
+                // Remove it from the workspace index so `workspace/symbol` does not
+                // return stale entries after close.
+                //
+                // For files that do exist on disk, closing the editor buffer leaves the
+                // workspace index intact: the file is still part of the project and a
+                // workspace scan would re-discover it.
+                //
+                // Exception (#8041): when the open session diverged from disk
+                // (external change observed, or external delete recorded), the
+                // retained snapshot would be pre-divergence bytes. Closed-file
+                // authority is stable CURRENT disk source, so drop the old entry
+                // and re-index from a fresh disk read.
+                #[cfg(feature = "workspace")]
+                {
+                    let file_on_disk =
+                        source_path_from_uri(uri).map(|p| p.exists()).unwrap_or(false);
+                    let session_diverged = matches!(
+                        backing_transition,
+                        Some(BackingFileTransition::Changed | BackingFileTransition::Deleted)
+                    );
+                    if !file_on_disk {
+                        if let Some(coordinator) = self.coordinator() {
+                            for key in Self::uri_key_variants(uri) {
+                                coordinator.index().remove_file(&key);
+                            }
                         }
-                    }
-                } else {
-                    if session_diverged && let Some(coordinator) = self.coordinator() {
-                        for key in Self::uri_key_variants(uri) {
-                            coordinator.index().remove_file(&key);
-                        }
-                        if let Some(content) =
-                            read_watched_file_content(uri, "closed-file authority reload")
-                            && let Ok(url) = url::Url::parse(uri)
-                        {
-                            // #8041 owns this close-handoff semantic (a fresh
-                            // disk read after divergence). The index entry was
-                            // just removed, so this is an explicit
-                            // initial-import role, not a live document
-                            // generation commit.
-                            match coordinator.index().index_initial_file(url, content) {
-                                Ok(()) => {
-                                    tracing::debug!(
-                                        "Re-indexed {} from current disk on close (#8041)",
-                                        uri
-                                    );
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Failed to re-index {} on close: {}", uri, e);
+                    } else {
+                        if session_diverged && let Some(coordinator) = self.coordinator() {
+                            for key in Self::uri_key_variants(uri) {
+                                coordinator.index().remove_file(&key);
+                            }
+                            if let Some(content) =
+                                read_watched_file_content(uri, "closed-file authority reload")
+                                && let Ok(url) = url::Url::parse(uri)
+                            {
+                                // #8041 owns this close-handoff semantic (a fresh
+                                // disk read after divergence). The index entry was
+                                // just removed, so this is an explicit
+                                // initial-import role, not a live document
+                                // generation commit.
+                                match coordinator.index().index_initial_file(url, content) {
+                                    Ok(()) => {
+                                        tracing::debug!(
+                                            "Re-indexed {} from current disk on close (#8041)",
+                                            uri
+                                        );
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "Failed to re-index {} on close: {}",
+                                            uri,
+                                            e
+                                        );
+                                    }
                                 }
                             }
                         }
-                    }
-                    // File is on disk: retain the index entry (symbols are still
-                    // valid) but reset the generation counters so the reopened
-                    // document — whose first accepted generation restarts at 1
-                    // (#11305) — is not blocked by the stale high-water mark
-                    // from the previous session (#5438).
-                    if let Some(coordinator) = self.coordinator() {
-                        for key in Self::uri_key_variants(uri) {
-                            coordinator.index().reset_generation_for_close(&key);
+                        // File is on disk: retain the index entry (symbols are still
+                        // valid) but reset the generation counters so the reopened
+                        // document — whose first accepted generation restarts at 1
+                        // (#11305) — is not blocked by the stale high-water mark
+                        // from the previous session (#5438).
+                        if let Some(coordinator) = self.coordinator() {
+                            for key in Self::uri_key_variants(uri) {
+                                coordinator.index().reset_generation_for_close(&key);
+                            }
                         }
                     }
                 }

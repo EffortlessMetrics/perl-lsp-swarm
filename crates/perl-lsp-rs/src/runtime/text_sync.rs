@@ -1666,6 +1666,7 @@ impl LspServer {
                 let expected_generation = ticket.generation;
                 let document_instance = Arc::clone(&ticket.document_instance);
                 let task_counter = Arc::clone(&self.pending_index_task_count);
+                let indexing_transition_lock = Arc::clone(&self.indexing_transition_lock);
                 let settle_notified_by_worker = ticket.settle_notified_by_worker;
                 task_counter.fetch_add(1, Ordering::SeqCst);
 
@@ -1673,33 +1674,46 @@ impl LspServer {
                     // The SAME sanctioned oracle, called at THIS task's
                     // own (much later) commit boundary -- see
                     // `commit_parse_effect_if_current`.
-                    let indexed = commit_parse_effect_if_current(
-                        &documents_for_task,
-                        &normalized_uri_owned,
-                        expected_generation,
-                        &document_instance,
-                        || {
-                            // #11305: live workspace-source commits cross the
-                            // typed API with a non-zero owner generation; raw
-                            // zero is structurally unrepresentable here.
-                            match NonZeroU32::new(expected_generation) {
-                                Some(commit_generation) => workspace_index.index_live_file(
-                                    url,
-                                    doc_content,
-                                    SourceCommit::new(commit_generation),
-                                ),
-                                None => {
-                                    tracing::warn!(
-                                        uri = %uri_owned,
-                                        "Refusing zero-generation live source commit"
-                                    );
-                                    SourceCommitOutcome::Failed(
-                                        "zero generation is not a live commit identity".to_string(),
-                                    )
+                    //
+                    // The freshness check and the index write run inside one
+                    // `indexing_transition_lock` critical section, exactly as
+                    // the didOpen index task already does. `didClose` takes the
+                    // same lock while it evicts the document and drops the
+                    // index entry, so close is authoritative: this task either
+                    // commits before the close critical section (and close
+                    // removes what it wrote) or observes the evicted document
+                    // and commits nothing.
+                    let indexed = {
+                        let _transition = indexing_transition_lock.lock();
+                        commit_parse_effect_if_current(
+                            &documents_for_task,
+                            &normalized_uri_owned,
+                            expected_generation,
+                            &document_instance,
+                            || {
+                                // #11305: live workspace-source commits cross the
+                                // typed API with a non-zero owner generation; raw
+                                // zero is structurally unrepresentable here.
+                                match NonZeroU32::new(expected_generation) {
+                                    Some(commit_generation) => workspace_index.index_live_file(
+                                        url,
+                                        doc_content,
+                                        SourceCommit::new(commit_generation),
+                                    ),
+                                    None => {
+                                        tracing::warn!(
+                                            uri = %uri_owned,
+                                            "Refusing zero-generation live source commit"
+                                        );
+                                        SourceCommitOutcome::Failed(
+                                            "zero generation is not a live commit identity"
+                                                .to_string(),
+                                        )
+                                    }
                                 }
-                            }
-                        },
-                    );
+                            },
+                        )
+                    };
                     // Active-document readiness for this edit's generation
                     // is minted by the readiness state machine (#11675) when
                     // its required core effects attach -- not by this

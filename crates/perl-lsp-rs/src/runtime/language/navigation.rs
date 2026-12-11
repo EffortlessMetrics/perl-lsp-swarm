@@ -2383,8 +2383,17 @@ impl LspServer {
                     return Ok(Some(json!([lsp_location])));
                 }
 
+                // Mojolicious route targets are quoted BY CONSTRUCTION: both
+                // `->to('user#list')` and
+                // `->to(controller => 'admin', action => 'dashboard')` carry
+                // the controller/action inside a string literal, and the route
+                // regexes accept both quote styles. The inert-quoted-text guard
+                // exists for source that merely looks like code inside a
+                // string; gating this branch on it made every single-quoted
+                // route target — the dominant Mojolicious idiom — unresolvable
+                // while the double-quoted spelling of the same route resolved.
                 #[cfg(feature = "workspace")]
-                if !cursor_in_single_quoted_literal && workspace_index_is_fresh() {
+                if workspace_index_is_fresh() {
                     if let Some(ast) = parsed.as_ref().and_then(|p| p.ast())
                         && let Some(coordinator) = self.coordinator()
                     {
@@ -2402,7 +2411,10 @@ impl LspServer {
                             return Ok(Some(json!([lsp_location])));
                         }
                     }
+                }
 
+                #[cfg(feature = "workspace")]
+                if !cursor_in_single_quoted_literal && workspace_index_is_fresh() {
                     // Attempt to resolve `SUPER::method` calls using the current package's
                     // inheritance chain before falling back to generic fully-qualified lookup.
                     let current_package = parsed

@@ -5895,6 +5895,42 @@
       "selector_identity": "invocation:fd4e4638b8f42574:occurrence:1",
       "accepted_reason": "Intentional test failure diagnostic for an unexpected fixture, event, or equivalence result.",
       "state": "active"
+    },
+    {
+      "path": "crates/perl-lsp-rs/src/runtime/file_watcher_debounce.rs",
+      "enclosing_test_or_function": "wait_for",
+      "macro_family": "panic!",
+      "normalized_snippet": "panic!(\"{diagnostic}\");",
+      "selector_identity": "invocation:e027335bcf7ab8ba:occurrence:1",
+      "accepted_reason": "Intentional test failure diagnostic for an unexpected fixture, event, or equivalence result.",
+      "state": "active"
+    },
+    {
+      "path": "crates/perl-parser-core/src/syntax/error/completion.rs",
+      "enclosing_test_or_function": "typed_budget_wins_over_cancelled_diagnostic_text",
+      "macro_family": "panic!",
+      "normalized_snippet": "other => panic!(\"expected core budget exhaustion, got {other:?}\"),",
+      "selector_identity": "invocation:4396eb9235c020c2:occurrence:1",
+      "accepted_reason": "Intentional test failure diagnostic for an unexpected fixture, event, or equivalence result.",
+      "state": "active"
+    },
+    {
+      "path": "crates/perl-parser-core/src/syntax/error/completion.rs",
+      "enclosing_test_or_function": "every_cancellation_stage_is_constructible",
+      "macro_family": "panic!",
+      "normalized_snippet": "other => panic!(\"expected cancelled, got {other:?}\"),",
+      "selector_identity": "invocation:c4bfbcc948889ce9:occurrence:1",
+      "accepted_reason": "Intentional test failure diagnostic for an unexpected fixture, event, or equivalence result.",
+      "state": "active"
+    },
+    {
+      "path": "xtask/tests/coexistence_editor_guidance.rs",
+      "enclosing_test_or_function": "read",
+      "macro_family": "panic!",
+      "normalized_snippet": ".unwrap_or_else(|error| panic!(\"failed to read {}: {error}\", path.display()))",
+      "selector_identity": "invocation:01c45dbcd690ea0c:occurrence:1",
+      "accepted_reason": "Intentional test failure diagnostic for an unexpected fixture, event, or equivalence result.",
+      "state": "active"
     }
   ]
 }
