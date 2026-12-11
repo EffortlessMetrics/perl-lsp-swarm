@@ -416,7 +416,9 @@ fn transport_coincidence_dedup_stays_retired_for_upstream_merged_aliases() -> Re
 
     let overlap = production_source("features/diagnostics/overlap.rs")?;
     if !overlap.contains("fn is_upstream_merged_alias_pair") {
-        return Err("the exemption table must stay in the shared overlap policy (#11918)".to_string());
+        return Err(
+            "the exemption table must stay in the shared overlap policy (#11918)".to_string()
+        );
     }
     if !overlap.contains("!is_upstream_merged_alias_pair(") {
         return Err(

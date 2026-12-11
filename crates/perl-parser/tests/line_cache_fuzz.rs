@@ -42,9 +42,7 @@ mod fuzz {
             if ch == '\n' {
                 line += 1;
                 col_utf16 = 0;
-            } else if ch == '\r'
-                && byte_offset + 1 < bytes.len()
-                && bytes[byte_offset + 1] == b'\n'
+            } else if ch == '\r' && byte_offset + 1 < bytes.len() && bytes[byte_offset + 1] == b'\n'
             {
                 // CRLF is one separator: its CR is not line content, so an offset
                 // that lands on the CR clamps to the end of the line content.

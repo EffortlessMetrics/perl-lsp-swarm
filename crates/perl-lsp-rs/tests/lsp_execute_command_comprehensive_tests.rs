@@ -540,11 +540,7 @@ fn test_native_analyzer_policy_coverage() -> TestResult {
     // Test each known policy individually
     let test_cases = vec![
         ("missing_strict.pl", "#!/usr/bin/perl\nprint 'no strict';\n", "PL100"),
-        (
-            "missing_warnings.pl",
-            "#!/usr/bin/perl\nuse strict;\nprint 'no warnings';\n",
-            "PL101",
-        ),
+        ("missing_warnings.pl", "#!/usr/bin/perl\nuse strict;\nprint 'no warnings';\n", "PL101"),
         ("has_both.pl", "#!/usr/bin/perl\nuse strict;\nuse warnings;\nprint 'good';\n", "clean"),
     ];
 
