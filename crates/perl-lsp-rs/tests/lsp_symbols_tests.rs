@@ -134,12 +134,19 @@ sub load {
     });
     assert!(config_pkg.is_some(), "Should find MyApp::Config package symbol");
 
-    // Check for subroutines
-    let helper = symbols.iter().find(|s| s["name"].as_str() == Some("helper"));
-    assert!(helper.is_some(), "Should find 'helper' sub symbol");
+    // Check for subroutines. Package members are nested as `children` of their
+    // package symbol (#18109), so look one level down as well.
+    let has_symbol = |name: &str| {
+        symbols.iter().any(|s| {
+            s["name"].as_str() == Some(name)
+                || s["children"].as_array().is_some_and(|children| {
+                    children.iter().any(|child| child["name"].as_str() == Some(name))
+                })
+        })
+    };
 
-    let load = symbols.iter().find(|s| s["name"].as_str() == Some("load"));
-    assert!(load.is_some(), "Should find 'load' sub symbol");
+    assert!(has_symbol("helper"), "Should find 'helper' sub symbol");
+    assert!(has_symbol("load"), "Should find 'load' sub symbol");
 
     Ok(())
 }
@@ -435,19 +442,32 @@ sub multiply {
 
     let symbols = response.as_array().ok_or("response is not an array")?;
 
+    // Package members are nested as `children` of their package symbol (#18109),
+    // so count the top-level symbols plus their members.
+    let symbol_count: usize = symbols
+        .iter()
+        .map(|s| 1 + s["children"].as_array().map_or(0, |children| children.len()))
+        .sum();
+
     // Should have at least the package and two subs
     assert!(
-        symbols.len() >= 3,
+        symbol_count >= 3,
         "Should have at least 3 symbols (package + 2 subs), got {}",
-        symbols.len()
+        symbol_count
     );
 
-    // Verify the two subroutines are present
-    let add = symbols.iter().find(|s| s["name"].as_str() == Some("add"));
-    assert!(add.is_some(), "Should find 'add' symbol");
+    // Verify the two subroutines are present, one level down as well
+    let has_symbol = |name: &str| {
+        symbols.iter().any(|s| {
+            s["name"].as_str() == Some(name)
+                || s["children"].as_array().is_some_and(|children| {
+                    children.iter().any(|child| child["name"].as_str() == Some(name))
+                })
+        })
+    };
 
-    let multiply = symbols.iter().find(|s| s["name"].as_str() == Some("multiply"));
-    assert!(multiply.is_some(), "Should find 'multiply' symbol");
+    assert!(has_symbol("add"), "Should find 'add' symbol");
+    assert!(has_symbol("multiply"), "Should find 'multiply' symbol");
 
     // Verify each symbol has a valid range
     for symbol in symbols {

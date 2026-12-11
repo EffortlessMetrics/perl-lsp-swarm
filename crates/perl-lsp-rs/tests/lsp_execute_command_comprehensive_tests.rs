@@ -307,20 +307,13 @@ fn test_perl_run_critic_external_tool() -> TestResult {
 
     assert!(!violations.is_empty(), "Should detect policy violations");
 
-    // Check for expected violation types
-    let has_strict_violation = violations.iter().any(|v| {
-        v["policy"]
-            .as_str()
-            .map(|p| p.contains("RequireUseStrict") || p.contains("strict"))
-            .unwrap_or(false)
-    });
+    // Check for expected violation types. The command reports the row the pull
+    // report shows, and the report-boundary overlap collapse replaces a native
+    // row with its registered `PL*` twin (#11918/#17241), so the policy is the
+    // alias code rather than the native rule id.
+    let has_strict_violation = violations.iter().any(|v| v["policy"].as_str() == Some("PL100"));
 
-    let has_warnings_violation = violations.iter().any(|v| {
-        v["policy"]
-            .as_str()
-            .map(|p| p.contains("RequireUseWarnings") || p.contains("warnings"))
-            .unwrap_or(false)
-    });
+    let has_warnings_violation = violations.iter().any(|v| v["policy"].as_str() == Some("PL101"));
 
     assert!(has_strict_violation, "Should detect missing 'use strict'");
     assert!(has_warnings_violation, "Should detect missing 'use warnings'");
@@ -538,21 +531,19 @@ fn test_execute_command_empty_file() -> TestResult {
 #[serial]
 // Native analyzer policy coverage via `perl.runCritic`. Since #3299 the default
 // (Native) engine routes through the `NativeCriticRegistry` — the same engine the
-// editor's on-type pull diagnostics use — so the command reports `native.*` rule
-// IDs (e.g. `native.testing.require_use_strict`) rather than the legacy
-// `BuiltInAnalyzer` PascalCase policy names.
+// editor's on-type pull diagnostics use — so the command reports native rule
+// identities rather than the legacy `BuiltInAnalyzer` PascalCase policy names.
+// For an open document the reported row is the pull-report row, and the
+// report-boundary overlap collapse keeps the registered `PL*` twin (#11918/#17241),
+// so the policy is the alias code (`PL100` / `PL101`).
 fn test_native_analyzer_policy_coverage() -> TestResult {
     // Test each known policy individually
     let test_cases = vec![
-        (
-            "missing_strict.pl",
-            "#!/usr/bin/perl\nprint 'no strict';\n",
-            "native.testing.require_use_strict",
-        ),
+        ("missing_strict.pl", "#!/usr/bin/perl\nprint 'no strict';\n", "PL100"),
         (
             "missing_warnings.pl",
             "#!/usr/bin/perl\nuse strict;\nprint 'no warnings';\n",
-            "native.testing.require_use_warnings",
+            "PL101",
         ),
         ("has_both.pl", "#!/usr/bin/perl\nuse strict;\nuse warnings;\nprint 'good';\n", "clean"),
     ];
@@ -778,15 +769,14 @@ print "Result: $result\n";
     let violations =
         analysis_result["violations"].as_array().ok_or("Should have violations array")?;
 
-    // Should detect the missing warnings
-    let has_warnings_violation = violations.iter().any(|v| {
-        v["policy"]
-            .as_str()
-            .map(|p| p.contains("RequireUseWarnings") || p.contains("warnings"))
-            .unwrap_or(false)
-    });
+    // Should detect the missing warnings. The command reports the pull-report
+    // row, whose overlap collapse keeps the built-in `PL101` twin (#11918/#17241).
+    let has_warnings_violation = violations.iter().any(|v| v["policy"].as_str() == Some("PL101"));
 
-    assert!(has_warnings_violation, "Should detect missing warnings in workflow test");
+    assert!(
+        has_warnings_violation,
+        "Should detect missing warnings in workflow test, got {violations:?}"
+    );
 
     // Verify response timing is reasonable
     let start_time = std::time::Instant::now();

@@ -787,9 +787,18 @@ sub helper_function {
     assert!(symbols.is_array());
 
     let syms = symbols.as_array().ok_or("Expected symbols array")?;
-    assert!(syms.iter().any(|s| s["name"] == "MyApp"));
-    assert!(syms.iter().any(|s| s["name"] == "new"));
-    assert!(syms.iter().any(|s| s["name"] == "method1"));
+    // Package members are nested as `children` of their package symbol (#18109).
+    let has_symbol = |name: &str| {
+        syms.iter().any(|s| {
+            s["name"] == name
+                || s["children"]
+                    .as_array()
+                    .is_some_and(|children| children.iter().any(|child| child["name"] == name))
+        })
+    };
+    assert!(has_symbol("MyApp"));
+    assert!(has_symbol("new"));
+    assert!(has_symbol("method1"));
     Ok(())
 }
 

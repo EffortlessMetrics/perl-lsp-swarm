@@ -4,9 +4,8 @@ mod provider_version_guard_init {
     use std::sync::Arc;
 
     #[test]
-    #[should_panic(expected = "used after AST refresh")]
     #[cfg(debug_assertions)]
-    fn provider_panics_without_doc_version() {
+    fn provider_declines_without_doc_version() {
         let code = "my $x = 42;";
         let mut parser = Parser::new(code);
         use perl_tdd_support::must;
@@ -16,8 +15,11 @@ mod provider_version_guard_init {
         let provider =
             DeclarationProvider::new(ast, code.to_string(), "file:///test.pl".to_string());
 
-        // This should panic because doc_version is still i32::MIN
-        provider.find_declaration(3, 1);
+        // The staleness guard declines the lookup because doc_version is still i32::MIN
+        assert!(
+            provider.find_declaration(3, 1).is_none(),
+            "a provider without a doc version must decline the lookup"
+        );
     }
 
     #[test]

@@ -352,16 +352,17 @@ fn test_kill_mutations_comprehensive_edge_cases() {
     // All delimiter types (delimiter mapping mutations)
     let delimiters = vec![('(', ')'), ('[', ']'), ('{', '}'), ('<', '>'), ('/', '/'), ('#', '#')];
     for (open, close) in delimiters {
-        let open_s = open.to_string();
-        let close_s = close.to_string();
-        let third_delim = if open_s == close_s { "" } else { close_s.as_str() };
+        // A paired pattern delimiter needs its own replacement section
+        // (`s{test}{repl}`): a bare trailing body is not a replacement body.
+        let third_delim = if open == close { String::new() } else { open.to_string() };
         // Keep multi-line layout: this file doubles as a formatting canary.
         #[rustfmt::skip]
         let input = format!(
-            "s{}test{}repl{}",
+            "s{}test{}{}repl{}",
             open,
             close,
-            third_delim
+            third_delim,
+            close
         );
         let (pattern, replacement, _) = extract_substitution_parts(&input);
         assert_eq!(pattern, "test", "Pattern extraction for delimiter {}", open);

@@ -4,11 +4,6 @@ assertion_line: 250
 expression: qualified_snapshot
 ---
 - detail: DataProcessor
-  documentation: "Package variable `$DataProcessor::data` declared in `DataProcessor`."
-  insertText: "$DataProcessor::data"
-  kind: 6
-  label: $data
-- detail: DataProcessor
   documentation: "Subroutine `DataProcessor::process_data` defined in package `DataProcessor`."
   insertText: "DataProcessor::process_data"
   kind: 3

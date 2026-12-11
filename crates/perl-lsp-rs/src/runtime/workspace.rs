@@ -5066,6 +5066,11 @@ mod tests {
         };
 
         let before = server.workspace_identity_generation.load(Ordering::SeqCst);
+        // Detach the committed push ledger so the flip's republish reaches the
+        // wire even when its payload is identical to what the client already has
+        // (identical-content suppression, #18774). Without this, a correct
+        // refresh is indistinguishable from no refresh at all.
+        server.test_clear_committed_push_diagnostics();
         pull(json!({ "workspace": { "useSystemInc": true } }))?;
         let after_flip = server.workspace_identity_generation.load(Ordering::SeqCst);
         assert!(

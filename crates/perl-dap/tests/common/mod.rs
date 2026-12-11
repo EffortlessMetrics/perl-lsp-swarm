@@ -803,8 +803,11 @@ pub(crate) fn normalize_explicit_debuggee_pin(path: &Path) -> Result<PathBuf, St
 ///
 /// The adapter deliberately renders scalar strings with quotes and escaped
 /// characters, and perl5db prefixes an evaluated scalar with its result
-/// ordinal.  A path identity assertion must compare the represented path,
-/// rather than treating display decoration as filesystem-path content.
+/// ordinal.  Since #17244 the evaluate response presents the `x`-dump payload
+/// itself, so a scalar string also arrives as a bare single-quoted payload
+/// carrying the same perl5db escaping without the ordinal.  A path identity
+/// assertion must compare the represented path, rather than treating display
+/// decoration as filesystem-path content.
 #[cfg(test)]
 fn decode_evaluate_path(reported: &str) -> Result<String, String> {
     let trimmed = reported.trim();
@@ -815,42 +818,47 @@ fn decode_evaluate_path(reported: &str) -> Result<String, String> {
         Ok(trimmed.to_string())
     }?;
 
-    if let Some((prefix, payload)) = decoded.split_once(" '")
-        && prefix.trim().parse::<u64>().is_ok()
-    {
-        let mut path = String::with_capacity(payload.len());
-        let mut characters = payload.chars();
-        let mut closed = false;
-        while let Some(character) = characters.next() {
-            match character {
-                '\\' => match characters.next() {
-                    Some('\\') => path.push('\\'),
-                    Some('\'') => path.push('\''),
-                    Some(other) => {
-                        return Err(format!(
-                            "unsupported perl5db ordinal escape \\{other} in {decoded:?}"
-                        ));
-                    }
-                    None => {
-                        return Err(format!("trailing perl5db ordinal escape in {decoded:?}"));
-                    }
-                },
-                '\'' => {
-                    closed = true;
-                    break;
+    // `<ordinal> '...'` keeps its ordinal prefix; a bare `'...'` payload is the
+    // post-#17244 shape.  Anything else is already a plain path.
+    let payload = match decoded.split_once(" '") {
+        Some((prefix, payload)) if prefix.trim().parse::<u64>().is_ok() => payload,
+        _ => match decoded.strip_prefix('\'') {
+            Some(payload) => payload,
+            None => return Ok(decoded),
+        },
+    };
+
+    let mut path = String::with_capacity(payload.len());
+    let mut characters = payload.chars();
+    let mut closed = false;
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' => match characters.next() {
+                Some('\\') => path.push('\\'),
+                Some('\'') => path.push('\''),
+                Some(other) => {
+                    return Err(format!(
+                        "unsupported perl5db ordinal escape \\{other} in {decoded:?}"
+                    ));
                 }
-                other => path.push(other),
+                None => {
+                    return Err(format!("trailing perl5db ordinal escape in {decoded:?}"));
+                }
+            },
+            '\'' => {
+                closed = true;
+                break;
             }
+            other => path.push(other),
         }
-        if !closed || characters.any(|character| !character.is_whitespace()) {
-            return Err(format!("unclosed perl5db ordinal path {decoded:?}"));
-        }
-        if path.is_empty() {
-            return Err(format!("empty perl5db ordinal path {decoded:?}"));
-        }
-        return Ok(path);
     }
-    Ok(decoded)
+    if !closed || characters.any(|character| !character.is_whitespace()) {
+        return Err(format!("unclosed perl5db ordinal path {decoded:?}"));
+    }
+    if path.is_empty() {
+        return Err(format!("empty perl5db ordinal path {decoded:?}"));
+    }
+    Ok(path)
 }
 
 #[cfg(test)]

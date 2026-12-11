@@ -159,9 +159,19 @@ fn doctor_reports_workspace_setup() -> Result<(), Box<dyn std::error::Error>> {
     let underline = lines.get(1).copied().ok_or("doctor output has no underline")?;
     assert!(!underline.is_empty() && underline.chars().all(|c| c == '='));
     assert_eq!(underline.chars().count(), expected_header.chars().count());
+    // Doctor prints pasteable paths: on Windows `canonicalize()` returns the
+    // extended `\\?\` spelling, which the report drops whenever the plain form
+    // is lossless (#16662).
+    let plain = |path: &std::path::Path| {
+        let text = path.display().to_string();
+        match text.strip_prefix(r"\\?\") {
+            Some(plain) => plain.to_string(),
+            None => text,
+        }
+    };
     assert_eq!(
         line_with_prefix("Workspace: "),
-        Some(format!("Workspace: {}", workspace.display()).as_str())
+        Some(format!("Workspace: {}", plain(&workspace)).as_str())
     );
     assert_eq!(line_with_prefix("Project config: "), Some("Project config: loaded .perl-lsp.toml"));
     assert!(line_with_prefix("Perl: ").is_some());
@@ -176,7 +186,7 @@ fn doctor_reports_workspace_setup() -> Result<(), Box<dyn std::error::Error>> {
         .copied()
         .find(|line| {
             line.starts_with("  - ")
-                && line.contains(&lib.display().to_string())
+                && line.contains(&plain(&lib))
                 && line.contains(".perl-lsp.toml include_paths")
         })
         .ok_or("doctor output missing configured includePaths entry for lib")?;
@@ -223,7 +233,7 @@ fn doctor_reports_workspace_setup() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|line| {
                 line.starts_with("  - ")
                     && line.contains(".perl-lsp.toml include_paths")
-                    && line.contains(&lib.display().to_string())
+                    && line.contains(&plain(&lib))
             })
             .count(),
         2

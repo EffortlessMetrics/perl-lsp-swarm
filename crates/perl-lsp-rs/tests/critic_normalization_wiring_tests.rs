@@ -396,6 +396,10 @@ fn transport_coincidence_dedup_stays_retired_for_upstream_merged_aliases() -> Re
     // moved upstream into the normalized seam. The transport-level #5088 XOR
     // dedup must keep exempting exactly those pairs; restoring the collapse
     // here would silently mask a merge regression as "no duplicates".
+    //
+    // The predicate and its exemption table now live in the shared overlap
+    // policy (`features/diagnostics/overlap.rs`, #17241) that both the push and
+    // the pull transport call, so the gate follows the policy there.
     let source = production_source("runtime/diagnostics.rs")?;
     let dedup_start = source
         .find("fn dedup_overlapping_diagnostics")
@@ -404,14 +408,19 @@ fn transport_coincidence_dedup_stays_retired_for_upstream_merged_aliases() -> Re
     let dedup_body = source.get(dedup_start..dedup_end).ok_or_else(|| {
         "transport dedup body must remain readable after the definition site".to_string()
     })?;
-    if !dedup_body.contains("is_upstream_merged_alias_pair(") {
+    if !dedup_body.contains("codes_collapse_pair(") {
         return Err(
-            "the dedup predicate must exempt the upstream-merged alias pairs (#11918)".to_string()
+            "the transport dedup must route through the shared collapse policy that exempts the upstream-merged alias pairs (#11918)".to_string()
         );
     }
-    if !source.contains("fn is_upstream_merged_alias_pair") {
+
+    let overlap = production_source("features/diagnostics/overlap.rs")?;
+    if !overlap.contains("fn is_upstream_merged_alias_pair") {
+        return Err("the exemption table must stay in the shared overlap policy (#11918)".to_string());
+    }
+    if !overlap.contains("!is_upstream_merged_alias_pair(") {
         return Err(
-            "the exemption table must stay next to the transport dedup (#11918)".to_string()
+            "the shared collapse predicate must keep exempting the upstream-merged alias pairs (#11918)".to_string()
         );
     }
     for retired in [
@@ -425,7 +434,7 @@ fn transport_coincidence_dedup_stays_retired_for_upstream_merged_aliases() -> Re
         "\"native.security.qx_readpipe\"",
         "\"native.security.system_exec\"",
     ] {
-        if !source.contains(retired) {
+        if !overlap.contains(retired) {
             return Err(format!("the exemption must keep covering {retired} (#11918)"));
         }
     }

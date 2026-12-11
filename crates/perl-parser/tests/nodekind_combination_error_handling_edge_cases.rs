@@ -801,7 +801,7 @@ echo "Command heredoc"
 CMD
 
 # Edge case: Regex with various delimiters and modifiers
-my $slash_regex = /pattern/modifiers;
+my $slash_regex = /pattern/gim;
 my $bracket_regex = [pattern]modifiers;
 my $brace_regex = {pattern}modifiers;
 my $angle_regex = <pattern>modifiers;

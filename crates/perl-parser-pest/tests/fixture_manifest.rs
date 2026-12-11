@@ -146,24 +146,28 @@ disposition = "provisional-observation"
     };
     assert!(matches!(escape, FixtureError::PathEscape(path) if path.contains("..")));
 
-    package.write_manifest(&wrap_manifest(
+    // `/tmp/outside.pl` is only absolute on Unix; build a platform-absolute source
+    // from the temp dir instead, and keep it TOML-safe with forward slashes.
+    let absolute_source = std::env::temp_dir().join("outside.pl").display().to_string();
+    let absolute_source = absolute_source.replace('\\', "/");
+    package.write_manifest(&wrap_manifest(&format!(
         r#"
 [[fixtures]]
 id = "absolute"
 family = "path"
-source = "/tmp/outside.pl"
+source = "{absolute_source}"
 classification = "valid"
 execution_modes = ["embedded"]
 observation_owner = "8419"
 disposition = "provisional-observation"
 "#,
-    ))?;
+    )))?;
     let absolute = match load_manifest(package.root()) {
         Err(error) => error,
         Ok(_) => return Err("absolute path must fail".into()),
     };
     assert!(
-        matches!(absolute, FixtureError::AbsolutePath(ref path) if path.contains("/tmp/outside.pl")),
+        matches!(absolute, FixtureError::AbsolutePath(ref path) if path.ends_with("outside.pl")),
         "absolute path must fail as AbsolutePath, got {absolute}"
     );
     Ok(())

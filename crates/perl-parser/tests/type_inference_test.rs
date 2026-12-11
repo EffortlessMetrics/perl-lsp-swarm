@@ -75,15 +75,14 @@ fn test_control_flow_union() -> TestResult {
             $x = "string";
         }
     "#;
-    // The type inference engine currently doesn't track control-flow-aware type narrowing.
-    // Since $x is declared without an initializer, it starts as Undef.
-    // The assignments in if/else branches don't update the declaration's type in the
-    // current implementation (would need data flow analysis for proper union types).
+    // The engine records assignment facts, so the declaration's type follows the
+    // assignments it walks: the `else` branch assigns a string last, and that
+    // fact overwrites the initializer-less declaration. Control-flow-aware
+    // narrowing (and a union across branches) is still not implemented.
     let engine = infer(code)?;
     let x_type = engine.get_type_at("x");
     assert!(x_type.is_some(), "Variable $x should have an inferred type");
-    // Currently returns Undef since the declaration `my $x;` has no initializer
-    // and control-flow assignments don't propagate back to the declaration point
-    assert_eq!(x_type, Some(PerlType::Scalar(ScalarType::Undef)));
+    // Last assignment seen in traversal order wins: `$x = "string"`.
+    assert_eq!(x_type, Some(PerlType::Scalar(ScalarType::String)));
     Ok(())
 }

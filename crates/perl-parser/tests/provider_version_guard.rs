@@ -5,11 +5,10 @@ mod provider_version_guard {
 
     use perl_tdd_support::{must, must_some};
 
-    // Only meaningful in debug builds, where debug_assert! panics.
+    // The staleness guard warns and declines in both debug and release builds.
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "used after AST refresh")]
-    fn provider_panics_if_used_with_stale_version() {
+    fn provider_declines_when_used_with_stale_version() {
         let code = "use constant FOO => 1; sub m { my $x = FOO }";
         let mut p = Parser::new(code);
         let ast = Arc::new(must(p.parse()));

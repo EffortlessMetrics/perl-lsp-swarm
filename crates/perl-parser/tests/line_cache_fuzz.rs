@@ -26,7 +26,8 @@ mod fuzz {
     }
 
     /// Slow reference implementation for testing.
-    /// Matches cache behavior where `\r` contributes one UTF-16 column in CRLF.
+    /// Matches the LF-delimited cache contract: only LF starts a line, CRLF is one
+    /// separator whose CR is not line content, and a bare CR is ordinary content.
     fn slow_offset_to_position(content: &str, offset: usize) -> (u32, u32) {
         let mut line = 0u32;
         let mut col_utf16 = 0u32;
@@ -41,13 +42,12 @@ mod fuzz {
             if ch == '\n' {
                 line += 1;
                 col_utf16 = 0;
-            } else if ch == '\r' {
-                if byte_offset + 1 < bytes.len() && bytes[byte_offset + 1] == b'\n' {
-                    col_utf16 += 1;
-                } else {
-                    line += 1;
-                    col_utf16 = 0;
-                }
+            } else if ch == '\r'
+                && byte_offset + 1 < bytes.len()
+                && bytes[byte_offset + 1] == b'\n'
+            {
+                // CRLF is one separator: its CR is not line content, so an offset
+                // that lands on the CR clamps to the end of the line content.
             } else {
                 col_utf16 += ch.len_utf16() as u32;
             }

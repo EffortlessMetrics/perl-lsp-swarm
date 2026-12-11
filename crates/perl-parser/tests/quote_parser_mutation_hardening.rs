@@ -218,9 +218,11 @@ fn test_get_closing_delimiter_comprehensive() {
         // Note: get_closing_delimiter is private, so we test it indirectly through the public functions
         // by verifying they handle all delimiter types correctly
 
-        let expected_s = expected.to_string();
-        let third_delim = if open == expected { "" } else { expected_s.as_str() };
-        let test_input = format!("s{}test{}replacement{}", open, expected, third_delim);
+        // A paired pattern delimiter needs its own replacement section
+        // (`s{test}{replacement}`): a bare trailing body is not a replacement
+        // body, so the replacement delimiter must reopen the pair (#6251/#6495).
+        let third_delim = if open == expected { String::new() } else { open.to_string() };
+        let test_input = format!("s{}test{}{}replacement{}", open, expected, third_delim, expected);
         let (pattern, replacement, _) = extract_substitution_parts(&test_input);
 
         if open == expected {
@@ -599,6 +601,9 @@ fn test_kill_mutation_comprehensive_logic_coverage() {
     // Case: Malformed paired delimiter (tests fallback logic)
     let (pattern, _replacement, modifiers) = extract_substitution_parts("s{test}extra");
     assert_eq!(pattern, "test", "Pattern from malformed paired delimiter");
-    // The replacement behavior may vary, but it should not crash
-    assert_eq!(modifiers, "", "Modifiers from malformed input");
+    // The replacement behavior may vary, but it should not crash.
+    // `extract_substitution_modifiers` keeps only the letters it recognises as
+    // real substitution modifiers, so the trailing `extra` survives as `exra`
+    // (`t` is not a modifier); the strict sibling rejects this input outright.
+    assert_eq!(modifiers, "exra", "Modifiers from malformed input");
 }
