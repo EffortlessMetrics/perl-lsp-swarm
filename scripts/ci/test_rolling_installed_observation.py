@@ -125,6 +125,7 @@ class ObservationTest(unittest.TestCase):
         vscode_version: str = "1.125.0",
         smoke_outcome: str | None = None,
         write_verified_child: bool = True,
+        child_runtime: str | None = "1.125.0",
         verified_child_status: str = "not_proven",
         candidate_id: str | None = DEFAULT_CANDIDATE_ID,
         artifact_set_id: str | None = DEFAULT_ARTIFACT_SET_ID,
@@ -144,7 +145,7 @@ class ObservationTest(unittest.TestCase):
                 source_receipt = {
                     "schema_version": 1,
                     "repository_sha": SHA,
-                    "vscode_version": "1.125.0",
+                    **({"vscode_version": child_runtime} if child_runtime is not None else {}),
                     "server_identity": {
                         "path": "C:/extension/bin/win32-x64/perllsp.exe",
                         "source": "packaged_vsix_bundle",
@@ -269,6 +270,26 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(row["zero_budget_counts"]["wrong_binary_or_artifact"], 1)
         self.assertTrue(any("server hash" in finding for finding in row["findings"]))
 
+    def test_journey_pass_requires_matching_server_digest(self) -> None:
+        for platform in ("linux", "windows"):
+            with self.subTest(platform=platform):
+                self.package(platform)
+                receipt = (
+                    self.windows_receipt({"status": "pass"}, candidate_bound=True)
+                    if platform == "windows" else
+                    smoke_receipt(self.server, vscode_version="stable")
+                )
+                def journey() -> str:
+                    row = self.build_row(
+                        receipt=receipt, platform=platform, row_id=f"{platform}-current",
+                        vscode_version="stable",
+                    )
+                    return row["cells"]["packaged_provider_edit_journey"]
+
+                self.assertEqual(journey(), "pass")
+                receipt["server"]["sha256"] = "d" * 64
+                self.assertEqual(journey(), "not_proven")
+
     def test_missing_receipt_is_explicit_instrument_failure(self) -> None:
         row = self.build_row(receipt=None)
         self.assertEqual(row["cells"]["artifact_identity"], "instrument_defect")
@@ -385,6 +406,26 @@ class ObservationTest(unittest.TestCase):
         )
         self.assertFalse(any("policy-restricted" in finding for finding in row["findings"]))
 
+    def test_windows_stable_requires_agreement_on_observed_runtime(self) -> None:
+        self.package("windows")
+        for observed, child, expected in (
+            ("1.125.0", "1.125.0", "pass"),
+            ("1.126.0", "1.125.0", "not_proven"),
+            (None, "1.125.0", "not_proven"),
+            ("1.125.0", None, "not_proven"),
+            (None, None, "not_proven"),
+            ("stable", "stable", "not_proven"),
+        ):
+            with self.subTest(observed=observed, child=child):
+                receipt = self.windows_receipt({"status": "pass"}, candidate_bound=True)
+                receipt["observed_vscode_version"] = observed
+                row = self.build_row(
+                    receipt=receipt, row_id="windows-current", platform="windows",
+                    vscode_version="stable", child_runtime=child,
+                )
+                self.assertEqual(row["cells"]["packaged_provider_edit_journey"], expected)
+                self.assertEqual(row["cells"]["host_version_exactness"], "not_proven")
+
     def test_windows_unbound_behavioral_pass_cannot_be_observed(self) -> None:
         self.package("windows")
         row = self.build_row(
@@ -446,6 +487,7 @@ class ObservationTest(unittest.TestCase):
             source_path.parent,
             source_sha=SHA,
             expected_platform="win32",
+            observed_runtime="1.125.0",
             expected_vsix_hash=VSIX_SHA,
             expected_server_hash=MODULE.sha256(self.server),
             expected_candidate_id=f"rolling-{SHA}-test",
@@ -480,6 +522,7 @@ class ObservationTest(unittest.TestCase):
                 receipts,
                 source_sha=SHA,
                 expected_platform="win32",
+                observed_runtime="1.125.0",
                 expected_vsix_hash=VSIX_SHA,
                 expected_server_hash=MODULE.sha256(self.server),
                 expected_candidate_id=f"rolling-{SHA}-test",
