@@ -38,7 +38,9 @@ import json,os,subprocess,sys
 label,*argv=sys.argv[1:];case=Path(os.environ['HOOK_PROOF_CASE'])
 selectors={k:v for k,v in os.environ.items() if k in ['GIT_DIR','GIT_COMMON_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY']}
 with (case/'calls.jsonl').open('a') as f:f.write(json.dumps(dict(label=label,argv=argv,selectors=selectors))+'\\n')
-if label=='cargo' and argv[:2]==['xtask','resolve-package-name']:print('fixture');raise SystemExit(0)
+if label=='cargo' and 'resolve-package-name' in argv:
+    if os.environ.get('HOOK_PROOF_RESOLVE_EXIT'):raise SystemExit(int(os.environ['HOOK_PROOF_RESOLVE_EXIT']))
+    print('resolved-fixture-package');raise SystemExit(0)
 if label=='cargo' and argv and argv[0] in ['fmt','clippy']:raise SystemExit(0)
 if os.environ.get('HOOK_PROOF_EXIT') and label=='just':raise SystemExit(int(os.environ['HOOK_PROOF_EXIT']))
 binary=os.environ.get('PERL_LSP_HOOK_LIBRARY_TEST_EXE')
@@ -72,7 +74,7 @@ assert not selectors,'validation inherited outer Git selectors'
         return {str(p): (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_dev, p.stat().st_ino, p.stat().st_mtime_ns) for p in files}
     report = {'hook_sha256': hashlib.sha256(args.hook.read_bytes()).hexdigest(), 'preserved_binary_sha256': binary_sha,
               'preserved_test_count': len(names), 'preserved_bin_count': 3 if bin_instrument else 0, 'qualification': 'complete generated shell dispatch with fixture gate recorders; no workspace portfolio', 'cases': []}
-    modes = ['full', 'single', 'status', 'full-removal', 'single-removal', 'status-removal', 'binding-refusal', 'gate-failure', 'docs', 'legacy-common-api']
+    modes = ['full', 'single', 'status', 'full-removal', 'single-removal', 'status-removal', 'binding-refusal', 'gate-failure', 'docs', 'legacy-common-api', 'single-resolve-failure']
     for number, mode in enumerate(modes):
         case = run / mode; case.mkdir(); outer = case / 'outer'; outer.mkdir(); writer = case / 'writer'; remote = case / 'remote.git'
         command(outer, 'init', '--initial-branch=main')
@@ -87,7 +89,7 @@ assert not selectors,'validation inherited outer Git selectors'
         for path in paths:
             file = writer / path; file.parent.mkdir(parents=True, exist_ok=True); file.write_text('probe\n')
         command(writer, 'add', *paths); command(writer, 'commit', '-m', 'candidate')
-        policy = writer / '.ci/gate-policy.yaml'; policy.parent.mkdir(); policy.write_text('gates:\n  - name: clippy_tests_kernel\n    command:\n      -p fixture\n')
+        policy = writer / '.ci/gate-policy.yaml'; policy.parent.mkdir(); policy.write_text('gates:\n  - name: clippy_tests_kernel\n    command:\n      -p resolved-fixture-package\n')
         status = writer / 'scripts/update-current-status.py'; status.parent.mkdir()
         status.write_text('import runpy,sys\nsys.argv=[' + repr(str(recorder)) + ',"status"]\nrunpy.run_path(' + repr(str(recorder)) + ',run_name="__main__")\n')
         tools = case / 'bin'; tools.mkdir()
@@ -117,15 +119,24 @@ assert not selectors,'validation inherited outer Git selectors'
         if mode == 'legacy-common-api':
             for key in ['PERL_LSP_HOOK_LIBRARY_TEST_EXE', 'PERL_LSP_HOOK_LIBRARY_TEST_NAMES', 'PERL_LSP_HOOK_BIN_TEST_EXE']: local.pop(key, None)
         if mode == 'gate-failure': local['HOOK_PROOF_EXIT'] = '23'
+        if mode == 'single-resolve-failure': local['HOOK_PROOF_RESOLVE_EXIT'] = '75'
         r = subprocess.run([git, '-C', str(writer), 'push', str(remote), 'HEAD:refs/heads/proof'], env=local, capture_output=True)
         (case / 'push.stdout').write_bytes(r.stdout); (case / 'push.stderr').write_bytes(r.stderr)
         calls = [json.loads(x) for x in (case / 'calls.jsonl').read_text().splitlines()] if (case / 'calls.jsonl').exists() else []
-        validation = [x for x in calls if x['label'] != 'cargo' or x['argv'][:2] != ['xtask', 'resolve-package-name']]
+        resolver = [x for x in calls if x['label'] == 'cargo' and 'resolve-package-name' in x['argv']]
+        validation = [x for x in calls if x not in resolver]
         preserved = before == snapshot(common, [hook, writer / '.git', writer / 'sentinel.txt', outer / 'sentinel.txt'])
         if mode in ['full-removal', 'single-removal']:
             assert r.returncode != 0 and any(x['selectors'] for x in validation), (mode, r.stderr)
         elif mode == 'status-removal':
             assert any(x['label'] == 'status' and x['selectors'] for x in calls), 'status removal escaped control'
+        elif mode == 'single-resolve-failure':
+            # #17484: a failed lookup must refuse before any package gate; the directory
+            # basename is never a substitute package name.
+            assert r.returncode != 0 and preserved, (mode, r.stderr, r.stdout)
+            assert not validation, ('package gate ran after failed lookup', validation)
+            assert b'crates/fixture' in r.stdout + r.stderr, 'refusal must name the directory'
+            assert len(resolver) == 1
         elif mode == 'binding-refusal':
             assert r.returncode != 0 and not validation and b'worktree binding changed' in r.stderr + r.stdout
             assert preserved
@@ -136,7 +147,10 @@ assert not selectors,'validation inherited outer Git selectors'
             assert all(not x['selectors'] for x in validation), (mode, calls)
             if mode == 'docs': assert not calls
             elif mode == 'single':
+                assert len(resolver) == 1 and resolver[0]['argv'][-1] == 'crates/fixture'
+                assert resolver[0]['argv'][:7] == ['run', '-q', '-p', 'perl-ci-hygiene', '--bin', 'resolve-package-name', '--locked'], resolver
                 assert [x['argv'][0] for x in validation] == ['fmt', 'clippy', 'test']
+                assert all(x['argv'][x['argv'].index('-p') + 1] == 'resolved-fixture-package' for x in validation), validation
                 assert '--all-targets' in validation[1]['argv']
             elif mode == 'status': assert [x['label'] for x in validation] == ['status', 'just']
             else: assert [x['label'] for x in validation] == ['just']
