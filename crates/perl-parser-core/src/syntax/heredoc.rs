@@ -111,10 +111,8 @@ pub fn collect_at_declaration_offsets(
 ) -> CollectionResult {
     // The never-interrupting probe's error type is uninhabited, so the
     // compiler proves this path total rather than a runtime `unreachable!`.
-    match collect_at_declaration_offsets_with_probe(src, pending, never_interrupt) {
-        Ok(result) => result,
-        Err(never) => match never {},
-    }
+    let Ok(result) = collect_at_declaration_offsets_with_probe(src, pending, never_interrupt);
+    result
 }
 
 /// Probe for callers with no cancellation source. Its error type is
@@ -160,10 +158,8 @@ where
 /// CRLF is normalized **only** for terminator comparison; content spans exclude
 /// CR and LF bytes by construction.
 fn collect_one(src: &[u8], off: usize, hd: &PendingHeredoc) -> (HeredocContent, usize, bool) {
-    match collect_one_probed(src, off, hd, &mut never_interrupt) {
-        Ok(collected) => collected,
-        Err(never) => match never {},
-    }
+    let Ok(collected) = collect_one_probed(src, off, hd, &mut never_interrupt);
+    collected
 }
 
 fn collect_one_probed<F, E>(
