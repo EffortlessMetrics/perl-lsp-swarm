@@ -476,6 +476,79 @@ pub(crate) fn first_cfg_test_boundary(lines: &[String]) -> usize {
     usize::MAX
 }
 
+/// The Cargo features each crate's governed registry classifies `test_only`.
+///
+/// `policy/cargo-feature-roles.toml` (#8409) assigns every workspace feature one
+/// role, and its validator fails when a `test_only` feature becomes reachable
+/// from its crate's `default` feature. That registry — not the feature's name —
+/// is what lets the within-file reader treat
+/// `#[cfg(any(test, feature = "expose_lsp_test_api"))]` as test scope. A feature
+/// absent from the registry, or a file whose crate cannot be named, gets the
+/// empty set and so the plain `cfg` rule: unknown stays production.
+#[derive(Debug, Default)]
+pub(crate) struct TestOnlyFeatures {
+    by_crate: BTreeMap<String, BTreeSet<String>>,
+    /// Package name per directory holding a `Cargo.toml`, filled on demand.
+    crate_of_dir: std::cell::RefCell<BTreeMap<PathBuf, Option<String>>>,
+}
+
+impl TestOnlyFeatures {
+    /// The registry's path, relative to the repository root.
+    pub(crate) const REGISTRY: &'static str = "policy/cargo-feature-roles.toml";
+
+    /// Read the registry under `repo_root`. A repository without one has no
+    /// test-only features; a registry that does not parse is an error, so a
+    /// broken policy file cannot silently narrow production scope or widen it.
+    pub(crate) fn load(repo_root: &Path) -> Result<Self> {
+        let path = repo_root.join(Self::REGISTRY);
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let value: toml::Value = toml::from_str(&text)?;
+        let mut by_crate: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for row in value.get("feature").and_then(toml::Value::as_array).into_iter().flatten() {
+            let field = |key: &str| row.get(key).and_then(toml::Value::as_str);
+            if let (Some(krate), Some(name), Some("test_only")) =
+                (field("crate"), field("name"), field("role"))
+            {
+                by_crate.entry(krate.to_string()).or_default().insert(name.to_string());
+            }
+        }
+        Ok(Self { by_crate, crate_of_dir: Default::default() })
+    }
+
+    /// The test-only features of the crate that owns `path`: the package named
+    /// by the nearest `Cargo.toml` above it.
+    pub(crate) fn for_file(&self, path: &Path) -> BTreeSet<String> {
+        let mut dir = path.parent();
+        while let Some(current) = dir {
+            if current.join("Cargo.toml").is_file() {
+                return self
+                    .package_name(current)
+                    .and_then(|name| self.by_crate.get(&name).cloned())
+                    .unwrap_or_default();
+            }
+            dir = current.parent();
+        }
+        BTreeSet::new()
+    }
+
+    fn package_name(&self, dir: &Path) -> Option<String> {
+        if let Some(known) = self.crate_of_dir.borrow().get(dir) {
+            return known.clone();
+        }
+        let name = std::fs::read_to_string(dir.join("Cargo.toml"))
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+            .and_then(|manifest| {
+                manifest.get("package")?.get("name")?.as_str().map(str::to_string)
+            });
+        self.crate_of_dir.borrow_mut().insert(dir.to_path_buf(), name.clone());
+        name
+    }
+}
+
 /// One inline test-gated module's extent, as the 1-based lines it covers.
 ///
 /// `start_line` is where the gate opens test scope — the same answer
@@ -521,6 +594,15 @@ pub(crate) fn line_is_test_scope(spans: &[CfgTestSpan], line: usize) -> bool {
 
 /// Every inline test-gated module in `lines`, in source order.
 ///
+/// Equivalent to [`cfg_test_spans_with`] with no test-only features, which is
+/// the plain `cfg` rule: only `test`, and conjunctions requiring it, gate.
+#[cfg(test)]
+pub(crate) fn cfg_test_spans(lines: &[String]) -> Vec<CfgTestSpan> {
+    cfg_test_spans_with(lines, &BTreeSet::new())
+}
+
+/// Every inline test-gated item in `lines`, in source order.
+///
 /// A file can hold more than one — a second `#[cfg(test)] mod` after production
 /// code between the two — so the answer is a list, not a single extent. Answering
 /// with only the first would fix the false negative and open a false positive in
@@ -529,9 +611,29 @@ pub(crate) fn line_is_test_scope(spans: &[CfgTestSpan], line: usize) -> bool {
 ///
 /// The walk is the same one [`first_cfg_test_boundary`] makes through
 /// [`guarded_item`], so the two agree about which item a gate opens. It resumes
-/// after each module's closing line rather than after the module head, which is
+/// after each span's closing line rather than after the item head, which is
 /// what lets it find a later gate at all.
-pub(crate) fn cfg_test_spans(lines: &[String]) -> Vec<CfgTestSpan> {
+///
+/// **Any gated item opens a span, not only a `mod`** (#17110). The boundary
+/// reader has to restrict itself to modules because a start line is all it can
+/// return, and a gated `use` near the top would cut the file in half (#16389).
+/// An extent has no such hazard — a gated `use` is one line and production
+/// resumes on the next — so restricting the extent reader to modules only threw
+/// away information. It cost seven false production offenders on main
+/// `725f865`: four `lock().unwrap()` calls in a `#[cfg(test)] impl RecordingSink`,
+/// one `unreachable!` in a `#[cfg(test)] impl LspServer`, and two
+/// `#[cfg(test)] terminal_checkpoint: ….expect(…)` struct-literal fields. A
+/// non-module item's extent comes from [`gated_item_end_line`], which answers
+/// `None` whenever it cannot place the end cleanly; the item is then read as
+/// production, the direction that reports too much rather than too little.
+///
+/// `test_only_features` names the file's own crate's Cargo features whose
+/// governed role is `test_only` (see [`TestOnlyFeatures`]); with it,
+/// `#[cfg(any(test, feature = "expose_lsp_test_api"))]` gates as well.
+pub(crate) fn cfg_test_spans_with(
+    lines: &[String],
+    test_only_features: &BTreeSet<String>,
+) -> Vec<CfgTestSpan> {
     // The walk reads the projection, not the text. A test module in this
     // repository routinely carries a fixture whose *content* is Rust source, and
     // `code_only` is what keeps a `#[cfg(test)]` or a `}` inside a string from
@@ -546,25 +648,184 @@ pub(crate) fn cfg_test_spans(lines: &[String]) -> Vec<CfgTestSpan> {
             continue;
         }
         let item = guarded_item(&code, index);
-        let start_line = item
-            .attributes
-            .iter()
-            .find(|(_, attr)| attribute_is_plain_cfg_test(attr))
-            .or_else(|| item.attributes.iter().find(|(_, attr)| attribute_is_a_test_gate(attr)))
-            .map(|(line, _)| line + 1);
-        if let Some(start_line) = start_line
-            && module_head_name(item.text).is_some()
-        {
-            let end_line = gated_module_end_line(&code, item.line);
-            spans.push(CfgTestSpan { start_line, end_line });
-            // `end_line` is 1-based and the next line to examine is the one
-            // after it, which is this 0-based cursor.
-            index = end_line;
-            continue;
+        let start_line = gate_start_line(lines, index, &item, test_only_features);
+        if let Some(start_line) = start_line {
+            let end_line = if module_head_name(item.text).is_some() {
+                Some(gated_module_end_line(&code, item.line))
+            } else {
+                gated_item_end_line(&code, item.line, item.text)
+            };
+            if let Some(end_line) = end_line {
+                spans.push(CfgTestSpan { start_line, end_line });
+                // `end_line` is 1-based and the next line to examine is the one
+                // after it, which is this 0-based cursor.
+                index = end_line;
+                continue;
+            }
         }
         index = item.line + 1;
     }
     spans
+}
+
+/// The 1-based line of the attribute that test-gates `item`, or `None` when
+/// none of its attributes does.
+///
+/// The structure comes from the projection, but a feature name is a string
+/// literal, and [`code_only`] blanks string literals. So feature predicates are
+/// read from the raw text of the same attributes. When the raw reader does not
+/// see the same attributes on the same lines — a block comment or a `]` inside
+/// a string between them — the raw text is not trusted and only the plain rule
+/// applies.
+fn gate_start_line(
+    lines: &[String],
+    index: usize,
+    item: &GuardedItem<'_>,
+    test_only_features: &BTreeSet<String>,
+) -> Option<usize> {
+    let plain = item
+        .attributes
+        .iter()
+        .find(|(_, attr)| attribute_is_plain_cfg_test(attr))
+        .or_else(|| item.attributes.iter().find(|(_, attr)| attribute_is_a_test_gate(attr)))
+        .map(|(line, _)| line + 1);
+    if plain.is_some() || test_only_features.is_empty() || item.attributes.is_empty() {
+        return plain;
+    }
+    let raw = guarded_item(lines, index);
+    let same_attributes = raw.attributes.len() == item.attributes.len()
+        && raw.attributes.iter().zip(&item.attributes).all(|((raw, _), (code, _))| raw == code);
+    if !same_attributes {
+        return None;
+    }
+    raw.attributes
+        .iter()
+        .find(|(_, attr)| attribute_is_a_test_gate_with(attr, test_only_features))
+        .map(|(line, _)| line + 1)
+}
+
+/// The 1-based line on which the test-gated non-module item headed at
+/// `head_line` ends, or `None` when the end cannot be placed cleanly.
+///
+/// `head` is the item's own text on `head_line` (attributes already consumed);
+/// every later line is read whole. Delimiters `{}`, `()` and `[]` are counted
+/// together on the projection, and the item ends on the first line that closes
+/// at depth zero with a terminator:
+///
+/// - `;` — `use a::b;`, `let x = …;`, a statement;
+/// - a `}` returning to depth zero — `impl X { … }`, `fn f() { … }`, an `if`
+///   statement — unless the same line opens again (`} else {`);
+/// - `,` — but only when the head is not a declaration. That is what ends a
+///   gated struct-literal field (`#[cfg(test)] field: expr,`), an enum
+///   variant, a match arm or an array element, while a `where T: A,` clause
+///   cannot end the `fn` or `impl` it belongs to.
+///
+/// A closer that would take the depth below zero at the start of a later line
+/// belongs to the enclosing construct: the last field of a struct literal
+/// without a trailing comma ends on the line before it.
+///
+/// `None` — the caller then reads the item as production — when:
+///
+/// - code follows the terminator on its line — even a second statement after
+///   the first `;` — which would put production text inside the span;
+/// - the depth goes negative anywhere else;
+/// - the file ends first.
+///
+/// Every span this returns therefore nets to zero braces, which the
+/// print-in-lib scope bookkeeping relies on when it skips a span whole.
+fn gated_item_end_line(code: &[String], head_line: usize, head: &str) -> Option<usize> {
+    let declaration = head_is_declaration(head);
+    let mut depth = 0i64;
+    for (offset, line) in code.iter().enumerate().skip(head_line) {
+        let text = if offset == head_line { head } else { line.as_str() };
+        let mut terminator: Option<usize> = None;
+        for (position, character) in text.char_indices() {
+            match character {
+                '{' | '(' | '[' => {
+                    if depth == 0 {
+                        // Reopened after a close (`} else {`): not ended yet.
+                        terminator = None;
+                    }
+                    depth += 1;
+                }
+                '}' | ')' | ']' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        let starts_the_line = text.get(..position)?.trim().is_empty();
+                        return (offset > head_line && starts_the_line && terminator.is_none())
+                            .then_some(offset);
+                    }
+                    if depth == 0 && character == '}' {
+                        terminator = Some(position);
+                    }
+                }
+                // The first `;` or `,` at depth zero ends the item outright, so
+                // whatever shares its line after it is not the item's.
+                ';' | ',' if depth == 0 && (character == ';' || !declaration) => {
+                    let rest = text.get(position + 1..)?;
+                    return rest.trim().is_empty().then_some(offset + 1);
+                }
+                _ => {}
+            }
+        }
+        if depth == 0
+            && let Some(position) = terminator
+        {
+            let rest = text.get(position + 1..)?;
+            return rest.trim().is_empty().then_some(offset + 1);
+        }
+    }
+    None
+}
+
+/// Whether an item head is a declaration (`fn`, `impl`, `struct`, `let`, …)
+/// rather than a field, variant, match arm or expression.
+///
+/// Only declarations may carry a `where` clause, whose commas sit at depth zero
+/// and must not end the item. The contextual keywords `default` and `union` are
+/// left out on purpose: both are legal field names, and reading
+/// `#[cfg(test)] default: x,` as a declaration would carry its span past the
+/// comma into the production fields after it.
+fn head_is_declaration(head: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "fn",
+        "impl",
+        "struct",
+        "enum",
+        "trait",
+        "mod",
+        "use",
+        "const",
+        "static",
+        "type",
+        "let",
+        "unsafe",
+        "async",
+        "extern",
+        "macro_rules!",
+    ];
+    let mut rest = head.trim_start();
+    // `pub` only as a whole word: a field named `publet` is not visibility.
+    if let Some(tail) = rest.strip_prefix("pub").filter(|tail| {
+        tail.starts_with(|character: char| character.is_whitespace() || character == '(')
+    }) {
+        let tail = tail.trim_start();
+        rest = match (tail.starts_with('('), tail.find(')')) {
+            (true, Some(close)) => tail.get(close + 1..).unwrap_or(""),
+            _ => tail,
+        };
+    }
+    let rest = rest.trim_start();
+    let word: String = rest
+        .chars()
+        .take_while(|character| {
+            character.is_alphanumeric() || *character == '_' || *character == '!'
+        })
+        .collect();
+    // `fn(u8) -> u8` heading a tuple field is a fn-pointer type, not a `fn` item.
+    let fn_pointer =
+        word == "fn" && rest.get(word.len()..).is_some_and(|tail| tail.starts_with('('));
+    KEYWORDS.contains(&word.as_str()) && !fn_pointer
 }
 
 /// The 1-based line on which the test-gated module headed at `head_line` ends.
@@ -914,9 +1175,15 @@ fn string_literal_text(value: &str) -> Option<&str> {
 /// Whether `attr` is a `cfg` attribute whose predicate cannot hold outside a
 /// test build.
 fn attribute_is_a_test_gate(attr: &str) -> bool {
+    attribute_is_a_test_gate_with(attr, &BTreeSet::new())
+}
+
+/// [`attribute_is_a_test_gate`], also counting the named Cargo features as
+/// test-only. See [`predicate_is_test_only_with`].
+fn attribute_is_a_test_gate_with(attr: &str, test_only_features: &BTreeSet<String>) -> bool {
     attr.strip_prefix("#[cfg(")
         .and_then(|rest| rest.strip_suffix(")]"))
-        .is_some_and(predicate_is_test_only)
+        .is_some_and(|predicate| predicate_is_test_only_with(predicate, test_only_features))
 }
 
 /// Whether a `cfg` predicate can only hold when `test` is set.
@@ -925,23 +1192,62 @@ fn attribute_is_a_test_gate(attr: &str) -> bool {
 /// conjunct of an `all` must hold, so one that cannot hold outside a test build
 /// makes the whole predicate unsatisfiable outside one.
 ///
-/// `any(…)` never qualifies — it holds when a single arm does, and an arm like
-/// `feature = "workspace"` holds in a production build. `not(…)` never
-/// qualifies either, and `not(test)` is the opposite claim.
+/// `any(…)` qualifies only when every arm does — it holds when a single arm
+/// does, and an arm like `feature = "workspace"` holds in a production build.
+/// Under this plain rule no feature arm qualifies, so `any(test, feature = "…")`
+/// never does. `not(…)` never qualifies either, and `not(test)` is the opposite
+/// claim.
 ///
 /// `#[cfg(all(test, feature = "workspace"))]` at
 /// `crates/perl-lsp-rs/src/runtime/mod.rs:46` is the live instance. Reading it
 /// as production put a module no production build compiles back into scope,
 /// which is what #16251's own resolver got right and this one did not.
+#[cfg(test)]
 fn predicate_is_test_only(predicate: &str) -> bool {
+    predicate_is_test_only_with(predicate, &BTreeSet::new())
+}
+
+/// [`predicate_is_test_only`], with `feature = "<name>"` also qualifying when
+/// `<name>` is in `test_only_features`.
+///
+/// That set is the crate's features whose governed role is `test_only` in
+/// `policy/cargo-feature-roles.toml` — a role its validator keeps unreachable
+/// from the crate's `default` feature. With such a feature counted as test-only,
+/// `any(…)` qualifies too, but only when **every** arm does:
+/// `any(test, feature = "expose_lsp_test_api")` holds in no build the
+/// registry admits as production, while `any(test, feature = "workspace")`
+/// still holds in one. An empty set gives exactly the plain rule above, under
+/// which `any(test, feature = "…")` never qualifies.
+fn predicate_is_test_only_with(predicate: &str, test_only_features: &BTreeSet<String>) -> bool {
     let predicate = predicate.trim();
     if predicate == "test" {
         return true;
     }
-    let Some(inner) = predicate.strip_prefix("all(").and_then(|rest| rest.strip_suffix(')')) else {
-        return false;
-    };
-    conjuncts(inner).iter().any(|arm| predicate_is_test_only(arm))
+    if let Some(name) = feature_predicate_name(predicate) {
+        return test_only_features.contains(name);
+    }
+    if let Some(inner) = predicate.strip_prefix("all(").and_then(|rest| rest.strip_suffix(')')) {
+        return conjuncts(inner)
+            .iter()
+            .any(|arm| predicate_is_test_only_with(arm, test_only_features));
+    }
+    if let Some(inner) = predicate.strip_prefix("any(").and_then(|rest| rest.strip_suffix(')')) {
+        let arms = conjuncts(inner);
+        // `any()` is false in every build, and a trailing comma leaves an empty
+        // final arm that says nothing either way: neither may vote "test".
+        let arms: Vec<&str> =
+            arms.into_iter().map(str::trim).filter(|arm| !arm.is_empty()).collect();
+        return !arms.is_empty()
+            && arms.iter().all(|arm| predicate_is_test_only_with(arm, test_only_features));
+    }
+    false
+}
+
+/// The feature name in a `feature = "<name>"` predicate, or `None` for any
+/// other predicate.
+fn feature_predicate_name(predicate: &str) -> Option<&str> {
+    let value = predicate.strip_prefix("feature")?.trim_start().strip_prefix('=')?.trim_start();
+    string_literal_text(value)
 }
 
 /// `inner` split on the commas that separate one predicate from the next.
@@ -2159,18 +2465,345 @@ mod tests {
     }
 
     #[test]
-    fn a_test_gate_on_a_non_module_item_covers_nothing() -> Result<()> {
-        // The #16389 rule carries over: a `#[cfg(test)] use` near the top is not
-        // a module, so it neither opens a boundary nor a span. Widening the span
-        // reader to ignore the item kind would re-open that blind spot in the
-        // extent reader while the boundary reader still had it covered.
+    fn a_gated_use_covers_its_own_lines_and_production_resumes() -> Result<()> {
+        // The #16389 hazard was a gated `use` near the top cutting the file in
+        // half. An extent cannot do that: the `use` ends at its `;`, and the
+        // `println!` on line 3 stays production. This used to assert that a
+        // gated `use` covered nothing at all, which held the extent reader to
+        // the boundary reader's limitation (#17110).
         ensure!(
             test_scope_lines(
                 "#[cfg(test)]\nuse std::cell::Cell;\npub fn prod() { println!(\"x\"); }\n"
-            )
-            .is_empty(),
-            "a gated `use` is not a test-scope span",
+            ) == vec![1, 2],
+            "the gate and the `use` are test scope; `prod` is not, got {:?}",
+            test_scope_lines(
+                "#[cfg(test)]\nuse std::cell::Cell;\npub fn prod() { println!(\"x\"); }\n"
+            ),
         );
+        Ok(())
+    }
+
+    // ── test-gated non-module items (#17110) ────────────────────────────────
+
+    #[test]
+    fn a_gated_impl_block_is_test_scope_and_production_resumes_after_it() -> Result<()> {
+        // `runtime/outbound.rs`: four `lock().unwrap()` calls in a
+        // `#[cfg(test)] impl RecordingSink` were reported as production.
+        let source = concat!(
+            "pub struct RecordingSink;\n",
+            "#[cfg(test)]\n",
+            "#[allow(clippy::unwrap_used)]\n",
+            "impl RecordingSink {\n",
+            "    fn drain(&self) -> Vec<u8> {\n",
+            "        self.messages.lock().unwrap().clone()\n",
+            "    }\n",
+            "}\n",
+            "pub fn prod() { x.unwrap(); }\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![2, 3, 4, 5, 6, 7, 8],
+            "the impl is test scope and `prod` on line 9 is not, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_gated_struct_literal_field_ends_at_its_comma() -> Result<()> {
+        // `incremental/lex.rs`: `#[cfg(test)] terminal_checkpoint: ….expect(…)`
+        // inside a struct literal. A field followed by a production field must
+        // hand that field back, or the span would hide production code.
+        let source = concat!(
+            "fn build() -> S {\n",
+            "    S {\n",
+            "        #[cfg(test)]\n",
+            "        checkpoint: checkpoint.expect(\"captured\"),\n",
+            "        tokens: tokens.unwrap(),\n",
+            "    }\n",
+            "}\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![3, 4],
+            "only the gated field is test scope; `tokens` on line 5 is production, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_gated_last_field_without_a_comma_ends_before_the_enclosing_close() -> Result<()> {
+        // The literal's own `}` belongs to the enclosing expression, so it is not
+        // in the span — and the code after the literal is production.
+        let source = concat!(
+            "fn build() -> S {\n",
+            "    let s = S {\n",
+            "        tokens,\n",
+            "        #[cfg(test)]\n",
+            "        checkpoint: checkpoint.expect(\"captured\")\n",
+            "    };\n",
+            "    s.check().unwrap()\n",
+            "}\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![4, 5],
+            "the gated last field is test scope and nothing after it is, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_where_clause_comma_does_not_end_a_gated_fn() -> Result<()> {
+        // A declaration's `where` commas sit at depth zero. Ending the span there
+        // would read the body — test code — as production.
+        let source = concat!(
+            "#[cfg(test)]\n",
+            "fn helper<T>(value: T)\n",
+            "where\n",
+            "    T: Clone,\n",
+            "{\n",
+            "    value.clone().unwrap();\n",
+            "}\n",
+            "pub fn prod() {}\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![1, 2, 3, 4, 5, 6, 7],
+            "the whole fn, body included, is test scope, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_gated_if_else_statement_ends_at_its_final_close() -> Result<()> {
+        let source = concat!(
+            "fn f() {\n",
+            "    #[cfg(test)]\n",
+            "    if armed {\n",
+            "        panic!(\"injected\");\n",
+            "    } else {\n",
+            "        unreachable!(\"also test\");\n",
+            "    }\n",
+            "    unreachable!(\"production\");\n",
+            "}\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![2, 3, 4, 5, 6, 7],
+            "`}} else {{` reopens the statement; it ends on line 7, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_field_named_default_still_ends_at_its_comma() -> Result<()> {
+        // `default` and `union` are contextual keywords and legal field names.
+        // Read as declarations, their comma would not end the span, and the
+        // production field after them would be hidden.
+        let source = concat!(
+            "S {\n",
+            "    #[cfg(test)]\n",
+            "    default: d.unwrap(),\n",
+            "    live: l.unwrap(),\n",
+            "}\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![2, 3],
+            "`live` on line 4 is production, got {:?}",
+            test_scope_lines(source),
+        );
+        let union_field = source.replace("default", "union");
+        ensure!(
+            test_scope_lines(&union_field) == vec![2, 3],
+            "a field named `union` ends at its comma too, got {:?}",
+            test_scope_lines(&union_field),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_field_whose_name_starts_with_pub_still_ends_at_its_comma() -> Result<()> {
+        // `pub` is visibility only as a whole word. Stripped as a prefix,
+        // `publet` reads as `let`, a declaration, and its comma no longer ends
+        // the span.
+        let source = concat!(
+            "S {\n",
+            "    #[cfg(test)]\n",
+            "    publet: p.unwrap(),\n",
+            "    live: l.unwrap(),\n",
+            "}\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![2, 3],
+            "`live` on line 4 is production, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_gated_fn_pointer_tuple_field_ends_at_its_comma() -> Result<()> {
+        let source = concat!(
+            "S(\n",
+            "    #[cfg(test)]\n",
+            "    fn(u8) -> u8,\n",
+            "    live.unwrap(),\n",
+            ");\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![2, 3],
+            "line 4 is production, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn code_after_a_gated_item_on_its_closing_line_keeps_the_item_production() -> Result<()> {
+        // A span covers whole lines. If production text shares the item's last
+        // line, no span is the only answer that does not hide it.
+        let source = concat!(
+            "fn f() {\n",
+            "    #[cfg(test)]\n",
+            "    let a = 1; let b = x.unwrap();\n",
+            "}\n",
+        );
+        ensure!(
+            test_scope_lines(source).is_empty(),
+            "production text after the terminator must not be swallowed, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_unterminated_gated_item_is_read_as_production() -> Result<()> {
+        // Unlike a module, a non-module item with no end in sight has no safe
+        // extent to claim. Reporting it is the direction that cannot hide code.
+        ensure!(
+            test_scope_lines("#[cfg(test)]\nimpl Foo {\n    fn it() { x.unwrap(); }\n").is_empty(),
+            "an item whose end never arrives opens no span",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_not_test_gate_is_production() -> Result<()> {
+        ensure!(
+            test_scope_lines("#[cfg(not(test))]\nimpl Foo {\n    fn it() {}\n}\n").is_empty(),
+            "`not(test)` is the production half and opens no span",
+        );
+        Ok(())
+    }
+
+    // ── test-only Cargo features (#17110) ───────────────────────────────────
+
+    fn features(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    fn feature_scope_lines(source: &str, test_only: &BTreeSet<String>) -> Vec<usize> {
+        let lines: Vec<String> = source.lines().map(str::to_string).collect();
+        let spans = cfg_test_spans_with(&lines, test_only);
+        (1..=lines.len()).filter(|line| line_is_test_scope(&spans, *line)).collect()
+    }
+
+    #[test]
+    fn any_test_or_a_test_only_feature_is_test_scope() -> Result<()> {
+        // `runtime/parse_worker.rs`: the deliberate panic injection is gated
+        // `any(test, feature = "expose_lsp_test_api")`, a feature the registry
+        // classifies `test_only`.
+        let source = concat!(
+            "fn run() {\n",
+            "    #[cfg(any(test, feature = \"expose_lsp_test_api\"))]\n",
+            "    if injector.armed() {\n",
+            "        panic!(\"injected\");\n",
+            "    }\n",
+            "    work();\n",
+            "}\n",
+        );
+        ensure!(
+            feature_scope_lines(source, &features(&["expose_lsp_test_api"])) == vec![2, 3, 4, 5],
+            "a registered test-only feature gates, got {:?}",
+            feature_scope_lines(source, &features(&["expose_lsp_test_api"])),
+        );
+        ensure!(
+            feature_scope_lines(source, &BTreeSet::new()).is_empty(),
+            "without the registry the plain rule holds: `any(test, feature)` is production",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn any_test_or_a_production_feature_stays_production() -> Result<()> {
+        let source = concat!(
+            "#[cfg(any(test, feature = \"workspace\"))]\n",
+            "impl Foo {\n",
+            "    fn it() { x.unwrap(); }\n",
+            "}\n",
+        );
+        ensure!(
+            feature_scope_lines(source, &features(&["expose_lsp_test_api"])).is_empty(),
+            "one arm that holds in production keeps the item production",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_feature_name_inside_another_string_does_not_gate() -> Result<()> {
+        // The name has to be the feature predicate's own literal, not text that
+        // contains it.
+        ensure!(
+            !predicate_is_test_only_with(
+                "any(test, feature = \"not_expose_lsp_test_api\")",
+                &features(&["expose_lsp_test_api"]),
+            ),
+            "a different feature name must not match",
+        );
+        ensure!(
+            predicate_is_test_only_with(
+                "any(test, all(feature = \"a\", test), feature = \"t\",)",
+                &features(&["t"]),
+            ),
+            "every arm qualifies, and a trailing comma's empty arm does not vote",
+        );
+        ensure!(
+            !predicate_is_test_only_with("any()", &features(&["t"])),
+            "`any()` holds in no build, but it is not a test gate either",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_registry_names_test_only_features_per_crate() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "pch_test_only_features_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir_all(root.join("policy"))?;
+        fs::create_dir_all(root.join("crates/demo/src/deep"))?;
+        fs::create_dir_all(root.join("crates/other/src"))?;
+        fs::write(
+            root.join("policy/cargo-feature-roles.toml"),
+            concat!(
+                "[[feature]]\ncrate = \"demo\"\nname = \"test-api\"\nrole = \"test_only\"\n",
+                "[[feature]]\ncrate = \"demo\"\nname = \"workspace\"\nrole = \"build_composition\"\n",
+                "[[feature]]\ncrate = \"other\"\nname = \"other-api\"\nrole = \"test_only\"\n",
+            ),
+        )?;
+        fs::write(root.join("crates/demo/Cargo.toml"), "[package]\nname = \"demo\"\n")?;
+        fs::write(root.join("crates/other/Cargo.toml"), "[package]\nname = \"other\"\n")?;
+
+        let registry = TestOnlyFeatures::load(&root)?;
+        let demo = registry.for_file(&root.join("crates/demo/src/deep/x.rs"));
+        let other = registry.for_file(&root.join("crates/other/src/lib.rs"));
+        let none = TestOnlyFeatures::load(&root.join("crates"))?
+            .for_file(&root.join("crates/demo/src/lib.rs"));
+        let _ = fs::remove_dir_all(&root);
+
+        ensure!(demo == features(&["test-api"]), "demo's test-only features, got {demo:?}");
+        ensure!(other == features(&["other-api"]), "a feature is its own crate's, got {other:?}");
+        ensure!(none.is_empty(), "no registry means no test-only features, got {none:?}");
         Ok(())
     }
 
