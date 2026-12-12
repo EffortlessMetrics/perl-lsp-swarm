@@ -10742,6 +10742,7 @@ pub perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::Fore
 pub perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::IncoherentProfileTriple
 pub perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::IncoherentProfileTriple::expected: perl_source_identity::digest::ContentDigest
 pub perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::IncoherentProfileTriple::found: perl_source_identity::digest::ContentDigest
+pub perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::InputBindingRefusal(perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError)
 pub perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::InputMismatch
 pub perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::InputsTicketMismatch
 pub perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::InputsTicketMismatch::cell_ticket: perl_lsp_rs_core::semantic_snapshot::AcceptedParserTicketId
@@ -10751,6 +10752,8 @@ pub perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::Tick
 pub perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::TicketMismatch::lease_ticket: perl_lsp_rs_core::semantic_snapshot::AcceptedParserTicketId
 pub fn perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::clone(&self) -> perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError
 pub fn perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::eq(&self, other: &perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError) -> bool
+pub fn perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::from(source: perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError) -> perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError
+pub fn perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
 pub fn perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::fmt(&self, __formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum perl_lsp_rs_core::semantic_construction::SemanticConstructionRefusal
@@ -11123,6 +11126,38 @@ pub fn perl_lsp_rs_core::semantic_snapshot::SemanticWorkKind::fmt(&self, f: &mut
 pub fn perl_lsp_rs_core::semantic_snapshot::SemanticWorkKind::hash<__H: core::hash::Hasher>(&self, state: &mut __H)
 pub fn perl_lsp_rs_core::semantic_snapshot::SemanticWorkKind::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 pub fn perl_lsp_rs_core::semantic_snapshot::SemanticWorkKind::deserialize<__D>(__deserializer: __D) -> core::result::Result<perl_lsp_rs_core::semantic_snapshot::SemanticWorkKind, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub enum perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError
+pub perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::FullSourceSubjectMismatch
+pub perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::FullSourceSubjectMismatch::revision_source: perl_source_identity::ids::LogicalSourceId
+pub perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::FullSourceSubjectMismatch::subject_source: perl_source_identity::ids::LogicalSourceId
+pub perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::ParserInputDigestMismatch
+pub perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::ParserInputDigestMismatch::input_digest: perl_source_identity::digest::ContentDigest
+pub perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::ParserInputDigestMismatch::snapshot_digest: perl_source_identity::digest::ContentDigest
+pub perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::ParserInputLengthMismatch
+pub perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::ParserInputLengthMismatch::input_len: u64
+pub perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::ParserInputLengthMismatch::snapshot_len: u64
+pub perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::ProfileFingerprintMismatch
+pub perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::ProfileFingerprintMismatch::expected: perl_source_identity::digest::ContentDigest
+pub perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::ProfileFingerprintMismatch::found: perl_source_identity::digest::ContentDigest
+pub fn perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::clone(&self) -> perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError
+pub fn perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::eq(&self, other: &perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError) -> bool
+pub fn perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError::from(source: perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError) -> perl_lsp_rs_core::semantic_construction::SemanticConstructionCallError
+pub fn perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError::fmt(&self, __formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState(_)
+pub const perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState::BUDGET_EXHAUSTED: Self
+pub const perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState::CANCELLED: Self
+pub const perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState::INSTRUMENT_OR_SCHEMA_FAILURE: Self
+pub const perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState::NOT_PROVEN: Self
+pub const perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState::PRODUCT_FAILURE: Self
+pub const perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState::STALE_OR_SUPERSEDED: Self
+pub const perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState::UNAVAILABLE: Self
+pub const fn perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState::new(state: perl_lsp_rs_core::semantic_snapshot::SemanticSnapshotTerminalState) -> core::option::Option<Self>
+pub const fn perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState::state(self) -> perl_lsp_rs_core::semantic_snapshot::SemanticSnapshotTerminalState
+pub fn perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState::clone(&self) -> perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState
+pub fn perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState::eq(&self, other: &perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState) -> bool
+pub fn perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn perl_lsp_rs_core::semantic_snapshot::AbsentTerminalState::hash<__H: core::hash::Hasher>(&self, state: &mut __H)
 pub struct perl_lsp_rs_core::semantic_snapshot::AcceptedParserTicketId(_)
 pub fn perl_lsp_rs_core::semantic_snapshot::AcceptedParserTicketId::as_wire(&self) -> &str
 pub fn perl_lsp_rs_core::semantic_snapshot::AcceptedParserTicketId::from_wire(s: &str) -> core::option::Option<perl_lsp_rs_core::semantic_snapshot::AcceptedParserTicketId>
@@ -11146,6 +11181,11 @@ pub fn perl_lsp_rs_core::semantic_snapshot::AcceptedParserTicketRef::fmt(&self, 
 pub fn perl_lsp_rs_core::semantic_snapshot::AcceptedParserTicketRef::hash<__H: core::hash::Hasher>(&self, state: &mut __H)
 pub fn perl_lsp_rs_core::semantic_snapshot::AcceptedParserTicketRef::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 pub fn perl_lsp_rs_core::semantic_snapshot::AcceptedParserTicketRef::deserialize<__D>(__deserializer: __D) -> core::result::Result<perl_lsp_rs_core::semantic_snapshot::AcceptedParserTicketRef, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct perl_lsp_rs_core::semantic_snapshot::BoundSnapshotInputs
+pub fn perl_lsp_rs_core::semantic_snapshot::BoundSnapshotInputs::new(profile: perl_lsp_rs_core::semantic_snapshot::SemanticProfileIdentity, subject: perl_lsp_rs_core::semantic_snapshot::SemanticSubjectIdentity, parse_snapshot: perl_lsp_rs_core::semantic_snapshot::ParseSnapshotIdentity) -> core::result::Result<perl_lsp_rs_core::semantic_snapshot::BoundSnapshotInputs, perl_lsp_rs_core::semantic_snapshot::SnapshotInputBindingError>
+pub fn perl_lsp_rs_core::semantic_snapshot::BoundSnapshotInputs::clone(&self) -> perl_lsp_rs_core::semantic_snapshot::BoundSnapshotInputs
+pub fn perl_lsp_rs_core::semantic_snapshot::BoundSnapshotInputs::eq(&self, other: &perl_lsp_rs_core::semantic_snapshot::BoundSnapshotInputs) -> bool
+pub fn perl_lsp_rs_core::semantic_snapshot::BoundSnapshotInputs::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct perl_lsp_rs_core::semantic_snapshot::CurrentSemanticFacts<'a>
 pub const fn perl_lsp_rs_core::semantic_snapshot::CurrentSemanticFacts<'_>::contribution_set(&self) -> &perl_lsp_rs_core::semantic_snapshot::SemanticContributionSetRef
 pub const fn perl_lsp_rs_core::semantic_snapshot::CurrentSemanticFacts<'_>::materialized_views(&self) -> &[perl_lsp_rs_core::semantic_snapshot::MaterializedQueryViewRef]
