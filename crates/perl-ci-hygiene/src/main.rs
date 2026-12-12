@@ -4251,6 +4251,21 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn check_unwraps_prod_fails_on_a_malformed_feature_registry() -> Result<()> {
+        // Every production check loads the registry the same way; a policy file
+        // that does not parse is an error, never an empty or widened set.
+        let root = unwraps_prod_dual_failure_fixture("malformed_registry")?;
+        std::fs::create_dir_all(root.join("policy"))?;
+        std::fs::write(root.join("policy/cargo-feature-roles.toml"), "[[feature]\nnot toml\n")?;
+        let unwraps = scan_prod_unwraps_and_panics(&root);
+        let unsafe_prod = cmd_check_unsafe_prod(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        ensure!(unwraps.is_err(), "check-unwraps-prod must fail on a malformed registry");
+        ensure!(unsafe_prod.is_err(), "check-unsafe-prod must fail on a malformed registry");
+        Ok(())
+    }
+
     // ── first_cfg_test_line_number tests (#2894) ───────────────────────────────
 
     #[test]

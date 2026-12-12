@@ -564,6 +564,59 @@ mod tests {
         Ok(())
     }
 
+    // ── test-only features from the role registry (#17110) ──────────────────
+
+    impl RepoTree {
+        /// Names the probe crate and writes the feature-role registry.
+        fn registry(&self, contents: &str) -> Result<()> {
+            std::fs::write(
+                self.root.join("crates/probe/Cargo.toml"),
+                "[package]\nname = \"probe\"\n",
+            )?;
+            std::fs::create_dir_all(self.root.join("policy"))?;
+            std::fs::write(self.root.join(TestOnlyFeatures::REGISTRY), contents)?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_print_gated_on_a_registered_test_only_feature_is_not_reported() -> Result<()> {
+        // The scan reaches the registry, and a span it opens keeps the
+        // allowance bookkeeping balanced for the print after it.
+        let tree = RepoTree::new("test-only-feature")?;
+        tree.registry(
+            "[[feature]]\ncrate = \"probe\"\nname = \"test-api\"\nrole = \"test_only\"\n",
+        )?;
+        tree.source(
+            "lib.rs",
+            concat!(
+                "pub fn run() {\n",
+                "    #[cfg(any(test, feature = \"test-api\"))]\n",
+                "    if armed() {\n",
+                "        println!(\"test-only\");\n",
+                "    }\n",
+                "    #[cfg(any(test, feature = \"workspace\"))]\n",
+                "    if armed() {\n",
+                "        println!(\"production\");\n",
+                "    }\n",
+                "}\n",
+            ),
+        )?;
+        check_offender_sources(&tree.scan()?, &["println!(\"production\");"])?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_malformed_feature_registry_fails_the_scan() -> Result<()> {
+        // A registry that cannot be read must not quietly fall back to "no
+        // test-only features" or to anything wider: the scan reports the error.
+        let tree = RepoTree::new("malformed-registry")?;
+        tree.registry("[[feature]\nthis is not toml\n")?;
+        tree.source("lib.rs", "pub fn leaked() {\n    println!(\"reported\");\n}\n")?;
+        ensure!(tree.scan().is_err(), "a malformed registry must fail the scan");
+        Ok(())
+    }
+
     // ── the scan reports position, not just a count ──────────────────────────
 
     #[test]
