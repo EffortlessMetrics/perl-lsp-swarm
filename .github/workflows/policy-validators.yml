@@ -14,6 +14,9 @@ on:
     paths:
       - 'policy/**'
       - '.ci/gate-policy.yaml'
+      # validate_gate_lane_mapping.py cross-checks gate names in the execution
+      # dependency record, so editing it alone must re-run that check (#19553).
+      - '.ci/gate-shard-execution.json'
       - '.ci/parser-facade/**'
       - '.github/workflows/**'
       # Any manifest anywhere: `discover_consumer_contexts` scans every

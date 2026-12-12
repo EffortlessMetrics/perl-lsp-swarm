@@ -454,6 +454,26 @@ gates:
         assert report is not None
         self.assertEqual(["docs_build"], report["unmapped_gates"])
 
+    def test_strict_fails_when_a_gate_declares_lanes_twice(self) -> None:
+        # A YAML parser rejects the duplicate key; the scanner must not keep
+        # the last value and pass.
+        status, output, report = self.run_validator(
+            """
+gates:
+  - name: fmt
+    lanes: [pr_smoke]
+    lanes: [docs_gate]
+""",
+            "[lane.pr_smoke]\n[lane.docs_gate]\n",
+            strict=True,
+            json_out=True,
+        )
+
+        self.assertEqual(1, status)
+        self.assertIn("  - fmt", output)
+        assert report is not None
+        self.assertEqual(["fmt"], report["unmapped_gates"])
+
     def test_strict_fails_when_lane_field_is_not_a_flow_list(self) -> None:
         status, output, _ = self.run_validator(
             """

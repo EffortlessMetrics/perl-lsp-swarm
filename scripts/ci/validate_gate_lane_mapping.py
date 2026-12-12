@@ -68,6 +68,10 @@ def scan_yaml_gates(
     specs: dict[str, dict[str, Any]] = {}
     duplicates: list[str] = []
     current: str | None = None
+    # Gates whose block declares `lanes:` more than once. YAML parsers reject a
+    # duplicate key, so this scanner must not quietly keep the last one: the
+    # gate is treated as unmapped and fails --strict.
+    repeated_lanes: set[str] = set()
     for line in text.splitlines():
         stripped = line.rstrip()
         if stripped == "gates:":
@@ -95,7 +99,12 @@ def scan_yaml_gates(
         elif field == "required":
             specs[current]["required"] = value.lower() == "true"
         elif field == "lanes" and line.startswith("    lanes:"):
+            if specs[current].get("lanes_declared"):
+                repeated_lanes.add(current)
+            specs[current]["lanes_declared"] = True
             specs[current]["lanes"] = _parse_lane_list(value)
+    for name in repeated_lanes:
+        specs[name]["lanes"] = None
     return specs, duplicates
 
 
