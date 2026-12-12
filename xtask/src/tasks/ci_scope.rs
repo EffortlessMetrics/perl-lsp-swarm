@@ -594,6 +594,61 @@ fn is_xtask_policy_guarded_input(file: &str) -> bool {
         || file == "scripts/ci/classify-ripr-lane-termination"
 }
 
+/// Package whose integration tests own the workspace-wide test panic inventory.
+const PANIC_INVENTORY_OWNER: &str = "perl-ci-hygiene";
+
+/// Checked-in ledger the panic inventory is compared against.
+const PANIC_IDENTITY_REGISTRY: &str = "ci/panic_test_identities.json";
+
+/// Inputs that can change the verdict of `perl-ci-hygiene check-panic-test`.
+///
+/// That check scans every Rust file under `crates/` and `xtask/` and compares
+/// the panic sites it finds in test code against `ci/panic_test_identities.json`,
+/// in both directions: an unregistered site fails, and so does a registered
+/// site that no longer exists. Its only CI execution is
+/// `test_panic_test_identity_registry_is_enforced`, an integration test of
+/// `perl-ci-hygiene`, so it runs only when that package is in the routed scope.
+/// Crate-directory routing never selected it for a PR that added or removed a
+/// test `panic!` in another crate: nothing depends on `perl-ci-hygiene` except
+/// `xtask`, so reverse-dependency closure cannot reach it either. The red
+/// therefore landed days later on whichever unrelated PR next touched
+/// `perl-ci-hygiene` or `xtask`, and the registry was reconciled by hand in
+/// waves (#14728).
+///
+/// This is a deliberate superset of the scanner's own file predicate. Which
+/// files the scanner reads depends on their contents (`#[cfg(test)]` items and
+/// the out-of-line modules they declare), so a path-only rule that tried to
+/// mirror it would miss a source file that gains its first test module. The
+/// extra cost is one small package's test run on Rust-changing PRs.
+fn is_panic_identity_inventory_input(file: &str) -> bool {
+    file == PANIC_IDENTITY_REGISTRY
+        || ((file.starts_with("crates/") || file.starts_with("xtask/")) && file.ends_with(".rs"))
+}
+
+/// Widen the routed package set to the panic inventory's owner when a changed
+/// file can move the inventory.
+///
+/// This is a widener rather than a direct crate on purpose. A direct crate
+/// takes its reverse-dependency closure, and `xtask` depends on
+/// `perl-ci-hygiene`, so routing it as direct would pull the whole of `xtask`'s
+/// test suite into every Rust PR. Wideners join the routed package arguments
+/// without closure.
+fn panic_inventory_widener(
+    files: &[String],
+    all_package_names: &BTreeSet<String>,
+    reverse_dep_closure: &BTreeSet<String>,
+) -> Option<String> {
+    if !all_package_names.contains(PANIC_INVENTORY_OWNER)
+        || reverse_dep_closure.contains(PANIC_INVENTORY_OWNER)
+    {
+        return None;
+    }
+    files
+        .iter()
+        .find(|file| is_panic_identity_inventory_input(file))
+        .map(|file| format!("test panic inventory input {file} → panic identity registry check"))
+}
+
 /// Extract unique crate names from cargo metadata JSON for crate dirs in the changed files.
 fn crates_from_files(
     files: &[String],
@@ -830,9 +885,24 @@ pub fn classify_files(
     let risk_tags = detect_risk_tags(files, &direct_names);
 
     // Apply architectural wideners
-    let (arch_wideners, widener_lanes, widener_explanations) = apply_wideners_v2(&direct_crates)?;
+    let (mut arch_wideners, widener_lanes, widener_explanations) =
+        apply_wideners_v2(&direct_crates)?;
     lanes.extend(widener_lanes);
     explanations.extend(widener_explanations);
+
+    if let Some(rule) = panic_inventory_widener(files, &all_package_names, &rev_dep_set)
+        && !directly_changed_set.contains(PANIC_INVENTORY_OWNER)
+        && !arch_wideners.iter().any(|widener| widener.name == PANIC_INVENTORY_OWNER)
+    {
+        arch_wideners.push(ArchWidener { name: PANIC_INVENTORY_OWNER.to_string(), rule });
+        arch_wideners.sort_by(|left, right| left.name.cmp(&right.name));
+        explanations.insert(
+            "panic_identity_inventory".to_string(),
+            "changed Rust source or the panic identity registry can change the workspace-wide \
+             test panic inventory, so perl-ci-hygiene's registry check is selected (#14728)"
+                .to_string(),
+        );
+    }
 
     // Workspace-root changes: trigger infra lanes
     if is_workspace_root_change(files) {
@@ -1987,5 +2057,143 @@ mod tests {
         assert!(lanes.contains("perf_regression"));
         assert!(lanes.contains("mutation_diff"));
         assert!(heavy.iter().all(|entry| !entry.reason.is_empty()));
+    }
+
+    // --- panic identity inventory routing (#14728) ---
+
+    /// Workspace metadata in which `xtask` depends on `perl-ci-hygiene`, as it
+    /// does in the real workspace. Without that edge a test cannot tell a
+    /// widener (no closure) from a direct crate (closure drags in `xtask`).
+    fn panic_inventory_metadata() -> serde_json::Value {
+        let mut metadata = fake_metadata(&[
+            ("perl-parser-core", "crates/perl-parser-core"),
+            ("perl-ci-hygiene", "crates/perl-ci-hygiene"),
+            ("perl-test-must", "crates/perl-test-must"),
+            ("xtask", "xtask"),
+        ]);
+        metadata["resolve"]["nodes"] = serde_json::json!([
+            { "id": "perl-parser-core 0.1.0", "deps": [] },
+            { "id": "perl-test-must 0.1.0", "deps": [] },
+            { "id": "perl-ci-hygiene 0.1.0", "deps": [{ "pkg": "perl-test-must 0.1.0" }] },
+            { "id": "xtask 0.1.0", "deps": [{ "pkg": "perl-ci-hygiene 0.1.0" }] },
+        ]);
+        metadata
+    }
+
+    fn widener_names(scope: &ScopeOutput) -> Vec<&str> {
+        scope.architecture_wideners.iter().map(|widener| widener.name.as_str()).collect()
+    }
+
+    fn routed_names(scope: &ScopeOutput) -> BTreeSet<&str> {
+        scope
+            .direct_crates
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .chain(scope.reverse_dep_closure.iter().map(|entry| entry.name.as_str()))
+            .chain(scope.architecture_wideners.iter().map(|entry| entry.name.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn test_panic_in_another_crate_routes_the_registry_check_without_xtask() -> Result<()> {
+        // The shape of every #14728 wave: a PR adds a `panic!` to a parser test
+        // and nothing else. Before this route the registry check never ran on it.
+        let files =
+            vec!["crates/perl-parser-core/src/engine/parser/loop_control_tests.rs".to_string()];
+        let scope = classify_files(&files, &panic_inventory_metadata(), "/workspace")?;
+
+        assert!(widener_names(&scope).contains(&PANIC_INVENTORY_OWNER));
+        assert!(scope.explanations.contains_key("panic_identity_inventory"));
+        let routed = routed_names(&scope);
+        assert!(
+            !routed.contains("xtask"),
+            "perl-ci-hygiene must join as a widener; routing it as a direct crate would pull \
+             its reverse dependency xtask into every Rust PR: {routed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn registry_only_change_routes_the_registry_check_and_runs_rust_gates() -> Result<()> {
+        let files = vec![PANIC_IDENTITY_REGISTRY.to_string()];
+        let scope = classify_files(&files, &panic_inventory_metadata(), "/workspace")?;
+
+        // The JSON ledger classes as docs_as_code. PR-fast skips Rust-scoped
+        // gates for that class only while the routed package set is empty, so
+        // the widener is what keeps the registry check running here.
+        assert_eq!(scope.diff_class, "docs_as_code");
+        assert!(scope.direct_crates.is_empty());
+        assert_eq!(widener_names(&scope), vec![PANIC_INVENTORY_OWNER]);
+        Ok(())
+    }
+
+    #[test]
+    fn non_rust_and_non_inventory_changes_do_not_route_the_registry_check() -> Result<()> {
+        for file in [
+            "docs/README.md",
+            "crates/perl-parser-core/Cargo.toml",
+            "crates/perl-parser-core/README.md",
+            "scripts/ci/check.py",
+            "ci/other_ledger.json",
+            "tree-sitter-perl/src/lib.rs",
+        ] {
+            let scope =
+                classify_files(&[file.to_string()], &panic_inventory_metadata(), "/workspace")?;
+            assert!(
+                !widener_names(&scope).contains(&PANIC_INVENTORY_OWNER),
+                "{file} cannot change the test panic inventory"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn registry_check_is_not_doubled_when_perl_ci_hygiene_is_already_routed() -> Result<()> {
+        let metadata = panic_inventory_metadata();
+        for file in [
+            "crates/perl-ci-hygiene/src/commands/panic_test/mod.rs",
+            "crates/perl-test-must/src/lib.rs",
+        ] {
+            let scope = classify_files(&[file.to_string()], &metadata, "/workspace")?;
+            assert!(routed_names(&scope).contains(PANIC_INVENTORY_OWNER), "{file}");
+            assert!(
+                !widener_names(&scope).contains(&PANIC_INVENTORY_OWNER),
+                "{file} already routes perl-ci-hygiene directly or by closure"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn registry_check_route_needs_the_owning_package_in_the_workspace() -> Result<()> {
+        let metadata = fake_metadata(&[("perl-pod", "crates/perl-pod")]);
+        let files = vec!["crates/perl-pod/tests/parse.rs".to_string()];
+        let scope = classify_files(&files, &metadata, "/workspace")?;
+        assert!(scope.architecture_wideners.is_empty(), "no package to route, no widener");
+        Ok(())
+    }
+
+    #[test]
+    fn every_registered_panic_site_path_routes_the_registry_check() -> Result<()> {
+        // Binds the route to the checked-in ledger rather than to a sample: a
+        // later narrowing of the predicate that would leave any registered site
+        // unrouted fails here, on the PR that narrows it.
+        let registry_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(PANIC_IDENTITY_REGISTRY);
+        let registry: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&registry_path)?)?;
+        let sites = registry
+            .get("sites")
+            .and_then(|sites| sites.as_array())
+            .ok_or_else(|| eyre!("{} has no sites array", registry_path.display()))?;
+        assert!(!sites.is_empty(), "registry must not be empty");
+
+        let unrouted: BTreeSet<&str> = sites
+            .iter()
+            .filter_map(|site| site.get("path").and_then(|path| path.as_str()))
+            .filter(|path| !is_panic_identity_inventory_input(path))
+            .collect();
+        assert!(unrouted.is_empty(), "registered panic sites outside the route: {unrouted:?}");
+        Ok(())
     }
 }
