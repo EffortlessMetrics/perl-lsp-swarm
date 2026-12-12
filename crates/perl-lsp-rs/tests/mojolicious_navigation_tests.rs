@@ -481,6 +481,7 @@ my $nested = 'example $r->get("/")->to(controller => "user", action => "list")';
 $r->get('/')->to('user#list');
 $mailer->to('user#list');
 # $r->get('/')->to('user#list');
+$r->query('/search')->to('user#list');
 1;
 "##;
     let other = r##"package MyApp::App;
@@ -499,10 +500,14 @@ $other->get('/')->to('user#list');
     harness.open(&workspace.uri("other.pl"), other)?;
     harness.barrier();
 
+    // Compare file identity even when a host normalizes the temporary directory URI.
+    let expected = workspace.dir.path().join(controller_path).canonicalize()?;
     // Require a real hit against the same index before accepting any misses.
     for (path, text, line, needle, should_resolve) in [
         (app_path, app, 4, "user", true),
         (app_path, app, 4, "list", true),
+        (app_path, app, 7, "user", true),
+        (app_path, app, 7, "list", true),
         (app_path, app, 2, "user", false),
         (app_path, app, 2, "list", false),
         (app_path, app, 3, "user", false),
@@ -522,7 +527,10 @@ $other->get('/')->to('user#list');
         )?;
         if should_resolve {
             let location = first_location(&result).ok_or("missing live route")?;
-            assert_eq!(location["uri"], workspace.uri(controller_path));
+            assert_valid_location(location);
+            let uri = location["uri"].as_str().ok_or("missing controller URI")?;
+            let actual = url::Url::parse(uri)?.to_file_path().map_err(|_| "expected file URI")?;
+            assert_eq!(actual.canonicalize()?, expected, "{path}:{line} returned {result}");
         } else {
             assert!(first_location(&result).is_none(), "{path}:{line} returned {result}");
         }

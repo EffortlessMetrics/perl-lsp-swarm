@@ -129,6 +129,7 @@ fn route_suffix_at(node: &Node, offset: usize) -> Option<std::ops::Range<usize>>
                     | "put"
                     | "delete"
                     | "patch"
+                    | "query"
                     | "options"
                     | "any"
                     | "under"
