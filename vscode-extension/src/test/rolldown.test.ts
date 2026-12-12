@@ -39,6 +39,11 @@ describe('Rolldown bundle configuration', () => {
     expect(fs.existsSync(configPath)).toBe(true);
   });
 
+  // Isolate the installed modules, keeping the test declarations visible to
+  // tooling that indexes the suite without executing Jest.
+  let BaseLanguageClient: typeof languageClient.BaseLanguageClient;
+  let Uri: typeof vscode.Uri;
+  let matchGlobPattern: typeof globPattern.matchGlobPattern;
   jest.isolateModules(() => {
     // The client subclasses editor types at load time. Install them before
     // loading any of the client, matcher or mapped VS Code modules.
@@ -55,42 +60,45 @@ describe('Rolldown bundle configuration', () => {
       Diagnostic: class {},
       CodeAction: class {},
     }));
-    const { BaseLanguageClient } =
-      jest.requireActual<typeof languageClient>('vscode-languageclient');
-    const { Uri } = jest.requireMock<typeof vscode>('vscode');
-    const { matchGlobPattern } = jest.requireActual<typeof globPattern>(
-      'vscode-languageclient/$test/common/utils/globPattern',
-    );
-    jest.dontMock('vscode');
+    try {
+      BaseLanguageClient =
+        jest.requireActual<typeof languageClient>('vscode-languageclient').BaseLanguageClient;
+      Uri = jest.requireMock<typeof vscode>('vscode').Uri;
+      matchGlobPattern = jest.requireActual<typeof globPattern>(
+        'vscode-languageclient/$test/common/utils/globPattern',
+      ).matchGlobPattern;
+    } finally {
+      jest.dontMock('vscode');
+    }
+  });
 
-    test('the resolved language client reports a start failure after connection close', async () => {
-      const failure = new Error('connection closed during start');
-      const client = {
-        _notificationHandlers: new Map(),
-        _requestHandlers: new Map(),
-        _progressHandlers: new Map(),
-        createOnStartPromise: BaseLanguageClient.prototype['createOnStartPromise'],
-        async createConnection(this: { _onStart: Promise<void> | undefined }) {
-          // handleConnectionClosed clears the field while start() is in flight.
-          // v10 returned that cleared field and orphaned the original rejection.
-          // Observe the inner rejection too so a regression fails the assertion
-          // on the public promise instead of crashing the entire test worker.
-          expect(this._onStart).toBeDefined();
-          void this._onStart?.catch(() => undefined);
-          this._onStart = undefined;
-          throw failure;
-        },
-        error: jest.fn(),
-      };
-      await expect(BaseLanguageClient.prototype.start.call(client)).rejects.toBe(failure);
-    });
+  test('the resolved language client reports a start failure after connection close', async () => {
+    const failure = new Error('connection closed during start');
+    const client = {
+      _notificationHandlers: new Map(),
+      _requestHandlers: new Map(),
+      _progressHandlers: new Map(),
+      createOnStartPromise: BaseLanguageClient.prototype['createOnStartPromise'],
+      async createConnection(this: { _onStart: Promise<void> | undefined }) {
+        // handleConnectionClosed clears the field while start() is in flight.
+        // v10 returned that cleared field and orphaned the original rejection.
+        // Observe the inner rejection too so a regression fails the assertion
+        // on the public promise instead of crashing the entire test worker.
+        expect(this._onStart).toBeDefined();
+        void this._onStart?.catch(() => undefined);
+        this._onStart = undefined;
+        throw failure;
+      },
+      error: jest.fn(),
+    };
+    await expect(BaseLanguageClient.prototype.start.call(client)).rejects.toBe(failure);
+  });
 
-    test('the resolved language client matches Perl file globs with its installed minimatch', () => {
-      const pattern = '**/*.{pm,pl}';
-      expect(matchGlobPattern(pattern, Uri.file('lib/Foo.pm'))).toBe(true);
-      expect(matchGlobPattern(pattern, Uri.file('bin/check.pl'))).toBe(true);
-      expect(matchGlobPattern(pattern, Uri.file('lib/Foo.txt'))).toBe(false);
-    });
+  test('the resolved language client matches Perl file globs with its installed minimatch', () => {
+    const pattern = '**/*.{pm,pl}';
+    expect(matchGlobPattern(pattern, Uri.file('lib/Foo.pm'))).toBe(true);
+    expect(matchGlobPattern(pattern, Uri.file('bin/check.pl'))).toBe(true);
+    expect(matchGlobPattern(pattern, Uri.file('lib/Foo.txt'))).toBe(false);
   });
 
   test('resolved jsonrpc rejects write failures upstream without a bundle patch', () => {
