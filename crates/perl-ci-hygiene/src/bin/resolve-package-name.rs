@@ -5,6 +5,8 @@
 //! parser/LSP product graph merely to map a crate directory to its Cargo
 //! package identity.
 
+use std::io::Write;
+
 use clap::Parser;
 use color_eyre::eyre::{Context, Result};
 
@@ -25,6 +27,10 @@ fn main() -> Result<()> {
     let root = std::env::current_dir().context("failed to read the current workspace root")?;
     let name =
         perl_ci_hygiene::package_resolver::resolve_single_package_name(&root, &args.crate_dir)?;
-    println!("{name}");
+    // Write through a locked handle instead of `println!`: the workspace denies
+    // `clippy::print_stdout`, and a closed reader (a hook piping into `head`)
+    // becomes a reported error rather than a panic.
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{name}").context("failed to write the resolved package name")?;
     Ok(())
 }
