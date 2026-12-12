@@ -211,3 +211,79 @@ pub(super) fn mojolicious_route_target(
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn snapshot(source: &str) -> Result<ParsedSnapshot, String> {
+        let mut parser = perl_parser::Parser::new(source);
+        let root = parser.parse().map_err(|error| format!("{error:?}"))?;
+        Ok(ParsedSnapshot::from_parse_result(
+            1,
+            source,
+            Some(Arc::new(root)),
+            parser.errors().to_vec(),
+        ))
+    }
+
+    #[test]
+    fn route_suffix_at_excludes_the_builder_and_unrelated_receivers() -> Result<(), String> {
+        let source = "$r->query('/search')->to('user#list'); $mailer->to('user#notify');";
+        let parsed = snapshot(source)?;
+        let root = parsed.ast().ok_or("missing AST")?;
+        let action = source.find("list").ok_or("missing action")?;
+        let suffix = route_suffix_at(root, action).ok_or("missing query route")?;
+        assert_eq!(&source[suffix], "->to('user#list')");
+        assert_eq!(route_suffix_at(root, source.find("search").ok_or("path")?), None);
+        assert_eq!(route_suffix_at(root, source.find("notify").ok_or("mail")?), None);
+        Ok(())
+    }
+
+    #[test]
+    fn is_mojolicious_app_requires_one_prior_activation_in_the_same_package() -> Result<(), String>
+    {
+        let source = "package Demo::App; use Mojo::Base 'Mojolicious'; 1;";
+        let parsed = snapshot(source)?;
+        assert!(is_mojolicious_app(&parsed, "Demo::App", source.len()));
+        assert!(!is_mojolicious_app(&parsed, "Demo::App", 0));
+        assert!(!is_mojolicious_app(&parsed, "Other::App", source.len()));
+        let missing = ParsedSnapshot::from_parse_result(1, source, None, vec![]);
+        assert!(!is_mojolicious_app(&missing, "Demo::App", source.len()));
+        let duplicate = format!("{source} use Mojo::Base 'Mojolicious';");
+        assert!(!is_mojolicious_app(&snapshot(&duplicate)?, "Demo::App", duplicate.len()));
+        Ok(())
+    }
+
+    #[test]
+    fn mojolicious_route_target_selects_only_controller_and_action_operands() -> Result<(), String>
+    {
+        for target in [
+            "'admin-user#show'",
+            "controller => 'admin-user', action => 'show'",
+            "action => 'show', controller => 'admin-user'",
+        ] {
+            let source = format!(
+                "package Demo::App; use Mojo::Base 'Mojolicious'; $r->get('/path')->to({target});"
+            );
+            let parsed = snapshot(&source)?;
+            for needle in ["admin-user", "show"] {
+                let offset = source.find(needle).ok_or("missing operand")?;
+                assert_eq!(
+                    mojolicious_route_target(&parsed, offset),
+                    Some(("Demo::Controller::Admin::User".to_owned(), "show")),
+                    "{source} at {needle}"
+                );
+            }
+            for needle in ["path", "->to"] {
+                let offset = source.find(needle).ok_or("missing non-operand")?;
+                assert_eq!(mojolicious_route_target(&parsed, offset), None);
+            }
+        }
+        let other = "package Demo::App; $r->get('/')->to('admin-user#show');";
+        let cursor = other.find("show").ok_or("missing action")?;
+        assert_eq!(mojolicious_route_target(&snapshot(other)?, cursor), None);
+        Ok(())
+    }
+}
