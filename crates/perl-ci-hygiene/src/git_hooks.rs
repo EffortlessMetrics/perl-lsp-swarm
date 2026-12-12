@@ -493,6 +493,21 @@ mod tests {
     }
 
     #[test]
+    fn embedded_pre_push_is_the_resolver_refusing_hook() {
+        // Asserts on the returned bytes directly, with no env!/? around the
+        // assertion, so the embedded hook's content is observed by a plain
+        // oracle and not only by the file-parity comparison below.
+        let script = pre_push_hook_script();
+        assert!(script.starts_with("#!/usr/bin/env bash\n"));
+        assert!(script.contains("# pre-push-hook-version: 4\n"));
+        assert!(script.contains(
+            "cargo run -q -p perl-ci-hygiene --bin resolve-package-name --locked -- \"crates/${SINGLE_CRATE_DIR}\""
+        ));
+        assert!(script.contains("refusing the single-crate gate."));
+        assert!(!script.contains("cargo xtask resolve-package-name"));
+    }
+
+    #[test]
     fn embedded_pre_push_matches_checked_in_hook() -> Result<()> {
         // The installer writes the embedded bytes; the traps and the
         // drift detectors compare against hooks/pre-push. If the two
