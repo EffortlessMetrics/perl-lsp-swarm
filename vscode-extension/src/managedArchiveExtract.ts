@@ -1,10 +1,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { pipeline } from 'stream/promises';
-import { Transform, type Readable } from 'stream';
+import type { Readable } from 'stream';
 import * as zlib from 'zlib';
-import { Parser } from 'tar';
-import type { ReadEntry } from 'tar';
+import { Parser, type EntryData, type ParseEvent } from 'tar';
 import yauzl from 'yauzl';
 import type { CancellationTokenLike } from './boundedHttpJson';
 import {
@@ -60,30 +59,6 @@ interface InspectedArchive {
   dap: InspectedMember | null;
 }
 
-class ByteCeilingTransform extends Transform {
-  private seen = 0;
-
-  constructor(
-    private readonly maxBytes: number,
-    private readonly message: string,
-  ) {
-    super();
-  }
-
-  override _transform(
-    chunk: Buffer,
-    _encoding: BufferEncoding,
-    callback: (error?: Error | null, data?: Buffer) => void,
-  ): void {
-    this.seen += chunk.length;
-    if (this.seen > this.maxBytes) {
-      callback(new Error(this.message));
-      return;
-    }
-    callback(null, chunk);
-  }
-}
-
 function throwIfCancelled(token: CancellationTokenLike | undefined, message: string): void {
   if (token?.isCancellationRequested) {
     throw new Error(message);
@@ -121,11 +96,11 @@ function assertNotReparsePath(candidate: string): void {
   }
 }
 
-function inflatedTarCeiling(limits: ManagedArchiveSafetyLimits): number {
+function tarOverhead(limits: ManagedArchiveSafetyLimits): number {
   // ustar spends a 512-byte header plus up to 511 bytes of padding per member
   // in addition to declared file sizes. Keep that overhead inside the gunzip
   // ceiling so inspect can still observe one extra member for the count cap.
-  return limits.maxUncompressedBytes + 512 * (limits.maxEntries * 2 + 4);
+  return 512 * (limits.maxEntries * 2 + 4);
 }
 
 function inspectMember(
@@ -381,19 +356,22 @@ async function inspectTar(
   token: CancellationTokenLike | undefined,
 ): Promise<InspectedArchive> {
   const members: InspectedMember[] = [];
-  await walkTar(archivePath, limits, token, (entry) => {
+  await walkTar(archivePath, limits, token, (event) => {
+    if (event.type !== 'entry') {
+      return;
+    }
+    const { entry } = event;
     if (members.length >= limits.maxEntries) {
       throw new Error(`archive exceeds ${limits.maxEntries} entries`);
     }
     const kind = classifyTarEntry(entry);
     members.push(inspectMember(entry.path, entry.size, kind, windows, limits));
-    entry.resume();
   });
   const selected = selectExecutables(members, limits);
   return { members, server: selected.server, dap: selected.dap };
 }
 
-function classifyTarEntry(entry: ReadEntry): 'file' | 'directory' | 'link' | 'special' {
+function classifyTarEntry(entry: EntryData): 'file' | 'directory' | 'link' | 'special' {
   if (TAR_REGULAR_TYPES.has(entry.type)) {
     return 'file';
   }
@@ -410,46 +388,54 @@ async function walkTar(
   archivePath: string,
   limits: ManagedArchiveSafetyLimits,
   token: CancellationTokenLike | undefined,
-  onEntry: (entry: ReadEntry) => void,
+  onEvent: (event: ParseEvent) => void | Promise<void>,
 ): Promise<void> {
   throwIfCancelled(token, 'Archive extraction cancelled');
-  const parser = new Parser({
-    strict: true,
-    maxDecompressionRatio: 32,
-  });
-
-  parser.on('entry', (entry: ReadEntry) => {
-    try {
+  // Feed the raw parser once. Keep reading through the gzip trailer even after
+  // tar EOF so gzip integrity and the inflated byte budget cover the whole file.
+  const parser = new Parser({ strict: true });
+  const drain = async (): Promise<void> => {
+    for (let event = parser.next(); event !== undefined; event = parser.next()) {
       throwIfCancelled(token, 'Archive extraction cancelled');
-      onEntry(entry);
-    } catch (error) {
-      const failure = error instanceof Error ? error : new Error(String(error));
-      parser.abort(failure);
+      await onEvent(event);
     }
-  });
-
-  const ceiling = new ByteCeilingTransform(
-    inflatedTarCeiling(limits),
-    `archive exceeds ${limits.maxUncompressedBytes} uncompressed bytes`,
-  );
-
+  };
+  // Bound total expansion independent of stream read-ahead and chunk sizes.
+  const compressed = fs.statSync(archivePath).size;
+  const input = fs.createReadStream(archivePath);
+  const overhead = tarOverhead(limits);
+  let inflated = 0;
   try {
-    await pipeline(fs.createReadStream(archivePath), zlib.createGunzip(), ceiling, parser);
+    await pipeline(input, zlib.createGunzip(), async (source) => {
+      for await (const chunk of source) {
+        throwIfCancelled(token, 'Archive extraction cancelled');
+        inflated += chunk.length;
+        if (inflated > limits.maxUncompressedBytes + overhead) {
+          throw new Error(`archive exceeds ${limits.maxUncompressedBytes} uncompressed bytes`);
+        }
+        if (inflated > 32 * compressed + overhead) {
+          throw new Error('archive exceeds maximum decompression ratio');
+        }
+        parser.push(chunk);
+        await drain();
+      }
+      parser.end();
+      await drain();
+      throwIfCancelled(token, 'Archive extraction cancelled');
+    });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    // Only the parser and gzip decoder diagnose malformed input. In particular,
+    // keep filesystem errors from the async writer intact for the installer.
     if (
-      message.includes('cancelled') ||
-      message.includes('exceeds') ||
-      message.includes('unsafe') ||
-      message.includes('accepted') ||
-      message.includes('ambiguous') ||
-      message.includes('duplicate') ||
-      message.includes('case-colliding') ||
-      message.includes('Binary not found')
+      typeof error === 'object' &&
+      error !== null &&
+      ('tarCode' in error ||
+        ('code' in error && typeof error.code === 'string' && error.code.startsWith('Z_')))
     ) {
-      throw error instanceof Error ? error : new Error(message);
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`malformed tar.gz archive: ${message}`);
     }
-    throw new Error(`malformed tar.gz archive: ${message}`);
+    throw error;
   }
 }
 
@@ -609,48 +595,43 @@ async function extractTarMembers(
     wanted.set(inspected.dap.originalName, installedDapBasename(windows));
   }
 
-  const pending: Promise<void>[] = [];
+  let output: fs.promises.FileHandle | undefined;
   let remaining = limits.maxUncompressedBytes;
-
-  await walkTar(archivePath, limits, token, (entry) => {
-    const destName = wanted.get(entry.path);
-    if (destName === undefined) {
-      entry.resume();
-      return;
-    }
-    const destPath = path.join(extractDir, destName);
-    fs.mkdirSync(extractDir, { recursive: true });
-    assertNotReparsePath(destPath);
-    const out = fs.createWriteStream(destPath);
-    let written = 0;
-    pending.push(
-      new Promise<void>((resolve, reject) => {
-        const fail = (error: Error): void => {
-          out.destroy();
-          reject(error);
-        };
-        entry.on('data', (chunk: Buffer) => {
-          written += chunk.length;
-          if (written > limits.maxEntryBytes || written > remaining) {
-            fail(new Error(`archive entry exceeds ${limits.maxEntryBytes} bytes: ${entry.path}`));
-          }
-        });
-        entry.once('error', (error) => {
-          fail(error instanceof Error ? error : new Error(String(error)));
-        });
-        out.once('error', (error) => {
-          fail(error instanceof Error ? error : new Error(String(error)));
-        });
-        out.once('finish', () => {
-          remaining -= written;
-          resolve();
-        });
-        entry.pipe(out);
-      }),
-    );
-  });
-
-  await Promise.all(pending);
+  let written = 0;
+  try {
+    await walkTar(archivePath, limits, token, async (event) => {
+      if (event.type === 'entry') {
+        const destName = wanted.get(event.entry.path);
+        if (destName === undefined) {
+          return;
+        }
+        if (classifyTarEntry(event.entry) !== 'file') {
+          throw new Error(`archive member changed at extract time: ${event.entry.path}`);
+        }
+        const destPath = path.join(extractDir, destName);
+        assertNotReparsePath(destPath);
+        output = await fs.promises.open(destPath, 'wx');
+        wanted.delete(event.entry.path);
+        written = 0;
+      } else if (output && event.type === 'body') {
+        written += event.data.length;
+        remaining -= event.data.length;
+        if (written > limits.maxEntryBytes || remaining < 0) {
+          throw new Error(`archive entry exceeds ${limits.maxEntryBytes} bytes`);
+        }
+        // Body bytes alias the parser input. Finish each write before advancing.
+        await output.writeFile(event.data);
+      } else if (output && event.type === 'entryEnd') {
+        await output.close();
+        output = undefined;
+      }
+    });
+  } finally {
+    await output?.close();
+  }
+  for (const missing of wanted.keys()) {
+    throw new Error(`archive member missing at extract time: ${missing}`);
+  }
 
   const serverPath = path.join(extractDir, installedServerBasename(windows));
   if (!fs.existsSync(serverPath)) {
