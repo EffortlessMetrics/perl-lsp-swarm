@@ -1,9 +1,12 @@
 //! Test parser depth limit to prevent stack overflow on deeply nested constructs
 //!
 //! This test verifies that the parser cleanly rejects deeply nested constructs
-//! instead of crashing with a stack overflow. The parser enforces a maximum
-//! recursion depth of 128 levels. This is set conservatively to ensure the
-//! recursion limit triggers before OS stack overflow occurs.
+//! instead of crashing with a stack overflow. The parser enforces two distinct
+//! guards (perl-parser-core/src/engine/parser/mod.rs:195-196): a recursion
+//! budget of 128 levels (`ParseError::RecursionDepthExhausted`) and a
+//! structural block-nesting limit of 512 levels (`ParseError::NestingTooDeep`).
+//! Depth-limit assertions match through `ParseError::is_recursion_limit()` so
+//! they stay correct whichever guard fires (#15432 P1).
 
 use perl_parser::{ParseError, Parser};
 use perl_tdd_support::must_err;
@@ -11,8 +14,13 @@ use perl_tdd_support::must_err;
 /// Test that deeply nested blocks are rejected with NestingTooDeep error
 #[test]
 fn parser_depth_limit_nested_blocks() {
-    // Create nested blocks beyond the limit
-    let depth = 200;
+    // Create nested blocks beyond the limit.
+    //
+    // Nested blocks charge only the structural guard
+    // (`MAX_BLOCK_NESTING_DEPTH = 512`, perl-parser-core/src/engine/parser/mod.rs:196);
+    // a statement that starts with `{` skips the recursion guard entirely, so
+    // 200 levels parse cleanly. The structural guard fires at depth 513.
+    let depth = 600;
     let mut code = String::new();
 
     // Opening braces
@@ -56,9 +64,14 @@ fn parser_depth_limit_nested_parens() {
     let result = parser.parse();
 
     assert!(result.is_err(), "Expected error for deeply nested parentheses");
+    let error = must_err(result);
+    // Parenthesized expressions are guarded by the recursion budget
+    // (`MAX_RECURSION_DEPTH = 128` -> `RecursionDepthExhausted`), not by the
+    // structural block guard. Match through the documented depth-limit
+    // predicate (perl-parser-core/src/syntax/error/mod.rs:1633).
     assert!(
-        matches!(must_err(result), ParseError::NestingTooDeep { .. }),
-        "Expected NestingTooDeep error for deeply nested parentheses"
+        error.is_recursion_limit(),
+        "Expected a depth-limit error for deeply nested parentheses, got: {error:?}"
     );
 }
 
@@ -83,9 +96,13 @@ fn parser_depth_limit_nested_arrays() {
     let result = parser.parse();
 
     assert!(result.is_err(), "Expected error for deeply nested arrays");
+    let error = must_err(result);
+    // Array literals deliberately double-charge the recursion budget
+    // (perl-parser-core/src/engine/parser/expressions/primary.rs:1165), so the
+    // stop is a recursion-limit stop, not a structural nesting stop.
     assert!(
-        matches!(must_err(result), ParseError::NestingTooDeep { .. }),
-        "Expected NestingTooDeep error for deeply nested arrays"
+        error.is_recursion_limit(),
+        "Expected a depth-limit error for deeply nested arrays, got: {error:?}"
     );
 }
 
@@ -137,9 +154,10 @@ fn parser_depth_limit_mixed_nesting() {
     let result = parser.parse();
 
     assert!(result.is_err(), "Expected error for mixed deep nesting");
+    let error = must_err(result);
     assert!(
-        matches!(must_err(result), ParseError::NestingTooDeep { .. }),
-        "Expected NestingTooDeep error for mixed deep nesting"
+        error.is_recursion_limit(),
+        "Expected a depth-limit error for mixed deep nesting, got: {error:?}"
     );
 }
 
@@ -164,9 +182,10 @@ fn parser_depth_limit_nested_control_flow() {
     let result = parser.parse();
 
     assert!(result.is_err(), "Expected error for deeply nested control flow");
+    let error = must_err(result);
     assert!(
-        matches!(must_err(result), ParseError::NestingTooDeep { .. }),
-        "Expected NestingTooDeep error for deeply nested control flow"
+        error.is_recursion_limit(),
+        "Expected a depth-limit error for deeply nested control flow, got: {error:?}"
     );
 }
 
@@ -212,8 +231,9 @@ fn parser_depth_limit_boundary_above() {
     let result = parser.parse();
 
     assert!(result.is_err(), "Expected error for nesting just above limit");
+    let error = must_err(result);
     assert!(
-        matches!(must_err(result), ParseError::NestingTooDeep { .. }),
-        "Expected NestingTooDeep error for nesting just above limit"
+        error.is_recursion_limit(),
+        "Expected a depth-limit error for nesting just above limit, got: {error:?}"
     );
 }

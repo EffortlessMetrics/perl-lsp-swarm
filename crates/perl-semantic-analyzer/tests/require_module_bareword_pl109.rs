@@ -323,12 +323,28 @@ fn recovered_require_does_not_disable_unquoted_bareword_globally() {
 
 #[test]
 fn demo_database_begin_eval_require_dbi_is_legal() {
+    // The demo fixture stopped hard-requiring DBI (#16591): it prints instead of
+    // connecting, so it has no require-module operand left to classify.
     let code = include_str!("../../../demo_workspace/lib/Database.pm");
-    assert_require_operand_role(code, &["DBI"]);
+    assert_require_operand_role(code, &[]);
+
+    // The shape the fixture used to carry — `BEGIN { eval { require DBI }; }` —
+    // must still classify DBI as a require-module operand rather than an
+    // expression bareword, so the demo can re-add it without a strict-subs
+    // regression.
+    let historical = "package Database;\nuse strict;\nuse warnings;\n\nBEGIN {\n    eval { require DBI };\n}\n\n1;\n";
+    assert_require_operand_role(historical, &["DBI"]);
+    let historical_issues = scope_issues_strict(historical);
+    assert!(
+        !has_unquoted(&historical_issues, "DBI"),
+        "BEGIN/eval require DBI must not be UnquotedBareword: {:?}",
+        unquoted_names(&historical_issues)
+    );
+
     let issues = scope_issues_strict(code);
     assert!(
         !has_unquoted(&issues, "DBI"),
-        "demo Database.pm require DBI must not be UnquotedBareword: {:?}",
+        "demo Database.pm must not report an UnquotedBareword for DBI: {:?}",
         unquoted_names(&issues)
     );
 }

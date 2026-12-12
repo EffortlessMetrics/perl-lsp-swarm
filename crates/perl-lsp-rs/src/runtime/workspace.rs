@@ -5035,7 +5035,8 @@ mod tests {
             .map_err(|_| "invalid document URI")?
             .to_string();
         server.test_apply_did_open(&doc, "use FolderScopedOnlyA;\n", 1)?;
-        server.publish_diagnostics(&doc);
+        // didOpen schedules the initial publication. Triggering another one
+        // manually would leave two potential sources for the baseline.
         let publications_for_doc = |messages: &[Value]| {
             messages
                 .iter()
@@ -5047,7 +5048,21 @@ mod tests {
                 })
                 .count()
         };
-        let initial_publications = publications_for_doc(&output.messages()?);
+        let wait_for_publication =
+            |previous: usize, phase: &str| -> Result<usize, Box<dyn std::error::Error>> {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    let count = publications_for_doc(&output.messages()?);
+                    if count > previous {
+                        return Ok(count);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!("{phase} did not publish diagnostics for {doc}").into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
+        let initial_publications = wait_for_publication(0, "didOpen")?;
 
         let pull = |payload: serde_json::Value| -> Result<(), Box<dyn std::error::Error>> {
             server.request_workspace_configuration_for_folders();
@@ -5066,6 +5081,11 @@ mod tests {
         };
 
         let before = server.workspace_identity_generation.load(Ordering::SeqCst);
+        // Detach the committed push ledger so the flip's republish reaches the
+        // wire even when its payload is identical to what the client already has
+        // (identical-content suppression, #18774). Without this, a correct
+        // refresh is indistinguishable from no refresh at all.
+        server.test_clear_committed_push_diagnostics();
         pull(json!({ "workspace": { "useSystemInc": true } }))?;
         let after_flip = server.workspace_identity_generation.load(Ordering::SeqCst);
         assert!(
@@ -5075,16 +5095,7 @@ mod tests {
         // The flip must also republish diagnostics for open documents on
         // the push path; identity invalidation alone would leave stale
         // PL701 publications on screen.
-        let refresh_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            if publications_for_doc(&output.messages()?) > initial_publications {
-                break;
-            }
-            if std::time::Instant::now() >= refresh_deadline {
-                return Err("pulled toggle flip did not republish open-document diagnostics".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_for_publication(initial_publications, "pulled useSystemInc flip")?;
 
         // Control: re-pulling the identical payload changes nothing, so no
         // further invalidation may fire.

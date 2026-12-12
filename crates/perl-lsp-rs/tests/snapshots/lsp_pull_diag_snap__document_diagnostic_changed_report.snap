@@ -1,6 +1,5 @@
 ---
 source: crates/perl-lsp-rs/tests/lsp_pull_diag_snap.rs
-assertion_line: 134
 expression: changed
 ---
 items:
@@ -113,24 +112,6 @@ items:
           uri: "file:///snapshot-changed.pl"
         message: "ℹ️ Under 'use strict', all variables must be declared before use. Use 'my' for lexical scope or 'our' for package variables."
     severity: 1
-    source: perl-lsp
-  - code: native.testing.require_use_warnings
-    data:
-      category: Syntax
-      code: native.testing.require_use_warnings
-      explanation: Always use warnings to catch potential issues
-      fixable: true
-      suppressionKey: native.testing.require_use_warnings
-      tags: []
-    message: Code does not use warnings
-    range:
-      end:
-        character: 0
-        line: 0
-      start:
-        character: 0
-        line: 0
-    severity: 2
     source: perl-lsp
 kind: full
 resultId: "<stable-result-id>"
