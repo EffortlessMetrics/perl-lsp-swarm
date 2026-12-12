@@ -91,8 +91,11 @@ pub(crate) fn pre_push_hook_script() -> &'static str {
     // it with include_str! instead of a second hand-maintained copy removes the
     // drift the parity test below used to police, and keeps shell text out of a
     // Rust string literal that static analysis would read as Rust seams (#17484).
-    include_str!("../../../hooks/pre-push")
+    PRE_PUSH_HOOK
 }
+
+/// The checked-in `hooks/pre-push`, byte for byte.
+const PRE_PUSH_HOOK: &str = include_str!("../../../hooks/pre-push");
 
 /// Worktree-relative hooks directory managed by the installer (#17414 rule C).
 ///
@@ -498,8 +501,11 @@ mod tests {
         // assertion, so the embedded hook's content is observed by a plain
         // oracle and not only by the file-parity comparison below.
         let script = pre_push_hook_script();
-        assert!(script.starts_with("#!/usr/bin/env bash\n"));
-        assert!(script.contains("# pre-push-hook-version: 4\n"));
+        assert_eq!(script.lines().next(), Some("#!/usr/bin/env bash"));
+        assert_eq!(
+            script.lines().find(|line| line.starts_with("# pre-push-hook-version:")),
+            Some("# pre-push-hook-version: 4")
+        );
         assert!(script.contains(
             "cargo run -q -p perl-ci-hygiene --bin resolve-package-name --locked -- \"crates/${SINGLE_CRATE_DIR}\""
         ));
