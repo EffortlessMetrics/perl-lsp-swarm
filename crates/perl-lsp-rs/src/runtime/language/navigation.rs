@@ -270,7 +270,9 @@ use crate::runtime::readiness::IndexReadinessPolicy;
 use crate::runtime::routing::{IndexAccessMode, route_index_access};
 
 mod core_modules;
-#[cfg(feature = "workspace")]
+// The route recognizer uses only parser facts. Its unit tests do not require
+// the workspace provider. The actual lookup still needs that feature.
+#[cfg(any(test, feature = "workspace"))]
 mod mojolicious_routes;
 mod xs_bootstrap;
 

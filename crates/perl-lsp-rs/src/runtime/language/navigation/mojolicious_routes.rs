@@ -234,10 +234,14 @@ mod tests {
         let parsed = snapshot(source)?;
         let root = parsed.ast().ok_or("missing AST")?;
         let action = source.find("list").ok_or("missing action")?;
-        let suffix = route_suffix_at(root, action).ok_or("missing query route")?;
-        assert_eq!(&source[suffix], "->to('user#list')");
-        assert_eq!(route_suffix_at(root, source.find("search").ok_or("path")?), None);
-        assert_eq!(route_suffix_at(root, source.find("notify").ok_or("mail")?), None);
+        let path = source.find("search").ok_or("missing path")?;
+        let mail = source.find("notify").ok_or("missing mail recipient")?;
+        let start = source.find("->to").ok_or("missing method")?;
+        let end = source.find(';').ok_or("missing terminator")?;
+        assert_eq!(route_suffix_at(root, action), Some(start..end));
+        assert_eq!(&source[start..end], "->to('user#list')");
+        assert_eq!(route_suffix_at(root, path), None);
+        assert_eq!(route_suffix_at(root, mail), None);
         Ok(())
     }
 
@@ -252,7 +256,8 @@ mod tests {
         let missing = ParsedSnapshot::from_parse_result(1, source, None, vec![]);
         assert!(!is_mojolicious_app(&missing, "Demo::App", source.len()));
         let duplicate = format!("{source} use Mojo::Base 'Mojolicious';");
-        assert!(!is_mojolicious_app(&snapshot(&duplicate)?, "Demo::App", duplicate.len()));
+        let parsed_twice = snapshot(&duplicate)?;
+        assert!(!is_mojolicious_app(&parsed_twice, "Demo::App", duplicate.len()));
         Ok(())
     }
 
@@ -283,7 +288,54 @@ mod tests {
         }
         let other = "package Demo::App; $r->get('/')->to('admin-user#show');";
         let cursor = other.find("show").ok_or("missing action")?;
-        assert_eq!(mojolicious_route_target(&snapshot(other)?, cursor), None);
+        let unrelated = snapshot(other)?;
+        assert_eq!(mojolicious_route_target(&unrelated, cursor), None);
+        Ok(())
+    }
+
+    #[test]
+    fn mojolicious_route_target_needs_a_tree_and_a_named_controller() -> Result<(), String> {
+        let source =
+            "package Demo::App; use Mojo::Base 'Mojolicious'; $r->get('/')->to('user#show');";
+        let cursor = source.find("show").ok_or("missing action")?;
+        let missing = ParsedSnapshot::from_parse_result(1, source, None, vec![]);
+        let parsed = snapshot(source)?;
+        assert!(missing.ast().is_none());
+        assert!(parsed.ast().is_some());
+        assert_eq!(mojolicious_route_target(&missing, cursor), None);
+        assert_eq!(
+            mojolicious_route_target(&parsed, cursor),
+            Some(("Demo::Controller::User".to_owned(), "show"))
+        );
+        let malformed = source.replace("user#show", "----#show");
+        let unnamed = snapshot(&malformed)?;
+        assert_eq!(mojolicious_route_target(&unnamed, cursor), None);
+        assert_eq!(mojolicious_app_root("  "), None);
+        assert_eq!(mojolicious_app_root("Demo::App").as_deref(), Some("Demo"));
+        assert_eq!(normalize_mojolicious_controller_name("----"), None);
+        assert_eq!(
+            normalize_mojolicious_controller_name("admin-user").as_deref(),
+            Some("Admin::User")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn route_patterns_reject_incomplete_targets() {
+        use perl_tdd_support::must;
+
+        assert!(!must(get_mojo_string_route_regex()).is_match("->to('user#')"));
+        assert!(!must(get_mojo_kv_route_regex()).is_match("->to(controller => 'user')"));
+        assert!(!must(get_mojo_kv_route_regex_action_first()).is_match("->to(action => 'show')"));
+    }
+
+    #[test]
+    fn action_first_captures_do_not_reverse_the_operands() -> Result<(), String> {
+        let pattern = perl_tdd_support::must(get_mojo_kv_route_regex_action_first());
+        let call = "->to(action => 'show', controller => 'user')";
+        let captures = pattern.captures(call).ok_or("missing route")?;
+        assert_eq!(captures.name("controller").map(|value| value.as_str()), Some("user"));
+        assert_eq!(captures.name("action").map(|value| value.as_str()), Some("show"));
         Ok(())
     }
 }
