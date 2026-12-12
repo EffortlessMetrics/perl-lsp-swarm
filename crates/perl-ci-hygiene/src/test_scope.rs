@@ -806,21 +806,27 @@ fn head_is_declaration(head: &str) -> bool {
         "macro_rules!",
     ];
     let mut rest = head.trim_start();
-    if let Some(tail) = rest.strip_prefix("pub") {
+    // `pub` only as a whole word: a field named `publet` is not visibility.
+    if let Some(tail) = rest.strip_prefix("pub").filter(|tail| {
+        tail.starts_with(|character: char| character.is_whitespace() || character == '(')
+    }) {
         let tail = tail.trim_start();
         rest = match (tail.starts_with('('), tail.find(')')) {
             (true, Some(close)) => tail.get(close + 1..).unwrap_or(""),
             _ => tail,
         };
     }
+    let rest = rest.trim_start();
     let word: String = rest
-        .trim_start()
         .chars()
         .take_while(|character| {
             character.is_alphanumeric() || *character == '_' || *character == '!'
         })
         .collect();
-    KEYWORDS.contains(&word.as_str())
+    // `fn(u8) -> u8` heading a tuple field is a fn-pointer type, not a `fn` item.
+    let fn_pointer =
+        word == "fn" && rest.get(word.len()..).is_some_and(|tail| tail.starts_with('('));
+    KEYWORDS.contains(&word.as_str()) && !fn_pointer
 }
 
 /// The 1-based line on which the test-gated module headed at `head_line` ends.
@@ -2605,6 +2611,43 @@ mod tests {
         ensure!(
             test_scope_lines(source) == vec![2, 3],
             "`live` on line 4 is production, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_field_whose_name_starts_with_pub_still_ends_at_its_comma() -> Result<()> {
+        // `pub` is visibility only as a whole word. Stripped as a prefix,
+        // `publet` reads as `let`, a declaration, and its comma no longer ends
+        // the span.
+        let source = concat!(
+            "S {\n",
+            "    #[cfg(test)]\n",
+            "    publet: p.unwrap(),\n",
+            "    live: l.unwrap(),\n",
+            "}\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![2, 3],
+            "`live` on line 4 is production, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_gated_fn_pointer_tuple_field_ends_at_its_comma() -> Result<()> {
+        let source = concat!(
+            "S(\n",
+            "    #[cfg(test)]\n",
+            "    fn(u8) -> u8,\n",
+            "    live.unwrap(),\n",
+            ");\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![2, 3],
+            "line 4 is production, got {:?}",
             test_scope_lines(source),
         );
         Ok(())
