@@ -572,24 +572,17 @@ fn test_native_analyzer_policy_coverage() -> TestResult {
 
         let violations = result["violations"].as_array().ok_or("Should return violations")?;
 
-        // Only the missing pragma may be reported, once, under its PL alias.
-        // A native twin or a stray pragma warning on the clean file is a failure.
-        for policy in [
-            "PL100",
-            "PL101",
-            "native.testing.require_use_strict",
-            "native.testing.require_use_warnings",
-        ] {
-            let count = violations.iter().filter(|v| v["policy"].as_str() == Some(policy)).count();
-            assert_eq!(
-                count,
-                usize::from(expected_violation == Some(policy)),
-                "unexpected count for {policy} in {filename}: {violations:?}"
-            );
-        }
-        if expected_violation.is_none() {
-            assert!(violations.len() <= 1, "Clean file should have minimal violations");
-        }
+        // Compare the entire report. A duplicate, a native twin or an
+        // unrelated policy is a regression, including on the clean file.
+        let policies = violations
+            .iter()
+            .map(|row| row["policy"].as_str().ok_or("violation missing policy"))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            policies.as_slice(),
+            expected_violation.as_slice(),
+            "{filename}: {violations:?}"
+        );
     }
 
     Ok(())

@@ -411,7 +411,15 @@ fn transport_coincidence_dedup_stays_retired_for_upstream_merged_aliases() -> Re
     }
     let push = production_source("runtime/diagnostics.rs")?;
     let publish = function(&push, "fn publish_diagnostics(", "\n    }")?;
-    if !publish
+    // The payload captures the published rows. A later deduplication cannot
+    // affect those bytes, even if it precedes the sink commit.
+    let (before_commit, _) = publish
+        .split_once("match self.commit_push_diagnostics(")
+        .ok_or("missing push publication boundary")?;
+    let (before_payload, _) = before_commit
+        .split_once("let payload = publish_diagnostics_params(")
+        .ok_or("push must build its payload before committing")?;
+    if !before_payload
         .lines()
         .any(|line| line.trim() == "dedup_overlapping_diagnostics(&mut diagnostics);")
     {
