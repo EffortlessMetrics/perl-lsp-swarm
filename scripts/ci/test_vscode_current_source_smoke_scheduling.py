@@ -203,6 +203,45 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("if: always()", scheduling_step)
 
 
+    def test_native_inventory_uses_the_protected_ancestor_of_a_queued_predecessor(self):
+        import subprocess
+        import tempfile
+        import os
+
+        source = (ROOT / ".github/workflows/vscode-current-source-linux-smoke.yml").read_text()
+        block = source.split("      - name: Bind cumulative native VSIX comparison base\n", 1)[1]
+        script = block.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ, GIT_AUTHOR_NAME="fixture", GIT_COMMITTER_NAME="fixture",
+                       GIT_AUTHOR_EMAIL="fixture@example.invalid", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, env=env, text=True).strip()
+            git("init", "--quiet")
+            def commit(message):
+                git("commit", "--allow-empty", "--quiet", "-m", message)
+                return git("rev-parse", "HEAD")
+            protected = commit("protected main")
+            base = commit("queued predecessor")
+            group = commit("native head")
+            output = root / "output"
+            def run(candidate_base, candidate_head, claimed_head):
+                output.write_text("")
+                rc = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True,
+                                    env=env | dict(EVENT_BASE=candidate_base, EVENT_HEAD=candidate_head,
+                                                   GITHUB_SHA=claimed_head, GITHUB_OUTPUT=str(output))).returncode
+                return rc, output.read_text()
+            self.assertNotEqual(run(base, group, group)[0], 0)
+            git("update-ref", "refs/remotes/origin/main", protected)
+            self.assertEqual(run(base, group, group), (0, f"protected={protected}\n"))
+            for a, b, g in [(base, base, group), (base, base, base), ("bad", group, group)]:
+                status, receipt = run(a, b, g)
+                self.assertNotEqual(status, 0)
+                self.assertEqual(receipt, "")
+            git("update-ref", "refs/remotes/origin/main", group)
+            self.assertNotEqual(run(base, group, group)[0], 0)
+
+
 class FixtureTests(unittest.TestCase):
     def test_checked_multi_push_fixture_matches_classifier(self) -> None:
         fixture_path = FIXTURES / "multi_push_observed.v1.json"

@@ -458,7 +458,12 @@ class WorkflowControls(unittest.TestCase):
         run = "python3 -m unittest discover -s scripts/tests -p 'test_cargo_cohort.py' -v"
         self.assertIn('        run: ' + run, job.splitlines())
         self.assertNotIn('continue-on-error:', job)
-        self.assertNotIn('if:', job)
+        receipt = """      - name: Record completed native self-test
+        id: group_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py"""
+        self.assertTrue(job.rstrip().endswith(receipt))
+        self.assertNotIn('if:', job.rstrip().removesuffix(receipt))
         self.assertNotIn('|| true', job)
         if sys.platform != 'linux':
             return  # Existing owning job is Ubuntu; no native Windows claim.

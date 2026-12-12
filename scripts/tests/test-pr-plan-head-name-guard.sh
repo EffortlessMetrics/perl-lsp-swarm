@@ -65,7 +65,7 @@ for needle in (
     "name: PR Plan Trigger Guard",
     "on:",
     "  pull_request:",
-    "    branches: [master, main]",
+    "    branches: [master]",
     "    types: [opened, synchronize, reopened, ready_for_review]",
 ):
     if needle not in text:

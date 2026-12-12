@@ -1,7 +1,15 @@
 name: LSP 3.18 Claim Guard
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Completed native contract on this group and attempt
+        value: >-
+          ${{ jobs.claim-guard.outputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
   pull_request:
+    branches-ignore: [main]
     paths:
       - '.github/workflows/lsp-318-claim-guard.yml'
       - 'policy/ci-lane-whitelist.toml'
@@ -67,6 +75,8 @@ jobs:
       # #17236: validation needs no dev-profile optimization. Oct 12's
       # 590s job spent 522s on this build and 53s building Cargo test targets.
       CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+    outputs:
+      group_subject: ${{ steps.portfolio_receipt.outputs.subject }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -90,3 +100,16 @@ jobs:
 
       - name: Check generated LSP 3.18 matrix
         run: cargo xtask generate-lsp-318-matrix --check
+
+      - name: Record completed native PR contract
+        id: portfolio_receipt
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          GROUP: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GROUP" == "$GITHUB_SHA" && "$BASE" != "$GROUP" ]]
+          [[ "$(git rev-parse HEAD)" == "$GROUP" ]]
+          printf 'subject=%s:%s:%s:%s\n' "$BASE" "$GROUP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"

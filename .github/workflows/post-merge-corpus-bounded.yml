@@ -1,0 +1,66 @@
+name: Bounded CPAN corpus on the native group
+
+on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Base, group, run and attempt of the completed bounded sweep.
+        value: ${{ jobs.sweep.outputs.group_subject }}
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    if: github.event_name == 'merge_group' && github.event.action == 'checks_requested'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      group_subject: ${{ steps.portfolio_receipt.outputs.subject }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable (master)
+        with:
+          toolchain: 1.100.0
+
+      - name: Test bounded corpus routing and receipts
+        run: |
+          python3 -m pip install --disable-pip-version-check 'PyYAML==6.0.2'
+          python3 -B -m unittest scripts.ci.test_native_bounded_corpus
+
+      - name: Install and sweep the bounded CPAN corpus
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo xtask cpan-corpus install \
+            --dist-list .ci/cpan-top-50-distributions.txt \
+            --install-dir target/cpan-corpus-bounded
+          test -d "$GITHUB_WORKSPACE/target/cpan-corpus-bounded/lib/perl5"
+          report="$RUNNER_TEMP/bounded-sweep.json"
+          test ! -e "$report"
+          cargo xtask cpan-corpus sweep \
+            --install-dir target/cpan-corpus-bounded \
+            --output "$report"
+          jq -e --arg commit "$(git rev-parse --short HEAD)" '
+            .schema_version == 1 and .commit == $commit and .corpus_profile == "cpan" and
+            (.total_files | type == "number" and . > 0) and
+            (.clean_files | type == "number" and . >= 0) and .clean_files <= .total_files
+          ' "$report" > /dev/null
+
+      - name: Upload bounded corpus receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cpan-corpus-bounded-receipt-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bounded-sweep.json
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Record the completed native sweep
+        id: portfolio_receipt
+        if: success() && github.event_name == 'merge_group'
+        run: python3 -IB scripts/ci/self_test_group_receipt.py

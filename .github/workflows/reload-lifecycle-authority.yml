@@ -25,7 +25,7 @@ name: Reload Lifecycle Authority
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, '!main']  # Retain owned paths for native group selection.
     paths:
       - '.github/workflows/reload-lifecycle-authority.yml'
       - 'crates/**'

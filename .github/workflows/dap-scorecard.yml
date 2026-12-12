@@ -1,8 +1,15 @@
 name: DAP Scorecard
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Completed native contract on this group and attempt
+        value: >-
+          ${{ jobs.scorecard.outputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
   pull_request:
-    branches: [main, master]
+    branches: [master]
     paths:
       - 'crates/perl-dap/**'
       - 'crates/perl-lsp-rs-core/src/transport/framing.rs'
@@ -53,6 +60,8 @@ jobs:
     name: DAP runtime scorecard
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      group_subject: ${{ steps.portfolio_receipt.outputs.subject }}
     steps:
       - name: Check out exact candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -242,3 +251,14 @@ jobs:
             docs/project/status/dap.md
           if-no-files-found: ignore
           retention-days: 14
+
+      - name: Record completed native PR contract
+        id: portfolio_receipt
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"

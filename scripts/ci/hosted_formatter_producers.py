@@ -251,7 +251,26 @@ def undeclared_hosted_formatter_sites(workflows: dict[str, str]) -> list[str]:
     """
     undeclared: list[str] = []
     for path, text in sorted(workflows.items()):
-        for job_id, body in job_bodies(text).items():
+        jobs = job_bodies(text)
+        if path == CI_WORKFLOW and "legacy-rust-formatting" in jobs:
+            # Only this exact cold opt-in may run the canonical formatter a second way.
+            # Compare the entire job body after its routing header, including all receipts.
+            guarded = """  legacy-rust-formatting:
+    name: First-install Rust formatting
+    needs: draft-pr-check
+    if: >-
+      github.event_name == 'pull_request' && needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt)
+"""
+            canonical = """  rust-formatting:
+    name: Rust formatting
+    if: github.event_name != 'pull_request'
+"""
+            original = jobs.get(DEDICATED_JOB_ID, "")
+            legacy = jobs["legacy-rust-formatting"]
+            if (not original.startswith(canonical) or not legacy.startswith(guarded)
+                    or original[len(canonical):].rstrip() != legacy[len(guarded):].rstrip()):
+                raise AssertionError("first-install formatter must retain its guarded canonical worker")
+        for job_id, body in jobs.items():
             if not job_hosts_formatter_producer(body):
                 continue
             active = "\n".join(active_code_lines(body))
@@ -269,7 +288,7 @@ def undeclared_hosted_formatter_sites(workflows: dict[str, str]) -> list[str]:
                 declared = True
             if (
                 path == CI_WORKFLOW
-                and job_id == DEDICATED_JOB_ID
+                and job_id in {DEDICATED_JOB_ID, "legacy-rust-formatting"}
                 and has_receipt_producer
             ):
                 declared = True

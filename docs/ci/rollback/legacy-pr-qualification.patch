@@ -1,0 +1,397 @@
+diff --git a/.ci/ci-cache/cache-inventory.v1.json b/.ci/ci-cache/cache-inventory.v1.json
+index 3eb16ee1053fc07be77c91556026e53caf652af7..3add9221d48ef53dd11b1b045170761f337aad70 100644
+--- a/.ci/ci-cache/cache-inventory.v1.json
++++ b/.ci/ci-cache/cache-inventory.v1.json
+@@ -684,7 +684,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -718,7 +718,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "(github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "(github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -752,7 +752,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -786,7 +786,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -820,7 +820,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -888,7 +888,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "(github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "(github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -922,7 +922,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "(github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && ((github.event_name == 'merge_group' || github.event_name == 'pull_request') && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "(github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && ((github.event_name == 'merge_group' || github.event_name == 'pull_request') && needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": "(github.event_name == 'pull_request' || needs.draft-pr-check.outputs.api_scope == 'true')",
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+@@ -956,7 +956,7 @@
+       ],
+       "candidate_event_reachability": "reachable",
+       "executed_subject": "candidate",
+-      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
++      "job_condition": "!cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' && (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') && (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) && (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')",
+       "step_condition": null,
+       "save_condition": "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}",
+       "save_authority_source": "ref_guard",
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 8a24cb8a4699e8f51b2930e7d498754e75fb6a6e..09b89f35c6c0135a5da807f6bca1bd5148c916e4 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -274,7 +274,7 @@ jobs:
+     runs-on: ubuntu-24.04
+     timeout-minutes: 4
+     outputs:
+-      legacy_execution: ${{ steps.bootstrap.outputs.legacy_execution }}
++      full_pr_subject: ${{ steps.guard.outputs.full_pr_subject }}
+       run_ci: ${{ steps.guard.outputs.run_ci }}
+       subject: ${{ steps.guard.outputs.subject }}
+       api_scope: ${{ steps.bootstrap.outputs.legacy_execution && 'true' || steps.facade.outputs.selected }}
+@@ -288,7 +288,7 @@ jobs:
+         run: |
+           set -euo pipefail
+           printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+-          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
++          export FIRST_INSTALL_WORKFLOWS='3a0b4281ad9f57a5abaa52191b2b0ca2b808345f7375a1f9988dad07efa7c0d6'
+           unset BASH_ENV
+           exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+
+@@ -325,6 +325,7 @@ jobs:
+               else
+                 [[ -z "${LEGACY_EXECUTION:-}" && "$BOOTSTRAP_SUBJECT" == "$expected" ]]
+               fi
++              printf 'full_pr_subject=%s\n' "$expected" >> "$GITHUB_OUTPUT"
+               ;;
+             push)
+               [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/master ]]
+@@ -394,7 +395,7 @@ jobs:
+     if: >-
+       !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+       (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
+-      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
++      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
+     outputs:
+       windows_runner: ${{ steps.scope.outputs.windows_runner }}
+@@ -538,7 +539,7 @@ jobs:
+     continue-on-error: true
+     needs: [draft-pr-check, preflight-latest-check, conflict-markers]
+     if: >-
+-      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
++      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+       ((github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+       needs.draft-pr-check.outputs.run_ci == 'true' &&
+       needs.preflight-latest-check.outputs.is_latest == 'true')
+@@ -661,7 +662,7 @@ jobs:
+         run: |
+           set -euo pipefail
+           printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+-          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
++          export FIRST_INSTALL_WORKFLOWS='3a0b4281ad9f57a5abaa52191b2b0ca2b808345f7375a1f9988dad07efa7c0d6'
+           unset BASH_ENV
+           exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+
+@@ -699,7 +700,7 @@ jobs:
+         run: |
+           set -euo pipefail
+           printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+-          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
++          export FIRST_INSTALL_WORKFLOWS='3a0b4281ad9f57a5abaa52191b2b0ca2b808345f7375a1f9988dad07efa7c0d6'
+           unset BASH_ENV
+           exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+
+@@ -809,7 +810,7 @@ jobs:
+     name: Legacy public API qualification
+     if: >-
+       github.event_name == 'pull_request' && github.run_attempt == 1 &&
+-      needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt) &&
++      needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt) &&
+       needs.preflight-latest-check.result == 'success' && needs.conflict-markers.result == 'success'
+     needs: [draft-pr-check, preflight-latest-check, conflict-markers]
+     runs-on: ubuntu-24.04
+@@ -880,7 +881,7 @@ jobs:
+     timeout-minutes: 25
+     needs: [draft-pr-check, preflight-latest-check, conflict-markers]
+     if: >-
+-      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
++      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+       ((github.event_name == 'merge_group' || github.event_name == 'pull_request') &&
+       needs.draft-pr-check.outputs.run_ci == 'true' &&
+       needs.preflight-latest-check.outputs.is_latest == 'true')
+@@ -987,7 +988,7 @@ jobs:
+     if: >-
+       !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+       (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
+-      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
++      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
+     # #11943 bound arm: the tier's single CARGO_TARGET_DIR measured 83 GiB on
+     # cold-cache branches (runs 32697324730 / 32697144932) against ~83-84 GiB of
+@@ -1483,7 +1484,7 @@ jobs:
+     if: >-
+       !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+       (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
+-      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
++      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
+     # #19045: sibling of pr-smoke that runs the pr_fast tier without the
+     # fatal pre-flight floor, so the tier emits verdicts again. pr-smoke
+@@ -1998,7 +1999,7 @@ jobs:
+     # + conflict guard to reduce end-to-end merge-gate wall time.
+     needs: [draft-pr-check, conflict-markers, preflight-latest-check]
+     if: >-
+-      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
++      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
+     strategy:
+       fail-fast: false
+@@ -2521,7 +2522,7 @@ jobs:
+     # successful by GitHub protection. The classifier emits explicit scoped
+     # no-ops for draft/superseded routes and fails closed otherwise.
+     if: >-
+-      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
++      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+       (always())
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+@@ -2652,7 +2653,7 @@ jobs:
+     if: >-
+       !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+       (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
+-      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
++      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
+     # Run on every PR push — advisory UX regression evidence (not branch-protection
+     # required; see .ci/policies/required-checks.toml for this job).
+@@ -2934,7 +2935,7 @@ jobs:
+         run: |
+           set -euo pipefail
+           printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+-          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
++          export FIRST_INSTALL_WORKFLOWS='3a0b4281ad9f57a5abaa52191b2b0ca2b808345f7375a1f9988dad07efa7c0d6'
+           unset BASH_ENV
+           exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+
+@@ -2980,7 +2981,7 @@ jobs:
+         run: |
+           set -euo pipefail
+           printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+-          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
++          export FIRST_INSTALL_WORKFLOWS='3a0b4281ad9f57a5abaa52191b2b0ca2b808345f7375a1f9988dad07efa7c0d6'
+           unset BASH_ENV
+           exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+
+@@ -2992,7 +2993,7 @@ jobs:
+     if: >-
+       !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+       (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
+-      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
++      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+@@ -3169,7 +3170,7 @@ jobs:
+     name: First-install Rust formatting
+     needs: draft-pr-check
+     if: >-
+-      github.event_name == 'pull_request' && needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt)
++      github.event_name == 'pull_request' && needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt)
+     runs-on: ubuntu-24.04
+     timeout-minutes: 10
+     env:
+diff --git a/.github/workflows/em-ci-routed-rust.yml b/.github/workflows/em-ci-routed-rust.yml
+index 15b5d7f288795ec3802fc6b25ef23dbde161e4b5..0cd61de0f09ffb24da122803de8466907fbd8b0a 100644
+--- a/.github/workflows/em-ci-routed-rust.yml
++++ b/.github/workflows/em-ci-routed-rust.yml
+@@ -291,7 +291,7 @@ jobs:
+         run: |
+           set -euo pipefail
+           printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+-          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
++          export FIRST_INSTALL_WORKFLOWS='3a0b4281ad9f57a5abaa52191b2b0ca2b808345f7375a1f9988dad07efa7c0d6'
+           unset BASH_ENV
+           exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+
+@@ -857,7 +857,7 @@ jobs:
+         run: |
+           set -euo pipefail
+           printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+-          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
++          export FIRST_INSTALL_WORKFLOWS='3a0b4281ad9f57a5abaa52191b2b0ca2b808345f7375a1f9988dad07efa7c0d6'
+           unset BASH_ENV
+           exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+
+@@ -1713,6 +1713,6 @@ jobs:
+         run: |
+           set -euo pipefail
+           printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+-          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
++          export FIRST_INSTALL_WORKFLOWS='3a0b4281ad9f57a5abaa52191b2b0ca2b808345f7375a1f9988dad07efa7c0d6'
+           unset BASH_ENV
+           exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+diff --git a/.github/workflows/ripr.yml b/.github/workflows/ripr.yml
+index cdc2847776115c7640322cd0a9979c1ad6c62c4f..6e509fe1e435d8f655fd15d357baae61d9f75232 100644
+--- a/.github/workflows/ripr.yml
++++ b/.github/workflows/ripr.yml
+@@ -327,7 +327,7 @@ jobs:
+         run: |
+           set -euo pipefail
+           printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+-          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
++          export FIRST_INSTALL_WORKFLOWS='3a0b4281ad9f57a5abaa52191b2b0ca2b808345f7375a1f9988dad07efa7c0d6'
+           unset BASH_ENV
+           exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+
+@@ -966,7 +966,7 @@ jobs:
+         run: |
+           set -euo pipefail
+           printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+-          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
++          export FIRST_INSTALL_WORKFLOWS='3a0b4281ad9f57a5abaa52191b2b0ca2b808345f7375a1f9988dad07efa7c0d6'
+           unset BASH_ENV
+           exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+
+@@ -2672,6 +2672,6 @@ jobs:
+         run: |
+           set -euo pipefail
+           printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+-          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
++          export FIRST_INSTALL_WORKFLOWS='3a0b4281ad9f57a5abaa52191b2b0ca2b808345f7375a1f9988dad07efa7c0d6'
+           unset BASH_ENV
+           exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+diff --git a/scripts/ci/hosted_formatter_producers.py b/scripts/ci/hosted_formatter_producers.py
+index ba7f04a608602fc90ea6a211d886c6d2cb8b8cdc..c8f0c2c0893acea968c4e1a5cea20e79287192b9 100644
+--- a/scripts/ci/hosted_formatter_producers.py
++++ b/scripts/ci/hosted_formatter_producers.py
+@@ -253,13 +253,13 @@ def undeclared_hosted_formatter_sites(workflows: dict[str, str]) -> list[str]:
+     for path, text in sorted(workflows.items()):
+         jobs = job_bodies(text)
+         if path == CI_WORKFLOW and "legacy-rust-formatting" in jobs:
+-            # Only this exact cold opt-in may run the canonical formatter a second way.
++            # Only this exact paid PR subject may run the canonical formatter a second way.
+             # Compare the entire job body after its routing header, including all receipts.
+             guarded = """  legacy-rust-formatting:
+     name: First-install Rust formatting
+     needs: draft-pr-check
+     if: >-
+-      github.event_name == 'pull_request' && needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt)
++      github.event_name == 'pull_request' && needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt)
+ """
+             canonical = """  rust-formatting:
+     name: Rust formatting
+@@ -269,7 +269,7 @@ def undeclared_hosted_formatter_sites(workflows: dict[str, str]) -> list[str]:
+             legacy = jobs["legacy-rust-formatting"]
+             if (not original.startswith(canonical) or not legacy.startswith(guarded)
+                     or original[len(canonical):].rstrip() != legacy[len(guarded):].rstrip()):
+-                raise AssertionError("first-install formatter must retain its guarded canonical worker")
++                raise AssertionError("paid legacy formatter must retain its guarded canonical worker")
+         for job_id, body in jobs.items():
+             if not job_hosts_formatter_producer(body):
+                 continue
+diff --git a/scripts/ci/test_cache_writer_authority_13924.py b/scripts/ci/test_cache_writer_authority_13924.py
+index b3bd36a7405bcb98388c3f1d99c73be4d5e5e5c2..2e61bbba56051e4dcef59b5266c6adfb450ef513 100644
+--- a/scripts/ci/test_cache_writer_authority_13924.py
++++ b/scripts/ci/test_cache_writer_authority_13924.py
+@@ -38,7 +38,7 @@ EXPECTED_CACHES = {
+ # Keep admission and restoration distinct from the protected branch save rule.
+ # A paid PR can restore only after the router binds the complete current subject.
+ PR_SUBJECT = (
+-    "needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', "
++    "needs.draft-pr-check.outputs.full_pr_subject == format('{0}:{1}:{2}:{3}:{4}', "
+     "github.event.pull_request.base.sha, github.event.pull_request.head.sha, "
+     "github.sha, github.run_id, github.run_attempt)"
+ )
+diff --git a/scripts/ci/test_hosted_formatter_producers.py b/scripts/ci/test_hosted_formatter_producers.py
+index 6eea93ba7806c99ce5678fca8edd5211aa58781b..1c38f5938c4ce45162e652018ec040bb784734ed 100644
+--- a/scripts/ci/test_hosted_formatter_producers.py
++++ b/scripts/ci/test_hosted_formatter_producers.py
+@@ -180,9 +180,9 @@ class HostedFormatterProducerTests(unittest.TestCase):
+         with self.assertRaisesRegex(AssertionError, "local pr-fast fmt gate must remain"):
+             self.validate(gate_policy=broken)
+
+-    def test_cold_formatter_cannot_drop_the_authenticated_request_or_change_its_worker(self) -> None:
++    def test_paid_legacy_formatter_cannot_drop_the_authenticated_request_or_change_its_worker(self) -> None:
+         prefix, legacy = self.retired_ci.split("  legacy-rust-formatting:", 1)
+-        for original, changed in [("needs.draft-pr-check.outputs.legacy_execution", "'yes'"),
++        for original, changed in [("needs.draft-pr-check.outputs.full_pr_subject", "'yes'"),
+                                   ("scripts/ci/verify_rustfmt_receipt.py", "true")]:
+             with self.subTest(changed=changed), self.assertRaisesRegex(AssertionError, "guarded canonical worker"):
+                 self.validate(ci=prefix + "  legacy-rust-formatting:" + legacy.replace(original, changed))
+diff --git a/scripts/ci/validate_gate_enforcement_contract.py b/scripts/ci/validate_gate_enforcement_contract.py
+index 0fddc8aac7f4c8fdb40237be77962f9508cb6b20..ceca4f35f1e941bc2d930c17a5f3b3ac3b407c8f 100755
+--- a/scripts/ci/validate_gate_enforcement_contract.py
++++ b/scripts/ci/validate_gate_enforcement_contract.py
+@@ -491,9 +491,9 @@ ADMISSION_SHA256 = "248a2cf116bc0e95f26688d182e1c045ec7b40cbe0f6565b9466b0430837
+ # The branch and event tell us which label can be displayed. The reviewed whole
+ # workflow binds that expression to its router, incumbent worker and terminal.
+ PAID_PRODUCT_WORKFLOW_SHA256 = {
+-    ".github/workflows/ci.yml": "eef0b181a2ee34c49ffddf7d7ca8b3315482fa92d7e62cc4f22919a1f65d9bba",
+-    ".github/workflows/em-ci-routed-rust.yml": "2b72cfdc4480fe59a5cdd9b54bdd5b6783bc09a0c5853235dbe90785005f9c53",
+-    ".github/workflows/ripr.yml": "54052301f605c212b2dcb434861c5e5f27ed374b9f6963946ba624cf1c1128ed",
++    ".github/workflows/ci.yml": "f1e42914adf291f24f6fd9fb48d36efd11112dd33264043b0c465d09617cf902",
++    ".github/workflows/em-ci-routed-rust.yml": "e65c94f704301b79dcf6d5dfc023ed6b16215237e0db2dd049d48515a2e927a7",
++    ".github/workflows/ripr.yml": "725cc9b603b0290f640a3ca9da33eff6a849b22779d177f5cbe2fc6e15864045",
+ }
+ EVENT_NAME_SWITCH = re.compile(
+     r"\$\{\{\s*github\.event_name\s*==\s*'([a-z_]+)'\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\}\}"
+diff --git a/xtask/src/tasks/workflow_trigger_lint.rs b/xtask/src/tasks/workflow_trigger_lint.rs
+index d67b07bbba318e9aed9bd1deab7c0b735b501858..873541c4d695029de0d3e927134fbcfc1b48ca79 100644
+--- a/xtask/src/tasks/workflow_trigger_lint.rs
++++ b/xtask/src/tasks/workflow_trigger_lint.rs
+@@ -457,13 +457,13 @@ fn evaluate_scoped_entry(
+     // Any changed source must earn a fresh digest against the bootstrap event tests.
+     let bootstrap_digest = match workflow.as_str() {
+         ".github/workflows/ci.yml" => {
+-            Some("eef0b181a2ee34c49ffddf7d7ca8b3315482fa92d7e62cc4f22919a1f65d9bba")
++            Some("f1e42914adf291f24f6fd9fb48d36efd11112dd33264043b0c465d09617cf902")
+         }
+         ".github/workflows/em-ci-routed-rust.yml" => {
+-            Some("2b72cfdc4480fe59a5cdd9b54bdd5b6783bc09a0c5853235dbe90785005f9c53")
++            Some("e65c94f704301b79dcf6d5dfc023ed6b16215237e0db2dd049d48515a2e927a7")
+         }
+         ".github/workflows/ripr.yml" => {
+-            Some("54052301f605c212b2dcb434861c5e5f27ed374b9f6963946ba624cf1c1128ed")
++            Some("725cc9b603b0290f640a3ca9da33eff6a849b22779d177f5cbe2fc6e15864045")
+         }
+         _ => None,
+     };
