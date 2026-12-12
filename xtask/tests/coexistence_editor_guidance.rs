@@ -1,5 +1,5 @@
 // Integration test: assertion helpers carry failure messages.
-#![allow(clippy::expect_used, clippy::panic)]
+#![allow(clippy::expect_used)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,15 +22,14 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn read(relative: &str) -> String {
+fn read(relative: &str) -> Result<String, String> {
     let path = workspace_root().join(relative);
-    fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
+    fs::read_to_string(&path).map_err(|error| format!("failed to read {}: {error}", path.display()))
 }
 
 #[test]
-fn coexistence_doc_states_non_vscode_boundary_and_vs_code_command() {
-    let doc = read(COEXISTENCE_DOC);
+fn coexistence_doc_states_non_vscode_boundary_and_vs_code_command() -> Result<(), String> {
+    let doc = read(COEXISTENCE_DOC)?;
     for needle in [
         "run the VS Code coexistence detector",
         "Show Coexistence Status",
@@ -40,15 +39,17 @@ fn coexistence_doc_states_non_vscode_boundary_and_vs_code_command() {
     ] {
         assert!(doc.contains(needle), "COEXISTENCE.md must contain {needle:?}");
     }
+    Ok(())
 }
 
 #[test]
-fn non_vscode_editor_guides_link_coexistence_guidance() {
+fn non_vscode_editor_guides_link_coexistence_guidance() -> Result<(), String> {
     for guide in NON_VSCODE_EDITOR_GUIDES {
-        let body = read(guide);
+        let body = read(guide)?;
         assert!(
             body.contains("COEXISTENCE.md"),
             "{guide} must link to COEXISTENCE.md for honest coexistence boundaries (#7214)"
         );
     }
+    Ok(())
 }
