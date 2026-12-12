@@ -1012,6 +1012,131 @@ fn test_did_close_after_change_storm_drains_background_index_tasks()
     Ok(())
 }
 
+/// A private candidate must neither stall other documents nor cross
+/// close/reopen, even if the replacement has the same generation number.
+#[cfg(feature = "workspace")]
+#[test]
+fn prepared_edit_allows_unrelated_close_and_rechecks_reopened_instance()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::mpsc::channel;
+    use std::thread;
+
+    let server = Arc::new(LspServer::new());
+    let uri = "file:///test_private_edit.pl";
+    let other = "file:///test_unrelated_close.pl";
+    let open = |uri: &str, source: &str| {
+        server.did_open(json!({
+            "textDocument": { "uri": uri, "languageId": "perl", "version": 1, "text": source }
+        }))
+    };
+    open(uri, "package Held; sub original { 1 } 1;")?;
+    open(other, "package Unrelated; sub other { 1 } 1;")?;
+    let index = server.workspace_index().ok_or("missing workspace index")?;
+    let (ready, prepared) = channel();
+    let (resume, release) = channel();
+    crate::runtime::readiness::set_indexing_commit_gate(
+        &server.live_index_prepared_gate,
+        ready,
+        release,
+    );
+    let editor = Arc::clone(&server);
+    let old = thread::spawn(move || {
+        editor.handle_did_change(Some(json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": "package Held; sub obsolete { 2 } 1;" }]
+        })))
+    });
+    prepared.recv_timeout(Duration::from_secs(5))?;
+    assert!(
+        server.indexing_transition_lock.try_lock().is_some(),
+        "preparation held the transition"
+    );
+    assert!(index.find_definition("Held::original").is_some());
+    assert!(index.find_definition("Held::obsolete").is_none());
+
+    let close = |uri: &str| server.handle_did_close(Some(json!({ "textDocument": { "uri": uri }})));
+    close(other)?;
+    assert!(!server.document_is_open(other));
+    close(uri)?;
+    open(uri, "package Held; sub reopened { 3 } 1;")?;
+    let replacement = "package Held; sub current { 4 } 1;";
+    server.handle_did_change(Some(json!({
+        "textDocument": { "uri": uri, "version": 2 },
+        "contentChanges": [{ "text": replacement }]
+    })))?;
+    resume.send(())?;
+    old.join().map_err(|_| "old edit thread panicked")??;
+    assert!(index.find_definition("Held::current").is_some());
+    assert!(index.find_definition("Held::obsolete").is_none());
+    assert_eq!(index.document_store().get(uri).ok_or("missing replacement")?.text(), replacement);
+    assert_eq!(server.pending_index_task_count.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+/// Stop the actual change task after its freshness check, then observe
+/// close immediately before eviction. Both must own the same transition
+/// lock at their respective mutation points.
+#[cfg(feature = "workspace")]
+#[test]
+fn test_deferred_index_commit_serializes_with_did_close() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::sync::mpsc::channel;
+    use std::thread;
+
+    let server = Arc::new(LspServer::new());
+    let uri = "file:///test_transition_lock_gate.pl";
+    // Without a Tokio runtime didOpen settles inline. Run the same didChange
+    // task on a joinable thread so no earlier work can satisfy either gate.
+    server.did_open(json!({
+        "textDocument": {
+            "uri": uri, "languageId": "perl", "version": 1,
+            "text": "package Gate::Lock; sub original { 1 } 1;"
+        }
+    }))?;
+    let index = server.workspace_index().ok_or("missing workspace index")?;
+    assert!(index.find_definition("Gate::Lock::original").is_some());
+
+    let (started, at_commit) = channel();
+    let (release_commit, release) = channel();
+    server.test_gate_indexing_commit(started, release);
+    let editor = Arc::clone(&server);
+    let change = thread::spawn(move || {
+        editor.handle_did_change(Some(json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": "package Gate::Lock; sub edited { 2 } 1;" }]
+        })))
+    });
+    at_commit.recv_timeout(Duration::from_secs(5))?;
+    let commit_locked = server.indexing_transition_lock.try_lock().is_none();
+
+    let (started, at_close) = channel();
+    let (release_close, release) = channel();
+    server.test_gate_indexing_commit(started, release);
+    let closer = Arc::clone(&server);
+    let close = thread::spawn(move || {
+        closer.handle_did_close(Some(json!({
+            "textDocument": { "uri": uri }
+        })))
+    });
+    release_commit.send(())?;
+    change.join().map_err(|_| "change thread panicked")??;
+    at_close.recv_timeout(Duration::from_secs(5))?;
+    // The change thread has exited, so only close can own this guard.
+    let close_locked = server.indexing_transition_lock.try_lock().is_none();
+    let edited = index.find_definition("Gate::Lock::edited").is_some();
+    release_close.send(())?;
+    close.join().map_err(|_| "close thread panicked")??;
+
+    assert!(commit_locked, "change committed without the transition lock");
+    assert!(close_locked, "close evicted without the transition lock");
+    assert!(edited, "change did not publish before close");
+    assert!(!server.document_is_open(uri));
+    assert!(index.file_symbols(uri).is_empty());
+    assert!(index.document_store().get(uri).is_none());
+    assert_eq!(server.pending_index_task_count.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
 #[test]
 fn test_diagnostics_churn_drains_retained_state_after_close_delete()
 -> Result<(), Box<dyn std::error::Error>> {
