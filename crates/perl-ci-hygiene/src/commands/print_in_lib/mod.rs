@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use crate::{
     display_path, production_source_files_for_ci_checks, read_lines, read_usize_file,
-    test_scope::{cfg_test_spans, line_is_test_scope},
+    test_scope::{TestOnlyFeatures, cfg_test_spans_with, line_is_test_scope},
 };
 
 use self::allow_scopes::{
@@ -40,6 +40,7 @@ fn scan_offenders(repo_root: &Path) -> Result<Vec<String>> {
     let debug_attr_re = regex_from_static(&DEBUG_ASSERTIONS_ATTR_RE, "debug assertions attribute")?;
     let mut offenders = Vec::new();
 
+    let test_only_features = TestOnlyFeatures::load(repo_root)?;
     for path in production_source_files_for_ci_checks(repo_root)? {
         if is_excluded_for_print_check(&path) {
             continue;
@@ -52,7 +53,7 @@ fn scan_offenders(repo_root: &Path) -> Result<Vec<String>> {
             continue;
         }
 
-        let test_spans = cfg_test_spans(&lines);
+        let test_spans = cfg_test_spans_with(&lines, &test_only_features.for_file(&path));
 
         let mut debug_assertions_scope = PrintAllowScope::default();
         let mut print_allow_scope = PrintAllowScope::default();

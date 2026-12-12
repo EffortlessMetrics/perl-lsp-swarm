@@ -49,7 +49,7 @@ use crate::process::{
     command_with_output, command_with_output_all, command_with_output_allow_empty_match,
     command_with_output_allow_failure,
 };
-use crate::test_scope::{cfg_test_spans, line_is_test_scope};
+use crate::test_scope::{TestOnlyFeatures, cfg_test_spans_with, line_is_test_scope};
 
 const RED: &str = "\x1b[0;31m";
 const GREEN: &str = "\x1b[0;32m";
@@ -1649,6 +1649,7 @@ fn count_pattern_outside_test_scope(
     path: &Path,
     pattern: &Regex,
     exclude_self_context: bool,
+    test_only_features: &TestOnlyFeatures,
 ) -> Result<Vec<(usize, String)>> {
     let mut out = Vec::new();
     let lines = read_lines(path)?;
@@ -1656,7 +1657,7 @@ fn count_pattern_outside_test_scope(
     // a production match after `mod tests { … }` was previously never seen
     // (#16523). The panic-inventory sweep keeps the start-line reader, because
     // there over-inclusion is the safe direction.
-    let test_spans = cfg_test_spans(&lines);
+    let test_spans = cfg_test_spans_with(&lines, &test_only_features.for_file(path));
     for (index, line) in lines.iter().enumerate() {
         let line_number = index + 1;
         if line_is_test_scope(&test_spans, line_number) {
@@ -2396,11 +2397,12 @@ fn cmd_check_unsafe_prod(repo_root: &Path) -> Result<i32> {
     let mut bare_unsafe: Vec<String> = Vec::new();
 
     let sources = production_source_files_for_ci_checks(repo_root)?;
+    let test_only_features = TestOnlyFeatures::load(repo_root)?;
 
     for path in sources.iter() {
         let rel = display_path(repo_root, path);
         let lines = read_lines(path)?;
-        let test_spans = cfg_test_spans(&lines);
+        let test_spans = cfg_test_spans_with(&lines, &test_only_features.for_file(path));
         for (idx, line) in lines.iter().enumerate() {
             let line_no = idx + 1;
             if line_is_test_scope(&test_spans, line_no) {
@@ -2508,9 +2510,12 @@ fn run_module_ratchet(
         println!();
         return Ok(0);
     }
+    let test_only_features = TestOnlyFeatures::load(repo_root)?;
     let mut offenders = Vec::new();
     for path in walk_rs_files(dir) {
-        for (line_no, text) in count_pattern_outside_test_scope(&path, pattern, false)? {
+        for (line_no, text) in
+            count_pattern_outside_test_scope(&path, pattern, false, &test_only_features)?
+        {
             offenders.push(format!("{}:{line_no}:{text}", display_path(repo_root, &path)));
         }
     }
@@ -2650,11 +2655,12 @@ pub(crate) fn scan_prod_unwraps_and_panics(repo_root: &Path) -> Result<ProdUnwra
     let mut panic_offenders = Vec::new();
 
     let sources = production_source_files_for_ci_checks(repo_root)?;
+    let test_only_features = TestOnlyFeatures::load(repo_root)?;
 
     for path in sources.iter() {
         let rel = display_path(repo_root, path);
         let lines = read_lines(path)?;
-        let test_spans = cfg_test_spans(&lines);
+        let test_spans = cfg_test_spans_with(&lines, &test_only_features.for_file(path));
         for (index, line) in lines.iter().enumerate() {
             let line_no = index + 1;
             if line_is_test_scope(&test_spans, line_no) {
@@ -4188,6 +4194,60 @@ mod tests {
         assert_eq!(exit, 1, "expected exit 1 when both checks fail");
 
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn check_unwraps_prod_skips_test_gated_items_and_registered_test_features() -> Result<()> {
+        // #17110, end to end: the scan reaches the item-level spans and the
+        // feature registry, not only the unit-level reader. Each test-only shape
+        // sits beside a production twin that must still be reported.
+        let root = unwraps_prod_dual_failure_fixture("gated_items")?;
+        std::fs::create_dir_all(root.join("policy"))?;
+        std::fs::write(
+            root.join("policy/cargo-feature-roles.toml"),
+            "[[feature]]\ncrate = \"demo\"\nname = \"test-api\"\nrole = \"test_only\"\n",
+        )?;
+        std::fs::write(
+            root.join("crates/demo/src/lib.rs"),
+            concat!(
+                "pub struct Sink;\n",
+                "#[cfg(test)]\n",
+                "impl Sink {\n",
+                "    fn drain(&self) { self.m.lock().unwrap(); }\n",
+                "    fn never(&self) { unreachable!(\"test\"); }\n",
+                "}\n",
+                "pub fn build() -> S {\n",
+                "    S {\n",
+                "        #[cfg(test)]\n",
+                "        checkpoint: c.expect(\"test\"),\n",
+                "        live: l.expect(\"production\"),\n",
+                "    }\n",
+                "}\n",
+                "pub fn run() {\n",
+                "    #[cfg(any(test, feature = \"test-api\"))]\n",
+                "    if armed() {\n",
+                "        panic!(\"injected\");\n",
+                "    }\n",
+                "    #[cfg(any(test, feature = \"workspace\"))]\n",
+                "    if armed() {\n",
+                "        panic!(\"production\");\n",
+                "    }\n",
+                "}\n",
+            ),
+        )?;
+        let report = scan_prod_unwraps_and_panics(&root)?;
+        let _ = std::fs::remove_dir_all(&root);
+        ensure!(
+            report.unwrap_offenders.len() == 1 && report.unwrap_offenders[0].contains("production"),
+            "only the production field's expect is an offender; got {:?}",
+            report.unwrap_offenders
+        );
+        ensure!(
+            report.panic_offenders.len() == 1 && report.panic_offenders[0].contains("production"),
+            "only the production-feature panic is an offender; got {:?}",
+            report.panic_offenders
+        );
         Ok(())
     }
 
