@@ -69,10 +69,12 @@ pub struct ScaffoldConfig {
     pub working_directory: Option<PathBuf>,
 }
 
-/// The single verdict a completed validation may emit.
+/// The single verdict a completed validation may emit. Shared with
+/// `publication_sync` so the release-sync surfaces keep one verdict vocabulary
+/// instead of each redefining `pass`/`blocked`/`not_proven`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Verdict {
+pub(crate) enum Verdict {
     Pass,
     Blocked,
     NotProven,
@@ -669,7 +671,10 @@ fn commit_changed_paths(commit: &str, directory: Option<&Path>) -> Result<Vec<St
     Ok(paths)
 }
 
-fn is_product_or_test_path(path: &str) -> bool {
+/// True when a repository path carries runtime, product, or test work. Shared
+/// with `publication_sync` so "this exclusion hides product work" has one
+/// definition across the release-sync surfaces.
+pub(crate) fn is_product_or_test_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     if normalized.split('/').any(|segment| PRODUCT_PATH_SEGMENTS.contains(&segment)) {
         return true;
@@ -1331,6 +1336,87 @@ mod tests {
             compute_population_digest(std::slice::from_ref(&changed)),
             "a subject change must change the digest"
         );
+    }
+
+    /// The publication-sync reconciliation fixture claims to be output of this
+    /// producer, so its `population_digest` must be the digest this producer
+    /// would actually write for the population it carries. It shipped an
+    /// all-zeroes placeholder beside an empty `target_unique_commits`, which
+    /// `compute_population_digest` cannot emit — an empty population feeds the
+    /// hasher nothing and hashes to e3b0c442…. Nothing caught it: the planner
+    /// that consumes the fixture validates only that the digest is 64
+    /// characters of lowercase hex.
+    ///
+    /// The expected value comes from calling this producer rather than from a
+    /// literal or a reimplementation of the algorithm, so the control cannot
+    /// agree with a changed digest format by construction.
+    #[test]
+    fn the_publication_sync_reconciliation_fixture_carries_a_producible_digest() -> Result<()> {
+        const FIXTURE: &[u8] =
+            include_bytes!("../../../fixtures/publication_sync/reconciliation_receipt.json");
+
+        /// One recorded commit, with every field required and strictly typed.
+        ///
+        /// Mirrors `ReceiptCommit`, the type this producer actually serializes:
+        /// `commit`, `subject` and `classification`, with no `parents`. Modelling
+        /// a different shape would make this control reject the very output it
+        /// claims to validate, and an empty `target_unique_commits` would hide
+        /// that for as long as the fixture stayed empty.
+        ///
+        /// Deliberately not read field-by-field out of a `Value` either: a
+        /// defaulting accessor turns a missing or mistyped `commit` or `subject`
+        /// into an empty string, so a receipt this producer could never emit
+        /// would still be hashed and certified below — the thing this control
+        /// exists to catch.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct FixtureCommit {
+            commit: String,
+            subject: String,
+            /// Present so the producer's real rows are accepted under
+            /// `deny_unknown_fields`. The digest does not read it.
+            #[allow(dead_code)]
+            classification: Option<String>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct FixtureReceipt {
+            population_digest: String,
+            target_unique_commits: Vec<FixtureCommit>,
+        }
+
+        // Premise: this parser accepts a row shaped the way the producer writes
+        // one. Without this the control passes vacuously while the fixture is
+        // empty and would start rejecting valid output the moment it is not.
+        serde_json::from_str::<FixtureCommit>(
+            r#"{"commit": "abc", "subject": "one", "classification": null}"#,
+        )
+        .context("the control's row parser rejects the shape this producer emits")?;
+
+        let FixtureReceipt { population_digest: declared, target_unique_commits } =
+            serde_json::from_slice(FIXTURE)
+                .context("the reconciliation fixture is not a receipt this producer could emit")?;
+        // `compute_population_digest` hashes `commit` and the normalised
+        // `subject` only, so the `parents` the emitted shape does not carry
+        // cannot affect the digest this control compares.
+        let population: Vec<CherryCommit> = target_unique_commits
+            .into_iter()
+            .map(|row| CherryCommit {
+                commit: row.commit,
+                subject: row.subject,
+                parents: Vec::new(),
+            })
+            .collect();
+
+        let producible = compute_population_digest(&population);
+        if declared != producible {
+            return Err(eyre!(
+                "the fixture declares population_digest {declared}, but this producer would write \
+                 {producible} for its {} recorded commit(s)",
+                population.len()
+            ));
+        }
+        Ok(())
     }
 
     #[test]
