@@ -344,7 +344,7 @@ class ParserIntegrationRunnerTests(unittest.TestCase):
         )
 
     @mock.patch.object(runner.subprocess, "run")
-    def test_execute_plans_runs_complete_denominator_after_failure(
+    def test_diagnostic_mode_runs_complete_denominator_after_failure(
         self,
         run: mock.Mock,
     ) -> None:
@@ -361,7 +361,7 @@ class ParserIntegrationRunnerTests(unittest.TestCase):
             )
         )
 
-        returncode, results = runner.execute_plans(plans)
+        returncode, results = runner.execute_plans(plans, execution_mode="diagnostic")
 
         self.assertEqual(returncode, 9)
         self.assertEqual(run.call_count, 2)
@@ -370,12 +370,185 @@ class ParserIntegrationRunnerTests(unittest.TestCase):
             ["failed", "passed"],
         )
 
+    @mock.patch.object(runner.subprocess, "run")
+    def test_qualification_stops_before_second_command_after_failure(
+        self, run: mock.Mock,
+    ) -> None:
+        run.side_effect = [
+            subprocess.CompletedProcess(["cargo"], 101),
+            subprocess.CompletedProcess(["cargo"], 0),
+        ]
+        plans = runner.load_targets(self.manifest([
+            self.target("parser.first", target="semantic_smoke_tests"),
+            self.target("parser.second", target="error_recovery_regression"),
+        ]))
+
+        returncode, results = runner.execute_plans(plans)
+
+        self.assertEqual(returncode, 101)
+        self.assertEqual(run.call_count, 1, "rejected qualification started another command")
+        self.assertEqual([row["id"] for row in results], [plan.proof_id for plan in plans])
+        self.assertEqual([row["result"] for row in results], ["failed", "unattempted"])
+        self.assertIsNone(results[1]["returncode"])
+        self.assertEqual(results[1]["stopped_after"], "parser.first")
+
+    @mock.patch.object(runner.subprocess, "run")
+    def test_qualification_preserves_success_before_rejection(
+        self, run: mock.Mock,
+    ) -> None:
+        run.side_effect = [
+            subprocess.CompletedProcess(["cargo"], 0),
+            subprocess.CompletedProcess(["cargo"], 9),
+        ]
+        plans = runner.load_targets(self.manifest([
+            self.target("parser.first", target="one"),
+            self.target("parser.second", target="two"),
+            self.target("parser.third", target="three"),
+        ]))
+
+        returncode, results = runner.execute_plans(plans)
+
+        self.assertEqual(returncode, 9)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual([row["result"] for row in results], ["passed", "failed", "unattempted"])
+        payload = runner.receipt_payload(
+            plans, results, manifest_sha256="a" * 64, lock_sha256="b" * 64,
+        )
+        self.assertEqual(payload["planned"], 3)
+        self.assertEqual(payload["executed"], 2)
+        self.assertEqual(payload["passed"], 1)
+        self.assertEqual(payload["failed"], 1)
+        self.assertEqual(payload["unattempted"], 1)
+
+    @mock.patch.object(runner.subprocess, "run")
+    def test_qualification_success_executes_all_selected_commands(
+        self, run: mock.Mock,
+    ) -> None:
+        run.return_value = subprocess.CompletedProcess(["cargo"], 0)
+        plans = runner.load_targets(self.manifest([
+            self.target("parser.first", target="one"),
+            self.target("parser.second", target="two"),
+        ]))
+
+        returncode, results = runner.execute_plans(plans)
+
+        self.assertEqual(returncode, 0)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual([row["result"] for row in results], ["passed", "passed"])
+        payload = runner.receipt_payload(
+            plans, results, manifest_sha256="a" * 64, lock_sha256="b" * 64,
+        )
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["planned"], 2)
+        self.assertEqual(payload["executed"], 2)
+        self.assertEqual(payload["passed"], 2)
+        self.assertEqual(payload["failed"], 0)
+        self.assertEqual(payload["unattempted"], 0)
+
+    @mock.patch.object(runner.subprocess, "run")
+    def test_invalid_execution_mode_refuses_before_any_command(
+        self, run: mock.Mock,
+    ) -> None:
+        plans = runner.load_targets(self.manifest([self.target()]))
+        with self.assertRaisesRegex(ValueError, "execution mode"):
+            runner.execute_plans(plans, execution_mode="typo")
+        run.assert_not_called()
+
+    @mock.patch.object(runner.subprocess, "run")
+    def test_diagnostic_mode_stops_after_a_terminated_child(
+        self, run: mock.Mock,
+    ) -> None:
+        run.side_effect = [subprocess.CompletedProcess(["cargo"], -15)]
+        plans = runner.load_targets(self.manifest([
+            self.target("parser.first", target="one"),
+            self.target("parser.second", target="two"),
+        ]))
+
+        returncode, results = runner.execute_plans(plans, execution_mode="diagnostic")
+
+        self.assertEqual(returncode, -15)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual([row["result"] for row in results], ["failed", "unattempted"])
+
+    def test_cli_execution_mode_is_explicit_and_recorded(self) -> None:
+        for mode_args, expected_mode, expected_executed in [
+            ([], "qualification", 1),
+            (["--execution-mode", "diagnostic"], "diagnostic", 2),
+        ]:
+            with self.subTest(mode=expected_mode):
+                root, manifest, lock, receipt = self.authority_root()
+                manifest.write_text(json.dumps({
+                    "schema_version": runner.MANIFEST_SCHEMA_VERSION,
+                    "targets": [
+                        self.target("parser.first", target="one"),
+                        self.target("parser.second", target="two"),
+                    ],
+                }), encoding="utf-8")
+                plans = runner.load_targets(manifest)
+                lock.write_text(json.dumps(runner.lock_payload(plans)), encoding="utf-8")
+                with mock.patch.object(runner, "available_targets", return_value={
+                    ("perl-parser", "one"), ("perl-parser", "two"),
+                }), mock.patch.object(runner.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess(["cargo"], 101),
+                    subprocess.CompletedProcess(["cargo"], 0),
+                ]) as run:
+                    code = runner.main(self.main_args(root, manifest, lock, receipt) + mode_args)
+
+                self.assertEqual(code, 101)
+                self.assertEqual(run.call_count, expected_executed)
+                payload = json.loads(receipt.read_text(encoding="utf-8"))
+                self.assertEqual(payload["execution_mode"], expected_mode)
+                self.assertEqual(payload["planned"], 2)
+                self.assertEqual(payload["executed"], expected_executed)
+                self.assertEqual(payload["failed"], 1)
+                self.assertEqual(payload["unattempted"], 2 - expected_executed)
+                # The existing ci.yml reader validates the subject only;
+                # accepting its binding must not turn this red run green.
+                runner.validate_receipt_subject(root, receipt, manifest, lock)
+                self.assertNotEqual(code, 0)
+
+    def test_real_failed_child_prevents_later_qualification_process(self) -> None:
+        plans = runner.load_targets(self.manifest([
+            self.target("parser.first", target="one"),
+            self.target("parser.second", target="two"),
+        ]))
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "started.txt"
+
+            def child_command(plan: runner.TargetPlan) -> list[str]:
+                return [
+                    sys.executable,
+                    "-c",
+                    "import pathlib,sys; "
+                    "p=pathlib.Path(sys.argv[1]); "
+                    "p.open('a').write(sys.argv[2]+'\\n'); "
+                    "sys.exit(int(sys.argv[3]))",
+                    str(marker),
+                    plan.proof_id,
+                    "101" if plan.proof_id == "parser.first" else "0",
+                ]
+
+            for mode, expected in [
+                ("qualification", ["parser.first"]),
+                ("diagnostic", ["parser.first", "parser.second"]),
+            ]:
+                with self.subTest(mode=mode):
+                    marker.unlink(missing_ok=True)
+                    with mock.patch.object(runner, "cargo_command", side_effect=child_command):
+                        code, rows = runner.execute_plans(
+                            plans, execution_mode=mode,
+                        )
+                    self.assertEqual(code, 101)
+                    self.assertEqual(marker.read_text(encoding="utf-8").splitlines(), expected)
+                    self.assertEqual(len(rows), len(plans))
+
     def test_manifest_mutation_during_execution_blocks_receipt(self) -> None:
         root, manifest, lock, receipt = self.authority_root()
 
         def mutate_manifest(
             plans: list[runner.TargetPlan],
             execution_root: Path,
+            **execution_options: object,
         ) -> tuple[int, list[dict[str, object]]]:
             del execution_root
             manifest.write_text("{}", encoding="utf-8")
