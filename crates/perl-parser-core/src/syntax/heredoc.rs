@@ -5,6 +5,7 @@
 
 use perl_position_tracking::ByteSpan;
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::sync::Arc;
 
 pub use perl_position_tracking::ByteSpan as Span;
@@ -108,33 +109,41 @@ pub fn collect_at_declaration_offsets(
     src: &[u8],
     pending: VecDeque<PendingHeredoc>,
 ) -> CollectionResult {
-    collect_at_declaration_offsets_with_probe(src, pending, || false).unwrap_or_else(|interrupt| {
-        match interrupt {
-            HeredocCollectInterrupt::Cancelled { .. } => {
-                unreachable!("probe never interrupts in collect_at_declaration_offsets")
-            }
-        }
-    })
+    // The never-interrupting probe's error type is uninhabited, so the
+    // compiler proves this path total rather than a runtime `unreachable!`.
+    match collect_at_declaration_offsets_with_probe(src, pending, never_interrupt) {
+        Ok(result) => result,
+        Err(never) => match never {},
+    }
+}
+
+/// Probe for callers with no cancellation source. Its error type is
+/// [`Infallible`], so a collection driven by it cannot be interrupted.
+fn never_interrupt(_next_offset: usize) -> Result<(), Infallible> {
+    Ok(())
 }
 
 /// Like [`collect_at_declaration_offsets`], but polls `probe` before each
 /// physical line while scanning bodies and before each queued declaration.
-pub(crate) fn collect_at_declaration_offsets_with_probe<F>(
+///
+/// The probe receives the collector's monotone cursor and returns `Err` to
+/// interrupt; that error is returned unchanged. A caller with a cancellation
+/// source maps it to [`HeredocCollectInterrupt`]; a caller without one passes
+/// an [`Infallible`] probe and needs no unreachable arm.
+pub(crate) fn collect_at_declaration_offsets_with_probe<F, E>(
     src: &[u8],
     mut pending: VecDeque<PendingHeredoc>,
     mut probe: F,
-) -> Result<CollectionResult, HeredocCollectInterrupt>
+) -> Result<CollectionResult, E>
 where
-    F: FnMut() -> bool,
+    F: FnMut(usize) -> Result<(), E>,
 {
     let mut results = Vec::with_capacity(pending.len());
     let mut terminators_found = Vec::with_capacity(pending.len());
     let mut next_offset = pending.front().map_or(0, |heredoc| heredoc.body_start);
 
     while let Some(hd) = pending.pop_front() {
-        if probe() {
-            return Err(HeredocCollectInterrupt::Cancelled { next_offset });
-        }
+        probe(next_offset)?;
         let body_start = next_offset.max(hd.body_start);
         let (content, offset, found) = collect_one_probed(src, body_start, &hd, &mut probe)?;
         results.push(content);
@@ -151,21 +160,20 @@ where
 /// CRLF is normalized **only** for terminator comparison; content spans exclude
 /// CR and LF bytes by construction.
 fn collect_one(src: &[u8], off: usize, hd: &PendingHeredoc) -> (HeredocContent, usize, bool) {
-    collect_one_probed(src, off, hd, &mut || false).unwrap_or_else(|interrupt| match interrupt {
-        HeredocCollectInterrupt::Cancelled { .. } => {
-            unreachable!("probe never interrupts in collect_one")
-        }
-    })
+    match collect_one_probed(src, off, hd, &mut never_interrupt) {
+        Ok(collected) => collected,
+        Err(never) => match never {},
+    }
 }
 
-fn collect_one_probed<F>(
+fn collect_one_probed<F, E>(
     src: &[u8],
     mut off: usize,
     hd: &PendingHeredoc,
     probe: &mut F,
-) -> Result<(HeredocContent, usize, bool), HeredocCollectInterrupt>
+) -> Result<(HeredocContent, usize, bool), E>
 where
-    F: FnMut() -> bool,
+    F: FnMut(usize) -> Result<(), E>,
 {
     #[derive(Debug)]
     struct Line {
@@ -180,9 +188,7 @@ where
 
     // Note: Use < not <= to avoid infinite loop at EOF (next_line_bounds returns same offset at EOF)
     while off < src.len() {
-        if probe() {
-            return Err(HeredocCollectInterrupt::Cancelled { next_offset: off });
-        }
+        probe(off)?;
         let (ls, le, next) = next_line_bounds(src, off);
         let line = &src[ls..le];
 

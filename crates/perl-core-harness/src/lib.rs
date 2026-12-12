@@ -3603,9 +3603,12 @@ pub fn smoke(config: SmokeConfig) -> Result<()> {
     let mut parse_report = None;
     let mut compile_report = None;
     for mode in &modes {
-        let report_path = match mode {
-            HarnessMode::Parse => parse_path.clone(),
-            HarnessMode::Compile => compile_path.clone(),
+        // Pick the report path and the slot it fills in one match, so the
+        // execute rejection is the only arm without a slot and no later match
+        // needs an unreachable arm for it.
+        let (report_path, report_slot) = match mode {
+            HarnessMode::Parse => (parse_path.clone(), &mut parse_report),
+            HarnessMode::Compile => (compile_path.clone(), &mut compile_report),
             HarnessMode::Execute => {
                 bail!("perl-core-harness smoke does not support execute mode");
             }
@@ -3635,12 +3638,7 @@ pub fn smoke(config: SmokeConfig) -> Result<()> {
             );
         }
 
-        let report = read_run_report(&report_path)?;
-        match mode {
-            HarnessMode::Parse => parse_report = Some(report),
-            HarnessMode::Compile => compile_report = Some(report),
-            HarnessMode::Execute => unreachable!("execute mode is rejected above"),
-        }
+        *report_slot = Some(read_run_report(&report_path)?);
     }
 
     let gap_map =
