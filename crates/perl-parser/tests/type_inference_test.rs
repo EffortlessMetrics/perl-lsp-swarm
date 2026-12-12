@@ -66,7 +66,7 @@ fn test_implicit_return_inference() -> TestResult {
 }
 
 #[test]
-fn test_control_flow_union() -> TestResult {
+fn test_branch_assignments_record_the_last_visited_type() -> TestResult {
     let code = r#"
         my $x;
         if (1) {

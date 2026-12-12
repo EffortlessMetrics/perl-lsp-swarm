@@ -598,12 +598,22 @@ fn test_kill_mutation_comprehensive_logic_coverage() {
     );
     assert_eq!(modifiers, "", "No modifiers when missing second delimiter");
 
-    // Case: Malformed paired delimiter (tests fallback logic)
-    let (pattern, _replacement, modifiers) = extract_substitution_parts("s{test}extra");
-    assert_eq!(pattern, "test", "Pattern from malformed paired delimiter");
-    // The replacement behavior may vary, but it should not crash.
-    // `extract_substitution_modifiers` keeps only the letters it recognises as
-    // real substitution modifiers, so the trailing `extra` survives as `exra`
-    // (`t` is not a modifier); the strict sibling rejects this input outright.
-    assert_eq!(modifiers, "exra", "Modifiers from malformed input");
+    // Missing replacement terminator: the lenient reader still recovers the pattern.
+    let incomplete = "s{test}extra";
+    assert_eq!(
+        extract_substitution_parts_strict(incomplete),
+        Err(SubstitutionError::MissingClosingDelimiter)
+    );
+    assert_eq!(extract_substitution_parts(incomplete).0, "test");
+
+    // Check modifier filtering on a closed replacement, independently of recovery.
+    let invalid_flags = "s{test}{replacement}extra";
+    assert_eq!(
+        extract_substitution_parts_strict(invalid_flags),
+        Err(SubstitutionError::InvalidModifier('t'))
+    );
+    let (pattern, replacement, modifiers) = extract_substitution_parts(invalid_flags);
+    assert_eq!(pattern, "test");
+    assert_eq!(replacement, "replacement");
+    assert_eq!(modifiers, "exra");
 }

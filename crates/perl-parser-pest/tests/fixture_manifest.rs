@@ -146,10 +146,10 @@ disposition = "provisional-observation"
     };
     assert!(matches!(escape, FixtureError::PathEscape(path) if path.contains("..")));
 
-    // `/tmp/outside.pl` is only absolute on Unix; build a platform-absolute source
-    // from the temp dir instead, and keep it TOML-safe with forward slashes.
-    let absolute_source = std::env::temp_dir().join("outside.pl").display().to_string();
-    let absolute_source = absolute_source.replace('\\', "/");
+    // Path classification precedes I/O. Use a fixed, host-absolute TOML-safe
+    // spelling so neither a relative TMPDIR nor special characters can affect it.
+    let absolute_source = if cfg!(windows) { "C:/outside.pl" } else { "/outside.pl" };
+    assert!(std::path::Path::new(absolute_source).is_absolute());
     package.write_manifest(&wrap_manifest(&format!(
         r#"
 [[fixtures]]
@@ -167,7 +167,7 @@ disposition = "provisional-observation"
         Ok(_) => return Err("absolute path must fail".into()),
     };
     assert!(
-        matches!(absolute, FixtureError::AbsolutePath(ref path) if path.ends_with("outside.pl")),
+        matches!(absolute, FixtureError::AbsolutePath(ref path) if path == absolute_source),
         "absolute path must fail as AbsolutePath, got {absolute}"
     );
     Ok(())

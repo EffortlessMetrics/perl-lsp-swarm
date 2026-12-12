@@ -50,6 +50,14 @@ fn joined_path(paths: &[&Path]) -> TestResult<OsString> {
     Ok(env::join_paths(paths.iter().copied())?)
 }
 
+// Candidates whose canonical target is in the child's CWD subtree are refused
+// (#18901). Keep that policy independent of mode, symlink and PATH checks.
+fn sibling_probe_cwd(root: &Path) -> io::Result<PathBuf> {
+    let cwd = root.join("probe-cwd");
+    fs::create_dir(&cwd)?;
+    Ok(cwd)
+}
+
 #[cfg(windows)]
 fn platform_path_ext() -> Option<&'static OsStr> {
     Some(OsStr::new(".COM;.EXE;.BAT;.CMD"))
@@ -203,7 +211,8 @@ fn public_command_exists_rejects_directory_candidate() -> TestResult {
     fs::create_dir(root.path().join(command_candidate_name(command)))?;
     let path = joined_path(&[root.path()])?;
 
-    run_child_probe(command, Some(path.as_os_str()), platform_path_ext(), root.path(), false)
+    let probe_cwd = sibling_probe_cwd(root.path())?;
+    run_child_probe(command, Some(path.as_os_str()), platform_path_ext(), &probe_cwd, false)
 }
 
 #[test]
@@ -219,11 +228,7 @@ fn public_command_exists_continues_to_later_valid_path_candidate() -> TestResult
     let later_candidate = write_valid_candidate(&second, command)?;
     let path = joined_path(&[first.as_path(), second.as_path()])?;
 
-    // The runtime refuses any candidate whose canonical path lies inside the
-    // child's CWD subtree (#18901), so the probe runs from a sibling directory
-    // that does not contain the PATH entries.
-    let probe_cwd = root.path().join("probe-cwd");
-    fs::create_dir_all(&probe_cwd)?;
+    let probe_cwd = sibling_probe_cwd(root.path())?;
 
     run_child_probe(command, Some(path.as_os_str()), platform_path_ext(), &probe_cwd, true)?;
 
@@ -241,12 +246,9 @@ fn public_command_exists_handles_path_entries_with_spaces() -> TestResult {
     write_valid_candidate(&path_entry, command)?;
     let path = joined_path(&[path_entry.as_path()])?;
 
-    // The runtime refuses any candidate whose canonical path lies inside the
-    // child's CWD subtree (#18901), so the probe runs from a sibling directory
-    // that does not contain the PATH entry.
-    let probe_cwd = root.path().join("probe-cwd");
-    fs::create_dir_all(&probe_cwd)?;
-
+    // Hold the absolute PATH and candidate fixed while changing only CWD.
+    let probe_cwd = sibling_probe_cwd(root.path())?;
+    run_child_probe(command, Some(path.as_os_str()), platform_path_ext(), root.path(), false)?;
     run_child_probe(command, Some(path.as_os_str()), platform_path_ext(), &probe_cwd, true)
 }
 
@@ -279,10 +281,11 @@ fn public_command_exists_requires_unix_executable_mode() -> TestResult {
     set_file_mode(&candidate, 0o644)?;
     let path = joined_path(&[path_entry.as_path()])?;
 
-    run_child_probe(command, Some(path.as_os_str()), None, root.path(), false)?;
+    let probe_cwd = sibling_probe_cwd(root.path())?;
+    run_child_probe(command, Some(path.as_os_str()), None, &probe_cwd, false)?;
 
     set_file_mode(&candidate, 0o755)?;
-    run_child_probe(command, Some(path.as_os_str()), None, root.path(), true)
+    run_child_probe(command, Some(path.as_os_str()), None, &probe_cwd, true)
 }
 
 #[cfg(unix)]
@@ -301,10 +304,11 @@ fn public_command_exists_distinguishes_valid_and_broken_symlinks() -> TestResult
     symlink(&target, path_entry.join(command))?;
     let path = joined_path(&[path_entry.as_path()])?;
 
-    run_child_probe(command, Some(path.as_os_str()), None, root.path(), true)?;
+    let probe_cwd = sibling_probe_cwd(root.path())?;
+    run_child_probe(command, Some(path.as_os_str()), None, &probe_cwd, true)?;
 
     fs::remove_file(target)?;
-    run_child_probe(command, Some(path.as_os_str()), None, root.path(), false)
+    run_child_probe(command, Some(path.as_os_str()), None, &probe_cwd, false)
 }
 
 #[cfg(windows)]
@@ -317,11 +321,7 @@ fn public_command_exists_honors_windows_pathext() -> TestResult {
     write_valid_candidate(&path_entry, command)?;
     let path = joined_path(&[path_entry.as_path()])?;
 
-    // The runtime refuses any candidate whose canonical path lies inside the
-    // child's CWD subtree (#18901), so the probe runs from a sibling directory
-    // that does not contain the PATH entry.
-    let probe_cwd = root.path().join("probe-cwd");
-    fs::create_dir_all(&probe_cwd)?;
+    let probe_cwd = sibling_probe_cwd(root.path())?;
 
     run_child_probe(command, Some(path.as_os_str()), Some(OsStr::new(".CMD")), &probe_cwd, true)?;
     run_child_probe(command, Some(path.as_os_str()), Some(OsStr::new(".EXE")), &probe_cwd, false)

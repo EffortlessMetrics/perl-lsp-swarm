@@ -820,11 +820,11 @@ fn decode_evaluate_path(reported: &str) -> Result<String, String> {
 
     // `<ordinal> '...'` keeps its ordinal prefix; a bare `'...'` payload is the
     // post-#17244 shape.  Anything else is already a plain path.
-    let payload = match decoded.split_once(" '") {
-        Some((prefix, payload)) if prefix.trim().parse::<u64>().is_ok() => payload,
+    let (payload, bare) = match decoded.split_once(" '") {
+        Some((prefix, payload)) if prefix.trim().parse::<u64>().is_ok() => (payload, false),
         _ => match decoded.strip_prefix('\'') {
-            Some(payload) => payload,
-            None => return Ok(decoded),
+            Some(payload) if payload.ends_with('\'') => (payload, true),
+            _ => return Ok(decoded),
         },
     };
 
@@ -853,6 +853,11 @@ fn decode_evaluate_path(reported: &str) -> Result<String, String> {
         }
     }
     if !closed || characters.any(|character| !character.is_whitespace()) {
+        // An ordinal explicitly announces a dump. A stray leading apostrophe
+        // without a matching delimiter can instead be part of a plain path.
+        if bare {
+            return Ok(decoded);
+        }
         return Err(format!("unclosed perl5db ordinal path {decoded:?}"));
     }
     if path.is_empty() {
@@ -915,20 +920,33 @@ mod explicit_pin_tests {
     use std::fs;
     use std::path::Path;
 
+    // These checks need the complete value. The default 100-byte preview
+    // can truncate even the temporary directory prefix on a build host.
+    fn render_identity(path: &Path) -> Result<String, String> {
+        let text = path.to_str().ok_or("interpreter path must be UTF-8")?;
+        Ok(PerlVariableRenderer::new()
+            .with_max_string_length(text.len())
+            .render("$^X", &PerlValue::Scalar(text.to_owned()))
+            .value)
+    }
+
     #[test]
     fn pinned_identity_decodes_rendered_dap_string() -> Result<(), String> {
         let controls = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let pinned = controls.path().join("perl with spaces");
+        let pinned = controls.path().join(format!("{} perl with spaces", "x".repeat(100)));
         let ambient = controls.path().join("ambient-perl");
         fs::write(&pinned, b"pinned").map_err(|error| error.to_string())?;
         fs::write(&ambient, b"ambient").map_err(|error| error.to_string())?;
 
-        let rendered = PerlVariableRenderer::new()
-            .render("$^X", &PerlValue::Scalar(pinned.to_string_lossy().to_string()))
-            .value;
+        let rendered = render_identity(&pinned)?;
         assert_pinned_identity(&rendered, &pinned, &ambient, "rendered")?;
         let plain =
             pinned.to_str().ok_or_else(|| "the test pin should be valid UTF-8".to_string())?;
+        let preview = PerlVariableRenderer::new()
+            .with_max_string_length(20)
+            .render("$^X", &PerlValue::Scalar(plain.to_owned()))
+            .value;
+        assert!(assert_pinned_identity(&preview, &pinned, &ambient, "truncated").is_err());
         assert_pinned_identity(plain, &pinned, &ambient, "plain")
     }
 
@@ -977,7 +995,9 @@ mod explicit_pin_tests {
 
         let perl_quote =
             |path: &Path| path.to_string_lossy().replace('\\', "\\\\").replace('\'', "\\'");
-        let raw_perl5db = format!("0  '{}'", perl_quote(&pinned));
+        let bare = format!("'{}'", perl_quote(&pinned));
+        assert_pinned_identity(&bare, &pinned, &ambient, "bare perl5db")?;
+        let raw_perl5db = format!("0  {bare}");
         assert_pinned_identity(&raw_perl5db, &pinned, &ambient, "raw perl5db")?;
         let rendered = serde_json::to_string(&raw_perl5db).map_err(|error| error.to_string())?;
         assert_pinned_identity(&rendered, &pinned, &ambient, "JSON-wrapped perl5db")?;
@@ -988,6 +1008,14 @@ mod explicit_pin_tests {
             .ok_or_else(|| "the escaped ambient path was accepted".to_string())?;
         if !error.contains("expected pinned") {
             return Err(format!("escaped ambient rejection lost its reason: {error}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plain_path_starting_with_apostrophe_is_preserved() -> Result<(), String> {
+        for path in ["'perl", "'bin/perl", r"'bin\perl", r"'perl\'"] {
+            assert_eq!(super::decode_evaluate_path(path)?, path);
         }
         Ok(())
     }
@@ -1010,9 +1038,7 @@ mod explicit_pin_tests {
         fs::write(&pinned, b"pinned").map_err(|error| error.to_string())?;
         fs::write(&ambient, b"ambient").map_err(|error| error.to_string())?;
 
-        let rendered_ambient = PerlVariableRenderer::new()
-            .render("$^X", &PerlValue::Scalar(ambient.to_string_lossy().to_string()))
-            .value;
+        let rendered_ambient = render_identity(&ambient)?;
         let error = assert_pinned_identity(&rendered_ambient, &pinned, &ambient, "ambient")
             .err()
             .ok_or_else(|| "the rendered ambient path was accepted".to_string())?;

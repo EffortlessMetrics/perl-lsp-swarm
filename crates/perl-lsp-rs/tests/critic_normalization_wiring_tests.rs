@@ -400,31 +400,48 @@ fn transport_coincidence_dedup_stays_retired_for_upstream_merged_aliases() -> Re
     // The predicate and its exemption table now live in the shared overlap
     // policy (`features/diagnostics/overlap.rs`, #17241) that both the push and
     // the pull transport call, so the gate follows the policy there.
-    let source = production_source("runtime/diagnostics.rs")?;
-    let dedup_start = source
-        .find("fn dedup_overlapping_diagnostics")
-        .ok_or_else(|| "transport dedup must remain defined for non-migrated pairs".to_string())?;
-    let dedup_end = dedup_start.saturating_add(2000).min(source.len());
-    let dedup_body = source.get(dedup_start..dedup_end).ok_or_else(|| {
-        "transport dedup body must remain readable after the definition site".to_string()
-    })?;
-    if !dedup_body.contains("codes_collapse_pair(") {
-        return Err(
-            "the transport dedup must route through the shared collapse policy that exempts the upstream-merged alias pairs (#11918)".to_string()
-        );
+    // Keep the source check inside each production function. A call or a
+    // quoted rule in the tests at the end of the file is not evidence of wiring.
+    fn function<'a>(source: &'a str, signature: &str, end: &str) -> Result<&'a str, String> {
+        source
+            .split_once(signature)
+            .and_then(|(_, body)| body.split_once(end))
+            .map(|(body, _)| body)
+            .ok_or_else(|| format!("cannot locate production body of {signature}"))
+    }
+    let push = production_source("runtime/diagnostics.rs")?;
+    let publish = function(&push, "fn publish_diagnostics(", "\n    }")?;
+    if !publish
+        .lines()
+        .any(|line| line.trim() == "dedup_overlapping_diagnostics(&mut diagnostics);")
+    {
+        return Err("push must collapse overlapping diagnostics before publishing (#17241)".into());
+    }
+    let dedup = function(&push, "fn dedup_overlapping_diagnostics(", "\n}")?;
+    let pull = production_source("features/diagnostics/pull.rs")?;
+    let finalize = function(&pull, "fn finalize_pending_diagnostics(", "\n    }")?;
+    if !finalize.lines().any(|line| {
+        line.trim() == "super::overlap::collapse_overlapping_lsp_diagnostics(&mut diagnostics);"
+    }) {
+        return Err("pull must collapse overlapping diagnostics before reporting (#17241)".into());
     }
 
     let overlap = production_source("features/diagnostics/overlap.rs")?;
-    if !overlap.contains("fn is_upstream_merged_alias_pair") {
-        return Err(
-            "the exemption table must stay in the shared overlap policy (#11918)".to_string()
-        );
+    let collapse = function(&overlap, "fn collapse_overlapping_lsp_diagnostics(", "\n}")?;
+    for (transport, body) in [("push", dedup), ("pull", collapse)] {
+        if !body.lines().any(|line| line.trim_start().starts_with("&& codes_collapse_pair(")) {
+            return Err(format!(
+                "{transport} collapse must use the shared pair predicate (#17241)"
+            ));
+        }
     }
-    if !overlap.contains("!is_upstream_merged_alias_pair(") {
+    let predicate = function(&overlap, "fn codes_collapse_pair(", "\n}")?;
+    if !predicate.contains("!is_upstream_merged_alias_pair(") {
         return Err(
             "the shared collapse predicate must keep exempting the upstream-merged alias pairs (#11918)".to_string()
         );
     }
+    let aliases = function(&overlap, "fn is_upstream_merged_alias_pair(", "\n}")?;
     for retired in [
         "\"PL404\"",
         "\"PL601\"",
@@ -436,7 +453,7 @@ fn transport_coincidence_dedup_stays_retired_for_upstream_merged_aliases() -> Re
         "\"native.security.qx_readpipe\"",
         "\"native.security.system_exec\"",
     ] {
-        if !overlap.contains(retired) {
+        if !aliases.contains(retired) {
             return Err(format!("the exemption must keep covering {retired} (#11918)"));
         }
     }

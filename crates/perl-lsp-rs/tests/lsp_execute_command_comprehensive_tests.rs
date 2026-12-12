@@ -539,9 +539,17 @@ fn test_execute_command_empty_file() -> TestResult {
 fn test_native_analyzer_policy_coverage() -> TestResult {
     // Test each known policy individually
     let test_cases = vec![
-        ("missing_strict.pl", "#!/usr/bin/perl\nprint 'no strict';\n", "PL100"),
-        ("missing_warnings.pl", "#!/usr/bin/perl\nuse strict;\nprint 'no warnings';\n", "PL101"),
-        ("has_both.pl", "#!/usr/bin/perl\nuse strict;\nuse warnings;\nprint 'good';\n", "clean"),
+        (
+            "missing_strict.pl",
+            "#!/usr/bin/perl\nuse warnings;\nprint 'no strict';\n",
+            Some("PL100"),
+        ),
+        (
+            "missing_warnings.pl",
+            "#!/usr/bin/perl\nuse strict;\nprint 'no warnings';\n",
+            Some("PL101"),
+        ),
+        ("has_both.pl", "#!/usr/bin/perl\nuse strict;\nuse warnings;\nprint 'good';\n", None),
     ];
 
     for (filename, content, expected_violation) in test_cases {
@@ -564,15 +572,23 @@ fn test_native_analyzer_policy_coverage() -> TestResult {
 
         let violations = result["violations"].as_array().ok_or("Should return violations")?;
 
-        if expected_violation == "clean" {
-            // File with both strict and warnings should have minimal violations
+        // Only the missing pragma may be reported, once, under its PL alias.
+        // A native twin or a stray pragma warning on the clean file is a failure.
+        for policy in [
+            "PL100",
+            "PL101",
+            "native.testing.require_use_strict",
+            "native.testing.require_use_warnings",
+        ] {
+            let count = violations.iter().filter(|v| v["policy"].as_str() == Some(policy)).count();
+            assert_eq!(
+                count,
+                usize::from(expected_violation == Some(policy)),
+                "unexpected count for {policy} in {filename}: {violations:?}"
+            );
+        }
+        if expected_violation.is_none() {
             assert!(violations.len() <= 1, "Clean file should have minimal violations");
-        } else {
-            // Should detect the expected policy violation
-            let has_expected = violations.iter().any(|v| {
-                v["policy"].as_str().map(|p| p.contains(expected_violation)).unwrap_or(false)
-            });
-            assert!(has_expected, "Should detect {} violation in {}", expected_violation, filename);
         }
     }
 
