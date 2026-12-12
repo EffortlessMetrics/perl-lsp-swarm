@@ -86,8 +86,10 @@ describe('Rolldown bundle configuration', () => {
     });
 
     test('the resolved language client matches Perl file globs with its installed minimatch', () => {
-      expect(matchGlobPattern('**/*.{pm,pl}', Uri.file('lib/Foo.pm'))).toBe(true);
-      expect(matchGlobPattern('**/*.{pm,pl}', Uri.file('lib/Foo.txt'))).toBe(false);
+      const pattern = '**/*.{pm,pl}';
+      expect(matchGlobPattern(pattern, Uri.file('lib/Foo.pm'))).toBe(true);
+      expect(matchGlobPattern(pattern, Uri.file('bin/check.pl'))).toBe(true);
+      expect(matchGlobPattern(pattern, Uri.file('lib/Foo.txt'))).toBe(false);
     });
   });
 
