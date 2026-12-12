@@ -362,6 +362,13 @@ fn extract_delimited_content_strict(text: &str, open: char, close: char) -> (Str
 /// For paired delimiters, properly handles nested delimiters within the pattern
 /// or replacement parts. Returns (pattern, replacement, modifiers) as strings.
 ///
+/// After a paired pattern delimiter an alphanumeric replacement delimiter is
+/// read the way Perl reads it — self-delimiting, and required to terminate:
+/// `s{foo}xbarx` replaces with `bar`, while `s{foo}bar` is a syntax error and
+/// is reported as the all-empty tuple this function already returns for a
+/// token it cannot parse. Every other spelling keeps its previous lenient
+/// behaviour, so nothing that already parsed changes.
+///
 /// Note: This function silently filters invalid modifiers. For strict validation,
 /// use `extract_substitution_parts_strict` instead.
 pub fn extract_substitution_parts(text: &str) -> (String, String, String) {
@@ -410,17 +417,37 @@ pub fn extract_substitution_parts(text: &str) -> (String, String, String) {
             (String::new(), Cow::Borrowed(rest1))
         }
     } else if is_paired {
-        let trimmed = skip_paired_replacement_gap(rest1);
-        if let Some(rd) = trimmed.chars().next() {
-            if !is_valid_delimiter(rd) {
-                (String::new(), Cow::Borrowed(trimmed))
-            } else {
-                let repl_closing = get_closing_delimiter(rd);
-                let (body, rest) = extract_delimited_content(trimmed, rd, repl_closing);
-                (body, Cow::Borrowed(rest))
-            }
+        // After a paired pattern delimiter Perl ends the pattern at its FIRST
+        // balanced close and then takes any non-whitespace replacement
+        // delimiter — including an alphanumeric one, which is self-delimiting
+        // (`s{foo}xbarx` replaces with `bar`, `s{foo}x}y{z}x` with `}y{z}`).
+        // That delimiter class used to be rejected outright; it now reads
+        // Perl's own split. Every other spelling keeps the previous lenient
+        // behaviour below, so nothing that already parsed changes.
+        let (first_pattern, first_rest, first_closed) =
+            extract_delimited_content_strict(content, delimiter, closing);
+        let first_reading =
+            if first_closed { scan_alphanumeric_replacement(first_rest) } else { None };
+        if let Some((replacement, rest)) = first_reading {
+            pattern = first_pattern;
+            (replacement, Cow::Borrowed(rest))
         } else {
-            (String::new(), Cow::Borrowed(trimmed))
+            let trimmed = skip_paired_replacement_gap(rest1);
+            match trimmed.chars().next() {
+                // Newly read class: an alphanumeric replacement delimiter must be
+                // terminated by that same character, or Perl rejects the token
+                // (`s{foo}bar` is "Substitution replacement not terminated").
+                Some(rd) if rd.is_alphanumeric() => match scan_alphanumeric_replacement(trimmed) {
+                    Some((replacement, rest)) => (replacement, Cow::Borrowed(rest)),
+                    None => return (String::new(), String::new(), String::new()),
+                },
+                Some(rd) if is_valid_delimiter(rd) => {
+                    let repl_closing = get_closing_delimiter(rd);
+                    let (body, rest) = extract_delimited_content(trimmed, rd, repl_closing);
+                    (body, Cow::Borrowed(rest))
+                }
+                _ => (String::new(), Cow::Borrowed(trimmed)),
+            }
         }
     } else {
         (String::new(), Cow::Borrowed(rest1))
@@ -430,6 +457,26 @@ pub fn extract_substitution_parts(text: &str) -> (String, String, String) {
     let modifiers = extract_substitution_modifiers(modifiers_str.as_ref());
 
     (pattern, replacement, modifiers)
+}
+
+/// Scan a replacement section delimited by an alphanumeric character.
+///
+/// Perl accepts an alphanumeric replacement delimiter after a paired pattern
+/// delimiter and treats it as self-delimiting: the replacement runs to the next
+/// occurrence of that character, without nesting (`s{foo}x}y{z}x` replaces with
+/// `}y{z}`), and the spelling is rejected when that character never comes back
+/// (`s{foo}bar` is "Substitution replacement not terminated").
+///
+/// Returns `(replacement, rest_after_closing_delimiter)` only when `section`
+/// opens with an alphanumeric delimiter and that replacement is terminated.
+fn scan_alphanumeric_replacement(section: &str) -> Option<(String, &str)> {
+    let trimmed = skip_paired_replacement_gap(section);
+    let delimiter = trimmed.chars().next()?;
+    if !delimiter.is_alphanumeric() {
+        return None;
+    }
+    let (body, rest, closed) = extract_delimited_content_strict(trimmed, delimiter, delimiter);
+    closed.then_some((body, rest))
 }
 
 /// Extract search, replace, and modifiers from a transliteration token
