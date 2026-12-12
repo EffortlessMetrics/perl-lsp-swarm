@@ -115,6 +115,15 @@ pub fn collect_at_declaration_offsets(
     result
 }
 
+/// Probe step for a caller with a cancellation source: interrupt at the
+/// collector's cursor when `cancelled` is set, otherwise continue.
+pub(crate) fn interrupt_if_cancelled(
+    cancelled: bool,
+    next_offset: usize,
+) -> Result<(), HeredocCollectInterrupt> {
+    if cancelled { Err(HeredocCollectInterrupt::Cancelled { next_offset }) } else { Ok(()) }
+}
+
 /// Probe for callers with no cancellation source. Its error type is
 /// [`Infallible`], so a collection driven by it cannot be interrupted.
 fn never_interrupt(_next_offset: usize) -> Result<(), Infallible> {
@@ -504,6 +513,101 @@ mod tests {
         assert_eq!(slice(src, result.contents[0].segments[0])?, "  content");
         assert_eq!(result.contents[0].full_span, ByteSpan { start: 0, end: 9 });
 
+        Ok(())
+    }
+    // Fixture for the probe contract: `A` collects from offset 0; `B` is
+    // declared on a later line, so its body starts at 8 while the collector's
+    // cursor after `A` is 5. That gap separates the per-declaration probe
+    // argument (the pre-update cursor, 5) from the per-line argument (8).
+    const PROBE_SRC: &[u8] = b"a1\nA\nb1\nb2\nB\n";
+
+    fn probe_fixture() -> VecDeque<PendingHeredoc> {
+        VecDeque::from([pending_at("A", false, 0), pending_at("B", false, 8)])
+    }
+
+    /// Runs the probed collector with a probe that interrupts on its
+    /// `interrupt_at`-th call (0-based), recording every cursor it was given.
+    fn run_probe(
+        interrupt_at: Option<usize>,
+    ) -> (Result<CollectionResult, HeredocCollectInterrupt>, Vec<usize>) {
+        let mut seen = Vec::new();
+        let result =
+            collect_at_declaration_offsets_with_probe(PROBE_SRC, probe_fixture(), |next_offset| {
+                seen.push(next_offset);
+                if Some(seen.len() - 1) == interrupt_at {
+                    Err(HeredocCollectInterrupt::Cancelled { next_offset })
+                } else {
+                    Ok(())
+                }
+            });
+        (result, seen)
+    }
+
+    #[test]
+    fn probe_receives_the_declaration_cursor_then_each_line_offset() -> TestResult {
+        let (result, seen) = run_probe(None);
+
+        // probe(next_offset) before each declaration, probe(off) before each line.
+        assert_eq!(seen, vec![0, 0, 3, 5, 8, 11]);
+        let Ok(collected) = result else {
+            return Err("a probe that never interrupts must collect".into());
+        };
+        assert_eq!(collected.next_offset, PROBE_SRC.len());
+        assert_eq!(collected.terminators_found, vec![true, true]);
+        assert_eq!(slice(PROBE_SRC, collected.contents[0].segments[0])?, "a1");
+        assert_eq!(slice(PROBE_SRC, collected.contents[1].segments[0])?, "b2");
+        Ok(())
+    }
+
+    #[test]
+    fn probe_interrupt_before_a_declaration_reports_the_pre_update_cursor() {
+        let (result, seen) = run_probe(Some(3));
+
+        assert_eq!(seen, vec![0, 0, 3, 5]);
+        assert_eq!(result.err(), Some(HeredocCollectInterrupt::Cancelled { next_offset: 5 }));
+    }
+
+    #[test]
+    fn probe_interrupt_inside_a_body_reports_that_line_offset() {
+        let (result, seen) = run_probe(Some(4));
+
+        assert_eq!(seen, vec![0, 0, 3, 5, 8]);
+        assert_eq!(result.err(), Some(HeredocCollectInterrupt::Cancelled { next_offset: 8 }));
+    }
+
+    #[test]
+    fn interrupt_if_cancelled_carries_the_cursor_only_when_cancelled() {
+        assert_eq!(interrupt_if_cancelled(false, 8), Ok(()));
+        assert_eq!(
+            interrupt_if_cancelled(true, 8),
+            Err(HeredocCollectInterrupt::Cancelled { next_offset: 8 })
+        );
+        assert_eq!(
+            interrupt_if_cancelled(true, 5),
+            Err(HeredocCollectInterrupt::Cancelled { next_offset: 5 })
+        );
+    }
+
+    #[test]
+    fn infallible_collectors_match_the_never_interrupting_probe() -> TestResult {
+        assert_eq!(never_interrupt(5), Ok(()));
+
+        let public = collect_at_declaration_offsets(PROBE_SRC, probe_fixture());
+        let (probed, _) = run_probe(None);
+        let Ok(probed) = probed else {
+            return Err("a probe that never interrupts must collect".into());
+        };
+        assert_eq!(public.next_offset, probed.next_offset);
+        assert_eq!(public.terminators_found, probed.terminators_found);
+        assert_eq!(public.contents.len(), probed.contents.len());
+        for (left, right) in public.contents.iter().zip(&probed.contents) {
+            assert_eq!(left.segments, right.segments);
+            assert_eq!(left.full_span, right.full_span);
+        }
+
+        let (content, next, found) = collect_one(PROBE_SRC, 0, &pending("A", false));
+        assert_eq!((next, found), (5, true));
+        assert_eq!(slice(PROBE_SRC, content.segments[0])?, "a1");
         Ok(())
     }
 }

@@ -9964,6 +9964,48 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn smoke_fills_only_the_report_slot_of_each_selected_mode() -> TestResult {
+        // Each selected mode fills its own slot: `*report_slot =
+        // Some(read_run_report(&report_path)?)` must land the parse run in the
+        // parse fields and the compile run in the compile fields, never swapped
+        // and never both.
+        for (modes, expect_parse, expect_compile) in [
+            (vec![HarnessMode::Parse], true, false),
+            (vec![HarnessMode::Compile], false, true),
+            (vec![HarnessMode::Parse, HarnessMode::Compile], true, true),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let perl_tree = write_fake_perl_tree(temp.path())?;
+            let runner = write_fake_runner_with_bucket(temp.path(), RunnerStatus::Pass, None)?;
+            let output_dir = temp.path().join("smoke");
+
+            smoke(SmokeConfig {
+                perl_tree,
+                host_perl: Some(PathBuf::from("/bin/sh")),
+                runner: HarnessRunner::Test,
+                profile: HarnessProfile::Base,
+                modes: modes.clone(),
+                output_dir: Some(output_dir.clone()),
+                runner_binary: Some(runner),
+                perl_ref: Some("fake-ref".into()),
+            })?;
+
+            let raw = fs::read_to_string(output_dir.join("smoke.json"))?;
+            let report: SmokeReport = serde_json::from_str(&raw)?;
+            let parse_path = path_to_string(&output_dir.join("parse.json"));
+            let compile_path = path_to_string(&output_dir.join("compile.json"));
+            assert_eq!(report.parse_report, expect_parse.then_some(parse_path), "{modes:?}");
+            assert_eq!(report.compile_report, expect_compile.then_some(compile_path), "{modes:?}");
+            assert_eq!(report.parse_files_total.is_some(), expect_parse, "{modes:?}");
+            assert_eq!(report.compile_files_total.is_some(), expect_compile, "{modes:?}");
+            assert_eq!(report.parse_files_failed, expect_parse.then_some(0), "{modes:?}");
+            assert_eq!(report.compile_files_failed, expect_compile.then_some(0), "{modes:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn smoke_fails_when_runner_emits_unknown_bucket() -> TestResult {
         let temp = tempfile::tempdir()?;
         let perl_tree = write_fake_perl_tree(temp.path())?;
