@@ -273,8 +273,8 @@ impl<'a> Parser<'a> {
         // configuration, never of elapsed time.
         let scan_start = pending.first().map_or(self.byte_cursor, |decl| decl.body_start);
 
-        let out = collect_at_declaration_offsets_with_probe(self.src_bytes, queued, |next_offset| {
-            interrupt_if_cancelled(self.operation.is_pre_cancelled(), next_offset)
+        let out = collect_at_declaration_offsets_with_probe(self.src_bytes, queued, || {
+            self.operation.is_pre_cancelled()
         })
         .map_err(|interrupt| match interrupt {
             HeredocCollectInterrupt::Cancelled { next_offset } => {
