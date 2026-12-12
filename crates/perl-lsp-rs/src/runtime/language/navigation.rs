@@ -1984,20 +1984,48 @@ impl LspServer {
             let workspace_index_is_fresh = || true;
 
             #[cfg(feature = "workspace")]
-            let route_definition = |snapshot: &crate::state::ParsedSnapshot, offset| {
-                let (package, action) =
-                    mojolicious_routes::mojolicious_route_target(snapshot, offset)?;
-                if !workspace_index_is_fresh() {
-                    return None;
-                }
-                let definition = find_workspace_definition_location(
-                    self.coordinator()?.index(),
-                    &package,
-                    action,
-                )?;
-                let location = crate::workspace_index::lsp_adapter::to_lsp_location(&definition)?;
-                workspace_index_is_fresh().then(|| json!([location]))
-            };
+            let route_definition =
+                |snapshot: &crate::state::ParsedSnapshot,
+                 offset,
+                 document_instance: &Arc<std::sync::atomic::AtomicU32>| {
+                    let (package, action) =
+                        mojolicious_routes::mojolicious_route_target(snapshot, offset)?;
+                    if !workspace_index_is_fresh() {
+                        return None;
+                    }
+                    let index = self.coordinator()?.index();
+                    let mut version = index.write_version();
+                    let resolve = || find_workspace_definition_location(index, &package, action);
+                    let definition = resolve()?;
+                    let location =
+                        crate::workspace_index::lsp_adapter::to_lsp_location(&definition)?;
+                    #[cfg(test)]
+                    if let Some(intervene) = tests::BEFORE_ROUTE_PUBLICATION.take() {
+                        intervene(self);
+                    }
+                    // A controller edit can move the method without changing
+                    // this caller. Retry once on an intervening index write.
+                    if index.write_version() != version {
+                        version = index.write_version();
+                        if resolve().as_ref() != Some(&definition) {
+                            return Some(Value::Null);
+                        }
+                    }
+                    // A reopened caller can even reuse the generation number.
+                    // Check its original handle after the last index read.
+                    if !workspace_index_is_fresh()
+                        || !crate::runtime::text_sync::document_generation_still_current(
+                            &self.documents,
+                            &self.normalize_uri_key(uri),
+                            snapshot.generation(),
+                            document_instance,
+                        )
+                        || index.write_version() != version
+                    {
+                        return Some(Value::Null);
+                    }
+                    Some(json!([location]))
+                };
 
             // First, extract module reference info while holding the document lock briefly
             // We need to release the lock before calling resolve_module_to_path to avoid deadlock
@@ -2036,10 +2064,13 @@ impl LspServer {
                         // A literal route action follows the '#' in 'user#list'.
                         // Only the AST-owned route may rescue it. Generic lookup
                         // stays blocked, and freshness checks must run off-lock.
+                        #[cfg(feature = "workspace")]
+                        let document_instance = Arc::clone(&doc.generation);
                         drop(documents);
                         #[cfg(feature = "workspace")]
                         if let Some(snapshot) = current_parsed.as_deref()
-                            && let Some(result) = route_definition(snapshot, offset)
+                            && let Some(result) =
+                                route_definition(snapshot, offset, &document_instance)
                         {
                             return Ok(Some(result));
                         }
@@ -2412,7 +2443,7 @@ impl LspServer {
                 // The target is a string literal. Its *owning call* must be code.
                 #[cfg(feature = "workspace")]
                 if let Some(snapshot) = parsed.as_deref()
-                    && let Some(result) = route_definition(snapshot, offset)
+                    && let Some(result) = route_definition(snapshot, offset, &doc.generation)
                 {
                     return Ok(Some(result));
                 }
@@ -4039,6 +4070,77 @@ mod tests {
         assert_eq!(location.get("uri").and_then(Value::as_str), Some(uri), "{result:?}");
         assert_eq!(location.pointer("/range/start/line").and_then(Value::as_u64), Some(line));
         assert_eq!(location.pointer("/range/end/line").and_then(Value::as_u64), Some(line));
+    }
+
+    #[cfg(feature = "workspace")]
+    thread_local! {
+        // Run one mutation in the synchronous request, isolated from other tests.
+        pub(super) static BEFORE_ROUTE_PUBLICATION: std::cell::Cell<Option<fn(&LspServer)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn mojolicious_definition_rejects_reindexed_edits_and_reopened_callers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use perl_tdd_support::{must, must_some};
+
+        const APP: &str = "file:///workspace/Demo/App.pm";
+        const CONTROLLER: &str = "file:///workspace/Demo/Controller/User.pm";
+        const SOURCE: &str =
+            "package Demo::App;\nuse Mojo::Base 'Mojolicious';\n$r->get('/')->to('user#list');\n";
+        const METHODS: &str = "package Demo::Controller::User;\nsub list { 1 }\nsub view { 2 }\n";
+
+        fn reindex(server: &LspServer, uri: &str, text: &str) {
+            let generation = must_some(server.test_document_generation(uri));
+            must(server.test_index_live_file(uri, text, generation));
+        }
+
+        fn edit(server: &LspServer) {
+            let updated = SOURCE.replace("user#list", "user#view");
+            must(server.test_apply_did_change(APP, &updated, 2));
+            reindex(server, APP, &updated);
+        }
+
+        fn move_target(server: &LspServer) {
+            let updated = METHODS.replace("sub list", "\nsub list");
+            must(server.test_apply_did_change(CONTROLLER, &updated, 2));
+            reindex(server, CONTROLLER, &updated);
+        }
+
+        fn reopen(server: &LspServer) {
+            must(server.test_apply_did_close(APP));
+            must(server.test_apply_did_open(APP, SOURCE, 1));
+            reindex(server, APP, SOURCE);
+        }
+
+        // The action following '#' takes the early comment-guard path. The
+        // controller takes the later owned-document path. A reopen reuses the
+        // same source, version and generation, but has a new document handle.
+        for (needle, intervene, expected_line) in [
+            ("list", edit as fn(&LspServer), 2),
+            ("user", reopen as fn(&LspServer), 1),
+            ("user", move_target as fn(&LspServer), 2),
+        ] {
+            let server = LspServer::new();
+            for (uri, text) in [(APP, SOURCE), (CONTROLLER, METHODS)] {
+                server.test_apply_did_open(uri, text, 1)?;
+                reindex(&server, uri, text);
+            }
+            server.test_simulate_indexing_complete();
+            let generation = server.test_document_generation(APP).ok_or("open generation")?;
+            let cursor = SOURCE.lines().nth(2).and_then(|s| s.find(needle)).ok_or("route token")?;
+            let request = || qualified_fallback_request(&server, APP, 2, cursor);
+            assert_qualified_fallback_location(&request()?, CONTROLLER, 1);
+            BEFORE_ROUTE_PUBLICATION.set(Some(intervene));
+            let raced = request()?;
+            assert!(BEFORE_ROUTE_PUBLICATION.take().is_none(), "missed route lookup");
+            assert!(!server.workspace_index_stale_for_any_open_document());
+            assert_eq!(server.test_document_generation(APP) == Some(generation), needle == "user");
+            assert_eq!(raced, Some(Value::Null), "stale route at {needle}");
+            assert_qualified_fallback_location(&request()?, CONTROLLER, expected_line);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "workspace")]
