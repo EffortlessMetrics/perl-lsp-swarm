@@ -1,0 +1,42 @@
+name: Perl LSP installation probe (Evaluate)
+
+# A ruleset selects this file at an independent, immutable source commit.
+# The unconditional job dispatches by authenticated event in the pinned probe.
+on: [pull_request, merge_group]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  installation-probe:
+    name: Independent parser foundation probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Read independently selected policy and reviewed parser fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: EffortlessMetrics/perl-lsp-swarm
+          ref: 2b0416c65abe8da73d46423a6a5ac9bc9b6f99dc
+          path: policy
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/independent_setup_probe.py
+            /scripts/ci/test_run_parser_integration.py
+            /scripts/ci/run_parser_integration.py
+            /.ci/gate-policy.yaml
+            /.ci/parser-integration-targets.json
+            /.ci/parser-integration-targets.lock.json
+      - name: Execute the selected phase
+        id: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB policy/scripts/ci/independent_setup_probe.py execute "$RUNNER_TEMP/probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+      - name: Require current evidence even when an earlier step failed
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXECUTION_OUTCOME: ${{ steps.probe.outcome }}
+        run: python3 -IB policy/scripts/ci/independent_setup_probe.py verify "$RUNNER_TEMP/probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
