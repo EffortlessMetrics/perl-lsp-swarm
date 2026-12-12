@@ -307,10 +307,16 @@ describe('extractManagedArchive', () => {
   test('checks the decompression ratio before writing a tar executable', async () => {
     const archivePath = path.join(tmpDir, 'ratio.tar.gz');
     writeTarGz(archivePath, [{ name: 'perllsp', type: '0', content: 'x'.repeat(128 * 1024) }]);
-    await expect(
-      extractManagedArchive({ archivePath, extractDir, format: 'tar.gz', windows: false }),
-    ).rejects.toThrow(/exceeds maximum decompression ratio/);
-    assertOutsideUnchanged();
+    const open = jest.spyOn(fs.promises, 'open');
+    try {
+      await expect(
+        extractManagedArchive({ archivePath, extractDir, format: 'tar.gz', windows: false }),
+      ).rejects.toThrow(/exceeds maximum decompression ratio/);
+      expect(open).not.toHaveBeenCalled();
+      assertOutsideUnchanged();
+    } finally {
+      open.mockRestore();
+    }
   });
 
   test('preserves filesystem errors during tar writes and removes the partial file', async () => {

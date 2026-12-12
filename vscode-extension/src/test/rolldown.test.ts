@@ -27,9 +27,9 @@
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Uri } from 'vscode';
+import type * as vscode from 'vscode';
 import type * as languageClient from 'vscode-languageclient';
-import { matchGlobPattern } from 'vscode-languageclient/$test/common/utils/globPattern';
+import type * as globPattern from 'vscode-languageclient/$test/common/utils/globPattern';
 
 const EXT_ROOT = path.resolve(__dirname, '..', '..');
 
@@ -39,9 +39,9 @@ describe('Rolldown bundle configuration', () => {
     expect(fs.existsSync(configPath)).toBe(true);
   });
 
-  test('the resolved language client reports a start failure after connection close', async () => {
-    // The client subclasses these editor types at module load. The test only
-    // exercises start(), before any VS Code UI or transport is available.
+  jest.isolateModules(() => {
+    // The client subclasses editor types at load time. Install them before
+    // loading any of the client, matcher or mapped VS Code modules.
     jest.doMock('vscode', () => ({
       ...jest.requireActual('./__mocks__/vscode'),
       CancellationError: Error,
@@ -57,30 +57,38 @@ describe('Rolldown bundle configuration', () => {
     }));
     const { BaseLanguageClient } =
       jest.requireActual<typeof languageClient>('vscode-languageclient');
-    const failure = new Error('connection closed during start');
-    const client = {
-      _notificationHandlers: new Map(),
-      _requestHandlers: new Map(),
-      _progressHandlers: new Map(),
-      createOnStartPromise: BaseLanguageClient.prototype['createOnStartPromise'],
-      async createConnection(this: { _onStart: Promise<void> | undefined }) {
-        // handleConnectionClosed clears the field while start() is in flight.
-        // v10 returned that cleared field and orphaned the original rejection.
-        // Observe the inner rejection too so a regression fails the assertion
-        // on the public promise instead of crashing the entire test worker.
-        expect(this._onStart).toBeDefined();
-        void this._onStart?.catch(() => undefined);
-        this._onStart = undefined;
-        throw failure;
-      },
-      error: jest.fn(),
-    };
-    await expect(BaseLanguageClient.prototype.start.call(client)).rejects.toBe(failure);
-  });
+    const { Uri } = jest.requireMock<typeof vscode>('vscode');
+    const { matchGlobPattern } = jest.requireActual<typeof globPattern>(
+      'vscode-languageclient/$test/common/utils/globPattern',
+    );
+    jest.dontMock('vscode');
 
-  test('the resolved language client matches Perl file globs with its installed minimatch', () => {
-    expect(matchGlobPattern('**/*.{pm,pl}', Uri.file('lib/Foo.pm'))).toBe(true);
-    expect(matchGlobPattern('**/*.{pm,pl}', Uri.file('lib/Foo.txt'))).toBe(false);
+    test('the resolved language client reports a start failure after connection close', async () => {
+      const failure = new Error('connection closed during start');
+      const client = {
+        _notificationHandlers: new Map(),
+        _requestHandlers: new Map(),
+        _progressHandlers: new Map(),
+        createOnStartPromise: BaseLanguageClient.prototype['createOnStartPromise'],
+        async createConnection(this: { _onStart: Promise<void> | undefined }) {
+          // handleConnectionClosed clears the field while start() is in flight.
+          // v10 returned that cleared field and orphaned the original rejection.
+          // Observe the inner rejection too so a regression fails the assertion
+          // on the public promise instead of crashing the entire test worker.
+          expect(this._onStart).toBeDefined();
+          void this._onStart?.catch(() => undefined);
+          this._onStart = undefined;
+          throw failure;
+        },
+        error: jest.fn(),
+      };
+      await expect(BaseLanguageClient.prototype.start.call(client)).rejects.toBe(failure);
+    });
+
+    test('the resolved language client matches Perl file globs with its installed minimatch', () => {
+      expect(matchGlobPattern('**/*.{pm,pl}', Uri.file('lib/Foo.pm'))).toBe(true);
+      expect(matchGlobPattern('**/*.{pm,pl}', Uri.file('lib/Foo.txt'))).toBe(false);
+    });
   });
 
   test('resolved jsonrpc rejects write failures upstream without a bundle patch', () => {
