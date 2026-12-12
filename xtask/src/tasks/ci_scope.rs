@@ -600,6 +600,12 @@ const PANIC_INVENTORY_OWNER: &str = "perl-ci-hygiene";
 /// Checked-in ledger the panic inventory is compared against.
 const PANIC_IDENTITY_REGISTRY: &str = "ci/panic_test_identities.json";
 
+/// `explanations` key and text recorded when the panic inventory widener fires.
+const PANIC_INVENTORY_EXPLANATION_KEY: &str = "panic_identity_inventory";
+const PANIC_INVENTORY_EXPLANATION: &str = "changed Rust source or the panic identity registry can \
+     change the workspace-wide test panic inventory, so perl-ci-hygiene's registry check is \
+     selected (#14728)";
+
 /// Inputs that can change the verdict of `perl-ci-hygiene check-panic-test`.
 ///
 /// That check scans every Rust file under `crates/` and `xtask/` and compares
@@ -897,10 +903,8 @@ pub fn classify_files(
         arch_wideners.push(ArchWidener { name: PANIC_INVENTORY_OWNER.to_string(), rule });
         arch_wideners.sort_by(|left, right| left.name.cmp(&right.name));
         explanations.insert(
-            "panic_identity_inventory".to_string(),
-            "changed Rust source or the panic identity registry can change the workspace-wide \
-             test panic inventory, so perl-ci-hygiene's registry check is selected (#14728)"
-                .to_string(),
+            PANIC_INVENTORY_EXPLANATION_KEY.to_string(),
+            PANIC_INVENTORY_EXPLANATION.to_string(),
         );
     }
 
@@ -2102,8 +2106,34 @@ mod tests {
             vec!["crates/perl-parser-core/src/engine/parser/loop_control_tests.rs".to_string()];
         let scope = classify_files(&files, &panic_inventory_metadata(), "/workspace")?;
 
-        assert!(widener_names(&scope).contains(&PANIC_INVENTORY_OWNER));
-        assert!(scope.explanations.contains_key("panic_identity_inventory"));
+        // Exact and ordered: the widener list stays sorted by name after the push.
+        assert_eq!(
+            widener_names(&scope),
+            vec![
+                PANIC_INVENTORY_OWNER,
+                "perl-dap",
+                "perl-lsp-rs",
+                "perl-semantic-analyzer",
+                "perl-workspace"
+            ]
+        );
+        let widener = scope
+            .architecture_wideners
+            .iter()
+            .find(|widener| widener.name == PANIC_INVENTORY_OWNER)
+            .map(|widener| widener.rule.as_str());
+        assert_eq!(
+            widener,
+            Some(
+                "test panic inventory input \
+                 crates/perl-parser-core/src/engine/parser/loop_control_tests.rs → panic \
+                 identity registry check"
+            )
+        );
+        assert_eq!(
+            scope.explanations.get(PANIC_INVENTORY_EXPLANATION_KEY).map(String::as_str),
+            Some(PANIC_INVENTORY_EXPLANATION)
+        );
         let routed = routed_names(&scope);
         assert!(
             !routed.contains("xtask"),
@@ -2195,5 +2225,36 @@ mod tests {
             .collect();
         assert!(unrouted.is_empty(), "registered panic sites outside the route: {unrouted:?}");
         Ok(())
+    }
+
+    #[test]
+    fn panic_inventory_input_is_exactly_workspace_rust_source_or_the_registry() {
+        assert!(is_panic_identity_inventory_input(PANIC_IDENTITY_REGISTRY));
+        assert!(is_panic_identity_inventory_input("crates/perl-lexer/tests/lex.rs"));
+        assert!(is_panic_identity_inventory_input("crates/perl-lexer/src/lib.rs"));
+        assert!(is_panic_identity_inventory_input("xtask/tests/contract.rs"));
+        assert!(!is_panic_identity_inventory_input("crates/perl-lexer/Cargo.toml"));
+        assert!(!is_panic_identity_inventory_input("xtask/README.md"));
+        assert!(!is_panic_identity_inventory_input("tree-sitter-perl/src/lib.rs"));
+        assert!(!is_panic_identity_inventory_input("ci/panic_test_identities.json.bak"));
+        assert!(!is_panic_identity_inventory_input("crates/rs"));
+    }
+
+    #[test]
+    fn panic_inventory_widener_names_its_trigger_and_yields_to_existing_routes() {
+        let owner = BTreeSet::from([PANIC_INVENTORY_OWNER.to_string()]);
+        let empty = BTreeSet::new();
+        let rust = vec!["docs/a.md".to_string(), "xtask/src/main.rs".to_string()];
+
+        assert_eq!(
+            panic_inventory_widener(&rust, &owner, &empty),
+            Some(
+                "test panic inventory input xtask/src/main.rs → panic identity registry check"
+                    .to_string()
+            )
+        );
+        assert_eq!(panic_inventory_widener(&rust[..1], &owner, &empty), None);
+        assert_eq!(panic_inventory_widener(&rust, &empty, &empty), None);
+        assert_eq!(panic_inventory_widener(&rust, &owner, &owner), None);
     }
 }
