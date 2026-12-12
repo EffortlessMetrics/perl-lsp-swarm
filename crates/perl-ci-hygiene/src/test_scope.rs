@@ -792,7 +792,6 @@ fn head_is_declaration(head: &str) -> bool {
         "impl",
         "struct",
         "enum",
-        "union",
         "trait",
         "mod",
         "use",
@@ -2612,6 +2611,12 @@ mod tests {
             test_scope_lines(source) == vec![2, 3],
             "`live` on line 4 is production, got {:?}",
             test_scope_lines(source),
+        );
+        let union_field = source.replace("default", "union");
+        ensure!(
+            test_scope_lines(&union_field) == vec![2, 3],
+            "a field named `union` ends at its comma too, got {:?}",
+            test_scope_lines(&union_field),
         );
         Ok(())
     }
