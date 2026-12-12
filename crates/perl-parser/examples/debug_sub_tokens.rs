@@ -1,4 +1,7 @@
 //! Debug tokenization of &sub
+//! Output is this demo's product on stdout, so the workspace print_stdout deny is opted out here.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::token_stream::{TokenKind, TokenStream};
 
 fn main() {

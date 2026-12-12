@@ -123,7 +123,7 @@ const V2_CRATE_PATH: &str = "perl_ast_v2";
 /// together with the manifest bytes; patching around it silently is exactly what
 /// the pin exists to prevent.
 pub const PINNED_CANONICAL_DIGEST: &str =
-    "1EAC7B9DE3F7CD088FC97136DF5E8A626E8CEFFD0A1251D1AD15657188F6EC34";
+    "69B179BF8204E600EAEA693D4B1623828C7EBF35022DBE5CD165C6BF362F162A";
 
 // ---------------------------------------------------------------------------
 // Code-owned v1 vocabularies. A cardinality check lets a repinned manifest

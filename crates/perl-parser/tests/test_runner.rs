@@ -3,6 +3,9 @@
 //! This module provides comprehensive test execution and coverage analysis
 //! for all LSP features, ensuring complete end-to-end testing.
 
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 use colored::*;
 use std::collections::HashMap;
 use std::time::Instant;

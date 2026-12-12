@@ -1,6 +1,8 @@
 // Comprehensive format statement parsing tests
 // Tests all acceptance criteria from issue #432
 
+// Intentional stderr diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stderr)]
 use perl_parser::{Node, NodeKind, Parser};
 
 fn parse_code(input: &str) -> Result<Node, Box<dyn std::error::Error>> {

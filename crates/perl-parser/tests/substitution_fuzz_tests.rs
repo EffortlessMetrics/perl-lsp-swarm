@@ -1,3 +1,6 @@
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
 /// Focused property-based fuzz tests for substitution operator parsing
 ///
 /// These tests systematically explore edge cases and boundary conditions

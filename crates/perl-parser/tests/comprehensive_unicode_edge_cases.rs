@@ -4,6 +4,9 @@
 //! including bidirectional text, combining characters, normalization forms,
 //! invalid UTF-8 sequences, and platform-specific Unicode handling.
 
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::Parser;
 use std::time::Duration;
 

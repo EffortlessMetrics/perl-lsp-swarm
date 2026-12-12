@@ -99,6 +99,11 @@ pub(crate) fn check_todos(repo_root: &Path, list_mode: bool) -> Result<i32> {
     }
 }
 
+fn read_lines_lossy(path: &Path) -> Result<Vec<String>> {
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).lines().map(str::to_owned).collect())
+}
+
 fn collect_todo_hits(
     root: &Path,
     exclude_dirs: &[&str],
@@ -134,7 +139,7 @@ fn collect_todo_hits(
         if !is_rust && !is_hash_file {
             continue;
         }
-        let contents = read_lines(path)?;
+        let contents = read_lines_lossy(path)?;
         let mut raw_string_state = None;
         let mut in_block_comment = false;
         for (line_no, line) in contents.iter().enumerate() {
@@ -805,12 +810,6 @@ pub(crate) fn linked_marker(suffix: &str) -> bool {
     rest[digits..].starts_with(")")
 }
 
-fn read_lines(path: &Path) -> Result<Vec<String>> {
-    let contents =
-        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    Ok(contents.lines().map(str::to_owned).collect())
-}
-
 #[cfg(test)]
 mod bounds_safe_prefix_tests {
     use super::{is_prefixed_string_start, raw_string_prefix_len};
@@ -852,5 +851,46 @@ mod bounds_safe_prefix_tests {
         assert!(!is_prefixed_string_start(b"b", 1, b'b'));
         assert!(!is_prefixed_string_start(b"", 0, b'b'));
         assert!(!is_prefixed_string_start(b"abc", 99, b'b'));
+    }
+}
+
+#[cfg(test)]
+mod collect_tests {
+    use super::collect_todo_hits;
+    use color_eyre::eyre::Result;
+    use regex::Regex;
+    use std::fs;
+
+    #[test]
+    fn collect_todo_hits_tolerates_latin1_bytes() -> Result<()> {
+        let root = std::env::temp_dir()
+            .join(format!("perl-ci-hygiene-todos-latin1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        fs::write(
+            root.join("legacy.pl"),
+            b"# caf\xE9 sans marqueur\n# TODO: caf\xE9 \xE0 corriger\n",
+        )?;
+        let todo_re = Regex::new(r"(?i)\b(?:todo|fixme)\b")?;
+        let hits = collect_todo_hits(&root, &[], &[], &todo_re)?;
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].line_text.contains("legacy.pl:2:"), "{}", hits[0].line_text);
+        assert!(hits[0].line_text.contains("TODO"), "{}", hits[0].line_text);
+        Ok(())
+    }
+
+    #[test]
+    fn collect_todo_hits_latin1_without_todo_returns_no_hits() -> Result<()> {
+        let root = std::env::temp_dir()
+            .join(format!("perl-ci-hygiene-todos-latin1-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("legacy.pl"), b"# caf\xE9 sans marqueur\n")?;
+        let todo_re = Regex::new(r"(?i)\b(?:todo|fixme)\b")?;
+        let hits = collect_todo_hits(&root, &[], &[], &todo_re)?;
+        let _ = fs::remove_dir_all(&root);
+        assert!(hits.is_empty());
+        Ok(())
     }
 }

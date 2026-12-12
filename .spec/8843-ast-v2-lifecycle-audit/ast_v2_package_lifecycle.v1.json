@@ -1057,7 +1057,7 @@
         "workspace.dependencies.perl-ast-v2",
         "package.metadata publish allowlist"
       ],
-      "proposition": "Declares the package as a workspace member, a workspace dependency pinned at 0.17.0, and a Tier 1b publish-allowlisted crate."
+      "proposition": "Declares the package as a workspace member, a workspace dependency pinned at 0.18.0, and a Tier 1b publish-allowlisted crate."
     },
     {
       "consumer_id": "c:v2-own-manifest",
@@ -1308,9 +1308,9 @@
       "surface": "workspace_dependency",
       "site": "Cargo.toml",
       "anchor": [
-        "perl-ast-v2 = { path = \"crates/perl-ast-v2\", version = \"0.17.0\" }"
+        "perl-ast-v2 = { path = \"crates/perl-ast-v2\", version = \"0.18.0\" }"
       ],
-      "current_status": "path + version 0.17.0, so workspace consumers resolve the local path while the published version stays declared",
+      "current_status": "path + version 0.18.0, so workspace consumers resolve the local path while the published version stays declared",
       "owner": "#7398"
     },
     {

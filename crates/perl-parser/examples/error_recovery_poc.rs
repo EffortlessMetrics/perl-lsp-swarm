@@ -2,6 +2,9 @@
 //!
 //! This example demonstrates how error recovery could work in practice.
 
+//! Output is this demo's product on stdout, so the workspace print_stdout deny is opted out here.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::{Node, NodeKind, ParseError, Parser, SourceLocation};
 
 /// Result of parsing with error recovery

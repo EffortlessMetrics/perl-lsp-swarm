@@ -3,6 +3,7 @@ use crate::heredoc_anti_patterns::model::{
     AntiPattern, DetectionStatus, DetectorFailureReason, DetectorId, DetectorState,
     HeredocDelimiter,
 };
+use perl_tdd_support::{must_some_with, must_with};
 use regex::Regex;
 
 #[test]
@@ -204,7 +205,10 @@ fn test_detector_state_helpers_call_observation() {
         DetectorState::Unavailable {
             reason: DetectorFailureReason::PatternUnavailable { pattern_ids },
         } => assert_eq!(pattern_ids, vec!["regex_heredoc"]),
-        _ => panic!("required_state must report Unavailable for missing patterns"),
+        other => assert!(
+            matches!(other, DetectorState::Unavailable { .. }),
+            "required_state must report Unavailable for missing patterns"
+        ),
     }
 }
 
@@ -494,11 +498,10 @@ fn forced_unavailable_detector_does_not_panic_and_leaves_others_running() {
     assert_eq!(report.status, DetectionStatus::Partial);
     assert_eq!(report.diagnostics.len(), 1);
     assert!(matches!(report.diagnostics[0].pattern, AntiPattern::SourceFilterHeredoc { .. }));
-    let format = report
-        .detectors
-        .iter()
-        .find(|obs| obs.id == DetectorId::FormatHeredoc)
-        .expect("format detector observation");
+    let format = must_some_with(
+        report.detectors.iter().find(|obs| obs.id == DetectorId::FormatHeredoc),
+        "format detector observation",
+    );
     assert!(matches!(format.state, DetectorState::Unavailable { .. }));
 }
 
@@ -545,12 +548,12 @@ fn all_detectors_unavailable_is_unavailable_not_clean() {
 fn tied_handle_missing_required_pattern_emits_no_findings() {
     let code = "tie *FH, 'Tie::Handle';\nprint FH <<'DATA';\nTied\nDATA\n";
     let line_starts = crate::heredoc_anti_patterns::utils::build_line_starts(code);
-    let print = Regex::new(r"print\s+([*$]?\w+)\s+<<").expect("test print pattern");
+    let print = must_with(Regex::new(r"print\s+([*$]?\w+)\s+<<"), "test print pattern");
 
     let findings = super::detect_tied_handle(code, 0, &line_starts, None, Some(&print));
     assert!(findings.is_empty(), "missing TIE_PATTERN must not fabricate tied-handle findings");
 
-    let tie = Regex::new(r"tie\s+([*$]\w+)").expect("test tie pattern");
+    let tie = must_with(Regex::new(r"tie\s+([*$]\w+)"), "test tie pattern");
     let findings = super::detect_tied_handle(code, 0, &line_starts, Some(&tie), None);
     assert!(
         findings.is_empty(),
@@ -568,8 +571,10 @@ fn tied_handle_missing_required_pattern_emits_no_findings() {
 
 #[test]
 fn delimiter_unknown_is_not_pattern_unavailable() {
-    let pattern =
-        Regex::new(r#"<<\s*['"`]?([A-Za-z_][A-Za-z0-9_]*)['"`]?"#).expect("test delimiter pattern");
+    let pattern = must_with(
+        Regex::new(r#"<<\s*['"`]?([A-Za-z_][A-Za-z0-9_]*)['"`]?"#),
+        "test delimiter pattern",
+    );
 
     assert_eq!(
         super::extract_heredoc_delimiter_with(Some(&pattern), "<<'END'"),
@@ -612,11 +617,13 @@ use Filter::Simple;
     assert_eq!(report.status, DetectionStatus::Partial);
     assert!(!report.is_complete_clean());
 
-    let format = report
-        .diagnostics
-        .iter()
-        .find(|diag| matches!(diag.pattern, AntiPattern::FormatHeredoc { .. }))
-        .expect("format finding must survive delimiter unavailability");
+    let format = must_some_with(
+        report
+            .diagnostics
+            .iter()
+            .find(|diag| matches!(diag.pattern, AntiPattern::FormatHeredoc { .. })),
+        "format finding must survive delimiter unavailability",
+    );
     let AntiPattern::FormatHeredoc { heredoc_delimiter, .. } = &format.pattern else {
         unreachable!("format finding");
     };
@@ -629,11 +636,10 @@ use Filter::Simple;
             .any(|diag| matches!(diag.pattern, AntiPattern::SourceFilterHeredoc { .. }))
     );
 
-    let format_state = report
-        .detectors
-        .iter()
-        .find(|obs| obs.id == DetectorId::FormatHeredoc)
-        .expect("format observation");
+    let format_state = must_some_with(
+        report.detectors.iter().find(|obs| obs.id == DetectorId::FormatHeredoc),
+        "format observation",
+    );
     assert!(matches!(format_state.state, DetectorState::Limited { .. }));
 }
 

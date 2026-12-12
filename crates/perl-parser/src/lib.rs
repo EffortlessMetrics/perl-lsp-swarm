@@ -44,6 +44,7 @@
 // NOTE: missing_docs enabled with baseline enforcement (Issue #197)
 // Baseline enforced via ci/missing_docs_baseline.txt
 #![warn(missing_docs)]
+#![cfg_attr(test, allow(clippy::print_stdout))]
 #![allow(
     // Core allows for parser/lexer code
     clippy::too_many_lines,
@@ -344,7 +345,7 @@ pub use scope_analyzer::{IssueKind, ScopeAnalyzer, ScopeIssue};
 /// Test generation, coverage reporting, and refactoring suggestions.
 pub use test_generator::{
     CoverageReport, Priority, RefactoringCategory, RefactoringSuggester, RefactoringSuggestion,
-    TestCase, TestFramework, TestGenerator, TestGeneratorOptions, TestResults, TestRunner,
+    TestCase, TestFramework, TestGenerator, TestGeneratorOptions, TestResults,
 };
 /// Type inference types: Perl types, constraints, and inference engine.
 pub use type_inference::{

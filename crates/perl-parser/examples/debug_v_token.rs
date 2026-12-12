@@ -1,4 +1,7 @@
 //! Debug version string tokenization
+//! Output is this demo's product on stdout, so the workspace print_stdout deny is opted out here.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::token_stream::TokenStream;
 
 fn main() {

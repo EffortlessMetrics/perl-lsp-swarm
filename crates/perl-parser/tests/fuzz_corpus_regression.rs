@@ -1,3 +1,6 @@
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
 /// Regression test against existing fuzzed corpus
 ///
 /// This test ensures that the substitution operator parsing improvements

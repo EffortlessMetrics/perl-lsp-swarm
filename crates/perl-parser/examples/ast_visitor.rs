@@ -2,6 +2,9 @@
 //!
 //! This example shows how to implement a visitor pattern for the Perl AST.
 
+//! Output is this demo's product on stdout, so the workspace print_stdout deny is opted out here.
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
 use perl_parser::{Node, NodeKind, Parser};
 use std::collections::HashMap;
 

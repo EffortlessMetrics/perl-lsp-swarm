@@ -6,11 +6,12 @@
     clippy::unwrap_used,
     reason = "tracked conversion debt: https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/3021"
 )]
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
 
 use perl_parser::{Node, NodeKind, Parser, SourceLocation};
 
 /// AC1: NodeKind enum includes Error variant with message, expected tokens, found token, and optional partial node
-
 /// Depth-first collection of every node whose kind satisfies `pred`.
 /// The #430 recovery nodes (`MissingExpression` from
 /// `recover_missing_infix_rhs`) are nested children (e.g. of a

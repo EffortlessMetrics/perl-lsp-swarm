@@ -5,7 +5,7 @@
 
 ## What's True Right Now
 
-- **Release posture**: `v0.17.0` is the current workspace version and shipped public-beta release (2026-06-28); `v0.18.0` is the next public-beta train, not a maturity promotion or version bump in this tree. The published crate surface is 34 crates. See [release.md](release.md) for channel receipts.
+- **Release posture**: `v0.18.0` is the current workspace version; `v0.17.0` is the previous shipped public-beta release (2026-06-28). The published crate surface is 34 crates. See [release.md](release.md) for channel receipts.
 - **Status discipline**: this file is for narrative, subsystem files are for evidence, and `just status-update` plus `just status-check` are the anti-drift workflow
 - **LSP server**: `features.toml` is the canonical capability catalog; evidence-backed feature state is owned by the generated [lsp.md](lsp.md) — defer to it for current numbers
 - **Test infrastructure**: `nix develop -c just ci-gate` is the canonical merge receipt and `cargo xtask ignored-tests` is the tracked-test-debt source
@@ -49,7 +49,7 @@
 - Keep Homebrew, GitHub release assets, VS Code Marketplace, and Open VSX install receipts explicit in the release closeout
 - Verify the existing `v0.17.0` release receipt and close the remaining channel receipts; do not dispatch release orchestration for an already-shipped train
 
-**Next (v0.18.0 public-beta train)**
+**Next (v0.18.0 public-beta release-candidate line, not yet shipped)**
 - Keep all three parser corpus lanes current: Ubuntu system Perl, the cached CPAN top 1000 install, and the repo-owned corpus audit
 - Fold internal torture and edge-case suites into routine verification receipts
 - Resume parser, corpus, semantic, and DAP hardening after the release-channel receipts are closed

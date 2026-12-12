@@ -677,7 +677,7 @@ print $entry foreach @entries;
 
     for expected in ["if", "unless", "while", "until", "for", "foreach"] {
         assert_eq!(
-            modifiers.get(expected).copied().map_or(0, |count| count),
+            modifiers.get(expected).copied().unwrap_or(0),
             1,
             "Missing exactly one StatementModifier `{expected}` in {modifiers:?}"
         );

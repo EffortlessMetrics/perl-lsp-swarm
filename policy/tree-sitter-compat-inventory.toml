@@ -91,7 +91,12 @@ removal_owner = "#8890"
 # `book/src/reference/status/quality.md` copy of the generated quality status
 # table, so one consumer row is added below. That drift was masked by the stale
 # digest, which failed the task before the reference population was reconciled.
-source_digest = "sha256:b4975ae548e47a851a4a4df43fe4ef49a94f7f7a4f8e1f57390aa9a357db21ec"
+# Re-audited for the v0.18.0 workspace version bump: the only post-anchor
+# change under this crate is `fa991d067` moving `version` 0.17.0 -> 0.18.0 in
+# `crates/perl-tree-sitter-compat/Cargo.toml` (1 line). No `.rs` file, symbol,
+# visibility, or dependency changed, so no symbol row was added, removed, or
+# reclassified; the digest moves only because its scope covers `Cargo.toml`.
+source_digest = "sha256:9dc78ff11b81988d59006f543baac8ae1d9ee4b97d46cb4108b8dfb85670601c"
 
 # Digest of the external documents that ADJUDICATE these dispositions, as
 # distinct from the crate source they describe. `docs/explanation/

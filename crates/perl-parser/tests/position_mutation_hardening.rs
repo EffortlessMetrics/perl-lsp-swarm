@@ -1,3 +1,6 @@
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 /// Mutation hardening tests for position.rs
 /// These tests target specific mutation survivors to improve test coverage
 /// and eliminate edge cases that could lead to security vulnerabilities.

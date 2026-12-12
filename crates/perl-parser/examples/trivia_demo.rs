@@ -4,6 +4,9 @@
 //! Trivia is currently exposed as a source-ordered inventory; #7101 owns the
 //! later per-node source-geometry contract.
 
+//! Output is this demo's product on stdout, so the workspace print_stdout deny is opted out here.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::trivia::Trivia;
 use perl_parser::trivia_parser::{TriviaPreservingParser, source_with_trivia};
 

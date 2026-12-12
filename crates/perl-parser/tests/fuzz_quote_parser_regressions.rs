@@ -1,3 +1,6 @@
+// Intentional stdout diagnostics: progress/timing output for this standalone test binary.
+#![allow(clippy::print_stdout)]
+
 /// Minimal reproducers for quote parser issues discovered during fuzz testing
 /// These tests capture specific edge cases that were causing incorrect parsing behavior
 ///

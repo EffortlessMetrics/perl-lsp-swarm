@@ -3,6 +3,9 @@
 //! This example shows how to transform our concise S-expression format
 //! to the more verbose standard Tree-sitter format with field names.
 
+//! Output is this demo's product on stdout, so the workspace print_stdout deny is opted out here.
+#![allow(clippy::print_stdout)]
+
 use perl_parser::Parser;
 use regex::Regex;
 use std::sync::LazyLock;

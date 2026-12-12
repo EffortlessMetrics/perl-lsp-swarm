@@ -4,6 +4,15 @@ All notable changes to the Perl Language Server extension will be documented in 
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-11-22
+
+### Editor behavior
+#### Changed
+- User-facing VS Code and Cursor setup guides now route machine-scoped extension settings to User Settings (JSON) and explain that workspace copies are ignored for security. ([#18653](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/18653))
+### Performance and reliability
+#### Fixed
+- Perltidy setup checks now distinguish missing-command errors from failed probes and give diagnostic guidance instead of claiming every failure means perltidy is absent. Native formatting remains independent of perltidy. ([#17989](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/17989))
+
 ### Changed
 
 - **Packaged activation failures are provably cleaned up and recoverable on

@@ -519,7 +519,7 @@ pub(crate) fn line_is_test_scope(spans: &[CfgTestSpan], line: usize) -> bool {
     spans.iter().any(|span| span.covers(line))
 }
 
-/// Every inline test-gated module in `lines`, in source order.
+/// Every inline test-gated item in `lines`, in source order.
 ///
 /// A file can hold more than one — a second `#[cfg(test)] mod` after production
 /// code between the two — so the answer is a list, not a single extent. Answering
@@ -527,9 +527,16 @@ pub(crate) fn line_is_test_scope(spans: &[CfgTestSpan], line: usize) -> bool {
 /// its place: everything after the first module, including the second module,
 /// would be read as production.
 ///
+/// The gate covers the item it guards, not the rest of the file: a module,
+/// `impl`, function, or bare block spans to its closing brace, while an item
+/// terminated by `;` or `,` — a `use`, a `let`, a struct field, a struct-literal
+/// field — spans only to that terminator line. Production after the item
+/// resumes scanning, so a gated item never truncates the file the way
+/// [`first_cfg_test_boundary`]'s module-only boundary must not (#16389).
+///
 /// The walk is the same one [`first_cfg_test_boundary`] makes through
 /// [`guarded_item`], so the two agree about which item a gate opens. It resumes
-/// after each module's closing line rather than after the module head, which is
+/// after each span's closing line rather than after the item head, which is
 /// what lets it find a later gate at all.
 pub(crate) fn cfg_test_spans(lines: &[String]) -> Vec<CfgTestSpan> {
     // The walk reads the projection, not the text. A test module in this
@@ -552,10 +559,8 @@ pub(crate) fn cfg_test_spans(lines: &[String]) -> Vec<CfgTestSpan> {
             .find(|(_, attr)| attribute_is_plain_cfg_test(attr))
             .or_else(|| item.attributes.iter().find(|(_, attr)| attribute_is_a_test_gate(attr)))
             .map(|(line, _)| line + 1);
-        if let Some(start_line) = start_line
-            && module_head_name(item.text).is_some()
-        {
-            let end_line = gated_module_end_line(&code, item.line);
+        if let Some(start_line) = start_line {
+            let end_line = gated_item_end_line(&code, item.line);
             spans.push(CfgTestSpan { start_line, end_line });
             // `end_line` is 1-based and the next line to examine is the one
             // after it, which is this 0-based cursor.
@@ -567,33 +572,53 @@ pub(crate) fn cfg_test_spans(lines: &[String]) -> Vec<CfgTestSpan> {
     spans
 }
 
-/// The 1-based line on which the test-gated module headed at `head_line` ends.
+/// The 1-based line on which the test-gated item headed at `head_line` ends.
 ///
 /// Braces are counted on the projection [`code_only`] produces, so a brace that
 /// is only *text* — inside a string, inside a comment — does not open or close
-/// anything. The count starts at the head's own line, which answers the three
-/// shapes the module can take without a special case each:
+/// anything. The count starts at the head's own line, which answers the shapes
+/// a gated item can take without a special case each:
 ///
 /// - a compact `#[cfg(test)] mod tests { fn it() {} }` nets to zero on its head
 ///   line, so it ends there;
 /// - a `mod foo;` declaration has no braces at all, so it ends there too — its
 ///   test scope is the child file, which [`test_only_source_files`] resolves;
-/// - a block that runs on ends on the line that closes it.
+/// - a block item (`mod`, `impl`, `fn`, a bare block) that runs on ends on the
+///   line that closes it;
+/// - an item with no block — a `use`, a `let`, a struct or struct-literal
+///   field — ends on the line carrying its `;` or `,` terminator, at
+///   parenthesis/bracket depth zero so a comma inside a call or a parameter
+///   list does not end a multi-line item early.
 ///
 /// A block that never closes — a truncated or hand-written fixture — ends at the
 /// last line, so unresolved input keeps the answer the start line alone used to
 /// give rather than a guess.
-fn gated_module_end_line(code: &[String], head_line: usize) -> usize {
-    let mut depth = 0i64;
+fn gated_item_end_line(code: &[String], head_line: usize) -> usize {
+    let mut brace_depth = 0i64;
+    let mut paren_depth = 0i64;
+    let mut seen_brace = false;
     for (offset, line) in code.iter().enumerate().skip(head_line) {
         for character in line.chars() {
             match character {
-                '{' => depth += 1,
-                '}' => depth -= 1,
+                '{' => {
+                    brace_depth += 1;
+                    seen_brace = true;
+                }
+                '}' => {
+                    if seen_brace {
+                        brace_depth -= 1;
+                        if brace_depth == 0 {
+                            return offset + 1;
+                        }
+                    }
+                }
+                '(' | '[' => paren_depth += 1,
+                ')' | ']' => paren_depth = paren_depth.saturating_sub(1),
+                ';' | ',' if !seen_brace && paren_depth == 0 => return offset + 1,
                 _ => {}
             }
         }
-        if depth <= 0 {
+        if seen_brace && brace_depth <= 0 {
             return offset + 1;
         }
     }
@@ -2159,17 +2184,125 @@ mod tests {
     }
 
     #[test]
-    fn a_test_gate_on_a_non_module_item_covers_nothing() -> Result<()> {
-        // The #16389 rule carries over: a `#[cfg(test)] use` near the top is not
-        // a module, so it neither opens a boundary nor a span. Widening the span
-        // reader to ignore the item kind would re-open that blind spot in the
-        // extent reader while the boundary reader still had it covered.
+    fn a_test_gate_on_a_non_module_item_covers_only_that_item() -> Result<()> {
+        // The #16389 rule carries over in extent form: a `#[cfg(test)] use`
+        // near the top is not a module, so it opens no file boundary — but the
+        // gated line itself is test scope. Covering only lines 1-2 keeps the
+        // production on line 3 scanned, which is what #16389 protects.
         ensure!(
             test_scope_lines(
                 "#[cfg(test)]\nuse std::cell::Cell;\npub fn prod() { println!(\"x\"); }\n"
-            )
-            .is_empty(),
-            "a gated `use` is not a test-scope span",
+            ) == vec![1, 2],
+            "a gated `use` covers its own line only, not the production after it",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_gated_impl_block_is_brace_scoped_and_resumes() -> Result<()> {
+        // The outbound.rs shape: an `#[allow]` between the gate and the `impl`
+        // does not break the guard, and production after the closing brace is
+        // production again.
+        let source = concat!(
+            "#[cfg(test)]\n",
+            "#[allow(clippy::unwrap_used)]\n",
+            "impl RecordingSink {\n",
+            "    fn drain(&self) { let _ = self.messages.lock().unwrap(); }\n",
+            "}\n",
+            "pub fn prod() { let _ = \"x\".parse::<i32>().unwrap(); }\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![1, 2, 3, 4, 5],
+            "the gated impl is test scope and line 6 is production, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_gated_struct_field_is_line_scoped() -> Result<()> {
+        let source = concat!(
+            "pub struct S {\n",
+            "    pub a: u8,\n",
+            "    #[cfg(test)]\n",
+            "    pub b: u8,\n",
+            "    pub c: u8,\n",
+            "}\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![3, 4],
+            "only the gated field is test scope, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_gated_struct_literal_field_is_line_scoped() -> Result<()> {
+        // The lex.rs shape: the `expect` sits on the gated field's own line
+        // and the enclosing production function resumes after it.
+        let source = concat!(
+            "fn build() -> S {\n",
+            "    S {\n",
+            "        a: 1,\n",
+            "        #[cfg(test)]\n",
+            "        b: value.expect(\"must\"),\n",
+            "    }\n",
+            "}\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![4, 5],
+            "only the gated literal field is test scope, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_gated_use_does_not_truncate_the_file() -> Result<()> {
+        // #16389 at span level: gated items cover themselves, never the rest.
+        let source = concat!(
+            "#[cfg(test)]\n",
+            "use std::cell::Cell;\n",
+            "#[cfg(test)]\n",
+            "const HELPER: u8 = 1;\n",
+            "pub fn prod() { let _ = \"x\".parse::<i32>().unwrap(); }\n",
+        );
+        ensure!(
+            test_scope_lines(source) == vec![1, 2, 3, 4],
+            "gated use/const cover themselves only; line 5 stays production, got {:?}",
+            test_scope_lines(source),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cfg_any_is_no_span_and_multiline_all_is_a_span() -> Result<()> {
+        let any_source = concat!(
+            "#[cfg(any(test, feature = \"x\"))]\n",
+            "impl S {\n",
+            "    fn f(&self) { let _ = self.m.lock().unwrap(); }\n",
+            "}\n",
+        );
+        ensure!(
+            test_scope_lines(any_source).is_empty(),
+            "cfg(any(test, ..)) can hold in production, so it opens no span, got {:?}",
+            test_scope_lines(any_source),
+        );
+        let all_source = concat!(
+            "#[cfg(all(\n",
+            "    test,\n",
+            "    not(miri)\n",
+            "))]\n",
+            "impl S {\n",
+            "    fn f(&self) { let _ = self.m.lock().unwrap(); }\n",
+            "}\n",
+            "pub fn prod() {}\n",
+        );
+        ensure!(
+            test_scope_lines(all_source) == vec![1, 2, 3, 4, 5, 6, 7],
+            "a multiline all(test, ..) gate spans its impl, got {:?}",
+            test_scope_lines(all_source),
         );
         Ok(())
     }

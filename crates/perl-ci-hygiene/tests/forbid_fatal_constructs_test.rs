@@ -235,3 +235,82 @@ fn forbid_fatal_constructs_skips_non_rust_files() -> TestResult {
     );
     Ok(())
 }
+
+/// Exit inside an inline #[cfg(test)] module is test scope, not production.
+#[test]
+fn forbid_fatal_constructs_ignores_exit_in_cfg_test_module() -> TestResult {
+    let repo = TempRepo::new("exit-in-cfg-test")?;
+    repo.write_crate_src("my-crate", "lib.rs", "#[cfg(test)]\nmod tests {\n    fn helper() { std::process::exit(0); }\n}\npub fn prod() {}\n")?;
+    let out = run_forbid_fatal_constructs(repo.path())?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "exit in cfg(test) mod should pass\nstdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    Ok(())
+}
+
+/// Exit in production code after a closed cfg(test) module still fails (span, not truncation).
+#[test]
+fn forbid_fatal_constructs_flags_exit_after_cfg_test_module() -> TestResult {
+    let repo = TempRepo::new("exit-after-cfg-test")?;
+    repo.write_crate_src("my-crate", "lib.rs", "#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\npub fn prod() { std::process::exit(1); }\n")?;
+    let out = run_forbid_fatal_constructs(repo.path())?;
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "prod exit after cfg(test) mod should fail\nstdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    Ok(())
+}
+
+/// Exit in the exact allowlisted binary root passes.
+#[test]
+fn forbid_fatal_constructs_allows_exit_in_core_test_runner_main() -> TestResult {
+    let repo = TempRepo::new("exit-core-test-runner-main")?;
+    repo.write_crate_src(
+        "perl-core-test-runner",
+        "main.rs",
+        "fn main() { std::process::exit(0); }\n",
+    )?;
+    let out = run_forbid_fatal_constructs(repo.path())?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "exit in crates/perl-core-test-runner/src/main.rs should pass\nstdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    Ok(())
+}
+
+/// Exit in any other crate's src/main.rs is not allowlisted.
+#[test]
+fn forbid_fatal_constructs_flags_exit_in_other_crate_main() -> TestResult {
+    let repo = TempRepo::new("exit-other-main")?;
+    repo.write_crate_src("my-crate", "main.rs", "fn main() { std::process::exit(1); }\n")?;
+    let out = run_forbid_fatal_constructs(repo.path())?;
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "exit in another crate's src/main.rs should fail\nstdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    Ok(())
+}
+
+/// A `binutils.rs` file name is not a `bin` component.
+#[test]
+fn forbid_fatal_constructs_flags_exit_in_binutils_file() -> TestResult {
+    let repo = TempRepo::new("exit-in-binutils")?;
+    repo.write_crate_src("my-crate", "binutils.rs", "pub fn prod() { std::process::exit(1); }\n")?;
+    let out = run_forbid_fatal_constructs(repo.path())?;
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "exit in binutils.rs should fail\nstdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    Ok(())
+}
