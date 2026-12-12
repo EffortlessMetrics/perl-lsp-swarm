@@ -273,6 +273,94 @@ describe('extractManagedArchive', () => {
     expect(fs.readFileSync(sentinelPath, 'utf8')).toBe('untouched');
   });
 
+  test('streams a multi-chunk tar executable and skips the next member', async () => {
+    const archivePath = path.join(tmpDir, 'stream.tar.gz');
+    const content = Array.from({ length: 20000 }, (_, i) => String(i)).join(',');
+    writeTarGz(archivePath, [
+      { name: 'bin/perllsp', type: '0', content },
+      { name: 'bin/README', type: '0', content: 'not executable' },
+      { name: 'bin/perl-dap', type: '0', content: 'dap' },
+    ]);
+    const result = await extractManagedArchive({
+      archivePath,
+      extractDir,
+      format: 'tar.gz',
+      windows: false,
+    });
+    expect(result.serverMember).toBe('bin/perllsp');
+    expect(result.dapMember).toBe('bin/perl-dap');
+    expect(fs.readFileSync(result.serverPath, 'utf8')).toBe(content);
+    expect(result.dapPath && fs.readFileSync(result.dapPath, 'utf8')).toBe('dap');
+    expect(fs.readdirSync(extractDir).sort()).toEqual(['perl-dap', 'perllsp']);
+  });
+
+  test('rejects a truncated tar member even when the gzip stream is intact', async () => {
+    const archivePath = path.join(tmpDir, 'short.tar.gz');
+    const tar = tarBytes([{ name: 'perllsp', type: '0', content: 'server' }]);
+    fs.writeFileSync(archivePath, zlib.gzipSync(tar.subarray(0, 512 + 3)));
+    await expect(
+      extractManagedArchive({ archivePath, extractDir, format: 'tar.gz', windows: false }),
+    ).rejects.toThrow(/malformed tar.gz archive: .*truncated input/i);
+    assertOutsideUnchanged();
+  });
+
+  test('checks the decompression ratio before writing a tar executable', async () => {
+    const archivePath = path.join(tmpDir, 'ratio.tar.gz');
+    writeTarGz(archivePath, [{ name: 'perllsp', type: '0', content: 'x'.repeat(128 * 1024) }]);
+    await expect(
+      extractManagedArchive({ archivePath, extractDir, format: 'tar.gz', windows: false }),
+    ).rejects.toThrow(/exceeds maximum decompression ratio/);
+    assertOutsideUnchanged();
+  });
+
+  test('preserves filesystem errors during tar writes and removes the partial file', async () => {
+    const archivePath = path.join(tmpDir, 'disk-full.tar.gz');
+    writeTarGz(archivePath, VALID_POSIX);
+    const diskFull = Object.assign(new Error('no space left on device'), {
+      code: 'ENOSPC',
+      syscall: 'write',
+    });
+    const open = fs.promises.open;
+    const spy = jest.spyOn(fs.promises, 'open').mockImplementationOnce(async (...args) => {
+      const handle = await open(...args);
+      jest.spyOn(handle, 'writeFile').mockRejectedValueOnce(diskFull);
+      return handle;
+    });
+    try {
+      await expect(
+        extractManagedArchive({ archivePath, extractDir, format: 'tar.gz', windows: false }),
+      ).rejects.toBe(diskFull);
+      assertOutsideUnchanged();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test('cancels after a tar write and removes the partial executable', async () => {
+    const archivePath = path.join(tmpDir, 'cancelled.tar.gz');
+    writeTarGz(archivePath, VALID_POSIX);
+    const serverPath = path.join(extractDir, 'perllsp');
+    let sawWrite = false;
+    const token: CancellationTokenLike = {
+      get isCancellationRequested() {
+        sawWrite ||= (fs.statSync(serverPath, { throwIfNoEntry: false })?.size ?? 0) > 0;
+        return sawWrite;
+      },
+      onCancellationRequested: () => ({ dispose() {} }),
+    };
+    await expect(
+      extractManagedArchive({
+        archivePath,
+        extractDir,
+        format: 'tar.gz',
+        windows: false,
+        cancellationToken: token,
+      }),
+    ).rejects.toThrow('Archive extraction cancelled');
+    expect(sawWrite).toBe(true);
+    assertOutsideUnchanged();
+  });
+
   test('extracts only the documented executables from a windows zip', async () => {
     const archivePath = path.join(tmpDir, 'ok.zip');
     fs.writeFileSync(

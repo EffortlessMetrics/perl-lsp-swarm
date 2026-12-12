@@ -27,6 +27,9 @@
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { Uri } from 'vscode';
+import type * as languageClient from 'vscode-languageclient';
+import { matchGlobPattern } from 'vscode-languageclient/$test/common/utils/globPattern';
 
 const EXT_ROOT = path.resolve(__dirname, '..', '..');
 
@@ -36,38 +39,48 @@ describe('Rolldown bundle configuration', () => {
     expect(fs.existsSync(configPath)).toBe(true);
   });
 
-  test('patches only the pinned language-client source and rejects drift', () => {
-    const sourcePath = path.join(
-      EXT_ROOT,
-      'node_modules',
-      'vscode-languageclient',
-      'lib',
-      'common',
-      'client.js',
-    );
-    const script = `
-      import fs from 'node:fs';
-      import { patchPinnedLanguageClientSource } from './rolldown.config.mjs';
-      const sourcePath = ${JSON.stringify(sourcePath)};
-      const source = fs.readFileSync(sourcePath, 'utf8');
-      const patched = patchPinnedLanguageClientSource(source, sourcePath);
-      if (!patched || !patched.includes('return promise;')) process.exit(11);
-      const start = patched.indexOf('    async start() {');
-      const end = patched.indexOf('    createOnStartPromise()', start);
-      const body = patched.slice(start, end);
-      if ((body.match(/return this\\._onStart;/g) || []).length !== 1) process.exit(14);
-      if ((body.match(/return promise;/g) || []).length !== 1) process.exit(15);
-      if (body.indexOf('return this._onStart;') > body.indexOf('return promise;')) process.exit(16);
-      if (patchPinnedLanguageClientSource(source, 'other-module/client.js') !== null) process.exit(12);
-      let rejected = false;
-      try { patchPinnedLanguageClientSource(source + '\\n', sourcePath); } catch { rejected = true; }
-      if (!rejected) process.exit(13);
-    `;
-    execFileSync(process.execPath, ['--input-type=module', '-e', script], {
-      cwd: EXT_ROOT,
-      stdio: 'pipe',
-      timeout: 15_000,
-    });
+  test('the resolved language client reports a start failure after connection close', async () => {
+    // The client subclasses these editor types at module load. The test only
+    // exercises start(), before any VS Code UI or transport is available.
+    jest.doMock('vscode', () => ({
+      ...jest.requireActual('./__mocks__/vscode'),
+      CancellationError: Error,
+      CompletionItem: class {},
+      CallHierarchyItem: class {},
+      SymbolInformation: class {},
+      TypeHierarchyItem: class {},
+      InlayHint: class {},
+      CodeLens: class {},
+      DocumentLink: class {},
+      Diagnostic: class {},
+      CodeAction: class {},
+    }));
+    const { BaseLanguageClient } =
+      jest.requireActual<typeof languageClient>('vscode-languageclient');
+    const failure = new Error('connection closed during start');
+    const client = {
+      _notificationHandlers: new Map(),
+      _requestHandlers: new Map(),
+      _progressHandlers: new Map(),
+      createOnStartPromise: BaseLanguageClient.prototype['createOnStartPromise'],
+      async createConnection(this: { _onStart: Promise<void> | undefined }) {
+        // handleConnectionClosed clears the field while start() is in flight.
+        // v10 returned that cleared field and orphaned the original rejection.
+        // Observe the inner rejection too so a regression fails the assertion
+        // on the public promise instead of crashing the entire test worker.
+        expect(this._onStart).toBeDefined();
+        void this._onStart?.catch(() => undefined);
+        this._onStart = undefined;
+        throw failure;
+      },
+      error: jest.fn(),
+    };
+    await expect(BaseLanguageClient.prototype.start.call(client)).rejects.toBe(failure);
+  });
+
+  test('the resolved language client matches Perl file globs with its installed minimatch', () => {
+    expect(matchGlobPattern('**/*.{pm,pl}', Uri.file('lib/Foo.pm'))).toBe(true);
+    expect(matchGlobPattern('**/*.{pm,pl}', Uri.file('lib/Foo.txt'))).toBe(false);
   });
 
   test('resolved jsonrpc rejects write failures upstream without a bundle patch', () => {
