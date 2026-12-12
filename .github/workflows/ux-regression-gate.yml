@@ -5,8 +5,16 @@ name: UX Regression Gate
 # repository authority, no persisted credential, and no repository secret.
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Completed native contract on this group and attempt
+        value: >-
+          ${{ jobs.ux-regression-gate.outputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && jobs.extension-jest.outputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
   pull_request:
-    branches: [main, master]
+    branches: [master]
     # Label changes must not restart and cancel active candidate execution.
     types: [opened, synchronize, reopened]
     paths:
@@ -49,6 +57,8 @@ jobs:
     permissions:
       contents: read
 
+    outputs:
+      group_subject: ${{ steps.portfolio_receipt.outputs.subject }}
     steps:
       - name: Checkout exact candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -377,6 +387,17 @@ jobs:
         if: always() && steps.harness_check.outputs.harness_available != 'true'
         run: exit 1
 
+      - name: Record completed native PR contract
+        id: portfolio_receipt
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"
+
   extension-jest:
     name: Extension Jest
     runs-on: ubuntu-24.04
@@ -384,6 +405,8 @@ jobs:
     permissions:
       contents: read
 
+    outputs:
+      group_subject: ${{ steps.portfolio_receipt.outputs.subject }}
     steps:
       - name: Checkout exact candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -469,3 +492,14 @@ jobs:
             echo "- Jest: \`${JEST_OUTCOME:-not_run}\`"
             echo "- Grammar snapshots: \`${GRAMMAR_OUTCOME:-not_run}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record completed native PR contract
+        id: portfolio_receipt
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"

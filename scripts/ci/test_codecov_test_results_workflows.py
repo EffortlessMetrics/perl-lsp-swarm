@@ -16,21 +16,21 @@ CONTRACT_WORKFLOW = ROOT / ".github/workflows/workflow-contracts-advisory.yml"
 EXPECTED = {
     "Upload PR-fast test results to Codecov": {
         "file": ".github/workflows/ci.yml",
-        "if": "always() && hashFiles('target/receipts/receipt.json') != '' && env.CODECOV_TOKEN != ''",
+        "if": "always() && github.event_name != 'pull_request' && hashFiles('target/receipts/receipt.json') != '' && env.CODECOV_TOKEN != ''",
         "files": "target/test-results/pr-fast-junit.xml",
         "token": TOKEN,
         "env_token": TOKEN,
     },
     "Upload gate shard test results to Codecov": {
         "file": ".github/workflows/ci.yml",
-        "if": "always() && env.CODECOV_TOKEN != ''",
+        "if": "always() && github.event_name != 'pull_request' && env.CODECOV_TOKEN != ''",
         "files": "target/test-results/gate-shard-${{ matrix.name }}-junit.xml",
         "token": TOKEN,
         "env_token": TOKEN,
     },
     "Upload UX regression test results to Codecov": {
         "file": ".github/workflows/ci.yml",
-        "if": "always() && env.CODECOV_TOKEN != ''",
+        "if": "always() && github.event_name != 'pull_request' && env.CODECOV_TOKEN != ''",
         "files": "target/test-results/ux-regression-junit.xml",
         "token": TOKEN,
         "env_token": TOKEN,
@@ -196,6 +196,18 @@ class CodecovTestResultsWorkflowTests(unittest.TestCase):
     def test_rejects_lost_always_condition(self) -> None:
         self.mutate("Upload PR-fast test results to Codecov", "if", "env.CODECOV_TOKEN != ''")
         self.assert_rejected()
+
+    def test_secret_backed_uploads_require_pr_exclusion(self) -> None:
+        for name, expected in EXPECTED.items():
+            if expected["token"] is None:
+                continue
+            with self.subTest(upload=name):
+                self.workflows = load_workflows()
+                exposed = expected["if"].replace("github.event_name != 'pull_request' && ", "")
+                self.assertNotEqual(exposed, expected["if"])
+                self.mutate(name, "if", exposed)
+                with self.assertRaisesRegex(AssertionError, "condition drifted"):
+                    validate(self.workflows)
 
     def test_rejects_lost_advisory_posture(self) -> None:
         self.mutate("Upload gate shard test results to Codecov", "continue-on-error", "false")

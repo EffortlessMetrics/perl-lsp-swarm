@@ -2,7 +2,7 @@ name: Composite Action Contracts
 
 on:
   pull_request:
-    branches: [main, master]
+    branches: [master]
     paths:
       - '.github/actions/rust-checks/**'
       - '.github/actions/upload-receipt/**'

@@ -34,9 +34,8 @@ CACHE_BLOCK = f"""      - name: Cache candidate-set validator build
 EXPECTED_WORKFLOW = """name: PR Candidate-Set Reconciliation
 
 on:
-  pull_request:
-    branches: [main, master]
-    types: [opened, closed, reopened, synchronize, edited, ready_for_review, converted_to_draft]
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch: {}
@@ -58,6 +57,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify native group checkout
+        if: github.event_name == 'merge_group'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          jq -e --arg group "$GITHUB_SHA" --arg ref "$GITHUB_REF" '
+            .action == "checks_requested" and
+            .merge_group.head_sha == $group and .merge_group.head_ref == $ref and
+            (.merge_group.base_ref == "refs/heads/main" or .merge_group.base_ref == "refs/heads/master") and
+            (.merge_group.base_sha | test("^[0-9a-f]{40}$")) and .merge_group.base_sha != $group
+          ' "$GITHUB_EVENT_PATH" >/dev/null
 
       - name: Prove candidate-set cache contract
         run: python3 -m unittest scripts/ci/test_pr_candidate_set_cache_contract.py
@@ -185,7 +199,7 @@ class CandidateSetCacheContractTests(unittest.TestCase):
             "commented live flag": (live_flag, "            # " + live_flag.strip()),
             "blank in shell continuation": (live_flag, "\n" + live_flag),
             "trailing space in shell continuation": (live_flag, live_flag + " "),
-            "narrowed events": ("opened, closed, reopened", "opened, reopened"),
+            "lost native event": ("types: [checks_requested]", "types: [destroyed]"),
             "cancel active run": ("cancel-in-progress: false", "cancel-in-progress: true"),
             "duplicate permissions": ("  contents: read", "  contents: read\n  contents: write"),
         }

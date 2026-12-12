@@ -28,9 +28,9 @@ static `ripr` sensor itself remains advisory (`policy/ub-review.toml`); a sensor
 availability failure is not treated as a clean result or as a receipt-integrity
 pass. Non-production-only static findings remain visible in the receipts but do
 not create a merge-blocking repair packet. Repo-wide RIPR+ total zero remains a burn-down target
-until the final enforcement slice. The workflow still runs for
-every PR when it is ready for review so docs-only, policy-only, workflow-only,
-and code PRs all carry current proof receipts.
+until the final enforcement slice. Main PRs can request the hosted
+qualification for an exact preview, and native queue groups qualify their own
+integration commit.
 
 ## PR integration comparison identity
 
@@ -130,14 +130,15 @@ never infer success from emptiness.
 
 ## When it runs
 
-- Every PR targeting `master` or `main`.
-- No path filter is applied: docs-only, policy-only, workflow-only, and code
-  PRs all run the RIPR proof workflow so every merge has current proof receipts.
-- Draft PRs are skipped while draft, then the explicit `ready_for_review`
-  trigger runs the workflow before the PR can merge.
-- Manual via `workflow_dispatch`.
-- Labels can still route deeper or more expensive evidence lanes elsewhere, but
-  this proof workflow is no longer label-gated.
+- A non-draft, same-repository PR targeting `main` can request hosted proof
+  with a fresh maintainer label bound to its current merge preview. Ordinary
+  opening, synchronization and `ready_for_review` leave these workers idle.
+  No path filter is applied to an admitted subject, including docs-only,
+  policy-only and workflow-only changes. [Admission and retry procedure](labels.md#native-queue-qualification-on-main)
+- Native `merge_group` requests on `main` run the hosted worker. Pushes to
+  `main` and `master` run maintenance proof on the landed commit.
+- Manual dispatch supports an exact comparison or a cache seed. The schedule
+  seeds the cache.
 
 ---
 
@@ -149,11 +150,13 @@ never infer success from emptiness.
   machine-checkable `RIPR_GATE_VERDICT` into its run log. The boundary: a
   genuine gap receipt ("quality gate failed") always classifies ripr-failure,
   so real reds are never auto-retried; only positive teardown evidence yields
-  `classification=infra-no-proof`, handed to `ripr-infra-retry.yml` strictly as
-  data for exactly one automatic same-head retry while run attempt is 1. A
-  second eviction surfaces `RIPR_GATE_VERDICT=not-proven-infra-retry-exhausted`
-  loudly and falls back to the documented manual rerun. The gate never greens
-  on absent evidence.
+  `classification=infra-no-proof`. For a maintenance run, the first failed
+  attempt is eligible for one automatic retry of the failed jobs on the exact
+  evaluated commit. A second eviction reports
+  `RIPR_GATE_VERDICT=not-proven-infra-retry-exhausted`.
+  An admitted PR needs a fresh preview-bound label after removing its old
+  request. A native group needs a budget-approved full attempt on its current
+  group SHA. [Event-specific recovery](labels.md#native-queue-qualification-on-main)
   When the bounded lane-log fetch fails or comes back with neither a receipt
   nor teardown markers (#16431), the gate falls back to API-side evidence for
   the same lane job — its check-run annotations (including the hosted-runner
@@ -161,13 +164,16 @@ never infer success from emptiness.
   its steps state (a failed job with a started-but-never-concluded step). The
   classifier's `--api-evidence` mode applies the same positive-marker boundary;
   unreadable or marker-free evidence still fails closed. Every classified lane
-  failure leaves a `ripr-gate-classification` artifact carrying its class and
+  failure leaves a classification artifact carrying its class and
   reason. When the gate retrieved a lane log before classifying a configured
   hosted timeout (`configured-timeout-no-proof`, #16980), it also uploads a
   `ripr-lane-log-tail` artifact with the last four mebibytes of that log so
   timeout events stay diagnosable when the hosted UI truncates to an early
   build prefix (#17450); that tail artifact is best-effort and its absence does
-  not replace the classification verdict. When `ripr-gate-classification` is
+  not replace the classification verdict. PRs and groups upload
+  `ripr-qualification-gate-classification`; maintenance uses
+  `ripr-gate-classification`, which the bounded retry consumer reads. When the
+  expected artifact is
   absent, the gate's classification step did not produce a file — which points
   at a gate-side failure, though it is not by itself proof of any single cause:
   paths that exit before classification and upload-step skip conditions also

@@ -671,7 +671,10 @@ class EnforcementSnapshotTests(unittest.TestCase):
         return static
 
     def test_compatible_disjoint_event_registrations_canonicalize(self) -> None:
-        validated = model.validate_static(self.event_split_static_receipt())
+        static = self.event_split_static_receipt()
+        static["subjects"]["contexts"][0]["applicability"] = "conditional"
+        static["subjects"]["contexts"][1]["applicability"] = "always-or-scoped-noop"
+        validated = model.validate_static(static)
         self.assertEqual(1, len(validated["contexts"]))
         self.assertEqual("Classic Required", validated["contexts"][0]["name"])
 

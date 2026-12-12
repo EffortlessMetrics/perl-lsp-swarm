@@ -11,51 +11,18 @@ use std::path::{Path, PathBuf};
 #[test]
 fn ratchet_reader_rejects_missing_unreadable_empty_and_duplicate_lists()
 -> Result<(), Box<dyn std::error::Error>> {
-    let workflow = fs::read_to_string(project_root()?.join(".github/workflows/ci.yml"))?;
-    let function = workflow
-        .split("          def ratchet_crates():")
-        .nth(1)
-        .and_then(|rest| rest.split("          def derive_prefixes():").next())
-        .ok_or("missing selector ratchet reader")?;
-    let source = format!(
-        "def ratchet_crates():{}",
-        function
-            .lines()
-            .map(|line| { format!("\n{}", line.strip_prefix("          ").unwrap_or(line)) })
-            .collect::<String>()
-    );
-    let harness = r#"
-import contextlib, io, pathlib, sys, tempfile
-exec(sys.argv[1])
-with tempfile.TemporaryDirectory() as directory:
-    root = pathlib.Path(directory)
-    cases = [
-        ('missing', None, 'cannot read'),
-        ('directory', None, 'cannot read'),
-        ('empty', '# only comments\n\n', 'lists no crates'),
-        ('duplicate', 'perl-parser\n perl-parser # repeated\n', 'duplicate'),
-        ('valid', '# facades\n perl-parser # parser\n\nperl-lsp\n', None),
-    ]
-    for name, content, diagnostic in cases:
-        path = root / name
-        if name == 'directory':
-            path.mkdir()
-        elif content is not None:
-            path.write_text(content, encoding='utf-8')
-        RATCHET_LIST = str(path)
-        errors = io.StringIO()
-        try:
-            with contextlib.redirect_stderr(errors):
-                result = ratchet_crates()
-        except SystemExit as error:
-            if diagnostic is None or error.code != 1 or diagnostic not in errors.getvalue():
-                raise RuntimeError((name, error.code, errors.getvalue()))
-        else:
-            if diagnostic is not None or result != ('perl-parser', 'perl-lsp'):
-                raise RuntimeError((name, result, 'unexpected acceptance'))
-"#;
+    let root = project_root()?;
     let python = if cfg!(windows) { "python" } else { "python3" };
-    let output = std::process::Command::new(python).args(["-c", harness, &source]).output()?;
+    let output = std::process::Command::new(python)
+        .current_dir(root)
+        .args([
+            "-B",
+            "-S",
+            "-m",
+            "unittest",
+            "scripts.ci.test_native_facade_group_scope.NativeFacadeScope",
+        ])
+        .output()?;
     if !output.status.success() {
         return Err(format!(
             "selector reader proof failed: {}",
@@ -105,6 +72,22 @@ fn job_section<'a>(workflow: &'a str, job_id: &str) -> Option<&'a str> {
 fn event_section<'a>(workflow: &'a str, event: &str) -> Option<&'a str> {
     let triggers = mapping_section(workflow, "on", 0)?;
     mapping_section(triggers, event, 2)
+}
+
+// The landed contract uses an explicit literal allowlist with no other push filters.
+fn admits_landed_push(workflow: &str, git_ref: &str) -> bool {
+    let Some(branch) = git_ref.strip_prefix("refs/heads/") else { return false };
+    let Some(push) = event_section(workflow, "push") else { return false };
+    let fields: Vec<_> = push
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && *line != "push:")
+        .collect();
+    let [branches] = fields.as_slice() else { return false };
+    branches
+        .strip_prefix("branches:")
+        .and_then(|list| list.trim().strip_prefix('[')?.strip_suffix(']'))
+        .is_some_and(|list| list.split(',').any(|value| value.trim() == branch))
 }
 
 fn pull_request_label_gate(section: &str) -> Option<&str> {
@@ -192,7 +175,7 @@ fn public_api_job_runs(
         return false;
     };
     let expected = format!(
-        "(github.event_name == 'workflow_dispatch' && inputs.run_public_api) || github.event_name == 'schedule' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, '{label}') && (github.event.action != 'labeled' || github.event.label.name == '{label}'))"
+        "(github.event_name == 'workflow_dispatch' && inputs.run_public_api) || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, '{label}') && ((github.base_ref == 'master' && github.event.action != 'labeled') || (github.event.action == 'labeled' && github.event.label.name == '{label}')))"
     );
     if expression != expected {
         return false;
@@ -204,7 +187,7 @@ fn public_api_job_runs(
         "workflow_dispatch" => dispatch_public_api,
         "schedule" => true,
         "pull_request" if labels.contains(&label) => match action {
-            Some("opened" | "synchronize" | "reopened" | "ready_for_review") => true,
+            // This oracle exercises the protected-main route. Master retains its lifecycle fallback.
             Some("labeled") => event_label == Some(label),
             _ => false,
         },
@@ -332,6 +315,7 @@ fn scenario_vars(scenario: &ApiRatchetScenario) -> std::collections::BTreeMap<St
     let mut vars = std::collections::BTreeMap::new();
     vars.insert("github.event_name".into(), scenario.event.into());
     vars.insert("github.ref".into(), scenario.git_ref.into());
+    vars.insert("needs.conflict-markers.result".into(), "success".into());
     vars.insert("needs.draft-pr-check.outputs.run_ci".into(), bool_word(scenario.run_ci).into());
     vars.insert(
         "needs.draft-pr-check.outputs.api_scope".into(),
@@ -475,6 +459,9 @@ fn parse_primary_value(
     vars: &std::collections::BTreeMap<String, String>,
 ) -> Result<String, String> {
     cursor.skip_ws();
+    if cursor.take("!cancelled()") {
+        return Ok(bool_word(vars.get("cancelled").is_none_or(|status| status != "true")).into());
+    }
     if cursor.take("(") {
         let value = parse_or(cursor, vars)?;
         if !cursor.take(")") {
@@ -794,7 +781,7 @@ fn pull_request_public_api_gate_is_default_deny_with_named_bypasses() {
 }
 
 #[test]
-fn ci_yml_runs_both_compatibility_rails_on_pull_requests() -> Result<(), Box<dyn std::error::Error>>
+fn ci_yml_runs_both_compatibility_rails_on_merge_groups() -> Result<(), Box<dyn std::error::Error>>
 {
     let root = project_root()?;
     let workflow = read(&root, ".github/workflows/ci.yml")?;
@@ -810,8 +797,8 @@ fn ci_yml_runs_both_compatibility_rails_on_pull_requests() -> Result<(), Box<dyn
             "both rails must consume the draft-pr-check api_scope selector"
         );
         assert!(
-            section.contains("github.event_name == 'pull_request'"),
-            "both rails keep the pull_request scoped-noop path; schedule/manual coverage stays on ci-nightly.yml"
+            section.contains("github.event_name == 'merge_group'"),
+            "both rails keep the merge_group scoped-noop path; schedule/manual coverage stays on ci-nightly.yml"
         );
         assert!(
             section.contains("needs.preflight-latest-check.outputs.is_latest == 'true'"),
@@ -844,12 +831,14 @@ fn ci_yml_runs_both_compatibility_rails_on_pull_requests() -> Result<(), Box<dyn
         "semver-pr must pin the same cargo-semver-checks version as the nightly lane"
     );
     assert!(
-        public_api.contains("github.event_name == 'push'"),
+        admits_landed_push(&workflow, "refs/heads/main")
+            && admits_landed_push(&workflow, "refs/heads/master")
+            && public_api.contains("run: just public-api-check"),
         "public-api-pr must admit push so landed SHAs are ratcheted (#16815)"
     );
     assert!(
         !semver.contains("github.event_name == 'push'"),
-        "semver-pr stays PR-only; main-push ratchet is public-api-pr's claim"
+        "semver-pr stays group-only; main-push ratchet is public-api-pr's claim"
     );
 
     Ok(())
@@ -873,16 +862,14 @@ fn scope_selection_is_job_level_and_never_label_gated() -> Result<(), Box<dyn st
 
     // #14607: the crates the rails check directly are not restated in the
     // workflow; the selector reads the same single list the recipes read.
+    let selector = read(&root, "scripts/ci/facade_group_scope.py")?;
+    assert!(workflow.contains("python3 -I scripts/ci/facade_group_scope.py"));
     for anchor in [
         ".ci/public-api-baselines/",
-        "\"ratchet-crates.txt\"",
-        "def ratchet_crates():",
-        "for crate in ratchet_crates():",
+        "ratchet-crates.txt",
+        "facade_paths(base) | facade_paths(head)",
     ] {
-        assert!(
-            workflow.contains(anchor),
-            "scope selector must derive from the ratchet list: {anchor}"
-        );
+        assert!(selector.contains(anchor), "scope must derive from both inventories: {anchor}");
     }
     for stale_literal in ["\"crates/perl-parser/\",", "\"crates/perllsp/\","] {
         assert!(
@@ -890,30 +877,10 @@ fn scope_selection_is_job_level_and_never_label_gated() -> Result<(), Box<dyn st
             "scope selector must not restate the ratchet crate list: {stale_literal}"
         );
     }
-    assert!(
-        workflow.contains("api_scope=true") && workflow.contains("api_scope=false"),
-        "draft-pr-check must emit both scope verdicts explicitly"
-    );
-    assert!(
-        workflow.contains("/pulls/{pr_number}/files"),
-        "scope must derive from the pull request's own file set, not the two-dot base diff"
-    );
-    assert!(
-        workflow.contains("using changed-file fallback"),
-        "API probing must fall back to the local diff scan instead of failing open"
-    );
-    assert!(
-        workflow.contains("file=sys.stderr"),
-        "API probing diagnostics must stay off stdout so api_scope remains a scalar output"
-    );
-    // Re-export closure (P2 on #12850): crates whose public items flow into a
-    // facade baseline via re-export must select the rails too, and the
-    // committed baselines are the derivation authority rather than a second
-    // hand-written path list.
-    assert!(
-        workflow.contains("derive_prefixes"),
-        "scope selector must derive re-export closure from the committed baselines"
-    );
+    assert!(selector.contains("REEXPORT.findall"));
+    assert!(selector.contains("git(\"diff\", \"--name-only\", \"--no-renames\""));
+    assert!(selector.contains("os.environ[\"GITHUB_OUTPUT\"]"));
+    assert!(workflow.contains("api_scope: ${{ steps.facade.outputs.selected }}"));
 
     Ok(())
 }
@@ -923,44 +890,45 @@ fn registry_records_the_new_advisory_contexts() -> Result<(), Box<dyn std::error
     let root = project_root()?;
     let policy = read(&root, ".ci/policies/required-checks.toml")?;
 
-    for (context, job) in [
-        ("Public API Surface (facade PR)", "public-api-pr"),
-        ("Semver Compatibility (facade PR)", "semver-pr"),
+    let public_api = "Public API Surface (facade PR)";
+    let semver = "Semver Compatibility (facade PR)";
+    let rows: Vec<_> = policy
+        .split("[[checks]]")
+        .skip(1)
+        .filter(|row| {
+            [public_api, semver]
+                .iter()
+                .any(|name| row.lines().any(|line| line == format!("name = \"{name}\"")))
+        })
+        .collect();
+    assert_eq!(rows.len(), 2, "each facade producer must have exactly one registration");
+
+    for (context, job, events) in [
+        (public_api, "public-api-pr", r#"["merge_group", "push"]"#),
+        (semver, "semver-pr", r#"["merge_group"]"#),
     ] {
-        let row_start = policy
-            .find(&format!("name = \"{context}\""))
-            .ok_or_else(|| format!("required-checks.toml must inventory {context}"))?;
-        let row = &policy[row_start..];
-        let row_end = row.find("[[checks]]").unwrap_or(row.len());
-        let row = &row[..row_end];
-        assert!(row.contains(&format!("job = \"{job}\"")), "{context} binds {job}");
+        let expected = [
+            format!("name = \"{context}\""),
+            String::from("workflow = \".github/workflows/ci.yml\""),
+            format!("job = \"{job}\""),
+            format!("events = {events}"),
+            String::from("applicability = \"conditional\""),
+        ];
         assert!(
-            row.contains("required = false"),
-            "{context} starts advisory; ruleset promotion is a separate owner act"
+            rows.iter().any(|row| {
+                expected.iter().all(|field| row.lines().any(|line| line == field))
+                    && [
+                        "required = false",
+                        "policy_role = \"advisory\"",
+                        "enforcement = \"neither\"",
+                        "workflow_result = \"propagate\"",
+                        "producer = \"repository-job\"",
+                    ]
+                    .iter()
+                    .all(|field| row.lines().any(|line| line == *field))
+            }),
+            "{context} must bind its advisory ci.yml {job} producer on {events}"
         );
-        // Contract-model classification: both rails are preconditioned jobs
-        // (event + preflight + run_ci), so applicability is "conditional" per
-        // validate_gate_enforcement_contract.py; scoped-noop green settlement
-        // happens at the step level inside each job.
-        assert!(
-            row.contains("applicability = \"conditional\""),
-            "{context} follows the prerequisite-selected applicability convention"
-        );
-        if job == "public-api-pr" {
-            assert!(
-                row.contains("events = [\"pull_request\", \"push\"]"),
-                "{context} must be reachable on pull_request and push (#16815)"
-            );
-            assert!(
-                row.contains("#16815"),
-                "{context} policy reason must name the main-push ratchet claim"
-            );
-        } else {
-            assert!(
-                row.contains("events = [\"pull_request\"]") && !row.contains("\"push\""),
-                "{context} stays pull_request-only"
-            );
-        }
     }
 
     Ok(())
@@ -1130,13 +1098,53 @@ fn public_api_pr_live_workflow_covers_the_event_matrix() -> Result<(), Box<dyn s
     let workflow = read(&project_root()?, ".github/workflows/ci.yml")?;
     let public_api = job_section(&workflow, "public-api-pr")
         .ok_or("ci.yml must define the public-api-pr rail")?;
-    matrix_ready_job(public_api)?;
-    if !job_binds_tested_candidate_sha(public_api) {
-        return Err(
-            "public-api-pr must checkout and verify the exact candidate SHA on the full-check path"
-                .into(),
-        );
+    reject_github_expressions_in_run_source(public_api)?;
+    let group = ApiRatchetScenario {
+        event: "merge_group",
+        git_ref: "refs/heads/gh-readonly-queue/main/pr-1",
+        run_ci: true,
+        is_latest: true,
+        api_scope: true,
+    };
+    expect_outcome(public_api, group, ApiRatchetOutcome::FullCheck)?;
+    expect_outcome(
+        public_api,
+        ApiRatchetScenario { api_scope: false, ..group },
+        ApiRatchetOutcome::ScopedNoop,
+    )?;
+    for event in ["pull_request", "push", "workflow_dispatch"] {
+        expect_outcome(public_api, ApiRatchetScenario { event, ..group }, ApiRatchetOutcome::Skip)?;
     }
+    expect_outcome(
+        public_api,
+        ApiRatchetScenario { is_latest: false, ..group },
+        ApiRatchetOutcome::Skip,
+    )?;
+    let push_ref = "refs/heads/main";
+    assert!(admits_landed_push(&workflow, push_ref));
+    assert!(!admits_landed_push(&workflow, "refs/heads/release"));
+    let release_only = "\non:\n  push:\n    branches: [release]\njobs:\n";
+    assert!(admits_landed_push(release_only, "refs/heads/release"));
+    assert!(!admits_landed_push(release_only, push_ref));
+    let predicate = active_if_expression(public_api).ok_or("missing event gate")?;
+    for scope in [false, true] {
+        let queued = ApiRatchetScenario { api_scope: scope, ..group };
+        let mut vars = evaluate_env_vars(public_api, &queued)?;
+        vars.insert("needs.conflict-markers.result".into(), "failure".into());
+        assert!(!eval_github_expr(&predicate, &vars)?, "group must await successful scan");
+        for git_ref in [push_ref, "refs/heads/master"] {
+            let pushed = ApiRatchetScenario { event: "push", git_ref, api_scope: scope, ..group };
+            expect_outcome(public_api, pushed, ApiRatchetOutcome::FullCheck)?;
+            let mut vars = evaluate_env_vars(public_api, &pushed)?;
+            vars.insert("needs.conflict-markers.result".into(), "failure".into());
+            assert!(eval_github_expr(&predicate, &vars)?, "main maintenance still runs");
+            vars.insert("cancelled".into(), "true".into());
+            assert!(!eval_github_expr(&predicate, &vars)?, "respect cancellation");
+        }
+    }
+    assert!(public_api.contains("ref: ${{ github.sha }}"));
+    assert!(public_api.contains("TESTED_SHA: ${{ github.sha }}"));
+    assert!(public_api.contains("test \"$(git rev-parse 'HEAD^{commit}')\" = \"$TESTED_SHA\""));
     for step in parse_job_steps(public_api) {
         if let Some(expr) = step.if_expr.as_deref()
             && !expr.contains("env.RUN_API_RATCHET")
@@ -1191,23 +1199,19 @@ fn public_api_pr_run_sources_pass_github_context_through_env()
 }
 
 #[test]
-fn draft_guard_keeps_api_scope_as_a_pr_diff_selector() -> Result<(), Box<dyn std::error::Error>> {
+fn group_selector_is_bound_to_the_verified_native_checkout()
+-> Result<(), Box<dyn std::error::Error>> {
     let workflow = read(&project_root()?, ".github/workflows/ci.yml")?;
-    let guard =
-        job_section(&workflow, "draft-pr-check").ok_or("ci.yml must define draft-pr-check")?;
-    let non_pr = guard
-        .split(r#"if [ "${{ github.event_name }}" != "pull_request" ]; then"#)
-        .nth(1)
-        .and_then(|rest| rest.split("elif").next())
-        .ok_or("draft-pr-check must keep an explicit non-PR branch")?;
-    assert!(
-        non_pr.contains("api_scope=false"),
-        "non-PR events must not pretend a push has an API-scoped PR diff"
-    );
-    assert!(
-        !non_pr.contains("api_scope=true"),
-        "push must not overload api_scope; public-api-pr owns the main-push full check"
-    );
+    let guard = job_section(&workflow, "draft-pr-check").ok_or("missing subject verifier")?;
+    for anchor in [
+        "api_scope: ${{ steps.facade.outputs.selected }}",
+        "ref: ${{ github.sha }}",
+        "GROUP_BASE: ${{ github.event.merge_group.base_sha }}",
+        "PROTECTED_REF: ${{ github.event.merge_group.base_ref }}",
+        "python3 -I scripts/ci/facade_group_scope.py",
+    ] {
+        assert!(guard.contains(anchor), "missing native facade scope binding: {anchor}");
+    }
     Ok(())
 }
 
@@ -1245,12 +1249,12 @@ fn nightly_public_api_label_is_governed_and_provisioned() -> Result<(), Box<dyn 
         .into());
     }
     if !nightly.contains(
-        "group: ci-nightly-${{ github.event.pull_request.number || github.ref }}",
+        "group: ci-nightly-${{ github.base_ref == 'main' && github.event.action == 'labeled' && format('request-{0}', github.run_id) || github.event.pull_request.number || github.ref }}",
     ) || !nightly.contains(
         "cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}",
     ) {
         return Err(
-            "nightly concurrency must bind one PR and cancel stale-head work only on synchronize"
+            "main label requests need an independent group while ordinary synchronize may cancel stale PR work"
                 .into(),
         );
     }
@@ -1330,7 +1334,7 @@ fn nightly_public_api_label_is_governed_and_provisioned() -> Result<(), Box<dyn 
     assert!(!public_api_job_runs(public_api, "workflow_dispatch", false, None, None, &[]));
     assert!(public_api_job_runs(public_api, "schedule", false, None, None, &[]));
     for action in ["opened", "synchronize", "reopened", "ready_for_review"] {
-        assert!(public_api_job_runs(
+        assert!(!public_api_job_runs(
             public_api,
             "pull_request",
             false,

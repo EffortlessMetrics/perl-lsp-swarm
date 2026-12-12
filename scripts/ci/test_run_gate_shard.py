@@ -890,31 +890,38 @@ class GateShardTests(unittest.TestCase):
     ) -> None:
         workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertEqual([], source_commit_api_combined_tree_wiring_errors(workflow))
+        ledger = workflow_job_block(workflow, COMBINED_TREE_JOB)
+
+        def mutate_ledger(old: str, new: str, count: int = 1) -> str:
+            return workflow.replace(ledger, ledger.replace(old, new, count), 1)
+
         mutants = {
-            "drop-merge-group-trigger": workflow.replace("  merge_group: {}\n", "", 1),
-            "drop-merge-group-if": workflow.replace(
+            "drop-merge-group-trigger": workflow.replace(
+                "  merge_group:\n    types: [checks_requested]\n", "", 1
+            ),
+            "drop-merge-group-if": mutate_ledger(
                 "github.event_name == 'merge_group' ||\n", "", 1
             ),
-            "drop-push-if": workflow.replace(
+            "drop-push-if": mutate_ledger(
                 "(github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))",
                 "false",
                 1,
             ),
-            "wrong-command": workflow.replace(
+            "wrong-command": mutate_ledger(
                 COMBINED_TREE_COMMAND, "python3 scripts/ci/missing.py", 1
             ),
-            "pr-head-checkout": workflow.replace(
+            "pr-head-checkout": mutate_ledger(
                 "ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}",
                 "ref: ${{ github.event.pull_request.head.sha }}",
                 1,
             ),
-            "continue-on-error": workflow.replace(
+            "continue-on-error": mutate_ledger(
                 f"  {COMBINED_TREE_JOB}:\n",
                 f"  {COMBINED_TREE_JOB}:\n    continue-on-error: true\n",
                 1,
             ),
             "drop-matrix-gate": workflow.replace("source_commit_api_check ", "", 1),
-            "count-drift-annotation": workflow.replace(
+            "count-drift-annotation": mutate_ledger(
                 "source-commit API ledger check failed on the ${EVENT_NAME} tree (${TREE_SHA}); see checker output for the failure.",
                 "ledger count drifted on the ${EVENT_NAME} tree (${TREE_SHA}). The checker names the ledger file, compatibility_baseline value, and per-file counts.",
                 1,

@@ -5,7 +5,7 @@ name: Active Authority Contract
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, '!main']  # Retain owned paths for native group selection.
     paths:
       - 'CONTRIBUTING.md'
       - '.github/copilot-instructions.md'

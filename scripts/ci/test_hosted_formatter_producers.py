@@ -180,6 +180,13 @@ class HostedFormatterProducerTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "local pr-fast fmt gate must remain"):
             self.validate(gate_policy=broken)
 
+    def test_cold_formatter_cannot_drop_the_authenticated_request_or_change_its_worker(self) -> None:
+        prefix, legacy = self.retired_ci.split("  legacy-rust-formatting:", 1)
+        for original, changed in [("needs.draft-pr-check.outputs.legacy_execution", "'yes'"),
+                                  ("scripts/ci/verify_rustfmt_receipt.py", "true")]:
+            with self.subTest(changed=changed), self.assertRaisesRegex(AssertionError, "guarded canonical worker"):
+                self.validate(ci=prefix + "  legacy-rust-formatting:" + legacy.replace(original, changed))
+
     def test_removing_staged_rustfmt_fails_closed(self) -> None:
         broken = self.retired_gate_policy.replace(
             "  - name: rustfmt_staged\n    tier: commit\n",

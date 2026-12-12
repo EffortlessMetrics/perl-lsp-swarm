@@ -1,8 +1,15 @@
 name: DAP Editor Transport
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Completed native contract on this group and attempt
+        value: >-
+          ${{ jobs.inventory.outputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
   pull_request:
-    branches: [main, master]
+    branches: [master]
     paths:
       - '.ci/dap/editor-transport-inventory.v1.json'
       - '.ci/editor-clients/vimspector-perl-dap.v1.json'
@@ -62,6 +69,8 @@ jobs:
     name: Stdio-only editor transport
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      group_subject: ${{ steps.portfolio_receipt.outputs.subject }}
     steps:
       - name: Check out exact candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -174,3 +183,14 @@ jobs:
             target/receipts/dap-editor-transport-security.json
           if-no-files-found: error
           retention-days: 14
+
+      - name: Record completed native PR contract
+        id: portfolio_receipt
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          SUBJECT: ${{ format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'subject=%s\n' "$SUBJECT" >> "$GITHUB_OUTPUT"

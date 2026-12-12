@@ -182,7 +182,7 @@ void test('verified packaged child receipt rejects stale source, identity, and a
       bundled_server_sha256: 'c'.repeat(64),
     },
   };
-  const validate = (override) => {
+  const validate = (override, requested) => {
     fs.writeFileSync(receiptFile, JSON.stringify({ ...base, ...override }));
     return validateVerifiedCandidateReceipt({
       receiptFile,
@@ -191,12 +191,27 @@ void test('verified packaged child receipt rejects stale source, identity, and a
         PERL_LSP_CANDIDATE_ID: 'candidate-1',
         PERL_LSP_CURRENT_SOURCE_SHA: 'a'.repeat(40),
         PERL_LSP_ARTIFACT_SET_ID: 'set-1',
+        ...(requested && {
+          PERL_LSP_REPORT_OBSERVED_HOST: 'true',
+          PERL_LSP_VSCODE_VERSION: requested,
+        }),
       },
       expectedVsixSha256: 'b'.repeat(64),
       expectedBundledServerSha256: 'c'.repeat(64),
       expectedPlatform: 'windows',
     });
   };
+  assert.equal(validate({}, '1.125.0').ok, true);
+  assert.equal(validate({}, 'stable').ok, true);
+  assert.equal(validate({}, '1.124.9').ok, false);
+  const originalSource = fs.readFileSync(sourceReceiptFile);
+  for (const observed of [null, 'stable', '1.125.0\nforged=true']) {
+    const bytes = JSON.stringify({ ...JSON.parse(originalSource), vscode_version: observed });
+    fs.writeFileSync(sourceReceiptFile, bytes);
+    const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+    assert.equal(validate({ source_receipt_sha256: hash }, 'stable').ok, false);
+  }
+  fs.writeFileSync(sourceReceiptFile, originalSource);
   assert.equal(validate({ source_receipt_sha256: 'd'.repeat(64) }).ok, false);
   assert.equal(validate({ candidate_id: 'candidate-other' }).ok, false);
   assert.equal(
@@ -2900,6 +2915,31 @@ function checkReceipt(overrides = {}) {
     ...rest,
   };
 }
+
+void test('native Linux completion outputs only the successfully observed host', (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-host-output-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const output = path.join(directory, 'output');
+  const env = {
+    GITHUB_OUTPUT: output,
+    PERL_LSP_REPORT_OBSERVED_HOST: 'true',
+    PERL_LSP_VSCODE_VERSION: 'stable',
+  };
+  const receipt = checkReceipt({ observed_vscode_version: '1.126.1' });
+  const finish = (r, code, e = env) => concludeRun(r, code, () => {}, e);
+  assert.equal(finish(receipt, 0), 0);
+  assert.equal(fs.readFileSync(output, 'utf8'), 'observed_vscode_version=1.126.1\n');
+  fs.unlinkSync(output);
+  for (const observed of [null, 'stable', '1.126.1\nother=value']) {
+    assert.equal(finish({ ...receipt, observed_vscode_version: observed }, 0), 2);
+  }
+  const pinned = { ...env, PERL_LSP_VSCODE_VERSION: '1.125.0' };
+  assert.equal(finish({ ...receipt, vscode_version: '1.125.0' }, 0, pinned), 2);
+  assert.equal(finish(receipt, 1), 1);
+  assert.equal(finish({ ...receipt, overall: 'not_proven' }, 0), 2);
+  assert.equal(finish(receipt, 0, { ...env, PERL_LSP_REPORT_OBSERVED_HOST: '' }), 0);
+  assert.equal(fs.existsSync(output), false);
+});
 
 // Negative control 1: a size-only inventory rejection with a passing installed
 // smoke. This is the exact shape that produced the original misreading.

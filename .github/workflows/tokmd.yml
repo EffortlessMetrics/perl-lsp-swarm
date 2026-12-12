@@ -22,7 +22,12 @@ permissions:
 jobs:
   analyze:
     name: tokmd Review Cockpit
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ci:tokmd')
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
+       contains(github.event.pull_request.labels.*.name, 'ci:tokmd') &&
+       ((github.base_ref == 'master' && github.event.label.name != 'queue-admission') ||
+        (github.event.action == 'labeled' && github.event.label.name == 'ci:tokmd')))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

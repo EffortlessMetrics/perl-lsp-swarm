@@ -83,8 +83,15 @@ def validate_ci_route(workflow: dict) -> None:
             raise ValueError(message)
 
     triggers = workflow.get("on", workflow.get(True, {}))
-    require(set(triggers.get("pull_request", {})) == {"paths"},
-            "consumer must retain default PR activities and branches")
+    pr = triggers.get("pull_request", {})
+    require(set(pr) == {"paths", "branches-ignore"} and pr["branches-ignore"] == ["main"],
+            "consumer must retain default PR activities on every non-main branch")
+    call = triggers.get("workflow_call", {})
+    identity = "format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)"
+    expected_subject = "${{ jobs.workflow-contracts.outputs.group_subject == " + identity + " && " + identity + " || '' }}"
+    require(isinstance(call, dict) and set(call) == {"outputs"} and set(call["outputs"]) == {"subject"}
+            and call["outputs"]["subject"].get("value") == expected_subject,
+            "main must retain the callable nightly regression and its subject")
     push = triggers.get("push", {})
     require(set(push) == {"branches", "paths"} and push["branches"] == ["main"],
             "consumer must retain main push coverage")
@@ -300,6 +307,9 @@ class NightlyAlertTests(unittest.TestCase):
             ("push", "branches", ["develop"]),
             ("push", "branches", ["main", "!main"]),
             ("push", "branches-ignore", ["main"]),
+            ("workflow_call", "outputs", {}),
+            ("pull_request", "branches-ignore", ["main", "stable"]),
+            ("pull_request", "branches-ignore", ["master"]),
             ("pull_request", "types", ["closed"]),
             ("pull_request", "branches", ["develop"]),
             ("pull_request", "paths-ignore", ["scripts/**"]),

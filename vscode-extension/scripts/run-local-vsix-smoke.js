@@ -1069,22 +1069,8 @@ function validateChildSmokeReceipt({
       `first-hour receipt VS Code version ${JSON.stringify(environment.requested_vscode_version)} is not this matrix leg`,
     );
   }
-  // The requested selector alone never proves the launched host: the child
-  // must record the actual runtime version, and on a concrete leg that
-  // runtime must equal the request.
-  const runtimeVersion = environment.vscode_version;
-  if (typeof runtimeVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(runtimeVersion)) {
-    violations.push(
-      `first-hour receipt does not record a concrete launched VS Code runtime version, got ${JSON.stringify(runtimeVersion)}`,
-    );
-  } else if (
-    /^\d+\.\d+\.\d+$/.test(expectedVscodeVersion) &&
-    runtimeVersion !== expectedVscodeVersion
-  ) {
-    violations.push(
-      `first-hour receipt launched VS Code ${JSON.stringify(runtimeVersion)} but this matrix leg requested the concrete ${JSON.stringify(expectedVscodeVersion)}`,
-    );
-  }
+  const versionError = observedHostVersionError(expectedVscodeVersion, environment.vscode_version);
+  if (versionError) violations.push(`first-hour receipt ${versionError}`);
   if (environment.extension_id !== 'EffortlessMetrics.perl-lsp-rs') {
     violations.push(
       `first-hour receipt extension id ${JSON.stringify(environment.extension_id)} is not the packaged extension`,
@@ -1159,6 +1145,18 @@ function validateChildSmokeReceipt({
     );
   }
   return violations.length > 0 ? { ok: false, violations } : { ok: true, receipt };
+}
+
+/** A requested channel is a selector; the extension host supplies its concrete runtime version. */
+function observedHostVersionError(requested, observed) {
+  const concrete = /^\d+\.\d+\.\d+$/;
+  if (typeof observed !== 'string' || !concrete.test(observed)) {
+    return `does not record a concrete launched VS Code runtime version, got ${JSON.stringify(observed)}`;
+  }
+  if (concrete.test(requested) && observed !== requested) {
+    return `launched VS Code ${JSON.stringify(observed)} but this matrix leg requested the concrete ${JSON.stringify(requested)}`;
+  }
+  return null;
 }
 
 function verifiedCandidateReceiptPath() {
@@ -1242,6 +1240,13 @@ function validateVerifiedCandidateReceipt({
     }
     if (sourceReceipt?.artifact_hashes?.bundled_server_sha256 !== expectedBundledServerSha256) {
       violations.push("packaged source receipt bundled-server digest is not this run's server");
+    }
+    if (env.PERL_LSP_REPORT_OBSERVED_HOST === 'true') {
+      const versionError = observedHostVersionError(
+        env.PERL_LSP_VSCODE_VERSION,
+        sourceReceipt?.vscode_version,
+      );
+      if (versionError) violations.push(`packaged source receipt ${versionError}`);
     }
     const expectedBundleMarker =
       expectedPlatform === 'windows' ? 'win32-x64' : `${expectedPlatform}-x64`;
@@ -1778,11 +1783,13 @@ function publishCheckSummary(receipt, options = {}) {
  * @param {SmokeReceipt} receipt
  * @param {number} [exitCode] the code a completed run already finalized
  * @param {(receipt: SmokeReceipt) => unknown} [publish]
+ * @param {NodeJS.ProcessEnv} [env]
  */
 function concludeRun(
   receipt,
   exitCode = exitCodeFor(receipt.overall),
   publish = publishCheckSummary,
+  env = process.env,
 ) {
   try {
     publish(receipt);
@@ -1803,6 +1810,23 @@ function concludeRun(
       // decided still has to survive; the persisted receipt remains the
       // evidence.
     }
+  }
+  if (exitCode === 0 && env.PERL_LSP_REPORT_OBSERVED_HOST === 'true') {
+    const observed = receipt.observed_vscode_version;
+    const requested = env.PERL_LSP_VSCODE_VERSION;
+    const error = observedHostVersionError(requested, observed);
+    if (
+      error ||
+      !requested ||
+      requested !== receipt.vscode_version ||
+      receipt.overall !== 'pass' ||
+      receipt.stages.behavioral_smoke.status !== 'pass' ||
+      !env.GITHUB_OUTPUT
+    ) {
+      console.error(`Missing or invalid completed VS Code host evidence: ${error ?? requested}`);
+      return 2;
+    }
+    fs.appendFileSync(env.GITHUB_OUTPUT, `observed_vscode_version=${observed}\n`);
   }
   return exitCode;
 }

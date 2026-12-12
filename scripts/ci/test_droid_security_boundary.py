@@ -187,16 +187,26 @@ class DroidSecurityBoundaryTests(unittest.TestCase):
             r"(?m)^\s+persist-credentials:\s+false\s*$",
         )
 
-    def test_contract_executes_only_the_focused_static_test(self) -> None:
-        run_lines = [
-            line.strip()
-            for line in self.contract.splitlines()
-            if line.strip().startswith("run:")
-        ]
-        self.assertEqual(
-            run_lines,
-            ["run: python3 -m unittest scripts/ci/test_droid_security_boundary.py"],
-        )
+    def test_contract_executes_only_the_focused_static_test_and_bound_receipt(self) -> None:
+        run_lines = [line.strip() for line in self.contract.splitlines() if line.strip().startswith("run:")]
+        self.assertEqual(run_lines, ["run: python3 -m unittest scripts/ci/test_droid_security_boundary.py", "run: |"])
+        # Keep the extra shell step native-only, fixed in content, and after the passing test.
+        expected = r'''      - name: Prove the paused boundary
+        run: python3 -m unittest scripts/ci/test_droid_security_boundary.py
+
+      - name: Record completed native PR contract
+        id: portfolio_receipt
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          GROUP: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GROUP" == "$GITHUB_SHA" && "$BASE" != "$GROUP" ]]
+          [[ "$(git rev-parse HEAD)" == "$GROUP" ]]
+          printf 'subject=%s:%s:%s:%s\n' "$BASE" "$GROUP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"'''
+        self.assertTrue(self.contract.rstrip().endswith(expected))
         for token in ("secrets.", "id-token:", "self-hosted", "droid-action"):
             with self.subTest(token=token):
                 self.assertNotIn(token, self.contract)

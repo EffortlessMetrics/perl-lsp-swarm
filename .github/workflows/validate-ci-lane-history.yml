@@ -1,7 +1,15 @@
 name: Validate CI lane-history contract
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Completed native contract on this group and attempt
+        value: >-
+          ${{ jobs.validate-contract.outputs.group_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) || '' }}
   pull_request:
+    branches-ignore: [main]
     paths:
       - '.github/workflows/aggregate-ci-lane-history.yml'
       - '.github/workflows/validate-ci-lane-history.yml'
@@ -23,13 +31,15 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      group_subject: ${{ steps.portfolio_receipt.outputs.subject }}
     steps:
       - name: Checkout PR head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # pull_request: the PR head; workflow_dispatch (raised by the
           # refresh automation on its generated branch): the dispatched ref.
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          ref: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.ref }}
           persist-credentials: false
 
       - name: Setup Python
@@ -82,3 +92,16 @@ jobs:
             --actuals-dir "$empty_actuals" \
             --output "$RUNNER_TEMP/ci-lane-history.json" \
             --static-lanes policy/ci-lanes.toml
+
+      - name: Record completed native PR contract
+        id: portfolio_receipt
+        if: github.event_name == 'merge_group'
+        shell: bash
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          GROUP: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GROUP" == "$GITHUB_SHA" && "$BASE" != "$GROUP" ]]
+          [[ "$(git rev-parse HEAD)" == "$GROUP" ]]
+          printf 'subject=%s:%s:%s:%s\n' "$BASE" "$GROUP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"

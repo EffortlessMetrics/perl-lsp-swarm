@@ -374,9 +374,23 @@ def validate(document: dict[str, Any]) -> None:
         "rolling observation must remain manually dispatched",
     )
     _require(
-        set(triggers) <= {"workflow_dispatch", "pull_request"},
+        set(triggers) == {"workflow_dispatch", "pull_request", "workflow_call"},
         f"unexpected workflow triggers: {sorted(triggers)}",
     )
+    call = triggers["workflow_call"]
+    _require(isinstance(call, dict) and set(call) == {"outputs"},
+             "native contract must accept no caller inputs or secrets")
+    outputs = call["outputs"]
+    _require(isinstance(outputs, dict) and set(outputs) == {"subject"}
+             and isinstance(outputs["subject"], dict),
+             "native contract must expose its checked subject")
+    identity = "format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)"
+    expected = "${{ jobs.contract.outputs.group_subject == " + identity + " && " + identity + " || '' }}"
+    _require(" ".join(str(outputs["subject"].get("value", "")).split()) == expected,
+             "native contract must return the exact completed group attempt")
+    _require(isinstance(triggers["pull_request"], dict)
+             and triggers["pull_request"].get("branches") == ["main", "!main"],
+             "main PRs must enter the native contract through workflow_call")
 
     jobs = document.get("jobs")
     _require(isinstance(jobs, dict), "workflow has no jobs")
@@ -387,6 +401,15 @@ def validate(document: dict[str, Any]) -> None:
             _check_permissions_block(job["permissions"], f"job {name}")
 
     contract = jobs["contract"]
+    _require("if" not in contract and not contract.get("continue-on-error")
+             and contract.get("outputs") == {"group_subject": "${{ steps.portfolio_receipt.outputs.subject }}"},
+             "native contract must run and report its own receipt")
+    steps = contract.get("steps")
+    _require(isinstance(steps, list) and steps and isinstance(steps[-1], dict),
+             "contract must have a final native receipt step")
+    receipt = steps[-1]
+    _require(receipt.get("id") == "portfolio_receipt" and receipt.get("if") == "github.event_name == 'merge_group'"
+             and not receipt.get("continue-on-error"), "native receipt must follow successful contract checks")
     contract_runs = _run_texts(contract, "contract")
     _require_run(
         contract_runs,
@@ -524,7 +547,7 @@ def validate(document: dict[str, Any]) -> None:
 
     fan_in = jobs["fan-in"]
     _require(
-        isinstance(fan_in.get("if"), str) and "workflow_dispatch" in fan_in["if"],
+        fan_in.get("if") == "always() && " + DISPATCH_ONLY + " && needs.subject.result == 'success'",
         "fan-in must remain manual-only",
     )
     download = _step_named(fan_in, "fan-in", "Download all available platform rows")
@@ -693,6 +716,15 @@ def expect_failure(text: str, mutation: str) -> None:
             "python3 scripts/ci/check_rolling_installed_workflow.py\n          cargo publish",
             mutation,
         )
+    elif mutation == "caller_secret":
+        mutated = replace_once(text, "  workflow_call:\n", "  workflow_call:\n    secrets: inherit\n", mutation)
+    elif mutation == "unbound_receipt":
+        mutated = replace_once(text, "jobs.contract.outputs.group_subject", "github.sha", mutation)
+    elif mutation == "skip_contract":
+        mutated = replace_once(text, "  contract:\n", "  contract:\n    if: false\n", mutation)
+    elif mutation == "native_fan_in":
+        mutated = replace_once(text, "always() && github.event_name == 'workflow_dispatch'",
+                               "always() || github.event_name == 'workflow_dispatch'", mutation)
     elif mutation == "job_write_scope":
         mutated = replace_once(
             text,
@@ -740,6 +772,10 @@ def main() -> int:
             "needs_subject_drift",
             "publishing_action",
             "add_publish",
+            "caller_secret",
+            "unbound_receipt",
+            "skip_contract",
+            "native_fan_in",
             "job_write_scope",
             "flatten_rows",
             "cancel_running",

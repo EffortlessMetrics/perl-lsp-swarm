@@ -2,6 +2,21 @@ name: Methodology Gate
 
 on:
   pull_request:
+    branches-ignore: [main]
+  workflow_call:
+    inputs:
+      member_number:
+        required: true
+        type: string
+      member_head:
+        required: true
+        type: string
+      group_subject:
+        required: true
+        type: string
+      member_metadata_sha256:
+        required: true
+        type: string
   merge_group:
   push:
     branches:
@@ -13,17 +28,35 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: methodology-gate-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   methodology-gate:
+    # On main the sibling native title job has resolved the group member. A
+    # direct group event has no live title/body/labels for the member.
+    if: >-
+      github.event_name != 'merge_group' ||
+      github.event.merge_group.base_ref != 'refs/heads/main' ||
+      github.workflow == 'Merge Queue Title Check'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2  # The native member guard verifies the group’s sole parent.
+
+      - name: Capture the live native member
+        id: member
+        if: github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'
+        env: &member_env
+          GH_TOKEN: ${{ github.token }}
+          MEMBER_NUMBER: ${{ inputs.member_number }}
+          MEMBER_HEAD: ${{ inputs.member_head }}
+          MEMBER_SUBJECT: ${{ inputs.group_subject }}
+          MEMBER_METADATA_SHA256: ${{ inputs.member_metadata_sha256 }}
+        run: bash scripts/ci/capture_group_advisory_member.sh capture
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable (master)
@@ -32,7 +65,8 @@ jobs:
 
       - name: Run methodology gate (advisory)
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.event_name == 'pull_request' && github.token || '' }}
+          NATIVE_MAIN: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' }}
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
@@ -50,6 +84,10 @@ jobs:
             cargo xtask methodology-gate \
               --pr "${PR_NUMBER}" \
               --receipt target/receipts/methodology-gate.json
+          elif [[ "$NATIVE_MAIN" == "true" ]]; then
+            cargo xtask methodology-gate \
+              --fixture "$RUNNER_TEMP/advisory-member.json" \
+              --receipt target/receipts/methodology-gate.json
           elif [[ "$EVENT_NAME" == "push" || "$EVENT_NAME" == "merge_group" ]]; then
             # push/merge_group: no PR to fetch; the fixture remains the
             # locator input for non-PR events and offline self-tests.
@@ -61,8 +99,16 @@ jobs:
             exit 1
           fi
 
+      - name: Recheck the native member before publishing
+        id: recheck
+        if: always() && steps.member.outcome == 'success'
+        env: *member_env
+        run: bash scripts/ci/capture_group_advisory_member.sh recheck
+
       - name: Upload methodology receipt
-        if: always()
+        if: >-
+          always() && (github.event_name != 'merge_group' ||
+          github.event.merge_group.base_ref != 'refs/heads/main' || steps.recheck.outcome == 'success')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: methodology-gate-receipt

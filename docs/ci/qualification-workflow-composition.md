@@ -44,7 +44,12 @@ work. Existing active-generation trigger tests therefore keep their original
 meaning; the isolated patched-tree tests exercise the staged generation. Release,
 nightly, badge and post-publication workflows are outside this patch and unchanged.
 
-Focused source rehearsal (no network/product build/dispatch):
+The #17903 projection is rehearsed against protected commit
+`c0f1524410e458fc11ecfcec447d89f3155cb3bd`. A shallow checkout needs that
+single historical commit locally. The CI self-test job fetches it by SHA when
+missing. The native root and Sublime checks read the current checkout directly.
+
+Focused source rehearsal once the baseline is available:
 
 ```sh
 python3 -B -m unittest scripts.ci.test_staged_qualification_workflow_cutover scripts.ci.test_generated_pr_metadata_dispatch scripts.ci.test_request_qualification
