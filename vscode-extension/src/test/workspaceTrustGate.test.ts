@@ -11,11 +11,23 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { setTimeout as delay } from 'timers/promises';
 import * as vscode from 'vscode';
 import { writeFakeTool } from './fakeToolFixture';
 
-const mockLanguageClientStart = jest.fn(() => new Promise<void>(() => undefined));
-const mockLanguageClientStop = jest.fn(async () => undefined);
+// Keep startup pending through the assertions. Stopping the mock lets the
+// lifecycle release its real startup deadline during teardown (#17955).
+let settleStart: (() => void) | undefined;
+const mockLanguageClientStart = jest.fn(
+  () =>
+    new Promise<void>((resolve) => {
+      settleStart = resolve;
+    }),
+);
+const mockLanguageClientStop = jest.fn(async () => {
+  settleStart?.();
+  settleStart = undefined;
+});
 const mockLanguageClientDispose = jest.fn(async () => undefined);
 const mockLanguageClientSetTrace = jest.fn(async () => undefined);
 const mockLanguageClientOnDidChangeState = jest.fn(() => ({ dispose: jest.fn() }));
@@ -39,12 +51,6 @@ import { activate, deactivate } from '../extension';
 // A trust test that wants to observe a real start has to supply the demand an
 // `onLanguage:perl` activation would carry (#8180).
 import { openPerlDocument } from './serverDemandDocuments';
-
-function delay(ms: number): Promise<'timeout'> {
-  return new Promise((resolve) => {
-    setTimeout(() => resolve('timeout'), ms);
-  });
-}
 
 async function waitUntil(condition: () => boolean, timeoutMs: number): Promise<void> {
   const startedAt = Date.now();
@@ -256,12 +262,22 @@ describe('workspace trust activation gate (#4631)', () => {
 
       const activation = activate(makeContext(extensionRoot));
 
-      await expect(
-        Promise.race([activation.then(() => 'activated' as const), delay(5_000)]),
-      ).resolves.toBe('activated');
+      const deadline = new AbortController();
+      try {
+        await expect(
+          Promise.race([
+            activation.then(() => 'activated' as const),
+            delay(5_000, 'timeout', { signal: deadline.signal }),
+          ]),
+        ).resolves.toBe('activated');
+      } finally {
+        deadline.abort();
+      }
       await waitUntil(() => mockLanguageClientStart.mock.calls.length > 0, 5_000);
 
       expect(mockLanguageClientStart).toHaveBeenCalledTimes(1);
+      expect(mockLanguageClientStop).not.toHaveBeenCalled();
+      expect(settleStart).toBeDefined();
       // onDidGrantWorkspaceTrust should NOT be registered when already trusted.
       expect(vscode.workspace.onDidGrantWorkspaceTrust).not.toHaveBeenCalled();
     } finally {
