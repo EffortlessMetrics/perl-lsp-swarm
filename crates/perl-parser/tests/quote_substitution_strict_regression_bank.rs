@@ -17,6 +17,9 @@ fn substitution_regression_bank_valid_cases() {
         ("s#a#b#", ("a", "b", "")),
         // whitespace between `s` and a paired delimiter is allowed
         ("s {a}{b}", ("a", "b", "")),
+        // A Unicode-alphanumeric replacement delimiter after a paired pattern
+        // delimiter is legal and self-delimiting (#5938), as in real Perl.
+        ("s{foo}αbarα", ("foo", "bar", "")),
     ];
 
     for (input, expected) in cases {
@@ -37,15 +40,14 @@ fn substitution_regression_bank_strict_errors() {
         // `tr a/b/` -> TransliterationError::InvalidDelimiter('a').
         ("sabcXbarX", SubstitutionError::InvalidDelimiter('a')),
         // Paired search delimiter followed by an alphanumeric replacement delimiter
-        // is an invalid delimiter, not merely a missing replacement (mirrors
-        // `tr{abc}xyz` -> InvalidDelimiter('x')).
-        ("s{foo}bar", SubstitutionError::InvalidDelimiter('b')),
-        // Unicode-alphanumeric delimiters are rejected too: the predicate uses full
-        // `is_alphanumeric()` to match the lexer's own delimiter gate (which never
-        // tokenizes `sα...`/`s{..}α..` as a substitution), keeping the strict parser's
-        // notion of a valid delimiter aligned with the lexer.
+        // is legal and self-delimiting (#5938): `b` opens a replacement body that
+        // never closes, so the error is the missing closing delimiter.
+        ("s{foo}bar", SubstitutionError::MissingClosingDelimiter),
+        // Unicode-alphanumeric delimiters right after `s` are rejected too: the
+        // predicate uses full `is_alphanumeric()` to match the lexer's own
+        // delimiter gate, keeping the strict parser's notion of a valid opening
+        // delimiter aligned with the lexer.
         ("sαaαbα", SubstitutionError::InvalidDelimiter('α')),
-        ("s{foo}αbarα", SubstitutionError::InvalidDelimiter('α')),
         ("s/foo/bar", SubstitutionError::MissingClosingDelimiter),
         ("s{foo}{bar", SubstitutionError::MissingClosingDelimiter),
         ("s", SubstitutionError::MissingDelimiter),

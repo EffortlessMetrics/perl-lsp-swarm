@@ -112,7 +112,7 @@ mod lib_integration_tests {
         assert!(
             content.contains("pub use refactor::import_optimizer")
                 && content.contains("pub use refactor::modernize")
-                && content.contains("pub use refactor::workspace_refactor"),
+                && content.contains("pub use workspace::workspace_refactor"),
             "Operation-specific refactor exports are missing from lib.rs"
         );
 

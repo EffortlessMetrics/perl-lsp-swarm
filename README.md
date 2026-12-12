@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <a href="https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field"><img src="https://img.shields.io/badge/MSRV-1.95-blue.svg" alt="MSRV" /></a>
+  <a href="https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field"><img src="https://img.shields.io/badge/MSRV-1.100-blue.svg" alt="MSRV" /></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
 </p>
 
@@ -63,7 +63,8 @@ The README is a front door, not the metric source of truth. Current release post
 - **Workspace intelligence**: module resolution, symbol indexing, stale-index guards, multi-root workspaces, and workspace-aware rename.
 - **Debug adapter**: breakpoints, stepping, stack frames, variables, evaluate, and launch/attach flows.
 - **Editor integrations**: VS Code is the packaged first-class path. Generic LSP setup is documented for Neovim, Vim, Emacs, Helix, and Sublime, with actual-host evidence tracked separately from configuration prose.
-- **Zed integration: planned / not proven**: the public Perl extension does not yet register the EffortlessMetrics `perllsp` server ID. Do not repoint its independent `perl-lsp` ID to this product.
+
+**Zed integration: planned / not proven.** A dedicated provider ID, `perl-lsp-rs`, is proposed for the `perllsp` executable. See the [Zed integration status](docs/EDITORS/ZED_SETUP.md).
 
 ## Install
 
@@ -73,9 +74,11 @@ The README is a front door, not the metric source of truth. Current release post
 code --install-extension EffortlessMetrics.perl-lsp-rs
 ```
 
-**Cargo** (supported Linux, macOS, and Windows platforms; Rust 1.95 or newer) —
-installs the `perllsp` language-server binary from crates.io. This installs
-`perllsp` only, not the `perl-dap` debug adapter; use a release archive if you
+**Cargo** (supported Linux, macOS and Windows platforms; the current published
+crate requires Rust 1.95 or newer) — installs the `perllsp` language-server
+binary from crates.io. Building from this repository requires Rust 1.100 or
+newer. This installs `perllsp` only, not the `perl-dap` debug adapter; use a
+release archive if you
 need the debugger. Support on other Rust targets is not established here.
 crates.io is an independently versioned channel, so compare
 `perllsp --version` with the latest
@@ -169,9 +172,9 @@ when you only need to confirm that the executable starts; it prints `ok <version
 
 Generic LSP clients can launch `perllsp --stdio` after installing a release
 binary, but each editor still needs a working registration/configuration route
-and its own evidence before this project calls that host supported. Zed is not
-currently on that list because its public Perl extension does not register
-`perllsp`.
+and its own evidence before this project calls that host supported. For Zed,
+the proposed `perl-lsp-rs` provider still requires registration in the public
+Perl extension and evidence from an installed Zed host.
 
 Native formatting and native critic diagnostics do not require `perltidy` or
 `perlcritic`. Install those tools only when a project explicitly opts into

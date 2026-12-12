@@ -1229,6 +1229,7 @@ impl DebugAdapter {
                     thread_id,
                     debuggee_cwd: debuggee_cwd.clone(),
                     last_resume_mode: ResumeMode::Unknown,
+                    reader_stop_epoch: 0,
                     entry_stop_pending: stop_on_entry,
                     initial_stop_pending: !stop_on_entry,
                     stopped_generation: 0,
@@ -1547,6 +1548,16 @@ impl DebugAdapter {
         DebuggerCapabilityProbe::Incapable(detail)
     }
 
+    /// Wall-clock budget for the pre-launch `perl -c` compile.
+    ///
+    /// `perl -c` is not a version probe: it executes the script's `BEGIN`
+    /// blocks, so a program that loads real modules can legitimately take far
+    /// longer than the 5-second version-probe budget it used to inherit, and a
+    /// slow `BEGIN` must not fail launch. The budget stays bounded so a
+    /// genuinely hung interpreter still fails launch with a typed timeout
+    /// instead of blocking the adapter forever (#2316).
+    const SYNTAX_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
     /// Run `perl -c <script>` and return `Ok(())` if the syntax is valid,
     /// or `Err(message)` with a user-friendly error describing the problem.
     ///
@@ -1562,6 +1573,24 @@ impl DebugAdapter {
         program: &str,
         env_overrides: &HashMap<String, String>,
         cwd_override: Option<PathBuf>,
+    ) -> Result<(), String> {
+        Self::check_syntax_with_timeout(
+            perl_interpreter,
+            program,
+            env_overrides,
+            cwd_override,
+            Self::SYNTAX_CHECK_TIMEOUT,
+        )
+    }
+
+    /// [`Self::check_syntax`] with an explicit deadline, so the timeout
+    /// mechanism can be proven without waiting out the production budget.
+    fn check_syntax_with_timeout(
+        perl_interpreter: &str,
+        program: &str,
+        env_overrides: &HashMap<String, String>,
+        cwd_override: Option<PathBuf>,
+        timeout: Duration,
     ) -> Result<(), String> {
         // PerlOracleEnv denies ambient PERL5LIB/PERL5OPT (#8688); explicit
         // env_overrides from launch.json are honored via extra_env.
@@ -1579,7 +1608,6 @@ impl DebugAdapter {
             prog_cwd,
         );
         oracle.extra_env.extend(env_overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
-        let timeout = oracle.timeout;
         let mut syntax_cmd = oracle.into_command();
         syntax_cmd.arg("-c").arg("--").arg(program).stdout(Stdio::piped()).stderr(Stdio::piped());
         let output = match crate::bounded_subprocess::output_with_timeout(syntax_cmd, timeout) {
@@ -2260,6 +2288,7 @@ impl DebugAdapter {
                                         // configurationDone handler will publish it only after
                                         // correlating the engine installation.
                                         s.state = DebugState::Stopped;
+                                        s.reader_stop_epoch = s.reader_stop_epoch.saturating_add(1);
                                         s.last_resume_mode = ResumeMode::Unknown;
                                         continue;
                                     }
@@ -2318,6 +2347,8 @@ impl DebugAdapter {
                                         } else if exception_match || warning_match {
                                             stop_reason = "exception".to_string();
                                             s.state = DebugState::Stopped;
+                                            s.reader_stop_epoch =
+                                                s.reader_stop_epoch.saturating_add(1);
                                         } else if breakpoint_outcome.matched {
                                             logpoint_messages = breakpoint_outcome.log_messages;
 
@@ -2401,6 +2432,8 @@ impl DebugAdapter {
                                             if breakpoint_outcome.should_stop {
                                                 stop_reason = "breakpoint".to_string();
                                                 s.state = DebugState::Stopped;
+                                                s.reader_stop_epoch =
+                                                    s.reader_stop_epoch.saturating_add(1);
                                             } else {
                                                 if let Some(stdin) = s.process.stdin.as_mut() {
                                                     let _ = stdin.write_all(b"c\n");
@@ -2427,6 +2460,8 @@ impl DebugAdapter {
                                             should_auto_continue = true;
                                         } else {
                                             s.state = DebugState::Stopped;
+                                            s.reader_stop_epoch =
+                                                s.reader_stop_epoch.saturating_add(1);
                                         }
 
                                         if !should_auto_continue {
@@ -2520,8 +2555,18 @@ impl DebugAdapter {
                                     // already established this suspension's
                                     // generation — a prompt carrying that native
                                     // context must reuse it rather than advance
-                                    // a second time.
-                                    let context_established_suspension = prompt_has_native_context;
+                                    // a second time. A prompt that arrives
+                                    // without its context chunk but with a
+                                    // frame the context branch already admitted
+                                    // for the pending entry stop is the same
+                                    // suspension too: `DB<n>` output can be
+                                    // chunked apart from its context line, and
+                                    // advancing again would mint a second
+                                    // identity for one stop and let the
+                                    // fallback below discard the authoritative
+                                    // frame (#18491).
+                                    let context_established_suspension = prompt_has_native_context
+                                        || (s.entry_stop_pending && !s.stack_frames.is_empty());
                                     let current_frame_id = current_stopped_frame_id(
                                         s,
                                         matches!(s.state, DebugState::Running)
@@ -2565,21 +2610,49 @@ impl DebugAdapter {
                                         // the pending reason so the client is never left
                                         // waiting, and the prompt stop must remain
                                         // `stackTrace`-answerable.
-                                        let frame = StackFrame {
-                                            id: current_frame_id,
-                                            name: "main".to_string(),
-                                            source: Source {
-                                                name: Some("<unknown>".to_string()),
-                                                path: "<unknown>".to_string(),
-                                                source_reference: None,
-                                            },
-                                            line: 1,
-                                            column: 1,
-                                            end_line: None,
-                                            end_column: None,
-                                        };
-                                        s.stack_frames = vec![frame];
-                                        s.stack_frame_arguments.clear();
+                                        //
+                                        // A frame for THIS suspension may already exist: the
+                                        // context branch admitted an authoritative source
+                                        // frame for the entry stop before the prompt arrived,
+                                        // and a bare `DB<n>` chunk carries no context of its
+                                        // own (#18491). Downgrading that same-suspension frame
+                                        // to the `<unknown>` placeholder would trade a real
+                                        // location for a fabricated one, so keep it and admit
+                                        // the fallback only when no frame for this
+                                        // suspension exists yet.
+                                        //
+                                        // While the entry stop is pending, ANY admitted frame
+                                        // belongs to this suspension: frames start empty at
+                                        // launch and nothing else admits one inside the
+                                        // pending window. The id comparison alone misses the
+                                        // interleaving where an intervening context-shaped
+                                        // line without source (`func::__ANON__`) re-minted
+                                        // the suspension generation without re-admitting the
+                                        // frame (#18536 review thread on process.rs), so the
+                                        // pending-entry disjunct keeps the authoritative
+                                        // frame regardless of that re-mint.
+                                        let same_suspension_frame_present = (s.entry_stop_pending
+                                            && !s.stack_frames.is_empty())
+                                            || s.stack_frames
+                                                .first()
+                                                .is_some_and(|frame| frame.id == current_frame_id);
+                                        if !same_suspension_frame_present {
+                                            let frame = StackFrame {
+                                                id: current_frame_id,
+                                                name: "main".to_string(),
+                                                source: Source {
+                                                    name: Some("<unknown>".to_string()),
+                                                    path: "<unknown>".to_string(),
+                                                    source_reference: None,
+                                                },
+                                                line: 1,
+                                                column: 1,
+                                                end_line: None,
+                                                end_column: None,
+                                            };
+                                            s.stack_frames = vec![frame];
+                                            s.stack_frame_arguments.clear();
+                                        }
                                     }
                                     if was_running
                                         && matches!(s.last_resume_mode, ResumeMode::RunToBreakpoint)
@@ -2605,6 +2678,7 @@ impl DebugAdapter {
                                         let entry_stop = s.entry_stop_pending;
                                         s.entry_stop_pending = false;
                                         s.state = DebugState::Stopped;
+                                        s.reader_stop_epoch = s.reader_stop_epoch.saturating_add(1);
                                         should_emit_stopped = true;
                                         if entry_stop {
                                             stop_reason = "entry".to_string();
@@ -4527,6 +4601,7 @@ mod tests {
             thread_id: 1,
             debuggee_cwd: PathBuf::from("/tmp"),
             last_resume_mode: ResumeMode::Unknown,
+            reader_stop_epoch: 0,
             entry_stop_pending: true,
             initial_stop_pending: false,
             stopped_generation: 0,
@@ -4672,6 +4747,7 @@ mod tests {
             thread_id: 1,
             debuggee_cwd: PathBuf::from("/tmp"),
             last_resume_mode: ResumeMode::RunToBreakpoint,
+            reader_stop_epoch: 0,
             entry_stop_pending: false,
             initial_stop_pending: false,
             stopped_generation: 0,
@@ -4821,6 +4897,7 @@ mod tests {
             thread_id: 1,
             debuggee_cwd: PathBuf::from("/tmp"),
             last_resume_mode: ResumeMode::Unknown,
+            reader_stop_epoch: 0,
             entry_stop_pending: true,
             initial_stop_pending: false,
             stopped_generation: 0,
@@ -4893,6 +4970,7 @@ mod tests {
             thread_id: 1,
             debuggee_cwd: PathBuf::from("/tmp"),
             last_resume_mode: ResumeMode::Unknown,
+            reader_stop_epoch: 0,
             entry_stop_pending: false,
             initial_stop_pending: false,
             stopped_generation: 0,
@@ -4976,6 +5054,7 @@ mod tests {
             thread_id: 1,
             debuggee_cwd: PathBuf::from("/tmp"),
             last_resume_mode: ResumeMode::Unknown,
+            reader_stop_epoch: 0,
             entry_stop_pending: true,
             initial_stop_pending: false,
             stopped_generation: 0,
@@ -5012,6 +5091,111 @@ mod tests {
                     return Err(format!("context fixture timed out: {observed:?}"));
                 }
                 Err(RecvTimeoutError::Disconnected) => return Err("reader disconnected".into()),
+            }
+        }
+    }
+
+    /// Deterministic proof for the #18491 same-suspension frame preservation:
+    /// a bare `DB<n>` prompt arriving after the native context's per-stop
+    /// authority was already spent must not downgrade the frame the context
+    /// branch admitted for the pending entry stop to the `<unknown>:1`
+    /// placeholder. The polling e2e (`dap_entry_stop_stack_trace_18491`) can
+    /// pass through a transient downgrade and cannot force a prompt that lost
+    /// its context chunk; this fixture fixes the byte sequence instead.
+    ///
+    /// The intervening line that actually spends `native_context_pending_prompt`
+    /// is a context-shaped line without a file/line capture (`main::__ANON__`,
+    /// native-context block): a warning line does not match `context_re` and
+    /// leaves the pending authority intact, so the bare prompt would still
+    /// carry the native context through the prompt-branch front door. The
+    /// no-source context line also re-mints the suspension generation without
+    /// re-admitting the frame, which is exactly the interleaving the
+    /// pending-entry disjunct of `same_suspension_frame_present` covers.
+    #[cfg(unix)]
+    #[test]
+    fn output_reader_entry_frame_survives_contextless_prompt() -> Result<(), String> {
+        use super::{DapMessage, DebugSession, ResumeMode, VariableCache, lock_or_recover};
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+        use std::time::Duration;
+
+        let (sender, receiver) = sync_channel(32);
+        let mut adapter = DebugAdapter::new();
+        adapter.set_event_sender(sender);
+        adapter.initialized.store(true, Ordering::Release);
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "printf 'main::(/tmp/dap-same-suspension-fixture.pl:4):\\tmy $entry = 1;\\nmain::__ANON__\\nDB<1>\\nSUSPENSION_READER_DONE\\n' >&2; sleep 1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("failed to spawn same-suspension fixture: {error}"))?;
+        *lock_or_recover(&adapter.session, "test.session") = Some(DebugSession {
+            process: child,
+            state: DebugState::Running,
+            stack_frames: Vec::new(),
+            stack_frame_arguments: HashMap::new(),
+            variable_cache: VariableCache::default(),
+            thread_id: 1,
+            debuggee_cwd: PathBuf::from("/tmp"),
+            last_resume_mode: ResumeMode::Unknown,
+            reader_stop_epoch: 0,
+            entry_stop_pending: true,
+            initial_stop_pending: false,
+            stopped_generation: 0,
+            module_generation: RuntimeModuleGenerationClock::new(),
+        });
+        adapter.start_output_reader(PathBuf::from("/tmp"));
+        let mut observed = Vec::new();
+        loop {
+            match receiver.recv_timeout(Duration::from_secs(3)) {
+                Ok((DapMessage::Event { event, body, .. }, _)) if event == "stopped" => {
+                    let reason = body
+                        .as_ref()
+                        .and_then(|value| value.get("reason"))
+                        .and_then(|value| value.as_str());
+                    if reason != Some("entry") {
+                        return Err(format!("expected entry stop, got {reason:?}"));
+                    }
+                    let guard = lock_or_recover(&adapter.session, "test.session");
+                    let session = guard.as_ref().ok_or("reader cleared test session")?;
+                    let frame = session.stack_frames.first().ok_or_else(|| {
+                        format!(
+                            "entry frame missing; observed={observed:?} generation={}",
+                            session.stopped_generation
+                        )
+                    })?;
+                    if frame.source.path != "/tmp/dap-same-suspension-fixture.pl" {
+                        return Err(format!(
+                            "contextless prompt downgraded the native entry frame: path={}, \
+                             line={}, frame_id={}, generation={}, observed={observed:?}",
+                            frame.source.path, frame.line, frame.id, session.stopped_generation
+                        ));
+                    }
+                    if frame.line != 4 {
+                        return Err(format!(
+                            "contextless prompt replaced the native entry line: line={}, \
+                             observed={observed:?}",
+                            frame.line
+                        ));
+                    }
+                    return Ok(());
+                }
+                Ok((DapMessage::Event { event, body, .. }, _)) => {
+                    observed.push(format!("{event}:{body:?}"));
+                }
+                Ok(other) => observed.push(format!("message:{other:?}")),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(format!("same-suspension fixture timed out: {observed:?}"));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("same-suspension reader disconnected".into());
+                }
             }
         }
     }
@@ -5432,6 +5616,7 @@ mod tests {
             thread_id: 1,
             debuggee_cwd: PathBuf::from("/tmp"),
             last_resume_mode: ResumeMode::Unknown,
+            reader_stop_epoch: 0,
             entry_stop_pending: true,
             initial_stop_pending: false,
             stopped_generation: 0,
@@ -5564,6 +5749,7 @@ mod tests {
                 thread_id: 1,
                 debuggee_cwd: PathBuf::from("/tmp"),
                 last_resume_mode: ResumeMode::Unknown,
+                reader_stop_epoch: 0,
                 entry_stop_pending: true,
                 initial_stop_pending: false,
                 stopped_generation: 0,
@@ -6831,11 +7017,15 @@ mod tests {
             .map_err(|error| error.to_string())?;
 
         let start = Instant::now();
-        let result = DebugAdapter::check_syntax(
+        let result = DebugAdapter::check_syntax_with_timeout(
             fake_perl.to_str().ok_or("non-utf8 fake perl path")?,
             script.to_str().ok_or("non-utf8 script path")?,
             &HashMap::new(),
             Some(temp.path().to_path_buf()),
+            // The production budget is the compile budget in
+            // `SYNTAX_CHECK_TIMEOUT`; this proves the deadline mechanism
+            // itself without waiting it out.
+            Duration::from_millis(500),
         );
 
         assert!(result.is_err(), "hanging syntax check must fail, got {result:?}");
@@ -6846,10 +7036,42 @@ mod tests {
         );
         assert!(
             start.elapsed() < Duration::from_secs(8),
-            "syntax check should respect the 5s oracle timeout, took {:?}",
+            "syntax check should respect its deadline, took {:?}",
             start.elapsed()
         );
         Ok(())
+    }
+
+    /// A slow `BEGIN` block must not fail launch: `perl -c` executes `BEGIN`
+    /// blocks, so the pre-launch syntax check needs its own compile budget
+    /// rather than the 5-second version-probe budget it used to inherit.
+    #[test]
+    fn check_syntax_tolerates_a_slow_begin_block() -> Result<(), String> {
+        if perl_lsp_rs_core::config::PerlOracleEnv::for_dap_test_fixture().is_none() {
+            // Skip-when-missing: this proof needs a real interpreter.
+            return Ok(());
+        }
+
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let script = temp.path().join("slow_begin.pl");
+        // Deliberately longer than the version-probe budget the check used to
+        // inherit, and far shorter than the compile budget it now uses.
+        std::fs::write(&script, "BEGIN { sleep 6; }\nmy $ok = 1;\n1;\n")
+            .map_err(|error| error.to_string())?;
+
+        let result = DebugAdapter::check_syntax(
+            "perl",
+            script.to_str().ok_or("non-utf8 script path")?,
+            &HashMap::new(),
+            Some(temp.path().to_path_buf()),
+        );
+
+        match result {
+            Ok(()) => Ok(()),
+            Err(message) => Err(format!(
+                "a slow BEGIN block must not fail the pre-launch syntax check: {message}"
+            )),
+        }
     }
 
     /// Verify that a failed launch returns a response whose message mentions Perl.
@@ -7542,6 +7764,7 @@ mod tests {
             thread_id: 1,
             debuggee_cwd: std::path::PathBuf::from("."),
             last_resume_mode: ResumeMode::Unknown,
+            reader_stop_epoch: 0,
             entry_stop_pending: false,
             initial_stop_pending: false,
             stopped_generation: 0,
@@ -8019,6 +8242,7 @@ mod tests {
                 thread_id: 1,
                 debuggee_cwd: PathBuf::from("."),
                 last_resume_mode: ResumeMode::Unknown,
+                reader_stop_epoch: 0,
                 initial_stop_pending,
                 entry_stop_pending,
                 stopped_generation: 0,
@@ -8324,6 +8548,7 @@ mod tests {
             thread_id: 1,
             debuggee_cwd: std::path::PathBuf::from("."),
             last_resume_mode: ResumeMode::Unknown,
+            reader_stop_epoch: 0,
             entry_stop_pending: false,
             initial_stop_pending: false,
             stopped_generation: 0,

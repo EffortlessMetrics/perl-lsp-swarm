@@ -13,11 +13,11 @@ use super::region::SourceRegion;
 
 /// Collect non-code regions from `source` using lexer spans plus a lifted line scanner.
 pub(crate) fn collect_regions(source: &str) -> Vec<SourceRegion> {
-    let mut regions = Vec::new();
-    regions.extend(literal_scan::scan_line_comments_and_open_literals(source));
+    let mut last_indices = Vec::new();
+    let mut lexer_regions = collect_lexer_literal_regions(source, &mut last_indices);
+    let mut regions = literal_scan::scan_line_comments_and_open_literals(source, &last_indices);
     let heredoc_regions = literal_scan::scan_heredoc_regions(source);
     regions.extend(heredoc_regions.iter().copied());
-    let mut lexer_regions = collect_lexer_literal_regions(source);
     suppress_padded_terminator_recovery(&mut lexer_regions, &heredoc_regions, source);
     regions.extend(lexer_regions);
     if let Some(marker_start) = find_data_marker_byte_lexed(source)
@@ -87,7 +87,10 @@ fn terminator_line_has_trailing_horizontal_ws(source: &str, line_start: usize) -
     line.as_bytes().last().is_some_and(|byte| matches!(byte, b' ' | b'\t'))
 }
 
-fn collect_lexer_literal_regions(source: &str) -> Vec<SourceRegion> {
+fn collect_lexer_literal_regions(
+    source: &str,
+    last_indices: &mut Vec<std::ops::Range<usize>>,
+) -> Vec<SourceRegion> {
     let mut regions = Vec::new();
     let mut lexer = PerlLexer::with_body_tokens(source);
     while let Some(token) = lexer.next_token() {
@@ -120,6 +123,10 @@ fn collect_lexer_literal_regions(source: &str) -> Vec<SourceRegion> {
             TokenType::Pod => SourceRegionKind::Pod,
             TokenType::DataMarker(_) | TokenType::DataBody(_) => SourceRegionKind::DataSection,
             TokenType::Comment(_) => SourceRegionKind::LineComment,
+            TokenType::Identifier(name) if name.starts_with("$#") => {
+                last_indices.push(token.start..token.end);
+                continue;
+            }
             TokenType::EOF => break,
             _ => continue,
         };
@@ -299,7 +306,7 @@ mod tests {
         for source in
             ["my $x = 'plain';\n", "my $x = \"plain\";\n", "my $x = \"interp $y here\";\n"]
         {
-            let regions = collect_lexer_literal_regions(source);
+            let regions = collect_lexer_literal_regions(source, &mut Vec::new());
             assert!(
                 regions.iter().any(|region| region.kind == SourceRegionKind::StringLiteral),
                 "expected a StringLiteral region for {source:?}, got: {regions:?}"
@@ -313,7 +320,7 @@ mod tests {
     #[test]
     fn lexer_error_span_maps_to_recovery_ambiguous() {
         let source = "my $x = \"open\n";
-        let regions = collect_lexer_literal_regions(source);
+        let regions = collect_lexer_literal_regions(source, &mut Vec::new());
         assert!(
             regions.iter().any(|region| region.kind == SourceRegionKind::RecoveryAmbiguous),
             "an unterminated literal must produce a recovery region, got: {regions:?}"
@@ -328,7 +335,7 @@ mod tests {
     /// the two arms above are not classifying everything they see.
     #[test]
     fn plain_code_produces_no_literal_region() {
-        let regions = collect_lexer_literal_regions("my $x = 1 + 2;\n");
+        let regions = collect_lexer_literal_regions("my $x = 1 + 2;\n", &mut Vec::new());
         assert!(regions.is_empty(), "plain code must produce no literal region, got: {regions:?}");
     }
 
