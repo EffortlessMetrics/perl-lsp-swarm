@@ -1012,6 +1012,67 @@ fn test_did_close_after_change_storm_drains_background_index_tasks()
     Ok(())
 }
 
+/// A private candidate must neither stall other documents nor cross
+/// close/reopen, even if the replacement has the same generation number.
+#[cfg(feature = "workspace")]
+#[test]
+fn prepared_edit_allows_unrelated_close_and_rechecks_reopened_instance()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::mpsc::channel;
+    use std::thread;
+
+    let server = Arc::new(LspServer::new());
+    let uri = "file:///test_private_edit.pl";
+    let other = "file:///test_unrelated_close.pl";
+    let open = |uri: &str, source: &str| {
+        server.did_open(json!({
+            "textDocument": { "uri": uri, "languageId": "perl", "version": 1, "text": source }
+        }))
+    };
+    open(uri, "package Held; sub original { 1 } 1;")?;
+    open(other, "package Unrelated; sub other { 1 } 1;")?;
+    let index = server.workspace_index().ok_or("missing workspace index")?;
+    let (ready, prepared) = channel();
+    let (resume, release) = channel();
+    crate::runtime::readiness::set_indexing_commit_gate(
+        &server.live_index_prepared_gate,
+        ready,
+        release,
+    );
+    let editor = Arc::clone(&server);
+    let old = thread::spawn(move || {
+        editor.handle_did_change(Some(json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": "package Held; sub obsolete { 2 } 1;" }]
+        })))
+    });
+    prepared.recv_timeout(Duration::from_secs(5))?;
+    assert!(
+        server.indexing_transition_lock.try_lock().is_some(),
+        "preparation held the transition"
+    );
+    assert!(index.find_definition("Held::original").is_some());
+    assert!(index.find_definition("Held::obsolete").is_none());
+
+    let close = |uri: &str| server.handle_did_close(Some(json!({ "textDocument": { "uri": uri }})));
+    close(other)?;
+    assert!(!server.document_is_open(other));
+    close(uri)?;
+    open(uri, "package Held; sub reopened { 3 } 1;")?;
+    let replacement = "package Held; sub current { 4 } 1;";
+    server.handle_did_change(Some(json!({
+        "textDocument": { "uri": uri, "version": 2 },
+        "contentChanges": [{ "text": replacement }]
+    })))?;
+    resume.send(())?;
+    old.join().map_err(|_| "old edit thread panicked")??;
+    assert!(index.find_definition("Held::current").is_some());
+    assert!(index.find_definition("Held::obsolete").is_none());
+    assert_eq!(index.document_store().get(uri).ok_or("missing replacement")?.text(), replacement);
+    assert_eq!(server.pending_index_task_count.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
 /// Stop the actual change task after its freshness check, then observe
 /// close immediately before eviction. Both must own the same transition
 /// lock at their respective mutation points.

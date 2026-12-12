@@ -4,6 +4,7 @@ canonical_initial_api = "index_initial_file"
 canonical_initial_if_absent_api = "index_initial_file_if_absent"
 canonical_initial_batch_api = "index_initial_files_batch"
 canonical_live_api = "index_live_file"
+canonical_guarded_live_api = "index_live_file_with_guard"
 compatibility_apis = ["index_file", "index_file_str", "index_file_with_generation", "index_files_batch"]
 # compatibility_baseline reconciled 694 -> 702 by #11916 (#11907-era meta-shard
 # redness). Explicit attribution of every added call site, all from reviewed
@@ -183,7 +184,7 @@ compatibility_baseline = 697
 
 # Structural recurrence control (#11305): files under these prefixes must
 # never call compatibility source APIs at all -- live commits go through
-# index_live_file behind the document-instance/generation oracle. Prefix
+# index_live_file or index_live_file_with_guard with the owner oracle. Prefix
 # matching fails closed (any tracked file path beginning with the prefix).
 # Scope note: this ban is PER-FILE and SYNTACTIC (method-name scan of each
 # tracked file). It does not see compatibility calls reached through UFCS,

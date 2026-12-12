@@ -476,6 +476,10 @@ pub struct LspServer {
     #[cfg(any(test, feature = "expose_lsp_test_api"))]
     pub(crate) workspace_transition_test_gate:
         Arc<std::sync::Mutex<Option<WorkspaceTopologyTransitionGate>>>,
+    /// Pause a deferred edit after preparation, before acquiring publication authority.
+    #[cfg(all(test, feature = "workspace"))]
+    live_index_prepared_gate:
+        Arc<std::sync::Mutex<Option<crate::runtime::readiness::WorkspaceIndexingStartGate>>>,
     /// Test-only gate fired inside the startup scan's per-file commit
     /// critical section, after `indexing_transition_lock` is acquired
     /// (#13308).

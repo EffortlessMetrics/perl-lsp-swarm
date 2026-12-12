@@ -1373,6 +1373,17 @@ pub enum SourceCommitOutcome {
     Failed(String),
 }
 
+struct LiveCandidate {
+    content_hash: u64,
+    file: Result<PreparedFile, String>,
+}
+
+struct PreparedFile {
+    bundle: FileExtractionBundle,
+    package_edges: Vec<PackageEdge>,
+    module_export_sets: Vec<perl_semantic_facts::ExportSet>,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum IndexFileWithGenerationOutcome {
     Accepted,
@@ -2297,7 +2308,7 @@ impl WorkspaceIndex {
     /// Check for that under the same per-URI guard as publication, so the
     /// caller need not serialize the read and parse with unrelated documents.
     pub fn index_initial_file_if_absent(&self, uri: Url, text: String) -> Result<(), String> {
-        self.index_file_with_generation_outcome(uri, text, 0, true).map(|_| ())
+        self.index_file_with_generation_outcome(uri, text, 0, true, None).map(|_| ())
     }
 
     /// Index one live source commit after the owner has checked currentness.
@@ -2311,37 +2322,113 @@ impl WorkspaceIndex {
         text: String,
         commit: SourceCommit,
     ) -> SourceCommitOutcome {
+        // Immediate callers have already checked their owner. Keep their
+        // parse under the per-URI lifecycle guard and generation reservation.
         let key = DocumentStore::uri_key(uri.as_str());
-        let mut hasher = DefaultHasher::new();
-        text.hash(&mut hasher);
-        let content_hash = hasher.finish();
+        if let Some(outcome) = self.try_live_fast_path(&key, Self::source_hash(&text), commit) {
+            return outcome;
+        }
+        self.publish_live_file(uri, text, commit, None)
+    }
 
-        // Serialize the freshness check and identical-content generation
-        // advance with all other writers of this URI. Otherwise a generation
-        // one NoOp can return without recording its high-water mark, allowing
-        // a later older live commit to be accepted.
-        {
-            let _lifecycle = self.lifecycle_guard(&key);
-            let mut files = self.files.write();
-            if let Some(file) = files.get_mut(&key) {
-                let high_water = file.generation.max(file.pending_generation);
-                if high_water > commit.generation.get() {
-                    return SourceCommitOutcome::RejectedStale;
+    fn try_live_fast_path(
+        &self,
+        key: &str,
+        content_hash: u64,
+        commit: SourceCommit,
+    ) -> Option<SourceCommitOutcome> {
+        let _lifecycle = self.lifecycle_guard(key);
+        let mut files = self.files.write();
+        let generation = commit.generation.get();
+        if let Some(file) = files.get_mut(key) {
+            if file.generation.max(file.pending_generation) > generation {
+                return Some(SourceCommitOutcome::RejectedStale);
+            }
+            if file.content_hash == content_hash {
+                file.generation = generation;
+                file.pending_generation = file.pending_generation.max(generation);
+                return Some(SourceCommitOutcome::NoOp);
+            }
+        } else if files.len() >= self.limits.max_files {
+            drop(files);
+            let kind = ResourceKind::MaxFiles;
+            self.record_resource_limit_rejection(kind.clone());
+            return Some(SourceCommitOutcome::Failed(Self::resource_limit_error(
+                kind,
+                &self.limits,
+            )));
+        }
+        None
+    }
+
+    /// Prepare a deferred live update without holding the owner's transition
+    /// lock. Return None if the owner no longer recognizes the document.
+    ///
+    /// `acquire` must revalidate the document instance and generation under
+    /// the returned guard. It runs without index locks, before any mutation.
+    /// A raced fast path may acquire twice, never holding a guard over parsing.
+    pub fn index_live_file_with_guard<G>(
+        &self,
+        uri: Url,
+        text: String,
+        commit: SourceCommit,
+        mut acquire: impl FnMut() -> Option<G>,
+    ) -> Option<SourceCommitOutcome> {
+        let generation = commit.generation.get();
+        let key = DocumentStore::uri_key(uri.as_str());
+        let content_hash = Self::source_hash(&text);
+        // This read is just a hint. Never wait for the owner while holding
+        // an index lock. Recheck both facts before advancing a generation.
+        let may_skip = {
+            let files = self.files.read();
+            match files.get(&key) {
+                Some(file) => {
+                    file.content_hash == content_hash
+                        || file.generation.max(file.pending_generation) > generation
                 }
-                if file.content_hash == content_hash {
-                    file.generation = commit.generation.get();
-                    file.pending_generation = file.pending_generation.max(file.generation);
-                    return SourceCommitOutcome::NoOp;
-                }
+                None => files.len() >= self.limits.max_files,
+            }
+        };
+        if may_skip {
+            let _owner = acquire()?;
+            if let Some(outcome) = self.try_live_fast_path(&key, content_hash, commit) {
+                return Some(outcome);
             }
         }
 
-        match self.index_file_with_generation_outcome(uri, text, commit.generation.get(), false) {
+        let candidate = LiveCandidate {
+            content_hash,
+            file: self.prepare_file(uri.as_str(), &text, generation, content_hash),
+        };
+        let _owner = acquire()?;
+        Some(self.publish_live_file(uri, text, commit, Some(candidate)))
+    }
+
+    fn publish_live_file(
+        &self,
+        uri: Url,
+        text: String,
+        commit: SourceCommit,
+        prepared: Option<LiveCandidate>,
+    ) -> SourceCommitOutcome {
+        match self.index_file_with_generation_outcome(
+            uri,
+            text,
+            commit.generation.get(),
+            false,
+            prepared,
+        ) {
             Ok(IndexFileWithGenerationOutcome::Accepted) => SourceCommitOutcome::Accepted,
             Ok(IndexFileWithGenerationOutcome::NoOp) => SourceCommitOutcome::NoOp,
             Ok(IndexFileWithGenerationOutcome::RejectedStale) => SourceCommitOutcome::RejectedStale,
             Err(error) => SourceCommitOutcome::Failed(error),
         }
+    }
+
+    fn source_hash(text: &str) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Index a file from its URI, text content, and document generation.
@@ -2358,7 +2445,48 @@ impl WorkspaceIndex {
         text: String,
         generation: u32,
     ) -> Result<(), String> {
-        self.index_file_with_generation_outcome(uri, text, generation, false).map(|_| ())
+        self.index_file_with_generation_outcome(uri, text, generation, false, None).map(|_| ())
+    }
+
+    // Only private data is constructed here. The document store, generation
+    // reservation, write version and all index projections belong to publication.
+    fn prepare_file(
+        &self,
+        uri: &str,
+        text: &str,
+        generation: u32,
+        content_hash: u64,
+    ) -> Result<PreparedFile, String> {
+        let mut document =
+            Document::new(uri.to_owned(), (generation as i32).max(1), text.to_owned());
+        let ast = Parser::new(text).parse().map_err(|error| format!("Parse error: {error}"))?;
+        // Lower once for the unified extraction, graph edges and export sets.
+        let hir = perl_parser_core::hir::lower_ast(&ast);
+        let package_edges = package_edges_from_stash_graph(&hir.stash_graph);
+        let inherited = self.inherited_method_aliases(&package_edges);
+        let mut bundle = FileExtractionBundle::build_unified(
+            &ast,
+            uri,
+            content_hash,
+            &mut document,
+            self.determine_folder_uri(uri),
+            &inherited,
+            &hir,
+        );
+        bundle.legacy_index.generation = generation;
+        if bundle.canonical_shard.anchors.is_empty()
+            && bundle.canonical_shard.entities.is_empty()
+            && bundle.canonical_shard.occurrences.is_empty()
+            && bundle.canonical_shard.edges.is_empty()
+        {
+            bundle.canonical_shard =
+                Self::build_fact_shard(uri, content_hash, &bundle.legacy_index);
+        }
+        Ok(PreparedFile {
+            bundle,
+            package_edges,
+            module_export_sets: hir.stash_graph.export_sets(),
+        })
     }
 
     fn index_file_with_generation_outcome(
@@ -2367,14 +2495,13 @@ impl WorkspaceIndex {
         text: String,
         generation: u32,
         only_if_absent: bool,
+        prepared: Option<LiveCandidate>,
     ) -> Result<IndexFileWithGenerationOutcome, String> {
         let _write_version = WriteVersionGuard::new(self);
         let uri_str = uri.to_string();
 
-        // Compute content hash for early-exit optimization
-        let mut hasher = DefaultHasher::new();
-        text.hash(&mut hasher);
-        let content_hash = hasher.finish();
+        let content_hash =
+            prepared.as_ref().map_or_else(|| Self::source_hash(&text), |p| p.content_hash);
 
         // Check the current generation under the per-URI lifecycle guard, then
         // publish the DocumentStore candidate and the index projections in
@@ -2405,6 +2532,13 @@ impl WorkspaceIndex {
                 if only_if_absent {
                     return Ok(IndexFileWithGenerationOutcome::NoOp);
                 }
+                // A newer live generation may have landed while the private
+                // candidate was being built, even with identical bytes.
+                if prepared.is_some()
+                    && existing_index.generation.max(existing_index.pending_generation) > generation
+                {
+                    return Ok(IndexFileWithGenerationOutcome::RejectedStale);
+                }
                 if existing_index.content_hash == content_hash {
                     existing_index.generation = existing_index.generation.max(generation);
                     existing_index.pending_generation =
@@ -2431,23 +2565,9 @@ impl WorkspaceIndex {
                     reindex_metrics::record_stale_rejected_pre_parse();
                     return Ok(IndexFileWithGenerationOutcome::RejectedStale);
                 }
-                // Reserve this generation NOW, before parsing -- not just at
-                // the later guard, which only runs AFTER
-                // `Parser::new(&text).parse()` below completes. Without this,
-                // two concurrent tasks for adjacent generations N and N+1 can
-                // BOTH read the high-water mark here before EITHER has
-                // finished parsing, so neither guard sees the other as newer
-                // and both proceed to write `document_store` -- if N's
-                // (older) write lands after N+1's, `document_store.text`
-                // ends up holding stale content indefinitely, observable by
-                // cross-file consumers (rename, safe-delete preview,
-                // navigation, hover for other-file symbols) that read
-                // `document_store()` directly (flagged by factory-droid and
-                // cubic on PR #3618). Bumping `pending_generation` here,
-                // still under this SAME `files.write()` acquisition, makes
-                // it visible to the very next racer's early check
-                // immediately -- it does not need to wait for this task's
-                // parse to finish.
+                // Reserve before inline parsing or publishing a deferred
+                // candidate. Deferred work has no shared effects before this
+                // point and must first pass the owner's currentness check.
                 //
                 // This claim is tracked SEPARATELY from `generation` (the
                 // genuinely-committed field read by `indexed_generation()`
@@ -2470,81 +2590,16 @@ impl WorkspaceIndex {
             }
         }
 
-        // Keep the candidate private while parsing and extracting.  In
-        // particular, constructing its LineIndex here must not publish the
-        // candidate geometry to readers of the accepted DocumentStore.
         let doc_version = (generation as i32).max(1);
-        let mut candidate_document = Document::new(uri_str.clone(), doc_version, text.clone());
-        let mut parser = Parser::new(&text);
-        let ast = match parser.parse() {
-            Ok(ast) => ast,
-            Err(e) => {
-                // `reservation`'s `Drop` (if it holds a claim) rolls the
-                // pending generation back; no shared projection was touched.
-                return Err(format!("Parse error: {}", e));
-            }
+        let PreparedFile { bundle, package_edges, module_export_sets } = match prepared {
+            Some(candidate) => candidate.file?,
+            None => self.prepare_file(&uri_str, &text, generation, content_hash)?,
         };
-
-        // Determine workspace folder URI from the file URI
-        let folder_uri = self.determine_folder_uri(&uri_str);
-
-        // Extract symbols and references via the unified single-traversal
-        // extraction bundle (perl-lsp-swarm#1711-B cutover). One AST walk
-        // (`IndexVisitor::visit_unified`, run inside
-        // `FileExtractionBundle::build_unified`) now produces BOTH the
-        // legacy `FileIndex` reference/dependency projection AND the
-        // canonical `Vec<SymbolRef>` projection, replacing the two
-        // independent full-AST reference walks (`IndexVisitor::visit` +
-        // `extract_symbol_refs`) this path ran before. Declaration
-        // extraction, eval-sub boundary facts, and generated-member facts
-        // remain separate walks. Import rows are projected from the HIR
-        // compile environment already lowered above (#16823).
-        let file_hir = perl_parser_core::hir::lower_ast(&ast);
-        let package_edges = package_edges_from_stash_graph(&file_hir.stash_graph);
-        let inherited_method_aliases = self.inherited_method_aliases(&package_edges);
-        let mut bundle = FileExtractionBundle::build_unified(
-            &ast,
-            &uri_str,
-            content_hash,
-            &mut candidate_document,
-            folder_uri,
-            &inherited_method_aliases,
-            &file_hir,
-        );
-        // `build_unified` builds its own `FileIndex` (it has no notion of
-        // this call's `generation` parameter) -- restore it here, exactly
-        // as the pre-cutover `FileIndex { ..., generation, ... }` literal
-        // did.
-        bundle.legacy_index.generation = generation;
         let file_index = bundle.legacy_index;
-
-        let fact_shard = if bundle.canonical_shard.anchors.is_empty()
-            && bundle.canonical_shard.entities.is_empty()
-            && bundle.canonical_shard.occurrences.is_empty()
-            && bundle.canonical_shard.edges.is_empty()
-        {
-            Self::build_fact_shard(&uri_str, content_hash, &file_index)
-        } else {
-            bundle.canonical_shard
-        };
-
-        // Update the import/export index with the import specs and use-lib
-        // facts the unified extraction bundle above already produced
-        // (`CompileEnvironment::import_specs` plus use-lib extraction) --
-        // populates ImportExportIndex so that `Foo->import(@names)`
-        // dynamic-import suppression is live in production.
-        //
-        // Lock ordering note: `semantic_import_export_index` is acquired write
-        // separately from (and after) `files`/`symbols`/`global_references` to
-        // match the consistent lock-order used throughout this file.
+        let fact_shard = bundle.canonical_shard;
         let file_id = Self::hash_uri_to_file_id(&uri_str);
         let import_specs = bundle.import_specs;
         let use_lib_facts = bundle.use_lib_facts;
-        // Lower the HIR once and derive both the package-graph edges and this
-        // file's module export sets (#2587), so the exporter's @EXPORT/@EXPORT_OK
-        // facts reach the import/export index rather than being computed and
-        // discarded.
-        let module_export_sets = file_hir.stash_graph.export_sets();
 
         // Update the index, refresh the global symbol cache, and replace this file's
         // contribution in the global reference index.
@@ -16237,6 +16292,107 @@ sub bar { return $greeting; }
     }
 
     #[test]
+    fn guarded_live_file_abandons_private_changes_when_the_owner_is_gone() {
+        let index = WorkspaceIndex::new();
+        let uri = must(Url::parse("file:///api/abandoned.pl"));
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(2)));
+        let text = "package Private; sub lost { 1 } 1;".to_owned();
+        reindex_metrics::start();
+        let refused = index.index_live_file_with_guard(uri.clone(), text.clone(), commit, || {
+            assert_eq!(
+                reindex_metrics::take().visit_calls,
+                1,
+                "extraction must precede the owner guard"
+            );
+            assert!(index.document_store().get(uri.as_str()).is_none());
+            assert!(index.file_symbols(uri.as_str()).is_empty());
+            None::<()>
+        });
+        assert_eq!(refused, None);
+        assert!(index.document_store().get(uri.as_str()).is_none());
+        assert_eq!(
+            index.index_live_file(uri.clone(), text.clone(), commit),
+            SourceCommitOutcome::Accepted
+        );
+        let next = SourceCommit::new(must_some(NonZeroU32::new(3)));
+        reindex_metrics::start();
+        assert_eq!(
+            index.index_live_file_with_guard(uri.clone(), text.clone(), next, || None::<()>),
+            None
+        );
+        assert_eq!(reindex_metrics::take().visit_calls, 0, "unchanged bytes must skip extraction");
+        assert_eq!(index.index_live_file(uri, text, commit), SourceCommitOutcome::NoOp);
+    }
+
+    #[test]
+    fn guarded_live_file_releases_and_reacquires_on_a_raced_cache_hit() {
+        let index = WorkspaceIndex::new();
+        let uri = must(Url::parse("file:///api/raced-hit.pl"));
+        let text = "package Raced; sub cached { 1 } 1;".to_owned();
+        must(index.index_initial_file(uri.clone(), text.clone()));
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(2)));
+        let gate = std::sync::Mutex::new(());
+        let mut checks = 0;
+        reindex_metrics::start();
+        let result = index.index_live_file_with_guard(uri.clone(), text, commit, || {
+            checks += 1;
+            let guard = must(gate.try_lock());
+            if checks == 1 {
+                assert_eq!(reindex_metrics::take().visit_calls, 0);
+                index.remove_file(uri.as_str());
+                reindex_metrics::start();
+                Some(guard)
+            } else {
+                assert_eq!(reindex_metrics::take().visit_calls, 1);
+                None
+            }
+        });
+        assert_eq!(checks, 2);
+        assert_eq!(result, None);
+        assert!(index.file_symbols(uri.as_str()).is_empty());
+        assert!(!index.document_store().is_open(uri.as_str()));
+    }
+
+    #[test]
+    fn guarded_live_file_refuses_over_capacity_without_parsing() {
+        let coordinator = IndexCoordinator::with_limits(IndexResourceLimits {
+            max_files: 0,
+            ..IndexResourceLimits::default()
+        });
+        let index = coordinator.index();
+        let uri = must(Url::parse("file:///api/over-limit.pl"));
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        reindex_metrics::start();
+        let result =
+            index.index_live_file_with_guard(uri.clone(), "sub over { 1 }".into(), commit, || {
+                Some(())
+            });
+        assert!(matches!(result, Some(SourceCommitOutcome::Failed(_))));
+        assert_eq!(reindex_metrics::take().visit_calls, 0);
+        assert!(!index.document_store().is_open(uri.as_str()));
+    }
+
+    #[test]
+    fn guarded_live_file_rechecks_the_winner_after_preparation() {
+        let index = WorkspaceIndex::new();
+        let uri = must(Url::parse("file:///api/winner.pl"));
+        let older = SourceCommit::new(must_some(NonZeroU32::new(2)));
+        let newer = SourceCommit::new(must_some(NonZeroU32::new(3)));
+        let text = "package Winner; sub latest { 1 } 1;".to_owned();
+        let outcome = index.index_live_file_with_guard(uri.clone(), text.clone(), older, || {
+            // The callback may take the same URI's lifecycle lock. No reservation
+            // or index lock may span the transition to the publication owner.
+            assert_eq!(
+                index.index_live_file(uri.clone(), text.clone(), newer),
+                SourceCommitOutcome::Accepted
+            );
+            Some(())
+        });
+        assert_eq!(outcome, Some(SourceCommitOutcome::RejectedStale));
+        assert_eq!(index.index_live_file(uri, text, newer), SourceCommitOutcome::NoOp);
+    }
+
+    #[test]
     fn delayed_close_import_preserves_newer_live_and_watched_content() {
         let index = WorkspaceIndex::new();
         let uri = must(url::Url::parse("file:///api/close-reload.pl"));
@@ -16351,7 +16507,7 @@ sub bar { return $greeting; }
 
         must(index.index_file_with_generation(uri.clone(), current, 2));
         assert_eq!(
-            index.index_file_with_generation_outcome(uri, stale, 1, false),
+            index.index_file_with_generation_outcome(uri, stale, 1, false, None),
             Ok(IndexFileWithGenerationOutcome::RejectedStale)
         );
     }
