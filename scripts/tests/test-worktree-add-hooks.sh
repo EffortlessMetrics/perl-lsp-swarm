@@ -568,7 +568,7 @@ WT_K_REL=".worktrees/wt-k"
 WT_K="${AGENT_ONE}/${WT_K_REL}"
 BEFORE_K="$(stub_install_count)"
 CASE_K_EXIT=0
-CASE_K_OUT="$(cd "$AGENT_ONE" && bash "$WRAPPER" -b "feature/wt-k" "$WT_K_REL" 2>&1)" || CASE_K_EXIT=$?
+CASE_K_OUT="$(cd "$AGENT_ONE" && CDPATH=. bash "$WRAPPER" -b "feature/wt-k" "$WT_K_REL" 2>&1)" || CASE_K_EXIT=$?
 HOOKS_K="$(hooks_dir_of "$WT_K")"
 INSTALLED_K="$HOOKS_K/pre-push"
 INSTALLED_COMMIT_K="$HOOKS_K/pre-commit"
@@ -589,6 +589,17 @@ elif [[ "$(stub_install_count)" -ne $((BEFORE_K + 1)) ]]; then
   fail "wrapper relative destination: installer did not run exactly once"
 else
   pass "wrapper relative destination: documented .worktrees/<slot> usage provisions hooks"
+fi
+
+# A path after -- can begin with a dash. The wrapper must use the same
+# destination as Git, regardless of cd's option parsing or CDPATH.
+WT_L="${AGENT_ONE}/-wt-l"
+if (cd "$AGENT_ONE" && CDPATH=. bash "$WRAPPER" -b feature/wt-l -- -wt-l HEAD) &&
+  installed_matches_authority "$WT_L/.githooks/pre-push" "$WT_L/hooks/pre-push" &&
+  [[ -x "$WT_L/.githooks/pre-commit" ]]; then
+  pass "wrapper relative destination: leading hyphen after -- provisions hooks"
+else
+  fail "wrapper relative destination: leading hyphen after -- failed"
 fi
 
 echo ""

@@ -38,6 +38,7 @@ def normalized_source(path: Path) -> str:
 def declared_apis(ledger: dict[str, object]) -> tuple[set[str], set[str], re.Pattern[str]]:
     canonical_keys = (
         "canonical_initial_api",
+        "canonical_initial_if_absent_api",
         "canonical_initial_batch_api",
         "canonical_live_api",
     )

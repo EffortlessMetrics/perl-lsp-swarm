@@ -275,8 +275,6 @@ mod mojolicious_routes;
 mod xs_bootstrap;
 
 use self::core_modules::is_core_perl_module;
-#[cfg(feature = "workspace")]
-use self::mojolicious_routes::resolve_mojolicious_route_definition;
 use self::xs_bootstrap::{extract_xs_bootstrap_target, xs_bootstrap_location};
 
 // Ungated with `fqn_component_at_cursor`, which is reached from the rename and
@@ -1983,6 +1981,22 @@ impl LspServer {
             #[cfg(not(feature = "workspace"))]
             let workspace_index_is_fresh = || true;
 
+            #[cfg(feature = "workspace")]
+            let route_definition = |snapshot: &crate::state::ParsedSnapshot, offset| {
+                let (package, action) =
+                    mojolicious_routes::mojolicious_route_target(snapshot, offset)?;
+                if !workspace_index_is_fresh() {
+                    return None;
+                }
+                let definition = find_workspace_definition_location(
+                    self.coordinator()?.index(),
+                    &package,
+                    action,
+                )?;
+                let location = crate::workspace_index::lsp_adapter::to_lsp_location(&definition)?;
+                workspace_index_is_fresh().then(|| json!([location]))
+            };
+
             // First, extract module reference info while holding the document lock briefly
             // We need to release the lock before calling resolve_module_to_path to avoid deadlock
             type Dancer2DefinitionProbe =
@@ -2017,6 +2031,16 @@ impl LspServer {
                     let text = &doc.text;
                     let current_parsed = doc.current_parsed();
                     if is_in_comment_for_guard(offset, text, current_parsed.as_deref(), false) {
+                        // A literal route action follows the '#' in 'user#list'.
+                        // Only the AST-owned route may rescue it. Generic lookup
+                        // stays blocked, and freshness checks must run off-lock.
+                        drop(documents);
+                        #[cfg(feature = "workspace")]
+                        if let Some(snapshot) = current_parsed.as_deref()
+                            && let Some(result) = route_definition(snapshot, offset)
+                        {
+                            return Ok(Some(result));
+                        }
                         return Ok(Some(Value::Null));
                     }
                     let cursor_in_single_quoted_literal =
@@ -2383,34 +2407,12 @@ impl LspServer {
                     return Ok(Some(json!([lsp_location])));
                 }
 
-                // Mojolicious route targets are quoted BY CONSTRUCTION: both
-                // `->to('user#list')` and
-                // `->to(controller => 'admin', action => 'dashboard')` carry
-                // the controller/action inside a string literal, and the route
-                // regexes accept both quote styles. The inert-quoted-text guard
-                // exists for source that merely looks like code inside a
-                // string; gating this branch on it made every single-quoted
-                // route target — the dominant Mojolicious idiom — unresolvable
-                // while the double-quoted spelling of the same route resolved.
+                // The target is a string literal. Its *owning call* must be code.
                 #[cfg(feature = "workspace")]
-                if workspace_index_is_fresh() {
-                    if let Some(ast) = parsed.as_ref().and_then(|p| p.ast())
-                        && let Some(coordinator) = self.coordinator()
-                    {
-                        let workspace_index = coordinator.index();
-                        let current_package = crate::declaration::current_package_at(ast, offset);
-                        if let Some(def_location) = resolve_mojolicious_route_definition(
-                            workspace_index,
-                            current_package,
-                            &text_around,
-                            cursor_in_text,
-                        ) && let Some(lsp_location) =
-                            crate::workspace_index::lsp_adapter::to_lsp_location(&def_location)
-                            && workspace_index_is_fresh()
-                        {
-                            return Ok(Some(json!([lsp_location])));
-                        }
-                    }
+                if let Some(snapshot) = parsed.as_deref()
+                    && let Some(result) = route_definition(snapshot, offset)
+                {
+                    return Ok(Some(result));
                 }
 
                 #[cfg(feature = "workspace")]

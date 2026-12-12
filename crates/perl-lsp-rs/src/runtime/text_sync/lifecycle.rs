@@ -1,10 +1,8 @@
-use super::{
-    Arc, AtomicU32, JsonRpcError, LspServer, NonZeroU32, Value, invalid_params, json,
-    source_path_from_uri,
-};
-use crate::runtime::BackingFileTransition;
+use super::{Arc, AtomicU32, JsonRpcError, LspServer, NonZeroU32, Value, invalid_params, json};
 #[cfg(feature = "workspace")]
 use crate::runtime::workspace::read_watched_file_content;
+#[cfg(feature = "workspace")]
+use crate::runtime::{BackingFileTransition, source_path_from_uri};
 #[cfg(feature = "workspace")]
 use perl_workspace::workspace_index::{SourceCommit, SourceCommitOutcome};
 
@@ -22,101 +20,64 @@ impl LspServer {
 
             tracing::debug!("Document closed: {}", uri);
 
-            // Open-buffer authority (#8041): consume any pending backing-file
-            // transition BEFORE eviction so this handoff resolves exactly once
-            // and no stale marker leaks into a successor session.
-            let backing_transition = self.take_backing_file_transition(uri);
-
-            // Notify coordinator of pending change to track cleanup work
+            #[cfg(feature = "workspace")]
+            let file_on_disk = source_path_from_uri(uri).is_some_and(|path| path.is_file());
             #[cfg(feature = "workspace")]
             if let Some(coordinator) = self.coordinator() {
                 coordinator.notify_change(uri);
             }
 
-            // Close is authoritative: the didOpen/didChange background index
-            // tasks hold `indexing_transition_lock` across their freshness
-            // check AND their index commit, so holding it here makes eviction
-            // plus the index handoff atomic against them. Either a late task
-            // commits before this critical section (and this removes what it
-            // wrote) or it observes the evicted document and commits nothing.
+            // Serialize eviction with both the freshness check and the index
+            // write of deferred didOpen/didChange tasks. An earlier commit
+            // is reconciled here; a later task sees an evicted document.
+            #[cfg(feature = "workspace")]
+            let reload;
             {
                 #[cfg(feature = "workspace")]
                 let _transition = self.indexing_transition_lock.lock();
-
+                #[cfg(all(test, feature = "workspace"))]
+                crate::runtime::readiness::notify_indexing_commit_gate(&self.indexing_commit_gate);
+                // Consume any divergence marker once, before eviction (#8041).
+                #[cfg(feature = "workspace")]
+                let diverged = matches!(
+                    self.take_backing_file_transition(uri),
+                    Some(BackingFileTransition::Changed | BackingFileTransition::Deleted)
+                );
+                #[cfg(not(feature = "workspace"))]
+                let _ = self.take_backing_file_transition(uri);
                 self.evict_open_document_session_state(uri);
                 self.clear_formatting_receipt_for_close(uri);
 
-                // If the closed document has no backing file on disk it existed only in
-                // the editor buffer (e.g. a new unsaved file or a test virtual document).
-                // Remove it from the workspace index so `workspace/symbol` does not
-                // return stale entries after close.
-                //
-                // For files that do exist on disk, closing the editor buffer leaves the
-                // workspace index intact: the file is still part of the project and a
-                // workspace scan would re-discover it.
-                //
-                // Exception (#8041): when the open session diverged from disk
-                // (external change observed, or external delete recorded), the
-                // retained snapshot would be pre-divergence bytes. Closed-file
-                // authority is stable CURRENT disk source, so drop the old entry
-                // and re-index from a fresh disk read.
                 #[cfg(feature = "workspace")]
                 {
-                    let file_on_disk =
-                        source_path_from_uri(uri).map(|p| p.exists()).unwrap_or(false);
-                    let session_diverged = matches!(
-                        backing_transition,
-                        Some(BackingFileTransition::Changed | BackingFileTransition::Deleted)
-                    );
-                    if !file_on_disk {
-                        if let Some(coordinator) = self.coordinator() {
-                            for key in Self::uri_key_variants(uri) {
+                    reload = file_on_disk && diverged;
+                    if let Some(coordinator) = self.coordinator() {
+                        for key in Self::uri_key_variants(uri) {
+                            if !file_on_disk || diverged {
                                 coordinator.index().remove_file(&key);
-                            }
-                        }
-                    } else {
-                        if session_diverged && let Some(coordinator) = self.coordinator() {
-                            for key in Self::uri_key_variants(uri) {
-                                coordinator.index().remove_file(&key);
-                            }
-                            if let Some(content) =
-                                read_watched_file_content(uri, "closed-file authority reload")
-                                && let Ok(url) = url::Url::parse(uri)
-                            {
-                                // #8041 owns this close-handoff semantic (a fresh
-                                // disk read after divergence). The index entry was
-                                // just removed, so this is an explicit
-                                // initial-import role, not a live document
-                                // generation commit.
-                                match coordinator.index().index_initial_file(url, content) {
-                                    Ok(()) => {
-                                        tracing::debug!(
-                                            "Re-indexed {} from current disk on close (#8041)",
-                                            uri
-                                        );
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            "Failed to re-index {} on close: {}",
-                                            uri,
-                                            e
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        // File is on disk: retain the index entry (symbols are still
-                        // valid) but reset the generation counters so the reopened
-                        // document — whose first accepted generation restarts at 1
-                        // (#11305) — is not blocked by the stale high-water mark
-                        // from the previous session (#5438).
-                        if let Some(coordinator) = self.coordinator() {
-                            for key in Self::uri_key_variants(uri) {
+                            } else {
+                                // Keep disk-backed symbols, but let a reopened
+                                // document restart at generation one (#5438).
                                 coordinator.index().reset_generation_for_close(&key);
                             }
                         }
                     }
                 }
+            }
+
+            // A slow disk read and re-parse must not block other documents.
+            // A re-open or watcher that won while the read was in flight
+            // takes precedence over this initial import (#8041).
+            #[cfg(feature = "workspace")]
+            if reload
+                && let Some(coordinator) = self.coordinator()
+                && let Ok(url) = url::Url::parse(uri)
+                && let Some(content) =
+                    read_watched_file_content(uri, "closed-file authority reload")
+                && !self.document_is_open(uri)
+                && let Err(error) = coordinator.index().index_initial_file_if_absent(url, content)
+            {
+                tracing::warn!("Failed to re-index {} on close: {}", uri, error);
             }
 
             // Closing hands project metadata authority back to disk (or to

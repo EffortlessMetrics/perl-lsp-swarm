@@ -31,7 +31,7 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 INSTALLER_HINT="bash scripts/install-githooks.sh"
 
 if [[ $# -eq 0 ]]; then
@@ -87,9 +87,9 @@ fi
 # that follows the documented usage. Already-absolute destinations are left
 # exactly as the caller spelled them.
 if [[ "$NEW_WT" != /* ]]; then
-  NEW_WT_ABS="$(cd "$NEW_WT" 2>/dev/null && pwd)" || NEW_WT_ABS=""
-  if [[ -z "$NEW_WT_ABS" ]]; then
-    echo "ERROR: worktree created but its path could not be resolved to an absolute path: $NEW_WT" >&2
+  # Do not search CDPATH or let cd print a second path into the result.
+  if ! NEW_WT_ABS="$(CDPATH= cd -P -- "$NEW_WT" 2>&1 && pwd -P)"; then
+    printf 'ERROR: worktree created but cannot resolve %s (%.160s)\n' "$NEW_WT" "$NEW_WT_ABS" >&2
     echo "    Fix: cd into the new worktree and run: $INSTALLER_HINT" >&2
     exit 1
   fi

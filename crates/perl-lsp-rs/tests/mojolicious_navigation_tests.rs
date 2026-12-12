@@ -470,3 +470,62 @@ sub startup {
 
     Ok(())
 }
+
+#[test]
+fn route_shaped_prose_and_unrelated_calls_do_not_borrow_controller_definitions() -> TestResult {
+    let controller = "package MyApp::Controller::User; sub list { 1 } 1;";
+    let app = r##"package MyApp::App;
+use Mojo::Base 'Mojolicious';
+my $example = 'example $r->get("/")->to("user#list")';
+my $nested = 'example $r->get("/")->to(controller => "user", action => "list")';
+$r->get('/')->to('user#list');
+$mailer->to('user#list');
+# $r->get('/')->to('user#list');
+1;
+"##;
+    let other = r##"package MyApp::App;
+$other->get('/')->to('user#list');
+1;
+"##;
+    let controller_path = "lib/MyApp/Controller/User.pm";
+    let app_path = "lib/MyApp/App.pm";
+    let (mut harness, workspace) = LspHarness::with_workspace(&[
+        (controller_path, controller),
+        (app_path, app),
+        ("other.pl", other),
+    ])?;
+    harness.open(&workspace.uri(controller_path), controller)?;
+    harness.open(&workspace.uri(app_path), app)?;
+    harness.open(&workspace.uri("other.pl"), other)?;
+    harness.barrier();
+
+    // Require a real hit against the same index before accepting any misses.
+    for (path, text, line, needle, should_resolve) in [
+        (app_path, app, 4, "user", true),
+        (app_path, app, 4, "list", true),
+        (app_path, app, 2, "user", false),
+        (app_path, app, 2, "list", false),
+        (app_path, app, 3, "user", false),
+        (app_path, app, 5, "user", false),
+        (app_path, app, 5, "list", false),
+        (app_path, app, 6, "list", false),
+        ("other.pl", other, 1, "user", false),
+    ] {
+        let character =
+            text.lines().nth(line).and_then(|s| s.find(needle)).ok_or("missing route operand")?;
+        let result = harness.request(
+            "textDocument/definition",
+            json!({
+                "textDocument": {"uri": workspace.uri(path)},
+                "position": {"line": line, "character": character}
+            }),
+        )?;
+        if should_resolve {
+            let location = first_location(&result).ok_or("missing live route")?;
+            assert_eq!(location["uri"], workspace.uri(controller_path));
+        } else {
+            assert!(first_location(&result).is_none(), "{path}:{line} returned {result}");
+        }
+    }
+    Ok(())
+}

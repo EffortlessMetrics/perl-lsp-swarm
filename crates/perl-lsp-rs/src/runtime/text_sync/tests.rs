@@ -1012,82 +1012,67 @@ fn test_did_close_after_change_storm_drains_background_index_tasks()
     Ok(())
 }
 
-/// Close is only authoritative because the deferred didChange index commit
-/// runs inside the same `indexing_transition_lock` critical section that
-/// `handle_did_close` takes while it evicts the document and drops the index
-/// entry. Holding the lock here must therefore block that commit; without the
-/// guard the task commits immediately and can re-insert a closed document.
+/// Stop the actual change task after its freshness check, then observe
+/// close immediately before eviction. Both must own the same transition
+/// lock at their respective mutation points.
 #[cfg(feature = "workspace")]
 #[test]
-fn test_deferred_index_commit_waits_for_indexing_transition_lock()
--> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(async {
-        let server = LspServer::new();
-        let uri = "file:///test_transition_lock_gate.pl";
+fn test_deferred_index_commit_serializes_with_did_close() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::sync::mpsc::channel;
+    use std::thread;
 
-        server.did_open(json!({
-            "textDocument": {
-                "uri": uri,
-                "languageId": "perl",
-                "version": 1,
-                "text": "package Gate::Lock;\nsub target { 1 }\n1;\n"
-            }
-        }))?;
-
-        // Let the didOpen index task settle before gating the didChange one.
-        for _ in 0..200 {
-            if server.pending_index_task_count.load(Ordering::SeqCst) == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let server = Arc::new(LspServer::new());
+    let uri = "file:///test_transition_lock_gate.pl";
+    // Without a Tokio runtime didOpen settles inline. Run the same didChange
+    // task on a joinable thread so no earlier work can satisfy either gate.
+    server.did_open(json!({
+        "textDocument": {
+            "uri": uri, "languageId": "perl", "version": 1,
+            "text": "package Gate::Lock; sub original { 1 } 1;"
         }
+    }))?;
+    let index = server.workspace_index().ok_or("missing workspace index")?;
+    assert!(index.find_definition("Gate::Lock::original").is_some());
 
-        let transition = server.indexing_transition_lock.lock();
-
-        server.handle_did_change(Some(json!({
+    let (started, at_commit) = channel();
+    let (release_commit, release) = channel();
+    server.test_gate_indexing_commit(started, release);
+    let editor = Arc::clone(&server);
+    let change = thread::spawn(move || {
+        editor.handle_did_change(Some(json!({
             "textDocument": { "uri": uri, "version": 2 },
-            "contentChanges": [{
-                "text": "package Gate::Lock;\nsub target { 2 }\n1;\n"
-            }]
-        })))?;
+            "contentChanges": [{ "text": "package Gate::Lock; sub edited { 2 } 1;" }]
+        })))
+    });
+    at_commit.recv_timeout(Duration::from_secs(5))?;
+    let commit_locked = server.indexing_transition_lock.try_lock().is_none();
 
-        // `handle_did_change` increments `pending_index_task_count` before it
-        // spawns the deferred task, so while this test still holds the lock the
-        // count must stay above zero. Both "never observed pending" and
-        // "already drained" mean the same defect: the deferred commit did not
-        // wait for the lock, so it can re-insert a document `didClose` just
-        // evicted.
-        let mut started = false;
-        for _ in 0..200 {
-            if server.pending_index_task_count.load(Ordering::SeqCst) > 0 {
-                started = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    let (started, at_close) = channel();
+    let (release_close, release) = channel();
+    server.test_gate_indexing_commit(started, release);
+    let closer = Arc::clone(&server);
+    let close = thread::spawn(move || {
+        closer.handle_did_close(Some(json!({
+            "textDocument": { "uri": uri }
+        })))
+    });
+    release_commit.send(())?;
+    change.join().map_err(|_| "change thread panicked")??;
+    at_close.recv_timeout(Duration::from_secs(5))?;
+    // The change thread has exited, so only close can own this guard.
+    let close_locked = server.indexing_transition_lock.try_lock().is_none();
+    let edited = index.find_definition("Gate::Lock::edited").is_some();
+    release_close.send(())?;
+    close.join().map_err(|_| "close thread panicked")??;
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        if !started || server.pending_index_task_count.load(Ordering::SeqCst) == 0 {
-            return Err(
-                "the deferred index commit ran without holding the indexing transition lock".into(),
-            );
-        }
-
-        drop(transition);
-        for _ in 0..200 {
-            if server.pending_index_task_count.load(Ordering::SeqCst) == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        if server.pending_index_task_count.load(Ordering::SeqCst) != 0 {
-            return Err("the deferred index task did not drain once the lock was released".into());
-        }
-
-        Ok::<(), Box<dyn std::error::Error>>(())
-    })?;
-
+    assert!(commit_locked, "change committed without the transition lock");
+    assert!(close_locked, "close evicted without the transition lock");
+    assert!(edited, "change did not publish before close");
+    assert!(!server.document_is_open(uri));
+    assert!(index.file_symbols(uri).is_empty());
+    assert!(index.document_store().get(uri).is_none());
+    assert_eq!(server.pending_index_task_count.load(Ordering::SeqCst), 0);
     Ok(())
 }
 

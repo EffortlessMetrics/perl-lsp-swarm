@@ -2292,6 +2292,14 @@ impl WorkspaceIndex {
         self.index_file_with_generation(uri, text, 0)
     }
 
+    /// Import disk content after a close removed the old buffer. A newer
+    /// live commit or watcher may have populated the URI during the read.
+    /// Check for that under the same per-URI guard as publication, so the
+    /// caller need not serialize the read and parse with unrelated documents.
+    pub fn index_initial_file_if_absent(&self, uri: Url, text: String) -> Result<(), String> {
+        self.index_file_with_generation_outcome(uri, text, 0, true).map(|_| ())
+    }
+
     /// Index one live source commit after the owner has checked currentness.
     ///
     /// A raw generation or the legacy [`Self::index_file`] surface cannot
@@ -2328,7 +2336,7 @@ impl WorkspaceIndex {
             }
         }
 
-        match self.index_file_with_generation_outcome(uri, text, commit.generation.get()) {
+        match self.index_file_with_generation_outcome(uri, text, commit.generation.get(), false) {
             Ok(IndexFileWithGenerationOutcome::Accepted) => SourceCommitOutcome::Accepted,
             Ok(IndexFileWithGenerationOutcome::NoOp) => SourceCommitOutcome::NoOp,
             Ok(IndexFileWithGenerationOutcome::RejectedStale) => SourceCommitOutcome::RejectedStale,
@@ -2350,7 +2358,7 @@ impl WorkspaceIndex {
         text: String,
         generation: u32,
     ) -> Result<(), String> {
-        self.index_file_with_generation_outcome(uri, text, generation).map(|_| ())
+        self.index_file_with_generation_outcome(uri, text, generation, false).map(|_| ())
     }
 
     fn index_file_with_generation_outcome(
@@ -2358,6 +2366,7 @@ impl WorkspaceIndex {
         uri: Url,
         text: String,
         generation: u32,
+        only_if_absent: bool,
     ) -> Result<IndexFileWithGenerationOutcome, String> {
         let _write_version = WriteVersionGuard::new(self);
         let uri_str = uri.to_string();
@@ -2393,6 +2402,9 @@ impl WorkspaceIndex {
                 return Err(Self::resource_limit_error(kind, &self.limits));
             }
             if let Some(existing_index) = files.get_mut(&key) {
+                if only_if_absent {
+                    return Ok(IndexFileWithGenerationOutcome::NoOp);
+                }
                 if existing_index.content_hash == content_hash {
                     existing_index.generation = existing_index.generation.max(generation);
                     existing_index.pending_generation =
@@ -16225,6 +16237,31 @@ sub bar { return $greeting; }
     }
 
     #[test]
+    fn delayed_close_import_preserves_newer_live_and_watched_content() {
+        let index = WorkspaceIndex::new();
+        let uri = must(url::Url::parse("file:///api/close-reload.pl"));
+        let disk = "package Reload; sub disk { 1 } 1;".to_string();
+        let live = "package Reload; sub live { 2 } 1;".to_string();
+        let stale = "package Reload; sub stale { 3 } 1;".to_string();
+
+        must(index.index_initial_file_if_absent(uri.clone(), disk));
+        must(index.index_initial_file_if_absent(uri.clone(), stale.clone()));
+        assert!(index.find_definition("Reload::disk").is_some());
+        assert_eq!(
+            index.index_live_file(
+                uri.clone(),
+                live,
+                SourceCommit::new(must_some(NonZeroU32::new(1)))
+            ),
+            SourceCommitOutcome::Accepted
+        );
+        must(index.index_initial_file_if_absent(uri.clone(), stale));
+        assert_eq!(index.indexed_generation(uri.as_str()), Some(1));
+        assert!(index.find_definition("Reload::live").is_some());
+        assert!(index.find_definition("Reload::stale").is_none());
+    }
+
+    #[test]
     fn source_commit_api_preserves_stale_and_noop_outcomes() {
         let index = WorkspaceIndex::new();
         let uri = must(url::Url::parse("file:///api/source-commit-outcomes.pl"));
@@ -16314,7 +16351,7 @@ sub bar { return $greeting; }
 
         must(index.index_file_with_generation(uri.clone(), current, 2));
         assert_eq!(
-            index.index_file_with_generation_outcome(uri, stale, 1),
+            index.index_file_with_generation_outcome(uri, stale, 1, false),
             Ok(IndexFileWithGenerationOutcome::RejectedStale)
         );
     }

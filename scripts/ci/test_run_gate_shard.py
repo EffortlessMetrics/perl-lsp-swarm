@@ -932,6 +932,20 @@ class GateShardTests(unittest.TestCase):
                     "mutant must fail the combined-tree wiring contract",
                 )
 
+    def test_source_commit_api_counts_conditional_import_as_canonical(self) -> None:
+        ledger = ledger_checker.tomllib.loads(ledger_checker.LEDGER.read_text(encoding="utf-8"))
+        canonical, compatibility, calls = ledger_checker.declared_apis(ledger)
+        name = "index_initial_file_if_absent"
+        methods = calls.findall(
+            "index.index_initial_file_if_absent(url,text);"
+            "index.index_initial_file_if_absent_extra(url,text);"
+            "index.index_file(url,text);"
+        )
+        self.assertEqual(methods, [name, "index_file"])
+        self.assertIn(name, canonical)
+        self.assertNotIn(name, compatibility)
+        self.assertIn("index_file", compatibility)
+
     def test_compatibility_baseline_mismatch_names_ledger_file_and_per_file_counts(
         self,
     ) -> None:

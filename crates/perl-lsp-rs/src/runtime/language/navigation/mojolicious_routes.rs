@@ -3,7 +3,14 @@
 //! This module owns framework-specific parsing so the generic navigation
 //! handler does not need to understand every supported route declaration shape.
 
+use crate::ast::{Node, NodeKind};
 use crate::protocol::JsonRpcError;
+use crate::state::ParsedSnapshot;
+use perl_parser_core::SourceRegionKind;
+use perl_semantic_analyzer::analysis::mojo_base_activation::extract_mojo_base_activation_sites;
+use perl_semantic_facts::framework_adapters::mojo_base::MojoBaseParentSelection;
+use perl_semantic_facts::framework_adapters::mojolicious::MOJOLICIOUS_APPLICATION_PARENT;
+use perl_semantic_facts::{FileId, SourceGeneration};
 use std::sync::OnceLock;
 
 static MOJO_STRING_ROUTE_RE: OnceLock<Result<regex::Regex, regex::Error>> = OnceLock::new();
@@ -104,69 +111,102 @@ fn normalize_mojolicious_controller_name(raw: &str) -> Option<String> {
     if segments.is_empty() { None } else { Some(segments.join("::")) }
 }
 
-pub(super) fn resolve_mojolicious_route_definition(
-    workspace_index: &crate::workspace_index::WorkspaceIndex,
-    current_package: &str,
-    text_around: &str,
-    cursor_in_text: usize,
-) -> Option<crate::workspace_index::Location> {
-    let app_root = mojolicious_app_root(current_package)?;
-
-    let try_route = |controller: &str, action: &str| {
-        let controller_name = normalize_mojolicious_controller_name(controller)?;
-        let package_name = format!("{app_root}::Controller::{controller_name}");
-        super::find_workspace_definition_location(workspace_index, &package_name, action)
-    };
-
-    let string_re = get_mojo_string_route_regex().ok()?;
-    for cap in string_re.captures_iter(text_around) {
-        let Some(full_match) = cap.get(0) else {
-            continue;
-        };
-        if cursor_in_text < full_match.start() || cursor_in_text >= full_match.end() {
-            continue;
-        }
-
-        let Some(controller_match) = cap.name("controller") else {
-            continue;
-        };
-        let Some(action_match) = cap.name("action") else {
-            continue;
-        };
-
-        if ((cursor_in_text >= controller_match.start() && cursor_in_text < controller_match.end())
-            || (cursor_in_text >= action_match.start() && cursor_in_text < action_match.end()))
-            && let Some(location) = try_route(controller_match.as_str(), action_match.as_str())
+/// Use the parser's complete method suffix, never an excerpt around the
+/// cursor. A quoted example of a call has no owning MethodCall.
+fn route_suffix_at(node: &Node, offset: usize) -> Option<std::ops::Range<usize>> {
+    // A plain $mailer->to(...) is not a routing call, even in an app.
+    // Only the literal route-builder chain is supported by this fallback.
+    let mut pending = vec![node];
+    while let Some(current) = pending.pop() {
+        if let NodeKind::MethodCall { object, method, .. } = &current.kind
+            && method == "to"
+            && object.location.end <= offset
+            && let NodeKind::MethodCall { method: builder, .. } = &object.kind
+            && matches!(
+                builder.as_str(),
+                "get"
+                    | "post"
+                    | "put"
+                    | "delete"
+                    | "patch"
+                    | "options"
+                    | "any"
+                    | "under"
+                    | "websocket"
+                    | "route"
+            )
         {
-            return Some(location);
+            return Some(object.location.end..current.location.end);
+        }
+        current.for_each_child(|child| {
+            if (child.location.start..child.location.end).contains(&offset) {
+                pending.push(child);
+            }
+        });
+    }
+    None
+}
+
+/// Keep the legacy provider scoped to a literal Mojolicious application
+/// import in this package. This is source evidence only, not version or
+/// runtime activation evidence. Canonical route facts remain owned by #9703.
+fn is_mojolicious_app(snapshot: &ParsedSnapshot, package: &str, arrow: usize) -> bool {
+    let Some(ast) = snapshot.ast() else { return false };
+    let hash = snapshot.content_hash();
+    let sites = extract_mojo_base_activation_sites(
+        ast,
+        snapshot.source(),
+        FileId(hash & 0xFFFF_FFFF),
+        SourceGeneration::known(format!("lsp-doc:{hash:016x}")),
+    );
+    let mut local = sites.iter().filter(|site| site.anchor.package.as_deref() == Some(package));
+    let Some(site) = local.next() else { return false };
+    local.next().is_none()
+        && site.anchor.span_end_byte as usize <= arrow
+        && site.anchor.parent_range.is_some()
+        && site.evidence.unmodeled_options.is_empty()
+        && matches!(&site.evidence.parent, MojoBaseParentSelection::Literal(name)
+            if name == MOJOLICIOUS_APPLICATION_PARENT)
+}
+
+pub(super) fn mojolicious_route_target(
+    snapshot: &ParsedSnapshot,
+    offset: usize,
+) -> Option<(String, &str)> {
+    let regions = snapshot.source_region_index();
+    if regions.classify_offset(offset).proven_kind() != Some(SourceRegionKind::StringLiteral) {
+        return None;
+    }
+    let ast = snapshot.ast()?;
+    let suffix = route_suffix_at(ast, offset)?;
+    let source = snapshot.source();
+    let call = source.get(suffix.clone())?.trim_start();
+    let arrow = suffix.end.checked_sub(call.len())?;
+    if regions.classify_offset(arrow).proven_kind() != Some(SourceRegionKind::Code) {
+        return None;
+    }
+    let cursor = offset.checked_sub(arrow)?;
+    for regex in [
+        get_mojo_string_route_regex().ok()?,
+        get_mojo_kv_route_regex().ok()?,
+        get_mojo_kv_route_regex_action_first().ok()?,
+    ] {
+        let Some(captures) = regex.captures(call) else { continue };
+        if captures.get(0)?.range() != (0..call.len()) {
+            continue;
+        }
+        let controller = captures.name("controller")?;
+        let action = captures.name("action")?;
+        if controller.range().contains(&cursor) || action.range().contains(&cursor) {
+            let current_package = crate::declaration::current_package_at(ast, offset);
+            if !is_mojolicious_app(snapshot, current_package, arrow) {
+                return None;
+            }
+            let app_root = mojolicious_app_root(current_package)?;
+            let controller_name = normalize_mojolicious_controller_name(controller.as_str())?;
+            let package_name = format!("{app_root}::Controller::{controller_name}");
+            return Some((package_name, action.as_str()));
         }
     }
-
-    for kv_re in [get_mojo_kv_route_regex().ok()?, get_mojo_kv_route_regex_action_first().ok()?] {
-        for cap in kv_re.captures_iter(text_around) {
-            let Some(full_match) = cap.get(0) else {
-                continue;
-            };
-            if cursor_in_text < full_match.start() || cursor_in_text >= full_match.end() {
-                continue;
-            }
-
-            let Some(controller_match) = cap.name("controller") else {
-                continue;
-            };
-            let Some(action_match) = cap.name("action") else {
-                continue;
-            };
-
-            if ((cursor_in_text >= controller_match.start()
-                && cursor_in_text < controller_match.end())
-                || (cursor_in_text >= action_match.start() && cursor_in_text < action_match.end()))
-                && let Some(location) = try_route(controller_match.as_str(), action_match.as_str())
-            {
-                return Some(location);
-            }
-        }
-    }
-
     None
 }
