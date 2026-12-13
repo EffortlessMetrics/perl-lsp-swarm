@@ -1,4 +1,4 @@
-"""Exercise the unapplied trigger diff using the native workflow catalog.
+"""Exercise the staged root cutover and the live auxiliary workflow event contract.
 
 This is source rehearsal. Neither patch application nor adapter metadata admits
 product execution or satisfies a native required context.
@@ -8,11 +8,14 @@ import copy
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
 import tomllib
 import unittest
+
+import yaml
 
 from scripts.ci import validate_gate_enforcement_contract as catalog
 from scripts.ci import test_request_qualification as adapter_fixture
@@ -85,6 +88,54 @@ def staged_tree():
         raise RuntimeError(
             'neither staged patch matches the exact source; refusing fuzzy combined-tree proof'
         )
+
+
+class SublimeDapWorkflowTests(unittest.TestCase):
+    path = ".github/workflows/sublime-dap-real-host.yml"
+
+    @classmethod
+    def setUpClass(cls):
+        source = (ROOT / cls.path).read_text(encoding="utf-8")
+        cls.workflow = yaml.load(source, Loader=yaml.BaseLoader)
+
+    def test_pr_lifecycle_has_no_entry_to_the_host_job(self):
+        # Excluding both PR event families at the workflow boundary covers
+        # draft/ready open, reopen, synchronize, ready transitions and labels.
+        self.assertEqual(set(self.workflow["on"]), {"merge_group", "push", "workflow_dispatch"})
+
+    def test_native_group_and_scoped_main_push_keep_the_host_job(self):
+        events = self.workflow["on"]
+        self.assertEqual(events["merge_group"], {"types": ["checks_requested"]})
+        self.assertEqual(set(events["push"]), {"branches", "paths"})
+        self.assertEqual(events["push"]["branches"], ["main"])
+        self.assertCountEqual(events["push"]["paths"], [
+            "clients/sublime/**", "scripts/sublime/**", "crates/perl-dap/**",
+            "crates/perl-lsp-rs-core/**", "Cargo.toml", "Cargo.lock", self.path,
+        ])
+        job = self.workflow["jobs"]["exact-source-runtime-and-host"]
+        self.assertNotIn("if", job)
+        self.assertEqual(job["env"]["PERLLSP_SOURCE_SHA"], "${{ github.sha }}")
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+
+    def test_integrated_subject_runs_the_journey_and_publishes_its_receipts(self):
+        steps = self.workflow["jobs"]["exact-source-runtime-and-host"]["steps"]
+        named = {step["name"]: step for step in steps if "name" in step}
+        journey = named["Run the real Sublime Debugger adapter journey"]
+        self.assertEqual(journey["run"], "python scripts/sublime/run_unit_tests.py LSP-perllsp")
+        validate = named["Validate the bound host and runtime receipts"]
+        self.assertEqual(shlex.split(validate["run"].replace("\\\n", " ")), [
+            "python", "clients/sublime/validate_sublime_dap_receipt.py",
+            "$PERLLSP_SUBLIME_DAP_RUNTIME_RECEIPT", "$PERLLSP_SUBLIME_DAP_HOST_RECEIPT",
+        ])
+        upload = named["Publish the exact-source DAP receipts"]
+        self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
+        self.assertEqual(upload["with"]["path"], "target/sublime-dap/*.json")
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+        for step in (journey, validate, upload):
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+        self.assertLess(steps.index(journey), steps.index(validate))
+        self.assertLess(steps.index(validate), steps.index(upload))
 
 
 class StagedTriggerCutoverTests(unittest.TestCase):
