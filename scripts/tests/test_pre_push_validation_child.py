@@ -27,6 +27,10 @@ def main():
     parser.add_argument("--hook", type=Path, required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--case", help="Run one named discriminator")
+    parser.add_argument(
+        "--installed", type=Path,
+        help="Older hook to install for the upgrade cases (default: --hook with an older marker)",
+    )
     args = parser.parse_args()
     # A relative evidence path would be read from different directories by
     # `git worktree add` and `git -C`; anchor it once.
@@ -70,6 +74,7 @@ def main():
         modes = (args.case,)
     report = {
         "hook_sha256": digest(args.hook),
+        "installed_sha256": digest(args.installed) if args.installed else None,
         "qualification": "native POSIX Git push with installed generated hook and refusing build tools",
         "cases": [],
     }
@@ -127,7 +132,13 @@ def main():
         hook.parent.mkdir()
         selected = source
         if mode in ("upgrade-barrier", "upgrade-copy-failure"):
-            selected = source.replace("# pre-push-hook-version: 5", "# pre-push-hook-version: 4")
+            # The first push of an upgrade runs the OLD hook's self-heal, so
+            # --installed lets the case run a hook that actually shipped.
+            selected = (
+                args.installed.read_text(encoding="utf-8") if args.installed
+                else source.replace("# pre-push-hook-version: 5", "# pre-push-hook-version: 4")
+            )
+            assert selected != source, (mode, "installed hook must differ from the checkout hook")
         hook.write_text(selected, encoding="utf-8", newline="\n")
         hook.chmod(0o755)
         checkout_hook = writer / "hooks/pre-push"
