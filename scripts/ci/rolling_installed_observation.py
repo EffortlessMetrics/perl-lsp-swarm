@@ -454,6 +454,7 @@ def find_verified_candidate_receipt(
     *,
     source_sha: str,
     expected_platform: str,
+    observed_runtime: str | None,
     expected_vsix_hash: str | None,
     expected_server_hash: str | None,
     expected_candidate_id: str | None,
@@ -478,6 +479,8 @@ def find_verified_candidate_receipt(
         return None, None, [
             "Windows candidate rows require non-empty candidate and artifact-set IDs"
         ]
+    if not isinstance(observed_runtime, str) or not CONCRETE_SELECTOR.fullmatch(observed_runtime):
+        return None, None, ["Windows orchestration receipt lacks a concrete observed runtime"]
     for path in sorted(root.rglob("verified_child_receipt.json")):
         try:
             value = read_json(path)
@@ -540,6 +543,7 @@ def find_verified_candidate_receipt(
         bundle_marker = "win32-x64" if expected_platform == "win32" else f"{expected_platform}-x64"
         if (
             not isinstance(source_receipt, dict)
+            or source_receipt.get("vscode_version") != observed_runtime
             or source_receipt.get("repository_sha") != source_sha
             or source_receipt.get("outcome") != "not_proven"
             or not isinstance(source_receipt.get("product_blockers"), list)
@@ -754,6 +758,7 @@ def build_row(args: argparse.Namespace) -> int:
                 pathlib.Path(args.receipts_root),
                 source_sha=source_sha,
                 expected_platform=expected_receipt_platform,
+                observed_runtime=receipt.get("observed_vscode_version") if receipt else None,
                 expected_vsix_hash=vsix_hash,
                 expected_server_hash=server_hash,
                 expected_candidate_id=args.candidate_id,
@@ -826,6 +831,9 @@ def build_row(args: argparse.Namespace) -> int:
         findings.append(
             "Windows behavioral pass lacks a verified child receipt bound to this source and artifacts"
         )
+        cells["packaged_provider_edit_journey"] = "not_proven"
+
+    if not identity_ok and cells["packaged_provider_edit_journey"] == "pass":
         cells["packaged_provider_edit_journey"] = "not_proven"
 
     # An absent cleanup_failure key is unobserved evidence, never proof of
