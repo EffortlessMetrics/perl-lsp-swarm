@@ -66,7 +66,7 @@ Run a downstream check only after its prerequisites pass. If an earlier gate fai
 ### Tier A: PR-Fast / Push Guard
 
 - **Command:** `just pr-fast`
-- **Use when:** during normal iteration and before every push (the pre-push hook runs this tier)
+- **Use when:** during normal iteration and before every push (run it yourself; the pre-push hook checks only ref safety and starts no build)
 - **Checks:** fast formatting/lint/test coverage meant to catch obvious regressions quickly
 
 ### Tier B: Merge Gate
@@ -511,7 +511,7 @@ nix develop -c just ci-gate
 1. Make changes
 2. Run: just ci-gate
 3. If passing, commit and push
-4. Pre-push hook validates again
+4. Pre-push hook checks ref safety only (no build)
 5. GitHub Actions confirms
 ```
 
