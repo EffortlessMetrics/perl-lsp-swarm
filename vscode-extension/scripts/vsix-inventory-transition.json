@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "owner_issue": 9864,
-  "reason": "Merge main onboarding and What's New packaging with the Rust 1.100 source-build minimum: out/extension.js adopts main's welcome gating and fallback logic, while the MSRV-1.100 badge adds one README byte; no files added or removed",
-  "base_baseline_file_sha256": "6fc630983acde8e559bb4e10f875f6960c5df2439dccfd09762b1b8c8c223ea3",
-  "candidate_baseline_file_sha256": "686faa5fef23a36add99101fb2ce23b8bf4d4f3dbae25142a6a5e359914725f0",
-  "base_inventory_sha256": "1f39cc7522fa37db92ab26799a3e4140dd7be06439a068c3202fe04e9d90bfbe",
-  "candidate_inventory_sha256": "eec70960e0bfaef1fcd494e7001cbccfc15624d6967143a178cd0d68ea1d9f15"
+  "owner_issue": 19721,
+  "reason": "Upgrade the tar reader and language client, retire the obsolete promise patch and measure the exact installed runtime bundle.",
+  "base_baseline_file_sha256": "686faa5fef23a36add99101fb2ce23b8bf4d4f3dbae25142a6a5e359914725f0",
+  "candidate_baseline_file_sha256": "f4632af2afe8869b897b16b774f8e67119ca4b93f2719ee30bf44a44897358e0",
+  "base_inventory_sha256": "eec70960e0bfaef1fcd494e7001cbccfc15624d6967143a178cd0d68ea1d9f15",
+  "candidate_inventory_sha256": "61f901a33037d90a548306470195b3b7b8ad9bd19704c218199114d7d85508b5"
 }
