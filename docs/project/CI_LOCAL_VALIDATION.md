@@ -98,9 +98,11 @@ Run a downstream check only after its prerequisites pass. If an earlier gate fai
 bash scripts/install-githooks.sh
 ```
 
-The hook runs `nix develop -c just pr-fast` when Nix is available, or
-`just pr-fast` otherwise. Use `git push --no-verify` only if you intentionally
-need to bypass the fast local push guard.
+The hook checks ref safety only: it refuses deleting a protected branch and
+non-fast-forward pushes, and starts no build (#17484). Run `just pr-fast` (or
+`nix develop -c just pr-fast`) yourself before pushing. Do not use
+`git push --no-verify` to get past a guard; use the
+`PERL_LSP_ALLOW_HISTORY_REWRITE` admit list the refusal prints.
 
 ---
 
