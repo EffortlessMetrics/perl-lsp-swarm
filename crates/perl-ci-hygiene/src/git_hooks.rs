@@ -360,9 +360,9 @@ mod tests {
     }
 
     #[test]
-    fn pre_push_hook_refuses_non_fast_forward_updates() -> Result<()> {
+    fn pre_push_hook_refuses_non_fast_forward_updates() {
         // Issue #17427 (traps T1/T5): the generated hook must deny any ref
-        // update that discards remote commits, before any gate runs, and the
+        // update that discards remote commits, and the
         // refusal must carry a recovery order plus the documented admit-list
         // escape hatch. The hatch binds the re-push to the inspected tip
         // (--force-with-lease), never plain --force, so a concurrent push
@@ -379,17 +379,6 @@ mod tests {
         ] {
             assert!(hook.contains(marker), "hook must contain push-path refusal marker {marker:?}");
         }
-        let refusal = hook
-            .find("Refusing non-fast-forward")
-            .ok_or_else(|| color_eyre::eyre::eyre!("refusal headline must exist in hook script"))?;
-        let gate = hook.find("just pr-fast").ok_or_else(|| {
-            color_eyre::eyre::eyre!("fast gate invocation must exist in hook script")
-        })?;
-        assert!(
-            refusal < gate,
-            "refusal must precede the gates so doomed pushes fail fast without running them"
-        );
-        Ok(())
     }
 
     #[test]
@@ -432,7 +421,7 @@ mod tests {
         // upgrades (and refuses that one push).
         let hook = pre_push_hook_script();
         for marker in [
-            "# pre-push-hook-version: 4",
+            "# pre-push-hook-version: 5",
             "hook_version()",
             "\"$checkout_version\" -gt \"$installed_version\"",
             "keeping the installed hook. Update this branch/worktree",
@@ -496,21 +485,27 @@ mod tests {
     }
 
     #[test]
-    fn embedded_pre_push_is_the_resolver_refusing_hook() {
-        // Asserts on the returned bytes directly, with no env!/? around the
-        // assertion, so the embedded hook's content is observed by a plain
-        // oracle and not only by the file-parity comparison below.
+    fn embedded_pre_push_is_the_compiler_free_hook() {
+        // Publication starts no build (#17484, #19326): no executable line of
+        // the embedded hook may invoke a Rust or product toolchain. Comments
+        // may still name the installer command.
         let script = pre_push_hook_script();
         assert_eq!(script.lines().next(), Some("#!/usr/bin/env bash"));
         assert_eq!(
             script.lines().find(|line| line.starts_with("# pre-push-hook-version:")),
-            Some("# pre-push-hook-version: 4")
+            Some("# pre-push-hook-version: 5")
         );
-        assert!(script.contains(
-            "cargo run -q -p perl-ci-hygiene --bin resolve-package-name --locked -- \"crates/${SINGLE_CRATE_DIR}\""
-        ));
-        assert!(script.contains("refusing the single-crate gate."));
-        assert!(!script.contains("cargo xtask resolve-package-name"));
+        let invoking: Vec<&str> = script
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .filter(|line| {
+                ["cargo ", "rustc", "rustup", "just ", "nix ", "xtask"]
+                    .iter()
+                    .any(|tool| line.contains(tool))
+            })
+            .collect();
+        assert_eq!(invoking, Vec::<&str>::new());
+        assert!(script.contains("Refusing deletion of protected ref"));
     }
 
     #[test]
