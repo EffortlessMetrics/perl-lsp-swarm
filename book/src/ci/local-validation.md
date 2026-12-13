@@ -394,7 +394,7 @@ just ci-workflow-audit
 The practical order is:
 
 1. `just pr-fast` while iterating.
-2. Let the pre-push hook re-run `just pr-fast` on push, or run it manually first.
+2. Run `just pr-fast` yourself before pushing. The pre-push hook checks only ref safety (protected-ref deletion and non-fast-forward updates) and starts no build (#17484).
 3. `nix develop -c just ci-gate` before merge.
 4. `just ci-full` for large refactors or release confidence.
 5. `just release-check` before tagging a release.
