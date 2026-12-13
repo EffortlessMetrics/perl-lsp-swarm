@@ -388,12 +388,46 @@ pub struct ProducerIdentity {
 
 /// Explicit VCS revision reference; symbolic input is never silently treated
 /// as a resolved commit.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(tag = "kind", content = "reference", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RevisionReference {
     Commit(String),
     SymbolicRef(String),
     Unresolved,
+}
+
+impl Serialize for RevisionReference {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(Some(match self {
+            Self::Commit(_) | Self::SymbolicRef(_) => 2,
+            Self::Unresolved => 1,
+        }))?;
+        match self {
+            Self::Commit(value) => {
+                if !valid_commit_reference(value) {
+                    return Err(<S::Error as serde::ser::Error>::custom(
+                        "commit revision reference must be exactly 40 or 64 lowercase hex digits",
+                    ));
+                }
+                map.serialize_entry("kind", "commit")?;
+                map.serialize_entry("reference", value)?;
+            }
+            Self::SymbolicRef(value) => {
+                if value.is_empty() {
+                    return Err(<S::Error as serde::ser::Error>::custom(
+                        "symbolic revision reference must not be empty",
+                    ));
+                }
+                map.serialize_entry("kind", "symbolic_ref")?;
+                map.serialize_entry("reference", value)?;
+            }
+            Self::Unresolved => {
+                map.serialize_entry("kind", "unresolved")?;
+            }
+        }
+        map.end()
+    }
 }
 
 strict_unit_enum!(

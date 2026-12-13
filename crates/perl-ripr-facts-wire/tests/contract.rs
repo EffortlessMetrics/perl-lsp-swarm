@@ -585,6 +585,54 @@ fn tagged_wire_objects_reject_foreign_fields_in_serde_and_schema() {
 }
 
 #[test]
+fn revision_reference_checked_serialization_matches_schema_cases() {
+    let commit40 = &HEXA[..40];
+    for (value, expected) in [
+        (
+            RevisionReference::Commit(commit40.to_owned()),
+            json!({"kind": "commit", "reference": commit40}),
+        ),
+        (RevisionReference::Commit(HEXA.to_owned()), json!({"kind": "commit", "reference": HEXA})),
+        (
+            RevisionReference::SymbolicRef("main".to_owned()),
+            json!({"kind": "symbolic_ref", "reference": "main"}),
+        ),
+        (RevisionReference::Unresolved, json!({"kind": "unresolved"})),
+    ] {
+        let encoded = must_with(
+            serde_json::to_value(&value),
+            "valid constructed revision reference serializes",
+        );
+        assert_eq!(encoded, expected);
+        let decoded: RevisionReference = must_with(
+            serde_json::from_value(encoded),
+            "valid constructed revision reference round-trips",
+        );
+        assert_eq!(decoded, value);
+    }
+
+    for (value, fragment) in [
+        (
+            RevisionReference::Commit("main".to_owned()),
+            "commit revision reference must be exactly 40 or 64 lowercase hex digits",
+        ),
+        (
+            RevisionReference::SymbolicRef(String::new()),
+            "symbolic revision reference must not be empty",
+        ),
+    ] {
+        let error = must_err_with(
+            serde_json::to_value(&value),
+            "invalid constructed revision reference fails serialization",
+        );
+        assert!(
+            error.to_string().contains(fragment),
+            "invalid revision serialization failed for the wrong reason: {error}"
+        );
+    }
+}
+
+#[test]
 fn positive_fixture_files_round_trip_and_satisfy_generated_schema() {
     let canonical = must_with(
         serde_json::to_string_pretty(&fixture_packet()),
