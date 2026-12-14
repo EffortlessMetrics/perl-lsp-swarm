@@ -202,7 +202,7 @@ jobs:
           cargo install cross --locked --git https://github.com/cross-rs/cross --rev 88f49ff79e777bef6d3564531636ee4d3cc2f8d2
 
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
           cache-on-failure: true
@@ -658,7 +658,7 @@ jobs:
             --repository "$GITHUB_REPOSITORY"
 
       - name: Create GitHub Release from terminal candidate
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: candidate/dist/*
           body_path: candidate/release_notes.md
