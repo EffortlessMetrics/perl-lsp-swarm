@@ -14,7 +14,7 @@
 # Hook logic version (#17431 review wave 3): bump the integer below on EVERY
 # guard-logic change. Self-heal only upgrades (checkout > installed) and
 # never downgrades; unmarked legacy hooks count as version 0.
-# pre-push-hook-version: 4
+# pre-push-hook-version: 5
 
 set -euo pipefail
 

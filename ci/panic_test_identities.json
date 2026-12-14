@@ -5903,7 +5903,7 @@
       "normalized_snippet": "panic!(\"{diagnostic}\");",
       "selector_identity": "invocation:e027335bcf7ab8ba:occurrence:1",
       "accepted_reason": "Intentional test failure diagnostic for an unexpected fixture, event, or equivalence result.",
-      "state": "active"
+      "state": "retired"
     },
     {
       "path": "crates/perl-parser-core/src/syntax/error/completion.rs",
@@ -5912,7 +5912,7 @@
       "normalized_snippet": "other => panic!(\"expected core budget exhaustion, got {other:?}\"),",
       "selector_identity": "invocation:4396eb9235c020c2:occurrence:1",
       "accepted_reason": "Intentional test failure diagnostic for an unexpected fixture, event, or equivalence result.",
-      "state": "active"
+      "state": "retired"
     },
     {
       "path": "crates/perl-parser-core/src/syntax/error/completion.rs",
@@ -5921,7 +5921,7 @@
       "normalized_snippet": "other => panic!(\"expected cancelled, got {other:?}\"),",
       "selector_identity": "invocation:c4bfbcc948889ce9:occurrence:1",
       "accepted_reason": "Intentional test failure diagnostic for an unexpected fixture, event, or equivalence result.",
-      "state": "active"
+      "state": "retired"
     },
     {
       "path": "xtask/tests/coexistence_editor_guidance.rs",
@@ -5930,7 +5930,7 @@
       "normalized_snippet": ".unwrap_or_else(|error| panic!(\"failed to read {}: {error}\", path.display()))",
       "selector_identity": "invocation:01c45dbcd690ea0c:occurrence:1",
       "accepted_reason": "Intentional test failure diagnostic for an unexpected fixture, event, or equivalence result.",
-      "state": "active"
+      "state": "retired"
     }
   ]
 }
