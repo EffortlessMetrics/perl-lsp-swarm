@@ -331,7 +331,7 @@ jobs:
         with:
           toolchain: 1.100.0
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-on-failure: true
           cache-all-crates: true
@@ -414,7 +414,7 @@ jobs:
           echo "windows scope crates: ${WINDOWS_TEST_CRATES:-<none>}"
           echo "windows scope cache-key hash: $scope_hash"
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-on-failure: true
           cache-all-crates: true
@@ -485,7 +485,7 @@ jobs:
           toolchain: 1.100.0
           components: rustfmt, clippy
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-on-failure: true
           cache-all-crates: true
@@ -672,7 +672,7 @@ jobs:
 
       - name: Cache cargo dependencies
         if: env.RUN_API_RATCHET == 'true'
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           key: public-api-${{ hashFiles('Cargo.lock') }}
           cache-on-failure: true
@@ -739,7 +739,7 @@ jobs:
 
       - name: Cache cargo dependencies
         if: needs.draft-pr-check.outputs.api_scope == 'true'
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           key: semver-${{ hashFiles('Cargo.lock') }}
           cache-on-failure: true
@@ -918,7 +918,7 @@ jobs:
       # matching line-tables-only artifacts that PR and merge-group runs
       # restore. Save authority is unchanged: candidate events restore only.
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-on-failure: true
           cache-all-crates: true
@@ -1390,7 +1390,7 @@ jobs:
       # restore. Save authority is unchanged: candidate events restore only.
 
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-on-failure: true
           cache-all-crates: true
@@ -1907,7 +1907,7 @@ jobs:
           tool: just
 
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-on-failure: true
           cache-all-crates: true
@@ -2503,7 +2503,7 @@ jobs:
           tool: just
 
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-on-failure: true
           cache-all-crates: true
@@ -2740,7 +2740,7 @@ jobs:
           tool: just
 
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-on-failure: true
           cache-all-crates: true
@@ -2776,7 +2776,7 @@ jobs:
           toolchain: 1.100.0
 
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-on-failure: true
           cache-all-crates: true
