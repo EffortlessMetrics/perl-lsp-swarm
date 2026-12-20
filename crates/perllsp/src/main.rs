@@ -83,9 +83,7 @@ fn normalize_doctor_invocation(mut args: Vec<String>) -> Vec<String> {
 #[cfg(not(feature = "product-extras"))]
 fn run_claude_product_command(args: &[String]) -> Result<Option<u8>, &'static str> {
     match parse_claude_product_invocation(args)? {
-        Some(_) => {
-            Err("Claude product surfaces are not compiled into this slim perllsp build")
-        }
+        Some(_) => Err("Claude product surfaces are not compiled into this slim perllsp build"),
         None => Ok(None),
     }
 }
