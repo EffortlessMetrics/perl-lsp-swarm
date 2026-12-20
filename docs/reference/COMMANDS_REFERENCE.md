@@ -27,7 +27,7 @@ run the equivalent core checks directly with Cargo:
 
 ```bash
 # Fast local validation fallback
-cargo xtask fmt
+cargo xtask fmt --check
 cargo test --workspace --lib
 
 # Broader validation fallback
