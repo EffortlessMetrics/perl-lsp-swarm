@@ -515,9 +515,9 @@ crate = "perl-parser"
 name = "expose_lsp_test_api"
 role = "test_only"
 owner = "#8409"
-consumers = ["cfg_gated", "propagated"]
+consumers = ["propagated"]
 migration = "Rename or retire under #8411; Cargo features must not encode roadmap or test status."
-note = "Forwards from perl-lsp-rs/expose_lsp_test_api; gates the perl_parser::tdd compatibility facade (perl-tdd-support is dev-only in production builds, #19427)."
+note = "Forwards from perl-lsp-rs/expose_lsp_test_api; perl_parser::tdd compatibility facade is cfg(test)-only, so this feature has no cfg consumer in perl-parser (perl-tdd-support is dev-only, #19427)."
 
 [[feature]]
 crate = "perl-parser"

@@ -35,8 +35,8 @@ serde = { workspace = true }
 perl-line-index = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 # perl-incremental-parsing absorbed into perl-parser::incremental (Wave 4-Completion)
-# perl-tdd-support is test-only here (compatibility re-export under cfg(test) /
-# expose_lsp_test_api); it lives in [dev-dependencies] below so production
+# perl-tdd-support is test-only here (compatibility re-export under
+# cfg(test) only); it lives in [dev-dependencies] below so production
 # consumers of perl-parser do not link it.
 # Wave D absorbed satellites need these:
 perl-ast = { workspace = true }
@@ -85,7 +85,7 @@ qw-variants = []  # Support for all qw delimiter variants
 package-qualified = []  # Package-qualified subroutine resolution
 error-classifier-v2 = []  # Next generation error classification
 lsp-advanced = []  # Advanced LSP features (profiling, git integration, etc.)
-expose_lsp_test_api = []  # Expose test helpers for integration tests
+expose_lsp_test_api = []  # Expose test helpers for integration tests (perl-lsp-rs test API surface)
 workspace_refactor = []  # Workspace-wide refactoring capabilities (absorbed from perl-refactoring)
 modernize = []  # Code modernization transformations (absorbed from perl-refactoring)
 substitution-advanced = []  # Advanced substitution operator parsing
