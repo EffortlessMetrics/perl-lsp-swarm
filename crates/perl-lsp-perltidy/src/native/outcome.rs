@@ -3,6 +3,8 @@ use super::config::{
     TrailingComma,
 };
 use super::counters::{self, NativePipelineCounters, PipelineCollectorScope};
+#[cfg(test)]
+use super::result::TextPosition;
 use super::result::{FormatDiagnosticSeverity, FormatResult, TextEdit, TextRange};
 #[cfg(feature = "engine")]
 use super::{
@@ -10,8 +12,6 @@ use super::{
     is_rendered_block_boundary_line, literal_preserve_region, preserve_region_lines,
     range_includes_line, rendered_boundary_role, split_trailing_comment,
 };
-#[cfg(test)]
-use super::result::TextPosition;
 use serde::{Deserialize, Serialize};
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;

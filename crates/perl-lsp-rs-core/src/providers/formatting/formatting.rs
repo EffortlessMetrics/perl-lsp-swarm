@@ -15,14 +15,14 @@ use crate::providers::formatting::range_admission::{
 pub use crate::providers::formatting_types::{
     FormatPosition, FormatRange, FormatTextEdit, FormattedDocument, FormattingOptions,
 };
+#[cfg(feature = "native-formatting")]
+use crate::tooling::perltidy::NativeFormatter;
 use crate::tooling::perltidy::native::{
     FormatChangeSummary, FormatContext, FormatDisposition, FormatEngine, FormatEvidenceState,
     FormatExecutionStrategy, FormatIdentity, FormatLineEndingDisposition, FormatOutcome,
     FormatReasonCode, FormatRequestTarget, FormatSafetyEvidence, NativePipelineCounters,
     TypedFormatResult, inferred_line_ending,
 };
-#[cfg(feature = "native-formatting")]
-use crate::tooling::perltidy::NativeFormatter;
 use crate::tooling::perltidy::{
     BracePlacement, ElsePlacement, FinalNewline, FormatConfig, FormatterMode, KeywordSpacing,
     TextPosition, TextRange, TrailingComma,

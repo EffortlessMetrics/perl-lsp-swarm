@@ -21,8 +21,6 @@ use std::sync::Arc;
 
 pub mod native;
 
-#[cfg(feature = "engine")]
-pub use native::{NativeFormatter, PerlFormatter};
 pub use native::{
     BracePlacement, COUNTER_CLOCK_TAG, COUNTER_SCHEMA_V1, ElsePlacement, FinalNewline,
     FormatConfig, FormatDiagnostic, FormatDiagnosticSeverity, FormatDoc, FormatResult,
@@ -31,6 +29,8 @@ pub use native::{
     SCALING_RATIO_BOUND_V1, TextEdit, TextPosition, TextRange, TrailingComma,
     exceeds_replacement_envelope_v1,
 };
+#[cfg(feature = "engine")]
+pub use native::{NativeFormatter, PerlFormatter};
 
 /// Configuration for perltidy.
 #[derive(Debug, Clone, Serialize, Deserialize)]

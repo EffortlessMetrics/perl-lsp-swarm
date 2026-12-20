@@ -5,11 +5,11 @@
 //! `PerlTidyFormatter` adapter so consumers can keep an explicit legacy
 //! compatibility path while the LSP runtime uses native formatting by default.
 
-pub(crate) use super::counters;
 use super::config::{
     BracePlacement, ElsePlacement, FinalNewline, FormatConfig, FormatterMode, KeywordSpacing,
     TrailingComma,
 };
+pub(crate) use super::counters;
 use super::doc::FormatDoc;
 use super::result::{
     FormatDiagnostic, FormatDiagnosticSeverity, FormatResult, TextEdit, TextPosition, TextRange,
