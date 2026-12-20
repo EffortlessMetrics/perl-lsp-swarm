@@ -101,14 +101,12 @@ const fn bc_mask(bc: Bc) -> u32 {
 }
 
 /// Mask for checking if the domain is a bidi domain.
-pub const RTL_MASK: BidiClassMask = BidiClassMask(
-    bc_mask(Bc::RightToLeft) | bc_mask(Bc::ArabicLetter) | bc_mask(Bc::ArabicNumber),
-);
+pub const RTL_MASK: BidiClassMask =
+    BidiClassMask(bc_mask(Bc::RightToLeft) | bc_mask(Bc::ArabicLetter) | bc_mask(Bc::ArabicNumber));
 
 /// Mask for allowable bidi classes in the first character of a label.
-pub const FIRST_BC_MASK: BidiClassMask = BidiClassMask(
-    bc_mask(Bc::LeftToRight) | bc_mask(Bc::RightToLeft) | bc_mask(Bc::ArabicLetter),
-);
+pub const FIRST_BC_MASK: BidiClassMask =
+    BidiClassMask(bc_mask(Bc::LeftToRight) | bc_mask(Bc::RightToLeft) | bc_mask(Bc::ArabicLetter));
 
 /// Mask for allowable bidi classes of the last character in an LTR label.
 pub const LAST_LTR_MASK: BidiClassMask =
@@ -491,12 +489,18 @@ const VIRAMA: &[u32] = &[
 fn bidi_of(c: char) -> Bc {
     let cp = c as u32;
     match cp {
-        0x0041..=0x005A | 0x0061..=0x007A | 0x00C0..=0x02FF | 0x0370..=0x058F | 0x0900..=0x1FFF
-        | 0x3041..=0x30FF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF => Bc::LeftToRight,
+        0x0041..=0x005A
+        | 0x0061..=0x007A
+        | 0x00C0..=0x02FF
+        | 0x0370..=0x058F
+        | 0x0900..=0x1FFF
+        | 0x3041..=0x30FF
+        | 0x4E00..=0x9FFF
+        | 0xAC00..=0xD7AF
+        | 0xF900..=0xFAFF => Bc::LeftToRight,
         0x0030..=0x0039 => Bc::EuropeanNumber,
         0x0590..=0x05FF => Bc::RightToLeft,
-        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF
-        | 0xFE70..=0xFEFF => {
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
             if matches!(cp, 0x0660..=0x0669 | 0x06F0..=0x06F9) {
                 Bc::ArabicNumber
             } else if c.is_alphabetic() {
