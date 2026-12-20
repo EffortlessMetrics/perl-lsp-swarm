@@ -159,6 +159,7 @@ on:
       - 'scripts/ci/test_pr_smoke_artifact_inventory.py'
       - 'scripts/ci/test_pr_smoke_workflow_guard.py'
       - '.github/workflows/ci.yml'
+      - 'docs/reference/CI_ARCHITECTURE.md'
       - 'scripts/ci/verify_gate_receipt_freshness.py'
       - 'scripts/ci/test_verify_gate_receipt_freshness.py'
       # PR-fast failing-gate reporter (#15492): it decides which gates reach the
@@ -237,6 +238,12 @@ on:
       # scripts/tests fixture.
       - '.github/workflows/pr-plan-head-name-guard.yml'
       - 'scripts/tests/test-pr-plan-head-name-guard.sh'
+      # Flake extractor typed-verdict contract (#18648). The extractor's own
+      # fixture suite ran in no lane before this entry, so the fail-closed
+      # verdict contract it pins was never executed by CI.
+      - '.ci/scripts/extract-failed-tests.py'
+      - '.ci/scripts/test_extract_failed_tests.py'
+      - '.github/workflows/flake-detection.yml'
   workflow_dispatch: {}
 
 concurrency:
@@ -1003,3 +1010,15 @@ jobs:
 
       - name: Run security scan receipt self-test
         run: bash scripts/security_scan_test.sh
+
+  flake-extractor-contract-self-test:
+    name: Flake extractor typed-verdict self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Run flake extractor typed-verdict self-test
+        run: python3 -B .ci/scripts/test_extract_failed_tests.py

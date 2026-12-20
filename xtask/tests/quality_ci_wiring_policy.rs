@@ -1577,10 +1577,11 @@ fn agent_ledgers_validator_wired_into_hosted_policy_shard() {
         execution.contains("\"agent_ledgers_validate\""),
         "gate-shard-execution.json must carry an agent_ledgers_validate dependency row"
     );
-    let lane_map = must(fs::read_to_string(root.join("scripts/ci/validate_gate_lane_mapping.py")));
+    // The lane fact is owned by the gate's own `lanes:` field (#19553), not by
+    // a second map in the validator script.
     assert!(
-        lane_map.contains("\"agent_ledgers_validate\""),
-        "GATE_TO_LANE_MAP must account for agent_ledgers_validate"
+        gate.lines().any(|line| line.starts_with("    lanes: [") && line.ends_with(']')),
+        "agent_ledgers_validate must declare its lane in gate-policy.yaml `lanes:`"
     );
 }
 
