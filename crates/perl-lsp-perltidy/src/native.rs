@@ -8,12 +8,15 @@
 //! #8048 shift-left proof seam: pure, production-unwired policy and oracle
 //! code whose integration owners are #10239/#10242.
 
+/// Formatter configuration types and modes.
 #[path = "native/config.rs"]
 pub mod config;
 #[path = "native/counters.rs"]
 pub(crate) mod counters;
+/// Formatted document representation.
 #[path = "native/doc.rs"]
 pub mod doc;
+/// Formatting results, diagnostics, and text edits.
 #[path = "native/result.rs"]
 pub mod result;
 
