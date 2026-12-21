@@ -370,10 +370,10 @@ fn canonical_ledger(
         if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(eyre!("native ledger population_digest must be a bare sha256 hex digest"));
         }
-        if let Some(verdict) = object.get("verdict").filter(|v| !v.is_null()) {
-            if verdict.as_str() != Some("pass") {
-                return Err(eyre!("native ledger verdict is not pass: {verdict}"));
-            }
+        if let Some(verdict) = object.get("verdict").filter(|v| !v.is_null())
+            && verdict.as_str() != Some("pass")
+        {
+            return Err(eyre!("native ledger verdict is not pass: {verdict}"));
         }
         let blockers = object
             .get("blockers")
@@ -398,10 +398,10 @@ fn canonical_ledger(
                     "native ledger entry is not terminally classified: {disposition:?}"
                 ));
             }
-            if let Some(decisions) = entry.get("blocking_decisions") {
-                if !decisions.as_array().is_some_and(|d| d.is_empty()) {
-                    return Err(eyre!("native ledger entry carries blocking decisions"));
-                }
+            if let Some(decisions) = entry.get("blocking_decisions")
+                && !decisions.as_array().is_some_and(|d| d.is_empty())
+            {
+                return Err(eyre!("native ledger entry carries blocking decisions"));
             }
             let changed_paths: Vec<&str> = entry
                 .get("changed_paths")
