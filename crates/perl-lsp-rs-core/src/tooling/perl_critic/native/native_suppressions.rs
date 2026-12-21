@@ -445,10 +445,8 @@ fn comment_lines(region: &str, base_line: u32) -> Vec<(u32, &str)> {
 /// line once (CRLF via its `\n`), and lone `\r` never advances the line on
 /// either side.
 fn line_for_offset(source: &str, offset: usize) -> u32 {
-    source.as_bytes()[..offset.min(source.len())]
-        .iter()
-        .filter(|&&byte| byte == b'\n')
-        .count() as u32
+    source.as_bytes()[..offset.min(source.len())].iter().filter(|&&byte| byte == b'\n').count()
+        as u32
 }
 
 #[cfg(test)]
@@ -930,9 +928,8 @@ PAYLOAD
 
     #[test]
     fn mixed_cr_without_re_enable_stays_active_to_end_of_file() {
-        let map = CriticSuppressionMap::from_source(
-            "## no critic PL100\n# filler\r# filler\neval $x;\n",
-        );
+        let map =
+            CriticSuppressionMap::from_source("## no critic PL100\n# filler\r# filler\neval $x;\n");
         assert_eq!(map.suppressions().len(), 1);
         assert_eq!(map.suppressions()[0].scope, CriticSuppressionScope::ToEndOfFile);
         assert!(map.suppresses(&raw_finding_on_line("PL100", 2)));
