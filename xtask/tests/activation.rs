@@ -122,7 +122,11 @@ const EXPECTED_DERIVATION: &[(&str, usize, usize)] = &[
     // 80/27 -> 81/27: `perl-lsp-rs/benchmarks` (#17964) adds one declared
     // feature. It selects benchmark targets, not a test API, so emitted
     // rows and all class counts remain unchanged.
-    ("cargo-test-features", 81, 27),
+    // 81/27 -> 96/27: the #19427 slim stack adds 15 declared features
+    // (perllsp full/slim composition, perl-lsp-rs product gates,
+    // perl-lsp-perltidy engine). None declares test-only intent by name or
+    // usage, so emitted rows remain unchanged.
+    ("cargo-test-features", 96, 27),
     ("fuzz-targets", 21, 21),
     ("override", 2, 2),
 ];
