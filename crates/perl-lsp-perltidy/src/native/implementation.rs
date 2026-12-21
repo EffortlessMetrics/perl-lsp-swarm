@@ -14,7 +14,7 @@ use super::doc::FormatDoc;
 use super::result::{
     FormatDiagnostic, FormatDiagnosticSeverity, FormatResult, TextEdit, TextPosition, TextRange,
 };
-use super::{config, doc, result};
+use super::result;
 
 use crate::native::inferred_line_ending;
 use perl_parser_core::{ParseError, ParseStopCause};
