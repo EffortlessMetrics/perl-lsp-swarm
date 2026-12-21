@@ -8518,6 +8518,28 @@ mod tests {
                 },
             },
         })?;
+
+        // A stubbed VerifyLanded arm returning Ok would pass the control
+        // above; an unresolvable master must surface the task's own
+        // resolution failure through dispatch (CodeRabbit, PR #19195).
+        let err = run_cli(Cli {
+            worktree_root: None,
+            command: Commands::PublicationSync {
+                command: PublicationSyncCommand::VerifyLanded {
+                    base: "HEAD".to_string(),
+                    source: "HEAD".to_string(),
+                    join: "HEAD".to_string(),
+                    merge: "HEAD".to_string(),
+                    master: "refs/heads/definitely-missing-master".to_string(),
+                },
+            },
+        })
+        .err()
+        .ok_or_else(|| std::io::Error::other("verify-landed should fail on a missing master"))?;
+        assert!(
+            err.to_string().contains("definitely-missing-master"),
+            "verify-landed should report the master resolution failure, got {err:?}"
+        );
         Ok(())
     }
 

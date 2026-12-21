@@ -977,26 +977,28 @@ struct PacketInput {
 /// Verify `J`: parents `[R, S]`, projected tree, and exact manifest diff.
 /// Re-derive the core join `J0` from `J`: same parents, message, and
 /// author/committer identity, with the projected (control-stripped) tree.
+/// Operates on raw bytes so legacy-encoded commit messages survive.
 fn rederive_core_join(repo: &Path, join: &str, projected_tree: &str) -> Result<String> {
     let raw = run_git(repo, &["cat-file", "commit", join], None, None)?;
-    let text = String::from_utf8(raw).context("J commit is not UTF-8")?;
-    let (headers, message) =
-        text.split_once("\n\n").ok_or_else(|| eyre!("unparseable J commit"))?;
-    let mut content = format!("tree {projected_tree}\n");
-    for line in headers.lines() {
-        if line.starts_with("parent ")
-            || line.starts_with("author ")
-            || line.starts_with("committer ")
-            || line.starts_with("encoding ")
+    let boundary = raw
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .ok_or_else(|| eyre!("unparseable J commit"))?;
+    let (headers, message) = (&raw[..boundary], &raw[boundary + 2..]);
+    let mut content = format!("tree {projected_tree}\n").into_bytes();
+    for line in headers.split(|byte| *byte == b'\n') {
+        if line.starts_with(b"parent ")
+            || line.starts_with(b"author ")
+            || line.starts_with(b"committer ")
+            || line.starts_with(b"encoding ")
         {
-            content.push_str(line);
-            content.push('\n');
+            content.extend_from_slice(line);
+            content.push(b'\n');
         }
     }
-    content.push('\n');
-    content.push_str(message);
-    let sha =
-        git(repo, &["hash-object", "-t", "commit", "--stdin"], Some(content.as_bytes()), None)?;
+    content.push(b'\n');
+    content.extend_from_slice(message);
+    let sha = git(repo, &["hash-object", "-t", "commit", "--stdin"], Some(&content), None)?;
     Ok(sha.trim().to_string())
 }
 
@@ -2091,6 +2093,40 @@ mod tests {
             err.to_string(),
             format!("current publication head {} != M {}", fixture.base, join)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rederive_preserves_non_utf8_message() -> Result<()> {
+        // J0 reconstruction must not decode the commit message: legacy
+        // encodings survive byte-for-byte (CodeRabbit, PR #19195).
+        let fixture = make_fixture()?;
+        let make_commit = |tree: &str| -> Result<String> {
+            let mut command = xtask::git_environment::isolate(Command::new("git"));
+            command
+                .current_dir(&fixture.repo)
+                .args(["commit-tree", tree])
+                .env("GIT_AUTHOR_NAME", "A U Thor")
+                .env("GIT_AUTHOR_EMAIL", "a@example.com")
+                .env("GIT_COMMITTER_NAME", "A U Thor")
+                .env("GIT_COMMITTER_EMAIL", "a@example.com")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            let mut child = command.spawn()?;
+            use std::io::Write;
+            child.stdin.take().ok_or_else(|| eyre!("stdin"))?.write_all(b"release \x80\xff\n")?;
+            let out = child.wait_with_output()?;
+            Ok(String::from_utf8(out.stdout)?.trim().to_string())
+        };
+        let source_tree =
+            git_fixture(&fixture.repo, &["rev-parse", &format!("{}^{{tree}}", fixture.source)])?;
+        let base_tree =
+            git_fixture(&fixture.repo, &["rev-parse", &format!("{}^{{tree}}", fixture.base)])?;
+        let join = make_commit(&source_tree)?;
+        let expected = make_commit(&base_tree)?;
+        assert_eq!(rederive_core_join(&fixture.repo, &join, &base_tree)?, expected);
         Ok(())
     }
 
