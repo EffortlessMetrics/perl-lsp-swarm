@@ -92,6 +92,18 @@ exec /bin/bash "$@"
                 self.assertEqual((self.root/'out').exists(), key == 'EXIT_CODE')
                 del self.env[key]
 
+    def test_exported_bash_function_survives_restore(self):
+        snapshot = self.root / 'snapshot-func'
+        entries = dict(self.env)
+        entries['BASH_FUNC_cargo%%'] = "() { printf 'exported:%s' \"$1\" > \"$OUT\"; }"
+        snapshot.write_bytes(b'\0'.join(f'{k}={v}'.encode() for k, v in entries.items()) + b'\0')
+        result = subprocess.run(['/usr/bin/python3', str(self.root / 'scripts/ci/ripr-hosted-guidance.py'),
+                                 str(snapshot), 'fallback', '3600'],
+                                cwd=self.root, env=self.env, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'out').read_text(), 'exported:xtask')
+        self.assertFalse(snapshot.exists())
+
     def test_incomplete_snapshot_fails_closed(self):
         path = self.root/'snapshot'
         path.write_bytes(b'broken')

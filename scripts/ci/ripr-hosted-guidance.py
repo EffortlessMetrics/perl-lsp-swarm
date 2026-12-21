@@ -23,15 +23,20 @@ def main():
             raise ValueError('invalid environment snapshot')
         if re.fullmatch(rb'[A-Za-z_][A-Za-z0-9_]*', name):
             env[name] = value
+        elif re.fullmatch(rb'BASH_FUNC_[A-Za-z_][A-Za-z0-9_]*%%', name) and value.startswith(b'() '):
+            # Exported bash functions cross the restore boundary as
+            # BASH_FUNC_<name>%% entries; the child bash re-imports them.
+            env[name] = value
     command = [b'cargo', b'xtask', b'ripr-review-comments',
                b'--base', env[b'RIPR_BASE_SHA'], b'--head', env[b'RIPR_EVALUATED_SHA'],
                b'--pr-head', env[b'PR_HEAD_SHA'], b'--timeout-seconds', timeout.encode()]
     if mode == 'primary':
         command = [b'bash', b'scripts/ci/observe-xtask-build.sh', b'host-guidance',
                    env[b'RIPR_FRESHNESS_HANDOFF'] + b'/xtask-builds', b'--'] + command
-    # Exec through a shell so the restored command resolves exactly as the
-    # caller's shell would resolve it (PATH and exported shell functions).
-    os.execvpe(b'/bin/bash', [b'/bin/bash', b'-c', b'exec "$@"', b'ripr-guidance'] + command, env)
+    # Run through a shell (without exec, which bypasses functions) so the
+    # restored command resolves exactly as the caller's shell would resolve
+    # it (PATH and exported shell functions); the shell exits with its status.
+    os.execvpe(b'/bin/bash', [b'/bin/bash', b'-c', b'"$@"', b'ripr-guidance'] + command, env)
 
 
 if __name__ == '__main__':
