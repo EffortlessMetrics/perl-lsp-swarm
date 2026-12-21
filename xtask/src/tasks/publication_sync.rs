@@ -1650,6 +1650,301 @@ mod tests {
     }
 
     #[test]
+    fn direct_seams_reveal_exact_values() -> Result<()> {
+        assert_eq!(is_full_sha("0123456789abcdef0123456789abcdef01234567"), true);
+        assert_eq!(is_full_sha("abc"), false);
+        assert_eq!(is_full_sha("0123456789abcdef0123456789abcdef0123456g"), false);
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(hex(&[0x00, 0xab, 0xff]), "00abff");
+
+        let fixture = make_fixture()?;
+        assert_eq!(
+            list_files(&fixture.repo, &fixture.source)?,
+            vec![
+                ".github/workflows/ci.yml".to_string(),
+                "app/main.pl".to_string(),
+                "bin/run.sh".to_string(),
+                "docs/old.md".to_string(),
+                "tmp/skip.txt".to_string(),
+            ]
+        );
+        let (mode, sha) = tree_entry(&fixture.repo, &fixture.source, "bin/run.sh")?
+            .ok_or_else(|| eyre!("run.sh entry"))?;
+        assert_eq!(mode, "100755");
+        assert_eq!(sha.len(), 40);
+        assert_eq!(tree_entry(&fixture.repo, &fixture.source, "nope.txt")?, None);
+        assert_eq!(blob_sha256(&fixture.repo, &sha)?, sha256_hex(b"echo old\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn invariant_validation_reveals_each_error() -> Result<()> {
+        let good: Vec<Invariant> = REQUIRED_INVARIANT_IDS
+            .iter()
+            .map(|id| Invariant {
+                id: (*id).to_string(),
+                status: "pass".to_string(),
+                evidence: Some("witness".to_string()),
+            })
+            .collect();
+        assert_eq!(validate_required_invariants(&good).is_ok(), true);
+
+        let mut unknown = good.clone();
+        unknown[0].id = "bogus".to_string();
+        let err = validate_required_invariants(&unknown)
+            .err()
+            .ok_or_else(|| eyre!("unknown invariant must fail"))?;
+        assert_eq!(err.to_string(), "unknown required invariant: bogus");
+
+        let mut duplicate = good.clone();
+        duplicate[1].id = duplicate[0].id.clone();
+        let err = validate_required_invariants(&duplicate)
+            .err()
+            .ok_or_else(|| eyre!("duplicate invariant must fail"))?;
+        assert_eq!(
+            err.to_string(),
+            format!("duplicate required invariant: {}", REQUIRED_INVARIANT_IDS[0])
+        );
+
+        let mut blocked = good.clone();
+        blocked[0].status = "blocked".to_string();
+        let err = validate_required_invariants(&blocked)
+            .err()
+            .ok_or_else(|| eyre!("blocked invariant must fail"))?;
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "required invariant {} has status blocked; only pass is acceptable",
+                REQUIRED_INVARIANT_IDS[0]
+            )
+        );
+
+        let mut empty = good.clone();
+        empty[0].evidence = Some(" ".to_string());
+        let err = validate_required_invariants(&empty)
+            .err()
+            .ok_or_else(|| eyre!("empty evidence must fail"))?;
+        assert_eq!(
+            err.to_string(),
+            format!("required invariant {} needs non-empty evidence", REQUIRED_INVARIANT_IDS[0])
+        );
+
+        let missing = good[..4].to_vec();
+        let err = validate_required_invariants(&missing)
+            .err()
+            .ok_or_else(|| eyre!("missing invariant must fail"))?;
+        assert_eq!(
+            err.to_string(),
+            format!("input manifest omits required invariant: {}", REQUIRED_INVARIANT_IDS[4])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ledger_validation_reveals_each_error() -> Result<()> {
+        let fixture = make_fixture()?;
+        let input: InputManifest = serde_json::from_slice(&fs::read(&fixture.manifest)?)?;
+
+        let external = fs::read(&fixture.ledger)?;
+        let canonical =
+            canonical_ledger(&fixture.repo, &external, &input, &fixture.base, &fixture.source)?;
+        assert_eq!(
+            canonical,
+            canonical_json(&serde_json::from_slice::<serde_json::Value>(&external)?)?
+        );
+
+        let wrong_release = br#"{"schema_version":"v0.18_reconciliation.v1","release":"9.9.9","blockers":[],"decisions":[{"path":"docs/old.md","status":"resolved"}]}"#;
+        let err =
+            canonical_ledger(&fixture.repo, wrong_release, &input, &fixture.base, &fixture.source)
+                .err()
+                .ok_or_else(|| eyre!("wrong release must fail"))?;
+        assert_eq!(err.to_string(), "ledger release does not match input manifest release");
+
+        let blocked = br#"{"schema_version":"v0.18_reconciliation.v1","release":"0.18.0-rc.1","blockers":["open"],"decisions":[{"path":"docs/old.md","status":"resolved"}]}"#;
+        let err = canonical_ledger(&fixture.repo, blocked, &input, &fixture.base, &fixture.source)
+            .err()
+            .ok_or_else(|| eyre!("blocked ledger must fail"))?;
+        assert_eq!(err.to_string(), "ledger has blockers; reconciliation is not blocker-free");
+
+        let stale = format!(
+            r#"{{"schema_version":2,"source":"{}","boundary":"{}","target":"{}","population_digest":"{}","blockers":[],"entries":[]}}"#,
+            fixture.base,
+            fixture.base,
+            fixture.base,
+            sha256_hex(b"fixture population")
+        );
+        let err = canonical_ledger(
+            &fixture.repo,
+            stale.as_bytes(),
+            &input,
+            &fixture.base,
+            &fixture.source,
+        )
+        .err()
+        .ok_or_else(|| eyre!("stale native ledger must fail"))?;
+        assert_eq!(err.to_string(), "native ledger source does not match resolved S");
+
+        let bad_digest = format!(
+            r#"{{"schema_version":2,"source":"{}","boundary":"{}","target":"{}","population_digest":"zz","blockers":[],"entries":[]}}"#,
+            fixture.source, fixture.base, fixture.base
+        );
+        let err = canonical_ledger(
+            &fixture.repo,
+            bad_digest.as_bytes(),
+            &input,
+            &fixture.base,
+            &fixture.source,
+        )
+        .err()
+        .ok_or_else(|| eyre!("bad digest must fail"))?;
+        assert_eq!(
+            err.to_string(),
+            "native ledger population_digest must be a bare sha256 hex digest"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn content_resolution_reveals_each_source() -> Result<()> {
+        let fixture = make_fixture()?;
+        let (_, swarm_sha) = tree_entry(&fixture.repo, &fixture.source, "app/main.pl")?
+            .ok_or_else(|| eyre!("swarm entry"))?;
+        let (_, release_sha) = tree_entry(&fixture.repo, &fixture.base, "README.md")?
+            .ok_or_else(|| eyre!("release entry"))?;
+
+        let swarm = Translation {
+            from: "app/main.pl".to_string(),
+            to: "app/main.pl".to_string(),
+            content: ContentSource::Swarm {},
+            source_sha256: None,
+            expected_sha256: None,
+        };
+        assert_eq!(
+            resolve_content(&fixture.repo, &swarm, &fixture.base, &fixture.source)?,
+            ("100644".to_string(), swarm_sha.clone())
+        );
+
+        let release = Translation {
+            from: "docs/old.md".to_string(),
+            to: "docs/old.md".to_string(),
+            content: ContentSource::Release { path: Some("README.md".to_string()) },
+            source_sha256: None,
+            expected_sha256: None,
+        };
+        assert_eq!(
+            resolve_content(&fixture.repo, &release, &fixture.base, &fixture.source)?,
+            ("100644".to_string(), release_sha.clone())
+        );
+
+        let blob = Translation {
+            from: "bin/run.sh".to_string(),
+            to: "bin/run.sh".to_string(),
+            content: ContentSource::Blob { sha: swarm_sha.clone() },
+            source_sha256: None,
+            expected_sha256: None,
+        };
+        assert_eq!(
+            resolve_content(&fixture.repo, &blob, &fixture.base, &fixture.source)?,
+            ("100755".to_string(), swarm_sha.clone())
+        );
+
+        let inline = Translation {
+            from: "docs/old.md".to_string(),
+            to: "docs/brand-new.md".to_string(),
+            content: ContentSource::Inline { text: "fresh\n".to_string() },
+            source_sha256: None,
+            expected_sha256: None,
+        };
+        let (mode, sha) = resolve_content(&fixture.repo, &inline, &fixture.base, &fixture.source)?;
+        assert_eq!(mode, "100644");
+        assert_eq!(blob_sha256(&fixture.repo, &sha)?, sha256_hex(b"fresh\n"));
+
+        let not_blob = Translation {
+            from: "docs/old.md".to_string(),
+            to: "docs/old.md".to_string(),
+            content: ContentSource::Blob { sha: fixture.source.clone() },
+            source_sha256: None,
+            expected_sha256: None,
+        };
+        let err = resolve_content(&fixture.repo, &not_blob, &fixture.base, &fixture.source)
+            .err()
+            .ok_or_else(|| eyre!("commit-as-blob must fail"))?;
+        assert_eq!(err.to_string(), format!("content blob {} is not a blob", fixture.source));
+        Ok(())
+    }
+
+    #[test]
+    fn project_and_verify_reveal_exact_errors() -> Result<()> {
+        // R == S fails before any file is read.
+        let fixture = make_fixture()?;
+        let mut same = config(&fixture, out_path(&fixture, "out-same")?);
+        same.source = same.base.clone();
+        let err = project(same).err().ok_or_else(|| eyre!("R == S must fail"))?;
+        assert_eq!(err.to_string(), "base (R) and source (S) must differ");
+
+        // Empty commit message fails.
+        let fixture = make_fixture()?;
+        fs::write(&fixture.message, "")?;
+        let err = project(config(&fixture, out_path(&fixture, "out-empty-msg")?))
+            .err()
+            .ok_or_else(|| eyre!("empty message must fail"))?;
+        assert_eq!(err.to_string(), "commit message file must not be empty");
+
+        // A second projection into the same out-dir refuses to overwrite.
+        let fixture = make_fixture()?;
+        let out = out_path(&fixture, "out-twice")?;
+        project(config(&fixture, out.clone()))?;
+        let err = project(config(&fixture, out.clone()))
+            .err()
+            .ok_or_else(|| eyre!("second projection must fail"))?;
+        assert_eq!(
+            err.to_string(),
+            format!("refusing to overwrite existing packet.yaml in {}", out.display())
+        );
+
+        // verify-join against a wrong expected tree fails with the exact diff.
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("projection-receipt.json"))?)?;
+        let join =
+            receipt["pr_head_join_sha"].as_str().ok_or_else(|| eyre!("join sha"))?.to_string();
+        let err = verify_join(VerifyJoinConfig {
+            base: fixture.base.clone(),
+            source: fixture.source.clone(),
+            join: join.clone(),
+            manifest: out.join("projection-manifest.json"),
+            expected_tree: fixture.base.clone(),
+            working_directory: Some(fixture.repo.clone()),
+        })
+        .err()
+        .ok_or_else(|| eyre!("wrong expected tree must fail"))?;
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "projected tree {} != expected {}",
+                receipt["expected_projected_tree"].as_str().ok_or_else(|| eyre!("tree"))?,
+                fixture.base
+            )
+        );
+
+        // verify-landed rejects a join that is not an ancestor of the merge.
+        let err = verify_landed(VerifyLandedConfig {
+            base: fixture.base.clone(),
+            source: fixture.source.clone(),
+            join,
+            merge: fixture.source.clone(),
+            master: fixture.base.clone(),
+            working_directory: Some(fixture.repo.clone()),
+        })
+        .err()
+        .ok_or_else(|| eyre!("non-ancestor join must fail"))?;
+        assert_eq!(err.to_string(), "J is not an ancestor of M");
+        Ok(())
+    }
+
+    #[test]
     fn missing_exclusion_target_fails_closed() -> Result<()> {
         let fixture = make_fixture()?;
         let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&fixture.manifest)?)?;
