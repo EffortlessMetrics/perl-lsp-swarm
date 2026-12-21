@@ -375,7 +375,11 @@ fn canonical_ledger(
                 return Err(eyre!("native ledger verdict is not pass: {verdict}"));
             }
         }
-        if object.get("blockers").and_then(|v| v.as_array()).is_some_and(|b| !b.is_empty()) {
+        let blockers = object
+            .get("blockers")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| eyre!("native ledger blockers must be an array"))?;
+        if !blockers.is_empty() {
             return Err(eyre!("native ledger has blockers; reconciliation is not blocker-free"));
         }
         let entries = object
@@ -627,6 +631,14 @@ fn generate(
 ) -> Result<Generation> {
     // Expand exclusions: a directory exclusion covers every file under it.
     let source_files = list_files(repo, source)?;
+    // The control directory is producer-owned: S carrying an earlier
+    // control set would survive projection and make the emitted J fail
+    // verify-join's exact-three-files check, so refuse it up front.
+    if source_files.iter().any(|path| path.starts_with(CONTROL_DIR)) {
+        return Err(eyre!(
+            "source S already contains publication-sync control files under {CONTROL_DIR}; refusing to project"
+        ));
+    }
     let mut expanded_exclusions: Vec<String> = Vec::new();
     for exclusion in &input.exclusions {
         let matched: Vec<String> = source_files
@@ -720,12 +732,12 @@ fn count_same_path(input: &InputManifest) -> usize {
 }
 
 fn list_files(repo: &Path, commit: &str) -> Result<Vec<String>> {
-    let out = git(repo, &["ls-tree", "-r", "-z", "--name-only", commit], None, None)?;
+    let out = git(repo, &["ls-tree", "-r", "-z", "--full-tree", "--name-only", commit], None, None)?;
     Ok(out.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect())
 }
 
 fn tree_entry(repo: &Path, commit: &str, path: &str) -> Result<Option<(String, String)>> {
-    let out = git(repo, &["ls-tree", commit, "--", path], None, None)?;
+    let out = git(repo, &["ls-tree", "--full-tree", commit, "--", path], None, None)?;
     let line = out.lines().next();
     match line {
         None => Ok(None),
@@ -962,6 +974,30 @@ struct PacketInput {
 }
 
 /// Verify `J`: parents `[R, S]`, projected tree, and exact manifest diff.
+/// Re-derive the core join `J0` from `J`: same parents, message, and
+/// author/committer identity, with the projected (control-stripped) tree.
+fn rederive_core_join(repo: &Path, join: &str, projected_tree: &str) -> Result<String> {
+    let raw = run_git(repo, &["cat-file", "commit", join], None, None)?;
+    let text = String::from_utf8(raw).context("J commit is not UTF-8")?;
+    let (headers, message) =
+        text.split_once("\n\n").ok_or_else(|| eyre!("unparseable J commit"))?;
+    let mut content = format!("tree {projected_tree}\n");
+    for line in headers.lines() {
+        if line.starts_with("parent ")
+            || line.starts_with("author ")
+            || line.starts_with("committer ")
+            || line.starts_with("encoding ")
+        {
+            content.push_str(line);
+            content.push('\n');
+        }
+    }
+    content.push('\n');
+    content.push_str(message);
+    let sha = git(repo, &["hash-object", "-t", "commit", "--stdin"], Some(content.as_bytes()), None)?;
+    Ok(sha.trim().to_string())
+}
+
 pub fn verify_join(config: VerifyJoinConfig) -> Result<()> {
     let repo = config.working_directory.clone().unwrap_or_else(|| PathBuf::from("."));
     let base = resolve_commit(&repo, &config.base, "base (R)")?;
@@ -976,7 +1012,7 @@ pub fn verify_join(config: VerifyJoinConfig) -> Result<()> {
     // from caller-supplied values alone.
     let control_out = git(
         &repo,
-        &["ls-tree", "-r", "-z", "--name-only", &join, "--", ".github/publication-sync/"],
+        &["ls-tree", "-r", "-z", "--full-tree", "--name-only", &join, "--", ".github/publication-sync/"],
         None,
         None,
     )?;
@@ -1042,13 +1078,6 @@ pub fn verify_join(config: VerifyJoinConfig) -> Result<()> {
     if packet.reconciliation_digest != sha256_prefixed(&committed_ledger_bytes) {
         return Err(eyre!("packet reconciliation_digest does not match committed ledger"));
     }
-    // sync_join_sha (J0) must be a commit with parents [R,S] and the projected tree.
-    let j0 = resolve_commit(&repo, &packet.sync_join_sha, "sync_join_sha (J0)")?;
-    let j0_parents = git(&repo, &["rev-list", "--parents", "-n", "1", &j0], None, None)?;
-    let j0_parts: Vec<&str> = j0_parents.split_whitespace().collect();
-    if j0_parts.len() != 3 || j0_parts[1] != base || j0_parts[2] != source {
-        return Err(eyre!("packet sync_join_sha parents are not exactly [R, S]"));
-    }
     let mut listed = BTreeSet::new();
     for translation in &manifest.translations {
         listed.insert(translation.from.clone());
@@ -1074,9 +1103,15 @@ pub fn verify_join(config: VerifyJoinConfig) -> Result<()> {
     if packet.expected_projected_tree != projected {
         return Err(eyre!("packet expected_projected_tree does not match projected tree of J"));
     }
-    let j0_tree = git(&repo, &["rev-parse", &format!("{j0}^{{tree}}")], None, None)?;
-    if j0_tree.trim() != projected {
-        return Err(eyre!("packet sync_join_sha tree does not match projected tree of J"));
+    // J0 shares J's parents, message, and identity and differs only in
+    // tree, so it is re-derived from J rather than required in the local
+    // object database: pushing or fetching J alone does not transfer J0.
+    let rederived = rederive_core_join(&repo, &join, &projected)?;
+    if packet.sync_join_sha != rederived {
+        return Err(eyre!(
+            "packet sync_join_sha {} != J0 re-derived from J {rederived}",
+            packet.sync_join_sha
+        ));
     }
     let diff =
         git(&repo, &["diff", "--no-renames", "-z", "--name-only", &source, &join], None, None)?;
@@ -1941,6 +1976,107 @@ mod tests {
         .err()
         .ok_or_else(|| eyre!("non-ancestor join must fail"))?;
         assert_eq!(err.to_string(), "J is not an ancestor of M");
+        Ok(())
+    }
+
+    #[test]
+    fn review_wave_regressions_fail_closed() -> Result<()> {
+        // Native ledger without a blockers array must not pass as
+        // blocker-free (Graphite, PR #19195).
+        let fixture = make_fixture()?;
+        let input: InputManifest = serde_json::from_slice(&fs::read(&fixture.manifest)?)?;
+        for blockers in [r#""blockers":"open","#, ""] {
+            let native = format!(
+                r#"{{"schema_version":2,"source":"{}","boundary":"{}","target":"{}","population_digest":"{}",{}"entries":[]}}"#,
+                fixture.source,
+                fixture.base,
+                fixture.base,
+                sha256_hex(b"fixture population"),
+                blockers
+            );
+            let err = canonical_ledger(
+                &fixture.repo,
+                native.as_bytes(),
+                &input,
+                &fixture.base,
+                &fixture.source,
+            )
+            .err()
+            .ok_or_else(|| eyre!("native ledger with non-array blockers must fail"))?;
+            assert_eq!(err.to_string(), "native ledger blockers must be an array");
+        }
+
+        // S carrying an earlier control set is refused before generation
+        // (CodeRabbit, PR #19195).
+        let mut fixture = make_fixture()?;
+        fixture.source = commit_files_with_modes(
+            &fixture.repo,
+            &[
+                ("app/main.pl", "use strict;\n", "100644"),
+                ("docs/old.md", "old docs\n", "100644"),
+                ("tmp/skip.txt", "scratch\n", "100644"),
+                (".github/workflows/ci.yml", "name: CI\n", "100644"),
+                ("bin/run.sh", "echo old\n", "100755"),
+                (".github/publication-sync/packet.yaml", "stale\n", "100644"),
+            ],
+            "S with controls\n",
+        )?;
+        let err = project(config(&fixture, out_path(&fixture, "out-controls")?))
+            .err()
+            .ok_or_else(|| eyre!("control-carrying S must fail"))?;
+        assert_eq!(
+            err.to_string(),
+            "source S already contains publication-sync control files under .github/publication-sync/; refusing to project"
+        );
+
+        // ls-tree lookups are root-relative even from a subdirectory
+        // (CodeRabbit, PR #19195).
+        let fixture = make_fixture()?;
+        let subdir = fixture.repo.join("app");
+        fs::create_dir_all(&subdir)?;
+        assert_eq!(list_files(&subdir, &fixture.source)?, list_files(&fixture.repo, &fixture.source)?);
+        assert_eq!(
+            tree_entry(&subdir, &fixture.source, "docs/old.md")?,
+            tree_entry(&fixture.repo, &fixture.source, "docs/old.md")?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn core_join_rederives_from_join() -> Result<()> {
+        // verify-join must not need J0 in the local object database: J0
+        // re-derives from J's parents, message, identity, and the
+        // projected tree (CodeRabbit, PR #19195).
+        let fixture = make_fixture()?;
+        let out = out_path(&fixture, "out-rederive")?;
+        project(config(&fixture, out.clone()))?;
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("projection-receipt.json"))?)?;
+        let join =
+            receipt["pr_head_join_sha"].as_str().ok_or_else(|| eyre!("join sha"))?.to_string();
+        let core =
+            receipt["core_sync_join_sha"].as_str().ok_or_else(|| eyre!("core sha"))?.to_string();
+        let projected = receipt["expected_projected_tree"]
+            .as_str()
+            .ok_or_else(|| eyre!("projected tree"))?
+            .to_string();
+        assert_eq!(rederive_core_join(&fixture.repo, &join, &projected)?, core);
+
+        // verify-landed reports the publication-head mismatch exactly.
+        let err = verify_landed(VerifyLandedConfig {
+            base: fixture.base.clone(),
+            source: fixture.source.clone(),
+            join: join.clone(),
+            merge: join.clone(),
+            master: fixture.base.clone(),
+            working_directory: Some(fixture.repo.clone()),
+        })
+        .err()
+        .ok_or_else(|| eyre!("master mismatch must fail"))?;
+        assert_eq!(
+            err.to_string(),
+            format!("current publication head {} != M {}", fixture.base, join)
+        );
         Ok(())
     }
 

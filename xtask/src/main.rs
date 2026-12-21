@@ -8502,7 +8502,11 @@ mod tests {
             "verify-join should report the missing manifest, got {err:?}"
         );
 
-        let err = run_cli(Cli {
+        // All-HEAD verify-landed passes in any checkout with a HEAD,
+        // without depending on history depth (Graphite, PR #19195); the
+        // mismatch error path is covered by fixture tests in
+        // publication_sync.rs.
+        run_cli(Cli {
             worktree_root: None,
             command: Commands::PublicationSync {
                 command: PublicationSyncCommand::VerifyLanded {
@@ -8510,16 +8514,10 @@ mod tests {
                     source: "HEAD".to_string(),
                     join: "HEAD".to_string(),
                     merge: "HEAD".to_string(),
-                    master: "HEAD~1".to_string(),
+                    master: "HEAD".to_string(),
                 },
             },
-        })
-        .err()
-        .ok_or_else(|| std::io::Error::other("verify-landed should fail when master != merge"))?;
-        assert!(
-            err.to_string().contains("current publication head"),
-            "verify-landed should report the publication-head mismatch, got {err:?}"
-        );
+        })?;
         Ok(())
     }
 
