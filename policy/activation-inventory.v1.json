@@ -5109,7 +5109,7 @@
       "promotion": {
         "state": "not_evaluated"
       },
-      "notes": "Focused control-plane owner proof (#13698): xtask bin unit tests for the gate runner, route plan/ci-scope, and workflow policy/trigger-lint owner modules (the generated-inventory and badge owners keep their proof in the broad tests cohort)"
+      "notes": "Focused control-plane owner proof (#13698): xtask bin unit tests for the gate runner, route plan/ci-scope, workflow policy/trigger-lint, and publication-sync owner modules (the generated-inventory and badge owners keep their proof in the broad tests cohort)"
     },
     {
       "surface_id": "gate:unit_core",

@@ -187,7 +187,7 @@ pub fn project(config: ProjectConfig) -> Result<()> {
     validate_input(&input)?;
     let ledger_raw = fs::read(&config.ledger)
         .with_context(|| format!("reading reconciliation ledger {}", config.ledger.display()))?;
-    let ledger_bytes = canonical_ledger(&ledger_raw, &input)?;
+    let ledger_bytes = canonical_ledger(&repo, &ledger_raw, &input, &base, &source)?;
     let message = fs::read(&config.message_file)
         .with_context(|| format!("reading message file {}", config.message_file.display()))?;
     if message.iter().all(|byte| byte.is_ascii_whitespace()) {
@@ -322,10 +322,182 @@ fn validate_repo_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn canonical_ledger(raw: &[u8], input: &InputManifest) -> Result<Vec<u8>> {
+const NATIVE_LEDGER_SCHEMA_VERSION: u64 = 2;
+const TERMINAL_DISPOSITIONS: [&str; 5] = [
+    "port_to_swarm",
+    "already_equivalent_in_swarm",
+    "superseded_by_newer_architecture",
+    "deliberately_abandoned",
+    "release_lineage_only",
+];
+
+fn is_full_sha(value: &str) -> bool {
+    value.len() == 40 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn canonical_ledger(
+    repo: &Path,
+    raw: &[u8],
+    input: &InputManifest,
+    base: &str,
+    source: &str,
+) -> Result<Vec<u8>> {
     let value: serde_json::Value =
         serde_json::from_slice(raw).context("parsing reconciliation ledger")?;
     let object = value.as_object().ok_or_else(|| eyre!("ledger must be a JSON object"))?;
+    // Native `sync-divergence` v2 ledger: bind it to the exact resolved
+    // R/S identities and mirror the ledger-internal entry rules of
+    // `sync_divergence::validate_entry`. The producer does not recompute
+    // the target-unique population; that is `sync-divergence check`'s
+    // verdict, and the packet binds these exact bytes by digest.
+    if let Some(version) = object.get("schema_version").and_then(|v| v.as_u64()) {
+        if version != NATIVE_LEDGER_SCHEMA_VERSION {
+            return Err(eyre!("unsupported native ledger schema_version {version}"));
+        }
+        if object.get("source").and_then(|v| v.as_str()) != Some(source) {
+            return Err(eyre!("native ledger source does not match resolved S"));
+        }
+        if object.get("target").and_then(|v| v.as_str()) != Some(base) {
+            return Err(eyre!("native ledger target does not match resolved R"));
+        }
+        let boundary = object
+            .get("boundary")
+            .and_then(|v| v.as_str())
+            .filter(|b| is_full_sha(b))
+            .ok_or_else(|| eyre!("native ledger boundary must be a full commit id"))?;
+        resolve_commit(repo, boundary, "ledger boundary (B)")?;
+        let digest = object.get("population_digest").and_then(|v| v.as_str()).unwrap_or("");
+        if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(eyre!("native ledger population_digest must be a bare sha256 hex digest"));
+        }
+        if let Some(verdict) = object.get("verdict").filter(|v| !v.is_null()) {
+            if verdict.as_str() != Some("pass") {
+                return Err(eyre!("native ledger verdict is not pass: {verdict}"));
+            }
+        }
+        if object.get("blockers").and_then(|v| v.as_array()).is_some_and(|b| !b.is_empty()) {
+            return Err(eyre!("native ledger has blockers; reconciliation is not blocker-free"));
+        }
+        let entries = object
+            .get("entries")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| eyre!("native ledger entries must be an array"))?;
+        let mut seen_commits = BTreeSet::new();
+        for entry in entries {
+            let commit = entry.get("commit").and_then(|v| v.as_str()).unwrap_or("");
+            if !is_full_sha(commit) || !seen_commits.insert(commit.to_string()) {
+                return Err(eyre!("native ledger entry commit is not a unique full id: {commit}"));
+            }
+            let disposition = entry.get("disposition").and_then(|v| v.as_str());
+            if !disposition.is_some_and(|d| TERMINAL_DISPOSITIONS.contains(&d)) {
+                return Err(eyre!(
+                    "native ledger entry is not terminally classified: {disposition:?}"
+                ));
+            }
+            if let Some(decisions) = entry.get("blocking_decisions") {
+                if !decisions.as_array().is_some_and(|d| d.is_empty()) {
+                    return Err(eyre!("native ledger entry carries blocking decisions"));
+                }
+            }
+            let changed_paths: Vec<&str> = entry
+                .get("changed_paths")
+                .and_then(|v| v.as_array())
+                .map(|paths| paths.iter().filter_map(|p| p.as_str()).collect())
+                .unwrap_or_default();
+            if changed_paths.is_empty() {
+                return Err(eyre!("native ledger entry {commit} declares no changed_paths"));
+            }
+            let actual_paths = git(
+                repo,
+                &["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-z", commit],
+                None,
+                None,
+            )?;
+            let mut actual: Vec<&str> =
+                actual_paths.split('\0').filter(|s| !s.is_empty()).collect();
+            actual.sort_unstable();
+            actual.dedup();
+            let mut claimed = changed_paths.clone();
+            claimed.sort_unstable();
+            claimed.dedup();
+            if claimed != actual {
+                return Err(eyre!(
+                    "native ledger entry {commit} changed_paths do not match Git: ledger={claimed:?} Git={actual:?}"
+                ));
+            }
+            let has_evidence =
+                entry.get("evidence").and_then(|v| v.as_array()).is_some_and(|items| {
+                    items.iter().any(|e| e.as_str().is_some_and(|s| !s.trim().is_empty()))
+                });
+            if !has_evidence {
+                return Err(eyre!("native ledger entry {commit} has no evidence"));
+            }
+            match disposition {
+                Some("port_to_swarm") | Some("already_equivalent_in_swarm") => {
+                    let named = entry.get("source_commit").and_then(|v| v.as_str()).unwrap_or("");
+                    if !is_full_sha(named) {
+                        return Err(eyre!(
+                            "native ledger entry {commit} must name a full source_commit"
+                        ));
+                    }
+                    let reachable =
+                        git(repo, &["merge-base", "--is-ancestor", named, source], None, None);
+                    if reachable.is_err() {
+                        return Err(eyre!(
+                            "native ledger entry {commit} source_commit is not reachable from S"
+                        ));
+                    }
+                }
+                Some("superseded_by_newer_architecture") => {
+                    if entry.get("owner").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+                        return Err(eyre!(
+                            "native ledger entry {commit} must name the architecture owner"
+                        ));
+                    }
+                }
+                Some("deliberately_abandoned") => {
+                    if entry
+                        .get("rationale")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+                    {
+                        return Err(eyre!("native ledger entry {commit} must state a rationale"));
+                    }
+                }
+                Some("release_lineage_only") => {
+                    const PRODUCT_SEGMENTS: [&str; 9] =
+                        ["src", "lib", "bin", "t", "test", "tests", "testing", "examples", "xt"];
+                    const PRODUCT_EXTENSIONS: [&str; 8] =
+                        ["rs", "c", "h", "hpp", "cpp", "pm", "pl", "t"];
+                    const CONTROL_PATHS: [&str; 4] = [
+                        "scripts/publication_sync_check.py",
+                        "scripts/tests/test-publication-sync-contract.py",
+                        "schemas/publication_sync.v2.schema.json",
+                        ".github/workflows/publication-sync-contract.yml",
+                    ];
+                    for path in &changed_paths {
+                        let normalized = path.replace('\\', "/");
+                        let extension =
+                            normalized.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
+                        let ineligible = CONTROL_PATHS.contains(&normalized.as_str())
+                            || normalized.split('/').any(|seg| PRODUCT_SEGMENTS.contains(&seg))
+                            || extension
+                                .as_deref()
+                                .is_some_and(|ext| PRODUCT_EXTENSIONS.contains(&ext));
+                        if ineligible {
+                            return Err(eyre!(
+                                "native ledger entry {commit} claims release_lineage_only over product/test/control path {path}"
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return canonical_json(&value);
+    }
     let expected_ledger_schema =
         input.ledger_schema_version.as_deref().unwrap_or(DEFAULT_LEDGER_SCHEMA_VERSION);
     if object.get("schema_version").and_then(|v| v.as_str()) != Some(expected_ledger_schema) {
@@ -642,6 +814,19 @@ fn build_projected_tree(
     Ok(tree.trim().to_string())
 }
 
+/// Mode for content that carries no mode of its own (`Blob`/`Inline`):
+/// preserve the mode of the file being replaced in `S` (the in-place
+/// shape), so replacing an executable does not silently drop its exec
+/// bit; a genuinely new path defaults to `100644`.
+fn replaced_mode(repo: &Path, translation: &Translation, source: &str) -> Result<String> {
+    match tree_entry(repo, source, &translation.to)? {
+        // Only regular-file modes carry over; a symlink (120000) or other
+        // special mode must not leak into Blob/Inline content.
+        Some((mode, _)) if mode == "100644" || mode == "100755" => Ok(mode),
+        _ => Ok("100644".to_string()),
+    }
+}
+
 fn blob_sha256(repo: &Path, blob: &str) -> Result<String> {
     let bytes = run_git(repo, &["cat-file", "blob", blob], None, None)?;
     Ok(hex(&Sha256::digest(&bytes)))
@@ -666,11 +851,11 @@ fn resolve_content(
             if kind.trim() != "blob" {
                 return Err(eyre!("content blob {sha} is not a blob"));
             }
-            Ok(("100644".to_string(), sha.clone()))
+            Ok((replaced_mode(repo, translation, source)?, sha.clone()))
         }
         ContentSource::Inline { text } => {
             let sha = git(repo, &["hash-object", "-w", "--stdin"], Some(text.as_bytes()), None)?;
-            Ok(("100644".to_string(), sha.trim().to_string()))
+            Ok((replaced_mode(repo, translation, source)?, sha.trim().to_string()))
         }
     }
 }
@@ -1034,8 +1219,18 @@ mod tests {
     }
 
     fn commit_files(repo: &Path, files: &[(&str, &str)], message: &str) -> Result<String> {
+        let with_modes: Vec<(&str, &str, &str)> =
+            files.iter().map(|(p, c)| (*p, *c, "100644")).collect();
+        commit_files_with_modes(repo, &with_modes, message)
+    }
+
+    fn commit_files_with_modes(
+        repo: &Path,
+        files: &[(&str, &str, &str)],
+        message: &str,
+    ) -> Result<String> {
         git_fixture(repo, &["read-tree", "--empty"])?;
-        for (path, content) in files {
+        for (path, content, mode) in files {
             let blob = {
                 let mut command = xtask::git_environment::isolate(Command::new("git"));
                 command
@@ -1051,7 +1246,7 @@ mod tests {
             };
             git_fixture(
                 repo,
-                &["update-index", "--add", "--cacheinfo", &format!("100644,{blob},{path}")],
+                &["update-index", "--add", "--cacheinfo", &format!("{mode},{blob},{path}")],
             )?;
         }
         let tree = git_fixture(repo, &["write-tree"])?;
@@ -1089,13 +1284,14 @@ mod tests {
         git_fixture(&repo, &["config", "user.email", "test@example.com"])?;
         git_fixture(&repo, &["config", "user.name", "producer-test"])?;
         let base = commit_files(&repo, &[("README.md", "perl-lsp base\n")], "R\n")?;
-        let source = commit_files(
+        let source = commit_files_with_modes(
             &repo,
             &[
-                ("app/main.pl", "use strict;\n"),
-                ("docs/old.md", "old docs\n"),
-                ("tmp/skip.txt", "scratch\n"),
-                (".github/workflows/ci.yml", "name: CI\n"),
+                ("app/main.pl", "use strict;\n", "100644"),
+                ("docs/old.md", "old docs\n", "100644"),
+                ("tmp/skip.txt", "scratch\n", "100644"),
+                (".github/workflows/ci.yml", "name: CI\n", "100644"),
+                ("bin/run.sh", "echo old\n", "100755"),
             ],
             "S\n",
         )?;
@@ -1331,6 +1527,51 @@ mod tests {
     }
 
     #[test]
+    fn in_place_blob_and_inline_preserve_executable_mode() -> Result<()> {
+        // Inline replacement of an executable keeps mode 100755.
+        let fixture = make_fixture()?;
+        set_translations(
+            &fixture,
+            serde_json::json!([{"from":"bin/run.sh","to":"bin/run.sh","content":{"kind":"inline","text":"echo new\n"}}]),
+        )?;
+        let out = out_path(&fixture, "out-mode-inline")?;
+        project(config(&fixture, out.clone()))?;
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("projection-receipt.json"))?)?;
+        let tree =
+            receipt["expected_projected_tree"].as_str().ok_or_else(|| eyre!("tree"))?.to_string();
+        let (mode, _) = tree_entry(&fixture.repo, &tree, "bin/run.sh")?
+            .ok_or_else(|| eyre!("projected run.sh missing"))?;
+        assert_eq!(mode, "100755", "inline replacement must preserve exec bit");
+
+        // Blob replacement of the same executable also keeps 100755, and a
+        // genuinely new inline path still defaults to 100644.
+        let fixture = make_fixture()?;
+        let (_, blob) = tree_entry(&fixture.repo, &fixture.source, "app/main.pl")?
+            .ok_or_else(|| eyre!("blob entry"))?;
+        set_translations(
+            &fixture,
+            serde_json::json!([
+                {"from":"bin/run.sh","to":"bin/run.sh","content":{"kind":"blob","sha":blob}},
+                {"from":"docs/old.md","to":"docs/new.md","content":{"kind":"inline","text":"new docs\n"}}
+            ]),
+        )?;
+        let out = out_path(&fixture, "out-mode-blob")?;
+        project(config(&fixture, out.clone()))?;
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("projection-receipt.json"))?)?;
+        let tree =
+            receipt["expected_projected_tree"].as_str().ok_or_else(|| eyre!("tree"))?.to_string();
+        let (mode, _) = tree_entry(&fixture.repo, &tree, "bin/run.sh")?
+            .ok_or_else(|| eyre!("projected run.sh missing"))?;
+        assert_eq!(mode, "100755", "blob replacement must preserve exec bit");
+        let (mode, _) = tree_entry(&fixture.repo, &tree, "docs/new.md")?
+            .ok_or_else(|| eyre!("projected new.md missing"))?;
+        assert_eq!(mode, "100644", "new inline path must default to 100644");
+        Ok(())
+    }
+
+    #[test]
     fn verify_join_uses_committed_packet_and_rejects_tampering() -> Result<()> {
         let fixture = make_fixture()?;
         let out = out_path(&fixture, "out-verify")?;
@@ -1361,6 +1602,50 @@ mod tests {
             verify_join(cfg(manifest, fixture.source.clone())).is_err(),
             "packet-free must fail"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn native_v2_ledger_binds_to_resolved_subjects() -> Result<()> {
+        let fixture = make_fixture()?;
+        let native = format!(
+            r#"{{"schema_version":2,"source":"{}","boundary":"{}","target":"{}","population_digest":"{}","verdict":"pass","blockers":[],"entries":[{{"commit":"{}","subject":"release row","disposition":"release_lineage_only","changed_paths":["README.md"],"evidence":["fixture evidence"]}}]}}"#,
+            fixture.source,
+            fixture.base,
+            fixture.base,
+            sha256_hex(b"fixture population"),
+            fixture.base
+        );
+        fs::write(&fixture.ledger, native)?;
+        project(config(&fixture, out_path(&fixture, "out-native")?))?;
+
+        // Stale S in the native ledger fails closed.
+        let fixture = make_fixture()?;
+        let stale = format!(
+            r#"{{"schema_version":2,"source":"{}","boundary":"{}","target":"{}","population_digest":"sha256:fixture","blockers":[],"entries":[]}}"#,
+            fixture.base, fixture.base, fixture.base
+        );
+        fs::write(&fixture.ledger, stale)?;
+        let err = project(config(&fixture, out_path(&fixture, "out-native-stale")?))
+            .err()
+            .ok_or_else(|| eyre!("stale native ledger must fail"))?;
+        assert!(err.to_string().contains("does not match resolved S"), "unexpected: {err}");
+
+        // An unresolved native entry fails closed.
+        let fixture = make_fixture()?;
+        let unresolved = format!(
+            r#"{{"schema_version":2,"source":"{}","boundary":"{}","target":"{}","population_digest":"{}","blockers":[],"entries":[{{"commit":"{}","subject":"row","disposition":null}}]}}"#,
+            fixture.source,
+            fixture.base,
+            fixture.base,
+            sha256_hex(b"fixture population"),
+            fixture.base
+        );
+        fs::write(&fixture.ledger, unresolved)?;
+        let err = project(config(&fixture, out_path(&fixture, "out-native-unresolved")?))
+            .err()
+            .ok_or_else(|| eyre!("unresolved native ledger must fail"))?;
+        assert!(err.to_string().contains("not terminally classified"), "unexpected: {err}");
         Ok(())
     }
 

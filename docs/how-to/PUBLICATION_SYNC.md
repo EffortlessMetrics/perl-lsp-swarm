@@ -243,6 +243,25 @@ cargo xtask publication-sync project \
   --timestamp <fixed-unix-seconds>
 ```
 
+The `--ledger` file may be the Phase 3 `sync-divergence` ledger itself
+(`docs/swarm/source-syncs/<release>-reconciliation.json`, numeric
+`schema_version: 2`): the producer accepts that native shape only when its
+`source` equals the resolved `S`, its `target` equals the resolved `R`,
+its `boundary` resolves, its `population_digest` is a bare sha256 digest,
+`blockers` is empty, and every entry mirrors the ledger-internal rules of
+`sync-divergence check` (unique full commit ids, one of the five terminal
+dispositions, declared `changed_paths`, non-empty evidence, disposition
+prerequisites such as a reachable `source_commit`, and no
+`release_lineage_only` claim over product, test, or control paths). The
+producer does not recompute the target-unique population; that verdict
+belongs to `sync-divergence check`, and the packet binds the exact ledger
+bytes by `reconciliation_digest`. It also accepts the separate external
+contract shape (`schema_version: v0.18_reconciliation.v1`, matching
+`release`, non-empty `decisions` all `resolved`, `blockers: []`) for
+publication-side ledgers. Either way, a stale or substituted ledger
+changes the packet digest, and repinning `R` or `S` invalidates a native
+ledger outright.
+
 The producer starts from the complete tree of `S`, applies only the
 manifest-owned translations/exclusions, builds `J0` and `J` under one fixed
 commit identity, generates twice, and fails closed on any difference between
