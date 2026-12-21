@@ -1,21 +1,16 @@
 name: CI
+# The repair reader checks the dispatch base and head recorded by Actions.
+run-name: ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && format('CI repair {0}..{1}', inputs.base_sha, github.sha) || '' }}
 
-# Tiered CI for perl-lsp (see tests/TAXONOMY.md)
-# - PR smoke: fast feedback on every push (~1-2 min)
-# - Merge gate: full validation on every PR push and push to main (~5-10 min)
-# Cost: ~$0.05 per PR (smoke + merge gate; see #4675 for rationale)
-
+# Test native queue commits and every landed main/master commit independently.
 on:
-  pull_request:
-    branches: [ main, master ]
-    # Deliberately exclude `labeled` / `unlabeled` — labels are navigation and
-    # classification metadata, not CI authority. `ready_for_review` and
-    # `converted_to_draft` are kept because they change the draft-pr-check guard
-    # behavior and must trigger CI.
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
-  merge_group: {}
   push:
-    branches: [ main, master ]
+    branches: [main, master]
+  pull_request:
+    branches: [main]
+    types: [labeled]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
     inputs:
       base_sha:
@@ -27,14 +22,8 @@ on:
         required: true
         type: string
 
-# Cancel in-progress runs for PR events on new pushes; let push/merge_group runs complete.
-# The preflight SHA-staleness check provides additional skip logic for superseded SHAs.
-# #16168: push runs group per commit SHA. Under the previous shared refs/heads/main
-# group with cancel-in-progress: false, each newly queued main-push run cancelled the
-# previously *pending* run in the group (76% of main-push runs were cancelled before
-# scheduling a job). Per-SHA groups give every landed commit its own baseline run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event_name == 'push' && github.sha || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.sha }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
 
 permissions:
@@ -42,273 +31,358 @@ permissions:
   pull-requests: read
 
 env:
+  # Shared read-only admission source; each reader pins its literal bytes before execution.
+  PAID_PR_ENTRY: |
+    set -euo pipefail
+    export GH_HOST=github.com
+    policy_ref=$(gh api repos/EffortlessMetrics/perl-lsp-swarm/branches/main --jq 'select(.protected == true and .name == "main") | .commit.sha')
+    [[ "$policy_ref" =~ ^[0-9a-f]{40}$ && "$policy_ref" == "$ADMISSION_BASE" ]]
+    if [[ "$policy_ref" == 92928657bd97896f741f4cd92971a79dfa70c7f8 ]]; then
+      python3 -IB - <<'LEGACY_REQUEST'
+    # This is the cold route's request selector, embedded in the reviewed workflow.
+    # It selects real work. It never publishes an installed verifier subject.
+    import hashlib
+    import json
+    import os
+    from pathlib import Path
+    import re
+    import subprocess
+
+    env = os.environ
+    repo = "EffortlessMetrics/perl-lsp-swarm"
+    branch = "ci/19326-native-qualification-source"
+    frozen = "92928657bd97896f741f4cd92971a79dfa70c7f8"
+    root = "b04fd1617d27adf2e019a747b8aaaa480e1e3723"
+    scripts = "0035a2813041ccc88f95bfb9a23965327a0ac34d"
+    ci = "a965faef947c0c0cac5d173e27c252f990737889"
+    routes = ("ci.yml", "em-ci-routed-rust.yml", "ripr.yml")
+
+    def require(condition, message):
+        if not condition:
+            raise SystemExit(message)
+
+    def get(path):
+        data = subprocess.check_output(["gh", "api", "--hostname", "github.com", f"repos/{repo}/{path}"])
+        return json.loads(data)
+
+    def tree(oid):
+        row = get("git/trees/" + oid)
+        require(row["sha"] == oid and row["truncated"] is False and isinstance(row["tree"], list),
+                "Protected Git tree incomplete")
+        entries = {entry["path"]: entry for entry in row["tree"]}
+        require(len(entries) == len(row["tree"]), "Ambiguous protected tree")
+        return entries
+
+    def child(oid, name, expected):
+        entry = tree(oid)[name]
+        require((entry["mode"], entry["type"], entry["sha"]) == ("040000", "tree", expected),
+                "Protected tree ancestry differs")
+
+    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
+    pr = event["pull_request"]
+    h, p = env["PR_HEAD"], env["GITHUB_SHA"]
+    actor, label = env["GITHUB_ACTOR"], event["label"]
+    ref = "refs/pull/19705/merge"
+    require(env["GITHUB_EVENT_NAME"] == "pull_request" and event["action"] == "labeled"
+            and event["number"] == 19705 and event["repository"]["id"] == 1244101844
+            and event["repository"]["full_name"] == repo and env["GITHUB_REPOSITORY"] == repo
+            and env["GITHUB_REPOSITORY_ID"] == "1244101844" and env["GITHUB_BASE_REF"] == "main"
+            and env["GITHUB_HEAD_REF"] == branch and env["GITHUB_REF"] == ref
+            and env["GITHUB_WORKFLOW_SHA"] == p and env["GITHUB_RUN_ATTEMPT"] == "1"
+            and env["GITHUB_WORKFLOW_REF"] in {f"{repo}/.github/workflows/{name}@{ref}" for name in routes}
+            and env["ADMISSION_BASE"] == frozen and all(re.fullmatch("[0-9a-f]{40}", s) for s in (h, p))
+            and len({h, p, frozen, "0"*40}) == 4 and re.fullmatch("[1-9][0-9]*", env["GITHUB_RUN_ID"])
+            and actor == event["sender"]["login"] == env["GITHUB_TRIGGERING_ACTOR"]
+            and re.fullmatch("[A-Za-z0-9-]+", actor)
+            and re.fullmatch("boot-" + p + "-[0-9a-f]{4}", label["name"]) and type(label["id"]) is int
+            and label["id"] > 0, "Not the exact first-install request")
+
+    def check_pr(row):
+        require(row["number"] == 19705 and row["state"] == "open" and row["draft"] is False
+                and row["base"]["ref"] == "main" and row["base"]["sha"] == frozen
+                and row["head"]["ref"] == branch and row["head"]["sha"] == h and row["merge_commit_sha"] == p
+                and all(row[key]["repo"]["id"] == 1244101844 and row[key]["repo"]["full_name"] == repo
+                        for key in ("head", "base"))
+                and [(item["id"], item["name"]) for item in row["labels"] if item["name"].startswith("boot-"+p+"-")]
+                    == [(label["id"], label["name"])], "PR or maintainer request changed")
+
+    def live():
+        check_pr(get("pulls/19705"))
+        main = get("branches/main")
+        require(main["protected"] is True and main["name"] == "main" and main["commit"]["sha"] == frozen,
+                "Protected main moved")
+        for path, expected_ref, expected_sha in [("heads/"+branch, "refs/heads/"+branch, h),
+                                                   ("pull/19705/merge", ref, p)]:
+            row = get("git/ref/"+path)
+            require(row["ref"] == expected_ref and row["object"]["type"] == "commit"
+                    and row["object"]["sha"] == expected_sha, "Live PR ref moved")
+        commit = get("git/commits/"+p)
+        require(commit["sha"] == p and [x["sha"] for x in commit["parents"]] == [frozen, h],
+                "Incorrect preview parents")
+        role = get("collaborators/"+actor+"/permission")
+        require(role["user"]["login"] == actor and (role["permission"]=="admin" or role.get("role_name")=="maintain"),
+                "Current actor cannot opt in")
+        history = []
+        for page in range(1, 1001):
+            rows = get(f"issues/19705/events?per_page=100&page={page}")
+            require(isinstance(rows, list), "Opt-in history unavailable")
+            history += [row for row in rows if row.get("event") in ("labeled","unlabeled")
+                        and row.get("label",{}).get("name") == label["name"]]
+            if len(rows) < 100:
+                break
+        else:
+            raise SystemExit("Incomplete opt-in history")
+        require(len(history) == 1 and history[0]["event"] == "labeled" and history[0]["actor"]["login"] == actor
+                and type(history[0]["id"]) is int and history[0]["id"] > 0, "Opt-in absent, withdrawn or reused")
+        return history[0]["id"], commit["tree"]["sha"]
+
+    check_pr(pr)
+    first = live()
+    base_commit = get("git/commits/"+frozen)
+    require(base_commit["sha"] == frozen and base_commit["tree"]["sha"] == root, "Unrecognized frozen base")
+    child(root, "scripts", scripts)
+    child(scripts, "ci", ci)
+    require("verify_bootstrap_pr.py" not in tree(ci), "Protected verifier is present")
+    # Bind the reviewed worker definitions as bytes, independent of Actions' job names.
+    # The one digest literal is normalized to avoid hashing itself. The label separately
+    # binds this authorized execution to the complete provider-issued P.
+    import base64
+    workflow_digest = env["FIRST_INSTALL_WORKFLOWS"]
+    inputs = {
+        "crates": ("040000", "00a7899176643e6c5755c90c98aedd1f917b8115"),
+        ".cargo": ("040000", "6f3cf9ef2ede6ce1753258d12d8f4d8b2e1ff43b"),
+        ".github/actions": ("040000", "bc0876b6ca1735ef4d2a830132f77243dbc61bfa"),
+        "scripts/lib": ("040000", "7be83f73f6f372d69511129ca84f168a05f30207"),
+        "scripts/ci/classify-ripr-lane-termination": ("100755", "06f5b5942f4efd49a6ee89e5f2f9e168010ea058"),
+        "scripts/ci/observe-xtask-build.sh": ("100644", "0daa1a874ff0217dbadcdb1f05be869b342d9c34"),
+        "scripts/ci/preserve-lane-log-tail.sh": ("100755", "45c9e9bb705299877b824d57a653e8fd5d4148f8"),
+        "scripts/ci/require-complete-ripr-check.sh": ("100644", "b44513e54b11cfa1e47392dad28b777ba52abc31"),
+        "scripts/ci/require-ripr-subject.sh": ("100644", "142bd7ead36702e01fafc8dfa358ef2124c484a1"),
+        "scripts/ci/summarize_pr_fast_gates.py": ("100755", "f983162191a7bb7ae398652a509f1742a75d2442"),
+        "scripts/ci/semver_pr_check.sh": ("100755", "c925776c533089b9f5dfc1111653dbced1374b1e"),
+        "scripts/ci/evaluate_ci_gate.py": ("100644", "31fe799cdd7b40a74d08525bbb59b8cdfe1ee4b2"),
+        "scripts/ci/receipts-to-junit.py": ("100755", "fc69376bb8b9cd619323479b1bbee9e2e0976ccf"),
+        ".ci/gate-policy.yaml": ("100644", "74750e88cd1d00ad86b62d243deef5b5c40ab853"),
+        ".ci/pr-smoke-footprint-baseline.json": ("100644", "875536f09c5eb0ee423ba1add7e2ccd1a7bd4fab"),
+        "Cargo.toml": ("100644", "ddb23738fecc1a55a79fa5c695e9c0727e1b28d1"),
+        "Cargo.lock": ("100644", "356783112d007213497032021e13736e729163ee"),
+        "justfile": ("100644", "2e8d562ceeb5e48f3a87c23ca18581ea9315d6f5"),
+        ".cargo/config.toml": ("100644", "60b6c2ae9063f03849b5822a5c4c4a660c794c7d"),
+        "rust-toolchain.toml": ("100644", "4549a6d80f7c2e58594337b7405cdc248d33e061"),
+        "rustfmt.toml": ("100644", "a3659dd40c94f6c9eceea59d5602b5b8557399c1"),
+        "scripts/ci/pr_smoke_disk_guard.py": ("100644", "6b637fe02ca971779f170c2cff68e5eb6da373a0"),
+        "scripts/ci/run_gate_shard.py": ("100644", "aa70576ddd3637540f97074a5d893e3bd8b05bd7"),
+        "scripts/ci/required-merge-surface.sh": ("100644", "e01b521dd4630128cda6795173ad7b4c61084efb"),
+        "xtask/src/tasks/gates.rs": ("100644", "adcc884d9eef94410775251a8c56d56ca65d801e"),
+        "xtask/src/tasks/ci_scope.rs": ("100644", "87bee76ef9ee74f880dc0b4693da088a859782a6"),
+        "xtask/src/tasks/ci_subject.rs": ("100644", "b7119f2c6c1d5d71a6337a429a123362199a6773"),
+        "xtask/src/tasks/inline_completion_quality.rs": ("100644", "46757cc171ca39e0afea1eee8fe30ac85ed013d8"),
+        "xtask/src/tasks/rust_small_proof.rs": ("100644", "c431f402df289de09e84ef13e1fb7522f676bd2a"),
+        "xtask/src/tasks/ripr_evidence.rs": ("100644", "d3ac830e3de116b148589bf58fc5f50471a1bfeb"),
+        "xtask/tests/ci_subject.rs": ("100644", "849be1db696068e1af5b45ca239518917f0311fe"),
+        "scripts/ci/rustfmt_check.py": ("100755", "0f21d19b5f05763d71940cb5bef2bd79bd66083f"),
+        "scripts/ci/verify_rustfmt_receipt.py": ("100644", "cf8413293c47509d95760913eeba176e03489cd5"),
+    }
+    def entries(oid):
+        doc = get("git/trees/" + oid + "?recursive=1")
+        require(doc["sha"] == oid and doc["truncated"] is False and isinstance(doc["tree"], list),
+                "Incomplete worker input tree")
+        result = {entry["path"]:entry for entry in doc["tree"]}
+        require(len(result) == len(doc["tree"]), "Ambiguous worker input tree")
+        return result
+
+    def file_oid(rows, name):
+        row = rows[name]
+        require(row["type"] == "blob" and row["mode"] in ("100644","100755"), "Invalid worker input mode")
+        return row["mode"], row["sha"]
+
+    # H executes PR Fast, P executes Compile and the two routed hosted workers.
+    head_commit = get("git/commits/"+h)
+    require(head_commit["sha"] == h, "Incorrect PR head commit")
+    require(head_commit["tree"]["sha"] == first[1], "The requested head and current preview trees differ")
+    for oid in [first[1]]:
+        files = entries(oid)
+        for name, expected in inputs.items():
+            require((files[name]["mode"], files[name]["sha"]) == tuple(expected) and
+                    files[name]["type"] == ("tree" if expected[0] == "040000" else "blob"), "Changed frozen worker input: " + name)
+        digest = hashlib.sha256()
+        for name in routes:
+            path = ".github/workflows/" + name
+            mode, blob = file_oid(files, path)
+            require(mode == "100644", "Unexpected producer mode")
+            row = get("git/blobs/" + blob)
+            require(row["sha"] == blob and row["encoding"] == "base64", "Wrong producer blob")
+            content = base64.b64decode("".join(row["content"].splitlines()), validate=True)
+            require(len(content) == row["size"] and hashlib.sha1(
+                b"blob "+str(len(content)).encode()+b"\0"+content).hexdigest() == blob, "Corrupt producer bytes")
+            masked, count = re.subn(rb"(?m)^( +export FIRST_INSTALL_WORKFLOWS=')[a-f0-9]{64}('$)", rb'\g<1><seal>\2', content)
+            require(count == (5 if name == "ci.yml" else 3), "Ambiguous producer source seal")
+            digest.update(path.encode() + b"\0" + masked + b"\0")
+        require(digest.hexdigest() == workflow_digest, "First-install worker commands or budgets changed")
+
+    require(live() == first, "Live opt-in, protected base, or preview changed")
+    with open(env["GITHUB_OUTPUT"], "a") as out:
+        print(f"legacy_execution={frozen}:{h}:{p}:{env['GITHUB_RUN_ID']}:1", file=out)
+    LEGACY_REQUEST
+    else
+      python3 -IB - "$policy_ref" <<'INSTALLED_TREE'
+    import json, subprocess, sys
+    def get(path):
+        return json.loads(subprocess.check_output(["gh","api","--hostname","github.com","repos/EffortlessMetrics/perl-lsp-swarm/"+path]))
+    def require(ok):
+        if not ok:
+            raise SystemExit("Installed policy has no complete regular-blob provenance at protected main")
+    base = sys.argv[1]
+    commit = get("git/commits/"+base)
+    require(commit["sha"] == base)
+    oid = commit["tree"]["sha"]
+    for name, mode, kind in (("scripts","040000","tree"), ("ci","040000","tree"),
+                             ("verify_bootstrap_pr.py","100644","blob")):
+        tree = get("git/trees/"+oid)
+        require(tree["sha"] == oid and tree["truncated"] is False and isinstance(tree["tree"], list))
+        rows = [row for row in tree["tree"] if row["path"] == name]
+        require(len(rows) == 1 and (rows[0]["mode"],rows[0]["type"]) == (mode,kind))
+        oid = rows[0]["sha"]
+    require(oid == "7f729f73df1b4c4474f205e86684a27f5229df81")
+    INSTALLED_TREE
+      policy_dir=$(mktemp -d)
+      trap 'rm -rf -- "$policy_dir"' EXIT
+      policy="$policy_dir/verifier.py"
+      gh api -H 'Accept: application/vnd.github.raw+json' "repos/EffortlessMetrics/perl-lsp-swarm/contents/scripts/ci/verify_bootstrap_pr.py?ref=$policy_ref" > "$policy"
+      printf '%s  %s\n' '2770a4af486157a4865671735c40300682bef1b7dfe29bf3b00823052778eda1' "$policy" | sha256sum -c -
+      GITHUB_OUTPUT="$policy_dir/receipt" python3 -IB "$policy"
+      expected="subject=$ADMISSION_BASE:$PR_HEAD:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
+      cmp -s "$policy_dir/receipt" <(printf '%s\n' "$expected") || { echo "::error::Missing exact installed verifier subject" >&2; exit 1; }
+      printf '%s\n' "$expected" >> "$GITHUB_OUTPUT"
+    fi
+  ADMISSION_BASE: ${{ github.event.pull_request.base.sha }}
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CI_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || inputs.base_sha }}
 
 jobs:
   draft-pr-check:
-    name: Draft PR guard
+    name: Verify CI subject
+    if: >-
+      github.event_name != 'pull_request' || (github.event.action == 'labeled' && github.run_attempt == 1 &&
+      github.repository_id == '1244101844' && github.event.pull_request.base.repo.id == 1244101844 &&
+      github.event.pull_request.head.repo.id == 1244101844 && github.event.pull_request.draft == false &&
+      github.event.pull_request.base.ref == 'main' && github.sha == github.event.pull_request.merge_commit_sha &&
+      (github.event.pull_request.base.sha != '92928657bd97896f741f4cd92971a79dfa70c7f8' ||
+        (github.event.number == 19705 && github.head_ref == 'ci/19326-native-qualification-source')) &&
+      startsWith(github.event.label.name, format('boot-{0}-', github.sha)))
     runs-on: ubuntu-24.04
-    timeout-minutes: 1
+    timeout-minutes: 4
     outputs:
+      legacy_execution: ${{ steps.bootstrap.outputs.legacy_execution }}
       run_ci: ${{ steps.guard.outputs.run_ci }}
-      # #2266: true when the PR diff touches a published facade crate surface
-      # or the committed public-API baseline set. Consumed by the
-      # public-api-pr / semver-pr compatibility rails below.
-      api_scope: ${{ steps.guard.outputs.api_scope }}
+      subject: ${{ steps.guard.outputs.subject }}
+      api_scope: ${{ steps.bootstrap.outputs.legacy_execution && 'true' || steps.facade.outputs.selected }}
     steps:
-      - name: Checkout for docs-only detection
-        if: github.event_name == 'pull_request' && github.event.pull_request.draft != true
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 1
-
-      - name: Decide whether full CI should run
-        id: guard
+      - name: Verify fresh maintainer opt-in for this preview
+        id: bootstrap
+        if: github.event_name == 'pull_request'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "run_ci=true" >> "$GITHUB_OUTPUT"
-            # api_scope stays a PR-diff selector. Main-push ratcheting is a
-            # job-level event gate on public-api-pr, not an overloaded scope
-            # bit; merge_group/dispatch stay out of that rail (#16815).
-            echo "api_scope=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Non-PR event detected — running full CI"
-          elif [ "${{ github.event.pull_request.draft }}" = "true" ]; then
-            echo "run_ci=false" >> "$GITHUB_OUTPUT"
-            # Drafts are excluded by run_ci; ready_for_review recomputes scope.
-            echo "api_scope=false" >> "$GITHUB_OUTPUT"
-            {
-              echo "### Draft PR CI posture"
-              echo
-              echo "- \`Rust formatting\` and \`Conflict marker check\` still run against this exact draft head."
-              echo "- Other CI jobs are intentionally deferred while the PR remains draft."
-              echo "- A skipped job is not verification. Mark the PR ready for review to run the full merge-required suite."
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "::notice::Draft PR detected — running rustfmt and conflict-marker feedback; deferring full CI until ready for review"
-          else
-            base_sha="${{ github.event.pull_request.base.sha }}"
-            pr_number="${{ github.event.pull_request.number }}"
-            pr_head_ref="refs/remotes/pr/${pr_number}/head"
+          set -euo pipefail
+          printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
+          unset BASH_ENV
+          exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
 
-            if ! git fetch --no-tags --depth=1 origin "${base_sha}" "pull/${pr_number}/head:${pr_head_ref}"; then
-              echo "run_ci=true" >> "$GITHUB_OUTPUT"
-              # Fail open like run_ci: an unknowable diff is treated as
-              # API-affecting so the compatibility rails never report a green
-              # scoped-noop over a surface they could not inspect.
-              echo "api_scope=true" >> "$GITHUB_OUTPUT"
-              echo "::warning::Could not fetch PR diff refs; running full CI fail-safe"
-              exit 0
-            fi
+      - name: Validate CI event
+        id: guard
+        shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          LEGACY_EXECUTION: ${{ steps.bootstrap.outputs.legacy_execution }}
+          BOOTSTRAP_SUBJECT: ${{ steps.bootstrap.outputs.subject }}
+          REQUESTED_HEAD: ${{ inputs.head_sha }}
+          REQUESTED_BASE: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && ! "$GITHUB_SHA" =~ ^0+$ ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          case "$GITHUB_EVENT_NAME" in
+            merge_group)
+              [[ "$GITHUB_REPOSITORY" == EffortlessMetrics/perl-lsp-swarm && "$GITHUB_REPOSITORY_ID" == 1244101844 ]]
+              [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/ci.yml@$GITHUB_REF" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+              jq -e --arg sha "$GITHUB_SHA" --arg base "$CI_BASE" --arg ref "$GITHUB_REF" '
+                .action == "checks_requested" and (.merge_group |
+                  .head_sha == $sha and .head_ref == $ref and .base_sha == $base and
+                  (.base_sha | test("^[0-9a-f]{40}$")) and .base_sha != ("0" * 40) and
+                  .base_sha != $sha and (.base_ref == "refs/heads/main" or .base_ref == "refs/heads/master") and
+                  ((.base_ref | ltrimstr("refs/heads/")) as $base |
+                   ($ref | startswith("refs/heads/gh-readonly-queue/" + $base + "/"))))
+              ' "$GITHUB_EVENT_PATH" >/dev/null
+              ;;
+            pull_request)
+              expected="$CI_BASE:$PR_HEAD:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
+              if [[ "$CI_BASE" == 92928657bd97896f741f4cd92971a79dfa70c7f8 ]]; then
+                [[ -z "$BOOTSTRAP_SUBJECT" && "${LEGACY_EXECUTION:-}" == "$expected" ]]
+              else
+                [[ -z "${LEGACY_EXECUTION:-}" && "$BOOTSTRAP_SUBJECT" == "$expected" ]]
+              fi
+              ;;
+            push)
+              [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/master ]]
+              [[ "$CI_BASE" =~ ^[0-9a-f]{40}$ && ! "$CI_BASE" =~ ^0+$ && "$CI_BASE" != "$GITHUB_SHA" ]]
+              jq -e --arg base "$CI_BASE" --arg head "$GITHUB_SHA" --arg ref "$GITHUB_REF" '
+                .ref == $ref and .before == $base and .after == $head and .deleted == false
+              ' "$GITHUB_EVENT_PATH" >/dev/null
+              ;;
+            workflow_dispatch)
+              [[ "$REQUESTED_HEAD" == "$GITHUB_SHA" && "$REQUESTED_BASE" == "$CI_BASE" && "$REQUESTED_BASE" =~ ^[0-9a-f]{40}$ && ! "$REQUESTED_BASE" =~ ^0+$ ]]
+              ;;
+            *) exit 1 ;;
+          esac
+          echo "subject=$CI_BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo 'run_ci=true' >> "$GITHUB_OUTPUT"
 
-            mapfile -t changed_files < <(git diff --name-only "${base_sha}" "${pr_head_ref}")
-            if [ "${#changed_files[@]}" -eq 0 ]; then
-              echo "run_ci=true" >> "$GITHUB_OUTPUT"
-              # Empty diffs contain no API surface; scoped-noop is honest here.
-              echo "api_scope=false" >> "$GITHUB_OUTPUT"
-              echo "::notice::No changed files detected — running full CI fail-safe"
-              exit 0
-            fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: github.event_name == 'merge_group'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
-            # #2266: auto-select the public-API/semver compatibility rails from
-            # the pull request's own changed-file set, read through the REST
-            # files endpoint. A two-dot git diff against the base tip silently
-            # inherits facade commits other lanes already merged while this
-            # branch sat open (observed on #12850), and a merge-base three-dot
-            # diff needs history a depth=1 fetch deliberately lacks — so the
-            # exact PR file list is both truthful and cheap here. Scope stays
-            # job-level (ci.yml excludes `labeled`; workflow-level paths
-            # filters leave required contexts unreported), manual label
-            # widening remains on ci-nightly.yml pull_request(labeled).
-            api_scope="$(PR_NUMBER="${pr_number}" REPOSITORY="${GITHUB_REPOSITORY}" GH_TOKEN="${GITHUB_TOKEN}" \
-            python3 - "${changed_files[@]}" <<'PY'
-          import json
-          import os
-          import re
-          import sys
-          import urllib.request
+      - name: Select facade checks on cumulative protected branch changes
+        id: facade
+        if: github.event_name == 'merge_group'
+        env:
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+          PROTECTED_REF: ${{ github.event.merge_group.base_ref }}
+        run: python3 -I scripts/ci/facade_group_scope.py
 
-          repo = os.environ["REPOSITORY"]
-          pr_number = os.environ["PR_NUMBER"]
-          gh_token = os.environ.get("GH_TOKEN", "")
-
-          # #2266 scope authority: the committed baselines themselves. Any crate whose
-          # public items flow into a facade baseline via re-export (perl-lsp-rs-core,
-          # perl-parser-core, perl-workspace, perl-ast, ...) derives its crates/<dir>/
-          # prefix from the perl_X:: tokens in .ci/public-api-baselines/*.txt, so the
-          # selector tracks the real re-export closure without maintaining a second
-          # hand-written list beside the baselines. The crates the rails check
-          # directly come from the same single list the recipes read
-          # (.ci/public-api-baselines/ratchet-crates.txt, #14607), so this
-          # selector cannot disagree with `just public-api-check`.
-          STATIC_PREFIXES = (
-              ".ci/public-api-baselines/",
-          )
-          RATCHET_LIST = os.path.join(".ci", "public-api-baselines", "ratchet-crates.txt")
-          TOKEN_RE = re.compile("(?<![A-Za-z0-9_])perl_[a-z0-9_]+(?=::)")
-
-
-          def ratchet_crates():
-              try:
-                  lines = open(RATCHET_LIST, encoding="utf-8").read().splitlines()
-              except OSError as error:
-                  print("::error::cannot read " + RATCHET_LIST + ": " + str(error), file=sys.stderr)
-                  raise SystemExit(1)
-              crates = (line.split("#", 1)[0].strip() for line in lines)
-              crates = tuple(crate for crate in crates if crate)
-              if not crates:
-                  # An empty list would silently shrink the api scope to the
-                  # baseline directory alone; publish-manifest-check rejects
-                  # that state, so fail here too rather than under-select.
-                  print("::error::" + RATCHET_LIST + " lists no crates", file=sys.stderr)
-                  raise SystemExit(1)
-              if len(crates) != len(set(crates)):
-                  print("::error::" + RATCHET_LIST + " lists duplicate crates", file=sys.stderr)
-                  raise SystemExit(1)
-              return crates
-
-
-          def derive_prefixes():
-              found = set(STATIC_PREFIXES)
-              for crate in ratchet_crates():
-                  found.add("crates/" + crate + "/")
-              baseline_dir = os.path.join(".ci", "public-api-baselines")
-              try:
-                  names = os.listdir(baseline_dir)
-              except OSError:
-                  return tuple(sorted(found))
-              for name in names:
-                  if not name.endswith(".txt") or name == "ratchet-crates.txt":
-                      continue
-                  path = os.path.join(baseline_dir, name)
-                  try:
-                      content = open(path, encoding="utf-8").read()
-                  except OSError:
-                      continue
-                  for token in TOKEN_RE.findall(content):
-                      crate_dir = "crates/" + token.replace("_", "-") + "/"
-                      found.add(crate_dir)
-              return tuple(sorted(found))
-
-          def emit(value):
-              print(value)
-              raise SystemExit(0)
-
-
-          def matches(path):
-              return any(
-                  path.startswith(prefix) or prefix.rstrip("/") == path for prefix in prefixes
-              )
-
-
-          prefixes = derive_prefixes()
-          page = 1
-          try:
-              while True:
-                  url = (
-                      f"https://api.github.com/repos/{repo}/pulls/{pr_number}/files"
-                      f"?per_page=100&page={page}"
-                  )
-                  headers = {"Accept": "application/vnd.github+json"}
-                  if gh_token:
-                      headers["Authorization"] = "Bearer " + gh_token
-                  request = urllib.request.Request(url, headers=headers)
-                  with urllib.request.urlopen(request, timeout=30) as response:
-                      batch = json.load(response)
-                  if not isinstance(batch, list):
-                      raise ValueError("unexpected files payload")
-                  for entry in batch:
-                      if matches(entry.get("filename") or ""):
-                          emit("true")
-                  if len(batch) < 100:
-                      break
-                  page += 1
-          except Exception as exc:
-              # Unauthenticated or rate-limited API probe on shared runner egress.
-              # Fall back to the local two-dot diff scan; that over-approximates
-              # scope right after base-tip movement but never under-reports an
-              # affected PR.
-              print(
-                  f"::warning::Could not list PR files ({exc}); using changed-file fallback",
-                  file=sys.stderr,
-              )
-              emit("true" if any(matches(arg) for arg in sys.argv[1:]) else "false")
-
-          emit("false")
-          PY
-            )"
-            echo "api_scope=${api_scope}" >> "$GITHUB_OUTPUT"
-            if [ "${api_scope}" = "true" ]; then
-              echo "::notice::API-surface change detected — public-api-pr / semver-pr rails will run"
-            else
-              echo "::notice::No API-surface change — API rails report green scoped-noop (#2266)"
-            fi
-
-            docs_only=true
-            for path in "${changed_files[@]}"; do
-              case "$path" in
-                docs/*|*.md|vscode-extension/media/*|vscode-extension/snippets/*|tree-sitter-perl/examples/*)
-                  ;;
-                *)
-                  docs_only=false
-                  break
-                  ;;
-              esac
-            done
-
-            if [ "$docs_only" = "true" ]; then
-              # The policy shard includes the generated non-Rust inventory
-              # freshness gate. Keep the existing required CI contexts active
-              # for docs/assets-only changes so tracked-file additions and
-              # removals cannot bypass that check.
-              echo "run_ci=true" >> "$GITHUB_OUTPUT"
-              echo "::notice::Docs/assets-only PR detected — running the policy shard for generated-inventory freshness"
-            else
-              echo "run_ci=true" >> "$GITHUB_OUTPUT"
-              echo "::notice::Non-draft PR with code/config changes — running merge-gate (pr-smoke, conflict-markers, shards, UX tests); supersede protection via preflight-latest-check (#1484)"
-            fi
-          fi
-
-  # ── Preflight: skip superseded SHAs to save cost ─────────────────────
   preflight-latest-check:
-    name: Preflight — is this SHA latest?
+    name: Bind CI to the current run
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     needs: draft-pr-check
-    if: needs.draft-pr-check.outputs.run_ci == 'true'
     outputs:
       is_latest: ${{ steps.check.outputs.is_latest }}
+      subject: ${{ steps.check.outputs.subject }}
     steps:
-      - name: Check if this SHA is latest on the ref
-        id: check
+      - id: check
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
-          REPOSITORY: ${{ github.repository }}
-          BRANCH: ${{ github.head_ref || github.ref_name }}
-          CURRENT: ${{ github.event.pull_request.head.sha || github.sha }}
+          GH_TOKEN: ${{ github.event_name == 'pull_request' && github.token || '' }}
+          GUARD_SUBJECT: ${{ needs.draft-pr-check.outputs.subject }}
+          API_SCOPE: ${{ needs.draft-pr-check.outputs.api_scope }}
+          RUN_CI: ${{ needs.draft-pr-check.outputs.run_ci }}
         run: |
-          # The freshness optimization (skip CI for superseded SHAs) is only
-          # safe for push events on same-repo refs. For pull_request and
-          # merge_group events, github.head_ref is attacker-controlled: a fork
-          # author can name their branch "main" so the ls-remote resolves the
-          # upstream branch, making every fork PR look "superseded" and
-          # silently skipping all gated jobs (#5981).
-          if [ "$EVENT_NAME" != "push" ]; then
-            echo "is_latest=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::PR/merge_group event — freshness optimization bypassed for safety ($CURRENT)"
-            exit 0
+          set -euo pipefail
+          [[ "$RUN_CI" == true && "$GUARD_SUBJECT" == "$CI_BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base=$(gh api --hostname github.com repos/EffortlessMetrics/perl-lsp-swarm/branches/main --jq 'select(.protected == true and .name == "main") | .commit.sha')
+            [[ "$base" =~ ^[0-9a-f]{40}$ && "$base" == "$CI_BASE" ]]
+          elif [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            [[ "$API_SCOPE" == true || "$API_SCOPE" == false ]]
           fi
-
-          LATEST=$(git ls-remote "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPOSITORY}.git" "refs/heads/${BRANCH}" 2>/dev/null | awk '{print $1}')
-          if [ -z "$LATEST" ] || [ "$LATEST" = "$CURRENT" ]; then
-            echo "is_latest=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::This SHA ($CURRENT) is latest on $BRANCH — running full CI"
-          else
-            echo "is_latest=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Superseded by $LATEST — skipping remaining jobs to save cost"
-          fi
+          echo "subject=$GUARD_SUBJECT" >> "$GITHUB_OUTPUT"
+          echo 'is_latest=true' >> "$GITHUB_OUTPUT"
 
   # Resolve platform widening once on Linux so the Windows job is allocated
   # only when ci-scope identifies a known portability seam.
@@ -316,8 +390,12 @@ jobs:
     name: CI scope platform overrides
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [draft-pr-check, preflight-latest-check]
-    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
+    if: >-
+      !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+      (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
+      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+      (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
     outputs:
       windows_runner: ${{ steps.scope.outputs.windows_runner }}
       windows_test_crates: ${{ steps.scope.outputs.windows_test_crates }}
@@ -377,7 +455,8 @@ jobs:
     # same signature on #16624's job 108862152161 at 20m15s.
     timeout-minutes: 45
     needs: [platform-overrides]
-    if: needs.platform-overrides.outputs.windows_runner == 'true'
+    if: >-
+      (needs.platform-overrides.outputs.windows_runner == 'true')
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -457,11 +536,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     continue-on-error: true
-    needs: [draft-pr-check, preflight-latest-check]
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
     if: >-
-      (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+      ((github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
       needs.draft-pr-check.outputs.run_ci == 'true' &&
-      needs.preflight-latest-check.outputs.is_latest == 'true'
+      needs.preflight-latest-check.outputs.is_latest == 'true')
     env:
       CONTRACT_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
     steps:
@@ -535,78 +615,104 @@ jobs:
           retention-days: 7
 
   conflict-markers:
-    name: Conflict marker check
+    name: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) && 'Conflict marker check' || 'Manual conflict marker check' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     needs: [draft-pr-check, preflight-latest-check]
-    # `preflight-latest-check` is intentionally skipped for drafts, and GitHub
-    # reports a skipped need's outputs as empty strings. `always()` carries the
-    # evaluation past that skipped need while the disjunction routes each event
-    # class:
-    # - draft PR: run_ci is 'false' and the skipped preflight's is_latest is '',
-    #   so the needs branch is false and only the draft branch fires.
-    # - non-draft PR: run_ci='true' and is_latest='true'; the needs branch fires.
-    # - merge_group and push: the draft branch is false (`pull_request.draft` is
-    #   unset), so the needs branch is the only route; it fires because
-    #   is_latest='true' unless a superseded push SHA is skipped.
-    # Dropping either branch silently removes draft or push/merge_group runs;
-    # xtask/tests/draft_pr_feedback_contract.rs asserts both branches.
     if: >-
-      always() &&
-      (
-        (github.event_name == 'pull_request' && github.event.pull_request.draft == true) ||
-        (
-          needs.draft-pr-check.outputs.run_ci == 'true' &&
-          needs.preflight-latest-check.outputs.is_latest == 'true'
-        )
-      )
+      (github.event_name != 'pull_request' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
+      (always())
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      subject: ${{ steps.scan.outputs.subject }}
+    env:
+      GIT_NO_REPLACE_OBJECTS: "1"
+      GIT_NO_LAZY_FETCH: "1"
     steps:
+      - name: Require the exact CI subject and both prerequisites
+        shell: bash
+        env:
+          GUARD_RESULT: ${{ needs.draft-pr-check.result }}
+          PREFLIGHT_RESULT: ${{ needs.preflight-latest-check.result }}
+          RUN_CI: ${{ needs.draft-pr-check.outputs.run_ci }}
+          IS_LATEST: ${{ needs.preflight-latest-check.outputs.is_latest }}
+          GUARD_SUBJECT: ${{ needs.draft-pr-check.outputs.subject }}
+          PREFLIGHT_SUBJECT: ${{ needs.preflight-latest-check.outputs.subject }}
+        run: |
+          set -euo pipefail
+          [[ "$GUARD_RESULT" == success && "$PREFLIGHT_RESULT" == success && "$RUN_CI" == true && "$IS_LATEST" == true ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && ! "$GITHUB_SHA" =~ ^0+$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GUARD_SUBJECT" == "$CI_BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" && "$PREFLIGHT_SUBJECT" == "$GUARD_SUBJECT" ]]
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref_name }}
-      - name: Check for conflict markers
-        run: |
-          matches=$(git ls-files -z | xargs -0 grep -lP '^(<{7} |>{7} |={7}$)' 2>/dev/null || true)
-          if [ -n "$matches" ]; then
-            echo "❌ Conflict markers found in committed files:"
-            echo "$matches"
-            echo ""
-            echo "Run: grep -rn -P '^(<{7} |>{7} |={7}\$)' \$(git ls-files)"
-            echo "to locate exact lines, then resolve and re-commit."
-            exit 1
-          fi
-          echo "✅ No conflict markers found"
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
 
-  # ── Public-API compatibility rails (#2266, #16815) ───────────────────
-  # Auto-run the nightly public-api/semver machinery on PRs that actually
-  # touch a published facade surface or `.ci/public-api-baselines/`, closing
-  # the label-only gating gap (issue #2266): humans forget labels and bot
-  # authors cannot set them. Scope selection happens inside the draft-pr-check
-  # guard via job-level conditions so non-API PRs settle as green scoped-noops
-  # instead of an always-pending context (REQUIRED_STYLE_SELF_FILTERED /
-  # always-or-scoped-noop convention in .ci/policies/required-checks.toml);
-  # ci.yml deliberately excludes the `labeled` event, so manual widening keeps
-  # using the ci-nightly.yml pull_request(labeled) label gates.
-  # Cost: ~1 min of detection-only work when no facade path changes; full
-  # cargo-public-api / cargo-semver-checks runtime only where it matters.
-  # #16815: every push to main/master also runs the hard public-api ratchet
-  # against that landed SHA, including commits whose files sit outside
-  # facade/API scope. A paths-only filter cannot see inherited stale
-  # baselines or floating nightly rendering drift. api_scope stays a PR-diff
-  # selector; RUN_API_RATCHET is the one step-level decision. semver-pr stays
-  # PR-only. Schedule/manual coverage stays on ci-nightly.yml. Preflight
-  # superseded-SHA skipping is the cost control on stacked main pushes.
+      - name: Recheck the current preview before product work
+        id: prework
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
+          unset BASH_ENV
+          exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+
+      - name: Check for conflict markers
+        id: scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse --verify 'HEAD^{commit}')" == "$GITHUB_SHA" ]]
+          [[ "$(git write-tree)" == "$(git rev-parse --verify "$GITHUB_SHA^{tree}")" ]]
+          git diff-files --quiet --ignore-submodules=none --
+
+          # Enumerate the committed tree only. Match raw blobs, including symlink text.
+          git ls-tree -r --format='%(objecttype) %(objectname)' "$GITHUB_SHA" |
+            awk '$1 != "blob" { exit 1 } { print $2 }' |
+            xargs -r -n 256 bash -c '
+              if result=$(git grep --no-textconv -alP "^(<{7} |>{7} |={7}$)" "$@" -- 2>&1); then
+                printf "::error::Conflict markers in committed blobs\n%s\n" "$result"
+                exit 1
+              else
+                status=$?
+                if [[ $status != 1 || -n "$result" ]]; then
+                  printf "::error::Could not scan committed blobs (git exit %s)\n%s\n" "$status" "$result"
+                  exit 2
+                fi
+              fi' _
+          echo "subject=$CI_BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo 'No conflict markers found in the verified group commit.'
+      - name: Verify fresh maintainer opt-in for this preview
+        id: bootstrap
+        if: success() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
+          unset BASH_ENV
+          exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+
   public-api-pr:
     name: Public API Surface (facade PR)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    needs: [draft-pr-check, preflight-latest-check]
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
     if: >-
-      (github.event_name == 'pull_request' ||
-       (github.event_name == 'push' &&
-        (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))) &&
-      needs.draft-pr-check.outputs.run_ci == 'true' &&
-      needs.preflight-latest-check.outputs.is_latest == 'true'
+      !cancelled() &&
+      ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) ||
+       (github.event_name == 'merge_group' && needs.conflict-markers.result == 'success' &&
+        needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'))
     env:
       RUN_API_RATCHET: ${{ github.event_name == 'push' || needs.draft-pr-check.outputs.api_scope == 'true' }}
     permissions:
@@ -633,13 +739,13 @@ jobs:
         if: env.RUN_API_RATCHET == 'true'
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
 
       - name: Verify tested candidate identity
         if: env.RUN_API_RATCHET == 'true'
         env:
           EVENT_NAME: ${{ github.event_name }}
-          TESTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          TESTED_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           test "$(git rev-parse 'HEAD^{commit}')" = "$TESTED_SHA"
@@ -699,22 +805,90 @@ jobs:
         # Uses cargo public-api --simplified to omit blanket-impl noise; baselines in .ci/public-api-baselines/
         run: just public-api-check
 
+  legacy-public-api:
+    name: Legacy public API qualification
+    if: >-
+      github.event_name == 'pull_request' && github.run_attempt == 1 &&
+      needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt) &&
+      needs.preflight-latest-check.result == 'success' && needs.conflict-markers.result == 'success'
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - name: Verify tested candidate identity
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{commit}')" = "$TESTED_SHA"
+          {
+            echo "### Public API Surface check"
+            echo
+            echo "- event: \`$EVENT_NAME\`"
+            echo "- sha: \`$TESTED_SHA\`"
+            echo "- verdict: running \`just public-api-check\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+
+      # cargo-public-api builds rustdoc JSON and requires a nightly toolchain;
+      # without one the generation fails and (pre-#12861) the recipe silently
+      # diffed the empty surface as phantom API removals. The channel floats
+      # deliberately: the printing semantics live in the pinned cargo-public-api
+      # 0.50.1 (identical output verified across nightly 2026-07-20 and
+      # 2026-08-26), the recipe fails closed on instrument errors, and it now
+      # records rustc +nightly --version as run provenance. A hard pin would
+      # need rustup sysroot symlinks (official names are not linkable), which
+      # is more fragile than the slow drift risk it addresses (#12870 review).
+      - name: Install nightly toolchain (cargo-public-api rustdoc JSON)
+        run: rustup toolchain install nightly --profile minimal
+
+      - name: Install cargo-public-api
+        run: cargo install cargo-public-api --locked --version 0.50.1
+
+      - name: Install just
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8  # v2.87.28
+        with:
+          tool: just
+
+      - name: Prove the surface filter folds (filter unit probes)
+        # The shared both-sides fold owns convergence; prove it before the
+        # comparison that depends on it. Needs only awk, no nightly.
+        run: python3 scripts/ci/test_public_api_filter.py
+
+      - name: Check public API surface (.ci/public-api-baselines/ratchet-crates.txt)
+        # Uses cargo public-api --simplified to omit blanket-impl noise; baselines in .ci/public-api-baselines/
+        run: just public-api-check
+
+
   semver-pr:
     name: Semver Compatibility (facade PR)
     # Advisory per #2266: not in the merge-gate required set. Detected breaks
     # must still fail the job (#17208); continue-on-error hid them as success.
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    needs: [draft-pr-check, preflight-latest-check]
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
     if: >-
-      github.event_name == 'pull_request' &&
+      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+      ((github.event_name == 'merge_group' || github.event_name == 'pull_request') &&
       needs.draft-pr-check.outputs.run_ci == 'true' &&
-      needs.preflight-latest-check.outputs.is_latest == 'true'
+      needs.preflight-latest-check.outputs.is_latest == 'true')
     permissions:
       contents: read
     steps:
       - name: Scoped no-op summary
-        if: needs.draft-pr-check.outputs.api_scope != 'true'
+        if: github.event_name != 'pull_request' && needs.draft-pr-check.outputs.api_scope != 'true'
         shell: bash
         run: |
           {
@@ -726,19 +900,20 @@ jobs:
           echo "::notice::semver scoped-noop: no facade crate or baseline surface changed."
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        if: needs.draft-pr-check.outputs.api_scope == 'true'
+        if: (github.event_name == 'pull_request' || needs.draft-pr-check.outputs.api_scope == 'true')
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Install Rust
-        if: needs.draft-pr-check.outputs.api_scope == 'true'
+        if: (github.event_name == 'pull_request' || needs.draft-pr-check.outputs.api_scope == 'true')
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
         with:
           toolchain: stable
 
       - name: Cache cargo dependencies
-        if: needs.draft-pr-check.outputs.api_scope == 'true'
+        if: (github.event_name == 'pull_request' || needs.draft-pr-check.outputs.api_scope == 'true')
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           key: semver-${{ hashFiles('Cargo.lock') }}
@@ -746,11 +921,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-semver-checks
-        if: needs.draft-pr-check.outputs.api_scope == 'true'
+        if: (github.event_name == 'pull_request' || needs.draft-pr-check.outputs.api_scope == 'true')
         run: cargo install cargo-semver-checks --version 0.51.0 --locked
 
       - name: Fetch release tags from canonical repo
-        if: needs.draft-pr-check.outputs.api_scope == 'true'
+        if: (github.event_name == 'pull_request' || needs.draft-pr-check.outputs.api_scope == 'true')
         # Release tags live on EffortlessMetrics/perl-lsp; swarm origin has none
         # (same wiring as the meta shard).
         run: |
@@ -758,19 +933,19 @@ jobs:
 
       - name: Determine baseline tag
         id: baseline
-        if: needs.draft-pr-check.outputs.api_scope == 'true'
+        if: (github.event_name == 'pull_request' || needs.draft-pr-check.outputs.api_scope == 'true')
         run: |
           BASELINE=$(git tag | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1) || true
           if [ -z "${BASELINE:-}" ]; then
-            echo "::warning::No v*.*.* release tags on this checkout; skipping semver comparison"
-            echo "baseline=none" >> "$GITHUB_OUTPUT"
+            echo "::error::Missing canonical release tag for selected semver comparison"
+            exit 1
           else
             echo "baseline=${BASELINE}" >> "$GITHUB_OUTPUT"
             echo "Using baseline: ${BASELINE}"
           fi
 
       - name: Check API-ratcheted crates against baseline
-        if: needs.draft-pr-check.outputs.api_scope == 'true' && steps.baseline.outputs.baseline != 'none'
+        if: (github.event_name == 'pull_request' || needs.draft-pr-check.outputs.api_scope == 'true') && steps.baseline.outputs.baseline != 'none'
         env:
           SEMVER_BASELINE: ${{ steps.baseline.outputs.baseline }}
         # Crate set and fail-closed guards live in scripts/ci/semver_pr_check.sh
@@ -808,8 +983,12 @@ jobs:
     # green PR. The deterministic base (CI Gate shards + the two required lanes)
     # is the real gate.
     continue-on-error: true
-    needs: [draft-pr-check, preflight-latest-check]
-    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
+    if: >-
+      !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+      (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
+      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+      (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
     # #11943 bound arm: the tier's single CARGO_TARGET_DIR measured 83 GiB on
     # cold-cache branches (runs 32697324730 / 32697144932) against ~83-84 GiB of
     # starting headroom, filling /dev/root to 100% mid-link (ENOSPC -> ld
@@ -1271,7 +1450,7 @@ jobs:
             --suite-name pr-fast
 
       - name: Upload PR-fast test results to Codecov
-        if: always() && hashFiles('target/receipts/receipt.json') != '' && env.CODECOV_TOKEN != ''
+        if: always() && github.event_name != 'pull_request' && hashFiles('target/receipts/receipt.json') != '' && env.CODECOV_TOKEN != ''
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
         with:
@@ -1300,8 +1479,12 @@ jobs:
     timeout-minutes: 75
     # Advisory like pr-smoke: a pr-fast flake must not present as hard red.
     continue-on-error: true
-    needs: [draft-pr-check, preflight-latest-check]
-    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
+    if: >-
+      !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+      (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
+      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+      (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
     # #19045: sibling of pr-smoke that runs the pr_fast tier without the
     # fatal pre-flight floor, so the tier emits verdicts again. pr-smoke
     # keeps its fatal guard for comparison; revert is deleting this job.
@@ -1760,8 +1943,9 @@ jobs:
     permissions:
       contents: read
     if: >-
-      github.event_name == 'merge_group' ||
-      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
+      (github.event_name != 'pull_request') &&
+      (github.event_name == 'merge_group' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')))
     steps:
       - name: Checkout evaluated tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -1813,7 +1997,9 @@ jobs:
     # No functional dependency on pr-smoke output; run in parallel after preflight
     # + conflict guard to reduce end-to-end merge-gate wall time.
     needs: [draft-pr-check, conflict-markers, preflight-latest-check]
-    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    if: >-
+      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+      (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
     strategy:
       fail-fast: false
       matrix:
@@ -2189,7 +2375,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload gate shard test results to Codecov
-        if: always() && env.CODECOV_TOKEN != ''
+        if: always() && github.event_name != 'pull_request' && env.CODECOV_TOKEN != ''
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
         with:
@@ -2334,7 +2520,9 @@ jobs:
     # A required dependent job must always start: a skipped job is treated as
     # successful by GitHub protection. The classifier emits explicit scoped
     # no-ops for draft/superseded routes and fails closed otherwise.
-    if: always()
+    if: >-
+      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+      (always())
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -2460,8 +2648,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # UX suite does not consume pr-smoke artifacts/results; parallelize after preflight.
-    needs: [draft-pr-check, preflight-latest-check]
-    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
+    if: >-
+      !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+      (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
+      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+      (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
     # Run on every PR push — advisory UX regression evidence (not branch-protection
     # required; see .ci/policies/required-checks.toml for this job).
     # Flakiness note: .ci/ux-flakes.json records quarantine/disposition state for
@@ -2626,7 +2818,7 @@ jobs:
             --suite-name ux-regression
 
       - name: Upload UX regression test results to Codecov
-        if: always() && env.CODECOV_TOKEN != ''
+        if: always() && github.event_name != 'pull_request' && env.CODECOV_TOKEN != ''
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
         with:
@@ -2689,7 +2881,7 @@ jobs:
 
   # ── Compile All Targets: catch integration-test + bench bit-rot ───────
   check-all-targets:
-    name: Compile All Targets (bit-rot guard)
+    name: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) && 'Compile All Targets (bit-rot guard)' || 'Manual compile all targets' }}
     runs-on: ubuntu-24.04
     # The default+all-features double workspace check now costs ~14m on this
     # base (#12650/#12712 grew the compiled target surface), leaving the four
@@ -2703,31 +2895,54 @@ jobs:
     # for the grown contract tail.
     # Same shape as #5425: raise the knob when runners/base outgrow it.
     timeout-minutes: 35
-    needs: [draft-pr-check, preflight-latest-check]
-    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
+    if: >-
+      (github.event_name != 'pull_request' || (github.event_name == 'pull_request' && github.run_attempt == 1 && needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.run_ci == 'true')) &&
+      (always())
     steps:
-      # INTENTIONAL: no `ref:` override here — see #9594.
-      #
-      # For a pull_request event the workflow *definition* comes from the base
-      # branch, so pinning the head SHA runs base's step list against the
-      # candidate's tree. When one commit adds a required step and the file it
-      # depends on together (as d5064c4d did for the Emacs docs contract), every
-      # PR branched before it inherits the step without the file, and this
-      # required check fails on branch age rather than on content.
-      #
-      # Omitting `ref` checks out the event's own ref — the merge ref for a
-      # pull_request — so the definition and the tree stay one coherent
-      # integration subject. That is also what a bit-rot guard should measure:
-      # whether what would actually land still compiles. Other jobs in this
-      # workflow deliberately keep exact-head checkout for head-pinned receipts;
-      # this one is a merge-surface gate and must not.
-      # Full history: the non-Rust file policy contract below runs the real
-      # `non-rust inventory --check`, whose newly-added-path ratchet needs
-      # `origin/main` (or `HEAD^`) to resolve and fails closed in CI otherwise.
+      - name: Require the exact CI subject and both prerequisites
+        shell: bash
+        env:
+          CONFLICT_RESULT: ${{ needs.conflict-markers.result }}
+          CONFLICT_SUBJECT: ${{ needs.conflict-markers.outputs.subject }}
+          GUARD_RESULT: ${{ needs.draft-pr-check.result }}
+          PREFLIGHT_RESULT: ${{ needs.preflight-latest-check.result }}
+          RUN_CI: ${{ needs.draft-pr-check.outputs.run_ci }}
+          IS_LATEST: ${{ needs.preflight-latest-check.outputs.is_latest }}
+          GUARD_SUBJECT: ${{ needs.draft-pr-check.outputs.subject }}
+          PREFLIGHT_SUBJECT: ${{ needs.preflight-latest-check.outputs.subject }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == merge_group || "$GITHUB_EVENT_NAME" == workflow_dispatch || "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == pull_request ]]
+          [[ "$CONFLICT_RESULT" == success && "$CONFLICT_SUBJECT" == "$CI_BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
+          [[ "$GUARD_RESULT" == success && "$PREFLIGHT_RESULT" == success && "$RUN_CI" == true && "$IS_LATEST" == true ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && ! "$GITHUB_SHA" =~ ^0+$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GUARD_SUBJECT" == "$CI_BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" && "$PREFLIGHT_SUBJECT" == "$GUARD_SUBJECT" ]]
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
           fetch-depth: 0
+
+      - name: Recheck the current preview before product work
+        id: prework
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
+          unset BASH_ENV
+          exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
+
+      - name: Verify checkout before compiling
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse --verify 'HEAD^{commit}')" == "$GITHUB_SHA" ]]
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
@@ -2756,19 +2971,34 @@ jobs:
       # #19262: the complete local admission target and this CI job share one producer.
       - name: Required merge surface
         run: bash scripts/ci/required-merge-surface.sh
-
+      - name: Verify fresh maintainer opt-in for this preview
+        id: bootstrap
+        if: success() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PAID_PR_ENTRY" | sha256sum | cut -d' ' -f1 | grep -Fxq '5c708ff6f3fc5aa575e4e6b5569107188d2add8d4033da60eee0c50da53bd4e5'
+          export FIRST_INSTALL_WORKFLOWS='6d79210c72c00db9d9f26b4cdef3bc28d8dc33bd553438739bccd6ee3a94df7e'
+          unset BASH_ENV
+          exec bash --noprofile --norc -c "$PAID_PR_ENTRY"
 
   lsp-memory-smoke:
     name: LSP Memory Smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [draft-pr-check, preflight-latest-check]
-    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    needs: [draft-pr-check, preflight-latest-check, conflict-markers]
+    if: >-
+      !cancelled() && needs.draft-pr-check.result == 'success' && needs.preflight-latest-check.result == 'success' &&
+      (github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') &&
+      (github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt))) &&
+      (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true')
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref_name }}
+          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
@@ -2867,6 +3097,79 @@ jobs:
   # retired (#9959). Settings-app promotion of this context remains #7087.
   rust-formatting:
     name: Rust formatting
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SUBJECT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
+      RECEIPT_PATH: target/receipts/rustfmt/rustfmt-check.json
+    steps:
+      - name: Checkout exact formatter subject
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.SUBJECT_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install pinned formatter toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+          components: rustfmt
+
+      - name: Bind formatter evidence to the checked-out tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual_sha="$(git rev-parse HEAD^{commit})"
+          test "$actual_sha" = "$SUBJECT_SHA"
+          echo "SUBJECT_TREE_SHA=$(git rev-parse HEAD^{tree})" >> "$GITHUB_ENV"
+
+      - name: Run candidate-bound rustfmt check
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustfmt_bin="$(rustup which --toolchain 1.100.0 rustfmt)"
+          rustc_bin="$(rustup which --toolchain 1.100.0 rustc)"
+          python3 scripts/ci/rustfmt_check.py \
+            --root . \
+            --receipt "$RECEIPT_PATH" \
+            --cargo "$(command -v cargo)" \
+            --rustfmt "$rustfmt_bin" \
+            --rustc "$rustc_bin" \
+            --candidate-sha "$SUBJECT_SHA" \
+            --candidate-tree-sha "$SUBJECT_TREE_SHA"
+
+      - name: Verify candidate-bound rustfmt receipt
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustfmt_bin="$(rustup which --toolchain 1.100.0 rustfmt)"
+          rustc_bin="$(rustup which --toolchain 1.100.0 rustc)"
+          python3 scripts/ci/verify_rustfmt_receipt.py \
+            --root . \
+            --receipt "$RECEIPT_PATH" \
+            --producer scripts/ci/rustfmt_check.py \
+            --cargo "$(command -v cargo)" \
+            --rustfmt "$rustfmt_bin" \
+            --rustc "$rustc_bin" \
+            --candidate-sha "$SUBJECT_SHA" \
+            --candidate-tree-sha "$SUBJECT_TREE_SHA"
+
+      - name: Upload candidate-bound rustfmt receipt
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        with:
+          name: rustfmt-check-${{ env.SUBJECT_SHA }}
+          path: ${{ env.RECEIPT_PATH }}
+          if-no-files-found: error
+          retention-days: 7
+
+  legacy-rust-formatting:
+    name: First-install Rust formatting
+    needs: draft-pr-check
+    if: >-
+      github.event_name == 'pull_request' && needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:

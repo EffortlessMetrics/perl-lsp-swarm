@@ -35,34 +35,44 @@ EXPECTED_CACHES = {
         "cache-on-failure": "true",
     },
 }
+# Keep admission and restoration distinct from the protected branch save rule.
+# A paid PR can restore only after the router binds the complete current subject.
+PR_SUBJECT = (
+    "needs.draft-pr-check.outputs.legacy_execution == format('{0}:{1}:{2}:{3}:{4}', "
+    "github.event.pull_request.base.sha, github.event.pull_request.head.sha, "
+    "github.sha, github.run_id, github.run_attempt)"
+)
+ADMITTED_EVENT = f"(github.event_name != 'pull_request' || ({PR_SUBJECT}))"
+CURRENT = (
+    "needs.draft-pr-check.outputs.run_ci == 'true' && "
+    "needs.preflight-latest-check.outputs.is_latest == 'true'"
+)
 EXPECTED_JOB_IF = {
     "platform-overrides": (
-        "needs.draft-pr-check.outputs.run_ci == 'true' && "
-        "needs.preflight-latest-check.outputs.is_latest == 'true'"
+        "!cancelled() && needs.draft-pr-check.result == 'success' && "
+        "needs.preflight-latest-check.result == 'success' && "
+        "(github.event_name != 'merge_group' || needs.conflict-markers.result == 'success') "
+        f"&& {ADMITTED_EVENT} && ({CURRENT})"
     ),
     "repository-contract": (
-        "(github.event_name == 'pull_request' || github.event_name == 'merge_group') && "
-        "needs.draft-pr-check.outputs.run_ci == 'true' && "
-        "needs.preflight-latest-check.outputs.is_latest == 'true'"
+        f"{ADMITTED_EVENT} && ((github.event_name == 'pull_request' || "
+        f"github.event_name == 'merge_group') && {CURRENT})"
     ),
     "public-api-pr": (
-        "(github.event_name == 'pull_request' || "
-        "(github.event_name == 'push' && "
-        "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))) && "
-        "needs.draft-pr-check.outputs.run_ci == 'true' && "
-        "needs.preflight-latest-check.outputs.is_latest == 'true'"
+        "!cancelled() && ((github.event_name == 'push' && "
+        "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) || "
+        f"(github.event_name == 'merge_group' && needs.conflict-markers.result == 'success' && {CURRENT}))"
     ),
     "semver-pr": (
-        "github.event_name == 'pull_request' && "
-        "needs.draft-pr-check.outputs.run_ci == 'true' && "
-        "needs.preflight-latest-check.outputs.is_latest == 'true'"
+        f"{ADMITTED_EVENT} && ((github.event_name == 'merge_group' || "
+        f"github.event_name == 'pull_request') && {CURRENT})"
     ),
 }
 EXPECTED_STEP_IF = {
     "platform-overrides": None,
     "repository-contract": None,
     "public-api-pr": "env.RUN_API_RATCHET == 'true'",
-    "semver-pr": "needs.draft-pr-check.outputs.api_scope == 'true'",
+    "semver-pr": "(github.event_name == 'pull_request' || needs.draft-pr-check.outputs.api_scope == 'true')",
 }
 
 

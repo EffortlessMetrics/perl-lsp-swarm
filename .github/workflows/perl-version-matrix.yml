@@ -3,7 +3,7 @@ name: Perl Version Matrix
 on:
   pull_request:
     branches: [ main, master ]
-    # Keep label-gated runs alive after label is applied.
+    # Main opts in on label application. Master retains ordinary label-based reruns.
     types: [opened, synchronize, reopened, labeled]
   schedule:
     # Weekly on Mondays at 04:30 UTC
@@ -26,8 +26,11 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     if: |
-      github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'ci:perl-matrix')
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
+       contains(github.event.pull_request.labels.*.name, 'ci:perl-matrix') &&
+       ((github.base_ref == 'master' && github.event.label.name != 'queue-admission') ||
+        (github.event.action == 'labeled' && github.event.label.name == 'ci:perl-matrix')))
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
@@ -48,8 +51,11 @@ jobs:
     needs: plan
     name: Perl compatibility (${{ matrix.perl }})
     if: |
-      github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'ci:perl-matrix')
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
+       contains(github.event.pull_request.labels.*.name, 'ci:perl-matrix') &&
+       ((github.base_ref == 'master' && github.event.label.name != 'queue-admission') ||
+        (github.event.action == 'labeled' && github.event.label.name == 'ci:perl-matrix')))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:

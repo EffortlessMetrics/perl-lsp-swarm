@@ -87,7 +87,7 @@ void test('current-source Linux smoke runs when the DAP crate changes', () => {
 
 void test('Linux first-hour byte leaf uses one standalone stable leg and retains its receipts', () => {
   const source = readWorkflow('vscode-current-source-linux-smoke.yml');
-  assert.match(source, /branches: \[main, master, codex\/6056-installed-identity\]/);
+  assert.match(source, /branches: \[master, codex\/6056-installed-identity\]/);
   const start = source.indexOf('- name: Run installed first-hour byte leaf under Xvfb');
   const end = source.indexOf('- name: Record exact-subject scheduling result', start);
   assert.ok(start > 0 && end > start);
@@ -219,7 +219,7 @@ void test('current-source Linux smoke enables the candidate-bound Test Explorer 
   assert.match(source, /same staged VSIX\/server/);
 });
 
-void test('current-source inventory uses PR merge-base while manual runs keep accepted base', () => {
+void test('current-source inventory binds the native protected base, PR merge-base or explicit manual base', () => {
   const source = readWorkflow('vscode-current-source-linux-smoke.yml');
   assert.match(
     source,
@@ -231,7 +231,7 @@ void test('current-source inventory uses PR merge-base while manual runs keep ac
   );
   assert.match(
     source,
-    /^          PERL_LSP_PACKAGE_BASE_SHA: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.accepted_base_sha \|\| '' \}\}$/m,
+    /^          PERL_LSP_PACKAGE_BASE_SHA: \$\{\{ github\.event_name == 'merge_group' && steps\.group_base\.outputs\.protected \|\| github\.event_name == 'workflow_dispatch' && inputs\.accepted_base_sha \|\| '' \}\}$/m,
   );
   assert.doesNotMatch(
     source,
@@ -297,9 +297,9 @@ void test('managed Windows smoke packages and runs the current Test Explorer VSI
   );
 });
 
-void test('Windows first-hour byte leaf builds both release binaries at the exact PR head', () => {
+void test('Windows first-hour byte leaf builds both release binaries at the group or PR head', () => {
   const source = readWorkflow('vscode-installed-first-hour-windows.yml');
-  assert.match(source, /branches: \[main, master, codex\/6056-installed-identity\]/);
+  assert.match(source, /branches: \[master, codex\/6056-installed-identity\]/);
   const job = source.slice(source.indexOf('  installed-first-hour-windows:'));
   for (const trigger of [
     'vscode-extension/**',
@@ -313,8 +313,11 @@ void test('Windows first-hour byte leaf builds both release binaries at the exac
     assert.ok(source.includes(`      - '${trigger}'`), `missing Windows leaf trigger ${trigger}`);
   }
   assert.doesNotMatch(source, /workflow_dispatch:/);
+  const native = readWorkflow('native-pr-contracts.yml');
+  assert.match(native, /uses: \.\/\.github\/workflows\/vscode-installed-first-hour-windows\.yml\s+with:\s+protected_main: \$\{\{ needs\.select\.outputs\.protected_main \}\}/);
+  assert.ok(job.includes("PERL_LSP_PACKAGE_PR_BASE_SHA: ${{ inputs.protected_main || github.event.pull_request.base.sha }}"));
   assert.match(job, /runs-on: windows-latest/);
-  assert.match(job, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+  assert.match(job, /ref: \$\{\{ github\.event\.merge_group\.head_sha \|\| github\.event\.pull_request\.head\.sha \}\}/);
   assert.match(
     job,
     /cargo build -p perllsp --bin perllsp -p perl-dap --bin perl-dap --release --locked/,
@@ -323,7 +326,7 @@ void test('Windows first-hour byte leaf builds both release binaries at the exac
   assert.match(job, /PERL_LSP_DAP_PATH:.*\/release\/perl-dap\.exe/);
   assert.match(
     job,
-    /PERL_LSP_SERVER_SOURCE_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/,
+    /PERL_LSP_SERVER_SOURCE_SHA: \$\{\{ github\.event\.merge_group\.head_sha \|\| github\.event\.pull_request\.head\.sha \}\}/,
   );
   assert.match(
     job,
@@ -387,4 +390,35 @@ void test('managed-binary smoke proves TypeScript authority before compilation o
     /run: npm run typecheck:all/,
     'the hosted OS matrix should prove executable identity without tripling all-config proof',
   );
+});
+
+void test('every native editor host must publish its own same-attempt receipt', () => {
+  const workflows = [
+    ['vscode-managed-binary-smoke.yml', {
+      'managed-binary-smoke': ['windows_latest', 'ubuntu_latest', 'macos_latest'],
+      'perl5-alias-smoke': ['alias'],
+    }],
+    ['vscode-current-source-linux-smoke.yml', {
+      'current-source-linux-smoke': ['1_125_0', 'stable'],
+    }],
+    ['sublime-real-host.yml', {
+      'host-journey': ['ubuntu_latest', 'macos_latest', 'windows_latest'],
+    }],
+  ];
+  for (const [workflow, jobs] of workflows) {
+    const source = readWorkflow(workflow);
+    const call = source.split('  workflow_call:\n')[1].split(/^  [a-z_]+:/m)[0];
+    assert.ok(call.includes("github.event_name == 'merge_group'"));
+    const members = Object.entries(jobs).flatMap(([job, cells]) => cells.map(cell => {
+      const key = 'cell_' + cell;
+      assert.ok(source.includes(`      ${key}: ${'${{ steps.editor_group.outputs.'}${key} }}`));
+      return `jobs.${job}.outputs.${key}`;
+    }));
+    assert.ok(call.includes(`${members[0]} == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)`));
+    for (const member of members.slice(1)) {
+      assert.ok(call.includes(`${member} == ${members[0]}`), member);
+    }
+    assert.ok(call.includes(`&& ${members[0]} || '' }}`));
+    assert.equal(source.match(/id: editor_group\n        if: success\(\) && github.event_name == 'merge_group'/g)?.length, Object.keys(jobs).length);
+  }
 });

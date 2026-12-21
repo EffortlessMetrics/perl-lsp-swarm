@@ -2,7 +2,7 @@ name: Gate Enforcement Contract
 
 on:
   pull_request:
-    branches: [main, master]
+    branches: [master]
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group: {}
   push:

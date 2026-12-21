@@ -27,38 +27,26 @@ name is actually suppressed is externally unverifiable (`NOT_PROVEN`);
 everything on this page fails closed rather than claiming the gap is proven
 reachable or unreachable.
 
-Suppression detection therefore lives **outside** the suppressed event, in
-[`.github/workflows/pr-plan-head-name-guard.yml`](../../.github/workflows/pr-plan-head-name-guard.yml)
-(#6238):
+The advisory classifier uses `^[0-9a-fA-F]{7,40}$`, so a 7–40 character
+hexadecimal source branch gets rename guidance. A prefixed branch such as
+`agent/parser-fix` passes. The classifier does not write plan artifacts.
 
-- It runs on the `pull_request` event, so it fires wherever GitHub actually
-  emits that event for `pull_request_target`-suppressed head names — with one
-  documented exception below.
-- It classifies only the event payload string `pull_request.head.ref`, reached
-  through an env-indirect expression (never inline `github.event.*` inside run
-  syntax). No checkout of any ref, no actions, no scripts executed from any
-  ref, no secrets, no write permissions.
-- It holds single-producer discipline: it never writes plan artifacts or
-  conclusions; PR Plan remains the only `ci-plan.json` producer.
-- Its own `branches:` filter also selects the base branch and does not rescue
-  anything by itself — the guard works because its *event* fires in place of
-  the suppressed one.
-- Accepted silence boundary: `pull_request` workflows do not run while a pull
-  request has a merge conflict. In the combined case (SHA-like head name and a
-  conflicted pull request) both PR Plan and this guard stay silent; this residue
-  stands until the branch-naming ruleset closes the class (#6238 follow-up).
-- The classifier over-approximates the class with
-  `^[0-9a-fA-F]{7,40}$` (7–40 hex characters). Since the real matcher is
-  unknown, the sentinel fails closed loud: an over-approximated hit produces a
-  red check with rename guidance even when GitHub would in fact have run PR
-  Plan. Prefixed names like `agent/parser-fix` are unaffected.
-- Rename-only repairs fire no events (branch renames produce no event), and a
-  push of an unchanged tip is a `synchronize`-less no-op, so the guidance
-  explicitly says **rename, then land a new commit** — an empty
-  `git commit --allow-empty` suffices — or close and reopen the pull request;
-  that event re-runs both workflows.
-- Like PR Plan, the guard is advisory: it owns no required check and gates no
-  merge. Per-PR concurrency mirrors `pr-plan.yml`'s grouping semantics.
+- On `master`, the standalone guard runs on non-draft `pull_request` events
+  for opening, synchronization, reopening and marking ready. It reads the
+  head branch from the payload, uses no checkout and retains its own advisory
+  check. A conflicted PR can suppress the `pull_request` event as well.
+  [Master head-name guard](../../.github/workflows/pr-plan-head-name-guard.yml)
+- On `main`, a maintainer can apply `queue-admission` to a ready PR. On that
+  labeled event, the title job checks the source branch name against both
+  reads of the current head and preview. A separate Bash step runs on the
+  same runner and reports its own success or failure in the step summary,
+  including when the verified PR fails title policy. An unverified source
+  has no advisory verdict. Ordinary Draft, Ready and synchronize events
+  provide no head-name diagnostic on `main`.
+  [Main admission workflow](../../.github/workflows/pr-title-admission.yml)
+
+After renaming a flagged branch, push a new commit or close and reopen the
+PR. On `main`, request a fresh labeled admission for the resulting head.
 
 Residual boundary: live suppression of real SHA-like head names has not been
 exercised with a fixture event on this repository (proof would require opening

@@ -1,0 +1,255 @@
+name: Native dependency security scans
+
+on:
+  workflow_call:
+    outputs:
+      scan_subject:
+        description: Successful RustSec, cargo-deny and Trivy scans on this B, G, run and attempt
+        value: >-
+          ${{ jobs.cargo-audit.outputs.subject == jobs.cargo-deny.outputs.subject &&
+              jobs.cargo-audit.outputs.subject == jobs.trivy.outputs.subject &&
+              jobs.trivy.outputs.sarif_subject == jobs.trivy.outputs.subject &&
+              jobs.trivy.outputs.sarif_artifact_id != '' && jobs.trivy.outputs.sarif_sha256 != '' &&
+              jobs.trivy.outputs.subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) &&
+              jobs.trivy.outputs.subject || '' }}
+      sarif_artifact_id:
+        description: Native SARIF artifact from this run, also retained on HIGH or CRITICAL findings
+        value: ${{ jobs.trivy.outputs.sarif_artifact_id }}
+      sarif_subject:
+        description: B, G, run and attempt that archived the validated SARIF bytes
+        value: ${{ jobs.trivy.outputs.sarif_subject }}
+      sarif_sha256:
+        description: SHA-256 of the archived SARIF file
+        value: ${{ jobs.trivy.outputs.sarif_sha256 }}
+      publication_state:
+        description: The protected code-scanning publisher is still required
+        value: >-
+          ${{ jobs.trivy.outputs.sarif_subject == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt) &&
+              jobs.trivy.outputs.sarif_artifact_id != '' && jobs.trivy.outputs.sarif_sha256 != '' &&
+              'awaiting_protected_publisher' || 'no_valid_sarif_artifact' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo-audit:
+    name: Cargo Audit (RustSec)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      subject: ${{ job.status == 'success' && steps.audit.outcome == 'success' && steps.audit_artifact.outcome == 'success' && steps.audit_artifact.outputs.artifact-id != '' && steps.identity.outputs.subject || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native group source
+        id: identity
+        run: python3 -B -m scripts.ci.security_scan_subject
+
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: stable
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          key: audit-${{ hashFiles('Cargo.lock') }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8  # v2.87.28
+        with:
+          tool: cargo-audit
+
+      - name: Run cargo-audit (JSON output for processing)
+        id: audit
+        run: |
+          set +e
+          cargo audit --json > "$RUNNER_TEMP/audit-results.json" 2>&1
+          AUDIT_EXIT=$?
+          echo "exit_code=$AUDIT_EXIT" >> $GITHUB_OUTPUT
+
+          if [ $AUDIT_EXIT -ne 0 ]; then
+            echo "::warning::Security vulnerabilities detected by cargo-audit"
+            cat "$RUNNER_TEMP/audit-results.json"
+          else
+            echo "::notice::No security vulnerabilities found"
+          fi
+
+          exit $AUDIT_EXIT
+
+      - name: Upload audit results
+        id: audit_artifact
+        if: ${{ !cancelled() && (steps.audit.outcome == 'success' || steps.audit.outcome == 'failure') }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: cargo-audit-${{ github.sha }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: ${{ runner.temp }}/audit-results.json
+          retention-days: 30
+
+  cargo-deny:
+    name: Cargo Deny (Policy Enforcement)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      subject: ${{ job.status == 'success' && steps.deny.outcome == 'success' && steps.identity.outputs.subject || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native group source
+        id: identity
+        run: python3 -B -m scripts.ci.security_scan_subject
+
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: stable
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          key: deny-${{ hashFiles('Cargo.lock') }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8  # v2.87.28
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo-deny (all checks)
+        id: deny
+        run: bash scripts/ci/run-cargo-deny-check.sh
+
+  trivy:
+    name: Trivy Repository Scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      subject: ${{ job.status == 'success' && steps.report.outcome == 'success' && steps.high.outcome == 'success' && steps.archive_receipt.outcome == 'success' && steps.identity.outputs.subject || '' }}
+      sarif_artifact_id: ${{ steps.archive_receipt.outputs.artifact_id }}
+      sarif_subject: ${{ steps.archive_receipt.outputs.subject }}
+      sarif_sha256: ${{ steps.archive_receipt.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native group source
+        id: identity
+        working-directory: candidate
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          GROUP: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY_ID" == 1244101844 && "$GITHUB_EVENT_NAME" == merge_group ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$GROUP" && "$GROUP" == "$GITHUB_SHA" ]]
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/native-pr-contracts.yml@$GITHUB_REF" ]]
+          jq -e --arg ref "$GITHUB_REF" --arg base "$BASE" --arg group "$GROUP" '
+            .action == "checks_requested" and .merge_group.base_ref == "refs/heads/main" and
+            .merge_group.head_ref == $ref and ($ref | startswith("refs/heads/gh-readonly-queue/main/")) and
+            .merge_group.base_sha == $base and .merge_group.head_sha == $group' "$GITHUB_EVENT_PATH" >/dev/null
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$GROUP" =~ ^[0-9a-f]{40}$ && "$GROUP" != "$BASE" ]]
+          [[ "$(git rev-parse HEAD)" == "$GROUP" && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          protected="$(git rev-parse refs/remotes/origin/main)"
+          git merge-base --is-ancestor "$protected" "$BASE"
+          git merge-base --is-ancestor "$BASE" "$GROUP"
+          # Keep scanner controls and its shell scratch files outside the untrusted
+          # checkout. Use repository policy only as regular files. A new executable
+          # scanner configuration needs review on protected main first.
+          for policy in .trivyignore trivy.yaml trivy-secret.yaml; do
+            object="$(git ls-tree "$GROUP" -- "$policy")"
+            if [[ "$policy" != .trivyignore ]]; then
+              [[ "$object" == "$(git ls-tree "$protected" -- "$policy")" ]]
+            fi
+            if [[ -n "$object" ]]; then
+              [[ "${object%% *}" == 100644 ]]
+              git show "$GROUP:$policy" > "$GITHUB_WORKSPACE/$policy"
+            fi
+          done
+          printf 'protected=%s\nsubject=%s:%s:%s:%s\n' "$protected" "$BASE" "$GROUP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+
+      - name: Run Trivy vulnerability scanner (filesystem mode)
+        id: report
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: 'candidate'
+          cache: 'false'
+          cache-dir: ${{ runner.temp }}/native-trivy-cache
+          format: 'sarif'
+          output: ${{ runner.temp }}/trivy-results.sarif
+          severity: 'CRITICAL,HIGH,MEDIUM'
+          exit-code: '0'  # Don't fail on findings, just report
+          ignore-unfixed: true
+          # Scan Rust dependencies and configuration files
+          scanners: 'vuln,config,secret'
+          # Skip directories that don't need scanning
+          skip-dirs: 'target,archive,.runs,.git'
+          # Timeout for long scans
+          timeout: '10m'
+
+      - name: Run Trivy vulnerability scanner (table format for PR comments)
+        id: high
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: 'candidate'
+          cache: 'false'
+          cache-dir: ${{ runner.temp }}/native-trivy-cache
+          format: 'table'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'  # Fail on CRITICAL/HIGH findings
+          ignore-unfixed: true
+          scanners: 'vuln,config,secret'
+          skip-dirs: 'target,archive,.runs,.git'
+
+      - name: Upload Trivy scan results (artifact)
+        id: sarif_artifact
+        if: ${{ !cancelled() && steps.report.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: trivy-repo-scan-${{ github.sha }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: ${{ runner.temp }}/trivy-results.sarif
+          retention-days: 30
+
+      - name: Bind archived SARIF to the exact group attempt
+        id: archive_receipt
+        if: ${{ !cancelled() && steps.identity.outcome == 'success' && steps.report.outcome == 'success' && steps.sarif_artifact.outcome == 'success' }}
+        env:
+          SUBJECT: ${{ steps.identity.outputs.subject }}
+          BASE: ${{ github.event.merge_group.base_sha }}
+          ARTIFACT_ID: ${{ steps.sarif_artifact.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$SUBJECT" == "$BASE:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]]
+          file="$RUNNER_TEMP/trivy-results.sarif"
+          jq -e '.version == "2.1.0" and (.runs | type == "array" and length > 0)' "$file" >/dev/null
+          digest="$(sha256sum "$file" | cut -d' ' -f1)"
+          [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+          {
+            echo "artifact_id=$ARTIFACT_ID"
+            echo "sha256=$digest"
+            echo "subject=$SUBJECT"
+          } >> "$GITHUB_OUTPUT"
+          # Parsed only from this exact job/attempt by the protected publisher.
+          printf 'NATIVE_TRIVY_ARCHIVE_V1 %s %s %s\n' "$SUBJECT" "$ARTIFACT_ID" "$digest"
+          echo "SARIF archive $ARTIFACT_ID retained. Security-tab publication awaits a protected publisher." >> "$GITHUB_STEP_SUMMARY"

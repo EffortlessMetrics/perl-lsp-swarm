@@ -201,7 +201,8 @@ fn pr_path_does_not_subscribe_to_merge_group() -> TestResult {
     let workflow = pr_workflow()?;
     let on = workflow.get("on").ok_or("on block")?;
     assert!(on.get("merge_group").is_none(), "merge_group has one dedicated producer");
-    assert!(on.get("pull_request_target").is_some());
+    assert!(on.get("pull_request_target").is_none());
+    assert!(on.get("pull_request").is_none());
     assert!(on.get("workflow_dispatch").is_some());
     Ok(())
 }

@@ -1,6 +1,15 @@
 name: VS Code Current-Source Linux Smoke
 
 on:
+  workflow_call:
+    outputs:
+      subject:
+        description: Exact native group and attempt completed by every editor host
+        value: >-
+          ${{ github.event_name == 'merge_group'
+          && jobs.current-source-linux-smoke.outputs.cell_1_125_0 == format('{0}:{1}:{2}:{3}', github.event.merge_group.base_sha, github.sha, github.run_id, github.run_attempt)
+          && jobs.current-source-linux-smoke.outputs.cell_stable == jobs.current-source-linux-smoke.outputs.cell_1_125_0
+          && jobs.current-source-linux-smoke.outputs.cell_1_125_0 || '' }}
   workflow_dispatch:
     inputs:
       accepted_base_sha:
@@ -10,8 +19,12 @@ on:
   pull_request:
     # The installed-byte leaf stacks on #16981 until its observer lands.
     # Remove this temporary base when #16991 retargets to main.
-    branches: [main, master, codex/6056-installed-identity]
+    branches: [master, codex/6056-installed-identity]
     paths:
+      - 'scripts/ci/self_test_group_receipt.py'
+      - 'scripts/ci/vscode_native_rust_pair.py'
+      - 'scripts/ci/vscode_native_rust_pair.sha256'
+      - 'scripts/ci/test_vscode_native_rust_pair.py'
       - 'vscode-extension/**'
       - 'crates/perl-lsp*/**'
       - 'crates/perllsp/**'
@@ -25,14 +38,142 @@ concurrency:
   # preserved and GitHub coalesces superseded pending heads to the latest one.
   # Manual diagnostics use a run-unique group, so they neither cancel nor
   # starve the pull-request lane.
-  group: ${{ github.event_name == 'workflow_dispatch' && format('vscode-current-source-linux-smoke-manual-{0}', github.run_id) || format('vscode-current-source-linux-smoke-pr-{0}', github.event.pull_request.number) }}
+  group: ${{ github.event_name == 'merge_group' && format('vscode-current-source-linux-smoke-group-{0}-{1}', github.run_id, github.run_attempt) || github.event_name == 'workflow_dispatch' && format('vscode-current-source-linux-smoke-manual-{0}', github.run_id) || format('vscode-current-source-linux-smoke-pr-{0}', github.event.pull_request.number) }}
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
+  native-rust:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      route: ${{ steps.source.outputs.route }}
+      subject: ${{ steps.source.outputs.subject }}
+      floor_result: ${{ steps.floor.outcome }}
+      stable_result: ${{ steps.stable.outcome }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      perllsp_sha256: ${{ steps.hash.outputs.perllsp_sha256 }}
+      dap_sha256: ${{ steps.hash.outputs.dap_sha256 }}
+      context_sha256: ${{ steps.hash.outputs.context_sha256 }}
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      PERL_LSP_SMOKE_SUBJECT_SHA: ${{ github.sha }}
+      PERL_LSP_SMOKE_CONCURRENCY_GROUP: ${{ format('vscode-current-source-linux-smoke-group-{0}-{1}', github.run_id, github.run_attempt) }}
+    steps:
+      - name: Checkout native source and revision tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind native release source
+        id: source
+        env:
+          EVENT_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          python3 -IB scripts/ci/self_test_group_receipt.py
+          protected=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
+          git merge-base --is-ancestor "$protected" "$EVENT_BASE"
+          git merge-base --is-ancestor "$EVENT_BASE" "$GITHUB_SHA"
+          helper=scripts/ci/vscode_native_rust_pair.py
+          if [[ $protected == 92928657bd97896f741f4cd92971a79dfa70c7f8 ]]; then
+            python3 -IB "$helper" route
+          else
+            # Execute the installed main's evaluator. An unknown/missing verifier
+            # cannot authorize sharing, including on a later main or rollback.
+            entry=$(git ls-tree "$protected" -- "$helper")
+            if [[ $entry == "100644 blob "*$'\t'"$helper" ]]; then
+              git show "$protected:$helper" > "$RUNNER_TEMP/vscode-rust-policy.py"
+              python3 -IB "$RUNNER_TEMP/vscode-rust-policy.py" route
+            else
+              echo 'route=per-cell' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.source.outputs.route == 'shared'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+
+      - name: Restore Cargo dependencies
+        if: steps.source.outputs.route == 'shared'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          cache-all-crates: true
+          shared-key: vscode-current-source-smoke-${{ hashFiles('Cargo.lock') }}
+          save-if: 'false'
+
+      # Preserve each version's actual process environment and exit status.
+      # One red process row must not suppress the other version's execution.
+      - name: Prove public perllsp process contracts (1.125.0)
+        id: floor
+        if: steps.source.outputs.route == 'shared'
+        continue-on-error: true
+        env:
+          PERL_LSP_VSCODE_VERSION: '1.125.0'
+          CARGO_TARGET_DIR: ${{ runner.temp }}/perl-lsp-public-process-target
+          RUST_TEST_THREADS: '1'
+        run: |
+          set -euo pipefail
+          export TMPDIR
+          TMPDIR=$(mktemp -d)
+          cargo test -p perllsp --tests --locked -- --test-threads=1
+
+      - name: Prove public perllsp process contracts (stable)
+        id: stable
+        if: steps.source.outputs.route == 'shared'
+        continue-on-error: true
+        env:
+          PERL_LSP_VSCODE_VERSION: 'stable'
+          CARGO_TARGET_DIR: ${{ runner.temp }}/perl-lsp-public-process-target
+          RUST_TEST_THREADS: '1'
+        run: |
+          set -euo pipefail
+          export TMPDIR
+          TMPDIR=$(mktemp -d)
+          cargo test -p perllsp --tests --locked -- --test-threads=1
+
+      - name: Build current Rust release pair
+        if: steps.floor.outcome == 'success' || steps.stable.outcome == 'success'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/perl-lsp-current-source-target
+        run: cargo build -p perllsp --bin perllsp -p perl-dap --bin perl-dap --release --locked
+
+      - name: Hash both release binaries
+        id: hash
+        env:
+          EXPECTED_SUBJECT: ${{ steps.source.outputs.subject }}
+        if: steps.floor.outcome == 'success' || steps.stable.outcome == 'success'
+        run: python3 -IB scripts/ci/vscode_native_rust_pair.py hash "$RUNNER_TEMP/perl-lsp-current-source-target/release"
+
+      - name: Upload this native release pair
+        id: upload
+        if: steps.floor.outcome == 'success' || steps.stable.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: vscode-linux-release-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/perl-lsp-current-source-target/release/perllsp
+            ${{ runner.temp }}/perl-lsp-current-source-target/release/perl-dap
+            ${{ runner.temp }}/perl-lsp-current-source-target/release/native-subject.txt
+          retention-days: 1
+          if-no-files-found: error
+
   current-source-linux-smoke:
+    needs: native-rust
+    # Manual/PR rows retain local builds. An unsuccessful native producer still
+    # gets a scheduling receipt from each host, but cannot supply a binary.
+    if: ${{ !cancelled() }}
+    outputs:
+      cell_1_125_0: ${{ steps.editor_group.outputs.cell_1_125_0 }}
+      cell_stable: ${{ steps.editor_group.outputs.cell_stable }}
     name: Current-source Linux smoke (${{ matrix.vscode_version }})
     runs-on: ubuntu-24.04
     # 30 minutes: the packaged journeys now include the crash-recovery legs
@@ -54,7 +195,7 @@ jobs:
       RUST_BACKTRACE: 1
       PERL_LSP_VSCODE_VERSION: ${{ matrix.vscode_version }}
       PERL_LSP_SMOKE_SUBJECT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-      PERL_LSP_SMOKE_CONCURRENCY_GROUP: ${{ github.event_name == 'workflow_dispatch' && format('vscode-current-source-linux-smoke-manual-{0}', github.run_id) || format('vscode-current-source-linux-smoke-pr-{0}', github.event.pull_request.number) }}
+      PERL_LSP_SMOKE_CONCURRENCY_GROUP: ${{ github.event_name == 'merge_group' && format('vscode-current-source-linux-smoke-group-{0}-{1}', github.run_id, github.run_attempt) || github.event_name == 'workflow_dispatch' && format('vscode-current-source-linux-smoke-manual-{0}', github.run_id) || format('vscode-current-source-linux-smoke-pr-{0}', github.event.pull_request.number) }}
 
     steps:
       - name: Checkout
@@ -62,12 +203,36 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ env.PERL_LSP_SMOKE_SUBJECT_SHA }}
+          persist-credentials: false
+
+      - name: Bind cumulative native VSIX comparison base
+        if: github.event_name == 'merge_group'
+        id: group_base
+        working-directory: .
+        shell: bash
+        env:
+          EVENT_BASE: ${{ github.event.merge_group.base_sha }}
+          EVENT_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EVENT_BASE" =~ ^[0-9a-f]{40}$ && "$EVENT_HEAD" == "$GITHUB_SHA" ]]
+          test "$(git rev-parse --verify 'HEAD^{commit}')" = "$GITHUB_SHA"
+          protected=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
+          git merge-base --is-ancestor "$protected" "$EVENT_BASE"
+          git merge-base --is-ancestor "$EVENT_BASE" "$EVENT_HEAD"
+          echo "protected=$protected" >> "$GITHUB_OUTPUT"
 
       - name: Record runner measurement start
         working-directory: .
         run: |
           echo "PERL_LSP_SMOKE_RUNNER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
           echo "PERL_LSP_SMOKE_RUNNER_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Bind receiver to native group
+        id: receiver
+        if: github.event_name == 'merge_group'
+        working-directory: .
+        run: python3 -IB scripts/ci/self_test_group_receipt.py
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
@@ -85,7 +250,32 @@ jobs:
           scripts/check-vsix-inventory.test.js
           scripts/run-local-vsix-smoke.test.js
 
+      - name: Check native producer and editor-specific process verdict
+        if: github.event_name == 'merge_group'
+        working-directory: .
+        env:
+          PRODUCER_RESULT: ${{ needs.native-rust.result }}
+          EXPECTED_SUBJECT: ${{ steps.receiver.outputs.subject }}
+          PRODUCER_SUBJECT: ${{ needs.native-rust.outputs.subject }}
+          PRODUCER_ROUTE: ${{ needs.native-rust.outputs.route }}
+          CONTEXT_SHA256: ${{ needs.native-rust.outputs.context_sha256 }}
+          PROCESS_RESULT: ${{ needs.native-rust.outputs[matrix.vscode_version == 'stable' && 'stable_result' || 'floor_result'] }}
+          ARTIFACT_ID: ${{ needs.native-rust.outputs.artifact_id }}
+          PERLLSP_SHA256: ${{ needs.native-rust.outputs.perllsp_sha256 }}
+          DAP_SHA256: ${{ needs.native-rust.outputs.dap_sha256 }}
+        run: python3 -IB scripts/ci/vscode_native_rust_pair.py check
+
+      - name: Download exact same-run release pair
+        if: github.event_name == 'merge_group' && needs.native-rust.outputs.route == 'shared'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          artifact-ids: ${{ needs.native-rust.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/vscode-native-release-pair
+
       - name: Cache Cargo dependencies
+        if: github.event_name != 'merge_group' || needs.native-rust.outputs.route == 'per-cell'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           cache-on-failure: true
@@ -97,6 +287,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
 
       - name: Prove exact public perllsp process contracts
+        if: github.event_name != 'merge_group' || needs.native-rust.outputs.route == 'per-cell'
         working-directory: .
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/perl-lsp-public-process-target
@@ -110,7 +301,17 @@ jobs:
         working-directory: .
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/perl-lsp-current-source-target
-        run: cargo build -p perllsp --bin perllsp -p perl-dap --bin perl-dap --release --locked
+          NATIVE_ROUTE: ${{ needs.native-rust.outputs.route }}
+          EXPECTED_SUBJECT: ${{ steps.receiver.outputs.subject }}
+          PERLLSP_SHA256: ${{ needs.native-rust.outputs.perllsp_sha256 }}
+          DAP_SHA256: ${{ needs.native-rust.outputs.dap_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_EVENT_NAME == merge_group && $NATIVE_ROUTE == shared ]]; then
+            python3 -IB scripts/ci/vscode_native_rust_pair.py install "$RUNNER_TEMP/vscode-native-release-pair" "$CARGO_TARGET_DIR/release"
+          else
+            cargo build -p perllsp --bin perllsp -p perl-dap --bin perl-dap --release --locked
+          fi
 
       - name: Bind built DAP identity
         working-directory: .
@@ -119,13 +320,14 @@ jobs:
       - name: Run exact current-source smoke under Xvfb
         id: smoke
         env:
+          PERL_LSP_REPORT_OBSERVED_HOST: ${{ github.event_name == 'merge_group' && 'true' || '' }}
           PERL_LSP_E2E: '1'
           PERL_LSP_DIAGNOSTIC_MODE: normal
           PERL_LSP_FIRST_HOUR_SERVER_PATH: ${{ runner.temp }}/perl-lsp-current-source-target/release/perllsp
           PERL_LSP_DAP_PATH: ${{ runner.temp }}/perl-lsp-current-source-target/release/perl-dap
           PERL_LSP_PACKAGE_BASE_MODE: ${{ github.event_name == 'pull_request' && 'pull_request' || 'accepted' }}
           PERL_LSP_PACKAGE_PR_BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
-          PERL_LSP_PACKAGE_BASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.accepted_base_sha || '' }}
+          PERL_LSP_PACKAGE_BASE_SHA: ${{ github.event_name == 'merge_group' && steps.group_base.outputs.protected || github.event_name == 'workflow_dispatch' && inputs.accepted_base_sha || '' }}
           PERL_LSP_SERVER_SOURCE_SHA: ${{ env.PERL_LSP_SMOKE_SUBJECT_SHA }}
           PERL_LSP_SMOKE_SOURCE_LABEL: hosted-linux-current-source
           PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST: '1'
@@ -138,20 +340,37 @@ jobs:
         run: xvfb-run -a npm run test:published:local
 
       - name: Run installed first-hour byte leaf under Xvfb
+        id: installed_host
         # #16987: separate source-SHA leaf; candidate-manifest smoke above remains authoritative for its own claim.
         if: ${{ always() && matrix.vscode_version == 'stable' && steps.build.outcome == 'success' }}
         env:
+          PERL_LSP_REPORT_OBSERVED_HOST: ${{ github.event_name == 'merge_group' && 'true' || '' }}
           PERL_LSP_E2E: '1'
           PERL_LSP_DIAGNOSTIC_MODE: normal
           PERL_LSP_FIRST_HOUR_SERVER_PATH: ${{ runner.temp }}/perl-lsp-current-source-target/release/perllsp
           PERL_LSP_DAP_PATH: ${{ runner.temp }}/perl-lsp-current-source-target/release/perl-dap
           PERL_LSP_PACKAGE_BASE_MODE: ${{ github.event_name == 'pull_request' && 'pull_request' || 'accepted' }}
           PERL_LSP_PACKAGE_PR_BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
-          PERL_LSP_PACKAGE_BASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.accepted_base_sha || '' }}
+          PERL_LSP_PACKAGE_BASE_SHA: ${{ github.event_name == 'merge_group' && steps.group_base.outputs.protected || github.event_name == 'workflow_dispatch' && inputs.accepted_base_sha || '' }}
           PERL_LSP_SERVER_SOURCE_SHA: ${{ env.PERL_LSP_SMOKE_SUBJECT_SHA }}
           PERL_LSP_SMOKE_SOURCE_LABEL: hosted-linux-installed-first-hour
           PERL_LSP_SMOKE_RECEIPTS_DIR: ${{ github.workspace }}/target/receipts/vscode-smoke/installed-first-hour-stable
         run: xvfb-run -a npm run test:published:local
+
+      - name: Check observed native editor versions
+        if: github.event_name == 'merge_group'
+        env:
+          REQUESTED: ${{ matrix.vscode_version }}
+          OBSERVED: ${{ steps.smoke.outputs.observed_vscode_version }}
+          INSTALLED: ${{ steps.installed_host.outputs.observed_vscode_version }}
+        run: |
+          set -euo pipefail
+          [[ $OBSERVED =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          if [[ $REQUESTED == stable ]]; then
+            [[ $OBSERVED == "$INSTALLED" ]]
+          else
+            [[ $OBSERVED == "$REQUESTED" ]]
+          fi
 
       - name: Record exact-subject scheduling result
         if: always()
@@ -166,6 +385,10 @@ jobs:
           PERL_LSP_SMOKE_JOB_STATUS: ${{ job.status }}
           PERL_LSP_SMOKE_BUILD_OUTCOME: ${{ steps.build.outcome }}
           PERL_LSP_SMOKE_TEST_OUTCOME: ${{ steps.smoke.outcome }}
+          NATIVE_RUST_JOB: ${{ needs.native-rust.result }}
+          NATIVE_RUST_ROUTE: ${{ needs.native-rust.outputs.route }}
+          NATIVE_RUST_PROCESS_RESULT: ${{ needs.native-rust.outputs[matrix.vscode_version == 'stable' && 'stable_result' || 'floor_result'] }}
+          NATIVE_RUST_ARTIFACT_ID: ${{ needs.native-rust.outputs.artifact_id }}
         run: |
           python3 - <<'PY'
           import json
@@ -201,9 +424,8 @@ jobs:
               'repository': os.environ['PERL_LSP_SMOKE_REPOSITORY'],
               'subject': {
                   'kind': (
-                      'pull_request_head'
-                      if os.environ['PERL_LSP_SMOKE_TRIGGER'] == 'pull_request'
-                      else 'manual_dispatch_ref'
+                      {'pull_request': 'pull_request_head', 'workflow_dispatch': 'manual_dispatch_ref',
+                       'merge_group': 'merge_group_head'}[os.environ['PERL_LSP_SMOKE_TRIGGER']]
                   ),
                   'pull_request': as_int('PERL_LSP_SMOKE_PR_NUMBER'),
                   'ref': os.environ['PERL_LSP_SMOKE_REF'],
@@ -248,6 +470,14 @@ jobs:
               ],
           }
 
+          if os.environ['PERL_LSP_SMOKE_TRIGGER'] == 'merge_group':
+              payload['execution']['native_rust'] = {
+                  'producer_result': os.environ['NATIVE_RUST_JOB'],
+                  'route': os.environ['NATIVE_RUST_ROUTE'],
+                  'producer_process_result': os.environ['NATIVE_RUST_PROCESS_RESULT'],
+                  'artifact_id': os.environ['NATIVE_RUST_ARTIFACT_ID'],
+              }
+
           safe_version = ''.join(
               ch if ch.isalnum() or ch in '._-' else '-'
               for ch in os.environ['PERL_LSP_VSCODE_VERSION']
@@ -263,9 +493,18 @@ jobs:
 
       - name: Upload current-source smoke receipt
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.0
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: vscode-current-source-linux-smoke-${{ matrix.vscode_version }}-${{ env.PERL_LSP_SMOKE_SUBJECT_SHA }}
           path: target/receipts/vscode-smoke/**
           if-no-files-found: error
           retention-days: 14
+
+      - name: Record completed native editor host
+        id: editor_group
+        if: success() && github.event_name == 'merge_group'
+        working-directory: .
+        shell: bash
+        env:
+          EDITOR_CELL: ${{ matrix.vscode_version }}
+        run: python -IB scripts/ci/self_test_group_receipt.py --cell "$EDITOR_CELL"

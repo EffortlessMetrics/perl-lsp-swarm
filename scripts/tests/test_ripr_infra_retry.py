@@ -7,16 +7,14 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
-from urllib.parse import quote
 import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = Path(os.environ.get("RIPR_RETRY_WORKFLOW", ROOT / ".github/workflows/ripr-infra-retry.yml"))
 SOURCE_SHA = "1" * 40
-NEW_SHA = "2" * 40
-MERGE_SHA = "3" * 40
 TARGET = "example/target"
 LANE = "ripr+ on GitHub Hosted"
 
@@ -52,7 +50,7 @@ while [[ "$#" -gt 0 ]]; do
 done
 case "$endpoint" in
   "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100")
-    printf '%s' "$ARTIFACT_ID" ;;
+    printf '%s' "$ARTIFACT_LIST" | jq -r "$selector" ;;
   "repos/$GITHUB_REPOSITORY/actions/artifacts/123/zip")
     cat "$CLASSIFICATION_ZIP" ;;
   "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100")
@@ -62,18 +60,7 @@ case "$endpoint" in
   "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/rerun-failed-jobs")
     [[ "$method" == POST ]] || exit 91
     printf 'POST\n' >> "$POSTS" ;;
-  *)
-    if [[ "$endpoint" == "$EXPECTED_SOURCE_REF" ]]; then
-      [[ "$method" == GET ]] || exit 91
-      printf '%s' "$SOURCE_REF_JSON" | jq -r "$selector"
-      [[ "$REF_FAILURE" == 0 ]] || exit "$REF_FAILURE"
-    elif [[ "$endpoint" == "$TARGET_REF" ]]; then
-      [[ "$method" == GET ]] || exit 91
-      printf '%s' "$TARGET_REF_JSON" | jq -r "$selector"
-    else
-      printf 'unexpected fixture endpoint\n' >&2
-      exit 92
-    fi ;;
+  *) printf 'unexpected fixture endpoint\n' >&2; exit 92 ;;
 esac
 '''
 
@@ -84,18 +71,15 @@ class RetryWorkflowTests(unittest.TestCase):
         run = lines.index("        run: |")
         env = max(i for i, line in enumerate(lines[:run]) if line == "        env:")
         bindings = dict(line.strip().split(": ", 1) for line in lines[env + 1:run])
-        for name, field in (("HEAD_SHA", "head_sha"), ("SOURCE_EVENT", "event"),
-                            ("SOURCE_REPOSITORY", "head_repository.full_name"),
-                            ("SOURCE_BRANCH", "head_branch")):
+        for name, field in (("HEAD_SHA", "head_sha"), ("SOURCE_EVENT", "event")):
             with self.subTest(name=name):
                 self.assertEqual(bindings[name], "${{ github.event.workflow_run." + field + " }}")
 
-    def exercise(self, *, retry, source_event="pull_request", source_repo=TARGET,
-                 source_branch="fix/source", live_sha=SOURCE_SHA, ref_failure=0,
+    def exercise(self, *, retry, source_event="push",
                  attempt="1", classification="infra-no-proof", gate_run="987",
-                 gate_attempt="1", gate_head=MERGE_SHA, job_id="456", job_name=LANE,
+                 gate_attempt="1", gate_head=SOURCE_SHA, job_id="456", job_name=LANE,
                  live_state="1 completed", artifact_id="123", missing_file=False,
-                 event_head=SOURCE_SHA):
+                 event_head=SOURCE_SHA, artifact_name="ripr-gate-classification"):
         with tempfile.TemporaryDirectory(prefix="ripr-retry-proof-") as directory:
             work = Path(directory)
             bindir = work / "bin"
@@ -114,23 +98,18 @@ class RetryWorkflowTests(unittest.TestCase):
             summary = work / "summary"
             calls = work / "calls"
             posts = work / "posts"
-            encoded = quote("heads/" + source_branch, safe="")
             env = os.environ.copy()
             env.update({
                 "PATH": str(bindir) + os.pathsep + env.get("PATH", ""),
                 "GITHUB_REPOSITORY": TARGET, "GH_TOKEN": "fixture-only",
                 "GITHUB_STEP_SUMMARY": str(summary), "RUN_ID": "987",
                 "RUN_ATTEMPT": attempt, "HEAD_SHA": event_head,
-                "SOURCE_EVENT": source_event, "SOURCE_REPOSITORY": source_repo,
-                "SOURCE_BRANCH": source_branch, "LIVE_SOURCE_SHA": live_sha,
-                "REF_FAILURE": str(ref_failure), "ARTIFACT_ID": artifact_id,
+                "SOURCE_EVENT": source_event,
+                "ARTIFACT_LIST": json.dumps({"artifacts": [{"id": artifact_id, "name": artifact_name}]
+                                             if artifact_id else []}),
                 "LIVE_JOB_ID": job_id, "LIVE_JOB_NAME": job_name,
                 "LIVE_STATE": live_state, "CLASSIFICATION_ZIP": str(archive),
                 "CALLS": str(calls), "POSTS": str(posts),
-                "EXPECTED_SOURCE_REF": f"repos/{source_repo}/git/ref/{encoded}",
-                "TARGET_REF": f"repos/{TARGET}/git/ref/{encoded}",
-                "SOURCE_REF_JSON": json.dumps({"object": {"sha": live_sha}}),
-                "TARGET_REF_JSON": json.dumps({"object": {"sha": event_head}}),
                 "TMPDIR": str(work),
             })
             bash = (r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt"
@@ -144,44 +123,70 @@ class RetryWorkflowTests(unittest.TestCase):
             return (calls.read_text() if calls.exists() else "",
                     summary.read_text() if summary.exists() else "", result.stdout)
 
-    def test_superseded_source_does_not_retry(self):
-        calls, summary, _ = self.exercise(retry=False, live_sha=NEW_SHA)
-        self.assertIn("git/ref/heads%2Ffix%2Fsource", calls)
-        self.assertIn("superseded", summary)
+    def test_disallowed_events_never_read_artifacts_or_write(self):
+        for event in ("pull_request", "pull_request_target", "merge_group", "", "unknown"):
+            with self.subTest(event=event):
+                calls, _, _ = self.exercise(retry=False, source_event=event)
+                self.assertEqual(calls, "")
 
-    def test_current_source_retries_despite_distinct_evaluated_merge(self):
-        self.exercise(retry=True)
-
-    def test_fork_uses_source_repository_not_same_named_target_branch(self):
-        self.exercise(retry=False, source_repo="contributor/fork", live_sha=NEW_SHA)
-        self.exercise(retry=True, source_repo="contributor/fork")
-
-    def test_branch_ref_is_encoded_once_and_not_executed(self):
-        branch = "fix/a#b%2Fc;$(printf-injected)"
-        calls, _, _ = self.exercise(retry=True, source_branch=branch)
-        self.assertIn("heads%2Ffix%2Fa%23b%252Fc%3B%24%28printf-injected%29", calls)
-
-    def test_missing_source_identity_does_not_retry(self):
-        for kwargs in ({"source_event": ""}, {"source_repo": ""},
-                       {"source_repo": "invalid"}, {"source_branch": ""},
-                       {"event_head": ""}, {"event_head": "invalid"}):
-            with self.subTest(kwargs=kwargs):
-                self.exercise(retry=False, **kwargs)
-
-    def test_unproven_source_lookup_does_not_retry(self):
-        for kwargs in ({"ref_failure": 1}, {"ref_failure": 4},
-                       {"ref_failure": 1, "live_sha": NEW_SHA},
-                       {"ref_failure": 4, "live_sha": NEW_SHA}, {"live_sha": ""},
-                       {"live_sha": "null"}, {"live_sha": "not-a-sha"}):
-            with self.subTest(kwargs=kwargs):
-                self.exercise(retry=False, **kwargs)
-
-    def test_push_manual_and_history_recovery_do_not_query_pr_source(self):
+    def test_only_maintenance_events_can_allocate_retry_worker(self):
+        job = WORKFLOW.read_text().split("\n  retry-on-eviction:\n", 1)[1]
+        condition = job.split("\n    if: >-\n", 1)[1].split("\n    runs-on:", 1)[0]
+        self.assertEqual(" ".join(condition.split()), (
+            "github.event.workflow_run.conclusion == 'failure' && "
+            "(github.event.workflow_run.event == 'push' || "
+            "github.event.workflow_run.event == 'workflow_dispatch' || "
+            "github.event.workflow_run.event == 'schedule')"
+        ))
         for event in ("push", "workflow_dispatch", "schedule"):
             with self.subTest(event=event):
-                calls, _, _ = self.exercise(retry=True, source_event=event,
-                                            source_repo="", source_branch="", live_sha=NEW_SHA)
-                self.assertNotIn("/git/ref/", calls)
+                self.exercise(retry=True, source_event=event)
+
+    def test_qualification_artifacts_preserve_diagnostics_without_arming_stock_retry(self):
+        source = (ROOT / ".github/workflows/ripr.yml").read_text()
+        upload = source.split("      - name: Upload gate classification\n", 1)[1].split("\n      - name:", 1)[0]
+        expected = "${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && 'ripr-gate-classification' || 'ripr-qualification-gate-classification' }}"
+        self.assertIn("          name: " + expected + "\n", upload)
+        self.assertIn("          path: ripr-gate-classification.env", upload)
+        calls, _, _ = self.exercise(retry=False, artifact_name="ripr-qualification-gate-classification")
+        self.assertEqual(len(calls.splitlines()), 1)
+        self.assertIn("actions/runs/987/artifacts?", calls)
+
+    def test_eviction_publishes_the_recovery_for_its_event(self):
+        # These are the production reporter and the classification writer it invokes.
+        source = (ROOT / ".github/workflows/ripr.yml").read_text()
+        functions = []
+        for name in ("write_gate_classification", "report_lane_failure"):
+            start = source.index(f"          {name}() {{\n")
+            end = source.index("\n          }\n", start) + len("\n          }")
+            functions.append(textwrap.dedent(source[start:end]))
+        script = "\n".join(functions) + "\nreport_lane_failure eviction\n"
+        for event, phrase in (("pull_request", "Remove the old boot label"),
+                              ("merge_group", "Re-run all jobs"),
+                              ("push", "gh run rerun 987 --failed"),
+                              ("workflow_dispatch", "gh run rerun 987 --failed"),
+                              ("", "Source event unrecognized")):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as tmp:
+                summary = Path(tmp) / "summary"
+                env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_SHA=SOURCE_SHA,
+                           GITHUB_RUN_ID="987", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=str(summary),
+                           lane_class="infra-no-proof", lane_name=LANE, lane_job_id="456",
+                           lane_evidence_source="fixture")
+                bash = (r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else shutil.which("bash"))
+                result = subprocess.run([bash, "-eu", "-c", script], cwd=tmp, env=env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                for output in (result.stdout, summary.read_text()):
+                    self.assertIn(phrase, output)
+                    if event in ("pull_request", "merge_group", ""):
+                        self.assertNotIn("--failed", output)
+                self.assertIn("classification=infra-no-proof",
+                              (Path(tmp) / "ripr-gate-classification.env").read_text())
+
+    def test_maintenance_receipt_is_bound_to_the_exact_event_head(self):
+        for source, classified in [("", SOURCE_SHA), ("0" * 40, "0" * 40), (SOURCE_SHA, "2" * 40)]:
+            with self.subTest(source=source, classified=classified):
+                self.exercise(retry=False, event_head=source, gate_head=classified)
 
     def test_retry_bound_and_duplicate_delivery_remain(self):
         for kwargs in ({"attempt": "2"}, {"live_state": "2 completed"},

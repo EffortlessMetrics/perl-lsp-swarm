@@ -10,10 +10,14 @@ import os
 import subprocess
 import re
 import sys
+import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
+
+import yaml
 
 SCRIPT = Path(__file__).with_name("evaluate_ci_gate.py")
 SPEC = importlib.util.spec_from_file_location("evaluate_ci_gate", SCRIPT)
@@ -797,44 +801,115 @@ class AggregateWiringTests(unittest.TestCase):
             "both heads must be exported before the step that compares them",
         )
 
-    def test_workflow_uses_one_unconditional_job_check(self) -> None:
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        start = workflow.index("  merge-gate:\n")
-        end = workflow.index("\n  # \u2500\u2500 UX Tests", start)
-        block = workflow[start:end]
-
-        self.assertIn("name: CI Gate (Advisory Aggregate)", block)
-        self.assertIn("if: always()", block)
-        self.assertIn("python3 scripts/ci/evaluate_ci_gate.py", block)
-        self.assertNotIn("github.event.pull_request.head.sha", block)
-        self.assertNotIn("statuses: write", block)
-        self.assertNotIn("ci/merge-gate", block)
-
-        needs_match = re.search(
-            r"\n    needs:\n(?P<items>(?:      - [^\n]+\n)+)",
-            block,
+    def test_aggregate_routes_only_authorized_prs_and_finalizes_failed_dependencies(self) -> None:
+        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_bytes())
+        jobs = workflow["jobs"]
+        guard = jobs["draft-pr-check"]
+        job = jobs["merge-gate"]
+        # The legacy qualification rollback publishes the validated full PR
+        # subject. Forward and shadow-withdrawal publish only the cold receipt.
+        producers = {
+            "legacy_execution": "${{ steps.bootstrap.outputs.legacy_execution }}",
+            "full_pr_subject": "${{ steps.guard.outputs.full_pr_subject }}",
+        }
+        fields = producers.keys() & guard["outputs"].keys()
+        self.assertEqual(1, len(fields), "ambiguous or absent authorized PR route")
+        field = fields.pop()
+        self.assertEqual(producers[field], guard["outputs"][field])
+        by_id = {step["id"]: step for step in guard["steps"] if "id" in step}
+        self.assertEqual("github.event_name == 'pull_request'", by_id["bootstrap"]["if"])
+        self.assertIn('exec bash --noprofile --norc -c "$PAID_PR_ENTRY"', by_id["bootstrap"]["run"])
+        self.assertEqual("${{ steps.bootstrap.outputs.legacy_execution }}", by_id["guard"]["env"]["LEGACY_EXECUTION"])
+        self.assertEqual("${{ steps.bootstrap.outputs.subject }}", by_id["guard"]["env"]["BOOTSTRAP_SUBJECT"])
+        self.assertEqual("${{ github.event.pull_request.head.sha }}", by_id["guard"]["env"]["PR_HEAD"])
+        expected = ("format('{0}:{1}:{2}:{3}:{4}', github.event.pull_request.base.sha, "
+                    "github.event.pull_request.head.sha, github.sha, github.run_id, github.run_attempt)")
+        self.assertEqual(
+            f"(github.event_name != 'pull_request' || (needs.draft-pr-check.outputs.{field} == {expected})) && (always())",
+            " ".join(job["if"].split()),
         )
-        self.assertIsNotNone(needs_match)
-        actual = tuple(
-            line.strip()[2:]
-            for line in needs_match.group("items").splitlines()
-        )
-        self.assertEqual(gate.EXPECTED_DEPENDENCIES, actual)
+        self.assertEqual("CI Gate (Advisory Aggregate)", job["name"])
+        self.assertEqual(gate.EXPECTED_DEPENDENCIES, tuple(job["needs"]))
+        self.assertEqual({"contents": "read", "pull-requests": "read", "actions": "read"}, job["permissions"])
+        self.assertNotIn("continue-on-error", job)
+        self.assertNotIn("ci/merge-gate", _merge_gate_block())
 
-    def test_policy_records_advisory_hardening_without_claiming_live_enforcement(self) -> None:
-        policy = (ROOT / ".ci/policies/required-checks.toml").read_text(
-            encoding="utf-8"
-        )
-        start = policy.index('name = "CI Gate (Advisory Aggregate)"')
-        end = policy.index("\n[[checks]]", start)
-        row = policy[start:end]
+    def test_guard_rejects_changed_pr_coordinates_before_publishing(self) -> None:
+        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_bytes())
+        guard = workflow["jobs"]["draft-pr-check"]
+        validate = next(step for step in guard["steps"] if step.get("id") == "guard")
+        publishes_full_subject = "full_pr_subject" in guard["outputs"]
+        frozen = "92928657bd97896f741f4cd92971a79dfa70c7f8"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "outputs"
+            for base in (frozen, "a" * 40):
+                coords = [base, TESTED_HEAD, NEWER_HEAD, "518", "1"]
+                correct = ":".join(coords)
+                wrong = [":".join(coords[:i] + [v] + coords[i + 1:])
+                         for i, v in enumerate(("b" * 40, NEWER_HEAD, TESTED_HEAD, "519", "2"))]
+                for received in [correct, "", *wrong]:
+                    with self.subTest(base=base, received=received):
+                        path.write_text("")
+                        result = subprocess.run(
+                            ["bash", "-c", validate["run"]], capture_output=True, text=True,
+                            env={**os.environ, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_OUTPUT": str(path),
+                                 "CI_BASE": base, "PR_HEAD": TESTED_HEAD, "GITHUB_SHA": NEWER_HEAD,
+                                 "GITHUB_RUN_ID": "518", "GITHUB_RUN_ATTEMPT": "1",
+                                 "LEGACY_EXECUTION": received if base == frozen else "",
+                                 "BOOTSTRAP_SUBJECT": received if base != frozen else ""},
+                        )
+                        self.assertEqual(result.returncode == 0, received == correct, result.stderr)
+                        outputs = path.read_text().splitlines()
+                        if received != correct:
+                            self.assertEqual([], outputs)
+                        else:
+                            self.assertIn("run_ci=true", outputs)
+                            self.assertEqual([line for line in outputs if line.startswith("full_pr_subject=")],
+                                             ["full_pr_subject=" + correct] if publishes_full_subject else [])
 
-        self.assertIn('applicability = "always-or-scoped-noop"', row)
-        self.assertIn("required = false", row)
-        self.assertIn('policy_role = "advisory"', row)
-        self.assertIn('enforcement = "neither"', row)
-        self.assertIn("#12911", row)
-        self.assertNotIn("required-promotion", row)
+    def test_selected_gate_summary_runs_the_classifier_and_propagates_its_exit(self) -> None:
+        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_bytes())
+        job = workflow["jobs"]["merge-gate"]
+        summary = job["steps"][-1]
+        self.assertEqual("always()", summary["if"])
+        self.assertNotIn("continue-on-error", summary)
+        self.assertEqual("python3 scripts/ci/evaluate_ci_gate.py", summary["run"])
+        self.assertEqual({"NEEDS_JSON": "${{ toJson(needs) }}", "EVENT_NAME": "${{ github.event_name }}",
+                          "PULL_REQUEST_DRAFT": "${{ github.event.pull_request.draft }}"}, summary["env"])
+        for outcome in ("success", "skipped", "failure", "cancelled", "missing"):
+            needs = applicable_needs(shard_result=outcome)
+            if outcome == "missing":
+                del needs["merge-gate-shards"]
+            with self.subTest(outcome=outcome):
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", summary["run"]], cwd=ROOT,
+                    env={"PATH": os.environ["PATH"], "NEEDS_JSON": json.dumps(needs), "EVENT_NAME": "merge_group"},
+                    text=True, capture_output=True,
+                )
+                self.assertEqual(0 if outcome == "success" else 1, result.returncode, result.stderr)
+                if outcome != "success":
+                    self.assertIn("merge-gate-shards=" + outcome, result.stdout)
+
+    def test_policy_records_the_applicable_advisory_events_and_routing(self) -> None:
+        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_bytes())
+        policy = tomllib.loads((ROOT / ".ci/policies/required-checks.toml").read_text())
+        name = workflow["jobs"]["merge-gate"]["name"]
+        (row,) = (check for check in policy["checks"] if check["name"] == name)
+        events = {"pull_request", "push", "merge_group", "workflow_dispatch"}
+        self.assertEqual(events, set(workflow[True]))
+        self.assertEqual(events, set(row["events"]))
+        self.assertEqual({"branches": ["main"], "types": ["labeled"]}, workflow[True]["pull_request"])
+        self.assertEqual({"branches": ["main", "master"]}, workflow[True]["push"])
+        self.assertEqual({"types": ["checks_requested"]}, workflow[True]["merge_group"])
+        self.assertEqual(".github/workflows/ci.yml", row["workflow"])
+        self.assertEqual("merge-gate", row["job"])
+        self.assertEqual("repository-job", row["producer"])
+        self.assertEqual("propagate", row["workflow_result"])
+        self.assertIs(row["required"], False)
+        self.assertEqual("conditional", row["applicability"])
+        self.assertEqual("advisory", row["policy_role"])
+        self.assertEqual("neither", row["enforcement"])
+        self.assertIn("#12911", row["reason"])
 
 
 class ReplacementRunFilterTests(unittest.TestCase):

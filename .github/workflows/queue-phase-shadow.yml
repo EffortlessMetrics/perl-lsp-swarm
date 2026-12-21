@@ -1,0 +1,38 @@
+name: Observe native queue phase
+
+on:
+  workflow_run:
+    workflows: [CI, EM CI Routed Rust, ripr, Merge Queue Title Check]
+    types: [in_progress, completed]
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Observe native product checks
+    if: >-
+      github.repository_id == '1244101844' && github.ref == 'refs/heads/main' &&
+      (github.event.action == 'completed' || github.event.workflow_run.run_attempt > 1) &&
+      github.event.workflow_run.event == 'merge_group' &&
+      github.event.workflow_run.head_repository.id == 1244101844 &&
+      startsWith(github.event.workflow_run.head_branch, 'gh-readonly-queue/main/pr-')
+    concurrency:
+      group: native-phase-shadow-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      checks: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/ci/queue_phase_shadow.py
+      - name: Observe the five current native checks from protected main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB scripts/ci/queue_phase_shadow.py

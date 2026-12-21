@@ -56,8 +56,11 @@ def check_route(text):
     event = block(text, "  pull_request:", r"^  \S")
     if set(re.findall(r"^    ([\w-]+):", event, re.M)) != {"branches", "paths"}:
         raise AssertionError("doctor PR trigger must keep the default update activity types")
-    if "    branches: [main, master]" not in event.splitlines():
-        raise AssertionError("doctor regressions must run for PRs to main and master")
+    if "    branches: [master]" not in event.splitlines():
+        raise AssertionError("doctor regressions must retain the master PR route")
+    native = block(text, "  workflow_call:", r"^  \S")
+    if f"jobs.{JOB}.outputs.group_subject" not in native:
+        raise AssertionError("doctor self-test must join the native group result")
     paths = block(event, "    paths:", r"^    \S")
     if re.search(r"^      - ['\"]?!", paths, re.M):
         raise AssertionError("negative PR paths can exclude doctor changes")
@@ -95,8 +98,9 @@ class JustDoctorWorkflowTests(unittest.TestCase):
         text = WORKFLOW.read_text()
         for before, after in (
             ("  pull_request:\n", "  pull_request:\n    types: [closed]\n"),
-            ("    branches: [main, master]", "    branches: [unrelated]"),
+            ("    branches: [master]", "    branches: [unrelated]"),
             ("    paths:", "    paths-ignore:"),
+            (f"jobs.{JOB}.outputs.group_subject", "jobs.absent.outputs.group_subject"),
             (f"  {JOB}:\n", f"  {JOB}:\n    if: false\n"),
             (f"  {JOB}:\n", f"  {JOB}:\n    continue-on-error: true\n"),
             (INSTALL.splitlines()[0], INSTALL.splitlines()[0] + "\n        if: false"),

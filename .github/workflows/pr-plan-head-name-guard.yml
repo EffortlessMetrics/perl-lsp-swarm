@@ -4,7 +4,9 @@
 # GitHub documents as possibly not triggering when the pull request HEAD branch
 # name looks like a commit SHA. The suppressed event never starts a run, so the
 # suppressed workflow itself cannot surface the gap. This sentinel instead runs
-# on the pull_request event and classifies only the event payload string:
+# on the master pull_request event and classifies only the event payload string.
+# On main, pr-title-admission.yml classifies the verified source branch on
+# explicit queue admission, sharing that runner and reporting an advisory step:
 #
 # - no checkout of any ref and no actions of any kind;
 # - nothing executed from any ref except this evaluator;
@@ -28,7 +30,7 @@ on:
   # `branches:` selects the pull request BASE branch and plays no role in the
   # SHA-like head-name suppression this guard surfaces.
   pull_request:
-    branches: [master, main]
+    branches: [master]
     types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
