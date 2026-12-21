@@ -623,7 +623,7 @@ fn split_lines_for_range_validation(source: &str) -> Vec<&str> {
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 mod supported_lines_comment_tests {
     use super::{FormatConfig, FormatRequestTarget, target_has_only_supported_lines};
 
@@ -1073,7 +1073,7 @@ const fn keyword_spacing_name(value: KeywordSpacing) -> &'static str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 mod tests {
     use super::*;
 

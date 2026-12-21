@@ -136,6 +136,7 @@ pub const MIDDLE_LTR_MASK: BidiClassMask = BidiClassMask(
 pub const MIDDLE_RTL_MASK: BidiClassMask = BidiClassMask(
     bc_mask(Bc::RightToLeft)
         | bc_mask(Bc::ArabicLetter)
+        | bc_mask(Bc::ArabicNumber)
         | bc_mask(Bc::EuropeanNumber)
         | bc_mask(Bc::EuropeanSeparator)
         | bc_mask(Bc::CommonSeparator)
@@ -279,7 +280,7 @@ const MARK_RANGES: &[(u32, u32)] = &[
     (0x0F86, 0x0F87),
     (0x0F8D, 0x0F97),
     (0x0F99, 0x0FBC),
-    (0x0FC6, 0xFC6F),
+    (0x0FC6, 0x0FC6),
     (0x102D, 0x1030),
     (0x1032, 0x1037),
     (0x1039, 0x103A),
@@ -640,6 +641,7 @@ mod tests {
         for value in [
             Bc::RightToLeft,
             Bc::ArabicLetter,
+            Bc::ArabicNumber,
             Bc::EuropeanNumber,
             Bc::EuropeanSeparator,
             Bc::CommonSeparator,
@@ -669,6 +671,11 @@ mod tests {
         assert!(!adapter.bidi_class('a').is_nonspacing_mark());
         assert!(adapter.bidi_class('5').is_european_number());
         assert!(!adapter.bidi_class('a').is_european_number());
+        // The Tibetan mark range must stay a single code point: ordinary
+        // CJK/kana letters are not marks (Graphite/CodeRabbit, PR #19760).
+        assert!(adapter.is_mark('\u{0FC6}'));
+        assert!(!adapter.is_mark('\u{65E5}'));
+        assert!(!adapter.is_mark('\u{30FC}'));
         assert!(adapter.bidi_class('\u{0660}').is_arabic_number());
         assert!(!adapter.bidi_class('5').is_arabic_number());
         assert!(RTL_MASK.intersects(adapter.bidi_class('\u{0627}').to_mask()));
