@@ -56,7 +56,8 @@ exec /bin/bash "$@"
         path.chmod(0o755)
 
     def run_mode(self, mode):
-        return subprocess.run(['/bin/bash', 'scripts/ci/ripr-hosted-guidance.sh', mode],
+        return subprocess.run(['/bin/bash', 'scripts/ci/ripr-hosted-guidance.sh', mode,
+                               '--timeout-seconds', '3600'],
                               cwd=self.root, env=self.env, capture_output=True)
 
     def test_both_paths_preserve_environment_without_argv_or_log_leaks(self):
@@ -95,7 +96,7 @@ exec /bin/bash "$@"
         path = self.root/'snapshot'
         path.write_bytes(b'broken')
         result = subprocess.run(['/usr/bin/python3', str(self.root/'scripts/ci/ripr-hosted-guidance.py'),
-                                 str(path), 'fallback'], env=self.env, capture_output=True)
+                                 str(path), 'fallback', '3600'], env=self.env, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root/'out').exists())
         self.assertFalse(path.exists())

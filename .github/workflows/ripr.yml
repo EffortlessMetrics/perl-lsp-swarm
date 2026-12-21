@@ -963,7 +963,7 @@ jobs:
         # the host steps that follow. Same command and 3600s bound as before.
         shell: bash
         run: |
-          bash scripts/ci/ripr-hosted-guidance.sh primary
+          bash scripts/ci/ripr-hosted-guidance.sh primary --timeout-seconds 3600
 
       - name: Generate impacted evidence
         if: always()
@@ -1314,7 +1314,7 @@ jobs:
         # ubuntu-24.04 host with the same unbounded guidance child.
         shell: bash
         run: |
-          bash scripts/ci/ripr-hosted-guidance.sh fallback
+          bash scripts/ci/ripr-hosted-guidance.sh fallback --timeout-seconds 3600
 
       - name: Generate impacted evidence
         if: always()

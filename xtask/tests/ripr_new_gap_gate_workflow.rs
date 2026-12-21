@@ -290,6 +290,15 @@ fn install_subject_guard(sandbox: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn install_guidance_transport(sandbox: &std::path::Path) -> Result<()> {
+    let scripts = sandbox.join("scripts/ci");
+    fs::create_dir_all(&scripts)?;
+    for name in ["ripr-hosted-guidance.sh", "ripr-hosted-guidance.py"] {
+        fs::copy(project_root()?.join("scripts/ci").join(name), scripts.join(name))?;
+    }
+    Ok(())
+}
+
 fn subject_environment(command: &mut Command) -> &mut Command {
     command
         .env("GITHUB_EVENT_NAME", "pull_request")
@@ -973,6 +982,7 @@ fn run_fallback_path(quality_gate_fails: bool) -> Result<FallbackPathEvidence> {
 
     let sandbox = tempfile::tempdir().context("creating fallback path sandbox")?;
     install_subject_guard(sandbox.path())?;
+    install_guidance_transport(sandbox.path())?;
     let calls = sandbox.path().join("fallback-calls");
     let checkout_marker = sandbox.path().join("checkout-marker");
     let summary = sandbox.path().join("summary.md");
@@ -1094,6 +1104,9 @@ sudo() {
 "#,
     );
     script.push_str(subject_git_shim());
+    // The guidance transport execs its restored command through a child
+    // shell, so the sudo/cargo shims must survive that boundary.
+    script.push_str("\nexport -f sudo cargo\n");
     script.push_str("\ncheckout_action\n");
     script.push_str(&annotation);
     script.push_str("\n");
