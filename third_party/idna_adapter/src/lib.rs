@@ -292,7 +292,6 @@ const MARK_RANGES: &[(u32, u32)] = &[
     (0x1085, 0x1086),
     (0x108D, 0x108D),
     (0x109D, 0x109D),
-    (0x1160, 0x11FF),
     (0x135D, 0x135F),
     (0x1712, 0x1714),
     (0x1732, 0x1734),
@@ -676,6 +675,10 @@ mod tests {
         assert!(adapter.is_mark('\u{0FC6}'));
         assert!(!adapter.is_mark('\u{65E5}'));
         assert!(!adapter.is_mark('\u{30FC}'));
+        // Hangul jamo are letters (Lo), not marks (Graphite, PR #19760).
+        assert!(!adapter.is_mark('\u{1161}'));
+        assert!(!adapter.is_mark('\u{11A8}'));
+        assert!(adapter.bidi_class('\u{1161}').is_ltr());
         assert!(adapter.bidi_class('\u{0660}').is_arabic_number());
         assert!(!adapter.bidi_class('5').is_arabic_number());
         assert!(RTL_MASK.intersects(adapter.bidi_class('\u{0627}').to_mask()));
