@@ -152,10 +152,35 @@ pub(super) fn keep_text_reference_match(
     sigil: Option<char>,
     include_declaration: bool,
 ) -> bool {
+    keep_text_reference_match_with_proven(
+        line,
+        match_start,
+        match_end,
+        sigil,
+        include_declaration,
+        None,
+    )
+}
+
+fn keep_text_reference_match_with_proven(
+    line: &str,
+    match_start: usize,
+    match_end: usize,
+    sigil: Option<char>,
+    include_declaration: bool,
+    proven_kind: Option<SourceRegionKind>,
+) -> bool {
     if !valid_span(line, match_start, match_end) {
         return false;
     }
-    let context = line_match_context(line, match_start);
+    // #19207: a range already proven Code by the region index stays code even
+    // when the line-local scan sees a `#` from a regex (`s/#.*//;`) earlier on
+    // the line. Other proven kinds keep the line-local authority.
+    let context = if proven_kind == Some(SourceRegionKind::Code) {
+        LineMatchContext::Code
+    } else {
+        line_match_context(line, match_start)
+    };
     if matches!(context, LineMatchContext::Comment | LineMatchContext::SingleString) {
         return false;
     }
@@ -262,25 +287,26 @@ where
             while let Some(idx) = line.get(start..).and_then(|tail| tail.find(needle)) {
                 let byte_pos = start + idx;
                 let match_end = byte_pos + needle_bytes.len();
+                let proven_kind = text_match_proven_kind(
+                    &region_index,
+                    line_offset + byte_pos,
+                    line_offset + match_end,
+                );
                 if is_reference_ident_boundary(line_bytes, byte_pos, needle_bytes.len())
-                    && text_match_region_is_reportable(
-                        &region_index,
-                        line_offset + byte_pos,
-                        line_offset + match_end,
-                        sigil,
-                    )
+                    && text_match_kind_is_reportable(proven_kind, sigil)
                     && keep_callable_declaration(
                         declarations,
                         line_offset + byte_pos,
                         line_offset + match_end,
                         query,
                     )
-                    && keep_text_reference_match(
+                    && keep_text_reference_match_with_proven(
                         line,
                         byte_pos,
                         match_end,
                         sigil,
                         query.include_declaration,
+                        proven_kind,
                     )
                 {
                     let (range_start, range_end) =
@@ -314,20 +340,22 @@ where
 /// occurrences because it did not model quote-like bodies (#18762 review).
 /// Literal words and sigil-less (sub) queries inside them stay excluded, as do
 /// all queries in POD, heredoc, and `__DATA__` regions.
-fn text_match_region_is_reportable(
+fn text_match_proven_kind(
     region_index: &SourceRegionIndex,
     start: usize,
     end: usize,
-    sigil: Option<char>,
-) -> bool {
-    let interpolating_variable = matches!(sigil, Some('$' | '@' | '%'));
+) -> Option<SourceRegionKind> {
     match region_index.classify_range(start, end) {
-        RangeClassification::Proven {
-            kind: SourceRegionKind::Code | SourceRegionKind::StringLiteral,
-        } => true,
-        RangeClassification::Proven {
-            kind: SourceRegionKind::QuoteLike | SourceRegionKind::RegexLike,
-        } => interpolating_variable,
+        RangeClassification::Proven { kind } => Some(kind),
+        _ => None,
+    }
+}
+
+fn text_match_kind_is_reportable(kind: Option<SourceRegionKind>, sigil: Option<char>) -> bool {
+    let interpolating_variable = matches!(sigil, Some('$' | '@' | '%'));
+    match kind {
+        Some(SourceRegionKind::Code | SourceRegionKind::StringLiteral) => true,
+        Some(SourceRegionKind::QuoteLike | SourceRegionKind::RegexLike) => interpolating_variable,
         _ => false,
     }
 }
@@ -1403,6 +1431,26 @@ mod tests {
             assert!(keep_text_reference_match(line, start, start + 4, Some(sigil), true));
             assert!(!keep_text_reference_match(line, start, start + 4, None, true));
         }
+        Ok(())
+    }
+
+    #[test]
+    #[test]
+    fn text_tier_keeps_code_after_regex_hash() -> Result<(), Box<dyn Error>> {
+        // #19207: code after `s/#.*//;` on the same line is proven Code by the
+        // region index and must survive, while a real comment stays dropped.
+        let doc = concat!(
+            "sub target_sub { return 1; }\n",
+            "my $s = \"ab\"; $s =~ s/#.*//; target_sub();\n",
+            "my $sep = '#'; target_sub();\n",
+            "my $x = 1; # target_sub();\n",
+        );
+        let hits = scan(&[("file:///regex_hash.pl", doc)], "target_sub", None, 50);
+        let mut lines = Vec::new();
+        for hit in &hits {
+            lines.push(start_of(hit)?.0);
+        }
+        assert_eq!(lines, vec![0, 1, 2]);
         Ok(())
     }
 
