@@ -732,7 +732,8 @@ fn count_same_path(input: &InputManifest) -> usize {
 }
 
 fn list_files(repo: &Path, commit: &str) -> Result<Vec<String>> {
-    let out = git(repo, &["ls-tree", "-r", "-z", "--full-tree", "--name-only", commit], None, None)?;
+    let out =
+        git(repo, &["ls-tree", "-r", "-z", "--full-tree", "--name-only", commit], None, None)?;
     Ok(out.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect())
 }
 
@@ -994,7 +995,8 @@ fn rederive_core_join(repo: &Path, join: &str, projected_tree: &str) -> Result<S
     }
     content.push('\n');
     content.push_str(message);
-    let sha = git(repo, &["hash-object", "-t", "commit", "--stdin"], Some(content.as_bytes()), None)?;
+    let sha =
+        git(repo, &["hash-object", "-t", "commit", "--stdin"], Some(content.as_bytes()), None)?;
     Ok(sha.trim().to_string())
 }
 
@@ -1012,7 +1014,16 @@ pub fn verify_join(config: VerifyJoinConfig) -> Result<()> {
     // from caller-supplied values alone.
     let control_out = git(
         &repo,
-        &["ls-tree", "-r", "-z", "--full-tree", "--name-only", &join, "--", ".github/publication-sync/"],
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            "--name-only",
+            &join,
+            "--",
+            ".github/publication-sync/",
+        ],
         None,
         None,
     )?;
@@ -2034,7 +2045,10 @@ mod tests {
         let fixture = make_fixture()?;
         let subdir = fixture.repo.join("app");
         fs::create_dir_all(&subdir)?;
-        assert_eq!(list_files(&subdir, &fixture.source)?, list_files(&fixture.repo, &fixture.source)?);
+        assert_eq!(
+            list_files(&subdir, &fixture.source)?,
+            list_files(&fixture.repo, &fixture.source)?
+        );
         assert_eq!(
             tree_entry(&subdir, &fixture.source, "docs/old.md")?,
             tree_entry(&fixture.repo, &fixture.source, "docs/old.md")?
