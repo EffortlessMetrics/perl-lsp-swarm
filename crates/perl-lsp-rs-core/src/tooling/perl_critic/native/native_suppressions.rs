@@ -404,8 +404,10 @@ fn selectors(rules: &str) -> impl Iterator<Item = &str> {
 /// and the re-enable is silently lost.
 ///
 /// `base_line` is the zero-based line of the region's first character; each
-/// returned line carries its own absolute line, counted with the same
-/// `\n` / `\r\n` / lone-`\r` convention as [`line_for_offset`].
+/// returned line carries its own absolute line. The region is split on
+/// `\r\n`, `\n`, and lone `\r` so directives embedded after a lone `\r` are
+/// still discovered, but the line counter advances only on breaks containing
+/// `\n`, matching [`line_for_offset`] and the finding-side line authority.
 fn comment_lines(region: &str, base_line: u32) -> Vec<(u32, &str)> {
     let bytes = region.as_bytes();
     let mut lines = Vec::new();
@@ -414,16 +416,17 @@ fn comment_lines(region: &str, base_line: u32) -> Vec<(u32, &str)> {
     let mut cursor = 0usize;
 
     while cursor < bytes.len() {
-        let break_len = match bytes[cursor] {
-            b'\r' if bytes.get(cursor + 1) == Some(&b'\n') => 2,
-            b'\r' | b'\n' => 1,
+        let (break_len, advances_line) = match bytes[cursor] {
+            b'\r' if bytes.get(cursor + 1) == Some(&b'\n') => (2, true),
+            b'\r' => (1, false),
+            b'\n' => (1, true),
             _ => {
                 cursor += 1;
                 continue;
             }
         };
         lines.push((line, &region[start..cursor]));
-        line += 1;
+        line += u32::from(advances_line);
         cursor += break_len;
         start = cursor;
     }
@@ -434,34 +437,18 @@ fn comment_lines(region: &str, base_line: u32) -> Vec<(u32, &str)> {
     lines
 }
 
-/// Zero-based line of `offset`, counting `\n`, `\r\n` and lone `\r` as breaks.
+/// Zero-based line of `offset`, counting `\n` only.
 ///
 /// Directive lines are compared against `CriticFinding` positions, which are
-/// produced by `native::position_for_byte_offset` and count `\n` only. The two
-/// agree for LF and CRLF sources — every real input this ships against. They
-/// diverge only for lone-`\r` (classic Mac) line endings, where this counter
-/// runs ahead and a directive therefore covers fewer findings than the author
-/// wrote. That direction is fail-closed: a suppression can go unapplied, but a
-/// directive can never reach back and suppress a finding above itself.
-/// Unifying both on one line authority is a parser-wide change and is not in
-/// this claim.
+/// produced by `native::position_for_byte_offset` and also count `\n` only,
+/// so both sides share one line authority: LF and CRLF sources count each
+/// line once (CRLF via its `\n`), and lone `\r` never advances the line on
+/// either side.
 fn line_for_offset(source: &str, offset: usize) -> u32 {
-    let bytes = source.as_bytes();
-    let mut line = 0;
-    let mut cursor = 0;
-    let limit = offset.min(bytes.len());
-    while cursor < limit {
-        match bytes[cursor] {
-            b'\r' => {
-                line += 1;
-                cursor += usize::from(cursor + 1 < limit && bytes[cursor + 1] == b'\n');
-            }
-            b'\n' => line += 1,
-            _ => {}
-        }
-        cursor += 1;
-    }
-    line
+    source.as_bytes()[..offset.min(source.len())]
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .count() as u32
 }
 
 #[cfg(test)]
@@ -910,13 +897,45 @@ PAYLOAD
     }
 
     #[test]
-    fn line_evidence_handles_crlf_and_lone_cr_without_double_counting() {
+    fn crlf_counts_once_and_lone_cr_does_not_advance_lf_line() {
         let map =
             CriticSuppressionMap::from_source("my $x = 1;\r\nmy $y = 2;\r## no critic PL100\r");
         assert_eq!(map.suppressions().len(), 1);
-        assert_eq!(map.suppressions()[0].line, 2);
-        assert!(map.suppressions()[0].covers_line(2));
-        assert!(!map.suppressions()[0].covers_line(1));
+        assert_eq!(map.suppressions()[0].line, 1);
+        assert!(map.suppressions()[0].covers_line(1));
+        assert!(!map.suppressions()[0].covers_line(0));
+    }
+
+    #[test]
+    fn mixed_cr_re_enable_closes_at_its_lf_line() {
+        let map = CriticSuppressionMap::from_source(
+            "## no critic PL100\n# filler\r# filler\r## use critic\neval $x;\n",
+        );
+        assert_eq!(map.suppressions().len(), 1);
+        assert_eq!(map.suppressions()[0].line, 0);
+        assert_eq!(map.suppressions()[0].scope, CriticSuppressionScope::UntilLine(1));
+        assert!(!map.suppresses(&raw_finding_on_line("PL100", 2)));
+    }
+
+    #[test]
+    fn lf_re_enable_closes_at_its_lf_line() {
+        let map = CriticSuppressionMap::from_source(
+            "## no critic PL100\n# filler\n# filler\n## use critic\neval $x;\n",
+        );
+        assert_eq!(map.suppressions().len(), 1);
+        assert_eq!(map.suppressions()[0].scope, CriticSuppressionScope::UntilLine(3));
+        assert!(map.suppresses(&raw_finding_on_line("PL100", 2)));
+        assert!(!map.suppresses(&raw_finding_on_line("PL100", 4)));
+    }
+
+    #[test]
+    fn mixed_cr_without_re_enable_stays_active_to_end_of_file() {
+        let map = CriticSuppressionMap::from_source(
+            "## no critic PL100\n# filler\r# filler\neval $x;\n",
+        );
+        assert_eq!(map.suppressions().len(), 1);
+        assert_eq!(map.suppressions()[0].scope, CriticSuppressionScope::ToEndOfFile);
+        assert!(map.suppresses(&raw_finding_on_line("PL100", 2)));
     }
 
     #[test]
