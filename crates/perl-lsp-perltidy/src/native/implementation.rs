@@ -11,10 +11,10 @@ use super::config::{
 };
 pub(crate) use super::counters;
 use super::doc::FormatDoc;
+use super::result;
 use super::result::{
     FormatDiagnostic, FormatDiagnosticSeverity, FormatResult, TextEdit, TextPosition, TextRange,
 };
-use super::result;
 
 use crate::native::inferred_line_ending;
 use perl_parser_core::{ParseError, ParseStopCause};
