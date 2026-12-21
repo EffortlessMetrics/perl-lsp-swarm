@@ -16,10 +16,10 @@
 //!   The full (non-capped) build is unaffected only if it also resolves
 //!   this patch; see the workspace root Cargo.toml note.
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 
 /// Joining_Type values needed by the `idna` crate's checks.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 enum Jt {
     NonJoining = 0,
@@ -75,7 +75,7 @@ impl JoiningTypeMask {
 }
 
 /// Bidi_Class values distinguished by the masks below.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 enum Bc {
     LeftToRight = 0,
@@ -578,5 +578,112 @@ impl Adapter {
         iter: I,
     ) -> impl Iterator<Item = char> + 'delegate {
         iter.flat_map(char::to_lowercase)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bc(value: Bc) -> BidiClass {
+        BidiClass(value)
+    }
+
+    #[test]
+    fn joining_masks_cover_exactly_their_named_types() {
+        assert_eq!(jt_mask(Jt::NonJoining), 1);
+        assert_eq!(jt_mask(Jt::Transparent), 2);
+        assert_eq!(jt_mask(Jt::JoinCausing), 32);
+        assert!(LEFT_OR_DUAL_JOINING_MASK.intersects(JoiningType(Jt::LeftJoining).to_mask()));
+        assert!(LEFT_OR_DUAL_JOINING_MASK.intersects(JoiningType(Jt::DualJoining).to_mask()));
+        assert!(!LEFT_OR_DUAL_JOINING_MASK.intersects(JoiningType(Jt::RightJoining).to_mask()));
+        assert!(RIGHT_OR_DUAL_JOINING_MASK.intersects(JoiningType(Jt::RightJoining).to_mask()));
+        assert!(RIGHT_OR_DUAL_JOINING_MASK.intersects(JoiningType(Jt::DualJoining).to_mask()));
+        assert!(!RIGHT_OR_DUAL_JOINING_MASK.intersects(JoiningType(Jt::LeftJoining).to_mask()));
+        assert!(JoiningType(Jt::Transparent).is_transparent());
+        assert!(!JoiningType(Jt::NonJoining).is_transparent());
+    }
+
+    #[test]
+    fn bidi_masks_cover_exactly_their_named_classes() {
+        assert_eq!(bc_mask(Bc::LeftToRight), 1);
+        assert_eq!(bc_mask(Bc::BoundaryNeutral), 512);
+        for value in [Bc::RightToLeft, Bc::ArabicLetter, Bc::ArabicNumber] {
+            assert!(RTL_MASK.intersects(bc(value).to_mask()), "{value:?}");
+        }
+        assert!(!RTL_MASK.intersects(bc(Bc::LeftToRight).to_mask()));
+        for value in [Bc::LeftToRight, Bc::RightToLeft, Bc::ArabicLetter] {
+            assert!(FIRST_BC_MASK.intersects(bc(value).to_mask()), "{value:?}");
+        }
+        assert!(!FIRST_BC_MASK.intersects(bc(Bc::EuropeanNumber).to_mask()));
+        for value in [Bc::LeftToRight, Bc::EuropeanNumber] {
+            assert!(LAST_LTR_MASK.intersects(bc(value).to_mask()), "{value:?}");
+        }
+        assert!(!LAST_LTR_MASK.intersects(bc(Bc::RightToLeft).to_mask()));
+        for value in [Bc::RightToLeft, Bc::ArabicLetter, Bc::EuropeanNumber, Bc::ArabicNumber] {
+            assert!(LAST_RTL_MASK.intersects(bc(value).to_mask()), "{value:?}");
+        }
+        assert!(!LAST_RTL_MASK.intersects(bc(Bc::LeftToRight).to_mask()));
+        for value in [
+            Bc::LeftToRight,
+            Bc::EuropeanNumber,
+            Bc::EuropeanSeparator,
+            Bc::CommonSeparator,
+            Bc::EuropeanTerminator,
+            Bc::OtherNeutral,
+            Bc::BoundaryNeutral,
+            Bc::NonspacingMark,
+        ] {
+            assert!(MIDDLE_LTR_MASK.intersects(bc(value).to_mask()), "{value:?}");
+        }
+        assert!(!MIDDLE_LTR_MASK.intersects(bc(Bc::RightToLeft).to_mask()));
+        for value in [
+            Bc::RightToLeft,
+            Bc::ArabicLetter,
+            Bc::EuropeanNumber,
+            Bc::EuropeanSeparator,
+            Bc::CommonSeparator,
+            Bc::EuropeanTerminator,
+            Bc::OtherNeutral,
+            Bc::BoundaryNeutral,
+            Bc::NonspacingMark,
+        ] {
+            assert!(MIDDLE_RTL_MASK.intersects(bc(value).to_mask()), "{value:?}");
+        }
+        assert!(!MIDDLE_RTL_MASK.intersects(bc(Bc::LeftToRight).to_mask()));
+    }
+
+    #[test]
+    fn adapter_classifies_marks_virama_bidi_and_joining() {
+        let adapter = Adapter::new();
+        assert!(adapter.is_mark('\u{0300}'));
+        assert!(adapter.is_mark('\u{036F}'));
+        assert!(!adapter.is_mark('a'));
+        assert!(adapter.is_virama('\u{094D}'));
+        assert!(!adapter.is_virama('\u{0300}'));
+        assert!(adapter.joining_type('\u{0300}').is_transparent());
+        assert!(!adapter.joining_type('a').is_transparent());
+        assert!(adapter.bidi_class('a').is_ltr());
+        assert!(!adapter.bidi_class('\u{05D0}').is_ltr());
+        assert!(adapter.bidi_class('\u{0300}').is_nonspacing_mark());
+        assert!(!adapter.bidi_class('a').is_nonspacing_mark());
+        assert!(adapter.bidi_class('5').is_european_number());
+        assert!(!adapter.bidi_class('a').is_european_number());
+        assert!(adapter.bidi_class('\u{0660}').is_arabic_number());
+        assert!(!adapter.bidi_class('5').is_arabic_number());
+        assert!(RTL_MASK.intersects(adapter.bidi_class('\u{0627}').to_mask()));
+        assert!(FIRST_BC_MASK.intersects(adapter.bidi_class('\u{0627}').to_mask()));
+    }
+
+    #[test]
+    fn adapter_mapping_lowercases_without_changing_ascii() {
+        let adapter = Adapter;
+        let mapped: String = adapter.map_normalize("ÄBC-\u{0391}".chars()).collect();
+        assert_eq!(mapped, "äbc-\u{03B1}");
+        let validated: String = adapter.normalize_validate("Example.COM".chars()).collect();
+        assert_eq!(validated, "example.com");
+        let defaulted = Adapter::default();
+        let again: String = defaulted.normalize_validate("LOCALHOST".chars()).collect();
+        assert_eq!(again, "localhost");
     }
 }

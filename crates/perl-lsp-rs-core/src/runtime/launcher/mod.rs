@@ -171,9 +171,18 @@ fn init_logging_with_log_path(default_filter: &str, log_path: Option<String>) {
 pub fn shutdown_logging() {
     #[cfg(feature = "logging")]
     {
-        let writer_guard = lock_log_file_guard().take();
-        drop(writer_guard);
+        let _guard_drained = shutdown_logging_drains_guard();
     }
+}
+
+/// Takes and drops the rolling-file writer guard, returning whether one was
+/// installed. Split out so tests can assert the drain discriminatively.
+#[cfg(feature = "logging")]
+fn shutdown_logging_drains_guard() -> bool {
+    let writer_guard = lock_log_file_guard().take();
+    let drained = writer_guard.is_some();
+    drop(writer_guard);
+    drained
 }
 
 fn env_truthy(var_name: &str) -> Option<bool> {
@@ -1885,6 +1894,24 @@ mod tests {
         assert!(
             rolling_log_contains_token(poison_dir.path(), POISON_TOKEN)?,
             "rolling log must contain marker {POISON_TOKEN} after shutdown recovers a poisoned mutex"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "logging")]
+    #[test]
+    #[serial_test::serial]
+    fn shutdown_logging_drains_guard_reports_whether_a_guard_was_installed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let _writer = install_test_file_guard(dir.path(), "guard-drain-flag")?;
+        assert!(
+            super::shutdown_logging_drains_guard(),
+            "draining must report true when a writer guard was installed"
+        );
+        assert!(
+            !super::shutdown_logging_drains_guard(),
+            "draining with no guard installed must report false"
         );
         Ok(())
     }
