@@ -169,10 +169,7 @@ fn init_logging_with_log_path(default_filter: &str, log_path: Option<String>) {
 /// exits. Call this from the server shutdown path so final diagnostics are not
 /// lost to process teardown.
 pub fn shutdown_logging() {
-    #[cfg(feature = "logging")]
-    {
-        let _guard_drained = shutdown_logging_drains_guard();
-    }
+    let _guard_drained = shutdown_logging_drains_guard();
 }
 
 /// Takes and drops the rolling-file writer guard, returning whether one was
@@ -183,6 +180,12 @@ fn shutdown_logging_drains_guard() -> bool {
     let drained = writer_guard.is_some();
     drop(writer_guard);
     drained
+}
+
+/// Without the rolling-file appender there is no writer guard to drain.
+#[cfg(not(feature = "logging"))]
+fn shutdown_logging_drains_guard() -> bool {
+    false
 }
 
 fn env_truthy(var_name: &str) -> Option<bool> {
