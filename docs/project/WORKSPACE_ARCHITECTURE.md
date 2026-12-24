@@ -309,7 +309,7 @@ opt-level = 1                    # Slight optimization for dev builds
 opt-level = 3
 lto = true                       # Full link-time optimization
 codegen-units = 1                # Maximum optimization, slower compile
-strip = "debuginfo"              # Smaller binaries
+strip = "symbols"                # Smaller binaries
 
 [profile.bench]
 inherits = "release"
@@ -398,7 +398,7 @@ check targets, and convenience wrappers. Key recipes:
 ### Nix
 
 The project uses Nix flakes for reproducible development environments. The
-`flake.nix` pins Rust 1.95.0 (the project's MSRV) and provides all CI tools:
+`flake.nix` pins Rust 1.100.0 (the project's MSRV) and provides all CI tools:
 `just`, `cargo-nextest`, `cargo-audit`, `gh`, `jq`, and Python with PyYAML.
 The canonical development command is:
 

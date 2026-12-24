@@ -27,8 +27,8 @@
 # out here: a reader outside the web UI sees only the number, and the job
 # summary carrying the detail is not served by the REST API.
 #
-# Trigger note: `pull_request_target` lets the base-owned workflow execute the
-# validator after the workflow is present on the base.
+# Manual fixture diagnostics only. The native group's trusted tooling runs
+# CP00 on actual member identities, with no candidate execution on PR events.
 #
 # Advisory / non-required: intentionally absent from
 # `.ci/policies/required-checks.toml`; any required-promotion decision is
@@ -43,11 +43,6 @@
 name: Semantic Close Containment (CP00)
 
 on:
-  pull_request_target:
-    # Automatic closing keywords only act when a PR merges into the default
-    # branch, so other targets are not applicable by construction.
-    branches: [main]
-    types: [opened, edited, reopened, synchronize]
   workflow_dispatch: {}
 
 permissions:
@@ -121,9 +116,9 @@ jobs:
           fi
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # stable (master)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable (master)
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.0
 
       - name: Build trusted-base validator
         run: cargo build --locked -p xtask --bin semantic-close-containment

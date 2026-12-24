@@ -344,6 +344,46 @@ fn test_did_change_ranged_edit_ignored_for_unopened_document()
 }
 
 #[test]
+fn test_full_did_change_without_version_does_not_open_unopened_document()
+-> Result<(), Box<dyn std::error::Error>> {
+    // #10254: a full didChange must not implicitly open a document. The
+    // version field is deliberately omitted: with an explicit version the
+    // fabricated empty state has the same version and the stale gate masks
+    // the phantom; without one the handler synthesizes a version and
+    // commits the change as if the document had been opened.
+    let server = LspServer::new();
+    let uri = "file:///never-opened-full.pl";
+
+    server.handle_did_change(Some(json!({
+        "textDocument": { "uri": uri },
+        "contentChanges": [{ "text": "sub phantom_symbol { 1 }\n" }]
+    })))?;
+
+    {
+        let docs = server.documents.lock();
+        assert!(docs.get(uri).is_none(), "full didChange must not create a document");
+    }
+    assert!(
+        server.symbol_index.lock().search_prefix("phantom_").is_empty(),
+        "phantom didChange must not publish symbols"
+    );
+
+    // Control: a legitimate didOpen of the same URI still works.
+    server.did_open(json!({
+        "textDocument": {
+            "uri": uri,
+            "languageId": "perl",
+            "version": 1,
+            "text": "sub real_symbol { 1 }\n"
+        }
+    }))?;
+    let docs = server.documents.lock();
+    let doc = docs.get(uri).ok_or("didOpen must store the document")?;
+    assert_eq!(doc.text, "sub real_symbol { 1 }\n");
+    Ok(())
+}
+
+#[test]
 fn test_did_change_ranged_edit_does_not_mutate_open_document()
 -> Result<(), Box<dyn std::error::Error>> {
     let server = LspServer::new();
@@ -969,6 +1009,131 @@ fn test_did_close_after_change_storm_drains_background_index_tasks()
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
 
+    Ok(())
+}
+
+/// A private candidate must neither stall other documents nor cross
+/// close/reopen, even if the replacement has the same generation number.
+#[cfg(feature = "workspace")]
+#[test]
+fn prepared_edit_allows_unrelated_close_and_rechecks_reopened_instance()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::mpsc::channel;
+    use std::thread;
+
+    let server = Arc::new(LspServer::new());
+    let uri = "file:///test_private_edit.pl";
+    let other = "file:///test_unrelated_close.pl";
+    let open = |uri: &str, source: &str| {
+        server.did_open(json!({
+            "textDocument": { "uri": uri, "languageId": "perl", "version": 1, "text": source }
+        }))
+    };
+    open(uri, "package Held; sub original { 1 } 1;")?;
+    open(other, "package Unrelated; sub other { 1 } 1;")?;
+    let index = server.workspace_index().ok_or("missing workspace index")?;
+    let (ready, prepared) = channel();
+    let (resume, release) = channel();
+    crate::runtime::readiness::set_indexing_commit_gate(
+        &server.live_index_prepared_gate,
+        ready,
+        release,
+    );
+    let editor = Arc::clone(&server);
+    let old = thread::spawn(move || {
+        editor.handle_did_change(Some(json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": "package Held; sub obsolete { 2 } 1;" }]
+        })))
+    });
+    prepared.recv_timeout(Duration::from_secs(5))?;
+    assert!(
+        server.indexing_transition_lock.try_lock().is_some(),
+        "preparation held the transition"
+    );
+    assert!(index.find_definition("Held::original").is_some());
+    assert!(index.find_definition("Held::obsolete").is_none());
+
+    let close = |uri: &str| server.handle_did_close(Some(json!({ "textDocument": { "uri": uri }})));
+    close(other)?;
+    assert!(!server.document_is_open(other));
+    close(uri)?;
+    open(uri, "package Held; sub reopened { 3 } 1;")?;
+    let replacement = "package Held; sub current { 4 } 1;";
+    server.handle_did_change(Some(json!({
+        "textDocument": { "uri": uri, "version": 2 },
+        "contentChanges": [{ "text": replacement }]
+    })))?;
+    resume.send(())?;
+    old.join().map_err(|_| "old edit thread panicked")??;
+    assert!(index.find_definition("Held::current").is_some());
+    assert!(index.find_definition("Held::obsolete").is_none());
+    assert_eq!(index.document_store().get(uri).ok_or("missing replacement")?.text(), replacement);
+    assert_eq!(server.pending_index_task_count.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+/// Stop the actual change task after its freshness check, then observe
+/// close immediately before eviction. Both must own the same transition
+/// lock at their respective mutation points.
+#[cfg(feature = "workspace")]
+#[test]
+fn test_deferred_index_commit_serializes_with_did_close() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::sync::mpsc::channel;
+    use std::thread;
+
+    let server = Arc::new(LspServer::new());
+    let uri = "file:///test_transition_lock_gate.pl";
+    // Without a Tokio runtime didOpen settles inline. Run the same didChange
+    // task on a joinable thread so no earlier work can satisfy either gate.
+    server.did_open(json!({
+        "textDocument": {
+            "uri": uri, "languageId": "perl", "version": 1,
+            "text": "package Gate::Lock; sub original { 1 } 1;"
+        }
+    }))?;
+    let index = server.workspace_index().ok_or("missing workspace index")?;
+    assert!(index.find_definition("Gate::Lock::original").is_some());
+
+    let (started, at_commit) = channel();
+    let (release_commit, release) = channel();
+    server.test_gate_indexing_commit(started, release);
+    let editor = Arc::clone(&server);
+    let change = thread::spawn(move || {
+        editor.handle_did_change(Some(json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": "package Gate::Lock; sub edited { 2 } 1;" }]
+        })))
+    });
+    at_commit.recv_timeout(Duration::from_secs(5))?;
+    let commit_locked = server.indexing_transition_lock.try_lock().is_none();
+
+    let (started, at_close) = channel();
+    let (release_close, release) = channel();
+    server.test_gate_indexing_commit(started, release);
+    let closer = Arc::clone(&server);
+    let close = thread::spawn(move || {
+        closer.handle_did_close(Some(json!({
+            "textDocument": { "uri": uri }
+        })))
+    });
+    release_commit.send(())?;
+    change.join().map_err(|_| "change thread panicked")??;
+    at_close.recv_timeout(Duration::from_secs(5))?;
+    // The change thread has exited, so only close can own this guard.
+    let close_locked = server.indexing_transition_lock.try_lock().is_none();
+    let edited = index.find_definition("Gate::Lock::edited").is_some();
+    release_close.send(())?;
+    close.join().map_err(|_| "close thread panicked")??;
+
+    assert!(commit_locked, "change committed without the transition lock");
+    assert!(close_locked, "close evicted without the transition lock");
+    assert!(edited, "change did not publish before close");
+    assert!(!server.document_is_open(uri));
+    assert!(index.file_symbols(uri).is_empty());
+    assert!(index.document_store().get(uri).is_none());
+    assert_eq!(server.pending_index_task_count.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
@@ -3121,8 +3286,8 @@ fn handle_did_change_without_version_uses_next_version() -> Result<(), Box<dyn s
 #[test]
 fn did_open_normalizes_legacy_windows_file_uri_form() -> Result<(), Box<dyn std::error::Error>> {
     let server = LspServer::new();
-    let legacy_uri = r"file://C:\Users\dev\example.pl";
-    let canonical_uri = "file:///c:/Users/dev/example.pl";
+    let legacy_uri = r"file://C:\dev-home\example.pl";
+    let canonical_uri = "file:///c:/dev-home/example.pl";
 
     server.did_open(json!({
         "textDocument": {
@@ -3147,8 +3312,8 @@ fn did_open_normalizes_legacy_windows_file_uri_form() -> Result<(), Box<dyn std:
 #[test]
 fn did_open_normalizes_plain_windows_path_uri() -> Result<(), Box<dyn std::error::Error>> {
     let server = LspServer::new();
-    let plain_path = r"C:\Users\dev\plain_path.pl";
-    let canonical_uri = "file:///c:/Users/dev/plain_path.pl";
+    let plain_path = r"C:\dev-home\plain_path.pl";
+    let canonical_uri = "file:///c:/dev-home/plain_path.pl";
 
     server.did_open(json!({
         "textDocument": {
