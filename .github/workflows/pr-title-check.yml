@@ -1,8 +1,6 @@
 name: PR Title Check
 
 on:
-  pull_request_target:
-    types: [opened, edited, reopened, synchronize]
   workflow_dispatch: {}
 
 permissions:
@@ -11,12 +9,7 @@ permissions:
 
 jobs:
   validate-title:
-    # One job, one static producer of the required `validate-title` context.
-    # The job is unconditional so the context is always reachable; the event
-    # split lives inside the script. This metadata-only check must remain
-    # available even when the optional self-hosted nano pool is offline. It
-    # never checks out or executes candidate contents, so a hosted runner
-    # preserves the trust boundary while making the required context live.
+    # Legacy, manually requested PR helper. No automatic metadata writes.
     name: validate-title
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -81,10 +74,7 @@ jobs:
             const actor = context.actor;
             let pr = context.payload.pull_request;
             if (!pr) {
-              // workflow_dispatch mode (post-merge-status raises this check on
-              // its generated branch, since GITHUB_TOKEN PRs fire no
-              // pull_request_target events): resolve the open PR from the
-              // dispatched ref instead of the absent payload.
+              // Explicit diagnostic only. Native queue metadata is read-only.
               const branch = context.ref.replace('refs/heads/', '');
               const { data: pulls } = await github.rest.pulls.list({
                 owner: context.repo.owner,

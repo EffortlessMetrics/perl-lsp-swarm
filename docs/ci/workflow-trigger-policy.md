@@ -1,50 +1,24 @@
-# Workflow trigger policy (conventional required checks)
+# Required workflow triggers
 
-`cargo xtask workflow-trigger-lint` validates trigger and concurrency requirements for workflows listed in `.ci/policies/required-checks.toml`.
+The [target policy](../../.ci/policies/required-checks.toml) governs one
+repository context, `Perl LSP CI Result` from job `result` in
+[`native-queue.yml`](../../.github/workflows/native-queue.yml). It binds
+GitHub Actions integration 15368 on PRs and actual merge groups. This
+configuration is a proposed target until [the activation checklist](merge-queue-activation.md)
+records the live classic protection and ruleset union, billing, an accepted
+candidate and the protected landing.
 
-## Why this exists
+`cargo xtask workflow-trigger-lint` reads both policy tables.
 
-The main ruleset (`16664791`, binding administrators) requires the
-proof-floor contexts listed in `.ci/policies/required-checks.toml`:
-`Perl LSP Rust Small Result`, `ripr+ New Gap Gate`, `Compile All Targets
-(bit-rot guard)`, `Conflict marker check`, and `validate-title`.
-`Codecov / Patch 95` and `codecov/patch` are advisory coverage contexts and
-are not required-style workflows. The workflow-trigger lint still audits
-required-style workflow shape in advisory mode.
+- `[[checks]]` binds a static result to its workflow, job, events, role
+  and enforcing identity. Advisory rows cannot satisfy a required result.
+- `[[check]]` describes the trigger and concurrency contract. Every required
+  repository producer must have a required governance row (#16164).
+  External producers have separate provenance.
 
-## Two tables, and which one this lint reads
-
-`.ci/policies/required-checks.toml` holds two tables that answer different
-questions, and they are easy to confuse because they differ by one letter:
-
-- `[[checks]]` — the status-context inventory. It records which contexts the
-  `main` ruleset requires, who produces them, and on which events.
-- `[[check]]` — this lint's **governance list**. A workflow is evaluated
-  against the clauses below only if it has a `[[check]]` row with
-  `required = true`.
-
-Between the two, a required context could name a workflow with no governance
-row, and nothing said so: the lint deserialized `[[check]]` alone, and
-`toml::from_str` drops unknown keys silently. Three of the five required
-contexts were in that state (#16164).
-
-The lint now reads both and refuses the mismatch. Every `[[checks]]` row with
-`required = true` **that this repository produces** must name a workflow that
-some `[[check]]` row governs, and the receipt carries the counts:
-
-```
-governance: 5/5 ruleset-required contexts governed, 0 produced outside this repository, 0 ungoverned, 5 accepted exemptions, 1 remainders
-```
-
-That is the line this policy file produces today, copied from the run rather
-than composed: all five required contexts are produced by jobs in this
-repository, so the out-of-scope count is zero. It is printed anyway, because the
-three counts partition the required set — every required context is governed,
-out of scope, or reported — and a number that only appears once it is non-zero
-is a number a reader cannot check.
-
-A row with `required = false` governs nothing — `evaluate_required_entry`
-returns no violations for one — so it does not satisfy the requirement.
+A successful local lint proves source structure. It cannot observe a disabled
+workflow, qualify a revision, or install a ruleset. See the
+[event inventory](queue-event-perimeter.md) for other roots and callbacks.
 
 ### The external-producer exclusion
 
@@ -71,64 +45,22 @@ one and an unstated producer fails closed.
 
 ## Required-workflow lint rules
 
-For each `[[check]]` row with `required = true`, the workflow must:
-
-- define every ordinary lifecycle trigger named by its `events` list
-  (`pull_request` / `pull_request_target`, `merge_group`, and `push`); omitting
-  `events` retains the full three-event product contract, and a required `push`
-  must have `branches: [master]`
-- avoid top-level or event-level `paths` / `paths-ignore`
-- define event-aware concurrency:
-  - `cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}`
-- not declare `pull_request` `types: [labeled]` or `[unlabeled]` —
-  required workflows must run on code events only; label events should
-  not re-trigger required CI (defense-in-depth on top of the
-  synchronize-only `cancel-in-progress` rule above)
-- exist at the configured path
+Both `pull_request` on main and `merge_group` on `checks_requested` must
+be reachable without workflow path gates or a conditional result job.
+Only a merge group can run product qualification. Immutable subjects bind
+both phases. The concurrency key uses the PR number or group SHA, with
+`cancel-in-progress` set to
+`${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}`.
+Synchronize can cancel stale admission. A later PR cannot cancel an active
+group through this workflow.
 
 ## Exemptions
 
-Not every required context is produced by a workflow the clauses above suit.
-`validate-title` is a metadata-only check that must run on
-`pull_request_target` and never checks out candidate contents. Since #18255 it
-has one producer per event: the `pull_request_target` workflow retains comment
-and label writes, while `merge-group-title-check.yml` holds only read scopes.
-The queue producer matches the full native queue ref, re-reads the named PR's
-current metadata and title, and fails closed on absent, ambiguous, or
-contradictory identity. Cross-event context registration must not duplicate a
-producer on the same event. `ripr` keeps `cancel-in-progress: false` on
-purpose, because a cancelled run becomes a false red on a required context
-(#16087).
-
-A `[[check]]` row may record such a divergence per clause:
-
-```toml
-[[check.exemption]]
-clause = "event-aware-concurrency"
-status = "accepted"
-reason = "cancel-in-progress is false so a cancelled run cannot become a false red on a required context; the queueing cost is tracked in #16141."
-tracking = "16141"
-```
-
-`clause` must be one of `workflow-exists`, `pull-request-trigger`,
-`merge-group-trigger`, `push-targets-master`, `no-path-filters`,
-`event-aware-concurrency`, `no-label-triggers`. An unrecognized clause is a
-violation, so a typo cannot silently exempt nothing.
-
-`status` is `accepted` when the clause is the wrong requirement for that
-workflow, or `remainder` when it is a real gap that has not been closed yet. A
-`remainder` must carry `tracking`.
-
-Three rules keep the list from becoming a place to put things:
-
-1. An exemption with an empty `reason` is a violation.
-2. A `remainder` with no tracking issue is a violation.
-3. **A stale exemption is a violation.** If the workflow comes to satisfy the
-   clause, the exemption must be deleted. Without that rule an exemption list
-   only grows, and a list that only grows stops meaning anything.
-
-Exemptions are printed for passing rows as well as failing ones. An exemption
-only visible in a failing run is an exemption nobody re-reads.
+The single `no-label-triggers` exemption, tracked by #18255, covers metadata
+revalidation when a title exemption is granted or withdrawn on an unchanged
+head. Both `labeled` and `unlabeled` refresh compiler-free admission.
+Neither requests a product build. Removing those events requires retiring
+the corresponding exemption. The lint rejects stale exemptions.
 
 ## Commands
 
@@ -141,4 +73,6 @@ only visible in a failing run is an exemption nobody re-reads.
 
 ## CI workflow
 
-`.github/workflows/workflow-trigger-lint.yml` runs this lint on `pull_request`, `merge_group`, and `push` to `master` with no path filters. The job is currently advisory while legacy required workflows are migrated.
+The native selector invokes the lint for workflow and control changes on
+the merge group. `workflow-trigger-lint.yml` is a manual diagnostic retained
+for its additional validation commands. Its result has no merge authority.

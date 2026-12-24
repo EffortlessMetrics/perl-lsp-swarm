@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Validate gate policy mappings and required-gate workflow reachability.
 
-Every gate in .ci/gate-policy.yaml must map to a lane in policy/ci-lanes.toml
-(or be explicitly declared as not-mapped). When workflow files are supplied,
-every ``required: true`` merge-gate or release gate must also have a statically
-visible execution path through a ``gates --tier`` invocation or a workflow gate
-matrix. Commit-tier hooks and nightly jobs are intentionally outside this
-workflow reachability check.
+.ci/gate-policy.yaml owns the gate -> lane fact: every gate block carries a
+``lanes: [...]`` field naming lane keys in policy/ci-lanes.toml (an explicit
+``lanes: []`` declares the gate not-mapped). This validator derives the mapping
+from that field; it keeps no second copy. Gate names must be unique, and every
+gate named by .ci/gate-shard-execution.json (a key or a ``requires`` entry)
+must exist in the policy. Execution dependencies stay in that file and are
+never read as lane data. When workflow files are supplied, every ``required: true``
+merge-gate or release gate must also have a statically visible execution path
+through a ``gates --tier`` invocation or a workflow gate matrix. Commit-tier
+hooks and nightly jobs are intentionally outside this workflow reachability
+check.
 
 This is the cross-reference validator: it does not enforce, it reports.
 PR 09 of the CI economics rollout.
@@ -33,173 +38,27 @@ from typing import Any
 DEFAULT_DOCS = Path("docs/ci/gate-policy-economics.md")
 DEFAULT_GATE_POLICY = Path(".ci/gate-policy.yaml")
 DEFAULT_LANES = Path("policy/ci-lanes.toml")
+DEFAULT_EXECUTION = Path(".ci/gate-shard-execution.json")
 
 SCHEMA_VERSION = "gate_lane_mapping.v1"
 
-# Many-to-one and one-to-many mappings between gate-policy.yaml gate names and
-# policy/ci-lanes.toml lane keys. Right-hand side is a list of lane keys (a
-# single gate may map to multiple lanes, e.g. an aggregate gate that runs in
-# both pr_smoke and merge_gate_shards).
-#
-# Gates explicitly not yet mapped to a lane carry an empty list and a reason.
-GATE_TO_LANE_MAP: dict[str, dict[str, Any]] = {
-    # pr_fast gates roll up under pr_smoke
-    "fmt": {"lanes": ["pr_smoke"]},
-    "check_conflict_markers": {"lanes": ["conflict_markers"]},
-    "release_history": {"lanes": ["pr_smoke"]},
-    "readme_heading_check": {"lanes": ["pr_smoke"]},
-    "publish_closure": {"lanes": ["pr_smoke"]},
-    "publish_manifest_check": {"lanes": ["pr_smoke"]},
-    "layer_check": {"lanes": ["pr_smoke"]},
-    "published_crate_count_pr_fast": {"lanes": ["pr_smoke"]},
-    "release_history_check": {"lanes": ["pr_smoke"]},
-    "source_commit_api_check": {"lanes": ["pr_smoke", "merge_gate_shards"]},
-    # The serialization ratchet runs in pr-fast and again in the required
-    # merge-gate policy shard, so both execution lanes own its economics.
-    "serial_test_ratchet": {"lanes": ["pr_smoke", "merge_gate_shards"]},
-    # The regex-static ratchet (#16260) mirrors serial_test_ratchet: pr-fast
-    # shift-left plus the required merge-gate meta shard, so both execution
-    # lanes own its economics.
-    "regex_static_ratchet": {"lanes": ["pr_smoke", "merge_gate_shards"]},
-    # Arrived from the release lineage in the reconciliation merge (#4976). The
-    # gate was defined in .ci/gate-policy.yaml there but never mapped here, so
-    # this validator failed the moment both files met. tier: pr_fast, and it is
-    # listed alongside fmt in the ci-gate group, so it rolls up under pr_smoke.
-    "ignored_tests_check_refs": {"lanes": ["pr_smoke"]},
-    "clippy_scoped": {"lanes": ["pr_smoke"]},
-    "unit_scoped": {"lanes": ["pr_smoke"]},
-    "check_tests_scoped": {"lanes": ["pr_smoke"]},
-    "unit_routed_full": {"lanes": ["pr_smoke"]},
-    "unit_routed_full_build": {"lanes": ["pr_smoke"]},
-    # The gate runs inside the existing pr-fast invocation in advisory
-    # `pr-smoke`; it is not a separate workflow or receipt-producing lane.
-    "clippy_tests_kernel": {"lanes": ["pr_smoke"]},
-    # Focused control-plane owner proofs (#13698). Declared immediately before
-    # `unit_routed_full` in gate-policy.yaml so a deterministic control-plane
-    # defect surfaces (and short-circuits the cohort) before the broad run;
-    # both roll up under the same advisory pr_smoke lane.
-    "ci_subject_digest_oracle": {"lanes": ["pr_smoke"]},
-    "unit_control_plane_bins": {"lanes": ["pr_smoke"]},
-    # Former `inline_completion_contract` (&&-composite, issue #6845) split
-    # into four independent gates.  All four remain in the pr_smoke tier lane.
-    "inline_completion_registration": {"lanes": ["pr_smoke"]},
-    "lsp_registration_contract": {"lanes": ["pr_smoke"]},
-    "lsp_capability_snapshots": {"lanes": ["pr_smoke"]},
-    "inline_completion_core": {"lanes": ["pr_smoke"]},
-    "inline_completion_quality_receipt": {"lanes": ["pr_smoke"]},
-
-    # core / foundation gates roll up under merge_gate_shards
-    "clippy_core": {"lanes": ["merge_gate_shards"]},
-    "unit_core": {"lanes": ["merge_gate_shards"]},
-    "perl_token_leaf_contract": {"lanes": ["merge_gate_shards"]},
-    # The baseline-canonicality gate (#18736) runs only in the required
-    # merge-gate meta shard. It is tier pr_fast like perl_token_leaf_contract
-    # but carries no pr-fast lane economics of its own: pr-fast is advisory,
-    # and the meta shard is the blocking placement.
-    "public_api_baseline_canonical": {"lanes": ["merge_gate_shards"]},
-    "release_history_domain6_rerender": {"lanes": ["merge_gate_shards"]},
-    "clippy_full": {"lanes": ["merge_gate_shards"]},
-    "unit_foundation_full": {"lanes": ["merge_gate_shards"]},
-    "unit_parser_stack_full": {"lanes": ["merge_gate_shards"]},
-    "parser_integration": {"lanes": ["merge_gate_shards"]},
-    "parser_behavior_proof": {"lanes": ["merge_gate_shards"]},
-    "unit_analysis_full": {"lanes": ["merge_gate_shards"]},
-    "unit_lsp_core_full": {"lanes": ["merge_gate_shards"]},
-    "unit_lsp_full": {"lanes": ["merge_gate_shards"]},
-    "unit_dap_support_full": {"lanes": ["merge_gate_shards"]},
-    # #11933 freshness gates run in the same required `lsp` merge-gate shard as
-    # unit_lsp_full/unit_lsp_core_full, so they share that shard's economics.
-    "pending_parse_freshness": {"lanes": ["merge_gate_shards"]},
-    "pull_diagnostics_freshness": {"lanes": ["merge_gate_shards"]},
-    # The must-context guard runs in the required merge-gate shard. Keep this
-    # explicit so gate-policy additions cannot silently leave the
-    # policy/economics mapping incomplete.
-    "must_context_check": {"lanes": ["merge_gate_shards"]},
-    # Always-running required existence check for docs/agents contract
-    # workflows (#14628). Lives in the policy shard so deleting one of those
-    # path-filtered workflows cannot silently stop enforcement.
-    "docs_agents_contract_workflows": {"lanes": ["merge_gate_shards"]},
-    # #13774: the doctest route executes the workspace's compile_fail contracts
-    # in the required policy shard, and the ratchet keeps the route's package
-    # list a floor. Both ride the same shard, so both share its economics.
-    "doctest_contract_proof": {"lanes": ["merge_gate_shards"]},
-    "doctest_enforcement": {"lanes": ["merge_gate_shards"]},
-    # The agent-ledger validator (#15380) runs in the required merge-gate
-    # policy shard, so it shares that shard's economics.
-    "agent_ledgers_validate": {"lanes": ["merge_gate_shards"]},
-    # The production-unsafe SAFETY-reasoning ratchet (#16215) runs in the
-    # required merge-gate policy shard, so it shares that shard's economics.
-    "unsafe_prod_check": {"lanes": ["merge_gate_shards"]},
-    # The code-action generation ledger ratchet runs in the required merge-gate
-    # policy shard (#15764), so its economics live on this lane.
-    "code_action_generation_ledger": {"lanes": ["merge_gate_shards"]},
-    "compile_all_targets": {"lanes": ["check_all_targets"]},
-    "lsp_smoke": {"lanes": ["ux_tests"]},
-
-    # corpus / parser maintenance gates
-    "common_corpus_clean": {"lanes": ["merge_gate_shards"]},
-    "parser_corpus_ratchet": {"lanes": ["merge_gate_shards"]},
-    "cpan_corpus_ratchet": {"lanes": ["merge_gate_shards"]},
-    "parser_audit_closeout": {"lanes": ["merge_gate_shards"]},
-    "v2_parity": {"lanes": ["merge_gate_shards"]},
-    "v2_bundle_sync": {"lanes": ["merge_gate_shards"]},
-
-    # security / policy gates
-    "security_audit": {"lanes": ["security_audit"]},
-    "policy_checks": {"lanes": ["pr_smoke"]},
-    "workflow_audit": {"lanes": ["pr_smoke"]},
-    "nested_lock_check": {"lanes": ["pr_smoke"]},
-    "agent_context_coverage": {"lanes": ["merge_gate_shards"]},
-    "non_rust_inventory_check": {"lanes": ["merge_gate_shards"]},
-    "completion_candidate_ledger": {"lanes": ["merge_gate_shards"]},
-    "lint_policy": {"lanes": ["merge_gate_shards"]},
-    "msrv_authority_sync": {"lanes": ["merge_gate_shards"]},
-    "compiler_concept_ledger": {"lanes": ["merge_gate_shards"]},
-    "compiler_performance_receipt_contract": {"lanes": ["merge_gate_shards"]},
-    "kubernetes_dap_profiles": {"lanes": ["merge_gate_shards"]},
-    "compiler_proof_policy": {"lanes": ["merge_gate_shards"]},
-    "compiler_concept_proof": {"lanes": ["merge_gate_shards"]},
-    "postfix_capability_closure": {"lanes": ["merge_gate_shards"]},
-    "release_trust_invariants": {"lanes": ["merge_gate_shards"]},
-
-    # commit-tier staged-tree hygiene (local pre-commit; not CI)
-    "staged_tree_identity": {"lanes": ["commit_checks"]},
-    "whitespace_check": {"lanes": ["commit_checks"]},
-    "conflict_markers_staged": {"lanes": ["commit_checks"]},
-    "staged_exec_mode_policy": {"lanes": ["commit_checks"]},
-    "staged_config_syntax": {"lanes": ["commit_checks"]},
-    "forbidden_machine_paths": {"lanes": ["commit_checks"]},
-    "staged_oversized_or_binary": {"lanes": ["commit_checks"]},
-    "changie_fragment_staged": {"lanes": ["commit_checks"]},
-    "rustfmt_staged": {"lanes": ["commit_checks"]},
-    "from_raw_staged": {"lanes": ["commit_checks"]},
-
-    # release-adjacent gates
-    "adr_link_check": {"lanes": ["docs_gate"]},
-    "docs_build": {"lanes": ["docs_gate"]},
-    "release_build": {"lanes": ["release_check"]},
-    "inline_completion_binary_smoke": {"lanes": ["release_check"]},
-    "version_sync": {"lanes": ["release_check"]},
-    "sbom_verify": {"lanes": ["release_check"]},
-    "determinism_check": {"lanes": ["release_check"]},
-
-    # nightly deep gates
-    "mutation": {"lanes": ["mutation"]},
-    "fuzz": {"lanes": ["fuzz"]},
-    "benchmarks": {"lanes": ["real_repo_latency"]},
-    "full_matrix": {"lanes": ["perl_version_matrix"]},
-    "coverage": {"lanes": ["coverage"]},
-    "corpus_validation": {"lanes": ["mutation"]},
-    "corpus_sweep": {"lanes": ["mutation"]},
-
-    # LSP tier gates
-    "lsp_tier_a": {"lanes": ["ux_tests", "real_repo_latency"]},
-    "lsp_tier_b": {"lanes": ["real_repo_latency"]},
-}
+def _parse_lane_list(value: str) -> list[str] | None:
+    """Parse a ``[a, b]`` flow list of lane keys; None when malformed."""
+    match = re.fullmatch(r"\[\s*([a-z0-9_,\s]*?)\s*\]", value.split("#", 1)[0].strip())
+    if match is None:
+        return None
+    return [item.strip() for item in match.group(1).split(",") if item.strip()]
 
 
-def read_yaml_gate_specs(gate_policy_path: Path) -> dict[str, dict[str, Any]]:
-    """Lightweight gate-name extraction without a full YAML dependency.
+def scan_yaml_gates(
+    gate_policy_path: Path,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Lightweight gate extraction without a full YAML dependency.
+
+    Returns ``(specs, duplicate_names)``. ``specs[name]["lanes"]`` is the list
+    from the gate's own ``lanes:`` field, or None when the field is absent or
+    not a flow list. A gate name that appears more than once is reported in
+    ``duplicate_names`` (a dict alone would silently keep the last block).
 
     Looks for `^  - name: <ident>$` patterns under the `gates:` block. Avoids
     importing pyyaml, which keeps this validator runnable on a clean Python.
@@ -207,7 +66,12 @@ def read_yaml_gate_specs(gate_policy_path: Path) -> dict[str, dict[str, Any]]:
     text = gate_policy_path.read_text(encoding="utf-8")
     in_gates = False
     specs: dict[str, dict[str, Any]] = {}
+    duplicates: list[str] = []
     current: str | None = None
+    # Gates whose block declares `lanes:` more than once. YAML parsers reject a
+    # duplicate key, so this scanner must not quietly keep the last one: the
+    # gate is treated as unmapped and fails --strict.
+    repeated_lanes: set[str] = set()
     for line in text.splitlines():
         stripped = line.rstrip()
         if stripped == "gates:":
@@ -220,7 +84,9 @@ def read_yaml_gate_specs(gate_policy_path: Path) -> dict[str, dict[str, Any]]:
             name = line.split("name:", 1)[1].strip()
             if name:
                 current = name
-                specs[name] = {"tier": None, "required": False}
+                if name in specs and name not in duplicates:
+                    duplicates.append(name)
+                specs[name] = {"tier": None, "required": False, "lanes": None}
             continue
         if current is None or not line.startswith("    "):
             continue
@@ -232,7 +98,43 @@ def read_yaml_gate_specs(gate_policy_path: Path) -> dict[str, dict[str, Any]]:
             specs[current]["tier"] = value
         elif field == "required":
             specs[current]["required"] = value.lower() == "true"
-    return specs
+        elif field == "lanes" and line.startswith("    lanes:"):
+            if specs[current].get("lanes_declared"):
+                repeated_lanes.add(current)
+            specs[current]["lanes_declared"] = True
+            specs[current]["lanes"] = _parse_lane_list(value)
+    for name in repeated_lanes:
+        specs[name]["lanes"] = None
+    return specs, duplicates
+
+
+def read_yaml_gate_specs(gate_policy_path: Path) -> dict[str, dict[str, Any]]:
+    """Return per-gate specs (see ``scan_yaml_gates``)."""
+    return scan_yaml_gates(gate_policy_path)[0]
+
+
+def derive_gate_lanes(gate_specs: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
+    """Gate -> lanes as declared by gate-policy.yaml; gates without a lane are omitted."""
+    return {
+        name: list(spec["lanes"])
+        for name, spec in gate_specs.items()
+        if spec.get("lanes") is not None
+    }
+
+
+def read_execution_gate_refs(execution_path: Path) -> dict[str, list[str]]:
+    """Gate names referenced by the shard-execution policy, with where.
+
+    Only names are read (keys and ``requires`` entries); the dependency edges
+    themselves are not lane data and are not interpreted here.
+    """
+    doc = json.loads(execution_path.read_text(encoding="utf-8"))
+    refs: dict[str, list[str]] = {}
+    for gate, row in (doc.get("gates") or {}).items():
+        refs.setdefault(gate, []).append(f"gates.{gate}")
+        for required in row.get("requires") or []:
+            refs.setdefault(required, []).append(f"gates.{gate}.requires")
+    return refs
 
 
 def read_yaml_gate_names(gate_policy_path: Path) -> list[str]:
@@ -358,8 +260,10 @@ def read_lane_ids(lanes_path: Path) -> set[str]:
     return set(doc.get("lane", {}).keys())
 
 
-def check_docs_drift(docs_path: Path, lane_ids: set[str]) -> list[str]:
-    """Check the cross-reference doc's lane enumeration against this mapping.
+def check_docs_drift(
+    docs_path: Path, lane_ids: set[str], gate_lanes: dict[str, list[str]]
+) -> list[str]:
+    """Check the cross-reference doc's lane enumeration against the lanes declared in gate-policy.yaml.
 
     The doc names this script as its authority, so the two must agree. It drifted
     twice during #5425 alone -- once by omitting a gate from a lane row, once by
@@ -381,10 +285,10 @@ def check_docs_drift(docs_path: Path, lane_ids: set[str]) -> list[str]:
         if gates:
             table[row.group(1)] = gates
 
-    # Expected lane -> gates, inverted from the mapping table above.
+    # Expected lane -> gates, inverted from the lanes declared in gate-policy.yaml.
     expected: dict[str, set[str]] = {}
-    for gate, spec in GATE_TO_LANE_MAP.items():
-        for lane in spec["lanes"]:
+    for gate, lanes_for_gate in gate_lanes.items():
+        for lane in lanes_for_gate:
             expected.setdefault(lane, set()).add(gate)
 
     for lane in sorted(set(expected) | set(table)):
@@ -393,7 +297,7 @@ def check_docs_drift(docs_path: Path, lane_ids: set[str]) -> list[str]:
             problems.append(f"{docs_path}: lane `{lane}` row is missing gate `{gate}`")
         for gate in sorted(have - want):
             problems.append(
-                f"{docs_path}: lane `{lane}` row lists `{gate}`, which this mapping "
+                f"{docs_path}: lane `{lane}` row lists `{gate}`, which gate-policy.yaml "
                 f"does not assign to it"
             )
 
@@ -465,13 +369,23 @@ def main() -> int:
         type=Path,
         default=None,
         help=(
-            "Cross-reference doc whose lane enumeration must match this mapping. "
+            "Cross-reference doc whose lane enumeration must match the lanes declared in gate-policy.yaml. "
             f"Defaults to {DEFAULT_DOCS} when --gate-policy and --lanes are also "
             "left at their repository defaults; see resolve_docs_target."
         ),
     )
     parser.add_argument("--gate-policy", type=Path, default=DEFAULT_GATE_POLICY)
     parser.add_argument("--lanes", type=Path, default=DEFAULT_LANES)
+    parser.add_argument(
+        "--execution",
+        type=Path,
+        default=None,
+        help=(
+            "Shard-execution policy whose gate names must exist in the gate policy. "
+            f"Defaults to {DEFAULT_EXECUTION} when --gate-policy is left at its "
+            "repository default; skipped for fixture policies."
+        ),
+    )
     parser.add_argument(
         "--strict",
         action="store_true",
@@ -496,20 +410,20 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    gate_specs = read_yaml_gate_specs(args.gate_policy)
+    gate_specs, duplicate_gates = scan_yaml_gates(args.gate_policy)
     gate_names = list(gate_specs)
     lane_ids = read_lane_ids(args.lanes)
+    gate_lanes = derive_gate_lanes(gate_specs)
 
     unmapped_gates: list[str] = []
     missing_lanes: list[tuple[str, str]] = []
     mapped: list[tuple[str, list[str]]] = []
 
     for gate in gate_names:
-        entry = GATE_TO_LANE_MAP.get(gate)
-        if entry is None:
+        lanes_for_gate = gate_lanes.get(gate)
+        if lanes_for_gate is None:
             unmapped_gates.append(gate)
             continue
-        lanes_for_gate = entry.get("lanes") or []
         for lane in lanes_for_gate:
             if lane not in lane_ids:
                 missing_lanes.append((gate, lane))
@@ -521,19 +435,43 @@ def main() -> int:
     print(f"Unmapped gates: {len(unmapped_gates)}")
     if unmapped_gates:
         for g in unmapped_gates[:30]:
-            print(f"  - {g}")
+            print(f"  - {g}  (no `lanes: [...]` field in {args.gate_policy})")
         if len(unmapped_gates) > 30:
             print(f"  ... and {len(unmapped_gates) - 30} more")
     print(f"Mapped to non-existent lanes: {len(missing_lanes)}")
     for g, l in missing_lanes:
         print(f"  - {g} -> {l}  (lane not in ci-lanes.toml)")
+    print(f"Duplicate gate names: {len(duplicate_gates)}")
+    for g in duplicate_gates:
+        print(f"  - {g}")
+
+    execution_target = args.execution
+    if execution_target is None and args.gate_policy == DEFAULT_GATE_POLICY:
+        execution_target = DEFAULT_EXECUTION
+    execution_problems: list[str] = []
+    if execution_target is None:
+        print("Execution-policy gate references: skipped (custom --gate-policy)")
+    else:
+        try:
+            refs = read_execution_gate_refs(execution_target)
+        except (OSError, ValueError) as exc:
+            # Fail closed: an unreadable execution policy must not pass.
+            refs = {}
+            execution_problems.append(f"{execution_target}: unreadable ({exc})")
+        for gate in sorted(refs.keys() - gate_specs.keys()):
+            execution_problems.append(
+                f"{gate} (named at {', '.join(refs[gate])}) is absent from {args.gate_policy}"
+            )
+        print(f"Execution-policy gates absent from {args.gate_policy}: {len(execution_problems)}")
+        for problem in execution_problems:
+            print(f"  - {problem}")
 
     docs_target = resolve_docs_target(args.docs, args.gate_policy, args.lanes)
     if docs_target is None:
         docs_problems: list[str] = []
         print("Docs lane-enumeration drift: skipped (custom --gate-policy/--lanes)")
     else:
-        docs_problems = check_docs_drift(docs_target, lane_ids)
+        docs_problems = check_docs_drift(docs_target, lane_ids, gate_lanes)
         print(f"Docs lane-enumeration drift: {len(docs_problems)}")
     for problem in docs_problems:
         print(f"  - {problem}")
@@ -577,6 +515,8 @@ def main() -> int:
             "mapped": [{"gate": g, "lanes": l} for g, l in mapped],
             "unmapped_gates": unmapped_gates,
             "missing_lanes": [{"gate": g, "lane": l} for g, l in missing_lanes],
+            "duplicate_gates": duplicate_gates,
+            "execution_policy_problems": execution_problems,
             "workflows": [str(path) for path in args.workflows],
             "required_unreachable_gates": required_unreachable,
         }
@@ -584,7 +524,12 @@ def main() -> int:
         args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     if args.strict and (
-        unmapped_gates or missing_lanes or docs_problems or required_unreachable
+        unmapped_gates
+        or missing_lanes
+        or duplicate_gates
+        or execution_problems
+        or docs_problems
+        or required_unreachable
     ):
         return 1
     return 0
