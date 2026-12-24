@@ -185,8 +185,11 @@ pub struct SourceValue<'a> {
     /// Captured child values, when this is a container.
     pub children: Option<&'a [SourceValue<'a>]>,
     /// Referent identity (for example the referent address), when the capture
-    /// boundary observed it. Equal identities denote one referent, so a second
-    /// occurrence is an alias or a cycle and is not traversed again.
+    /// boundary observed it. Equal identities denote one referent. Once a
+    /// container with this identity has been traversed, a later occurrence is
+    /// an alias or a cycle and is not traversed again. Scalars are rendered at
+    /// every occurrence (each charged to the budget); only containers claim
+    /// their identity.
     pub identity: Option<u64>,
     /// The container's exact element count, when the capture boundary knows it
     /// independently of how many children it delivered.
@@ -395,7 +398,9 @@ fn build_node(value: SourceValue<'_>, depth: usize, cursor: &mut BudgetCursor<'_
         // completeness, so an alias of a truncated or partly unavailable
         // referent cannot make this container look complete. A repeat of a
         // referent still in progress is a cycle back to an ancestor, whose own
-        // outcome already covers it.
+        // outcome already covers it. Completeness therefore excludes back-edges:
+        // a node inside a cycle reports its own subtree up to the back-edge,
+        // and only the cycle's entry ancestor accounts for the whole cycle.
         let effective = match node.outcome {
             NodeOutcome::Repeated => node
                 .identity
