@@ -85,7 +85,7 @@ Checked static inventory generated from `crates/perl-lsp-rs/src/runtime/parse_ef
 - sink-local subject: WorkspaceIndex file/fact entries crossed with typed non-zero SourceCommit
 - store: workspace_index
 - owns mutation sites: yes
-- mutation boundary: external: WorkspaceIndex::index_live_file returning SourceCommitOutcome {Accepted,NoOp,RejectedStale,Failed} -- atomic publication authority stays #8619/#8642; this contract references it and does not reimplement it
+- mutation boundary: external: WorkspaceIndex::index_live_file and index_live_file_with_guard authorizing SourceCommitOutcome {Accepted,NoOp,RejectedStale,Failed} -- atomic publication authority stays #8619/#8642; this contract references it and does not reimplement it
 - currentness comparison: external owner
 - terminal/clear policy:
   - clean: replace

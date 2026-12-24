@@ -7,18 +7,6 @@ on:
         description: Exact accepted base commit to compare with the dispatched candidate
         required: true
         type: string
-  pull_request:
-    # The installed-byte leaf stacks on #16981 until its observer lands.
-    # Remove this temporary base when #16991 retargets to main.
-    branches: [main, master, codex/6056-installed-identity]
-    paths:
-      - 'vscode-extension/**'
-      - 'crates/perl-lsp*/**'
-      - 'crates/perllsp/**'
-      - 'crates/perl-dap/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/vscode-current-source-linux-smoke.yml'
 
 concurrency:
   # Pull-request heads share one stable queue. An active exact-subject run is
@@ -70,9 +58,9 @@ jobs:
           echo "PERL_LSP_SMOKE_RUNNER_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de  # stable (master)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.0
 
       - name: Setup VS Code toolchain
         uses: ./.github/actions/setup-vscode-toolchain
