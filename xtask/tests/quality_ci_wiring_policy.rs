@@ -228,11 +228,9 @@ fn pr_smoke_publishes_failing_gate_names_through_the_reporter() -> Result<()> {
     // Extraction only buys proof while the self-tests actually run, and they
     // run on a path filter naming both halves.
     let self_tests = fs::read_to_string(root.join(".github/workflows/ci-gate-self-tests.yml"))?;
-    for required in [
-        "scripts/ci/summarize_pr_fast_gates.py",
-        "scripts/ci/test_summarize_pr_fast_gates.py",
-        "python3 -m unittest scripts.ci.test_summarize_pr_fast_gates",
-    ] {
+    for required in
+        ["  workflow_dispatch: {}", "python3 -m unittest scripts.ci.test_summarize_pr_fast_gates"]
+    {
         ensure!(
             self_tests.contains(required),
             "the gate self-test workflow must carry `{required}`"
@@ -464,8 +462,8 @@ fn coverage_workflow_is_manual_or_nightly_only_and_requires_receipts() {
     );
 
     assert!(
-        workflow.contains("types: [opened, synchronize, reopened, ready_for_review, labeled]"),
-        "ci-nightly may still host other label-gated jobs"
+        !workflow.contains("\n  pull_request:") && !workflow.contains("\n  merge_group:"),
+        "nightly campaigns must never react to PRs or groups"
     );
     assert!(
         coverage_job.contains("name: Codecov / Patch 95"),
@@ -984,10 +982,8 @@ fn coverage_workflow_is_manual_or_nightly_only_and_requires_receipts() {
             && !coverage_job.contains("github.event_name == 'push'")
             && !coverage_job.contains("ci:coverage")
             && !coverage_job.contains("github.event_name == 'merge_group'")
-            // The shared workflow keeps a top-level `pull_request:` trigger for
-            // its label-gated sibling jobs; only the coverage job is restricted.
-            && workflow.contains("\n  pull_request:"),
-        "patch coverage must be advisory: only the coverage job is schedule/workflow_dispatch-only"
+            && !workflow.contains("\n  pull_request:"),
+        "patch coverage must be advisory on scheduled or manual requests only"
     );
     let route_step =
         must_some(coverage_job.find("- name: Emit changed-file coverage route summary"));
@@ -1011,6 +1007,32 @@ fn coverage_workflow_is_manual_or_nightly_only_and_requires_receipts() {
             "coverage setup step `{setup_step}` must not carry PR routing conditions"
         );
     }
+    let coverage_proof_step =
+        must_some(workflow_step(coverage_job, "Run workspace coverage proof"));
+    assert!(
+        coverage_proof_step.contains("if:")
+            && coverage_proof_step
+                .contains("steps.coverage_route.outputs.coverage_required == 'true'")
+            && coverage_proof_step.contains("routing_classification == 'routing_skip'"),
+        "coverage proof must run for routed packs or baseline routing_skip nightly/manual runs"
+    );
+    let skipped_receipt_step =
+        must_some(workflow_step(coverage_job, "Emit skipped coverage proof receipt"));
+    assert!(
+        skipped_receipt_step.contains("if:")
+            && skipped_receipt_step
+                .contains("steps.coverage_route.outputs.coverage_required != 'true'")
+            && skipped_receipt_step.contains("routing_classification != 'routing_skip'"),
+        "skipped receipt must emit only when baseline proof does not run"
+    );
+    assert!(
+        skipped_receipt_step.contains("routing_bug") && skipped_receipt_step.contains("exit 1"),
+        "routing_bug must fail the job after writing the receipt"
+    );
+    assert!(
+        coverage_job.contains("routing_classification=$routing_classification"),
+        "coverage route must export routing_classification for proof gating"
+    );
     let codecov_upload_start = must_some(coverage_job.find("- name: Upload coverage to Codecov"));
     let enforced_coverage_steps = &coverage_job[..codecov_upload_start];
     let after_codecov_upload = &coverage_job[codecov_upload_start..];
@@ -1388,9 +1410,9 @@ fn docs_describe_transitional_blocking_contract() {
         must(fs::read_to_string(root.join("docs/project/status/coverage_and_ripr_enforcement.md")));
 
     assert!(
-        ripr_doc.contains("blocks PRs that introduce")
-            && ripr_doc.contains("not require repo-wide RIPR+ total zero"),
-        "RIPR docs must distinguish new-gap blocking from final total-zero enforcement"
+        ripr_doc.contains("reduces pre-merge detection")
+            && ripr_doc.contains("RIPR+ total zero remains a burn-down target"),
+        "RIPR docs must disclose deferred detection and the total-zero target"
     );
     assert!(
         coverage_doc.contains("Patch coverage is an advisory coverage signal")
@@ -1427,34 +1449,28 @@ fn docs_describe_transitional_blocking_contract() {
 }
 
 #[test]
-fn conventional_required_checks_record_live_proof_floor() {
+fn conventional_required_checks_record_native_proof_floor() -> Result<()> {
     let root = repo_root();
-    let policy = must(fs::read_to_string(root.join(".ci/policies/required-checks.toml")));
-    let merge_ready_doc = must(fs::read_to_string(root.join("docs/ci/merge-ready-protocol.md")));
+    let policy = fs::read_to_string(root.join(".ci/policies/required-checks.toml"))?;
+    let merge_ready_doc = fs::read_to_string(root.join("docs/ci/merge-ready-protocol.md"))?;
     let status_doc =
-        must(fs::read_to_string(root.join("docs/project/status/coverage_and_ripr_enforcement.md")));
-    let parsed: toml::Value = must(toml::from_str(&policy));
-
-    for required in ["Perl LSP Rust Small Result", "ripr+ New Gap Gate"] {
-        assert!(
-            policy_required_check(&parsed, required),
-            "required-check policy must mark `{required}` as required under GitHub enforcement"
-        );
-        assert!(
-            merge_ready_doc.contains(required) && status_doc.contains(required),
-            "docs must name live required proof context `{required}`"
-        );
+        fs::read_to_string(root.join("docs/project/status/coverage_and_ripr_enforcement.md"))?;
+    let parsed: toml::Value = toml::from_str(&policy)?;
+    let required = "Perl LSP CI Result";
+    ensure!(policy_required_check(&parsed, required), "missing native required producer");
+    for retired in ["Perl LSP Rust Small Result", "ripr+ New Gap Gate"] {
+        ensure!(!policy_required_check(&parsed, retired), "{retired} became required");
     }
     for advisory in ["Codecov / Patch 95", "codecov/patch"] {
-        assert!(
-            !policy_required_check(&parsed, advisory),
-            "required-check policy must not mark advisory coverage context `{advisory}` as required"
-        );
-        assert!(
-            merge_ready_doc.contains(advisory) && status_doc.contains(advisory),
-            "docs must name advisory coverage context `{advisory}`"
-        );
+        ensure!(!policy_required_check(&parsed, advisory), "{advisory} became required");
+        for doc in [&merge_ready_doc, &status_doc] {
+            ensure!(
+                doc.contains(required) && doc.contains(advisory),
+                "missing {required} or {advisory} in documentation"
+            );
+        }
     }
+    Ok(())
 }
 
 #[test]
@@ -1551,10 +1567,11 @@ fn agent_ledgers_validator_wired_into_hosted_policy_shard() {
         execution.contains("\"agent_ledgers_validate\""),
         "gate-shard-execution.json must carry an agent_ledgers_validate dependency row"
     );
-    let lane_map = must(fs::read_to_string(root.join("scripts/ci/validate_gate_lane_mapping.py")));
+    // The lane fact is owned by the gate's own `lanes:` field (#19553), not by
+    // a second map in the validator script.
     assert!(
-        lane_map.contains("\"agent_ledgers_validate\""),
-        "GATE_TO_LANE_MAP must account for agent_ledgers_validate"
+        gate.lines().any(|line| line.starts_with("    lanes: [") && line.ends_with(']')),
+        "agent_ledgers_validate must declare its lane in gate-policy.yaml `lanes:`"
     );
 }
 

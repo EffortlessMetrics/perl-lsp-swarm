@@ -34,7 +34,6 @@ fn locked_capabilities_are_conservative() -> Result<(), Box<dyn std::error::Erro
         "inlayHintProvider",
         "documentLinkProvider",
         "selectionRangeProvider",
-        "documentOnTypeFormattingProvider",
         "executeCommandProvider",
         "typeHierarchyProvider",
         "callHierarchyProvider",
@@ -43,21 +42,36 @@ fn locked_capabilities_are_conservative() -> Result<(), Box<dyn std::error::Erro
         assert!(!cap_value.is_null(), "locked mode SHOULD advertise {} (now stable)", k);
     }
 
-    // NOT advertised in lock mode (still experimental/risky)
-    for k in [
+    // The GA-lock profile explicitly enables these providers.
+    for key in [
         "typeDefinitionProvider",
         "implementationProvider",
         "linkedEditingRangeProvider",
-        "inlineValueProvider",
         "monikerProvider",
         "colorProvider",
+        "documentFormattingProvider",
     ] {
-        assert!(caps.get(k).is_none(), "locked mode should not advertise {}", k);
+        if caps.get(key).and_then(|value| value.as_bool()) != Some(true) {
+            return Err(format!("expected {key} to be true in GA lock").into());
+        }
+    }
+    if caps.pointer("/codeLensProvider/resolveProvider").and_then(|v| v.as_bool()) != Some(true) {
+        return Err("GA lock must advertise CodeLens resolution".into());
     }
 
-    // codeLens is explicitly null or missing
-    if let Some(cl) = caps.get("codeLensProvider") {
-        assert!(cl.is_null(), "codeLensProvider must be null in lock mode");
+    // #11983 withdrew secondary formatting routes. Inline values stay outside GA lock.
+    for key in [
+        "documentOnTypeFormattingProvider",
+        "documentRangeFormattingProvider",
+        "inlineValueProvider",
+    ] {
+        if caps.get(key).is_some() {
+            return Err(format!("unexpected {key} in GA lock").into());
+        }
+    }
+    if caps.pointer("/textDocumentSync/willSaveWaitUntil").and_then(|v| v.as_bool()) != Some(false)
+    {
+        return Err("GA lock must explicitly disable willSaveWaitUntil".into());
     }
 
     Ok(())

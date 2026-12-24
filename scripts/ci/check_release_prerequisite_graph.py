@@ -454,12 +454,14 @@ def _upstream_production(block):
     return "\n".join(result).encode("utf-8")
 
 
-# Fixed reviewed b5c6 productions; never computed from validator input.
+# Fixed reviewed productions (b5c6, re-pinned at main 686f34e1 for main's runner
+# image and toolchain-pin updates); never computed from validator input.
 SUPPORTED_JOBS = ('release-metadata', 'build', 'candidate', 'publisher-eligibility', 'publish-release', 'dispatch-publishers')
-UPSTREAM_PRODUCTION_SHA256 = {'release-metadata': '526a1b8b7382517b152724c2b3aa893df0a67d883c02ce096f5941bf5e98c442', 'build': '83b7fa4bd16cde8f0f808d701aed701fe021f81b47eaed8185c0f32271f2473c', 'candidate': '62254ea65fd1558c143bb4df534a9846f775ab6e8ec09d1e366f86ad43358731'}
-# Reviewed 32a59036 validate job, including opaque scalar bodies; never input-derived.
+UPSTREAM_PRODUCTION_SHA256 = {'release-metadata': '526a1b8b7382517b152724c2b3aa893df0a67d883c02ce096f5941bf5e98c442', 'build': '13a0beefa01baba866bb49ece7c84260b8bc2d3b683ed7369b7432115b94d64d', 'candidate': '44b3f3a04fe2259c609a3f93103936eb6af848d2c5ed314737b95f799812fb58'}
+# Reviewed 32a59036 validate job, re-pinned at main 686f34e1 for main's
+# check_release_required_ci.py route; includes opaque scalar bodies; never input-derived.
 SUPPORTED_ORCHESTRATION_JOBS = ('validate', 'trigger-release')
-ORCHESTRATION_VALIDATE_SHA256 = '2a484848f8916aba5214059cb0336b793c08cf37be92a106459f9199a6095523'
+ORCHESTRATION_VALIDATE_SHA256 = '1c65f94691970278e7915e3629908dc12c8f0169ac79b6d4e590d52256d088a2'
 
 def validate_graph(workflow):
     _default_shell_boundary(workflow)

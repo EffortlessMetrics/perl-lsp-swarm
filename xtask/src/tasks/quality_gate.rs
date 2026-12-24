@@ -214,8 +214,12 @@ fn evaluate(
             "PR comparison requires exact evaluated checkout and head-bound repository-wide RIPR proof"
         );
     }
+    let mut subject_receipts = vec![&args.ripr_pr_receipt];
+    if !matches!(args.mode, QualityGateMode::EnforceNewRipr) {
+        subject_receipts.push(&args.review_receipt);
+    }
     if args.ripr_pr_head.is_some() {
-        for path in [&args.ripr_pr_receipt, &args.review_receipt] {
+        for path in subject_receipts.iter().copied() {
             let packet: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
             super::ripr_evidence::validate_comparison_subject(&packet, subject.as_ref())?;
             if packet.get("base_sha") != subject.as_ref().map(|s| &s["event_base_sha"])
@@ -227,7 +231,7 @@ fn evaluate(
             }
         }
     } else {
-        for path in [&args.ripr_pr_receipt, &args.review_receipt] {
+        for path in subject_receipts {
             if let Ok(text) = fs::read_to_string(path)
                 && let Ok(packet) = serde_json::from_str::<Value>(&text)
                 && (packet.get("comparison_subject").is_some()
@@ -325,31 +329,17 @@ fn evaluate_final(
     if review.status != "present" {
         next_actions.push(ripr_review_receipt_action(&review, head, args));
     }
-    // Applied static-limitation credit for this evaluation. Defaults to zero:
-    // arms that never run the clearing (unknown or zero count) must not
-    // report clearing.
-    let mut clearing = StaticLimitationClearing::default();
+    // The raw receipt owns the counted basis. Guidance neither proves counted
+    // finding membership nor overrides its production scope (#18412).
     if ripr_pr.status == "present" {
         match ripr_pr.new_unresolved {
-            Some(count) if count > 0 && !review.is_nonproduction_only_scope() => {
-                clearing = blocking_new_gap_count(count, &ripr_pr, &review);
-                if clearing.remaining > 0 {
-                    next_actions.push(new_ripr_gap_action(
-                        clearing.remaining,
-                        &ripr_pr,
-                        &review,
-                        &clearing.applied,
-                        args,
-                    ));
-                    if review.status == "present"
-                        && review.top_gaps.is_empty()
-                        && review.static_limitation_gaps.is_empty()
-                    {
-                        next_actions.push(ripr_review_guidance_gap_action(&review, head, args));
-                    }
-                } else {
-                    next_actions
-                        .push(static_limitation_gap_cleared_action(&clearing, &review, args));
+            Some(count) if count > 0 => {
+                next_actions.push(new_ripr_gap_action(count, &ripr_pr, &review, args));
+                if review.status == "present"
+                    && review.top_gaps.is_empty()
+                    && review.static_limitation_gaps.is_empty()
+                {
+                    next_actions.push(ripr_review_guidance_gap_action(&review, head, args));
                 }
             }
             None => next_actions.push(new_ripr_gap_unknown_action(&ripr_pr, args)),
@@ -402,10 +392,11 @@ fn evaluate_final(
             "expected_head_sha": head,
             "base": ripr_pr.base,
             "base_sha": ripr_pr.base_sha,
+            "analysis_outcome": ripr_pr.analysis_outcome,
             "new_unresolved": ripr_pr.new_unresolved,
             "non_production_excluded": ripr_pr.non_production_excluded,
-            "static_limitation_cleared": clearing.applied.len(),
-            "static_limitation_unspent": clearing_gap_ids(&clearing.unspent),
+            "static_limitation_cleared": 0,
+            "static_limitation_unspent": guidance_gap_ids(review.advisory_static_limitations()),
         },
         "review_guidance": {
             "status": review.status,
@@ -417,7 +408,7 @@ fn evaluate_final(
             "production_files_considered": review.production_files_considered,
             "changed_production_files": review.changed_production_files,
             "top_gaps": review.top_gaps,
-            "static_limitation_gaps": review.clearable_static_limitations(),
+            "static_limitation_gaps": review.advisory_static_limitations(),
             "unavailable_reason": review.unavailable_reason,
         },
         "temporary_exceptions": exceptions.receipt,
@@ -574,48 +565,25 @@ fn evaluate_new_ripr(
     if ripr_pr.status != "present" {
         next_actions.push(ripr_pr_receipt_action(&ripr_pr, head, args));
     }
-    let review_receipt_blocks_without_new_gaps =
-        matches!(review.status.as_str(), "missing" | "invalid" | "invalid_schema" | "stale");
-    if review_receipt_blocks_without_new_gaps {
-        next_actions.push(ripr_review_receipt_action(&review, head, args));
-    }
+    // `ripr check` owns the required verdict. Review guidance is advisory:
+    // missing, stale, malformed, timed-out, or oversized guidance stays visible
+    // in the receipt but cannot turn a complete zero-gap raw check red (#19240).
+    // Required-scope partial analysis is NOT_PROVEN and blocks. A bounded,
+    // named non-Rust scope limitation stays visible without weakening that proof.
 
-    // Applied static-limitation credit for this evaluation. Defaults to zero:
-    // arms that never run the clearing (unknown or zero count) must not
-    // report clearing.
-    let mut clearing = StaticLimitationClearing::default();
+    // Matching head/base and guidance counts do not establish a join to the
+    // counted raw findings. Keep the full raw count in both gate modes (#18412).
     if ripr_pr.status == "present" {
         match ripr_pr.new_unresolved {
-            Some(count) if count > 0 && !review.is_nonproduction_only_scope() => {
-                clearing = blocking_new_gap_count(count, &ripr_pr, &review);
-                if clearing.remaining > 0 {
-                    next_actions.push(new_ripr_gap_action(
-                        clearing.remaining,
-                        &ripr_pr,
-                        &review,
-                        &clearing.applied,
-                        args,
-                    ));
-                    // An incomplete receipt that still names actionable seams
-                    // (#10054 fallback) is sufficient for the gate to fail on named
-                    // evidence; only nameless degradation blocks on the receipt.
-                    // A producer-classified static_limitation item is also named
-                    // evidence (#15630): it cannot become a repair packet, but it
-                    // proves the receipt names the seams it counts.
-                    let review_names_gaps = review.status == "present"
-                        || (review.status == "incomplete"
-                            && (!review.top_gaps.is_empty()
-                                || !review.static_limitation_gaps.is_empty()));
-                    if review.status == "present" {
-                        if review.top_gaps.is_empty() && review.static_limitation_gaps.is_empty() {
-                            next_actions.push(ripr_review_guidance_gap_action(&review, head, args));
-                        }
-                    } else if !review_names_gaps && !review_receipt_blocks_without_new_gaps {
-                        next_actions.push(ripr_review_receipt_action(&review, head, args));
-                    }
-                } else {
-                    next_actions
-                        .push(static_limitation_gap_cleared_action(&clearing, &review, args));
+            Some(count) if count > 0 => {
+                next_actions.push(new_ripr_gap_action(count, &ripr_pr, &review, args));
+                // The raw count is already blocking. Completed guidance may
+                // name seams; an absent advisory pass adds no second blocker.
+                if review.status == "present"
+                    && review.top_gaps.is_empty()
+                    && review.static_limitation_gaps.is_empty()
+                {
+                    next_actions.push(ripr_review_guidance_gap_action(&review, head, args));
                 }
             }
             None => next_actions.push(new_ripr_gap_unknown_action(&ripr_pr, args)),
@@ -654,10 +622,11 @@ fn evaluate_new_ripr(
             "expected_head_sha": head,
             "base": ripr_pr.base,
             "base_sha": ripr_pr.base_sha,
+            "analysis_outcome": ripr_pr.analysis_outcome,
             "new_unresolved": ripr_pr.new_unresolved,
             "non_production_excluded": ripr_pr.non_production_excluded,
-            "static_limitation_cleared": clearing.applied.len(),
-            "static_limitation_unspent": clearing_gap_ids(&clearing.unspent),
+            "static_limitation_cleared": 0,
+            "static_limitation_unspent": guidance_gap_ids(review.advisory_static_limitations()),
         },
         "review_guidance": {
             "status": review.status,
@@ -669,7 +638,7 @@ fn evaluate_new_ripr(
             "production_files_considered": review.production_files_considered,
             "changed_production_files": review.changed_production_files,
             "top_gaps": review.top_gaps,
-            "static_limitation_gaps": review.clearable_static_limitations(),
+            "static_limitation_gaps": review.advisory_static_limitations(),
             "unavailable_reason": review.unavailable_reason,
         },
         "temporary_exceptions": exceptions.receipt,
@@ -721,6 +690,9 @@ struct RiprPrReceipt {
     receipt_head_sha: Option<String>,
     base: Option<String>,
     base_sha: Option<String>,
+    /// Raw `ripr check` completeness, including its typed limitations. This
+    /// stays visible regardless of whether advisory review guidance completed.
+    analysis_outcome: Option<Value>,
     new_unresolved: Option<u64>,
     /// Seams the producer dropped from the basis as non-production (#11690):
     /// `archive/**` sources and Cargo integration-test files. Surfaced so a
@@ -737,17 +709,13 @@ struct ReviewGuidanceReceipt {
     production_files_considered: Option<u64>,
     changed_production_files: Option<Vec<String>>,
     top_gaps: Vec<Value>,
-    /// Normalized gap identities the producer already excluded from the counted
-    /// basis (`suppressed` entries: path/classification suppressions the
-    /// producer applied before counting). A disposition naming one of these
-    /// IDs spends no credit — the seam was never in the blocking basis.
-    suppressed_gap_ids: BTreeSet<String>,
     /// Producer items the hosted guidance itself classified
     /// `static_limitation` (#15630): seams whose boundary operands are local
     /// or computed, where the analyzer states it cannot judge the seam and
     /// must not emit an actionable repair packet. Kept separate from
     /// `top_gaps` because they are explicitly *not* repair packets, but they
-    /// are still named, auditable evidence about the counted seams.
+    /// are still named, auditable advisory evidence. Their identities are not
+    /// joined to the independently counted raw findings.
     static_limitation_gaps: Vec<Value>,
     /// Producer-reported reason the guidance run did not finish, when the
     /// producer stamped one (`warnings[].message` for a `tool_error`).
@@ -758,15 +726,6 @@ struct ReviewGuidanceReceipt {
 }
 
 impl ReviewGuidanceReceipt {
-    /// The producer's caller inventory can be non-empty even when no changed
-    /// production file was analyzed. Only the explicit changed-file list is
-    /// authoritative for the required-vs-advisory scope decision.
-    fn is_nonproduction_only_scope(&self) -> bool {
-        self.status == "present"
-            && self.top_gaps.is_empty()
-            && self.changed_production_files.as_ref().is_some_and(Vec::is_empty)
-    }
-
     /// True when the gate is about to report new seams it cannot name.
     ///
     /// This is evaluated only where a positive `new_unresolved` count is being
@@ -787,22 +746,21 @@ impl ReviewGuidanceReceipt {
     /// gate simultaneously declared the guidance unactionable — reintroducing
     /// exactly the contradiction this reporting exists to remove.
     ///
-    /// The genuinely empty case — guidance completed and no production file
-    /// was in scope — never reaches here: `is_nonproduction_only_scope`
-    /// excludes it from the blocking branch entirely.
+    /// An empty advisory production scope does not override a positive raw
+    /// count: the producer applies production exclusions before counting.
     fn gap_list_is_unproven(&self) -> bool {
         self.top_gaps.is_empty()
     }
 
-    /// Producer-classified `static_limitation` seams that may be cleared from
-    /// the blocking new-gap basis (#15630).
+    /// Auditable producer-classified `static_limitation` guidance (#15630).
     ///
-    /// The disposition is honored only when the guidance receipt is `present`
+    /// The guidance is current only when its receipt is `present`
     /// — a completed producer run pinned to this head. Missing, stale,
     /// invalid, or incomplete receipts contribute nothing, so the
-    /// classification is always earned from the analyzer's own head-pinned
-    /// evidence trail, never from candidate-side assertion.
-    fn clearable_static_limitations(&self) -> &[Value] {
+    /// classification comes from the analyzer's head-pinned evidence trail.
+    /// Even current guidance remains unspent until a producer-backed join to
+    /// individual counted findings is available (#18412).
+    fn advisory_static_limitations(&self) -> &[Value] {
         if self.status == "present" { &self.static_limitation_gaps } else { &[] }
     }
 }
@@ -1462,6 +1420,52 @@ fn genuine_new_ripr_gap_count(payload: &Value) -> Option<u64> {
     }
 }
 
+fn limitation_touches_rust_path(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.to_ascii_lowercase().contains(".rs"),
+        Value::Array(values) => values.iter().any(limitation_touches_rust_path),
+        Value::Object(fields) => fields.values().any(limitation_touches_rust_path),
+        _ => false,
+    }
+}
+
+fn bounded_non_rust_scope_limitation(limitation: &Value) -> bool {
+    let kind = limitation.get("kind").and_then(Value::as_str);
+    if !matches!(kind, Some("language_scope_unsupported" | "language_adapter_unavailable")) {
+        return false;
+    }
+    if limitation_touches_rust_path(limitation) {
+        return false;
+    }
+    let explicit_non_rust_path = kind == Some("language_scope_unsupported")
+        && ["path", "file", "file_path"].into_iter().any(|key| {
+            limitation.get(key).and_then(Value::as_str).is_some_and(|path| !path.is_empty())
+        });
+    let bounded_python_preview =
+        limitation.get("bounded_detail").and_then(Value::as_str).is_some_and(|detail| {
+            let detail = detail.to_ascii_lowercase();
+            detail.contains("python")
+                && detail.contains("preview adapter")
+                && (detail.contains("not enabled") || detail.contains("not available"))
+        });
+    explicit_non_rust_path || bounded_python_preview
+}
+
+fn required_scope_incomplete(payload: &Value) -> bool {
+    if payload.pointer("/analysis_outcome/outcome/kind").and_then(Value::as_str)
+        == Some("partial_with_limitations")
+    {
+        let limitations =
+            payload.pointer("/analysis_outcome/outcome/limitations").and_then(Value::as_array);
+        return limitations.is_none_or(|limitations| {
+            limitations.is_empty() || !limitations.iter().all(bounded_non_rust_scope_limitation)
+        });
+    }
+    payload.get("status").and_then(Value::as_str) == Some("incomplete")
+        || payload.pointer("/analysis_outcome/analysis_complete").and_then(Value::as_bool)
+            == Some(false)
+}
+
 fn read_ripr_pr_receipt(path: &Path, expected_head: &str) -> RiprPrReceipt {
     match read_json_receipt(path) {
         JsonReceipt::Missing => RiprPrReceipt {
@@ -1469,6 +1473,7 @@ fn read_ripr_pr_receipt(path: &Path, expected_head: &str) -> RiprPrReceipt {
             receipt_head_sha: None,
             base: None,
             base_sha: None,
+            analysis_outcome: None,
             new_unresolved: None,
             non_production_excluded: None,
         },
@@ -1477,6 +1482,7 @@ fn read_ripr_pr_receipt(path: &Path, expected_head: &str) -> RiprPrReceipt {
             receipt_head_sha: None,
             base: None,
             base_sha: None,
+            analysis_outcome: None,
             new_unresolved: None,
             non_production_excluded: None,
         },
@@ -1489,22 +1495,27 @@ fn read_ripr_pr_receipt(path: &Path, expected_head: &str) -> RiprPrReceipt {
                     receipt_head_sha: None,
                     base: None,
                     base_sha: None,
+                    analysis_outcome: None,
                     new_unresolved: None,
                     non_production_excluded: None,
                 };
             }
             let receipt_head_sha =
                 payload.get("head_sha").and_then(Value::as_str).map(ToOwned::to_owned);
-            let status = if receipt_head_sha.as_deref() == Some(expected_head) {
-                "present"
-            } else {
+            let incomplete = required_scope_incomplete(&payload);
+            let status = if receipt_head_sha.as_deref() != Some(expected_head) {
                 "stale"
+            } else if incomplete {
+                "incomplete"
+            } else {
+                "present"
             };
             RiprPrReceipt {
                 status: status.to_string(),
                 receipt_head_sha,
                 base: payload.get("base").and_then(Value::as_str).map(ToOwned::to_owned),
                 base_sha: payload.get("base_sha").and_then(Value::as_str).map(ToOwned::to_owned),
+                analysis_outcome: payload.get("analysis_outcome").cloned(),
                 new_unresolved: genuine_new_ripr_gap_count(&payload),
                 non_production_excluded: payload
                     .pointer("/summary/non_production_excluded")
@@ -1525,7 +1536,6 @@ fn read_review_guidance_receipt(path: &Path, expected_head: &str) -> ReviewGuida
             changed_production_files: None,
             top_gaps: Vec::new(),
             static_limitation_gaps: Vec::new(),
-            suppressed_gap_ids: BTreeSet::new(),
             unavailable_reason: None,
         },
         JsonReceipt::Invalid => ReviewGuidanceReceipt {
@@ -1537,7 +1547,6 @@ fn read_review_guidance_receipt(path: &Path, expected_head: &str) -> ReviewGuida
             changed_production_files: None,
             top_gaps: Vec::new(),
             static_limitation_gaps: Vec::new(),
-            suppressed_gap_ids: BTreeSet::new(),
             unavailable_reason: None,
         },
         JsonReceipt::Present(payload) => {
@@ -1553,7 +1562,6 @@ fn read_review_guidance_receipt(path: &Path, expected_head: &str) -> ReviewGuida
                     changed_production_files: None,
                     top_gaps: Vec::new(),
                     static_limitation_gaps: Vec::new(),
-                    suppressed_gap_ids: BTreeSet::new(),
                     unavailable_reason: None,
                 };
             }
@@ -1579,7 +1587,6 @@ fn read_review_guidance_receipt(path: &Path, expected_head: &str) -> ReviewGuida
                             changed_production_files: None,
                             top_gaps: Vec::new(),
                             static_limitation_gaps: Vec::new(),
-                            suppressed_gap_ids: BTreeSet::new(),
                             unavailable_reason: None,
                         };
                     }
@@ -1627,40 +1634,10 @@ fn read_review_guidance_receipt(path: &Path, expected_head: &str) -> ReviewGuida
                 changed_production_files,
                 top_gaps,
                 static_limitation_gaps,
-                suppressed_gap_ids: suppressed_gap_ids(&payload),
                 unavailable_reason,
             }
         }
     }
-}
-
-/// Normalized gap identities the producer already excluded from the counted
-/// basis via its `suppressed` list. Entries are resolved with the same
-/// identity pointers as counted items ([`review_guidance_item`]), and plain
-/// string entries are taken as identities directly; entries with no
-/// resolvable identity contribute nothing — an unjoinable exclusion cannot
-/// name a seam out of (or into) the credit pool.
-fn suppressed_gap_ids(payload: &Value) -> BTreeSet<String> {
-    payload
-        .get("suppressed")
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| {
-                    if let Some(id) = entry.as_str() {
-                        let id = id.trim();
-                        if id.is_empty() { None } else { Some(id.to_owned()) }
-                    } else {
-                        review_guidance_item("suppressed", entry)
-                            .get("gap_id")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned)
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn review_guidance_items(value: &Value, limit: usize) -> (Vec<Value>, Vec<Value>) {
@@ -1734,9 +1711,8 @@ fn review_guidance_item_is_actionable(item: &Value) -> bool {
 /// The hosted review guidance stamps `classification: "static_limitation"` on
 /// seams whose boundary operands are local or computed, where the analyzer
 /// states it cannot judge the seam and must not emit an actionable repair
-/// packet. No candidate-side proof can clear such a seam, so counting it in
-/// the blocking new-gap basis wedges PRs on a required check nothing can
-/// satisfy.
+/// packet. This describes the guidance item, not its membership in the
+/// independently counted raw basis. It grants no clearing credit (#18412).
 ///
 /// The disposition must be earned, not self-served: the item must carry the
 /// producer's own classification value from the head-pinned guidance receipt
@@ -1800,7 +1776,7 @@ fn review_guidance_item(source: &str, item: &Value) -> Value {
 
 /// RIPR 0.10 uses `gap_state` for its canonical actionability decision, while
 /// older guidance used `classification`. A conflicting pair or a 0.10 static
-/// card without its producer explanation cannot earn clearing credit.
+/// card without its producer explanation is not auditable static guidance.
 fn guidance_classification(item: &Value) -> Option<String> {
     let classification = first_string(item, &["/classification"]);
     let gap_state = first_string(item, &["/gap_state"]);
@@ -2287,85 +2263,8 @@ fn new_ripr_gap_unknown_action(ripr_pr: &RiprPrReceipt, args: &QualityGateArgs) 
     })
 }
 
-/// Result of honoring earned `static_limitation` dispositions (#15630).
-#[derive(Default)]
-struct StaticLimitationClearing {
-    /// Counted gaps still blocking after credit.
-    remaining: u64,
-    /// Dispositions actually spent against the counted basis. Only these may
-    /// be reported as cleared — in actions, receipts, and Markdown alike.
-    applied: Vec<Value>,
-    /// Eligible dispositions with no counted slot to spend against
-    /// (identity-excluded or surplus). Stays visible under its own receipt
-    /// field so unspent evidence is never reported as clearing.
-    unspent: Vec<Value>,
-}
-
-/// Blocking new-gap count after honoring earned `static_limitation`
-/// dispositions (#15630).
-///
-/// Credit is bound to the counted seam identities under the same evaluation
-/// subject, never to the number of guidance records:
-///
-/// - the guidance receipt must be `present` (see
-///   [`ReviewGuidanceReceipt::clearable_static_limitations`]);
-/// - both receipts must pin the same `base_sha`: a guidance receipt for
-///   another base/scope — or one naming no base at all — earns nothing, and
-///   the gate fails closed when that membership is unavailable;
-/// - a disposition whose gap identity is already accounted for earns
-///   nothing: seams named actionable in `top_gaps`, and seams the producer
-///   already excluded via `suppressed`, were never unaccounted slots; and
-/// - the credit never exceeds `count - named_actionable_gaps`, so a receipt
-///   naming more static limitations than there are unaccounted seams cannot
-///   spend their slots.
-///
-/// Returns the remaining blocking count plus the applied and unspent
-/// evidence lists, so callers report actual applied credit instead of all
-/// eligible records.
-fn blocking_new_gap_count(
-    count: u64,
-    ripr_pr: &RiprPrReceipt,
-    review: &ReviewGuidanceReceipt,
-) -> StaticLimitationClearing {
-    let eligible = review.clearable_static_limitations();
-    let same_subject = match (&ripr_pr.base_sha, &review.base_sha) {
-        (Some(pr_base), Some(review_base)) => pr_base == review_base,
-        _ => false,
-    };
-    let actionable_ids: BTreeSet<&str> = review
-        .top_gaps
-        .iter()
-        .filter_map(|gap| gap.get("gap_id").and_then(Value::as_str))
-        .collect();
-    let is_accounted = |item: &Value| {
-        item.get("gap_id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| actionable_ids.contains(id) || review.suppressed_gap_ids.contains(id))
-    };
-    let actionable_named = review.top_gaps.len() as u64;
-    let slots = if same_subject {
-        (eligible.iter().filter(|item| !is_accounted(item)).count() as u64)
-            .min(count.saturating_sub(actionable_named))
-    } else {
-        0
-    };
-    // Single ordered pass so `unspent` preserves the receipt's evidence
-    // order: identity-excluded items and surplus share one list.
-    let (mut applied, mut unspent) = (Vec::new(), Vec::new());
-    let mut spent = 0;
-    for item in eligible {
-        if !is_accounted(item) && spent < slots {
-            applied.push(item.clone());
-            spent += 1;
-        } else {
-            unspent.push(item.clone());
-        }
-    }
-    StaticLimitationClearing { remaining: count.saturating_sub(spent), applied, unspent }
-}
-
-/// Gap identities a clearing actually spent, for receipt-level audit fields.
-fn clearing_gap_ids(items: &[Value]) -> Vec<Value> {
+/// Identities retained as advisory evidence; none is spent against raw counts.
+fn guidance_gap_ids(items: &[Value]) -> Vec<Value> {
     items.iter().filter_map(|item| item.get("gap_id").cloned()).collect()
 }
 
@@ -2373,7 +2272,6 @@ fn new_ripr_gap_action(
     count: u64,
     ripr_pr: &RiprPrReceipt,
     review: &ReviewGuidanceReceipt,
-    static_limitation_cleared: &[Value],
     args: &QualityGateArgs,
 ) -> Value {
     let path = review
@@ -2408,10 +2306,8 @@ fn new_ripr_gap_action(
         "new_unresolved": count,
         "receipt_head_sha": ripr_pr.receipt_head_sha,
         "top_gaps": review.top_gaps,
-        // Producer-classified static_limitation seams already subtracted from
-        // `new_unresolved` above. Kept on the action so the reduction is
-        // auditable from the receipt alone (#15630).
-        "static_limitation_cleared": static_limitation_cleared,
+        // Preserve the receipt field without claiming identity-free credit.
+        "static_limitation_cleared": [],
         // Present on every new_ripr_gap action so a consumer never has to infer
         // the difference between "no gaps to name" and "could not name them".
         "gap_list_proven": !gap_list_is_unproven,
@@ -2421,28 +2317,6 @@ fn new_ripr_gap_action(
         "repair": repair,
         "verify": quality_gate_command(args, true, None),
         "receipt": quality_gate_command(args, false, None),
-    })
-}
-
-/// Advisory-only visibility for producer-classified `static_limitation` seams
-/// that were cleared from the blocking new-gap basis (#15630). Non-blocking:
-/// the whole point of the disposition is that no candidate-side proof can
-/// clear these seams, so they must not wedge the PR — but they stay on the
-/// receipt so the gap remains visible and auditable.
-fn static_limitation_gap_cleared_action(
-    clearing: &StaticLimitationClearing,
-    review: &ReviewGuidanceReceipt,
-    args: &QualityGateArgs,
-) -> Value {
-    json!({
-        "kind": "ripr_static_limitation_gaps_cleared",
-        "blocking": false,
-        "path": display_path(&args.review_receipt),
-        "reason": "every counted new RIPR gap is a producer-classified static_limitation seam; it stays visible here but cannot be closed by candidate-side proof (#15630)",
-        "receipt_head_sha": review.receipt_head_sha,
-        "static_limitation_gaps": clearing.applied,
-        "verify": ripr_review_command(args, true),
-        "receipt": ripr_review_command(args, false),
     })
 }
 
@@ -2494,6 +2368,26 @@ pub(crate) fn render_markdown(receipt: &Value, args: &QualityGateArgs) -> Result
             .unwrap_or_else(|| "unknown".to_string());
         markdown.push_str(&format!("- diff RIPR receipt: `{status}`\n"));
         markdown.push_str(&format!("- new RIPR gaps: `{new_unresolved}`\n"));
+        if let Some(kind) =
+            ripr_pr.pointer("/analysis_outcome/outcome/kind").and_then(Value::as_str)
+        {
+            markdown.push_str(&format!("- raw check analysis outcome: `{kind}`\n"));
+        }
+        if let Some(limitations) =
+            ripr_pr.pointer("/analysis_outcome/outcome/limitations").and_then(Value::as_array)
+        {
+            for limitation in limitations {
+                let kind = limitation.get("kind").and_then(Value::as_str).unwrap_or("unknown");
+                let detail = limitation
+                    .get("detail")
+                    .or_else(|| limitation.get("bounded_detail"))
+                    .or_else(|| limitation.get("message"))
+                    .or_else(|| limitation.get("summary"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("producer did not supply limitation detail");
+                markdown.push_str(&format!("- raw check limitation: `{kind}`: {detail}\n"));
+            }
+        }
         if let Some(excluded) = ripr_pr.get("non_production_excluded").and_then(Value::as_u64)
             && excluded > 0
         {
@@ -2501,11 +2395,17 @@ pub(crate) fn render_markdown(receipt: &Value, args: &QualityGateArgs) -> Result
                 "- non-production seams excluded from the basis (#11690): `{excluded}`\n"
             ));
         }
-        if let Some(cleared) = ripr_pr.get("static_limitation_cleared").and_then(Value::as_u64)
-            && cleared > 0
+        if let Some(unspent) = ripr_pr.get("static_limitation_unspent").and_then(Value::as_array)
+            && !unspent.is_empty()
         {
+            let identities = unspent
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|id| format!("`{id}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
             markdown.push_str(&format!(
-                "- producer-classified static_limitation seams cleared from the basis (#15630): `{cleared}`\n"
+                "- unspent static_limitation guidance (advisory): {identities}\n"
             ));
         }
     }
@@ -2521,7 +2421,10 @@ pub(crate) fn render_markdown(receipt: &Value, args: &QualityGateArgs) -> Result
     }
     if let Some(review) = receipt.get("review_guidance") {
         let status = review.get("status").and_then(Value::as_str).unwrap_or("unknown");
-        markdown.push_str(&format!("- review guidance receipt: `{status}`\n"));
+        markdown.push_str(&format!("- review guidance receipt: `{status}` (advisory)\n"));
+        if let Some(reason) = review.get("unavailable_reason").and_then(Value::as_str) {
+            markdown.push_str(&format!("- review guidance limitation: {reason}\n"));
+        }
     }
     if let Some(exceptions) = receipt.get("temporary_exceptions") {
         let status = exceptions.get("status").and_then(Value::as_str).unwrap_or("unknown");
@@ -3043,6 +2946,103 @@ mod tests {
     }
 
     #[test]
+    fn ripr_pr_receipt_refuses_incomplete_packet_at_matching_head() -> Result<()> {
+        let dir = tempdir()?;
+        let head = "partial-head";
+        let receipt = dir.path().join("repo-exposure.json");
+        write_text(
+            &receipt,
+            &json!({
+                "schema_version": "0.1",
+                "head_sha": head,
+                "status": "incomplete",
+                "summary": { "severe_gaps": 0, "reachable_unrevealed": 0, "no_static_path": 0 }
+            })
+            .to_string(),
+        )?;
+
+        assert_eq!(read_ripr_pr_receipt(&receipt, head).status, "incomplete");
+        Ok(())
+    }
+
+    #[test]
+    fn ripr_pr_receipt_refuses_partial_analysis_touching_rust_path() -> Result<()> {
+        let dir = tempdir()?;
+        let head = "rust-partial-head";
+        let receipt = dir.path().join("repo-exposure.json");
+        write_text(
+            &receipt,
+            &json!({
+                "schema_version": "0.1",
+                "head_sha": head,
+                "status": "incomplete",
+                "analysis_outcome": {
+                    "analysis_complete": false,
+                    "outcome": {
+                        "kind": "partial_with_limitations",
+                        "limitations": [{
+                            "kind": "language_scope_unsupported",
+                            "path": "crates/perl-parser/src/lib.rs"
+                        }]
+                    }
+                },
+                "summary": { "severe_gaps": 0, "reachable_unrevealed": 0, "no_static_path": 0 }
+            })
+            .to_string(),
+        )?;
+
+        assert_eq!(read_ripr_pr_receipt(&receipt, head).status, "incomplete");
+        Ok(())
+    }
+
+    #[test]
+    fn hosted_python_adapter_limitation_is_bounded_but_other_adapters_block() -> Result<()> {
+        let dir = tempdir()?;
+        let head = "hosted-python-preview-head";
+        let receipt = dir.path().join("repo-exposure.json");
+        let mut payload = json!({
+            "schema_version": "0.1",
+            "head_sha": head,
+            "status": "incomplete",
+            "analysis_outcome": {
+                "analysis_complete": false,
+                "outcome": {
+                    "kind": "partial_with_limitations",
+                    "limitations": [{
+                        "affected_items": 5,
+                        "bounded_detail": "python changed 5 file(s), but the preview adapter was not enabled or available",
+                        "kind": "language_adapter_unavailable",
+                        "path": null,
+                        "producer_stage": "language_adapter",
+                        "recovery": {
+                            "detail": "Enable the python preview adapter and re-run the analysis.",
+                            "kind": "enable_language"
+                        }
+                    }]
+                }
+            },
+            "summary": { "severe_gaps": 0, "reachable_unrevealed": 0, "no_static_path": 0 }
+        });
+        write_text(&receipt, &payload.to_string())?;
+
+        // Exact limitation shape returned by RIPR 0.11.0 in run 43551000063.
+        assert_eq!(read_ripr_pr_receipt(&receipt, head).status, "present");
+
+        payload["analysis_outcome"]["outcome"]["limitations"][0]["bounded_detail"] =
+            json!("go adapter was unavailable");
+        write_text(&receipt, &payload.to_string())?;
+        assert_eq!(read_ripr_pr_receipt(&receipt, head).status, "incomplete");
+
+        payload["analysis_outcome"]["outcome"]["limitations"][0]["bounded_detail"] =
+            json!("python changed 5 file(s), but the preview adapter was not enabled or available");
+        payload["analysis_outcome"]["outcome"]["limitations"][0]["recovery"]["detail"] =
+            json!("Re-run analysis for crates/perl-parser/src/lib.rs");
+        write_text(&receipt, &payload.to_string())?;
+        assert_eq!(read_ripr_pr_receipt(&receipt, head).status, "incomplete");
+        Ok(())
+    }
+
+    #[test]
     fn review_guidance_receipt_refuses_missing_and_wrong_schema_version() -> Result<()> {
         let dir = tempdir()?;
         let head = "schema-head";
@@ -3083,7 +3083,7 @@ mod tests {
     }
 
     #[test]
-    fn new_ripr_gate_blocks_on_invalid_schema_review_receipt() -> Result<()> {
+    fn new_ripr_gate_treats_invalid_schema_review_receipt_as_advisory() -> Result<()> {
         let dir = tempdir()?;
         let head = "schema-head";
         write_gate_inputs(
@@ -3099,25 +3099,31 @@ mod tests {
                 "warnings": []
             }),
         )?;
+        fs::write(
+            dir.path().join("repo-exposure.json"),
+            json!({
+                "schema_version": "0.1",
+                "head_sha": head,
+                "base": "origin/main",
+                "base_sha": "base-sha",
+                "summary": {
+                    "severe_gaps": 0,
+                    "reachable_unrevealed": 0,
+                    "no_static_path": 0
+                }
+            })
+            .to_string(),
+        )?;
         let args = new_ripr_args(dir.path())?;
 
         let evaluation = evaluate_new_ripr(head, &args, None)?;
 
-        assert!(evaluation.failed);
-        let actions = evaluation
-            .receipt
-            .get("next_actions")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        assert!(
-            actions.iter().any(|action| {
-                action.get("kind").and_then(Value::as_str)
-                    == Some("ripr_review_receipt_not_current")
-                    && action.get("reason").and_then(Value::as_str) == Some("invalid_schema")
-            }),
-            "an invalid_schema review receipt must block the new-gap gate: {actions:?}"
+        assert!(!evaluation.failed, "{:?}", evaluation.receipt["next_actions"]);
+        assert_eq!(
+            evaluation.receipt.pointer("/review_guidance/status"),
+            Some(&json!("invalid_schema"))
         );
+        assert_eq!(evaluation.receipt.pointer("/ripr_pr/new_unresolved"), Some(&json!(0)));
         Ok(())
     }
 
@@ -3418,7 +3424,7 @@ mod tests {
     /// Gate wrongly blocked on (issue #15630, PR #13174): the analyzer classifies
     /// the seam `static_limitation` because its boundary operands are local or
     /// computed, and explicitly does not emit an actionable repair packet. The
-    /// item must still be collected as auditable clearing evidence even though
+    /// item must still be collected as auditable advisory evidence even though
     /// it has no `suggested_test`.
     fn static_limitation_guidance_item(gap_id: &str, path: &str, line: u64, seam: &str) -> Value {
         json!({
@@ -3435,7 +3441,7 @@ mod tests {
     }
 
     #[test]
-    fn static_limitation_item_is_collected_and_clearable_when_present() -> Result<()> {
+    fn static_limitation_item_is_collected_as_advisory_when_present() -> Result<()> {
         let dir = tempdir()?;
         let head = "review-head";
         fs::write(
@@ -3476,12 +3482,12 @@ mod tests {
             review_guidance_item_is_static_limitation(&receipt.static_limitation_gaps[0]),
             "the collected item must carry the classification and its audit fields"
         );
-        assert_eq!(receipt.clearable_static_limitations().len(), 1);
+        assert_eq!(receipt.advisory_static_limitations().len(), 1);
         Ok(())
     }
 
     #[test]
-    fn static_limitation_items_are_not_clearable_from_unpresent_guidance() -> Result<()> {
+    fn static_limitation_items_are_not_current_from_unpresent_guidance() -> Result<()> {
         let dir = tempdir()?;
         let item = static_limitation_guidance_item("b541fc52c580a9d9", "src.rs", 700, "predicate");
         for status in ["stale", "incomplete", "error", "missing", "invalid"] {
@@ -3494,13 +3500,12 @@ mod tests {
                 changed_production_files: None,
                 top_gaps: Vec::new(),
                 static_limitation_gaps: vec![item.clone()],
-                suppressed_gap_ids: BTreeSet::new(),
                 unavailable_reason: None,
             };
             assert_eq!(
-                receipt.clearable_static_limitations().len(),
+                receipt.advisory_static_limitations().len(),
                 0,
-                "a {status} guidance receipt must not earn clearing credit"
+                "a {status} guidance receipt must not present current static guidance"
             );
         }
         Ok(())
@@ -3596,21 +3601,35 @@ mod tests {
         evaluate_new_ripr("hosted-head", &new_ripr_args(dir.path())?, None)
     }
 
-    /// #16712: real RIPR 0.10 guidance has a generic suggested_test even on
-    /// explicitly nonactionable call-presence limitations. The suggestion must
-    /// not spend an actionable slot or turn the disposition into a repair packet.
-    #[test]
-    fn hosted_16619_inline_subset_clears_only_auditable_same_subject_gaps() -> Result<()> {
-        let guidance = hosted_16619_inline_subset()?;
-        let pass = evaluate_hosted_16619_guidance(&guidance, 3, "hosted-head", "hosted-base")?;
-        assert!(!pass.failed, "{:?}", pass.receipt["next_actions"]);
-        assert_eq!(pass.receipt.pointer("/ripr_pr/static_limitation_cleared"), Some(&json!(3)));
-        assert_eq!(pass.receipt.pointer("/review_guidance/top_gaps"), Some(&json!([])));
-        let limitations =
-            pass.receipt["review_guidance"]["static_limitation_gaps"].as_array().map(Vec::len);
-        assert_eq!(limitations, Some(3));
+    fn assert_hosted_guidance_unspent(
+        evaluation: &GateEvaluation,
+        count: u64,
+        identities: &[&str],
+    ) {
+        assert!(evaluation.failed, "positive raw findings must remain blocking");
+        assert_eq!(
+            evaluation.receipt.pointer("/ripr_pr/static_limitation_cleared"),
+            Some(&json!(0))
+        );
+        assert_eq!(gap_action(evaluation, "new_ripr_gap")["new_unresolved"], json!(count));
+        assert_eq!(evaluation.receipt["ripr_pr"]["static_limitation_unspent"], json!(identities));
+        let actual = evaluation.receipt["review_guidance"]["static_limitation_gaps"]
+            .as_array()
+            .map(|items| items.iter().map(|item| item["gap_id"].clone()).collect::<Vec<_>>());
+        assert_eq!(actual, Some(identities.iter().map(|id| json!(id)).collect()));
+    }
 
-        // A fourth, genuinely actionable card remains a blocking repair packet.
+    /// #16712/#18412: retain the producer's exact advisory identities without
+    /// claiming that same-subject call seams identify the counted raw probes.
+    #[test]
+    fn hosted_16619_inline_subset_preserves_counts_and_auditable_identities() -> Result<()> {
+        let identities = ["1d7f27d4eaeddbc7", "1d7193d4eae255ef", "1d6aa7d4eadc593d"];
+        let guidance = hosted_16619_inline_subset()?;
+        let evaluation =
+            evaluate_hosted_16619_guidance(&guidance, 3, "hosted-head", "hosted-base")?;
+        assert_hosted_guidance_unspent(&evaluation, 3, &identities);
+        assert_eq!(evaluation.receipt.pointer("/review_guidance/top_gaps"), Some(&json!([])));
+
         let mut mixed = guidance.clone();
         let mut actionable = mixed["comments"][0].clone();
         actionable["seam_id"] = json!("actionable-fourth");
@@ -3622,19 +3641,21 @@ mod tests {
             cards.push(actionable);
         }
         let blocked = evaluate_hosted_16619_guidance(&mixed, 4, "hosted-head", "hosted-base")?;
-        assert!(blocked.failed);
-        assert_eq!(blocked.receipt.pointer("/ripr_pr/static_limitation_cleared"), Some(&json!(3)));
-        assert_eq!(gap_action(&blocked, "new_ripr_gap")["new_unresolved"], json!(1));
+        assert_hosted_guidance_unspent(&blocked, 4, &identities);
+        assert_eq!(
+            blocked.receipt["review_guidance"]["top_gaps"][0]["gap_id"],
+            json!("actionable-fourth")
+        );
 
-        // One unauditable card cannot consume credit just because it carries
-        // the producer's disposition text.
+        // Each malformed first card must disappear from the static advisory
+        // list while the other two exact identities remain. Zero credit alone
+        // cannot discriminate these normalization controls.
         let mut missing_id = guidance.clone();
         if let Some(card) = missing_id["comments"][0].as_object_mut() {
             card.remove("seam_id");
         }
         let blocked = evaluate_hosted_16619_guidance(&missing_id, 3, "hosted-head", "hosted-base")?;
-        assert!(blocked.failed);
-        assert_eq!(blocked.receipt.pointer("/ripr_pr/static_limitation_cleared"), Some(&json!(2)));
+        assert_hosted_guidance_unspent(&blocked, 3, &identities[1..]);
 
         let mut missing_explanation = guidance.clone();
         if let Some(card) = missing_explanation["comments"][0].as_object_mut() {
@@ -3642,8 +3663,7 @@ mod tests {
         }
         let blocked =
             evaluate_hosted_16619_guidance(&missing_explanation, 3, "hosted-head", "hosted-base")?;
-        assert!(blocked.failed);
-        assert_eq!(blocked.receipt.pointer("/ripr_pr/static_limitation_cleared"), Some(&json!(2)));
+        assert_hosted_guidance_unspent(&blocked, 3, &identities[1..]);
 
         let mut dual_field_without_explanation = missing_explanation.clone();
         dual_field_without_explanation["comments"][0]["classification"] =
@@ -3654,37 +3674,31 @@ mod tests {
             "hosted-head",
             "hosted-base",
         )?;
-        assert!(blocked.failed);
-        assert_eq!(blocked.receipt.pointer("/ripr_pr/static_limitation_cleared"), Some(&json!(2)));
+        assert_hosted_guidance_unspent(&blocked, 3, &identities[1..]);
 
-        // An opposite disposition must not be resolved in favor of clearing.
         let mut conflicting = guidance.clone();
         conflicting["comments"][0]["classification"] = json!("actionable");
         let blocked =
             evaluate_hosted_16619_guidance(&conflicting, 3, "hosted-head", "hosted-base")?;
-        assert!(blocked.failed);
-        assert_eq!(blocked.receipt.pointer("/ripr_pr/static_limitation_cleared"), Some(&json!(2)));
+        assert_hosted_guidance_unspent(&blocked, 3, &identities[1..]);
 
         let stale = evaluate_hosted_16619_guidance(&guidance, 3, "another-head", "hosted-base")?;
         assert!(stale.failed);
+        assert_eq!(stale.receipt.pointer("/ripr_pr/status"), Some(&json!("stale")));
         assert_eq!(stale.receipt.pointer("/ripr_pr/static_limitation_cleared"), Some(&json!(0)));
 
         let mut stale_guidance = guidance.clone();
         stale_guidance["head_sha"] = json!("another-head");
         let blocked =
             evaluate_hosted_16619_guidance(&stale_guidance, 3, "hosted-head", "hosted-base")?;
-        assert!(blocked.failed);
-        assert_eq!(blocked.receipt.pointer("/ripr_pr/static_limitation_cleared"), Some(&json!(0)));
+        assert_hosted_guidance_unspent(&blocked, 3, &[]);
 
         let other_base =
             evaluate_hosted_16619_guidance(&guidance, 3, "hosted-head", "another-base")?;
-        assert!(other_base.failed);
-        assert_eq!(
-            other_base.receipt.pointer("/ripr_pr/static_limitation_cleared"),
-            Some(&json!(0))
-        );
+        assert_hosted_guidance_unspent(&other_base, 3, &identities);
 
-        // The pre-0.10 producer's classification form remains supported.
+        // The pre-0.10 producer's classification form remains supported as
+        // advisory evidence without subtracting it from the raw count.
         let mut older = guidance.clone();
         if let Some(cards) = older["comments"].as_array_mut() {
             for card in cards {
@@ -3695,9 +3709,8 @@ mod tests {
                 }
             }
         }
-        let old_pass = evaluate_hosted_16619_guidance(&older, 3, "hosted-head", "hosted-base")?;
-        assert!(!old_pass.failed, "{:?}", old_pass.receipt["next_actions"]);
-        assert_eq!(old_pass.receipt.pointer("/ripr_pr/static_limitation_cleared"), Some(&json!(3)));
+        let old = evaluate_hosted_16619_guidance(&older, 3, "hosted-head", "hosted-base")?;
+        assert_hosted_guidance_unspent(&old, 3, &identities);
         Ok(())
     }
 
@@ -3733,136 +3746,89 @@ mod tests {
     }
 
     #[test]
-    fn blocking_new_gap_count_clears_only_earned_static_limitations() {
-        fn ripr_pr(base_sha: Option<&str>) -> RiprPrReceipt {
-            RiprPrReceipt {
-                status: "present".to_string(),
-                receipt_head_sha: None,
-                base: None,
-                base_sha: base_sha.map(ToOwned::to_owned),
-                new_unresolved: None,
-                non_production_excluded: None,
+    fn raw_gap_counts_remain_authoritative_in_both_modes() -> Result<()> {
+        for mode in [QualityGateMode::EnforceNewRipr, QualityGateMode::Enforce] {
+            for empty_advisory_scope in [false, true] {
+                let dir = tempdir()?;
+                let head = "hosted-head";
+                let guidance = if empty_advisory_scope {
+                    json!({
+                        "schema_version": "0.1", "head_sha": head,
+                        "base_sha": "hosted-base",
+                        "analysis_scope": {
+                            "production_files_considered": 9,
+                            "changed_production_files": []
+                        },
+                        "comments": [], "summary_only": [], "warnings": []
+                    })
+                } else {
+                    hosted_16619_inline_subset()?
+                };
+                write_gate_inputs(dir.path(), head, &guidance)?;
+                fs::write(
+                    dir.path().join("codecov.yml"),
+                    "coverage:\n  status:\n    patch:\n      default:\n        target: 95%\n        threshold: 0%\n    project:\n      default:\n        target: 95%\n        threshold: 0%\n",
+                )?;
+                fs::write(
+                    dir.path().join("coverage.json"),
+                    json!({
+                        "schema_version": 1, "head": head, "scope": "workspace",
+                        "coverage": { "patch": 99.0, "project": 99.0 }
+                    })
+                    .to_string(),
+                )?;
+                let mut args = new_ripr_args(dir.path())?;
+                args.mode = mode.clone();
+                // Fewer, equal, and more raw findings than static cards all
+                // retain the raw basis. Zero remains a genuine opposite case.
+                for count in [0, 1, 3, 5] {
+                    fs::write(
+                        dir.path().join("repo-exposure.json"),
+                        json!({
+                            "schema_version": "0.1", "head_sha": head,
+                            "base": "origin/main", "base_sha": "hosted-base",
+                            "summary": {
+                                "severe_gaps": count, "reachable_unrevealed": 0,
+                                "no_static_path": count
+                            }
+                        })
+                        .to_string(),
+                    )?;
+                    let evaluation = match mode {
+                        QualityGateMode::Enforce => evaluate_final(head, &args, None)?,
+                        _ => evaluate_new_ripr(head, &args, None)?,
+                    };
+                    assert_eq!(
+                        evaluation.failed,
+                        count > 0,
+                        "mode={mode:?}, empty_scope={empty_advisory_scope}, count={count}: {}",
+                        evaluation.receipt
+                    );
+                    assert_eq!(evaluation.receipt["ripr_pr"]["new_unresolved"], json!(count));
+                    assert_eq!(
+                        evaluation.receipt["ripr_pr"]["static_limitation_cleared"],
+                        json!(0)
+                    );
+                    let gap = gap_action(&evaluation, "new_ripr_gap");
+                    if count > 0 {
+                        assert_eq!(gap["new_unresolved"], json!(count));
+                        assert_eq!(gap["static_limitation_cleared"], json!([]));
+                    } else {
+                        assert_eq!(gap, Value::Null);
+                    }
+                    let expected = if empty_advisory_scope {
+                        json!([])
+                    } else {
+                        json!(["1d7f27d4eaeddbc7", "1d7193d4eae255ef", "1d6aa7d4eadc593d"])
+                    };
+                    assert_eq!(
+                        evaluation.receipt["ripr_pr"]["static_limitation_unspent"],
+                        expected
+                    );
+                }
             }
         }
-        fn review(
-            status: &str,
-            top_gap_ids: &[&str],
-            static_ids: &[&str],
-            base_sha: Option<&str>,
-            suppressed: &[&str],
-        ) -> ReviewGuidanceReceipt {
-            ReviewGuidanceReceipt {
-                status: status.to_string(),
-                receipt_head_sha: None,
-                base: None,
-                base_sha: base_sha.map(ToOwned::to_owned),
-                production_files_considered: None,
-                changed_production_files: None,
-                top_gaps: top_gap_ids.iter().map(|id| json!({"gap_id": id})).collect(),
-                static_limitation_gaps: static_ids.iter().map(|id| json!({"gap_id": id})).collect(),
-                suppressed_gap_ids: suppressed.iter().map(|id| id.to_string()).collect(),
-                unavailable_reason: None,
-            }
-        }
-        fn applied_ids(clearing: &StaticLimitationClearing) -> Vec<&str> {
-            clearing
-                .applied
-                .iter()
-                .filter_map(|item| item.get("gap_id").and_then(Value::as_str))
-                .collect()
-        }
-        /// Every case must account for the original count exactly: what is
-        /// not reported as applied credit must still block.
-        fn assert_accounted(original: u64, clearing: &StaticLimitationClearing) {
-            assert_eq!(
-                original,
-                clearing.remaining + clearing.applied.len() as u64,
-                "original_count = remaining_count + applied_credit"
-            );
-        }
-
-        let pr = ripr_pr(Some("base-sha"));
-        let present =
-            |top: &[&str], ids: &[&str]| review("present", top, ids, Some("base-sha"), &[]);
-
-        // The #15630 shape: 5 counted new gaps, named evidence holds one
-        // actionable and two static_limitation seams — 3 must still block,
-        // and only the 2 spent dispositions report as cleared.
-        let clearing = blocking_new_gap_count(5, &pr, &present(&["g"], &["s1", "s2"]));
-        assert_eq!(clearing.remaining, 3);
-        assert_eq!(applied_ids(&clearing), vec!["s1", "s2"]);
-        assert!(clearing.unspent.is_empty());
-        assert_accounted(5, &clearing);
-
-        // All counted gaps are earned static_limitation seams — nothing blocks.
-        let clearing = blocking_new_gap_count(2, &pr, &present(&[], &["s1", "s2"]));
-        assert_eq!(clearing.remaining, 0);
-        assert_eq!(applied_ids(&clearing), vec!["s1", "s2"]);
-        assert_accounted(2, &clearing);
-
-        // Credit can never consume a named actionable gap's slot: with one
-        // counted gap that is already named actionable, two claimed static
-        // limitations spend nothing and report zero applied credit.
-        let clearing = blocking_new_gap_count(1, &pr, &present(&["g"], &["s1", "s2"]));
-        assert_eq!(clearing.remaining, 1);
-        assert!(clearing.applied.is_empty(), "zero credit must report zero cleared");
-        assert_eq!(clearing.unspent.len(), 2, "the evidence stays visible even when unspent");
-        assert_accounted(1, &clearing);
-
-        // Saturating: more claimed credit than counted gaps cannot go
-        // negative, and only the spent slot reports as cleared.
-        let clearing = blocking_new_gap_count(1, &pr, &present(&[], &["s1", "s2"]));
-        assert_eq!(clearing.remaining, 0);
-        assert_eq!(applied_ids(&clearing), vec!["s1"]);
-        assert_eq!(clearing.unspent.len(), 1);
-        assert_accounted(1, &clearing);
-
-        // A disposition naming a seam that is already actionable spends no
-        // credit on it: the applied identity must be the unaccounted seam.
-        let clearing = blocking_new_gap_count(2, &pr, &present(&["g"], &["g", "s"]));
-        assert_eq!(clearing.remaining, 1);
-        assert_eq!(applied_ids(&clearing), vec!["s"]);
-        assert_accounted(2, &clearing);
-
-        // A disposition naming a producer-suppressed seam spends nothing: the
-        // seam was already excluded from the counted basis.
-        let suppressed = review("present", &[], &["x"], Some("base-sha"), &["x"]);
-        let clearing = blocking_new_gap_count(1, &pr, &suppressed);
-        assert_eq!(clearing.remaining, 1);
-        assert!(clearing.applied.is_empty());
-        assert_accounted(1, &clearing);
-
-        // Same head but another base/scope earns nothing — fail closed.
-        let other_base = review("present", &[], &["s"], Some("other-base"), &[]);
-        let clearing = blocking_new_gap_count(1, &pr, &other_base);
-        assert_eq!(clearing.remaining, 1);
-        assert!(clearing.applied.is_empty());
-        assert_accounted(1, &clearing);
-
-        // Membership unavailable earns nothing: a missing base on either
-        // side fails closed.
-        for (pr_base, review_base) in
-            [(Some("base-sha"), None), (None, Some("base-sha")), (None, None)]
-        {
-            let clearing = blocking_new_gap_count(
-                1,
-                &ripr_pr(pr_base),
-                &review("present", &[], &["s"], review_base, &[]),
-            );
-            assert_eq!(clearing.remaining, 1, "pr_base={pr_base:?} review_base={review_base:?}");
-            assert!(clearing.applied.is_empty());
-            assert_accounted(1, &clearing);
-        }
-
-        // Unpresent guidance earns nothing even on the same subject.
-        let clearing = blocking_new_gap_count(
-            1,
-            &pr,
-            &review("incomplete", &[], &["s"], Some("base-sha"), &[]),
-        );
-        assert_eq!(clearing.remaining, 1);
-        assert!(clearing.applied.is_empty());
-        assert_accounted(1, &clearing);
+        Ok(())
     }
 
     fn gap_action(evaluation: &GateEvaluation, kind: &str) -> Value {
@@ -3959,11 +3925,10 @@ mod tests {
         Ok(())
     }
 
-    /// P2 routed positive control: same-subject earned dispositions clear the
-    /// basis and the receipt, action, and Markdown all report the applied
-    /// credit — with `original = remaining + applied`.
+    /// Same-subject guidance remains visibly advisory: the raw count and the
+    /// blocking action agree, and Markdown identifies the unspent card.
     #[test]
-    fn same_subject_clearing_reports_applied_credit_everywhere() -> Result<()> {
+    fn same_subject_guidance_is_unspent_in_receipt_action_and_markdown() -> Result<()> {
         let dir = tempdir()?;
         let head = "review-head";
         fs::write(
@@ -3990,7 +3955,7 @@ mod tests {
                 "base_sha": "base-A",
                 "comments": [
                     static_limitation_guidance_item(
-                        "earned-s",
+                        "advisory-s",
                         "src/a.rs",
                         10,
                         "predicate_boundary",
@@ -4006,38 +3971,25 @@ mod tests {
 
         let evaluation = evaluate_new_ripr(head, &args, None)?;
 
-        assert!(!evaluation.failed, "{:?}", evaluation.receipt["next_actions"]);
-        let original = evaluation
-            .receipt
-            .pointer("/ripr_pr/new_unresolved")
-            .and_then(Value::as_u64)
-            .unwrap_or_default();
-        let applied = evaluation
-            .receipt
-            .pointer("/ripr_pr/static_limitation_cleared")
-            .and_then(Value::as_u64)
-            .unwrap_or_default();
+        assert!(evaluation.failed, "the independently counted gap must block");
+        assert_eq!(evaluation.receipt["ripr_pr"]["new_unresolved"], json!(1));
+        assert_eq!(evaluation.receipt["ripr_pr"]["static_limitation_cleared"], json!(0));
         assert_eq!(
-            (original, applied),
-            (1, 1),
-            "original = remaining + applied with zero remaining"
+            evaluation.receipt["ripr_pr"]["static_limitation_unspent"],
+            json!(["advisory-s"])
         );
-        assert_eq!(
-            evaluation.receipt.pointer("/ripr_pr/static_limitation_unspent"),
-            Some(&json!([]))
-        );
-        let cleared = gap_action(&evaluation, "ripr_static_limitation_gaps_cleared");
-        assert_eq!(
-            cleared.get("static_limitation_gaps").and_then(Value::as_array).map(Vec::len),
-            Some(1)
-        );
+        let gap = gap_action(&evaluation, "new_ripr_gap");
+        assert_eq!(gap["new_unresolved"], json!(1));
+        assert_eq!(gap["static_limitation_cleared"], json!([]));
+        assert_eq!(gap_action(&evaluation, "ripr_static_limitation_gaps_cleared"), Value::Null);
         assert!(
-            evaluation.markdown.contains(
-                "- producer-classified static_limitation seams cleared from the basis (#15630): `1`"
-            ),
-            "Markdown must report the applied credit: {}",
+            evaluation
+                .markdown
+                .contains("- unspent static_limitation guidance (advisory): `advisory-s`"),
+            "Markdown must name the unspent advisory evidence: {}",
             evaluation.markdown
         );
+        assert!(!evaluation.markdown.contains("seams cleared from the basis"));
         Ok(())
     }
 
@@ -4505,7 +4457,7 @@ mod tests {
     }
 
     #[test]
-    fn error_guidance_without_named_seams_keeps_not_proven_blocking() -> Result<()> {
+    fn error_guidance_without_named_seams_blocks_only_on_the_raw_gap() -> Result<()> {
         let dir = tempdir()?;
         let head = "review-head";
         write_gate_inputs(
@@ -4539,10 +4491,106 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(gap.get("gap_list_proven"), Some(&json!(false)));
         assert!(
-            actions.iter().any(|action| action.get("kind").and_then(Value::as_str)
-                == Some("ripr_review_receipt_not_current")),
-            "nameless guidance failure must still block on the receipt: {actions:?}"
+            actions.iter().all(|action| action.get("kind").and_then(Value::as_str)
+                != Some("ripr_review_receipt_not_current")),
+            "advisory guidance failure must not add a second blocker: {actions:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_non_rust_limitation_preserves_zero_gap_result_and_reason() -> Result<()> {
+        let dir = tempdir()?;
+        let head = "review-head";
+        let reason = "review_guidance_oversized: 4554 closure input files exceed the review-guidance ceiling (RIPR_REVIEW_GUIDANCE_MAX_INDEX_FILES=1200); the guidance pass was not run to protect runner memory.";
+        for (limitation, expected_detail) in [
+            (
+                json!({
+                    "kind": "language_scope_unsupported",
+                    "bounded_detail": "Python preview adapter is not enabled"
+                }),
+                "Python preview adapter is not enabled",
+            ),
+            (
+                json!({
+                    "affected_items": 5,
+                    "bounded_detail": "python changed 5 file(s), but the preview adapter was not enabled or available",
+                    "kind": "language_adapter_unavailable",
+                    "path": null,
+                    "producer_stage": "language_adapter",
+                    "recovery": {
+                        "detail": "Enable the python preview adapter and re-run the analysis.",
+                        "kind": "enable_language"
+                    }
+                }),
+                "python changed 5 file(s), but the preview adapter was not enabled or available",
+            ),
+        ] {
+            fs::write(
+                dir.path().join("ripr-plus.json"),
+                json!({ "schema_version": 2, "head": head, "unresolved": 0 }).to_string(),
+            )?;
+            fs::write(
+                dir.path().join("repo-exposure.json"),
+                json!({
+                    "schema_version": "0.1",
+                    "head_sha": head,
+                    "base": "origin/main",
+                    "base_sha": "base-sha",
+                    "analysis_outcome": {
+                        "analysis_complete": false,
+                        "outcome": {
+                            "kind": "partial_with_limitations",
+                            "limitations": [limitation]
+                        }
+                    },
+                    "summary": {
+                        "severe_gaps": 0,
+                        "reachable_unrevealed": 0,
+                        "no_static_path": 0
+                    }
+                })
+                .to_string(),
+            )?;
+            fs::write(
+                dir.path().join("comments.json"),
+                json!({
+                    "schema_version": "0.1",
+                    "head_sha": head,
+                    "status": "incomplete",
+                    "comments": [],
+                    "summary_only": [],
+                    "suppressed": [],
+                    "warnings": [{ "kind": "review_guidance_oversized", "message": reason }]
+                })
+                .to_string(),
+            )?;
+            let args = new_ripr_args(dir.path())?;
+
+            let evaluation = evaluate_new_ripr(head, &args, None)?;
+
+            assert!(
+                !evaluation.failed,
+                "a bounded non-Rust limitation must not block required Rust proof"
+            );
+            assert_eq!(evaluation.receipt["decision"], json!("pass"));
+            assert_eq!(evaluation.receipt.pointer("/ripr_pr/status"), Some(&json!("present")));
+            assert_eq!(
+                evaluation.receipt.pointer("/ripr_pr/analysis_outcome/outcome/kind"),
+                Some(&json!("partial_with_limitations"))
+            );
+            assert_eq!(
+                evaluation.receipt.pointer("/review_guidance/unavailable_reason"),
+                Some(&json!(reason))
+            );
+            assert!(
+                evaluation
+                    .markdown
+                    .contains("raw check analysis outcome: `partial_with_limitations`")
+            );
+            assert!(evaluation.markdown.contains(expected_detail));
+            assert!(evaluation.markdown.contains(reason));
+        }
         Ok(())
     }
 

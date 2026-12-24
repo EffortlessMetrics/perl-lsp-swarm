@@ -204,7 +204,7 @@ class UnixRouteTests(unittest.TestCase):
             cargo = tools / "cargo"
             cargo.write_text("#!/usr/bin/env python3\nimport json, sys\n"
                              "if sys.argv[1:] == ['--version']:\n"
-                             "    print('cargo 1.95.0 (fixture)')\n"
+                             "    print('cargo 1.100.0 (fixture)')\n"
                              "else:\n"
                              "    print(json.dumps(sys.argv[1:]))\n"
                              "    sys.exit(19)\n")

@@ -40,16 +40,24 @@ impl CriticTrap {
             "'{}'",
             marker.to_str().context("trap marker path is not UTF-8")?.replace('\'', "'\\''")
         );
-        // Write under a scratch name and rename into place: executing a
-        // file another thread still holds open for writing (including via
-        // an inherited fork descriptor) fails with ETXTBSY on Linux, and
-        // these tests run in parallel in one process.
+        // A parallel fork can inherit a writable descriptor even if we
+        // close and rename the file before executing it (ETXTBSY). Only
+        // the writer child opens the staged inode, and it exits first.
         let scratch = directory.path().join("perlcritic.write");
-        fs::write(
-            &scratch,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {quoted_marker}\nexit {exit_code}\n"),
-        )
-        .context("write executable Critic trap")?;
+        let script =
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {quoted_marker}\nexit {exit_code}\n");
+        let writer = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2""#, "write-critic-trap"])
+            .arg(script)
+            .arg(&scratch)
+            .output()
+            .context("start Critic trap writer")?;
+        ensure!(
+            writer.status.success(),
+            "Critic trap writer exited {}: {}",
+            writer.status,
+            String::from_utf8_lossy(&writer.stderr)
+        );
         fs::set_permissions(&scratch, fs::Permissions::from_mode(0o755))
             .context("make Critic trap executable")?;
         fs::rename(&scratch, &executable).context("publish executable Critic trap")?;

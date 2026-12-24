@@ -1,0 +1,108 @@
+name: Native queue
+run-name: ${{ github.event_name == 'pull_request' && format('Admission PR {0} @ {1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('Qualification @ {0}', github.sha) }}
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review, converted_to_draft]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  actions: read
+  checks: read
+
+concurrency:
+  group: native-queue-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
+
+jobs:
+  result:
+    name: Perl LSP CI Result
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 5 || 90 }}
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_OPT_LEVEL: '0'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      RUST_TEST_THREADS: '2'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - name: Check out the event commit
+        id: source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          persist-credentials: false
+
+      - name: Bind the current members and phase
+        id: subject
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          evidence="$(mktemp -d "$RUNNER_TEMP/qualification.XXXXXXXX")"
+          echo "EVIDENCE=$evidence" >> "$GITHUB_ENV"
+          /usr/bin/python3 -IB scripts/ci/queue_subject.py > "$evidence/subject.json"
+          /usr/bin/python3 -B scripts/ci/native_queue.py plan "$evidence"
+
+      - name: Install the pinned group toolchain
+        id: rust
+        if: github.event_name == 'merge_group'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable (master)
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+
+      - name: Validate configuration, conflict markers and formatting
+        id: admission
+        run: /usr/bin/python3 -B scripts/ci/native_queue.py admission "$EVIDENCE"
+
+      - name: Install the group command runner
+        id: just
+        if: github.event_name == 'merge_group'
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: just
+
+      - name: Execute selected contracts and product tests on the group
+        id: qualification
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export QUEUE_PRODUCT_ROOT
+          QUEUE_PRODUCT_ROOT="$(mktemp -d "$RUNNER_TEMP/product.XXXXXXXX")"
+          export CARGO_TARGET_DIR="$QUEUE_PRODUCT_ROOT/target"
+          export CARGO_BUILD_BUILD_DIR="$QUEUE_PRODUCT_ROOT/build"
+          /usr/bin/python3 -B scripts/ci/native_queue.py qualification "$EVIDENCE"
+
+      - name: Recheck eligibility and require complete evidence
+        id: final
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STEP_OUTCOMES: ${{ toJSON(steps) }}
+        run: |
+          set -euo pipefail
+          test -n "${EVIDENCE:-}"
+          /usr/bin/python3 -IB scripts/ci/queue_subject.py > "$EVIDENCE/current.json"
+          /usr/bin/python3 -B scripts/ci/native_queue.py final "$EVIDENCE"
+
+      - name: Retain this attempt's proof
+        if: always() && env.EVIDENCE != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.0
+        with:
+          name: native-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ env.EVIDENCE }}/*.json
+          if-no-files-found: error
+          retention-days: 7

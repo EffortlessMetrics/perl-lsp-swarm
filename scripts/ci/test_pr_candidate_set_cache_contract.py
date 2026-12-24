@@ -34,11 +34,8 @@ CACHE_BLOCK = f"""      - name: Cache candidate-set validator build
 EXPECTED_WORKFLOW = """name: PR Candidate-Set Reconciliation
 
 on:
-  pull_request:
-    branches: [main, master]
-    types: [opened, closed, reopened, synchronize, edited, ready_for_review, converted_to_draft]
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '17 7 * * 1'
   workflow_dispatch: {}
 
 concurrency:
@@ -63,9 +60,9 @@ jobs:
         run: python3 -m unittest scripts/ci/test_pr_candidate_set_cache_contract.py
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de  # stable (master)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.0
 
 """ + CACHE_BLOCK + r"""      - name: Test candidate-set policy validator
         run: cargo test -p xtask --bin pr-candidate-set --locked
@@ -152,6 +149,10 @@ class CandidateSetCacheContractTests(unittest.TestCase):
         test_command = "        run: cargo test -p xtask --bin pr-candidate-set --locked"
         live_flag = "            --live \\"
         changes = {
+            "wrong immutable Rust action": (
+                "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+                "dtolnay/rust-toolchain@" + "0" * 40,
+            ),
             "removed cache": (CACHE_BLOCK, ""),
             "floating action": (CACHE_ACTION, "uses: Swatinem/rust-cache@v2"),
             "branch action": (CACHE_ACTION, "uses: Swatinem/rust-cache@main"),
@@ -181,7 +182,7 @@ class CandidateSetCacheContractTests(unittest.TestCase):
             "commented live flag": (live_flag, "            # " + live_flag.strip()),
             "blank in shell continuation": (live_flag, "\n" + live_flag),
             "trailing space in shell continuation": (live_flag, live_flag + " "),
-            "narrowed events": ("opened, closed, reopened", "opened, reopened"),
+            "broad automatic events": ("  schedule:", "  pull_request: {}\n  schedule:"),
             "cancel active run": ("cancel-in-progress: false", "cancel-in-progress: true"),
             "duplicate permissions": ("  contents: read", "  contents: read\n  contents: write"),
         }

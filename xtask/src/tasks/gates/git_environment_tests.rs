@@ -7,7 +7,7 @@ use std::{
 };
 
 fn git(root: &Path, args: &[&str]) -> String {
-    let output = crate::git_environment::command()
+    let output = xtask::git_environment::isolate(Command::new("git"))
         .arg("-C")
         .arg(root)
         .args(args)
