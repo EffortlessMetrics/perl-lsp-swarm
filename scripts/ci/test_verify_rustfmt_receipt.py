@@ -183,6 +183,23 @@ else:
         with self.assertRaises(verifier.VerificationError):
             verifier.verify(self._args())
 
+    def test_formatter_only_is_explicit_and_cannot_substitute_for_toolchain_proof(self) -> None:
+        args = self._args(formatter_only=True, rustc=None)
+        with self.assertRaises(verifier.VerificationError):
+            verifier.verify(args)
+        del self.payload["inputs"]["rustc_version_verbose"]
+        self.payload["inputs"]["tool_mode"] = "formatter-only"
+        self._resign(self.payload)
+        self._write(self.payload)
+        verifier.verify(args)
+        with self.assertRaises(verifier.VerificationError):
+            verifier.verify(self._args())
+        self.payload["inputs"]["rustc_version_verbose"] = self.rustc_output
+        self._resign(self.payload)
+        self._write(self.payload)
+        with self.assertRaises(verifier.VerificationError):
+            verifier.verify(args)
+
     def test_valid_receipt_passes(self) -> None:
         verifier.verify(self._args())
 

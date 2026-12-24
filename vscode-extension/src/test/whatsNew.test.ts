@@ -331,6 +331,12 @@ describe('resolveVersionSection', () => {
       '## [0.18.0] - 2026-11-20',
     ],
     [
+      'final cut with later unreleased work',
+      '## [Unreleased]\n\n- Later\n\n## [0.18.0]\n\n- Released notes\n',
+      '## [0.18.0]',
+      '## [0.18.0]',
+    ],
+    [
       'unbracketed final cut',
       '## [Unreleased]\n\n## 0.18.0 - 2026-11-20\n\n### Fixed\n- Shipped\n',
       '## 0.18.0 - 2026-11-20',
@@ -356,6 +362,13 @@ describe('resolveVersionSection', () => {
         } else {
           expect(section.split('\n')[0]).toBe(heading);
           expect(hasSectionBody(section)).toBe(true);
+          // The section stops at the next heading: no Unreleased or older notes leak in.
+          expect(
+            section
+              .split('\n')
+              .slice(1)
+              .some((line) => line.startsWith('## ')),
+          ).toBe(false);
         }
         expect(expectedReleaseHeading(changelog, version)).toBe(heading);
       }

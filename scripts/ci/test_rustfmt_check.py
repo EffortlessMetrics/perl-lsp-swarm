@@ -342,6 +342,7 @@ raise SystemExit(64)
         rustfmt: Path | None = None,
         max_output: int = 16384,
         max_findings: int = 1024,
+        formatter_only: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         self._initialize_git_repository()
         if self.candidate_sha is None or self.tree_sha is None:
@@ -370,8 +371,7 @@ raise SystemExit(64)
                 str(self.cargo),
                 "--rustfmt",
                 str(rustfmt or self.rustfmt),
-                "--rustc",
-                str(self.rustc),
+                *(["--formatter-only"] if formatter_only else ["--rustc", str(self.rustc)]),
                 "--candidate-sha",
                 self.candidate_sha,
                 "--candidate-tree-sha",
@@ -401,6 +401,15 @@ raise SystemExit(64)
         sources = [target["source"] for target in receipt["workspace"]["targets"]]
         self.assertIn("xtask/tests/format_me.rs", sources)
         self.assertEqual([row["status"] for row in receipt["runs"]], ["pass", "pass"])
+
+    def test_formatter_only_never_probes_the_compiler(self) -> None:
+        self.rustc.unlink()
+        result = self.run_check(formatter_only=True, extra_env={"RUSTC": str(self.rustc)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = self.read_receipt()
+        self.assertEqual(receipt["workspace"]["manifest_count"], 2)
+        self.assertEqual(receipt["inputs"]["tool_mode"], "formatter-only")
+        self.assertNotIn("rustc_version_verbose", receipt["inputs"])
 
     def test_unformatted_library_file_is_a_format_failure(self) -> None:
         self.set_fmt(

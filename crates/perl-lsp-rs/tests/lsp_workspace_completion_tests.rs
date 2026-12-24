@@ -965,9 +965,10 @@ fn test_workspace_method_candidates_survive_typed_method_prefix()
     );
     await_document_indexed(&server, module_uri);
 
-    // The receiver has no static evidence: `load_object()` resolves to nothing
-    // and the script never imports TypedPrefix, so only the runtime workspace
-    // method fallback can supply `connect_stream`.
+    // The receiver has no static evidence: `load_object()` resolves to nothing,
+    // so only the bounded unknown-receiver fallback can supply `connect_stream`.
+    // That fallback is restricted to imported / visible packages plus the current
+    // package (#7929), so the script has to import TypedPrefix.
     let script_uri = "file:///workspace/typed_prefix.pl";
     send_notification(
         &server,
@@ -979,7 +980,7 @@ fn test_workspace_method_candidates_survive_typed_method_prefix()
                     "uri": script_uri,
                     "languageId": "perl",
                     "version": 1,
-                    "text": "my $obj = load_object();\n$obj->co"
+                    "text": "use TypedPrefix; my $obj = load_object();\n$obj->co"
                 }
             }
         }),
