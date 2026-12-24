@@ -32,16 +32,26 @@ impl Recorder {
             marker.to_str().context("recorder marker is not UTF-8")?.replace('\'', "'\\''")
         );
         // Embed the marker path: child environment sanitization must not hide
-        // an invocation. Publish only after the writer has closed the file.
+        // an invocation. A parallel fork can inherit a writable descriptor even
+        // if we close and rename the file before executing it (ETXTBSY), so only
+        // the writer child opens the staged inode, and it exits first (#19735).
         let scratch = bin.join(format!("{name}.write"));
-        fs::write(
-            &scratch,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {quoted_marker}\n\
-                 printf '%s\\n' '{version}'\nexit {exit_code}\n"
-            ),
-        )
-        .context("write tool recorder")?;
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {quoted_marker}\n\
+             printf '%s\\n' '{version}'\nexit {exit_code}\n"
+        );
+        let writer = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2""#, "write-tool-recorder"])
+            .arg(script)
+            .arg(&scratch)
+            .output()
+            .context("start tool recorder writer")?;
+        ensure!(
+            writer.status.success(),
+            "tool recorder writer exited {}: {}",
+            writer.status,
+            String::from_utf8_lossy(&writer.stderr)
+        );
         fs::set_permissions(&scratch, fs::Permissions::from_mode(0o755))?;
         fs::rename(&scratch, &executable)?;
 
