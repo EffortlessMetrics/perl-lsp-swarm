@@ -26,6 +26,8 @@ REPO_ID = 1244101844
 RESULT = "Perl LSP CI Result"
 CHECK_LINK = f"https://github.com/{REPO}/actions/runs/18/job/29"
 CHECK_URL = f"https://api.github.com/repos/{REPO}/check-runs/29"
+REGISTRATION = "actions/workflows/native-queue.yml"
+ATTEMPT = "actions/runs/18/attempts/2/jobs?per_page=100"
 MAIN = "b" * 40
 GUARD = "912de727229b095ab97a7f1722e269a17c55ef18"
 GUARD_FILE = ".github/workflows/cutover-guard.yml"
@@ -98,7 +100,9 @@ class NativeRequest(unittest.TestCase):
             }
         ]
         self.all_checks = copy.deepcopy(self.required)
-        success = {"head_sha": H, "conclusion": "success", "status": "completed"}
+        success = dict(
+            head_sha=H, conclusion="success", status="completed", completed_at="2026-12-12T01:00:00Z"
+        )
         self.check = dict(
             success,
             name=RESULT,
@@ -109,11 +113,24 @@ class NativeRequest(unittest.TestCase):
             check_suite={"id": 17},
         )
         self.job = dict(
-            success, name=RESULT, id=29, run_id=18, run_attempt=2, runner_id=100, check_run_url=CHECK_URL
+            success,
+            name=RESULT,
+            id=29,
+            run_id=18,
+            run_attempt=2,
+            runner_id=100,
+            runner_group_id=0,
+            runner_group_name="GitHub Actions",
+            labels=["ubuntu-24.04"],
+            check_run_url=CHECK_URL,
+            html_url=CHECK_LINK,
         )
+        self.attempt = {"total_count": 1, "jobs": [copy.deepcopy(self.job)]}
+        self.registration = {"id": 123, "state": "active", "path": ".github/workflows/native-queue.yml"}
         self.workflow = dict(
             success,
             id=18,
+            workflow_id=123,
             event="pull_request",
             path=".github/workflows/native-queue.yml",
             run_attempt=2,
@@ -294,6 +311,8 @@ class NativeRequest(unittest.TestCase):
                     "check-runs/29": self.check,
                     "actions/jobs/29": self.job,
                     "actions/runs/18": self.workflow,
+                    REGISTRATION: self.registration,
+                    ATTEMPT: self.attempt,
                     "collaborators/dev/permission": self.permission,
                     "pulls/7": self.member,
                 }
@@ -339,16 +358,21 @@ class NativeRequest(unittest.TestCase):
             return err.getvalue()
         return json.loads(out.getvalue())
 
-    def test_dry_run_is_default_and_respects_semantic_carry_forward(self):
+    def test_dry_run_is_default_and_accepts_an_exact_review_on_a_behind_branch(self):
         self.state["mergeStateStatus"] = "BEHIND"
-        self.review["reviewed_head"] = "e" * 40
-        self.review["carried_forward"] = True
         for args in ([], ["--dry-run"]):
             row = self.invoke(*args)
             self.assertEqual(row["status"], "DRY_RUN")
             self.assertEqual(row["admission"], {"run": 18, "job": 29, "attempt": 2})
-            self.assertEqual(row["review"]["reviewed_head"], "e" * 40)
+            self.assertEqual(row["review"]["reviewed_head"], H)
             self.assertEqual(row["head"], H)
+
+    def test_semantic_carry_forward_cannot_authorize_an_ordinary_queue_request(self):
+        self.review.update(reviewed_head="e" * 40, carried_forward=True)
+        for args in ([], ["--dry-run"], ["--enqueue"]):
+            with self.subTest(args=args), patch.dict(self.state):
+                self.assertIn("direct review", self.invoke(*args, status=1))
+        self.assertEqual(self.review["classification"], "REVIEW_CURRENT")
 
     def test_review_anchor_must_be_the_unique_merge_base_not_the_reviewed_head(self):
         for bases in ([], ["e" * 40], ["f" * 40, "e" * 40]):
@@ -528,6 +552,8 @@ class NativeRequest(unittest.TestCase):
             {"pr": 8},
             {"repo": "foreign/fork"},
             {"carried_forward": True},
+            {"carried_forward": 0},
+            {"reviewed_head": "e" * 40, "carried_forward": False},
             {"subject_sha256": "invalid"},
             {"acquisition_mode": "fixture"},
             {"classification": "CHANGES_REQUIRED"},
@@ -559,6 +585,65 @@ class NativeRequest(unittest.TestCase):
             (self.job, {"runner_id": True}),
         ):
             with self.subTest(fields=fields), patch.dict(row, fields):
+                self.invoke("--enqueue", status=1)
+
+    def test_selected_admission_requires_active_registration_and_one_hosted_attempt_job(self):
+        listed = self.attempt["jobs"][0]
+        for row, fields in (
+            (self.check, {"completed_at": "2026-12-12T00:00:00Z"}),
+            (self.workflow, {"workflow_id": 124}),
+            (self.registration, {"id": 124}),
+            (self.registration, {"path": ".github/workflows/other.yml"}),
+            (self.registration, {"state": "disabled_manually"}),
+            (self.attempt, {"total_count": 2}),
+            (self.attempt, {"total_count": True}),
+            (self.attempt, {"total_count": 2, "jobs": [listed, dict(listed, id=30)]}),
+            (self.attempt, {"total_count": 0, "jobs": []}),
+            (listed, {"id": 30}),
+            (listed, {"run_id": 19}),
+            (listed, {"run_attempt": 1}),
+            (listed, {"name": "other"}),
+            (listed, {"head_sha": MAIN}),
+            (listed, {"status": "queued"}),
+            (listed, {"conclusion": "cancelled"}),
+            (listed, {"check_run_url": CHECK_URL + "9"}),
+            (listed, {"runner_id": 101}),
+        ):
+            with self.subTest(fields=fields), patch.dict(row, fields), patch.dict(self.state):
+                self.invoke("--enqueue", status=1)
+        for fields in ({"runner_group_name": "Default"}, {"runner_group_id": 2}, {"labels": ["self-hosted"]}):
+            with self.subTest(fields=fields), patch.dict(self.job, fields), patch.dict(listed, fields):
+                self.invoke("--enqueue", status=1)
+
+    def test_all_three_records_need_a_real_completion_time_before_enqueue(self):
+        for stamp in (None, "", "not-a-time", "2026-12-12", "2026-11-31T13:01:22Z"):
+            with (
+                self.subTest(stamp=stamp),
+                patch.dict(self.state),
+                patch.dict(self.check, completed_at=stamp),
+                patch.dict(self.job, completed_at=stamp),
+                patch.dict(self.attempt["jobs"][0], completed_at=stamp),
+            ):
+                self.invoke("--enqueue", status=1)
+
+    def test_unreadable_registration_or_attempt_is_not_proven(self):
+        for path in (REGISTRATION, ATTEMPT):
+            with self.subTest(path=path), patch.dict(self.override_exit, {f"repos/{REPO}/{path}": 1}):
+                self.assertIn("NOT_PROVEN", self.invoke("--enqueue", status=2))
+        for row, field in (
+            (self.registration, "id"),
+            (self.workflow, "workflow_id"),
+            (self.attempt, "total_count"),
+            (self.attempt["jobs"][0], "run_attempt"),
+        ):
+            with self.subTest(field=field), patch.dict(row):
+                del row[field]
+                self.assertIn("NOT_PROVEN", self.invoke("--enqueue", status=2))
+
+    def test_same_link_registration_or_attempt_drift_during_review_blocks_enqueue(self):
+        for row, fields in ((self.registration, {"id": 124}), (self.attempt, {"jobs": []})):
+            with self.subTest(fields=fields), patch.dict(row), patch.dict(self.state):
+                self.on_review = lambda: row.update(fields)
                 self.invoke("--enqueue", status=1)
 
     def test_recheck_catches_changed_rules_check_or_metadata(self):
