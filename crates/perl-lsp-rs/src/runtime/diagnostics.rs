@@ -16,7 +16,7 @@ use super::{
     json, source_path_from_uri,
     types::best_workspace_folder_for_doc,
 };
-use crate::features::diagnostics::overlap::{codes_collapse_pair, is_native_critic_code};
+use crate::features::diagnostics::overlap::{codes_collapse_pair, collapse_rank};
 use crate::features::diagnostics::report_identity::{
     DiagnosticProjectionFragment, PullPositionEncoding, PullReportResultId, compose_report_identity,
 };
@@ -2633,12 +2633,13 @@ impl LspServer {
 /// producer-owned emission, so a regression that re-splits those rows must
 /// surface as duplicate diagnostics instead of being silently hidden here.
 fn dedup_overlapping_diagnostics(diagnostics: &mut Vec<perl_lsp_rs_core::providers::Diagnostic>) {
-    // Sort so that PL* codes come before native.* codes at the same (range, severity).
+    // Sort so that PL* codes come before native.* codes at the same (range, severity),
+    // and native rows no built-in reports come last (see `collapse_rank`).
     diagnostics.sort_by(|a, b| {
-        (a.range, a.severity, is_native_critic_code(a.code.as_deref())).cmp(&(
+        (a.range, a.severity, collapse_rank(a.code.as_deref())).cmp(&(
             b.range,
             b.severity,
-            is_native_critic_code(b.code.as_deref()),
+            collapse_rank(b.code.as_deref()),
         ))
     });
     // Only collapse pairs where exactly one is a native-critic code — this
@@ -5774,11 +5775,18 @@ system($path);
         );
         assert!(
             diagnostics.iter().any(|diag| diag["code"].as_str() == Some("PL401"))
-                && !diagnostics.iter().any(|diag| {
-                    diag["code"].as_str() == Some("native.io.two_arg_open")
-                        || diag["code"].as_str() == Some("native.io.unchecked_open_close")
-                }),
-            "the native open facts must reach workspace diagnostics once, as the PL401 twin: {report}"
+                && !diagnostics
+                    .iter()
+                    .any(|diag| diag["code"].as_str() == Some("native.io.two_arg_open")),
+            "the native two-arg open fact must reach workspace diagnostics once, as PL401: {report}"
+        );
+        // The unchecked result is a separate failure with no built-in twin, so
+        // the coincident PL401 row must not absorb it.
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diag| diag["code"].as_str() == Some("native.io.unchecked_open_close")),
+            "the unchecked-open fact must survive beside PL401: {report}"
         );
         assert!(
             diagnostics.iter().any(|diag| diag["code"].as_str() == Some("PL605"))

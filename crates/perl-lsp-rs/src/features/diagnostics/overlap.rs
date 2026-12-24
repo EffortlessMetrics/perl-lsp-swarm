@@ -12,12 +12,48 @@
 
 use lsp_types::Diagnostic as LspDiagnostic;
 use lsp_types::NumberOrString;
+use perl_lsp_rs_core::tooling::perl_critic::{CriticFindingOrigin, CriticIdentityRegistry};
 
 /// Returns `true` if the code string is a native-critic code (`native.*`).
 /// Other non-`PL*` identities (dead-code rows, codeless rows) are not native
 /// critic rows and must not collapse against a built-in twin.
 pub(crate) fn is_native_critic_code(code: Option<&str>) -> bool {
     code.is_some_and(|c| c.starts_with("native."))
+}
+
+/// Whether the critic identity registry records this native rule as a fact no
+/// built-in diagnostic reports.
+///
+/// Such a row must survive beside a coincident `PL*` row: an unchecked `open`
+/// and a two-argument `open` share one range and severity, but fixing one does
+/// not fix the other. Native codes the registry does not know keep the
+/// coincidence collapse.
+fn is_distinct_native_code(code: Option<&str>) -> bool {
+    let Some(code) = code.filter(|code| is_native_critic_code(Some(code))) else {
+        return false;
+    };
+    let entries = CriticIdentityRegistry::entries_for_native_code(code);
+    !entries.is_empty()
+        && !entries
+            .iter()
+            .flat_map(|entry| entry.aliases())
+            .any(|alias| alias.origin() == CriticFindingOrigin::BuiltInDiagnostic)
+}
+
+/// Sort rank of a row among rows at one `(range, severity)`.
+///
+/// The transports collapse adjacent rows, so built-in rows come first, then
+/// the native rows that may collapse into them, then the distinct native rows
+/// that never do. A surviving distinct row therefore cannot separate a
+/// built-in row from its native twin.
+pub(crate) fn collapse_rank(code: Option<&str>) -> u8 {
+    if !is_native_critic_code(code) {
+        0
+    } else if is_distinct_native_code(code) {
+        2
+    } else {
+        1
+    }
 }
 
 /// Whether one `(PL* code, native rule id)` pair is a reviewed alias whose
@@ -57,13 +93,17 @@ pub(crate) fn is_upstream_merged_alias_pair(a_code: Option<&str>, b_code: Option
 }
 
 /// Whether two diagnostics at the same `(range, severity)` collapse into one
-/// row: the pair must be one native-critic row and one built-in `PL*` row,
-/// and must not be a reviewed upstream-merged alias (#11918).
+/// row: the pair must be one native-critic row and one built-in `PL*` row, must
+/// not be a reviewed upstream-merged alias (#11918), and the native row must
+/// not be a fact the registry says no built-in reports.
 pub(crate) fn codes_collapse_pair(a_code: Option<&str>, b_code: Option<&str>) -> bool {
     let is_builtin = |code: Option<&str>| code.is_some_and(|c| c.starts_with("PL"));
     let native_builtin_pair = (is_native_critic_code(a_code) && is_builtin(b_code))
         || (is_builtin(a_code) && is_native_critic_code(b_code));
-    native_builtin_pair && !is_upstream_merged_alias_pair(a_code, b_code)
+    native_builtin_pair
+        && !is_upstream_merged_alias_pair(a_code, b_code)
+        && !is_distinct_native_code(a_code)
+        && !is_distinct_native_code(b_code)
 }
 
 /// Wire code of an LSP diagnostic, when it carries a string code.
@@ -83,13 +123,13 @@ fn lsp_code_str(code: Option<&NumberOrString>) -> Option<&str> {
 /// because the pair predicate requires exactly one native code.
 pub(crate) fn collapse_overlapping_lsp_diagnostics(diagnostics: &mut Vec<LspDiagnostic>) {
     diagnostics.sort_by(|a, b| {
-        let a_native = is_native_critic_code(lsp_code_str(a.code.as_ref()));
-        let b_native = is_native_critic_code(lsp_code_str(b.code.as_ref()));
-        (a.range.start, a.range.end, a.severity, a_native).cmp(&(
+        let a_rank = collapse_rank(lsp_code_str(a.code.as_ref()));
+        let b_rank = collapse_rank(lsp_code_str(b.code.as_ref()));
+        (a.range.start, a.range.end, a.severity, a_rank).cmp(&(
             b.range.start,
             b.range.end,
             b.severity,
-            b_native,
+            b_rank,
         ))
     });
     diagnostics.dedup_by(|a, b| {
@@ -207,6 +247,28 @@ mod tests {
             vec!["PL100".to_string(), "PL101".to_string()],
             "both built-in rows survive; both native twins collapse"
         );
+    }
+
+    #[test]
+    fn lsp_collapse_keeps_a_native_fact_no_builtin_reports() {
+        // PL401 reports the two-argument form; the unchecked result is a
+        // separate failure the registry gives no built-in twin. The distinct
+        // row must survive in every arrival order without shielding the real
+        // PL401 twin from the collapse.
+        let range = Range::new(Position::new(0, 0), Position::new(0, 25));
+        let arrival = ["native.io.unchecked_open_close", "native.io.two_arg_open", "PL401"];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut rows: Vec<LspDiagnostic> = order
+                .iter()
+                .map(|index| row(range, DiagnosticSeverity::WARNING, arrival[*index]))
+                .collect();
+            collapse_overlapping_lsp_diagnostics(&mut rows);
+            assert_eq!(
+                codes(&rows),
+                vec!["PL401".to_string(), "native.io.unchecked_open_close".to_string()],
+                "arrival order {order:?}"
+            );
+        }
     }
 
     #[test]
