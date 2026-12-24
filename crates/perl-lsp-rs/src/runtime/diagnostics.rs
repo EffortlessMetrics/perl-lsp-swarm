@@ -883,9 +883,10 @@ impl LspServer {
 
                     // Append hint so users see actionable guidance in push fallback path too
                     let message =
-                        match perl_lsp_rs_core::providers::diagnostics::build_parse_error_hint(
+                        match perl_lsp_rs_core::providers::diagnostics::build_parse_error_hint_with_source(
                             e,
                             &base_message,
+                            &text,
                         ) {
                             Some(hint) => format!("{base_message}\nSuggestion: {hint}"),
                             None => base_message,
@@ -1072,9 +1073,10 @@ impl LspServer {
                     let base_message = parse_error_base_message(e);
                     let location = resolved_parse_diagnostic_offset(e, text);
                     let message =
-                        match perl_lsp_rs_core::providers::diagnostics::build_parse_error_hint(
+                        match perl_lsp_rs_core::providers::diagnostics::build_parse_error_hint_with_source(
                             e,
                             &base_message,
+                            text,
                         ) {
                             Some(hint) => format!("{base_message}\nSuggestion: {hint}"),
                             None => base_message,
@@ -1314,9 +1316,10 @@ impl LspServer {
                     let base_message = parse_error_base_message(e);
                     let location = resolved_parse_diagnostic_offset(e, &text);
                     let message =
-                        match perl_lsp_rs_core::providers::diagnostics::build_parse_error_hint(
+                        match perl_lsp_rs_core::providers::diagnostics::build_parse_error_hint_with_source(
                             e,
                             &base_message,
+                            &text,
                         ) {
                             Some(hint) => format!("{base_message}\nSuggestion: {hint}"),
                             None => base_message,
@@ -5337,6 +5340,72 @@ mod tests {
                 )),
             "merged row must keep the twin's related information: {related:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn check_and_document_diagnostic_explain_unbalanced_delimiters_alike()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // #16610: `--check` and the editor must give one explanation, at one
+        // position, for the same unbalanced delimiter.
+        for (name, text, expected_hint) in [
+            (
+                "match",
+                "use strict;\nuse warnings;\nmy $s = \"abc\";\nmy $m = $s =~ m/abc;\n",
+                "Search pattern not terminated -- add the closing '/'",
+            ),
+            (
+                "string",
+                "use strict;\nuse warnings;\nmy $u = \"m/\"; my $x = \"abc;\n",
+                "Check for an unclosed string, regex, or heredoc near this position",
+            ),
+            (
+                "block",
+                "use strict;\nuse warnings;\nsub f { 1;\n",
+                "Unclosed `{` -- check for a missing `}` to close the block",
+            ),
+        ] {
+            let mut parser = perl_parser::Parser::new(text);
+            let _ = parser.parse();
+            let error = parser.errors().first().ok_or("fixture must have a parse error")?;
+            let check = crate::cli::format_parse_error_context(text, error);
+            assert!(
+                check.iter().any(|line| line == &format!("  help: {expected_hint}")),
+                "{name}: --check hint: {check:#?}"
+            );
+
+            let (server, _buf) = make_server_with_capture();
+            let uri = format!("file:///unbalanced_{name}.pl");
+            server.test_handle_did_open(Some(json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "perl",
+                    "version": 1,
+                    "text": text
+                }
+            })))?;
+            let pull = server
+                .handle_document_diagnostic(Some(json!({ "textDocument": { "uri": uri } })))?
+                .ok_or("document diagnostic response missing")?;
+            let rows = pull["items"].as_array().ok_or("document diagnostic items missing")?;
+            let row = rows
+                .iter()
+                .find(|row| {
+                    row["message"].as_str().is_some_and(|message| {
+                        message.ends_with(&format!("\nSuggestion: {expected_hint}"))
+                    })
+                })
+                .ok_or_else(|| format!("{name}: editor must show the --check hint: {rows:#?}"))?;
+            let line = row["range"]["start"]["line"].as_u64().ok_or("row line missing")? + 1;
+            let column =
+                row["range"]["start"]["character"].as_u64().ok_or("row column missing")? + 1;
+            assert!(
+                check.iter().any(|check_line| {
+                    check_line == &format!("  --> line {line}, column {column}")
+                }),
+                "{name}: --check and the editor must point at one position: {check:#?} {row:#?}"
+            );
+        }
         Ok(())
     }
 
