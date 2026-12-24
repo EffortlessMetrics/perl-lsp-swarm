@@ -199,6 +199,33 @@ class WorkerTests(unittest.TestCase):
         self.receipt.write_text(json.dumps(proof))
         self.invoke("verify", False)
 
+    def test_integration_runtime_finds_the_prepared_binary_with_split_build_dirs(self):
+        self.write("consumer/src/main.rs", "fn main() {}\n")
+        self.base = self.commit()
+        self.write(
+            "consumer/tests/direct.rs",
+            """
+#[test]
+fn invokes_exact_binary() -> Result<(), Box<dyn std::error::Error>> {
+    let bound = std::env::var("CARGO_BIN_EXE_consumer")?;
+    if bound != env!("CARGO_BIN_EXE_consumer") || !std::process::Command::new(bound).status()?.success() {
+        return Err("wrong companion binary".into());
+    }
+    Ok(())
+}
+""",
+        )
+        self.env["CARGO_BIN_EXE_consumer"] = "/stale/consumer"
+        self.head = self.commit()
+        proof = self.invoke("run")
+        self.assertEqual(self.invoke("verify"), proof)
+        self.assertEqual(proof["passed_cases"], 1)
+        binary = Path(self.env["QUEUE_PRODUCT_ROOT"]) / "target/debug/consumer"
+        self.assertEqual(
+            proof["results"][0]["companion_sha256"],
+            {"consumer": hashlib.sha256(binary.read_bytes()).hexdigest()},
+        )
+
     def test_renamed_nested_required_feature_and_rejection_of_incomplete_receipts(self):
         self.write("sensor/tests/nested/main.rs", RENAMED + "\n")
         self.head = self.commit()

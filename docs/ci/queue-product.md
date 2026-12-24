@@ -106,6 +106,10 @@ records before test contexts can overwrite their paths. For strict consumers
 compiled with `CARGO_BIN_EXE_perllsp`, the worker temporarily installs those
 same bytes at the conventional path and restores Cargo's own file before
 another build. Runtime environment overrides point to the preserved copies.
+For other package executables (including `xtask`), split Cargo build and
+target directories prevent conventional relative lookup. The worker binds
+`CARGO_BIN_EXE_<name>` to the package's verified normal executable from that
+same Cargo preparation and records its digest in `companion_sha256`.
 Guards reject nested Cargo build fallbacks through PATH, runtime CARGO and
 compile-time CARGO in test harnesses. The serialized xtask binary tests
 also measure Clippy on three disposable, offline projects. The

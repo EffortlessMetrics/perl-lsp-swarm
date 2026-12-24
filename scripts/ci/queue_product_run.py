@@ -361,7 +361,7 @@ class Worker:
             not message["executable"]
             or message["target"]["src_path"] != target["src_path"]
             or not profile["debug_assertions"]
-            or profile["opt_level"] != self.optimization[test]
+            or profile["opt_level"] != self.optimization[test or row.get("kind") == "test"]
             or not set(row.get("features", ())) <= set(message["features"])
         ):
             raise ValueError(f"wrong profile, feature or executable for {pkg}:{name}")
@@ -385,6 +385,33 @@ class Worker:
             raise ValueError(f"product changed while preserving {name}")
         self.products[name] = binary
         return {"sha256": binary.sha256, "features": sorted(features), "profile": "dev"}
+
+    def bind_companions(self, units, row, env):
+        """Implement Cargo's runtime binary lookup even with split build and target dirs."""
+        package = row["package"]
+        names = {
+            unit["target"]["name"]
+            for unit in units
+            if unit["package_id"] == self.ws.packages[package]["id"]
+            and unit["target"]["kind"] == ["bin"]
+            and not unit["profile"]["test"]
+        }
+        if any(suite["kind"] == "test" for suite in row["suites"]):
+            required = {
+                name
+                for name in self.ws.members(package, "bin")
+                if not self.ws.targets[package, "bin", name].get("required-features")
+            }
+            if required - names:
+                raise ValueError(
+                    f"missing companion executable for {package}: {sorted(required - names)}"
+                )
+        companions = {}
+        for name in sorted(names - self.products.keys()):
+            binary, _ = self.artifact(units, row, "bin", name, test=False)
+            env[f"CARGO_BIN_EXE_{name}"] = str(binary.path)
+            companions[name] = binary
+        return companions
 
     def perform(self, row, result):
         argv = row["argv"].copy()
@@ -424,6 +451,8 @@ class Worker:
             ]
             pkg = row["package"]
             env = self.runtime_env(pkg)
+            companions = self.bind_companions(units, row, env)
+            result["companion_sha256"] = {name: binary.sha256 for name, binary in companions.items()}
             results = result["suites"] = []
             with expose_products(self.products, self.root / "target") as active:
                 for suite, (binary, features) in bins:
@@ -434,7 +463,7 @@ class Worker:
                         pkg,
                         Path(env["CARGO_MANIFEST_DIR"]),
                         env,
-                        active,
+                        [*active, *companions.values()],
                         self.deadline,
                         self.tripwire,
                     )
