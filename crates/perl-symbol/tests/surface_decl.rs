@@ -1309,3 +1309,41 @@ fn test_bare_block_package_does_not_leak_to_siblings() {
         "after's qualified name must reflect Foo, not the leaked Bar",
     );
 }
+
+#[test]
+fn test_qualified_local_variable_takes_named_package_as_container() {
+    // package A; local $B::C::x; local $::y;
+    let qualified = Node::new(
+        NodeKind::Variable { sigil: "$".to_string(), name: "B::C::x".to_string() },
+        loc(17, 25),
+    );
+    let main_qualified = Node::new(
+        NodeKind::Variable { sigil: "$".to_string(), name: "::y".to_string() },
+        loc(33, 37),
+    );
+    let local = |variable: Node, end: usize| {
+        Node::new(
+            NodeKind::VariableDeclaration {
+                declarator: "local".to_string(),
+                variable: Box::new(variable),
+                attributes: vec![],
+                initializer: None,
+            },
+            loc(11, end),
+        )
+    };
+    let program = Node::new(
+        NodeKind::Program { statements: vec![local(qualified, 25), local(main_qualified, 37)] },
+        loc(0, 38),
+    );
+
+    let decls = extract_symbol_decls(&program, Some("A"));
+
+    assert_eq!(decls.len(), 2);
+    assert_eq!(decls[0].name, "x");
+    assert_eq!(decls[0].container.as_deref(), Some("B::C"));
+    assert_eq!(decls[0].qualified_name, "B::C::x");
+    assert_eq!(decls[1].name, "y");
+    assert_eq!(decls[1].container.as_deref(), Some("main"));
+    assert_eq!(decls[1].qualified_name, "main::y");
+}
