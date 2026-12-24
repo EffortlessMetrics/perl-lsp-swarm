@@ -23,6 +23,7 @@ DEFAULT_RECEIPT_PATH = ROOT / "target/receipts/parser-integration.json"
 MANIFEST_SCHEMA_VERSION = 2
 LOCK_SCHEMA_VERSION = 1
 RECEIPT_SCHEMA_VERSION = 1
+EXECUTION_MODES = ("qualification", "diagnostic")
 ALLOWED_DISPOSITIONS = {"execute"}
 ALLOWED_BOUNDEDNESS = {"focused"}
 TARGET_FIELDS = {
@@ -586,12 +587,31 @@ def cargo_command(plan: TargetPlan) -> list[str]:
 def execute_plans(
     plans: Sequence[TargetPlan],
     root: Path = ROOT,
+    *,
+    execution_mode: str = "qualification",
 ) -> tuple[int, list[dict[str, Any]]]:
-    """Execute every selected row and retain the complete denominator."""
+    """Stop rejected qualification; retain every selected row and the first red."""
+
+    if execution_mode not in EXECUTION_MODES:
+        raise ValueError(f"unsupported parser integration execution mode: {execution_mode}")
 
     first_failure = 0
+    stopped_after: str | None = None
     results: list[dict[str, Any]] = []
     for plan in plans:
+        if stopped_after is not None:
+            results.append(
+                {
+                    "id": plan.proof_id,
+                    "package": plan.package,
+                    "target": plan.target,
+                    "invocation_sha256": invocation_digest(plan),
+                    "returncode": None,
+                    "result": "unattempted",
+                    "stopped_after": stopped_after,
+                }
+            )
+            continue
         command = cargo_command(plan)
         print(f"parser integration proof {plan.proof_id}: {plan.reason}")
         print("running:", " ".join(command), flush=True)
@@ -608,6 +628,12 @@ def execute_plans(
         )
         if completed.returncode != 0 and first_failure == 0:
             first_failure = completed.returncode
+        # Diagnostic mode may finish its finite independent portfolio after a
+        # normal command failure. A signal-terminated POSIX child stops either mode.
+        if completed.returncode != 0 and (
+            execution_mode == "qualification" or completed.returncode < 0
+        ):
+            stopped_after = plan.proof_id
     return first_failure, results
 
 
@@ -617,16 +643,22 @@ def receipt_payload(
     *,
     manifest_sha256: str,
     lock_sha256: str,
+    execution_mode: str = "qualification",
 ) -> dict[str, Any]:
+    # Keep the existing receipt envelope and successful-row fields stable.
+    # The additive mode/unattempted fields retain the selected denominator
+    # without counting commands that were never started as executed.
     return {
         "schema_version": RECEIPT_SCHEMA_VERSION,
         "manifest_schema_version": MANIFEST_SCHEMA_VERSION,
         "manifest_sha256": manifest_sha256,
         "lock_sha256": lock_sha256,
+        "execution_mode": execution_mode,
         "planned": len(plans),
-        "executed": len(results),
+        "executed": sum(item["result"] in {"passed", "failed"} for item in results),
         "passed": sum(item["result"] == "passed" for item in results),
         "failed": sum(item["result"] == "failed" for item in results),
+        "unattempted": sum(item["result"] == "unattempted" for item in results),
         "results": list(results),
     }
 
@@ -637,6 +669,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--manifest", type=Path, default=TARGETS_PATH)
     parser.add_argument("--lock", type=Path, default=LOCK_PATH)
     parser.add_argument("--receipt", type=Path, default=DEFAULT_RECEIPT_PATH)
+    parser.add_argument(
+        "--execution-mode",
+        choices=EXECUTION_MODES,
+        default="qualification",
+        help="Stop qualification after failure, or explicitly finish the finite diagnostic set.",
+    )
     parser.add_argument(
         "--write-lock",
         action="store_true",
@@ -693,7 +731,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.receipt,
             [manifest_subject, lock_subject],
         )
-        returncode, results = execute_plans(plans, root)
+        returncode, results = execute_plans(
+            plans, root, execution_mode=args.execution_mode
+        )
         assert_authority_unchanged(manifest_subject)
         assert_authority_unchanged(lock_subject)
         write_json_atomic(
@@ -703,6 +743,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 results,
                 manifest_sha256=manifest_subject.sha256,
                 lock_sha256=lock_subject.sha256,
+                execution_mode=args.execution_mode,
             ),
         )
         try:
