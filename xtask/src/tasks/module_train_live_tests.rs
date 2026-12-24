@@ -20,7 +20,7 @@
 //!   states are `NOT_PROVEN`, never absence, never pass.
 
 use super::*;
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{Result, ensure};
 
 const CORPUS_FIXTURE: &str = include_str!("../../tests/fixtures/module-train-live/raw-corpus.json");
 const CLEAN_SURFACE_FIXTURE: &str =
@@ -1151,7 +1151,6 @@ fn normalization_is_deterministic_and_observed_at_stays_outside_the_digest() -> 
     Ok(())
 }
 
-#[test]
 /// A snapshot written before #14237 must be rejected as an *older schema*,
 /// never as a tampered one.
 ///
@@ -1164,26 +1163,29 @@ fn normalization_is_deterministic_and_observed_at_stays_outside_the_digest() -> 
 #[test]
 fn a_pre_change_snapshot_is_rejected_as_older_schema_not_as_tampering() -> Result<()> {
     let snapshot = normalize_text(CORPUS_FIXTURE)?;
-    assert_eq!(snapshot.schema_version, LIVE_SCHEMA_VERSION);
-    assert!(LIVE_SCHEMA_VERSION > 1, "the representation changed, so the version must too");
+    ensure!(snapshot.schema_version == LIVE_SCHEMA_VERSION, "unexpected schema");
+    ensure!(LIVE_SCHEMA_VERSION > 1, "the representation changed, so the version must too");
 
-    // Stand in for a file written by the previous schema: same schema name,
-    // the version it carried, and a digest that cannot match the new
-    // representation.
-    let mut legacy = snapshot.clone();
+    // Check both a matching digest and a stale one. Only the second case
+    // distinguishes schema-first validation from checking the digest first.
+    let mut legacy = snapshot;
     legacy.schema_version = 1;
-    let temp = std::env::temp_dir().join("module-train-live-legacy-v1.json");
-    std::fs::write(&temp, serde_json::to_vec(&legacy)?)?;
+    let directory = tempfile::tempdir()?;
+    let temp = directory.path().join("module-train-live-legacy-v1.json");
+    for digest in [legacy.semantic_digest.clone(), format!("old-{}", legacy.semantic_digest)] {
+        legacy.semantic_digest = digest;
+        std::fs::write(&temp, serde_json::to_vec(&legacy)?)?;
 
-    let error = load_snapshot(&temp)
-        .err()
-        .ok_or_else(|| color_eyre::eyre::eyre!("a superseded schema version must fail closed"))?;
-    let text = error.to_string();
-    assert!(text.contains("schema_version mismatch"), "got: {text}");
-    assert!(
-        !text.contains("digest drift"),
-        "an older snapshot is not tampering, and must not be reported as it: {text}"
-    );
+        let error = load_snapshot(&temp).err().ok_or_else(|| {
+            color_eyre::eyre::eyre!("a superseded schema version must fail closed")
+        })?;
+        let text = error.to_string();
+        ensure!(text.contains("schema_version mismatch"), "got: {text}");
+        ensure!(
+            !text.contains("digest drift"),
+            "an older snapshot is not tampering, and must not be reported as it: {text}"
+        );
+    }
     Ok(())
 }
 

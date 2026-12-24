@@ -11,6 +11,7 @@ const {
   classifyInventoryViolations,
   compareInventory,
   currentSourceBundleFiles,
+  rollingDapStaged,
   summarizeInventory,
 } = require('./check-vsix-inventory');
 
@@ -538,6 +539,7 @@ function inventoryDelta(before, after) {
  *   platform: NodeJS.Platform,
  *   arch: NodeJS.Architecture,
  *   ignoredFiles?: string[],
+ *   requireRollingDap?: boolean,
  * }} input
  */
 function evaluateTransition({
@@ -548,6 +550,7 @@ function evaluateTransition({
   platform,
   arch,
   ignoredFiles = [],
+  requireRollingDap = false,
 }) {
   validateInventoryObject(actual, 'actual package inventory');
   const baseBaseline = baseDocument.value;
@@ -561,6 +564,7 @@ function evaluateTransition({
     : [];
   const policyViolations = compareInventory(actual, candidateBaseline, platform, {
     allowedFiles: ignoredFiles,
+    requireRollingDap,
     arch,
   });
   const packagePolicyClass = classifyInventoryViolations(policyViolations);
@@ -702,6 +706,7 @@ async function main() {
       platform: process.platform,
       arch: process.arch,
       ignoredFiles,
+      requireRollingDap: rollingDapStaged(process.env),
     });
     const receipt = {
       schema_version: 'vsix_inventory_transition.v1',

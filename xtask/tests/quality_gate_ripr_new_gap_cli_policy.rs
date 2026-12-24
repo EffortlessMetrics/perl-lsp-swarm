@@ -495,7 +495,7 @@ fn quality_gate_cli_new_ripr_invalid_exception_action_uses_new_ripr_mode_command
 }
 
 #[test]
-fn quality_gate_cli_passes_nonproduction_only_new_ripr_scope() -> TestResult {
+fn quality_gate_cli_advisory_scope_cannot_override_positive_raw_count() -> TestResult {
     let root = repo_root()?;
     let dir = tempdir()?;
     let ripr = dir.path().join("ripr-plus.json");
@@ -511,22 +511,24 @@ fn quality_gate_cli_passes_nonproduction_only_new_ripr_scope() -> TestResult {
 
     new_ripr_quality_gate_command(&root, &ripr, &ripr_pr, &review, &receipt, &summary)?
         .assert()
-        .success();
+        .failure();
 
     let payload: Value = serde_json::from_str(&fs::read_to_string(&receipt)?)?;
-    assert_eq!(payload.pointer("/decision").and_then(Value::as_str), Some("pass"));
+    assert_eq!(payload.pointer("/decision").and_then(Value::as_str), Some("fail"));
     assert_eq!(payload.pointer("/ripr_pr/new_unresolved").and_then(Value::as_u64), Some(126));
     assert_eq!(
         payload.pointer("/review_guidance/production_files_considered").and_then(Value::as_u64),
         Some(9)
     );
-    assert_eq!(payload.get("next_actions").and_then(Value::as_array).map(Vec::len), Some(0));
+    assert_eq!(next_action(&payload, "new_ripr_gap")?["new_unresolved"], json!(126));
+    assert_eq!(payload["ripr_pr"]["static_limitation_cleared"], json!(0));
+    assert_blocking_actions_have_repair_contract(&payload)?;
 
     let markdown = fs::read_to_string(&summary)?;
-    assert!(markdown.contains("- decision: `pass`"), "{markdown}");
+    assert!(markdown.contains("- decision: `fail`"), "{markdown}");
     assert!(
-        !markdown.contains("new_ripr_gap"),
-        "nonproduction-only RIPR scope must not create repair packets: {markdown}"
+        markdown.contains("new_ripr_gap"),
+        "an empty advisory scope must not hide the raw blockers: {markdown}"
     );
 
     Ok(())
@@ -1038,14 +1040,9 @@ fn quality_gate_cli_blocks_new_ripr_when_review_guidance_is_not_actionable() -> 
 }
 
 // ---------------------------------------------------------------------------
-// #15630 — the New Gap Gate must honor an earned, producer-classified
-// `static_limitation` disposition. The hosted analyzer classifies such seams
-// itself ("no concrete activation values observed"; "add analyzer support for
-// local/computed boundary operand resolution before emitting an actionable
-// repair packet"), so no candidate-side proof can clear them and blocking on
-// them wedges PRs on a required check nothing can satisfy. The disposition is
-// only honored when it is earned: from a current `present` guidance receipt,
-// carrying the producer's own classification and a full audit identity.
+// #15630/#18412 — current, auditable static-limitation guidance stays visible.
+// Its identity is not joined to the independently counted raw findings, so
+// neither matching head/base nor the number of cards grants clearing credit.
 // ---------------------------------------------------------------------------
 
 /// Verbatim shape of a hosted ripr 0.10.0 review-guidance item from the
@@ -1098,7 +1095,7 @@ fn write_static_limitation_review_guidance_receipt(
 }
 
 #[test]
-fn quality_gate_cli_passes_when_all_new_gaps_are_earned_static_limitation() -> TestResult {
+fn quality_gate_cli_keeps_raw_gaps_with_same_subject_static_guidance() -> TestResult {
     let root = repo_root()?;
     let dir = tempdir()?;
     let ripr = dir.path().join("ripr-plus.json");
@@ -1109,8 +1106,8 @@ fn quality_gate_cli_passes_when_all_new_gaps_are_earned_static_limitation() -> T
     let head = current_head(&root)?;
 
     write_ripr_plus_receipt(&ripr, &head)?;
-    // Both counted new gaps are the #15630 shape: unreachable through Perl
-    // source, classified static_limitation by the hosted analyzer itself.
+    // Two raw findings and two guidance cards do not prove that they identify
+    // the same seams, even though both receipts pin the same head/base.
     write_ripr_pr_receipt_classes(&ripr_pr, &head, 0, 2, 0)?;
     write_static_limitation_review_guidance_receipt(
         &review,
@@ -1125,17 +1122,17 @@ fn quality_gate_cli_passes_when_all_new_gaps_are_earned_static_limitation() -> T
         new_ripr_quality_gate_command(&root, &ripr, &ripr_pr, &review, &receipt, &summary)?
             .output()?;
     assert!(
-        output.status.success(),
-        "earned static_limitation dispositions must clear the new-gap gate (stderr: {})",
+        !output.status.success(),
+        "unjoined static guidance must leave the raw count blocking (stderr: {})",
         String::from_utf8_lossy(&output.stderr)
     );
 
     let payload: Value = serde_json::from_str(&fs::read_to_string(&receipt)?)?;
-    assert_eq!(payload.pointer("/decision").and_then(Value::as_str), Some("pass"));
+    assert_eq!(payload.pointer("/decision").and_then(Value::as_str), Some("fail"));
     // The seams stay visible and auditable in the receipt.
     assert_eq!(
         payload.pointer("/ripr_pr/static_limitation_cleared").and_then(Value::as_u64),
-        Some(2)
+        Some(0)
     );
     assert_eq!(
         payload
@@ -1144,30 +1141,22 @@ fn quality_gate_cli_passes_when_all_new_gaps_are_earned_static_limitation() -> T
             .map(Vec::len),
         Some(2)
     );
-    assert!(
-        payload.pointer("/next_actions").and_then(Value::as_array).is_some_and(|actions| {
-            actions.iter().any(|action| {
-                action.get("kind").and_then(Value::as_str)
-                    == Some("ripr_static_limitation_gaps_cleared")
-                    && action.get("blocking").and_then(Value::as_bool) == Some(false)
-            })
-        }),
-        "the cleared seams must remain advisory-visible on the receipt: {payload}"
+    assert_eq!(
+        payload["ripr_pr"]["static_limitation_unspent"],
+        json!(["b541fc52c580a9d9", "9e8df55bd6494b91"])
     );
-    assert!(
-        !payload.pointer("/next_actions").and_then(Value::as_array).is_some_and(|actions| {
-            actions
-                .iter()
-                .any(|action| action.get("kind").and_then(Value::as_str) == Some("new_ripr_gap"))
-        }),
-        "no new_ripr_gap blocker may remain: {payload}"
-    );
+    assert_eq!(next_action(&payload, "new_ripr_gap")?["new_unresolved"], json!(2));
+    assert_no_action(&payload, "ripr_static_limitation_gaps_cleared")?;
+    assert_blocking_actions_have_repair_contract(&payload)?;
 
     let markdown = fs::read_to_string(&summary)?;
     assert!(
-        markdown.contains("static_limitation seams cleared from the basis"),
-        "the summary must disclose the clearing for audit: {markdown}"
+        markdown.contains(
+            "unspent static_limitation guidance (advisory): `b541fc52c580a9d9`, `9e8df55bd6494b91`"
+        ),
+        "the summary must identify the unspent advisory guidance: {markdown}"
     );
+    assert!(!markdown.contains("seams cleared from the basis"));
 
     Ok(())
 }
@@ -1184,8 +1173,8 @@ fn quality_gate_cli_still_blocks_genuine_gap_alongside_static_limitation() -> Te
     let head = current_head(&root)?;
 
     write_ripr_plus_receipt(&ripr, &head)?;
-    // 3 counted new gaps: 1 genuinely actionable (named with a repair packet)
-    // + 2 static_limitation seams named by the same producer receipt.
+    // Three raw findings remain blocking alongside two static guidance cards
+    // and a named actionable packet; guidance counts cannot partition the basis.
     write_ripr_pr_receipt_classes(&ripr_pr, &head, 0, 3, 0)?;
     write_static_limitation_review_guidance_receipt(
         &review,
@@ -1206,18 +1195,18 @@ fn quality_gate_cli_still_blocks_genuine_gap_alongside_static_limitation() -> Te
     assert_eq!(payload.pointer("/decision").and_then(Value::as_str), Some("fail"));
     assert_eq!(
         payload.pointer("/ripr_pr/static_limitation_cleared").and_then(Value::as_u64),
-        Some(2)
+        Some(0)
     );
     let action = next_action(&payload, "new_ripr_gap")?;
     assert_eq!(
         action.get("new_unresolved").and_then(Value::as_u64),
-        Some(1),
-        "blocking count must drop by the two earned dispositions but keep the actionable gap: {action}"
+        Some(3),
+        "the independently counted basis must remain intact: {action}"
     );
     assert_eq!(
         action.pointer("/static_limitation_cleared").and_then(Value::as_array).map(Vec::len),
-        Some(2),
-        "the reduction must stay auditable on the action: {action}"
+        Some(0),
+        "unjoined guidance cannot be reported as clearing on the action: {action}"
     );
     assert_blocking_actions_have_repair_contract(&payload)?;
 
@@ -1264,6 +1253,8 @@ fn quality_gate_cli_does_not_clear_from_unearned_dispositions() -> TestResult {
     );
     let action = next_action(&payload, "new_ripr_gap")?;
     assert_eq!(action.get("new_unresolved").and_then(Value::as_u64), Some(2));
+    assert_eq!(payload["ripr_pr"]["static_limitation_unspent"], json!([]));
+    assert_eq!(payload["review_guidance"]["static_limitation_gaps"], json!([]));
     assert_no_action(&payload, "ripr_review_receipt_not_current")?;
     assert_blocking_actions_have_repair_contract(&payload)?;
 
@@ -1304,6 +1295,8 @@ fn quality_gate_cli_does_not_clear_from_unauditable_classification() -> TestResu
         payload.pointer("/ripr_pr/static_limitation_cleared").and_then(Value::as_u64),
         Some(0)
     );
+    assert_eq!(payload["ripr_pr"]["static_limitation_unspent"], json!([]));
+    assert_eq!(payload["review_guidance"]["static_limitation_gaps"], json!([]));
     assert_blocking_actions_have_repair_contract(&payload)?;
 
     Ok(())

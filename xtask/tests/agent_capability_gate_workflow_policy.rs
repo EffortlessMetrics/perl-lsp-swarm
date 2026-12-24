@@ -76,13 +76,10 @@ fn agent_capability_gate_preserves_trust_and_failure_boundaries() -> Result<()> 
         );
     }
 
+    let events = mapping_value(&workflow, "on")?.as_mapping().ok_or_else(|| anyhow!("events"))?;
+    ensure!(events.len() == 1, "agent-capability must be an explicit diagnostic");
     for required in [
-        "pull_request:",
-        "'.claude/agents/**'",
-        "merge_group:",
-        "push:",
-        "      - main",
-        "      - master",
+        "workflow_dispatch:",
         "contents: read",
         "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
         "github.event.pull_request.head.repo.full_name != github.repository",

@@ -946,6 +946,67 @@ void test('stages and restores an explicit DAP alongside the server', () => {
   }
 });
 
+void test('rolling staging binds the copied server and DAP to the current row manifest', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rolling-dap-'));
+  const extension = path.join(root, 'extension');
+  const server = path.join(root, 'perllsp');
+  const adapter = path.join(root, 'perl-dap');
+  const env = {
+    PERL_LSP_SERVER_SOURCE_SHA: 'a'.repeat(40),
+    PERL_LSP_SMOKE_SOURCE_LABEL: 'rolling-installed-fixture',
+    PERL_LSP_ROLLING_PRODUCT_MANIFEST: 'manifest.json',
+  };
+  const member = {
+    role: 'perl-dap',
+    name: 'perl-dap',
+    sha256: crypto.createHash('sha256').update('built adapter').digest('hex'),
+  };
+  const serverMember = {
+    role: 'perllsp',
+    name: 'perllsp',
+    sha256: crypto.createHash('sha256').update('server').digest('hex'),
+  };
+  const manifest = {
+    schema: 'rolling_release_artifact_unit.v1',
+    source_sha: env.PERL_LSP_SERVER_SOURCE_SHA,
+    platform: process.platform === 'win32' ? 'windows' : process.platform,
+    architecture: process.arch,
+    row_id: 'fixture',
+    members: [serverMember, member],
+  };
+  const writeManifest = (changes) =>
+    fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify({ ...manifest, ...changes }));
+  const stage = () => stageServerForPackage(server, extension, adapter, env);
+  try {
+    fs.mkdirSync(extension);
+    fs.writeFileSync(server, 'server');
+    fs.writeFileSync(adapter, 'built adapter');
+    writeManifest({});
+    stage()();
+    for (const changes of [
+      { row_id: 'other' },
+      { source_sha: 'b'.repeat(40) },
+      { architecture: 'other' },
+      { members: [member] },
+      { members: [serverMember] },
+      { members: [serverMember, member, member] },
+      { members: [serverMember, { ...member, sha256: undefined }] },
+    ]) {
+      writeManifest(changes);
+      assert.throws(stage, /Rolling (?:product )?manifest/);
+    }
+    writeManifest({});
+    fs.writeFileSync(adapter, 'substituted adapter');
+    assert.throws(stage, /Staged perl-dap(?:\.exe)? differs/);
+    fs.writeFileSync(adapter, 'built adapter');
+    fs.writeFileSync(server, 'substituted server');
+    assert.throws(stage, /Staged perllsp(?:\.exe)? differs/);
+    assert.equal(fs.existsSync(path.join(extension, 'bin')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 void test('refuses a non-regular preexisting DAP destination and leaves staging intact', () => {
   const extensionRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-vsix-dap-stage-'));
   const serverPath = path.join(extensionRoot, 'server-source');

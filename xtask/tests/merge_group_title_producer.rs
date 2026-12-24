@@ -1,15 +1,6 @@
-//! #18255: the merge queue must receive `validate-title` on the actual G.
-//!
-//! The queue path resolves the PR named by the merge-group head ref, re-reads
-//! its current title and metadata, and applies the same policy as the PR path.
-//! It must not use commit association as membership authority, check out
-//! candidate contents, or mutate PR state.
-//!
-//! The required context has one static producer per event: the PR workflow
-//! preserves its comment/label writes, while the merge-group-only workflow is
-//! read-only and unconditionally reachable. A second producer on the same event
-//! violates `duplicate_emitted_context`; a required-job event guard would violate
-//! `always-or-scoped-noop` reachability.
+//! #18255 metadata transfer. Only native admission and group qualification
+//! can emit the required result. Keep exercising both rollback scripts so
+//! their membership, title and write boundaries remain explicit.
 
 use std::fs;
 use std::path::PathBuf;
@@ -64,13 +55,12 @@ fn queue_branch() -> ValueResult<String> {
 }
 
 #[test]
-fn merge_group_trigger_is_present() -> TestResult {
+fn legacy_queue_producer_is_an_uncalled_fixture() -> TestResult {
     let workflow = workflow()?;
-    let on = workflow.get("on").ok_or("on block")?;
-    assert!(
-        on.get("merge_group").is_some(),
-        "validate-title must subscribe to merge_group (#18255)"
-    );
+    let on = workflow.get("on").and_then(Value::as_mapping).ok_or("on block")?;
+    if on.len() != 1 || !on.contains_key("workflow_call") {
+        return Err("legacy title producer must have no independent trigger".into());
+    }
     Ok(())
 }
 
@@ -200,9 +190,9 @@ fn merge_group_producer_is_read_only() -> TestResult {
 fn pr_path_does_not_subscribe_to_merge_group() -> TestResult {
     let workflow = pr_workflow()?;
     let on = workflow.get("on").ok_or("on block")?;
-    assert!(on.get("merge_group").is_none(), "merge_group has one dedicated producer");
-    assert!(on.get("pull_request_target").is_some());
-    assert!(on.get("workflow_dispatch").is_some());
+    if on.get("workflow_dispatch").is_none() || on.as_mapping().map(|m| m.len()) != Some(1) {
+        return Err("legacy PR title helper must be manual only".into());
+    }
     Ok(())
 }
 
@@ -214,46 +204,49 @@ fn policy_records_merge_group_as_a_real_producer() -> TestResult {
     let policy: toml::Value =
         toml::from_str(&raw).map_err(|error| format!("parse required-checks.toml: {error}"))?;
 
-    let checks = policy.get("checks").and_then(toml::Value::as_array).ok_or("checks")?;
-    let row = checks
-        .iter()
-        .find(|row| {
-            row.get("workflow").and_then(toml::Value::as_str)
-                == Some(".github/workflows/merge-group-title-check.yml")
-        })
-        .ok_or("merge-group validate-title row")?;
-    let events: Vec<&str> = row
-        .get("events")
-        .and_then(toml::Value::as_array)
-        .ok_or("events")?
-        .iter()
-        .filter_map(toml::Value::as_str)
-        .collect();
-    assert!(events.contains(&"merge_group"), "validate-title events must include merge_group");
-
-    let check_rows = policy.get("check").and_then(toml::Value::as_array).ok_or("check")?;
-    let check_row = check_rows
-        .iter()
-        .find(|row| {
-            row.get("workflow").and_then(toml::Value::as_str)
-                == Some(".github/workflows/merge-group-title-check.yml")
-        })
-        .ok_or("merge-group validate-title governance row")?;
-    let events: Vec<&str> = check_row
-        .get("events")
-        .and_then(toml::Value::as_array)
-        .ok_or("governance events")?
-        .iter()
-        .filter_map(toml::Value::as_str)
-        .collect();
-    assert_eq!(events, vec!["merge_group"], "this governance row must be merge-group-only");
-    if let Some(exemptions) = check_row.get("exemption").and_then(toml::Value::as_array) {
-        assert!(
-            !exemptions.iter().any(|e| {
+    for key in ["check", "checks"] {
+        let rows = policy.get(key).and_then(toml::Value::as_array).ok_or("missing check rows")?;
+        let mut required = rows
+            .iter()
+            .filter(|row| row.get("required").and_then(toml::Value::as_bool) == Some(true));
+        let row = required.next().ok_or("one native required row")?;
+        let events = row
+            .get("events")
+            .and_then(toml::Value::as_array)
+            .ok_or("events")?
+            .iter()
+            .map(toml::Value::as_str)
+            .collect::<Vec<_>>();
+        if required.next().is_some()
+            || row.get("workflow").and_then(toml::Value::as_str)
+                != Some(".github/workflows/native-queue.yml")
+            || row.get("name").and_then(toml::Value::as_str) != Some("Perl LSP CI Result")
+            || events != [Some("pull_request"), Some("merge_group")]
+        {
+            return Err(format!("{key} must bind PR and group to the same native producer").into());
+        }
+        if row.get("exemption").and_then(toml::Value::as_array).is_some_and(|exemptions| {
+            exemptions.iter().any(|e| {
                 e.get("clause").and_then(toml::Value::as_str) == Some("merge-group-trigger")
-            }),
-            "the merge-group-trigger exemption must be removed now that the producer exists"
-        );
+            })
+        }) {
+            return Err("group metadata cannot be exempt".into());
+        }
+    }
+    let native = fs::read_to_string(project_root()?.join(".github/workflows/native-queue.yml"))?;
+    let native: Value = serde_yaml_ng::from_str(&native)?;
+    let result = job(&native, "result")?;
+    if result.get("if").is_some()
+        || !result.get("steps").and_then(Value::as_sequence).is_some_and(|steps| {
+            steps.iter().any(|s| {
+                s.get("if").is_none()
+                    && s.get("run")
+                        .and_then(Value::as_str)
+                        .is_some_and(|cmd| cmd.contains("queue_subject.py"))
+            })
+        })
+    {
+        return Err("the native result must validate title membership on both events".into());
     }
     Ok(())
 }
