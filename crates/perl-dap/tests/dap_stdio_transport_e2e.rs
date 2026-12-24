@@ -33,10 +33,12 @@ const DAP_SMOKE_CLAIM_BOUNDARY: &str = concat!(
     "prove launch/debug-session semantics or platform-wide process cleanup"
 );
 
-// `run_with_io` may wait up to 5s for the event writer on healthy shutdown and
-// up to 1s while an in-flight initialize drains handler events. Loaded CI
-// schedulers can exceed a tight 5s stop oracle without a transport defect.
-const CLIENT_STDOUT_CLOSE_STOP_DEADLINE: Duration = Duration::from_secs(12);
+// Stop oracle for a broken client stdout (#15804, #18468). Once a write has
+// failed, shutdown is bounded by the 1s event drain plus the 1s broken-path
+// writer join (~2.1s with the intake poll). The pre-#18468 path waited the
+// full 5s healthy-session join (~6.1s), so this 5s bound is what fails on that
+// regression; #15804 forbids widening it.
+const CLIENT_STDOUT_CLOSE_STOP_DEADLINE: Duration = Duration::from_secs(5);
 
 #[test]
 fn stdio_transport_attach_host_rejects_wrong_types_without_connecting() -> Result<()> {
