@@ -1,21 +1,9 @@
 name: CI
 
-# Tiered CI for perl-lsp (see tests/TAXONOMY.md)
-# - PR smoke: fast feedback on every push (~1-2 min)
-# - Merge gate: full validation on every PR push and push to main (~5-10 min)
-# Cost: ~$0.05 per PR (smoke + merge gate; see #4675 for rationale)
+# Manual diagnostic and rollback source only (#17903). Production admission
+# and group qualification are owned by native-queue.yml.
 
 on:
-  pull_request:
-    branches: [ main, master ]
-    # Deliberately exclude `labeled` / `unlabeled` — labels are navigation and
-    # classification metadata, not CI authority. `ready_for_review` and
-    # `converted_to_draft` are kept because they change the draft-pr-check guard
-    # behavior and must trigger CI.
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
-  merge_group: {}
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
     inputs:
       base_sha:
@@ -27,12 +15,6 @@ on:
         required: true
         type: string
 
-# Cancel in-progress runs for PR events on new pushes; let push/merge_group runs complete.
-# The preflight SHA-staleness check provides additional skip logic for superseded SHAs.
-# #16168: push runs group per commit SHA. Under the previous shared refs/heads/main
-# group with cancel-in-progress: false, each newly queued main-push run cancelled the
-# previously *pending* run in the group (76% of main-push runs were cancelled before
-# scheduling a job). Per-SHA groups give every landed commit its own baseline run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
