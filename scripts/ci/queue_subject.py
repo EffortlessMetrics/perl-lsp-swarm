@@ -7,6 +7,7 @@ stdout. The workflow compares two such observations around its selected work.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
@@ -17,6 +18,9 @@ from pathlib import Path
 
 REPO = "EffortlessMetrics/perl-lsp-swarm"
 REPO_ID = 1244101844
+RESULT = "Perl LSP CI Result"
+WORKFLOW = ".github/workflows/native-queue.yml"
+APP = 15368
 PR_ACTIONS = {
     "opened",
     "synchronize",
@@ -38,7 +42,7 @@ query($number: Int!, $ref: String!) {
     pullRequest(number: $number) {
       number headRefOid headRepository { databaseId } state isDraft baseRefName
       mergeQueueEntry {
-        id position state baseCommit { oid } headCommit { oid } pullRequest { number }
+        id position state enqueuedAt baseCommit { oid } headCommit { oid } pullRequest { number }
       }
     }
   }
@@ -227,7 +231,9 @@ def read_entries(edges, ref, group):
             "incomplete or unordered native queue membership",
         )
         previous = pos
-        rows.append((n, oid(pr["headRefOid"]), pr["headRepository"]["databaseId"], entry["id"]))
+        rows.append(
+            (n, oid(pr["headRefOid"]), pr["headRepository"]["databaseId"], entry["id"], entry["enqueuedAt"])
+        )
     require(len({row[3] for row in rows}) == len(rows), "duplicate native queue entry")
     return rows
 
@@ -252,6 +258,79 @@ def verify_squash(n, parent, commit, head):
     )
 
 
+def validate_admission(n, head, source_id, link, check, job, workflow, head_branch=None):
+    match = re.fullmatch(rf"https://github\.com/{REPO}/actions/runs/([1-9][0-9]*)/job/([1-9][0-9]*)", link)
+    require(match, "admission link is not a native job in this repository")
+    run_id, job_id = map(int, match.groups())
+    require(
+        all(
+            row["head_sha"] == head and row["status"] == "completed" and row["conclusion"] == "success"
+            for row in (check, job, workflow)
+        ),
+        "admission must be successful on the exact head",
+    )
+    require(
+        all(
+            type(value) is int and value > 0
+            for value in (
+                check["check_suite"]["id"],
+                job["run_attempt"],
+                workflow["run_attempt"],
+                job["runner_id"],
+            )
+        )
+        and check["id"] == job["id"] == job_id
+        and check["name"] == job["name"] == RESULT
+        and check["app"]["id"] == APP
+        and check["details_url"] == link
+        and check["url"] == job["check_run_url"] == f"https://api.github.com/repos/{REPO}/check-runs/{job_id}"
+        and check["check_suite"]["id"] == workflow["check_suite_id"]
+        and job["run_id"] == workflow["id"] == run_id
+        and job["run_attempt"] == workflow["run_attempt"],
+        "admission job, check, app or attempt mismatch",
+    )
+    require(
+        workflow["event"] == "pull_request"
+        and workflow["path"] == WORKFLOW
+        and workflow["repository"]["id"] == REPO_ID
+        and workflow["head_repository"]["id"] == source_id
+        and (head_branch is None or workflow["head_branch"] == head_branch)
+        and workflow["display_title"] == f"Admission PR {n} @ {head}",
+        "wrong admission producer, event or PR",
+    )
+    return {"run": run_id, "attempt": job["run_attempt"], "job": job_id}
+
+
+def bound_admission(n, head, source_id, enqueued_at):
+    """A reproducible squash tree alone cannot distinguish a same-tree push."""
+    path = f"repos/{REPO}"
+    data = api(
+        f"{path}/commits/{head}/check-runs?check_name=Perl%20LSP%20CI%20Result&filter=latest&per_page=100"
+    )
+    rows = data["check_runs"]
+    require(
+        rows
+        and len(rows) == data["total_count"] == len({c["id"] for c in rows})
+        and all(c["name"] == RESULT and c["app"]["id"] == APP and c["head_sha"] == head for c in rows),
+        f"PR #{n} missing or ambiguous admission on queued head",
+    )
+    # Same-head metadata events create separate check suites. Never fall back
+    # to an older successful check when a more recent one is incomplete.
+    check = max(rows, key=lambda c: c["id"])
+    require(type(check["id"]) is int and check["id"] > 0, "invalid check id")
+    job = api(f"{path}/actions/jobs/{check['id']}")
+    require(type(job["run_id"]) is int and job["run_id"] > 0, "invalid admission run id")
+    run = api(f"{path}/actions/runs/{job['run_id']}")
+    proof = validate_admission(n, head, source_id, check["details_url"], check, job, run)
+    require(
+        check["completed_at"] == job["completed_at"]
+        and datetime.datetime.fromisoformat(check["completed_at"])
+        <= datetime.datetime.fromisoformat(enqueued_at),
+        f"PR #{n} admission must have completed on this head before enqueue",
+    )
+    return proof
+
+
 def qualification(event, ref, group):
     payload = event["merge_group"]
     base = oid(payload["base_sha"])
@@ -270,7 +349,7 @@ def qualification(event, ref, group):
     require(number(int(match[1])) == edges[-1][0], "queue ref and group tip disagree")
     before = read_entries(edges, ref, group)
     members = []
-    for (_, parent, commit), (n, head, source_id, entry_id) in zip(edges, before, strict=True):
+    for (_, parent, commit), (n, head, source_id, entry_id, enqueued_at) in zip(edges, before, strict=True):
         member = current_member(n, head, source_id)
         require(
             not member["draft"] and member["title_kind"] != "placeholder",
@@ -280,7 +359,10 @@ def qualification(event, ref, group):
             verify_squash(n, parent, commit, head)
         except (OSError, subprocess.SubprocessError) as error:
             raise Unavailable(f"cannot reproduce PR #{n} squash from its exact head") from error
-        members.append(dict(member, queue_entry=entry_id, commit=commit))
+        proof = bound_admission(n, head, source_id, enqueued_at)
+        members.append(
+            dict(member, queue_entry=entry_id, commit=commit, enqueued_at=enqueued_at, admission=proof)
+        )
     require(read_entries(edges, ref, group) == before, "native entry or head changed during validation")
     return base, members
 

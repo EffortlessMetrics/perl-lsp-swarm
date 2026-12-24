@@ -104,6 +104,7 @@ class NativeSubject(unittest.TestCase):
         self.event = {"repository": {"id": ID, "full_name": REPO}}
         self.pulls = {}
         self.entries = {}
+        self.admissions = {}
         for n, parent, commit, head, src in (
             (7, self.base, self.group1, self.first, 9901),
             (8, self.group1, self.group2, self.second, ID),
@@ -127,6 +128,7 @@ class NativeSubject(unittest.TestCase):
                 "baseRefName": "main",
                 "mergeQueueEntry": {
                     "id": f"MQE_{n}",
+                    "enqueuedAt": "2026-12-12T01:01:00Z",
                     "state": "AWAITING_CHECKS",
                     "position": n - 6,
                     "baseCommit": {"oid": parent},
@@ -135,12 +137,47 @@ class NativeSubject(unittest.TestCase):
                 },
             }
 
+            self.register_admission(n, head, src)
+
         self.calls = []
         self.after_pull = lambda n: None
         self.api_error = None
         self.graphql_errors = []
         self.work = self.source
         self.group()
+
+    def register_admission(self, n, head, src):
+        base = f"repos/{REPO}"
+        job, run = 200 + n, 100 + n
+        link = f"https://github.com/{REPO}/actions/runs/{run}/job/{job}"
+        check_url = f"https://api.github.com/{base}/check-runs/{job}"
+        ok = dict(
+            head_sha=head, status="completed", conclusion="success", completed_at="2026-12-12T01:00:00Z"
+        )
+        check = dict(
+            ok,
+            app={"id": 15368},
+            name=subject.RESULT,
+            id=job,
+            url=check_url,
+            details_url=link,
+            check_suite={"id": run + 3},
+        )
+        self.admissions[f"commits/{head}/check-runs"] = {"total_count": 1, "check_runs": [check]}
+        self.admissions[f"actions/jobs/{job}"] = dict(
+            ok, name=subject.RESULT, id=job, run_attempt=1, run_id=run, runner_id=999, check_run_url=check_url
+        )
+        self.admissions[f"actions/runs/{run}"] = dict(
+            ok,
+            id=run,
+            check_suite_id=run + 3,
+            run_attempt=1,
+            event="pull_request",
+            repository={"id": ID},
+            head_repository={"id": src},
+            display_title=f"Admission PR {n} @ {head}",
+            path=subject.WORKFLOW,
+        )
 
     def group(self, base=None, group=None):
         base = base or self.base
@@ -194,6 +231,9 @@ class NativeSubject(unittest.TestCase):
             }
             if self.graphql_errors:
                 value["errors"] = self.graphql_errors
+        elif not argv[4].startswith(f"repos/{REPO}/pulls/"):
+            endpoint = argv[4].removeprefix(f"repos/{REPO}/").partition("?")[0]
+            value = self.admissions.get(endpoint, {"total_count": 0, "check_runs": []})
         else:
             self.assertEqual(len(argv), 5)
             n = int(argv[4].removeprefix(f"repos/{REPO}/pulls/"))
@@ -331,11 +371,42 @@ class NativeSubject(unittest.TestCase):
         self.after_pull = lambda n: self.entries[7].update(headRefOid=moved)
         self.assertIn("changed during validation", self.invoke(1))
         self.pulls[7]["head"]["sha"] = moved
+        self.assertIn("missing or ambiguous admission", self.invoke(1))
+        self.register_admission(7, moved, 9901)
+        self.entries[7]["mergeQueueEntry"]["enqueuedAt"] = "2026-12-12T00:59:59Z"
+        self.assertIn("before enqueue", self.invoke(1))
+        self.entries[7]["mergeQueueEntry"].update(id="MQE_repaired", enqueuedAt="2026-12-12T01:02:00Z")
         replacement = self.invoke()
         self.assertEqual(original["tree"], replacement["tree"])
         self.assertNotEqual(original["members"], replacement["members"])
         self.entries[7]["mergeQueueEntry"] = None
         self.invoke(1)
+
+    def test_only_a_complete_current_native_admission_authorizes_group_work(self):
+        initial = self.invoke()
+        self.assertEqual(initial["members"][0]["admission"], {"job": 207, "run": 107, "attempt": 1})
+        page = self.admissions[f"commits/{self.first}/check-runs"]
+        check = page["check_runs"][0]
+        run, job = self.admissions["actions/runs/107"], self.admissions["actions/jobs/207"]
+        for target, key, val in (
+            (check, "app", {"id": 1}),
+            (check, "conclusion", "skipped"),
+            (run, "event", "workflow_dispatch"),
+            (run, "path", "other.yml"),
+            (run, "display_title", f"Admission PR 8 @ {self.first}"),
+            (run, "head_repository", {"id": ID}),
+            (page, "total_count", 2),
+            (job, "run_attempt", 2),
+            (job, "completed_at", "2026-12-12T00:58:00Z"),
+            (job, "runner_id", 0),
+            (run, "head_sha", self.second),
+        ):
+            with self.subTest(key=key), patch.dict(target, {key: val}):
+                self.invoke(1)
+        with patch.dict(page, check_runs=[check, dict(check, id=206)], total_count=2):
+            self.invoke()
+            with patch.dict(check, status="in_progress"):
+                self.invoke(1)
 
     def test_native_entries_must_be_complete_ordered_and_bound(self):
         original = copy.deepcopy(self.entries)

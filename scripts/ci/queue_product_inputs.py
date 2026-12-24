@@ -24,6 +24,7 @@ STATUS = (
 )
 VIM_INPUTS = (
     "xtask/src/vim_",
+    "xtask/tests/support/vim_host_runner.rs",
     "xtask/src/editor_client_compat",
     "xtask/src/editor_host",
     "xtask/src/tasks/editor_compat",
@@ -52,3 +53,20 @@ def requires_vim(paths):
             if len(parts) < 3 or parts[2] not in {"tests", "benches", "examples"}:
                 return True
     return False
+
+
+def requires_extension(paths):
+    """Jest consumes the normal candidate for its packaged semantic-tokens smoke."""
+    return any(
+        path.startswith(
+            ("vscode-extension/", ".github/actions/setup-vscode-toolchain/", ".github/workflows/vscode-")
+        )
+        or path
+        in {
+            "features.toml",
+            ".github/workflows/ux-regression-gate.yml",
+            ".github/workflows/publish-extension.yml",
+            "scripts/ci/native_editors.py",
+        }
+        for path in paths
+    )

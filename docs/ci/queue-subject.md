@@ -25,7 +25,13 @@ together.
 The CLI prints one JSON object on success. Compare the entire object from
 fresh reads before and after selected work. Its top-level `head` is P or G,
 `tree` identifies the checked-out commit's tree, and `members[].head` is H.
-Each group member also carries `queue_entry` and `commit`. A change to H with
+Each group member also carries `queue_entry`, `commit`, `enqueued_at` and the
+native admission run, attempt and job. Read-only Actions and Checks access
+links the latest Result on that H to its job, suite, workflow path, PR number,
+source repository and completion time before entry. An incomplete check
+listing or a newer unfinished check prevents qualification. The queue API
+returns the proposed merge commit, so reproducing a tree alone cannot prove
+a source identity. A change to H with
 the same tree changes the identity. A digest captures the current title,
 author and exemption label without logging untrusted title text.
 

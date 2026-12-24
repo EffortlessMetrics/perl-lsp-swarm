@@ -36,9 +36,7 @@ subject = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(subject)
 REPO, REPO_ID = subject.REPO, subject.REPO_ID
 require = subject.require
-RESULT = "Perl LSP CI Result"
-WORKFLOW = ".github/workflows/native-queue.yml"
-APP = 15368
+RESULT, APP = subject.RESULT, subject.APP
 INSTALLER_BRANCH = "ci/19326-native-selected"
 GUARD_RULE = 30419555
 GUARD_SHA = "912de727229b095ab97a7f1722e269a17c55ef18"
@@ -336,44 +334,17 @@ def admission(pr, policy):
     check = api(f"check-runs/{job_id}")
     job = api(f"actions/jobs/{job_id}")
     workflow = api(f"actions/runs/{run_id}")
-    head = pr["headRefOid"]
-    require(
-        all(
-            row["head_sha"] == head and row["status"] == "completed" and row["conclusion"] == "success"
-            for row in (check, job, workflow)
-        ),
-        "admission must be successful on the exact head",
+    proof = subject.validate_admission(
+        pr["number"],
+        pr["headRefOid"],
+        pr["headRepository"]["databaseId"],
+        result["link"],
+        check,
+        job,
+        workflow,
+        pr["headRefName"],
     )
-    require(
-        all(
-            type(value) is int and value > 0
-            for value in (
-                check["check_suite"]["id"],
-                job["run_attempt"],
-                workflow["run_attempt"],
-                job["runner_id"],
-            )
-        )
-        and check["id"] == job["id"] == job_id
-        and check["name"] == job["name"] == RESULT
-        and check["app"]["id"] == APP
-        and check["details_url"] == result["link"]
-        and check["url"] == job["check_run_url"] == f"https://api.github.com/repos/{REPO}/check-runs/{job_id}"
-        and check["check_suite"]["id"] == workflow["check_suite_id"]
-        and job["run_id"] == workflow["id"] == run_id
-        and job["run_attempt"] == workflow["run_attempt"],
-        "admission job, check, app or attempt mismatch",
-    )
-    require(
-        workflow["event"] == "pull_request"
-        and workflow["path"] == WORKFLOW
-        and workflow["repository"]["id"] == REPO_ID
-        and workflow["head_repository"]["id"] == pr["headRepository"]["databaseId"]
-        and workflow["head_branch"] == pr["headRefName"]
-        and workflow["display_title"] == f"Admission PR {pr['number']} @ {head}",
-        "wrong admission producer, event or PR",
-    )
-    return {"run": run_id, "attempt": job["run_attempt"], "job": job_id}, required
+    return proof, required
 
 
 def guard_job(pr, required):

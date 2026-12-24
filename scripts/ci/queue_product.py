@@ -103,13 +103,20 @@ def covered_by_surface(path, head):
     )
     if not commands or any(receipt[k] != v for k, v in expected.items()):
         raise ValueError("required merge surface receipt missing, stale or incomplete")
+    return declared_surface()
+
+
+def declared_surface():
+    """Forecast only. The run and verification still require the G-bound receipt."""
+    source = Path(MERGE_SURFACE).read_bytes()
     # Only unfiltered, default-feature commands. A named --bin filter or
     # a single test-case filter does not discharge a whole harness.
-    return set(
-        re.findall(
-            r"^cargo test -p ([\w-]+) --test ([\w-]+) --locked -- --nocapture$", source.decode(), re.M
-        )
+    commands = re.findall(
+        r"^cargo test -p ([\w-]+)((?: --test [\w-]+)+) --locked -- --nocapture$", source.decode(), re.M
     )
+    return {
+        (package, target) for package, tests in commands for target in re.findall(r" --test ([\w-]+)", tests)
+    }
 
 
 # The immutable required surface filters by module only for these two owners.
@@ -191,7 +198,11 @@ def portfolio(read):
 def prior_plan(base, metadata, paths, covered):
     """Use the protected planner on the same G metadata and complete change."""
     with tempfile.TemporaryDirectory() as directory:
-        for path in (PLANNER, "scripts/ci/run_parser_integration.py"):
+        files = [PLANNER, "scripts/ci/run_parser_integration.py"]
+        inputs = "scripts/ci/queue_product_inputs.py"
+        if git("ls-tree", "--name-only", base, "--", inputs):
+            files.append(inputs)
+        for path in files:
             (Path(directory) / Path(path).name).write_bytes(git("show", f"{base}:{path}"))
         args = [directory, base]
         code = """
@@ -231,7 +242,7 @@ def conserve(prior, candidate):
         raise ValueError(f"candidate does not conserve protected obligation {row['id']}")
 
 
-def select(identity, merge_surface, force=False):
+def select(identity, merge_surface, force=False, expect_surface=False):
     base, head = identity["base"], identity["head"]
     # Same NUL-delimited, rename-as-delete/add semantics as change_set.
     diff = git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, head, "--")
@@ -239,7 +250,7 @@ def select(identity, merge_surface, force=False):
         raise ValueError("missing or empty B..G change")
     paths = sorted(diff[:-1].decode().split("\0"))
     installed = bool(git("ls-tree", "--name-only", base, "--", PLANNER))
-    covered = covered_by_surface(merge_surface, head)
+    covered = declared_surface() if expect_surface else covered_by_surface(merge_surface, head)
     metadata = json.loads(
         subprocess.check_output(
             ["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1", "--locked"],
@@ -251,9 +262,9 @@ def select(identity, merge_surface, force=False):
     policy = portfolio(lambda path: Path(path).read_bytes())
     controls = any(p in selector.CONTROLS or p.startswith("scripts/ci/queue_product") for p in paths)
     modules = {}
-    if merge_surface and not force and not (installed and controls):
+    if (merge_surface or expect_surface) and not force and not (installed and controls):
         modules = covered_modules(base, head, paths)
-    scope = selector.select(workspace, set(paths) - modules.keys(), installed)
+    scope = selector.select(workspace, set(paths) - modules.keys(), installed, policy_paths=paths)
     if force:
         scope.wide.add("portfolio preview")
     if controls:
@@ -268,6 +279,16 @@ def select(identity, merge_surface, force=False):
     plan["changed_paths"] = paths
     plan["covered_test_modules"] = modules
     return plan, workspace
+
+
+def validate_selection(preview, identity, plan):
+    if (
+        preview["schema"] != SCHEMA
+        or preview["status"] != "planned"
+        or preview["subject"] != identity
+        or preview["plan"] != plan
+    ):
+        raise ValueError("product selection drift since the pre-build plan")
 
 
 def validate(packet, identity, plan):
@@ -393,7 +414,15 @@ def main(argv=None):
     parser.add_argument(
         "--portfolio", action="store_true", help="plan the supported portfolio for review only"
     )
+    parser.add_argument(
+        "--expect-surface", action="store_true", help="plan for the declared required merge surface"
+    )
+    parser.add_argument("--expected-plan", type=Path, help="require the exact pre-build plan")
     args = parser.parse_args(argv)
+    if args.expect_surface and (args.action != "plan" or args.merge_surface or args.portfolio):
+        parser.error("--expect-surface belongs only to the pre-build plan")
+    if args.expected_plan and args.action == "plan":
+        parser.error("--expected-plan belongs only to execution and verification")
     if args.portfolio and args.action != "plan":
         parser.error("--portfolio is a plan-only option")
     packet = dict(schema=SCHEMA, status="not_proven", expected_cases=0, passed_cases=0, results=[])
@@ -402,8 +431,11 @@ def main(argv=None):
         if not verify:
             write(args.receipt, packet)
         identity = packet["subject"] = subject(args.base, args.head)
-        plan, workspace = select(identity, args.merge_surface, args.portfolio)
+        plan, workspace = select(identity, args.merge_surface, args.portfolio, args.expect_surface)
         packet["plan"] = plan
+        if args.expected_plan:
+            preview = json.loads(args.expected_plan.read_bytes())
+            validate_selection(preview, identity, plan)
         if verify:
             packet = json.loads(args.receipt.read_bytes())
             validate(packet, identity, plan)

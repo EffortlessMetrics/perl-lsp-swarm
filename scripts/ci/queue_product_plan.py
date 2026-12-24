@@ -12,10 +12,10 @@ import yaml
 
 if __package__:
     from . import run_parser_integration as parser
-    from .queue_product_inputs import BUILD, CONTROL, STATUS, VIM_INPUTS, requires_vim
+    from .queue_product_inputs import BUILD, CONTROL, STATUS, VIM_INPUTS, requires_extension, requires_vim
 else:
     import run_parser_integration as parser
-    from queue_product_inputs import BUILD, CONTROL, STATUS, VIM_INPUTS, requires_vim
+    from queue_product_inputs import BUILD, CONTROL, STATUS, VIM_INPUTS, requires_extension, requires_vim
 
 
 # Extra behavioral edges mirror xtask/src/tasks/ci_scope.rs::WIDENER_RULES.
@@ -190,10 +190,7 @@ CONTEXTS = {
             "incremental_whitespace_geometry_test",
         )
     },
-    **{
-        ("tree-sitter-perl-rs", name): ("queries",)
-        for name in ("query_tests", "query_conformance_tests")
-    },
+    **{("tree-sitter-perl-rs", name): ("queries",) for name in ("query_tests", "query_conformance_tests")},
 }
 HELPERS = {("perl-ast", "helpers"), ("perl-parser", "test_utils"), ("perl-parser", "prop_test_utils")}
 UX = "perl-lsp-ux-tests"
@@ -210,8 +207,7 @@ OUTSIDE_DEFAULT = {
         for n in ("hash_key_bareword_tests", "lsp_advanced_features_test")
     },
     **{
-        ("perl-workspace", n): "memory-profiling"
-        for n in ("memory_leak_regression", "memory_profiling_test")
+        ("perl-workspace", n): "memory-profiling" for n in ("memory_leak_regression", "memory_profiling_test")
     },
     **{(UX, n): "ux-tests-full" for n in UX_DEEP},
 }
@@ -329,6 +325,7 @@ class Selection:
     wide: set[str] = field(default_factory=set)
     ux: bool = False
     vim: bool = False
+    extension: bool = False
     xtask_modules: set[str] = field(default_factory=set)
     bins: set[tuple[str, str]] = field(default_factory=set)
 
@@ -356,7 +353,7 @@ def registry_changed(root, paths):
 def select(ws, paths, installed, policy_paths=None):
     # A covered Rust test body still contributes to the workflow-policy path set.
     policy_paths = paths if policy_paths is None else policy_paths
-    scope = Selection(vim=requires_vim(policy_paths))
+    scope = Selection(vim=requires_vim(policy_paths), extension=requires_extension(policy_paths))
     if "perl-lsp-rs" in ws.packages and registry_changed(ws.root, policy_paths):
         scope.tests.update(("perl-lsp-rs", name) for name in SMOKE_CASES)
     if "xtask" in ws.packages:
@@ -373,7 +370,9 @@ def select(ws, paths, installed, policy_paths=None):
             scope.xtask_modules.update(MANIFEST_MODULES)
         if path == ".github/workflows/release.yml":
             scope.xtask_modules.add("tasks::release_artifact_check::")
-        if not pkg and path.startswith(VIM_INPUTS):
+        # Compiled via #[path] in xtask/src/vim_host_run.rs. The Vim
+        # contracts, normal xtask and actual host all exercise this file.
+        if path == "xtask/tests/support/vim_host_runner.rs" or (not pkg and path.startswith(VIM_INPUTS)):
             continue
         if path in CHANGIE_INPUTS:
             scope.tests.add(CHANGIE)
@@ -585,7 +584,9 @@ def plan(ws, scope, portfolio, covered=frozenset()):
     workload = owners | {pkg for pkg, _ in selected}
     for binary, consumers in (("perllsp", LSP | {DAP}), (DAP, {DAP}), ("xtask", set())):
         editor = (scope.vim or scope.wide) and binary in {"perllsp", "xtask"}
-        if binary in all_names and (editor or consumers & workload):
+        if binary in all_names and (
+            editor or (binary == "perllsp" and scope.extension) or consumers & workload
+        ):
             if binary not in ws.members(binary, "bin"):
                 raise ValueError(f"missing product {binary}")
             local = ws.packages[binary]["features"]
@@ -644,8 +645,7 @@ def plan(ws, scope, portfolio, covered=frozenset()):
         pkg
         for pkg in owners - kernel
         if any(
-            not ws.targets[pkg, "bin", binary].get("required-features")
-            for binary in ws.members(pkg, "bin")
+            not ws.targets[pkg, "bin", binary].get("required-features") for binary in ws.members(pkg, "bin")
         )
     }
     if libs:
@@ -730,9 +730,9 @@ def plan(ws, scope, portfolio, covered=frozenset()):
     for pkg in sorted(affected):
         by_feature = defaultdict(list)
         for name in ws.members(pkg, "example"):
-            by_feature[
-                tuple(sorted(ws.targets[pkg, "example", name].get("required-features", [])))
-            ].append(name)
+            by_feature[tuple(sorted(ws.targets[pkg, "example", name].get("required-features", [])))].append(
+                name
+            )
         for features, examples in sorted(by_feature.items()):
             args = ["test", "--locked", "--no-run", "-p", pkg, *feature_args(features)]
             args.extend(a for name in examples for a in ("--example", name))

@@ -63,6 +63,23 @@ class SelectionTests(unittest.TestCase):
         mixed = self.selected(*paths, "crates/perl-token/tests/conformance_guards.rs", installed=False)
         self.assertIn(("perl-token", "test", "conformance_guards", ()), self.cases(mixed))
 
+    def test_editor_consumers_share_exactly_one_normal_server(self):
+        for paths, expected in [
+            (["vscode-extension/src/extension.ts"], ["perllsp"]),
+            (["xtask/tests/support/vim_host_runner.rs"], ["perllsp", "xtask"]),
+            ([".github/workflows/vscode-first-hour.yml", "xtask/src/vim_host_run.rs"], ["perllsp", "xtask"]),
+            (["docs/ci/readme.md"], []),
+        ]:
+            with self.subTest(paths=paths):
+                plan = self.selected(*paths)
+                self.assertEqual(
+                    [r["package"] for r in plan["obligations"] if r["kind"] == "product"], expected
+                )
+                if "xtask/tests/support/vim_host_runner.rs" in paths:
+                    self.assertFalse(plan["wide"])
+                    self.assertTrue(set(selector.VIM_CONTRACTS) <= {n for _, _, n, _ in self.cases(plan)})
+                    self.assertLess(len(self.cases(plan)), 20)
+
     def test_non_cargo_inputs_reach_their_exact_xtask_integration_owners(self):
         for path, target in (
             (".ci/schemas/ci-route-plan.v1.schema.json", "ci_route_plan_canonical"),
@@ -114,14 +131,10 @@ class SelectionTests(unittest.TestCase):
         manifest = "crates/perl-token/Cargo.toml"
         release = ".github/workflows/release.yml"
         self.assertEqual(xtask_suite(release)["module_filters"], ["tasks::release_artifact_check::"])
-        self.assertEqual(
-            set(xtask_suite(manifest, release)["module_filters"]), selector.MANIFEST_MODULES
-        )
+        self.assertEqual(set(xtask_suite(manifest, release)["module_filters"]), selector.MANIFEST_MODULES)
         full = xtask_suite(manifest, "xtask/src/tasks/ci_scope.rs")
         self.assertNotIn("module_filters", full)
-        self.assertEqual(
-            set(full["required_modules"]), selector.CONTROL_MODULES | selector.MANIFEST_MODULES
-        )
+        self.assertEqual(set(full["required_modules"]), selector.CONTROL_MODULES | selector.MANIFEST_MODULES)
         status = self.cases(self.selected("docs/project/status/index.md"))
         self.assertEqual(status, {("xtask", "bin", "generated-status-contract", ())})
 
