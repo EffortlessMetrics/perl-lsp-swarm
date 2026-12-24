@@ -479,7 +479,7 @@ fn output_flood_is_bounded_and_preserves_stop_and_termination()
         .into());
     };
 
-    // The stop and exit each displace one output in the 256-event buffer.
+    // The 256-event buffer reserves two slots for critical transitions.
     if stop.line != 42 || retained.len() != 254 {
         return Err(
             format!("stop line {}, retained {} output events", stop.line, retained.len()).into()
