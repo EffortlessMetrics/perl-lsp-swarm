@@ -937,12 +937,14 @@ impl LspServer {
             let documents = self.documents.lock();
             documents
                 .iter()
-                .map(|(k, v)| {
-                    (
+                // Desynchronized documents hold predecessor text only (#9382).
+                .filter_map(|(k, v)| {
+                    let text = v.text_for_user_answers()?;
+                    Some((
                         k.clone(),
-                        v.text_arc.to_string(),
+                        text.to_string(),
                         v.current_parsed().and_then(|p| p.ast().cloned()),
-                    )
+                    ))
                 })
                 .collect()
         };
@@ -1449,12 +1451,14 @@ impl LspServer {
             let documents = self.documents.lock();
             documents
                 .iter()
-                .map(|(k, v)| {
-                    (
+                // Desynchronized documents hold predecessor text only (#9382).
+                .filter_map(|(k, v)| {
+                    let text = v.text_for_user_answers()?;
+                    Some((
                         k.clone(),
-                        v.text_arc.to_string(),
+                        text.to_string(),
                         v.current_parsed().and_then(|p| p.ast().cloned()),
-                    )
+                    ))
                 })
                 .collect()
         };

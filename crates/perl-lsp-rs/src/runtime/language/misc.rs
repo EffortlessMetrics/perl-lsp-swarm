@@ -1070,6 +1070,12 @@ impl LspServer {
                 data: None,
             })?;
 
+            // A Full-sync violation leaves only predecessor text, whose ranges
+            // no longer describe the editor's buffer (#9382).
+            let Some(text) = doc.text_for_user_answers() else {
+                return Ok(Some(Value::Null));
+            };
+
             // Use the text-based provider so selection expansion still works for
             // hash access, strings, and function signatures even when the AST
             // hierarchy does not expose those intermediate ranges directly.
@@ -1084,10 +1090,8 @@ impl LspServer {
                 })
                 .collect();
 
-            let out = crate::features::lsp_selection_range::selection_ranges(
-                &doc.text,
-                &requested_positions,
-            );
+            let out =
+                crate::features::lsp_selection_range::selection_ranges(text, &requested_positions);
             Ok(Some(json!(out)))
         } else {
             Ok(Some(json!([])))
@@ -1717,7 +1721,11 @@ impl LspServer {
 
                 let mut inline_values = Vec::new();
 
-                let source_text = doc.text.as_str();
+                // Predecessor text cannot place values in a desynchronized
+                // buffer (#9382).
+                let Some(source_text) = doc.text_for_user_answers() else {
+                    return Ok(Some(json!([])));
+                };
                 // Build the AST-aware source-region index once for the entire
                 // document so we can classify each match's byte range and skip
                 // matches inside string literals, quote-like bodies, and
