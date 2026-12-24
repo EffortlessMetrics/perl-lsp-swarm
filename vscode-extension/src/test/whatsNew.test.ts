@@ -223,6 +223,13 @@ describe('extractVersionSection', () => {
   });
 });
 
+// #19381 keeps the 0.18.0 notes under Unreleased until the release cut.
+const shippedChangelog = fs.readFileSync(path.join(__dirname, '..', '..', 'CHANGELOG.md'), 'utf8');
+const shippedHeading = /^## \[0\.18\.0\]/m.test(shippedChangelog)
+  ? '## [0.18.0]'
+  : '## [Unreleased]';
+const releasedChangelog = '## [Unreleased]\n\n- Later\n\n## [0.18.0]\n\n- Released notes\n';
+
 describe('resolveVersionSection', () => {
   const UNRELEASED_CHANGELOG = `# Change Log
 
@@ -267,11 +274,14 @@ describe('resolveVersionSection', () => {
   });
 
   test('resolves non-empty notes for 0.18.0 and its pre-releases from the shipped CHANGELOG', () => {
-    const shipped = fs.readFileSync(path.join(__dirname, '..', '..', 'CHANGELOG.md'), 'utf8');
     for (const version of ['0.18.0', '0.18.0-rc.1']) {
-      const section = resolveVersionSection(shipped, version);
-      expect(section.startsWith('## [0.18.0]')).toBe(true);
+      const section = resolveVersionSection(shippedChangelog, version);
+      expect(section.startsWith(shippedHeading)).toBe(true);
       expect(hasSectionBody(section)).toBe(true);
+      const released = resolveVersionSection(releasedChangelog, version);
+      expect(released.startsWith('## [0.18.0]')).toBe(true);
+      expect(released).toContain('Released notes');
+      expect(released).not.toContain('Later');
     }
   });
 
@@ -284,9 +294,6 @@ describe('resolveVersionSection', () => {
 });
 
 describe('WhatsNewManager.hasReleaseNotesContent', () => {
-  const shippedChangelog = (): string =>
-    fs.readFileSync(path.join(__dirname, '..', '..', 'CHANGELOG.md'), 'utf8');
-
   function packagedExtension(version: string, changelog: string): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wn-installed-'));
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ version }));
@@ -294,15 +301,20 @@ describe('WhatsNewManager.hasReleaseNotesContent', () => {
     return dir;
   }
 
-  test.each(['0.18.0', '0.18.0-rc.1'])(
-    'installed %s with the shipped changelog has release notes to auto-open',
-    (version) => {
-      const dir = packagedExtension(version, shippedChangelog());
+  test.each([
+    ['0.18.0', 'shipped', shippedChangelog, shippedHeading],
+    ['0.18.0-rc.1', 'shipped', shippedChangelog, shippedHeading],
+    ['0.18.0', 'released', releasedChangelog, '## [0.18.0]'],
+    ['0.18.0-rc.1', 'released', releasedChangelog, '## [0.18.0]'],
+  ])(
+    'installed %s with the %s changelog has release notes to auto-open',
+    (version, _state, changelog, heading) => {
+      const dir = packagedExtension(version, changelog);
       try {
         const mgr = new WhatsNewManager(makeContext({ extensionPath: dir }), makeOutputChannel());
         expect(mgr.currentVersion()).toBe(version);
         expect(mgr.hasReleaseNotesContent()).toBe(true);
-        expect(mgr.extractChangelogSection(version).startsWith('## [0.18.0]')).toBe(true);
+        expect(mgr.extractChangelogSection(version).startsWith(heading)).toBe(true);
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }

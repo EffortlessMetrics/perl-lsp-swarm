@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use xtask::activation::{
     self as activation, ActivationClass, INVENTORY_PATH, load_overrides, validate_inventory_value,
     validate_overrides,
@@ -43,9 +44,13 @@ fn row_mut<'a>(inventory: &'a mut Value, surface_id: &str) -> Option<&'a mut Val
 
 fn overrides_and_index()
 -> TestResult<(activation::OverridesFile, BTreeMap<String, ActivationClass>)> {
+    // The override falsifiers mutate independent inputs against the same
+    // checkout. Derive its read-only reference once per test process. Live
+    // drift and generation tests still read the real authorities directly.
+    static INDEX: LazyLock<Result<BTreeMap<String, ActivationClass>, String>> =
+        LazyLock::new(|| activation::derived_class_index(&repo_root()).map_err(|e| e.to_string()));
     let file = load_overrides(&repo_root()).map_err(|error| error.to_string())?;
-    let index = activation::derived_class_index(&repo_root()).map_err(|error| error.to_string())?;
-    Ok((file, index))
+    Ok((file, INDEX.as_ref().map_err(String::clone)?.clone()))
 }
 
 fn expect_override_violation(
