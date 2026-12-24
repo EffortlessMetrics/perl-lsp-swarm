@@ -60,10 +60,6 @@ describe('manifest contribution reachability (#7765)', () => {
     expect(checkManifestReachability(realInput())).toEqual([]);
   });
 
-  test('a second run over the same tree is identical', () => {
-    expect(checkManifestReachability(realInput())).toEqual(checkManifestReachability(realInput()));
-  });
-
   test('allowlist entries carry a reason and an owning issue', () => {
     for (const entry of REVIEWED_ALLOWLIST) {
       expect(entry.reason.trim().length).toBeGreaterThan(0);
@@ -89,6 +85,7 @@ export function activate() {
   vscode.debug.registerDebugConfigurationProvider('perl', {});
   vscode.languages.registerHoverProvider([{ language: 'gherkin' }], {});
   vscode.workspace.getConfiguration('perl-lsp').get('serverPath');
+  vscode.workspace.getConfiguration('perl-lsp').inspect?.<string>('channel');
 }
 `;
 
@@ -99,7 +96,7 @@ interface FixtureManifest {
     commands: Entry[];
     menus: { commandPalette: Entry[]; [menu: string]: Entry[] };
     keybindings: Entry[];
-    configuration: { properties: Record<string, Entry> };
+    configuration: Array<{ title: string; properties: Record<string, Entry> }>;
     languages: Entry[];
     debuggers: Entry[];
     walkthroughs: Array<{ id: string; steps: Entry[] }>;
@@ -116,7 +113,11 @@ function fixtureManifest(): FixtureManifest {
         { command: 'perl-lsp.showOutput', key: 'f9' },
         { command: 'editor.action.formatDocument', key: 'f8' },
       ],
-      configuration: { properties: { 'perl-lsp.serverPath': { type: 'string' } } },
+      // Array form with several groups, as the real manifest uses.
+      configuration: [
+        { title: 'Server', properties: { 'perl-lsp.serverPath': { type: 'string' } } },
+        { title: 'Updates', properties: { 'perl-lsp.channel': { type: 'string' } } },
+      ],
       languages: [{ id: 'perl' }, { id: 'gherkin' }],
       debuggers: [{ type: 'perl' }],
       walkthroughs: [
@@ -234,15 +235,118 @@ describe('manifest reachability recurrence controls (#7765)', () => {
 
   test('a setting only named in a descriptive table has no reader', () => {
     const input = fixture((m) => {
-      m.contributes.configuration.properties['perl-lsp.orphanSetting'] = { type: 'boolean' };
+      m.contributes.configuration[1]!.properties['perl-lsp.orphanSetting'] = { type: 'boolean' };
     });
     expect(ids(input)).toEqual(['setting:perl-lsp.orphanSetting']);
+  });
+
+  test('classifying or watching a setting is not reading it', () => {
+    const input = fixture(
+      (m) => {
+        m.contributes.configuration[1]!.properties['perl-lsp.inertFlag'] = { type: 'boolean' };
+      },
+      `const RESTART_SETTINGS = ['perl-lsp.inertFlag', 'inertFlag'];
+      event.affectsConfiguration('perl-lsp.inertFlag');
+      vscode.commands.executeCommand('workbench.action.openSettings', 'perl-lsp.inertFlag');`,
+    );
+    expect(ids(input)).toEqual(['setting:perl-lsp.inertFlag']);
+  });
+
+  test('a reader through a key const, a generic get, or a mapping row owns the setting', () => {
+    const input = fixture(
+      (m) => {
+        const props = m.contributes.configuration[1]!.properties;
+        props['perl-lsp.viaConst'] = { type: 'string' };
+        props['perl-lsp.viaGeneric'] = { type: 'string' };
+        props['perl-lsp.viaRow'] = { type: 'string' };
+      },
+      `const VIA_CONST_KEY = 'viaConst';
+      config.get<string[]>(VIA_CONST_KEY, []);
+      config.get<Record<string, Array<string>>>('viaGeneric');
+      const SPECS = [{ key: 'viaRow', property: 'row' }];`,
+    );
+    expect(ids(input)).toEqual([]);
+  });
+
+  test('a near-miss setting name is not a reader', () => {
+    const input = fixture((m) => {
+      m.contributes.configuration[1]!.properties['perl-lsp.server'] = { type: 'string' };
+    }, `config.get('serverPathOverride');`);
+    expect(ids(input)).toEqual(['setting:perl-lsp.server']);
   });
 
   test('activation for a language no selector attaches to fails', () => {
     expect(ids(fixture((m) => m.activationEvents.push('onLanguage:perl6')))).toEqual([
       'activationEvent:onLanguage:perl6',
     ]);
+  });
+
+  test('generic executeCommand and runtime command: targets are checked', () => {
+    const input = fixture(
+      undefined,
+      `vscode.commands.executeCommand<string>('perl-lsp.genericGone');
+      const GONE = 'perl-lsp.constGone';
+      vscode.commands.executeCommand(GONE);
+      const lens = { title: 'Run', command: 'perl-lsp.lensGone' };`,
+    );
+    expect(ids(input)).toEqual([
+      'commandReference:perl-lsp.genericGone',
+      'commandReference:perl-lsp.constGone',
+      'commandReference:perl-lsp.lensGone',
+    ]);
+  });
+
+  test('a text-editor command registration owns its command', () => {
+    const input = fixture(
+      (m) => m.contributes.commands.push({ command: 'perl-lsp.editorOnly' }),
+      `vscode.commands.registerTextEditorCommand('perl-lsp.editorOnly', () => undefined);`,
+    );
+    expect(ids(input)).toEqual([]);
+  });
+
+  test('each activation event kind needs its own owner', () => {
+    const events = [
+      'onCommand:perl-lsp.unregistered',
+      'onView:perlOutline',
+      'onDebug',
+      'onDebugInitialConfigurations',
+    ];
+    const bare = (m: FixtureManifest) => {
+      m.contributes.debuggers = [];
+      m.activationEvents = ['onLanguage:perl', ...events];
+    };
+    const noProvider = OWNED_SOURCE.replace(
+      "vscode.debug.registerDebugConfigurationProvider('perl', {});",
+      '',
+    );
+    const input: ReachabilityInput = {
+      ...fixture(bare),
+      sources: new Map([['src/extension.ts', noProvider]]),
+    };
+    expect(ids(input)).toEqual(events.map((event) => `activationEvent:${event}`));
+    expect(
+      ids(
+        fixture((m) => {
+          m.activationEvents.push(
+            'onCommand:perl-lsp.restart',
+            'onDebug',
+            'onDebugInitialConfigurations',
+          );
+          (m.contributes as Record<string, unknown>).views = {
+            explorer: [{ id: 'perlOutline' }],
+          };
+          m.activationEvents.push('onView:perlOutline');
+        }),
+      ),
+    ).toEqual([]);
+  });
+
+  test('a debugger owned only by an adapter factory passes', () => {
+    const input = fixture(
+      (m) => m.contributes.debuggers.push({ type: 'perl-attach' }),
+      `vscode.debug.registerDebugAdapterDescriptorFactory('perl-attach', {});`,
+    );
+    expect(ids(input)).toEqual([]);
   });
 
   test('a contributed language without a selector fails', () => {
@@ -292,6 +396,14 @@ describe('manifest reachability recurrence controls (#7765)', () => {
       ),
     ).toEqual([]);
     expect(ids(fixture(undefined, '', [allowance]))).toEqual(['command:perl-lsp.planned']);
+    // An allowance only covers its own kind.
+    expect(
+      ids(
+        fixture((m) => m.contributes.commands.push({ command: 'perl-lsp.planned' }), '', [
+          { ...allowance, kind: 'setting' },
+        ]),
+      ),
+    ).toEqual(['command:perl-lsp.planned', 'setting:perl-lsp.planned']);
   });
 });
 

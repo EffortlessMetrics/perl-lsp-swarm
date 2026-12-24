@@ -129,7 +129,9 @@ export function stripComments(text: string): string {
 // fragment is embedded after other groups in larger patterns.
 const LITERAL = String.raw`(['"\x60])([^'"\x60\n]+)['"\x60]`;
 const IDENT = String.raw`([A-Za-z_$][\w$]*)`;
-const ARG = String.raw`\(\s*(?:${LITERAL}|${IDENT})\s*[,)]`;
+// Optional explicit type arguments, e.g. `executeCommand<T>(` or `get<string[]>(`.
+const GENERIC = String.raw`(?:<[^()]*>)?`;
+const ARG = String.raw`${GENERIC}\(\s*(?:${LITERAL}|${IDENT})\s*[,)]`;
 
 /** Resolve string `const` bindings across all sources; ambiguous names map to undefined. */
 function stringConstants(sources: Iterable<string>): Map<string, string | undefined> {
@@ -179,12 +181,28 @@ function firstArguments(
   return { resolved, unresolved };
 }
 
-function literalsIn(sources: Iterable<string>): Set<string> {
+/**
+ * String literals in reader position: the key argument of a configuration
+ * read (`.get(`, `.inspect(`, `.inspect?.(`, `.has(`, optionally generic) or
+ * the `key:` field of a transport mapping row. Literals that only classify a
+ * setting (restart/live tables, `affectsConfiguration`, `openSettings`
+ * targets) are not readers.
+ */
+function readerLiteralsIn(
+  sources: Iterable<string>,
+  constants: Map<string, string | undefined>,
+): Set<string> {
   const literals = new Set<string>();
-  const re = new RegExp(LITERAL, 'g');
+  const patterns = [
+    new RegExp(String.raw`\.(?:get|inspect|has)(?:\?\.)?${ARG}`, 'g'),
+    new RegExp(String.raw`\bkey:\s*(?:${LITERAL}|${IDENT})`, 'g'),
+  ];
   for (const text of sources) {
-    for (const match of text.matchAll(re)) {
-      if (match[2] !== undefined) literals.add(match[2]);
+    for (const re of patterns) {
+      for (const match of text.matchAll(re)) {
+        const id = match[2] ?? (match[3] !== undefined ? constants.get(match[3]) : undefined);
+        if (id !== undefined) literals.add(id);
+      }
     }
   }
   return literals;
@@ -326,13 +344,14 @@ export function checkManifestReachability(input: ReachabilityInput): Reachabilit
 
   // Settings.
   const descriptive = new Set(input.descriptiveSettingSources);
-  const readerLiterals = literalsIn(
+  const readerLiterals = readerLiteralsIn(
     [...runtime].filter(([file]) => !descriptive.has(file)).map(([, text]) => text),
+    constants,
   );
   for (const key of contributedSettingKeys(contributes)) {
     const section = key.startsWith(OWN_COMMAND_PREFIX) ? key.slice(OWN_COMMAND_PREFIX.length) : key;
     if (!readerLiterals.has(key) && !readerLiterals.has(section)) {
-      report('setting', key, 'contributed but no runtime source reads it');
+      report('setting', key, 'contributed but no runtime source reads it in reader position');
     }
   }
 
