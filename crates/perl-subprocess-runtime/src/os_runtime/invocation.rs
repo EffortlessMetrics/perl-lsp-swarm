@@ -1,16 +1,29 @@
 #[cfg(windows)]
 use super::windows::{
-    resolve_cmd_exe, resolve_windows_program, windows_has_expandable_percent_ref,
-    windows_quote_for_cmd, windows_requires_cmd_shell,
+    resolve_cmd_exe, resolve_windows_program, windows_quote_for_cmd, windows_requires_cmd_shell,
 };
 use crate::SubprocessError;
 use std::process::Command;
 
-/// cmd.exe dynamic variables expanded on the `/C` command line even when absent
-/// from the parent environment (command extensions enabled by default; we never
-/// pass `/E:OFF`). See #17437.
+/// Names cmd.exe expands on the `/C` command line even when they are absent
+/// from the parent environment, so the environment lookup cannot see them
+/// (#17437). Each was probed against real cmd.exe; see the issue and the
+/// reviews on #18571 and #19016.
+///
+/// - Documented dynamic variables (command extensions are on by default; we
+///   never pass `/E:OFF`): `CD`, `DATE`, `TIME`, `RANDOM`, `ERRORLEVEL`,
+///   `CMDEXTVERSION`, `CMDCMDLINE`, `HIGHESTNUMANODENUMBER`.
+/// - Undocumented pseudo-variables that cmd.exe never exports to the
+///   environment block: `__CD__`, `__APPDIR__`.
+/// - Variables cmd.exe supplies itself when the parent has none, as when an
+///   editor launches the language server directly: `PROMPT` (`$P$G`) and
+///   `PATHEXT`.
+///
+/// Names that begin with `=` (`%=C:%`, `%=ExitCode%`) are handled by a prefix
+/// rule in [`is_cmd_defined`], because the per-drive set is open-ended and
+/// `std::env::var_os` cannot look such names up.
 #[cfg(any(windows, test))]
-const CMD_DYNAMIC_VARIABLES: &[&str] = &[
+const CMD_SUPPLIED_VARIABLES: &[&str] = &[
     "CD",
     "DATE",
     "TIME",
@@ -19,18 +32,36 @@ const CMD_DYNAMIC_VARIABLES: &[&str] = &[
     "CMDEXTVERSION",
     "CMDCMDLINE",
     "HIGHESTNUMANODENUMBER",
+    "__CD__",
+    "__APPDIR__",
+    "PROMPT",
+    "PATHEXT",
 ];
 
 /// Whether cmd.exe would treat `name` as defined for `%NAME%` command-line expansion.
 ///
 /// `env_lookup` mirrors `std::env::var_os(name).is_some()` at the production call
-/// site; dynamic cmd.exe variables are accepted in addition (#17437).
+/// site. Names cmd.exe supplies itself ([`CMD_SUPPLIED_VARIABLES`], compared
+/// case-insensitively) and any name beginning with `=` are accepted in addition,
+/// so the guard fails closed on them (#17437).
 #[cfg(any(windows, test))]
 fn is_cmd_defined(name: &str, env_lookup: impl Fn(&str) -> bool) -> bool {
-    if env_lookup(name) {
-        return true;
-    }
-    CMD_DYNAMIC_VARIABLES.iter().any(|dynamic| dynamic.eq_ignore_ascii_case(name))
+    name.starts_with('=')
+        || env_lookup(name)
+        || CMD_SUPPLIED_VARIABLES.iter().any(|supplied| supplied.eq_ignore_ascii_case(name))
+}
+
+/// Whether cmd.exe would substitute some `%NAME%` span in `arg` on the `/C`
+/// line, given `env_lookup` for the parent environment.
+///
+/// This is the exact predicate the production guard in
+/// [`resolve_command_invocation`] applies, so the cross-platform tests below
+/// exercise the shipped composition rather than a test-local copy.
+#[cfg(any(windows, test))]
+fn cmd_would_expand(arg: &str, env_lookup: impl Fn(&str) -> bool) -> bool {
+    super::cmd_quote::windows_has_expandable_percent_ref(arg, |name| {
+        is_cmd_defined(name, &env_lookup)
+    })
 }
 
 /// Resolve `(program, args)` into a spawnable [`Command`], failing closed on
@@ -88,14 +119,12 @@ pub(crate) fn resolve_command_invocation(
                 ))
             })?;
             // cmd.exe expands a `%NAME%` span on the /C line when NAME is defined
-            // in the environment or is one of cmd.exe's dynamic variables, and `%`
+            // in the environment or is a name cmd.exe supplies itself, and `%`
             // has no command-line escape. Pass such arguments through and the tool
             // silently receives the substituted text — fail closed with the
             // offending argument named instead (#17371, #17437).
             for arg in std::iter::once(resolved_program.as_str()).chain(args.iter().copied()) {
-                if windows_has_expandable_percent_ref(arg, |name| {
-                    is_cmd_defined(name, |n| std::env::var_os(n).is_some())
-                }) {
+                if cmd_would_expand(arg, |name| std::env::var_os(name).is_some()) {
                     return Err(SubprocessError::new(format!(
                         "argument contains a %...% reference that cmd.exe would substitute \
                          with an environment variable, and % has no command-line escape: \
@@ -142,7 +171,13 @@ pub(crate) fn resolve_command_invocation(
 
 #[cfg(test)]
 mod tests {
-    use super::is_cmd_defined;
+    use super::{CMD_SUPPLIED_VARIABLES, cmd_would_expand, is_cmd_defined};
+
+    /// An empty parent environment: the case of an editor that launches the
+    /// language server directly, so cmd.exe is the only source of these names.
+    fn no_env(_name: &str) -> bool {
+        false
+    }
 
     #[test]
     fn is_cmd_defined_accepts_environment_via_lookup() {
@@ -153,12 +188,13 @@ mod tests {
         assert!(!is_cmd_defined("NOT_SET", lookup));
     }
 
+    /// Every name cmd.exe supplies itself is refused with no environment entry,
+    /// in upper, lower and mixed case, bare and in the `:~` substring and `:a=b`
+    /// replacement forms (#17437).
     #[test]
-    fn is_cmd_defined_accepts_cmd_dynamic_variables_without_env_entry() {
-        let lookup = |_name: &str| false;
-        for name in [
+    fn guard_refuses_every_cmd_supplied_name_without_env_entry() {
+        let names = [
             "CD",
-            "cd",
             "DATE",
             "TIME",
             "RANDOM",
@@ -166,13 +202,69 @@ mod tests {
             "CMDEXTVERSION",
             "CMDCMDLINE",
             "HIGHESTNUMANODENUMBER",
-        ] {
-            assert!(
-                is_cmd_defined(name, lookup),
-                "{name} must be treated as cmd-defined even when absent from the environment"
-            );
+            "__CD__",
+            "__APPDIR__",
+            "PROMPT",
+            "PATHEXT",
+        ];
+        assert_eq!(
+            names.len(),
+            CMD_SUPPLIED_VARIABLES.len(),
+            "this test must name every entry of CMD_SUPPLIED_VARIABLES"
+        );
+        for name in names {
+            let lower = name.to_ascii_lowercase();
+            let mixed: String = name
+                .chars()
+                .enumerate()
+                .map(|(i, c)| if i % 2 == 0 { c } else { c.to_ascii_lowercase() })
+                .collect();
+            for spelling in [name.to_string(), lower, mixed] {
+                for arg in [
+                    format!("--label=%{spelling}%"),
+                    format!("--label=%{spelling}:~0,3%"),
+                    format!("--label=%{spelling}:a=b%"),
+                ] {
+                    assert!(
+                        cmd_would_expand(&arg, no_env),
+                        "{arg:?} must fail closed: cmd.exe expands {name} with no env entry"
+                    );
+                }
+            }
         }
-        assert!(!is_cmd_defined("TEMP", lookup));
-        assert!(!is_cmd_defined("f", lookup));
+    }
+
+    /// `%=C:%` (per-drive current directory) and `%=ExitCode%` expand in cmd.exe
+    /// and cannot be looked up with `std::env::var_os`, so any `=`-prefixed
+    /// name is refused (#17437).
+    #[test]
+    fn guard_refuses_equals_prefixed_names() {
+        for arg in ["--drive=%=C:%", "--drive=%=d:%", "--code=%=ExitCode%", "%=ExitCodeAscii%"] {
+            assert!(cmd_would_expand(arg, no_env), "{arg:?} must fail closed");
+        }
+    }
+
+    /// Text that names nothing cmd.exe would expand still passes: perlcritic's
+    /// `--verbose` format directives and an unpaired `%`.
+    #[test]
+    fn guard_allows_undefined_and_unpaired_percent_text() {
+        for arg in [
+            "--verbose=%f:%l:%c:%s:%p:%m\\n",
+            "--label=%NOT_A_CMD_NAME%",
+            "100%",
+            "--label=%CDX%",
+            "--label=%PROMPTS%",
+        ] {
+            assert!(!cmd_would_expand(arg, no_env), "{arg:?} must pass the guard");
+        }
+    }
+
+    /// The environment branch still applies through the production predicate.
+    #[test]
+    fn guard_refuses_names_defined_in_the_environment() {
+        let lookup = |name: &str| name.eq_ignore_ascii_case("TEMP");
+        assert!(cmd_would_expand(r"--out=%TEMP%\x", lookup));
+        assert!(cmd_would_expand(r"--out=%temp%\x", lookup));
+        assert!(!cmd_would_expand(r"--out=%TEMP%\x", no_env));
     }
 }
