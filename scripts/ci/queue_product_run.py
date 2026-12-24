@@ -173,6 +173,10 @@ def run_suite(binary, suite, pkg, cwd, env, active, deadline, tripwire):
             artifact.verify()
         return output
 
+    if (pkg, suite["kind"], suite["name"]) == ("xtask", "bin", "xtask"):
+        fixtures = tripwire.parent / "xtask-temp"
+        fixtures.mkdir(mode=0o700)
+        env = dict(env, TMPDIR=str(fixtures))
     with binary.path.open("rb") as stream:
         info = os.fstat(stream.fileno())
         if (info.st_dev, info.st_ino) != binary.identity[:2]:
@@ -268,10 +272,16 @@ class Worker:
         self.guard = self.output / "cargo"
         # Metadata readers are allowed, but no fallback build can silently
         # replace prebuilt test inputs. Detect even an ignored nonzero exit.
+        cargo = shutil.which("cargo") or "/missing/cargo"
+        gate = Path(__file__).resolve().with_name("queue_product_cargo.py")
+        probe = shlex.join([sys.executable, "-IB", str(gate), str(self.output), cargo])
         self.guard.write_text(
             '#!/bin/sh\ncase "$1" in\n'
             " metadata|tree|locate-project|--version|-V|version) exec "
-            + shlex.quote(shutil.which("cargo") or "/missing/cargo")
+            + shlex.quote(cargo)
+            + ' "$@";;\n'
+            + " clippy) exec "
+            + probe
             + ' "$@";;\n'
             " *) touch " + shlex.quote(str(self.tripwire)) + "; exit 96;;\nesac\n"
         )

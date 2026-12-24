@@ -40,6 +40,20 @@ ANALYSIS = {
 LSP = {"perl-lsp-rs", "perl-lsp-rs-core", "perllsp", "perl-lsp-ux-tests"}
 DAP = "perl-dap"
 CHANGIE = ("xtask", "changelog_advisory_render")
+CHANGIE_INPUTS = {
+    ".github/workflows/changelog-advisory.yml",  # archive version and digest
+    ".changie.yaml",
+    ".changes/header.tpl.md",
+    ".changes/samples/product-example.yaml",
+    ".changes/samples/vscode-example.yaml",
+    "CHANGELOG.md",
+    "vscode-extension/CHANGELOG.md",
+    "policy/changelog.toml",
+    "xtask/Cargo.toml",
+    "xtask/src/main.rs",
+    "xtask/src/tasks/changelog.rs",
+    "xtask/tests/changelog_advisory_render.rs",
+}
 GATES = ".ci/gate-policy.yaml"
 MANIFEST = ".ci/parser-integration-targets.json"
 LOCK = ".ci/parser-integration-targets.lock.json"
@@ -244,6 +258,10 @@ def select(ws, paths, installed):
     scope = Selection()
     for path in sorted(paths):
         pkg, relative = ws.source_owner(path)
+        if path in CHANGIE_INPUTS:
+            scope.tests.add(CHANGIE)
+            if not pkg:
+                continue
         if pkg in {"perllsp", "perl-lsp-rs", UX} or path.startswith(("tests/ux/", "scripts/ux")):
             scope.ux = True
         if (
@@ -317,6 +335,7 @@ def select(ws, paths, installed):
                 "LICENSE-MIT",
                 ".gitignore",
                 "tests/test_docs_agents_contract_workflows.py",
+                "scripts/bash_binary.py",
             }
             or ("/" not in path and path.endswith((".md", ".rst", ".adoc", ".txt")))
         ):
@@ -400,6 +419,8 @@ def plan(ws, scope, portfolio, covered=frozenset()):
             else:
                 suite(pkg, "test", name, features)
 
+    if scope.wide and (CHANGIE[0], "test", CHANGIE[1]) in ws.targets:
+        integration(*CHANGIE)
     if (scope.ux or scope.wide) and UX in all_names:
         owners.add(UX)
         for name in ws.members(UX, "test"):

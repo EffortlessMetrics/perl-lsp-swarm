@@ -6,10 +6,13 @@ import copy
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 
 if __package__:
@@ -374,6 +377,73 @@ fn child_writes_its_own_report() -> std::io::Result<()> {
         result = self.invoke("run", False)
         self.assertEqual(result["status"], "not_proven")
         self.assertIn("no runnable cases", result["error"])
+
+    def test_only_exact_disposable_xtask_clippy_fixture_can_invoke_the_tool(self):
+        # Read the same throwaway source the real path-overwrite tests use.
+        source = WORKSPACE / "xtask/src/tasks/check_lint_policy/tests/path_overwrite.rs"
+        manifest, lib = re.findall(r'const FIXTURE_\w+: &str = r#"(.*?)"#;', source.read_text(), re.S)
+        root = self.tmp / "worker"
+        root.mkdir()
+        worker = queue.runner.Worker(SimpleNamespace(root=self.repo), root, time.monotonic() + 60)
+        private = worker.output / "xtask-temp"
+        private.mkdir()
+        command = [
+            str(worker.guard),
+            "clippy",
+            "--offline",
+            "--quiet",
+            "--lib",
+            "--no-deps",
+            "--message-format=json",
+            "--",
+            "-A",
+            "clippy::path_buf_push_overwrite",
+            "--force-warn",
+            "clippy::join_absolute_paths",
+        ]
+        for index, change in enumerate(
+            ("pass", "source", "target", "path", "extra", "flags", "owner", "symlink")
+        ):
+            cwd = private / f".tmp{index:06}"
+            if change == "path":
+                cwd = self.tmp / cwd.name
+            (cwd / "src").mkdir(parents=True)
+            (cwd / "Cargo.toml").write_text(manifest)
+            path = cwd / "src/lib.rs"
+            path.write_text(lib)
+            args = command.copy()
+            env = dict(
+                self.env,
+                CARGO_PKG_NAME="xtask",
+                TMPDIR=str(private),
+                CARGO_TARGET_DIR=str(cwd / "target"),
+                CARGO_BUILD_BUILD_DIR=str(root / "build"),
+            )
+            if change == "source":
+                path.write_text(lib + "// different fixture\n")
+            elif change == "target":
+                env["CARGO_TARGET_DIR"] = str(root / "target")
+            elif change == "extra":
+                (cwd / "build.rs").write_text("fn main() {}\n")
+            elif change == "flags":
+                args[2:2] = ["--manifest-path", str(self.repo / "Cargo.toml")]
+            elif change == "owner":
+                env["CARGO_PKG_NAME"] = "sensor"
+            elif change == "symlink":
+                external = self.tmp / "aliased.rs"
+                path.rename(external)
+                path.symlink_to(external)
+            result = subprocess.run(args, env=env, cwd=cwd, capture_output=True, text=True, timeout=45)
+            if change == "pass":
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("clippy::join_absolute_paths", result.stdout)
+                self.assertFalse(worker.tripwire.exists())
+                self.assertTrue((cwd / "build").is_dir())
+                self.assertFalse((root / "build").exists())
+            else:
+                self.assertEqual(result.returncode, 96, change)
+                self.assertTrue(worker.tripwire.exists())
+                worker.tripwire.unlink()
 
     def test_swallowed_nested_cargo_attempt_is_not_a_pass(self):
         self.write(

@@ -50,6 +50,7 @@ class SelectionTests(unittest.TestCase):
             "scripts/ci/queue_product_plan.py",
             ".github/workflows/native-queue.yml",
             "tests/test_docs_agents_contract_workflows.py",
+            "scripts/bash_binary.py",
         )
         self.assertEqual(self.selected(*paths, installed=False)["obligations"], [])
         self.assertEqual(set(self.selected(*paths)["consumers"]), set(self.ws.packages))
@@ -155,6 +156,22 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conserve"):
             queue.conserve(old, narrower)
         queue.conserve(old, old)
+
+    def test_renderer_is_required_on_inputs_and_preserves_mixed_product_work(self):
+        for path in selector.CHANGIE_INPUTS:
+            scope = selector.select(self.ws, [path], True)
+            self.assertIn(selector.CHANGIE, scope.tests)
+            if not path.startswith("xtask/"):
+                self.assertFalse(scope.source or scope.wide)
+        scope = selector.select(self.ws, [".changie.yaml", "crates/perl-token/src/lib.rs"], True)
+        self.assertEqual(scope.source, {"perl-token"})
+        self.assertEqual(scope.tests, {selector.CHANGIE})
+        for unrelated in (
+            "docs/changelog.md",
+            "policy/changelog.toml.bak",
+            ".changes/unreleased/a.yaml",
+        ):
+            self.assertNotIn(selector.CHANGIE, selector.select(self.ws, [unrelated], True).tests)
 
     def test_module_deduplication_requires_an_intact_terminal_cfg_test_boundary(self):
         for owner in queue.MODULE_COMMANDS:

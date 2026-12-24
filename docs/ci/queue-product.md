@@ -45,8 +45,11 @@ wiring, Cargo manifest or command producer disable this optimization. A missing
 surface leaves xtask source proof selected. A stale or incomplete receipt fails.
 Every other changed path still selects its own work.
 
-When the `xtask` integration target `changelog_advisory_render` is selected,
-supply an absolute `CHANGIE_ARCHIVE` path to the pinned Linux x86_64 archive.
+The `xtask` integration target `changelog_advisory_render` covers its own
+changes, the CLI and advisory code, the manifest, the pinned workflow and
+all files copied by its rendering fixture. An ordinary unfiltered command
+would skip the required ignored case. The full portfolio includes it too.
+Supply an absolute `CHANGIE_ARCHIVE` path to the pinned Linux x86_64 archive.
 The renderer integration validates the pin. The worker uses
 `--include-ignored` for both listing and execution, requires
 `official_renderer_exercises_the_advisory_cli` as the one explicitly ignored
@@ -104,8 +107,15 @@ compiled with `CARGO_BIN_EXE_perllsp`, the worker temporarily installs those
 same bytes at the conventional path and restores Cargo's own file before
 another build. Runtime environment overrides point to the preserved copies.
 Guards reject nested Cargo build fallbacks through PATH, runtime CARGO and
-compile-time CARGO in test harnesses. This is a cooperative test contract,
-not a sandbox for arbitrary code.
+compile-time CARGO in test harnesses. The serialized xtask binary tests
+also measure Clippy on three disposable, offline projects. The
+[fixture guard](../../scripts/ci/queue_product_cargo.py) permits only their
+reviewed file digests and exact lint arguments, directly under an isolated
+temporary root, with one job and private target and build directories.
+A fixture or locked parking_lot version change requires review of the new
+input digest. Each digest covers its sorted relative paths and bytes,
+NUL-terminated separately. These checks catch fallback builds in cooperative
+test code. The worker offers no sandbox for arbitrary programs.
 
 Each test invocation lists cases on the same opened executable it runs.
 The worker matches runnable and ignored names against libtest's case log
