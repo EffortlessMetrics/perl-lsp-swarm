@@ -610,13 +610,22 @@ fn run_git_check_ignore(root: &Path, relative_paths: &[PathBuf]) -> Option<std::
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        for path in relative_paths {
-            let _ = stdin.write_all(path.to_string_lossy().as_bytes());
-            let _ = stdin.write_all(&[0]);
-        }
+    let mut input = Vec::new();
+    for path in relative_paths {
+        input.extend_from_slice(path.to_string_lossy().as_bytes());
+        input.push(0);
     }
-    child.wait_with_output().ok()
+    let stdin = child.stdin.take();
+    // Feed stdin while draining stdout: git reports ignored paths as it reads,
+    // so writing everything first deadlocks once both pipe buffers are full.
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(&input);
+            }
+        });
+        child.wait_with_output().ok()
+    })
 }
 
 fn parse_git_check_ignore_stdout(output: &std::process::Output) -> HashSet<PathBuf> {
@@ -652,19 +661,9 @@ fn prepare_gitignore_probe_repo(
         copy_gitignore_probe_configuration(root, &probe_root)?;
         copy_gitignore_rules_for_paths(root, &probe_root, relative_paths)?;
 
-        for relative in relative_paths {
-            if !is_safe_relative_git_path(relative) {
-                continue;
-            }
-            let path = probe_root.join(relative);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            // Linked-directory expansion only supplies regular files; materialize each
-            // candidate as a file so directory-only ignore rules cannot misfire.
-            std::fs::write(path, b"")?;
-        }
-
+        // The candidates themselves are not created: `--no-index` matches absent
+        // paths, treats their parents as directories, and never applies a
+        // directory-only rule to the final component.
         Ok(())
     })();
 
@@ -1065,9 +1064,9 @@ mod tests {
     };
     use crate::ignore::path_contains_skipped_component;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1300,7 +1299,11 @@ mod tests {
         let root = tmp.path();
         create_file(root, "shared/Module.pm")?;
         create_file(root, "shared/ignored/Hidden.pm")?;
-        fs::write(root.join(".gitignore"), "linked_lib/ignored/\n")?;
+        create_file(root, "shared/nested/Local.pm")?;
+        create_file(root, "shared/nested/Kept.pm")?;
+        // The second rule is directory-only, so it must not match the file.
+        fs::write(root.join(".gitignore"), "linked_lib/ignored/\nlinked_lib/Module.pm/\n")?;
+        fs::write(root.join("shared/nested/.gitignore"), "Local.pm\n")?;
         let init = std::process::Command::new("git")
             .args(["init", "--quiet"])
             .current_dir(root)
@@ -1337,10 +1340,47 @@ mod tests {
                 assert!(
                     !result.files.iter().any(|path| path.ends_with("linked_lib/ignored/Hidden.pm"))
                 );
+                assert!(
+                    result.files.iter().any(|path| path.ends_with("linked_lib/nested/Kept.pm"))
+                );
+                assert!(
+                    !result.files.iter().any(|path| path.ends_with("linked_lib/nested/Local.pm"))
+                );
             }
             other => panic!("expected a complete git discovery, got {other:?}"),
         }
 
+        Ok(())
+    }
+
+    /// Both the path list and the ignored list exceed a pipe buffer here, so
+    /// writing all input before reading any output would hang discovery.
+    #[cfg(unix)]
+    #[test]
+    fn check_ignore_beyond_symlink_does_not_deadlock_on_large_ignored_trees() -> TestResult {
+        if !git_on_path() {
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_path_buf();
+        fs::create_dir(root.join("shared"))?;
+        fs::write(root.join(".gitignore"), "linked_lib/ignored/\n")?;
+        let init = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&root)
+            .status()?;
+        assert!(init.success(), "git init must succeed for the fixture");
+        std::os::unix::fs::symlink(root.join("shared"), root.join("linked_lib"))?;
+
+        let padding = "x".repeat(100);
+        let paths: Vec<PathBuf> = (0..4000)
+            .map(|index| root.join(format!("linked_lib/ignored/{padding}{index}.pm")))
+            .collect();
+        let expected = paths.len();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(super::git_ignored_paths(&root, &paths).len()));
+
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(30))?, expected);
         Ok(())
     }
 
