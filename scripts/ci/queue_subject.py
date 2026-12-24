@@ -263,7 +263,67 @@ def verify_squash(n, parent, commit, head):
     )
 
 
-def validate_admission(n, head, source_id, link, check, job, workflow, head_branch=None):
+def registered_workflow_id(read):
+    registration = read(f"actions/workflows/{Path(WORKFLOW).name}")
+    require(
+        type(registration["id"]) is int
+        and registration["id"] > 0
+        and registration["path"] == WORKFLOW
+        and registration["state"] == "active",
+        "missing or inactive native workflow registration",
+    )
+    return registration["id"]
+
+
+def verify_attempt_job(read, job):
+    # The protected producer defines exactly one Ubuntu job. Both REST views
+    # must identify that job, including on a rerun of PR admission.
+    page = read(f"actions/runs/{job['run_id']}/attempts/{job['run_attempt']}/jobs?per_page=100")
+    require(
+        type(page["total_count"]) is int
+        and isinstance(page["jobs"], list)
+        and len(page["jobs"]) == page["total_count"] == 1,
+        "incomplete or ambiguous native admission attempt",
+    )
+    (listed,) = page["jobs"]
+    fields = (
+        "id",
+        "run_id",
+        "run_attempt",
+        "name",
+        "head_sha",
+        "status",
+        "conclusion",
+        "completed_at",
+        "check_run_url",
+        "html_url",
+        "runner_id",
+        "runner_group_id",
+        "runner_group_name",
+        "labels",
+    )
+    require(
+        type(job["runner_group_id"]) is int
+        and job["runner_group_id"] == 0
+        and job["runner_group_name"] == "GitHub Actions"
+        and job["labels"] == ["ubuntu-24.04"]
+        and all(type(listed[k]) is type(job[k]) and listed[k] == job[k] for k in fields),
+        "attempt does not contain the selected hosted admission job",
+    )
+
+
+def completion_time(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value):
+        try:
+            return datetime.datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    raise Refused("missing or invalid admission completion time")
+
+
+def validate_admission(
+    n, head, source_id, link, check, job, workflow, head_branch=None, *, read, workflow_id
+):
     match = re.fullmatch(rf"https://github\.com/{REPO}/actions/runs/([1-9][0-9]*)/job/([1-9][0-9]*)", link)
     require(match, "admission link is not a native job in this repository")
     run_id, job_id = map(int, match.groups())
@@ -278,8 +338,13 @@ def validate_admission(n, head, source_id, link, check, job, workflow, head_bran
         all(
             type(value) is int and value > 0
             for value in (
+                check["id"],
                 check["check_suite"]["id"],
+                job["id"],
+                job["run_id"],
                 job["run_attempt"],
+                workflow["id"],
+                workflow["check_suite_id"],
                 workflow["run_attempt"],
                 job["runner_id"],
             )
@@ -287,7 +352,8 @@ def validate_admission(n, head, source_id, link, check, job, workflow, head_bran
         and check["id"] == job["id"] == job_id
         and check["name"] == job["name"] == RESULT
         and check["app"]["id"] == APP
-        and check["details_url"] == link
+        and check["details_url"] == job["html_url"] == link
+        and check["completed_at"] == job["completed_at"]
         and check["url"] == job["check_run_url"] == f"https://api.github.com/repos/{REPO}/check-runs/{job_id}"
         and check["check_suite"]["id"] == workflow["check_suite_id"]
         and job["run_id"] == workflow["id"] == run_id
@@ -297,20 +363,27 @@ def validate_admission(n, head, source_id, link, check, job, workflow, head_bran
     require(
         workflow["event"] == "pull_request"
         and workflow["path"] == WORKFLOW
+        and type(workflow["workflow_id"]) is int
+        and workflow["workflow_id"] == workflow_id
         and workflow["repository"]["id"] == REPO_ID
         and workflow["head_repository"]["id"] == source_id
         and (head_branch is None or workflow["head_branch"] == head_branch)
         and workflow["display_title"] == f"Admission PR {n} @ {head}",
         "wrong admission producer, event or PR",
     )
+    completion_time(job["completed_at"])
+    verify_attempt_job(read, job)
     return {"run": run_id, "attempt": job["run_attempt"], "job": job_id}
 
 
-def bound_admission(n, head, source_id, enqueued_at):
+def repository_api(path):
+    return api(f"repos/{REPO}/{path}")
+
+
+def bound_admission(n, head, source_id, enqueued_at, workflow_id):
     """A reproducible squash tree alone cannot distinguish a same-tree push."""
-    path = f"repos/{REPO}"
-    data = api(
-        f"{path}/commits/{head}/check-runs?check_name=Perl%20LSP%20CI%20Result&filter=latest&per_page=100"
+    data = repository_api(
+        f"commits/{head}/check-runs?check_name=Perl%20LSP%20CI%20Result&filter=latest&per_page=100"
     )
     rows = data["check_runs"]
     require(
@@ -323,14 +396,22 @@ def bound_admission(n, head, source_id, enqueued_at):
     # to an older successful check when a more recent one is incomplete.
     check = max(rows, key=lambda c: c["id"])
     require(type(check["id"]) is int and check["id"] > 0, "invalid check id")
-    job = api(f"{path}/actions/jobs/{check['id']}")
+    job = repository_api(f"actions/jobs/{check['id']}")
     require(type(job["run_id"]) is int and job["run_id"] > 0, "invalid admission run id")
-    run = api(f"{path}/actions/runs/{job['run_id']}")
-    proof = validate_admission(n, head, source_id, check["details_url"], check, job, run)
+    run = repository_api(f"actions/runs/{job['run_id']}")
+    proof = validate_admission(
+        n,
+        head,
+        source_id,
+        check["details_url"],
+        check,
+        job,
+        run,
+        read=repository_api,
+        workflow_id=workflow_id,
+    )
     require(
-        check["completed_at"] == job["completed_at"]
-        and datetime.datetime.fromisoformat(check["completed_at"])
-        <= datetime.datetime.fromisoformat(enqueued_at),
+        completion_time(check["completed_at"]) <= datetime.datetime.fromisoformat(enqueued_at),
         f"PR #{n} admission must have completed on this head before enqueue",
     )
     return proof
@@ -353,6 +434,7 @@ def qualification(event, ref, group):
     edges = squash_chain(base, group)
     require(number(int(match[1])) == edges[-1][0], "queue ref and group tip disagree")
     before = read_entries(edges, ref, group)
+    workflow_id = registered_workflow_id(repository_api)
     members = []
     for (_, parent, commit), (n, head, source_id, entry_id, enqueued_at) in zip(edges, before, strict=True):
         member = current_member(n, head, source_id)
@@ -364,7 +446,7 @@ def qualification(event, ref, group):
             verify_squash(n, parent, commit, head)
         except (OSError, subprocess.SubprocessError) as error:
             raise Unavailable(f"cannot reproduce PR #{n} squash from its exact head") from error
-        proof = bound_admission(n, head, source_id, enqueued_at)
+        proof = bound_admission(n, head, source_id, enqueued_at, workflow_id)
         members.append(
             dict(member, queue_entry=entry_id, commit=commit, enqueued_at=enqueued_at, admission=proof)
         )

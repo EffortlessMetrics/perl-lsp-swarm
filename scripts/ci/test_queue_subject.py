@@ -105,7 +105,9 @@ class NativeSubject(unittest.TestCase):
         self.event = {"repository": {"id": ID, "full_name": REPO}}
         self.pulls = {}
         self.entries = {}
-        self.admissions = {}
+        self.admissions = {
+            "actions/workflows/native-queue.yml": {"id": 123, "path": subject.WORKFLOW, "state": "active"}
+        }
         for n, parent, commit, head, src in (
             (7, self.base, self.group1, self.first, 9901),
             (8, self.group1, self.group2, self.second, ID),
@@ -166,12 +168,28 @@ class NativeSubject(unittest.TestCase):
             check_suite={"id": run + 3},
         )
         self.admissions[f"commits/{head}/check-runs"] = {"total_count": 1, "check_runs": [check]}
-        self.admissions[f"actions/jobs/{job}"] = dict(
-            ok, name=subject.RESULT, id=job, run_attempt=1, run_id=run, runner_id=999, check_run_url=check_url
+        detail = dict(
+            ok,
+            name=subject.RESULT,
+            id=job,
+            run_attempt=1,
+            run_id=run,
+            runner_id=999,
+            runner_group_id=0,
+            runner_group_name="GitHub Actions",
+            labels=["ubuntu-24.04"],
+            check_run_url=check_url,
+            html_url=link,
         )
+        self.admissions[f"actions/jobs/{job}"] = detail
+        self.admissions[f"actions/runs/{run}/attempts/1/jobs"] = {
+            "total_count": 1,
+            "jobs": [copy.deepcopy(detail)],
+        }
         self.admissions[f"actions/runs/{run}"] = dict(
             ok,
             id=run,
+            workflow_id=123,
             check_suite_id=run + 3,
             run_attempt=1,
             event="pull_request",
@@ -355,6 +373,10 @@ class NativeSubject(unittest.TestCase):
             [c[3:] for c in self.calls if c[1] == "merge-tree"],
             [[self.base, self.first], [self.group1, self.second]],
         )
+        paths = [c[4] for c in self.calls if c[0] == "gh"]
+        self.assertEqual(paths.count(f"repos/{REPO}/actions/workflows/native-queue.yml"), 1)
+        for run in (107, 108):
+            self.assertIn(f"repos/{REPO}/actions/runs/{run}/attempts/1/jobs?per_page=100", paths)
 
     def test_event_base_can_be_prior_queued_squash(self):
         self.group(base=self.group1)
@@ -443,6 +465,30 @@ class NativeSubject(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.entries = copy.deepcopy(original)
                 self.entries[7]["mergeQueueEntry"].update(fields)
+                self.invoke(1)
+
+    def test_every_group_member_needs_a_unique_job_from_the_registered_workflow_attempt(self):
+        registration = self.admissions["actions/workflows/native-queue.yml"]
+        run = self.admissions["actions/runs/107"]
+        page = self.admissions["actions/runs/107/attempts/1/jobs"]
+        job = page["jobs"][0]
+        other = self.admissions["actions/jobs/208"]
+        for row, fields in (
+            (registration, {"state": "disabled_manually"}),
+            (registration, {"id": 555}),
+            (run, {"workflow_id": 555}),
+            (page, {"total_count": 2}),
+            (page, {"total_count": 2, "jobs": [job, dict(job, id=999)]}),
+            (page, {"jobs": []}),
+            (page, {"jobs": [other]}),
+            (job, {"run_attempt": 2}),
+            (job, {"run_attempt": True}),
+            (job, {"runner_id": 0}),
+            (job, {"completed_at": "2026-12-12T01:03:00Z"}),
+            (job, {"conclusion": "skipped"}),
+            (self.admissions["actions/runs/108/attempts/1/jobs"], {"jobs": [job]}),
+        ):
+            with self.subTest(fields=fields), patch.dict(row, fields):
                 self.invoke(1)
 
     def test_wrong_current_metadata_and_partial_api_refuse(self):

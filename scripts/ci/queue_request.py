@@ -343,6 +343,8 @@ def admission(pr, policy):
         job,
         workflow,
         pr["headRefName"],
+        read=api,
+        workflow_id=subject.registered_workflow_id(api),
     )
     return proof, required
 
@@ -397,7 +399,7 @@ def bash():
     return "bash"
 
 
-def review(n, head, *, installer):
+def review(n, head):
     args = [str(n), REPO]
     semantic = json.loads(
         run(
@@ -419,15 +421,15 @@ def review(n, head, *, installer):
         and semantic["repo"] == REPO
         and semantic["pr"] == n
         and semantic["current_head"] == head
-        and semantic["carried_forward"] is (semantic["reviewed_head"] != head)
         and re.fullmatch("[0-9a-f]{64}", semantic["subject_sha256"]),
         "missing live semantic review of this PR and subject",
     )
-    if installer:
-        require(
-            semantic["reviewed_head"] == head and semantic["carried_forward"] is False,
-            "the held installer requires direct review of this exact head",
-        )
+    # A carried-forward judgment can remain semantically current. Authorizing
+    # automatic landing via this operator additionally requires direct review.
+    require(
+        semantic["reviewed_head"] == head and semantic["carried_forward"] is False,
+        "queue authorization requires direct review of this exact head",
+    )
     reviewer = semantic["reviewer"]
     require(re.fullmatch("[A-Za-z0-9-]{1,39}", reviewer), "unusable reviewer identity")
     permission = api(f"collaborators/{reviewer}/permission")
@@ -510,10 +512,10 @@ def request(n, head, enqueue):
     receipt["admission"], required = admission(pr, policy)
     if policy["installer"]:
         receipt["installer"] = guard_job(pr, required)
-    receipt["review"] = review(n, head, installer=policy["installer"])
+    receipt["review"] = review(n, head)
     review_range(pr, receipt["review"])
     require(protection(pr) == policy, "protection changed during checks")
-    require(classified_checks(pr, policy)[1] == required, "required checks changed during validation")
+    require(admission(pr, policy) == (receipt["admission"], required), "admission changed during validation")
     if policy["installer"]:
         require(guard_job(pr, required) == receipt["installer"], "installer job changed during review")
     current = read_pr(n, head)
