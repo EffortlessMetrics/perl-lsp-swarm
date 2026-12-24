@@ -270,13 +270,13 @@ use crate::runtime::readiness::IndexReadinessPolicy;
 use crate::runtime::routing::{IndexAccessMode, route_index_access};
 
 mod core_modules;
-#[cfg(feature = "workspace")]
+// The route recognizer uses only parser facts. Its unit tests do not require
+// the workspace provider. The actual lookup still needs that feature.
+#[cfg(any(test, feature = "workspace"))]
 mod mojolicious_routes;
 mod xs_bootstrap;
 
 use self::core_modules::is_core_perl_module;
-#[cfg(feature = "workspace")]
-use self::mojolicious_routes::resolve_mojolicious_route_definition;
 use self::xs_bootstrap::{extract_xs_bootstrap_target, xs_bootstrap_location};
 
 // Ungated with `fqn_component_at_cursor`, which is reached from the rename and
@@ -356,16 +356,14 @@ fn lsp_location_count(value: Option<&Value>) -> usize {
     }
 }
 
-/// Naive comment-only heuristic for the goto-definition and completion
-/// guards (#5066/#5408/#5411): `true` when a `#` appears earlier on the
-/// same line.
+/// Naive comment-only heuristic (#5066/#5408/#5411): `true` when a `#`
+/// appears earlier on the same line.
 ///
-/// This is deliberately NOT the rename candidate classifier and is
-/// deliberately not string-aware: a `#` inside a string literal still reads
-/// as a comment to this guard, and that trade-off is pinned by the guard
-/// regression tests. Rename's edit policy uses the generation-bound
-/// `SourceRegionIndex` instead (#4964).
-pub(crate) fn is_in_comment_naive(position: usize, source: &str) -> bool {
+/// This is deliberately NOT string-aware on its own: callers that guard a
+/// user-visible answer use [`is_in_comment_for_guard`], which adjudicates
+/// a hit with the generation-bound `SourceRegionIndex` (#19206). The naive
+/// verdict remains the fallback when no usable snapshot can adjudicate.
+fn is_in_comment_naive(position: usize, source: &str) -> bool {
     let line_start =
         if position == 0 { 0 } else { source[..position].rfind('\n').map_or(0, |p| p + 1) };
     let line = &source[line_start..];
@@ -375,6 +373,55 @@ pub(crate) fn is_in_comment_naive(position: usize, source: &str) -> bool {
         position >= comment_absolute
     } else {
         false
+    }
+}
+
+/// Comment guard for definition/completion (#19206): adjudicate a naive
+/// `#`-earlier-on-line hit with the generation-bound [`SourceRegionIndex`]
+/// from the current snapshot, so a `#` inside a string, quote-like, or
+/// regex region no longer kills the rest of the line.
+///
+/// The naive check runs first, so lines without a `#` pay no snapshot or
+/// index cost. With no snapshot, or a snapshot parsed from different text,
+/// the naive verdict stands (fail-closed, the pre-#19206 behavior).
+/// Blocking kinds mirror rename's `rename_blocked_at` plus
+/// `RecoveryAmbiguous`; proven `Code` always rescues the position. Proven
+/// literal kinds (string, quote-like, regex, heredoc) rescue only when
+/// `rescue_literals` is set: completion passes `true` because its provider
+/// classifies string/regex context itself, while definition passes `false`
+/// so quoted text cannot gain jumps the naive guard used to suppress
+/// (for example a module name inside `"# use Foo::Bar"`). EOF cursors fall
+/// back to the empty-range left-hand kind; invalid UTF-8 boundaries fail
+/// closed.
+pub(crate) fn is_in_comment_for_guard(
+    position: usize,
+    source: &str,
+    snapshot: Option<&crate::state::ParsedSnapshot>,
+    rescue_literals: bool,
+) -> bool {
+    if !is_in_comment_naive(position, source) {
+        return false;
+    }
+    let Some(snapshot) = snapshot.filter(|snapshot| snapshot.source() == source) else {
+        return true;
+    };
+    let index = snapshot.source_region_index();
+    let kind = index.classify_offset(position).proven_kind().or_else(|| {
+        match index.classify_range_checked(position, position) {
+            perl_parser_core::SourceRangeClassification::EmptyBoundary { left, .. } => left,
+            _ => None,
+        }
+    });
+    match kind {
+        Some(
+            perl_parser_core::SourceRegionKind::LineComment
+            | perl_parser_core::SourceRegionKind::Pod
+            | perl_parser_core::SourceRegionKind::DataSection
+            | perl_parser_core::SourceRegionKind::RecoveryAmbiguous,
+        ) => true,
+        Some(perl_parser_core::SourceRegionKind::Code) => false,
+        Some(_) => !rescue_literals,
+        None => true,
     }
 }
 
@@ -1936,6 +1983,50 @@ impl LspServer {
             #[cfg(not(feature = "workspace"))]
             let workspace_index_is_fresh = || true;
 
+            #[cfg(feature = "workspace")]
+            let route_definition =
+                |snapshot: &crate::state::ParsedSnapshot,
+                 offset,
+                 document_instance: &Arc<std::sync::atomic::AtomicU32>| {
+                    let (package, action) =
+                        mojolicious_routes::mojolicious_route_target(snapshot, offset)?;
+                    if !workspace_index_is_fresh() {
+                        return None;
+                    }
+                    let index = self.coordinator()?.index();
+                    let mut version = index.write_version();
+                    let resolve = || find_workspace_definition_location(index, &package, action);
+                    let definition = resolve()?;
+                    let location =
+                        crate::workspace_index::lsp_adapter::to_lsp_location(&definition)?;
+                    #[cfg(test)]
+                    if let Some(intervene) = tests::BEFORE_ROUTE_PUBLICATION.take() {
+                        intervene(self);
+                    }
+                    // A controller edit can move the method without changing
+                    // this caller. Retry once on an intervening index write.
+                    if index.write_version() != version {
+                        version = index.write_version();
+                        if resolve().as_ref() != Some(&definition) {
+                            return Some(Value::Null);
+                        }
+                    }
+                    // A reopened caller can even reuse the generation number.
+                    // Check its original handle after the last index read.
+                    if !workspace_index_is_fresh()
+                        || !crate::runtime::text_sync::document_generation_still_current(
+                            &self.documents,
+                            &self.normalize_uri_key(uri),
+                            snapshot.generation(),
+                            document_instance,
+                        )
+                        || index.write_version() != version
+                    {
+                        return Some(Value::Null);
+                    }
+                    Some(json!([location]))
+                };
+
             // First, extract module reference info while holding the document lock briefly
             // We need to release the lock before calling resolve_module_to_path to avoid deadlock
             type Dancer2DefinitionProbe =
@@ -1961,18 +2052,30 @@ impl LspServer {
                     // AST resolver, goto-label, Mason, etc.) so it covers all
                     // navigation, not just the module-reference path.
                     //
-                    // String-aware guarding is intentionally omitted: text-based
-                    // quote scanners produce false positives on real Perl code
-                    // (regexes, heredocs, qw(), POD).  The original guard used
-                    // `is_in_comment && !is_in_string`, which was logically
-                    // inverted — it only blocked when in a comment that was NOT
-                    // also classified as a string.  This now blocks whenever the
-                    // offset is inside a comment.
+                    // The naive `#`-earlier-on-line hit is adjudicated by
+                    // the generation-bound SourceRegionIndex (#19206): a
+                    // `#` inside a string or regex no longer blocks code
+                    // later on the line, while a real comment still does.
+                    // Without a generation-current snapshot the naive
+                    // verdict stands.
                     let text = &doc.text;
-                    if is_in_comment_naive(offset, text) {
+                    let current_parsed = doc.current_parsed();
+                    if is_in_comment_for_guard(offset, text, current_parsed.as_deref(), false) {
+                        // A literal route action follows the '#' in 'user#list'.
+                        // Only the AST-owned route may rescue it. Generic lookup
+                        // stays blocked, and freshness checks must run off-lock.
+                        #[cfg(feature = "workspace")]
+                        let document_instance = Arc::clone(&doc.generation);
+                        drop(documents);
+                        #[cfg(feature = "workspace")]
+                        if let Some(snapshot) = current_parsed.as_deref()
+                            && let Some(result) =
+                                route_definition(snapshot, offset, &document_instance)
+                        {
+                            return Ok(Some(result));
+                        }
                         return Ok(Some(Value::Null));
                     }
-                    let current_parsed = doc.current_parsed();
                     let cursor_in_single_quoted_literal =
                         in_single_quoted_literal(current_parsed.as_deref(), offset);
                     let quoted_parent_base_argument = cursor_in_single_quoted_literal
@@ -2006,6 +2109,17 @@ impl LspServer {
                     ) {
                         Some((
                             EarlyDefinitionTarget::XsBootstrap(module_name),
+                            doc.text_arc.to_string(),
+                            offset,
+                        ))
+                    } else if let Some(module_name) =
+                        perl_lsp_rs_core::providers::document_links::module_runtime_module_at_byte_offset(
+                            text,
+                            offset,
+                        )
+                    {
+                        Some((
+                            EarlyDefinitionTarget::UseModule(module_name),
                             doc.text_arc.to_string(),
                             offset,
                         ))
@@ -2326,26 +2440,16 @@ impl LspServer {
                     return Ok(Some(json!([lsp_location])));
                 }
 
+                // The target is a string literal. Its *owning call* must be code.
+                #[cfg(feature = "workspace")]
+                if let Some(snapshot) = parsed.as_deref()
+                    && let Some(result) = route_definition(snapshot, offset, &doc.generation)
+                {
+                    return Ok(Some(result));
+                }
+
                 #[cfg(feature = "workspace")]
                 if !cursor_in_single_quoted_literal && workspace_index_is_fresh() {
-                    if let Some(ast) = parsed.as_ref().and_then(|p| p.ast())
-                        && let Some(coordinator) = self.coordinator()
-                    {
-                        let workspace_index = coordinator.index();
-                        let current_package = crate::declaration::current_package_at(ast, offset);
-                        if let Some(def_location) = resolve_mojolicious_route_definition(
-                            workspace_index,
-                            current_package,
-                            &text_around,
-                            cursor_in_text,
-                        ) && let Some(lsp_location) =
-                            crate::workspace_index::lsp_adapter::to_lsp_location(&def_location)
-                            && workspace_index_is_fresh()
-                        {
-                            return Ok(Some(json!([lsp_location])));
-                        }
-                    }
-
                     // Attempt to resolve `SUPER::method` calls using the current package's
                     // inheritance chain before falling back to generic fully-qualified lookup.
                     let current_package = parsed
@@ -3966,6 +4070,77 @@ mod tests {
         assert_eq!(location.get("uri").and_then(Value::as_str), Some(uri), "{result:?}");
         assert_eq!(location.pointer("/range/start/line").and_then(Value::as_u64), Some(line));
         assert_eq!(location.pointer("/range/end/line").and_then(Value::as_u64), Some(line));
+    }
+
+    #[cfg(feature = "workspace")]
+    thread_local! {
+        // Run one mutation in the synchronous request, isolated from other tests.
+        pub(super) static BEFORE_ROUTE_PUBLICATION: std::cell::Cell<Option<fn(&LspServer)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn mojolicious_definition_rejects_reindexed_edits_and_reopened_callers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use perl_tdd_support::{must, must_some};
+
+        const APP: &str = "file:///workspace/Demo/App.pm";
+        const CONTROLLER: &str = "file:///workspace/Demo/Controller/User.pm";
+        const SOURCE: &str =
+            "package Demo::App;\nuse Mojo::Base 'Mojolicious';\n$r->get('/')->to('user#list');\n";
+        const METHODS: &str = "package Demo::Controller::User;\nsub list { 1 }\nsub view { 2 }\n";
+
+        fn reindex(server: &LspServer, uri: &str, text: &str) {
+            let generation = must_some(server.test_document_generation(uri));
+            must(server.test_index_live_file(uri, text, generation));
+        }
+
+        fn edit(server: &LspServer) {
+            let updated = SOURCE.replace("user#list", "user#view");
+            must(server.test_apply_did_change(APP, &updated, 2));
+            reindex(server, APP, &updated);
+        }
+
+        fn move_target(server: &LspServer) {
+            let updated = METHODS.replace("sub list", "\nsub list");
+            must(server.test_apply_did_change(CONTROLLER, &updated, 2));
+            reindex(server, CONTROLLER, &updated);
+        }
+
+        fn reopen(server: &LspServer) {
+            must(server.test_apply_did_close(APP));
+            must(server.test_apply_did_open(APP, SOURCE, 1));
+            reindex(server, APP, SOURCE);
+        }
+
+        // The action following '#' takes the early comment-guard path. The
+        // controller takes the later owned-document path. A reopen reuses the
+        // same source, version and generation, but has a new document handle.
+        for (needle, intervene, expected_line) in [
+            ("list", edit as fn(&LspServer), 2),
+            ("user", reopen as fn(&LspServer), 1),
+            ("user", move_target as fn(&LspServer), 2),
+        ] {
+            let server = LspServer::new();
+            for (uri, text) in [(APP, SOURCE), (CONTROLLER, METHODS)] {
+                server.test_apply_did_open(uri, text, 1)?;
+                reindex(&server, uri, text);
+            }
+            server.test_simulate_indexing_complete();
+            let generation = server.test_document_generation(APP).ok_or("open generation")?;
+            let cursor = SOURCE.lines().nth(2).and_then(|s| s.find(needle)).ok_or("route token")?;
+            let request = || qualified_fallback_request(&server, APP, 2, cursor);
+            assert_qualified_fallback_location(&request()?, CONTROLLER, 1);
+            BEFORE_ROUTE_PUBLICATION.set(Some(intervene));
+            let raced = request()?;
+            assert!(BEFORE_ROUTE_PUBLICATION.take().is_none(), "missed route lookup");
+            assert!(!server.workspace_index_stale_for_any_open_document());
+            assert_eq!(server.test_document_generation(APP) == Some(generation), needle == "user");
+            assert_eq!(raced, Some(Value::Null), "stale route at {needle}");
+            assert_qualified_fallback_location(&request()?, CONTROLLER, expected_line);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "workspace")]
