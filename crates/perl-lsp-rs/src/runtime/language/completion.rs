@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Serialize a slice of typed values to a JSON array (#4995).
 fn to_json_array<T: serde::Serialize>(values: &[T]) -> Value {
@@ -41,6 +41,39 @@ fn to_json_array<T: serde::Serialize>(values: &[T]) -> Value {
 }
 
 use super::super::LspServer;
+
+/// How long `textDocument/completion` may wait for the current generation's
+/// pending parse to publish before answering from the bounded fallback
+/// (#18760). At keystroke latency the didChange-triggered parse is usually
+/// still in flight; a short latest-wins wait converts the common case into
+/// the settled answer. Internal tuning, not a client setting.
+const COMPLETION_PARSE_SETTLE_BUDGET: Duration = Duration::from_millis(30);
+
+/// Test-only override of [`COMPLETION_PARSE_SETTLE_BUDGET`], in
+/// milliseconds; `u64::MAX` means "no override".
+#[cfg(test)]
+static COMPLETION_PARSE_SETTLE_BUDGET_OVERRIDE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn completion_parse_settle_budget() -> Duration {
+    #[cfg(test)]
+    {
+        let ms =
+            COMPLETION_PARSE_SETTLE_BUDGET_OVERRIDE_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if ms != u64::MAX {
+            return Duration::from_millis(ms);
+        }
+    }
+    COMPLETION_PARSE_SETTLE_BUDGET
+}
+
+/// Outcome of [`LspServer::settle_pending_completion_parse`].
+enum CompletionSettle {
+    /// Answer from the (possibly refreshed) owned document.
+    Ready,
+    /// The document's generation advanced during the wait.
+    Superseded,
+}
 
 /// Sentinel request ID used for the notification-path token in
 /// [`Self::handle_completion_cancellable`]. Real client request IDs are
@@ -156,6 +189,54 @@ pub(crate) fn set_completion_analysis_started_observer(
         *observer = Some((uri.to_string(), sender));
     }
 }
+
+/// Test-only wait-entry signal for the #18760 settle loop: fired when a
+/// completion request actually enters the bounded settle wait (inside the
+/// loop body, so a request that never waits -- zero budget, parse already
+/// settled, no worker installed -- never fires it). Lets a test hold a
+/// parse's publication until the request is provably inside the wait:
+/// releasing earlier can publish the settled snapshot before the request
+/// starts, and wait-behavior assertions would then pass through the
+/// already-settled path without exercising the wait at all. Keyed by URI
+/// with the same per-URI ownership as
+/// `COMPLETION_ANALYSIS_STARTED_OBSERVER` so an unrelated concurrent
+/// test's request cannot consume this one's signal.
+#[cfg(any(test, feature = "expose_lsp_test_api"))]
+static COMPLETION_SETTLE_WAIT_STARTED_OBSERVER: std::sync::Mutex<
+    Option<(String, std::sync::mpsc::Sender<()>)>,
+> = std::sync::Mutex::new(None);
+
+/// Arms the settle-wait-entry signal for `uri`; the test releases the parse
+/// once the returned receiver observes that the request entered the wait.
+#[cfg(test)]
+pub(crate) fn set_completion_settle_wait_started_observer(
+    uri: &str,
+    sender: std::sync::mpsc::Sender<()>,
+) {
+    if let Ok(mut observer) = COMPLETION_SETTLE_WAIT_STARTED_OBSERVER.lock() {
+        *observer = Some((uri.to_string(), sender));
+    }
+}
+
+#[cfg(any(test, feature = "expose_lsp_test_api"))]
+fn notify_completion_settle_wait_started(uri: &str) {
+    let sender = COMPLETION_SETTLE_WAIT_STARTED_OBSERVER.lock().ok().and_then(|mut observer| {
+        // Only consume the slot for the URI it was armed with -- an
+        // unrelated concurrent test's request must not consume this one's
+        // signal (leaves the slot untouched for its rightful owner).
+        if observer.as_ref().is_some_and(|(armed_uri, _)| armed_uri == uri) {
+            observer.take().map(|(_, tx)| tx)
+        } else {
+            None
+        }
+    });
+    if let Some(sender) = sender {
+        let _ = sender.send(());
+    }
+}
+
+#[cfg(not(any(test, feature = "expose_lsp_test_api")))]
+fn notify_completion_settle_wait_started(_uri: &str) {}
 
 #[cfg(any(test, feature = "expose_lsp_test_api"))]
 fn notify_completion_analysis_started(uri: &str) {
@@ -1548,10 +1629,101 @@ impl LspServer {
                 uri,
                 generation,
                 value,
-                Self::empty_completion_list(),
+                Self::superseded_completion_list(),
             ),
             None => Self::empty_completion_list(),
         }
+    }
+
+    /// Bounded latest-wins wait for the current generation's parse to
+    /// publish (#18760), shared by both completion handlers.
+    ///
+    /// At keystroke latency the didChange-triggered parse is usually still
+    /// in flight; answering immediately either fell into the fabricated
+    /// lexical fallback (plausible-looking junk at an arrow position) or lost
+    /// the computed answer to the mid-request generation bump (silently
+    /// empty). Waiting -- bounded by `completion_parse_settle_budget` --
+    /// converts the common case into the settled, generation-current
+    /// provider answer; expiry keeps the bounded fallback, which is marked
+    /// incomplete so clients re-query.
+    ///
+    /// The wait only engages when the off-lock parse worker is installed (on
+    /// the synchronous path a pending snapshot never settles) and a parse has
+    /// published before (template-skipped and oversize documents never
+    /// publish one). `doc_owned` is re-cloned only when a new parse publishes;
+    /// the generation the request was captured at is never refreshed. A
+    /// didChange that lands during the wait moved the document under the
+    /// request's position, so the wait returns `Superseded` and the caller
+    /// answers with the incomplete superseded list (the client re-queries at
+    /// its own mapped position) instead of mapping the original position onto
+    /// newer text. `cancelled` lets the cancellable handler surface
+    /// REQUEST_CANCELLED instead of burning its budget.
+    fn settle_pending_completion_parse(
+        &self,
+        uri: &str,
+        doc_owned: &mut Option<DocumentState>,
+        captured_generation: Option<u32>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<CompletionSettle, JsonRpcError> {
+        let settle_budget = if self.parse_worker().is_some() {
+            completion_parse_settle_budget()
+        } else {
+            Duration::ZERO
+        };
+        if settle_budget.is_zero() {
+            return Ok(CompletionSettle::Ready);
+        }
+        let settle_start = Instant::now();
+        while settle_start.elapsed() < settle_budget
+            && doc_owned.as_ref().is_some_and(|doc| {
+                doc.latest_parsed().is_some() && Self::completion_parsed_snapshot(doc).1
+            })
+        {
+            if cancelled() {
+                return Err(JsonRpcError {
+                    code: REQUEST_CANCELLED,
+                    message: "Request cancelled during completion settle wait".to_string(),
+                    data: None,
+                });
+            }
+            notify_completion_settle_wait_started(uri);
+            std::thread::sleep(Duration::from_millis(2));
+            let documents = self.documents_guard();
+            let Some(fresh) = self.get_document(&documents, uri) else {
+                break;
+            };
+            if captured_generation
+                .is_some_and(|generation| fresh.current_generation() != generation)
+            {
+                return Ok(CompletionSettle::Superseded);
+            }
+            let held = doc_owned.as_ref().and_then(DocumentState::latest_parsed);
+            let published = fresh.latest_parsed();
+            let new_parse = match (&published, &held) {
+                (Some(published), Some(held)) => !Arc::ptr_eq(published, held),
+                (published, held) => published.is_some() != held.is_some(),
+            };
+            if new_parse {
+                *doc_owned = Some(fresh.clone());
+            }
+        }
+        Ok(CompletionSettle::Ready)
+    }
+
+    /// The handler-level response for an answer whose document generation
+    /// advanced while the request was analyzing (#18760): the computed page
+    /// is stale, so the handler never returns it as a complete answer.
+    ///
+    /// Over the wire the scheduler's delivery check
+    /// (`send_response_if_fresh`) sees the same generation move and replaces
+    /// any handler result with `-32800 RequestCancelled` ("Request
+    /// superseded"), so clients receive that, not this list; the edit that
+    /// moved the generation is itself the keystroke that triggers the next
+    /// completion request. This value covers callers that invoke the handler
+    /// directly, where an `isIncomplete=false` empty list would read as a
+    /// confident "no suggestions".
+    fn superseded_completion_list() -> Value {
+        json!({"isIncomplete": true, "items": []})
     }
 
     /// Handle completion request
@@ -1599,7 +1771,7 @@ impl LspServer {
             // just this one -- for the full analysis duration below.
             let timing_on = crate::runtime::timing::is_enabled();
             let t_lock_start = std::time::Instant::now();
-            let (doc_owned, captured_generation) = {
+            let (mut doc_owned, captured_generation) = {
                 let documents = self.documents_guard();
                 match self.get_document(&documents, uri) {
                     Some(doc) => (Some(doc.clone()), Some(doc.current_generation())),
@@ -1613,6 +1785,17 @@ impl LspServer {
                     crate::runtime::timing::elapsed_ms(t_lock_start),
                     crate::runtime::timing::uri_tail(uri),
                 ));
+            }
+
+            // Bounded latest-wins wait for the current generation's parse
+            // (#18760); a mid-wait edit answers with the superseded list.
+            if let CompletionSettle::Superseded = self.settle_pending_completion_parse(
+                uri,
+                &mut doc_owned,
+                captured_generation,
+                &|| false,
+            )? {
+                return Ok(Some(Self::superseded_completion_list()));
             }
 
             let t_analyze_start = std::time::Instant::now();
@@ -1748,8 +1931,16 @@ impl LspServer {
                 } else if doc.full_sync_required() {
                     Vec::new()
                 } else {
-                    // Fallback: provide basic keyword completions when AST is unavailable
-                    self.lexical_complete(&doc.text, offset, Some(uri))
+                    // Fallback: provide basic keyword completions when AST is unavailable.
+                    // Withhold the fabricated method list only in the pending-parse
+                    // window over a predecessor snapshot (#18760); a settled AST-less
+                    // snapshot (failed parse) or a never-parsed document keeps it.
+                    self.lexical_complete(
+                        &doc.text,
+                        offset,
+                        Some(uri),
+                        !(pending_parse_gap && doc.latest_parsed().is_some()),
+                    )
                 };
 
                 if !doc.full_sync_required() {
@@ -1861,13 +2052,12 @@ impl LspServer {
                     crate::runtime::timing::uri_tail(uri),
                 ));
             }
-            if let Some(response) = response {
-                return Ok(Some(self.publish_completion_answer(
-                    uri,
-                    captured_generation,
-                    response,
-                )));
-            }
+            // An empty answer (comment position, document gone) goes through
+            // the same generation check as a computed page: an edit that
+            // landed meanwhile yields the superseded incomplete list, not a
+            // complete-looking "no suggestions".
+            let response = response.unwrap_or_else(Self::empty_completion_list);
+            return Ok(Some(self.publish_completion_answer(uri, captured_generation, response)));
         }
 
         Ok(Some(Self::empty_completion_list()))
@@ -1961,7 +2151,7 @@ impl LspServer {
             // below.
             let timing_on = crate::runtime::timing::is_enabled();
             let t_lock_start = std::time::Instant::now();
-            let (doc_owned, captured_generation) = {
+            let (mut doc_owned, captured_generation) = {
                 let documents = self.documents_guard();
                 match self.get_document(&documents, uri) {
                     Some(doc) => (Some(doc.clone()), Some(doc.current_generation())),
@@ -1975,6 +2165,17 @@ impl LspServer {
                     crate::runtime::timing::elapsed_ms(t_lock_start),
                     crate::runtime::timing::uri_tail(uri),
                 ));
+            }
+
+            // Same bounded settle wait as `handle_completion`; the token
+            // check surfaces REQUEST_CANCELLED instead of burning the budget.
+            if let CompletionSettle::Superseded = self.settle_pending_completion_parse(
+                uri,
+                &mut doc_owned,
+                captured_generation,
+                &|| token.is_cancelled_relaxed(),
+            )? {
+                return Ok(Some(Self::superseded_completion_list()));
             }
 
             // RAII span: covers the whole analysis attempt via `Drop`, so it
@@ -2116,7 +2317,13 @@ impl LspServer {
                 } else if doc.full_sync_required() {
                     Vec::new()
                 } else {
-                    self.lexical_complete(&doc.text, offset, Some(uri))
+                    // Same fabrication gate as `handle_completion` (#18760).
+                    self.lexical_complete(
+                        &doc.text,
+                        offset,
+                        Some(uri),
+                        !(pending_parse_gap && doc.latest_parsed().is_some()),
+                    )
                 };
 
                 // Check for cancellation after provider call using relaxed read
@@ -2263,26 +2470,31 @@ impl LspServer {
                     apply_kind_support,
                 ))
             };
-            if let Some(response) = response {
-                return Ok(Some(self.publish_completion_answer(
-                    uri,
-                    captured_generation,
-                    response,
-                )));
-            }
-
-            Ok(Some(Self::empty_completion_list()))
+            // Same generation check for empty answers as `handle_completion`.
+            let response = response.unwrap_or_else(Self::empty_completion_list);
+            Ok(Some(self.publish_completion_answer(uri, captured_generation, response)))
         } else {
             self.handle_completion(params)
         }
     }
 
     /// Lexical completion fallback for when AST is unavailable
+    ///
+    /// `fabricate_method_names` admits the fabricated common-method list at
+    /// arrow positions. Callers withhold it only in the pending-parse window
+    /// over a predecessor snapshot (#18760), where a replacement parse is
+    /// milliseconds away and the response is already marked incomplete, so
+    /// inventing plausible method names ("render" for a class with no render)
+    /// is strictly worse than answering empty. Documents with no pending
+    /// parse to wait for -- never parsed (template-skipped, oversize) or
+    /// settled on an AST-less snapshot (failed parse) -- keep the
+    /// fabrication as their only answer.
     pub(crate) fn lexical_complete(
         &self,
         content: &str,
         offset: usize,
         filepath: Option<&str>,
+        fabricate_method_names: bool,
     ) -> Vec<crate::completion::CompletionItem> {
         let mut completions = Vec::new();
 
@@ -2322,6 +2534,14 @@ impl LspServer {
 
         // If we're completing after '->', provide common method completions
         if is_method_call {
+            // #18760: these names are fabricated, not derived from the
+            // document. In the pending-parse window the settled answer is
+            // milliseconds away, so an invented "render" reads as a
+            // confidently wrong suggestion; answer empty instead and let the
+            // incomplete marker drive the client's re-query.
+            if !fabricate_method_names {
+                return completions;
+            }
             let common_methods = [
                 ("new", "constructor"),
                 ("init", "initializer"),
@@ -2654,7 +2874,9 @@ mod tests {
             ("sub example { @", 15, 15),
             ("sub example { $unknown->", 24, 24),
         ] {
-            let items = server.lexical_complete(source, source.len(), None);
+            // No document is involved, so this exercises the never-parsed
+            // document posture: the fabricated method list stays admitted.
+            let items = server.lexical_complete(source, source.len(), None, true);
             assert!(!items.is_empty(), "fallback fixture must emit candidates: {source}");
             for item in items {
                 assert_eq!(item.text_edit_range, Some((start, end)), "{source}: {}", item.label);
@@ -6205,5 +6427,478 @@ our $single_root_var;
                 "subsequence package {bogus} must not appear for prefix Thing0; got {labels:?}"
             );
         }
+    }
+
+    /// Restores the process-global completion settle budget on every exit
+    /// path, including assertion failures.
+    struct RestoreSettleBudget(u64);
+    impl Drop for RestoreSettleBudget {
+        fn drop(&mut self) {
+            COMPLETION_PARSE_SETTLE_BUDGET_OVERRIDE_MS
+                .store(self.0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn force_settle_budget(budget: std::time::Duration) -> RestoreSettleBudget {
+        let ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX - 1);
+        RestoreSettleBudget(
+            COMPLETION_PARSE_SETTLE_BUDGET_OVERRIDE_MS
+                .swap(ms, std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    /// #18760: a completion request that arrives while the current
+    /// generation's parse is still in flight must wait (bounded) for the
+    /// settled snapshot instead of answering from the stale predecessor or
+    /// the fabricated fallback. The response must be generation-current and
+    /// complete.
+    #[test]
+    #[serial_test::serial]
+    fn completion_waits_for_pending_parse_and_answers_current_generation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = Arc::new(LspServer::default());
+        server.test_install_parse_worker();
+        assert!(server.test_parse_worker_installed());
+
+        // Raise the budget above thread-handoff latency so the deterministic
+        // barrier handoff below cannot exhaust it on a loaded machine.
+        let _restore = force_settle_budget(std::time::Duration::from_secs(5));
+
+        let uri = "file:///workspace/settle_completion.pl";
+        let v1 = "package SettleCompletion;\nsub pred_settle_marker {}\n1;\n";
+        let v2 = "package SettleCompletion;\nsub pred_settle_marker {}\nsub settled_uniq_marker {}\nset\n1;\n";
+
+        server.test_apply_did_open(uri, v1, 1)?;
+        assert!(
+            server.test_wait_for_parse_worker_settled(uri, std::time::Duration::from_secs(5)),
+            "generation-1 parse must publish before the pending-window scenario starts"
+        );
+
+        // Hold generation 2's parse immediately before publish so the
+        // completion request below starts inside the pending-parse window.
+        server.test_parse_worker_arm_barrier(uri, 2);
+        server.test_apply_did_change(uri, v2, 2)?;
+        server.test_parse_worker_wait_until_paused();
+
+        // Deterministic rendezvous: the request runs on a helper thread and
+        // signals when it has actually entered the bounded settle wait; only
+        // then does this thread release the held parse. Releasing from a
+        // thread that races `handle_completion`'s start could publish
+        // generation 2 before the request begins, and the assertions below
+        // would then pass through the already-settled path without
+        // exercising the wait loop at all. A signal that never arrives is
+        // itself the failure: the request answered without waiting.
+        let (wait_started_tx, wait_started_rx) = std::sync::mpsc::channel();
+        set_completion_settle_wait_started_observer(uri, wait_started_tx);
+        let requester = Arc::clone(&server);
+        let request = std::thread::spawn(move || {
+            requester.handle_completion(Some(json!({
+                "textDocument": { "uri": uri, "version": 2 },
+                "position": { "line": 3, "character": 3 }
+            })))
+        });
+        wait_started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "completion request never entered the settle wait")?;
+        server.test_parse_worker_release_barrier();
+
+        let response = request
+            .join()
+            .map_err(|_| "completion request thread panicked")??
+            .ok_or("completion must answer during the pending-parse window")?;
+        let items = response["items"].as_array().ok_or("missing items")?;
+        let labels: Vec<&str> = items.iter().filter_map(|item| item["label"].as_str()).collect();
+        assert!(
+            labels.contains(&"settled_uniq_marker"),
+            "settled completion must offer generation-2's subroutine; got {labels:?}"
+        );
+        assert_eq!(
+            response["isIncomplete"],
+            json!(false),
+            "a settled answer must not be marked incomplete: {response}"
+        );
+        Ok(())
+    }
+
+    /// #18760: a didChange that lands *while* a request is inside the settle
+    /// wait moved the document under the request's position. The request
+    /// must answer with the superseded incomplete list -- the client
+    /// re-queries at its own remapped position -- rather than publishing a
+    /// page computed from the original position against the newer text as
+    /// current. Without the keep-request-generation rule, this scenario
+    /// published generation 3's settled page (complete, not incomplete) for
+    /// the stale position.
+    #[test]
+    #[serial_test::serial]
+    fn mid_wait_did_change_yields_superseded_incomplete_list()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = Arc::new(LspServer::default());
+        server.test_install_parse_worker();
+        assert!(server.test_parse_worker_installed());
+
+        let _restore = force_settle_budget(std::time::Duration::from_secs(5));
+
+        let uri = "file:///workspace/settle_midwait.pl";
+        let v1 = "package SettleMidWait;\nsub pred_midwait_marker {}\n1;\n";
+        // Request position is (line 3, character 3): end of the typed "set".
+        let v2 = "package SettleMidWait;\nsub pred_midwait_marker {}\nsub settled_midwait_marker {}\nset\n1;\n";
+        // The mid-wait keystroke extends the same line: generation 3's
+        // settled text would answer the original position as current if the
+        // request generation were refreshed during the wait.
+        let v3 = "package SettleMidWait;\nsub pred_midwait_marker {}\nsub settled_midwait_marker {}\nsett\n1;\n";
+
+        server.test_apply_did_open(uri, v1, 1)?;
+        assert!(
+            server.test_wait_for_parse_worker_settled(uri, std::time::Duration::from_secs(5)),
+            "generation-1 parse must publish before the pending-window scenario starts"
+        );
+
+        // Hold generation 2's parse before publish so the request enters the
+        // settle wait.
+        server.test_parse_worker_arm_barrier(uri, 2);
+        server.test_apply_did_change(uri, v2, 2)?;
+        server.test_parse_worker_wait_until_paused();
+
+        let (wait_started_tx, wait_started_rx) = std::sync::mpsc::channel();
+        set_completion_settle_wait_started_observer(uri, wait_started_tx);
+        let requester = Arc::clone(&server);
+        let request = std::thread::spawn(move || {
+            requester.handle_completion(Some(json!({
+                "textDocument": { "uri": uri, "version": 2 },
+                "position": { "line": 3, "character": 3 }
+            })))
+        });
+        wait_started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "completion request never entered the settle wait")?;
+
+        // While the request waits, land the next keystroke (generation 3)
+        // and let both the held generation-2 parse and generation 3's parse
+        // publish. The wait sees the generation move and returns the
+        // superseded list without analyzing the stale position.
+        server.test_apply_did_change(uri, v3, 3)?;
+        server.test_parse_worker_release_barrier();
+        assert!(
+            server.test_wait_for_parse_worker_settled(uri, std::time::Duration::from_secs(5)),
+            "generation-3 parse must publish while the request is still waiting"
+        );
+
+        let response = request
+            .join()
+            .map_err(|_| "completion request thread panicked")??
+            .ok_or("completion must answer during the pending-parse window")?;
+        assert_eq!(
+            response,
+            json!({"isIncomplete": true, "items": []}),
+            "a mid-wait edit must yield the superseded empty list, not a page \
+             computed from the stale position: {response}"
+        );
+
+        // The re-query the incomplete marker triggers lands the settled
+        // generation-3 answer at the client's own position.
+        let settled = server
+            .handle_completion(Some(json!({
+                "textDocument": { "uri": uri, "version": 3 },
+                "position": { "line": 3, "character": 4 }
+            })))?
+            .ok_or("re-queried completion must answer after settling")?;
+        let settled_items = settled["items"].as_array().ok_or("missing settled items")?;
+        let settled_labels: Vec<&str> =
+            settled_items.iter().filter_map(|item| item["label"].as_str()).collect();
+        assert!(
+            settled_labels.contains(&"settled_midwait_marker"),
+            "re-queried completion must offer generation-3's subroutine; got {settled_labels:?}"
+        );
+        assert_eq!(
+            settled["isIncomplete"],
+            json!(false),
+            "the re-queried settled answer must be complete: {settled}"
+        );
+        Ok(())
+    }
+
+    /// #18760 review follow-up: a mid-wait edit that turns the request's
+    /// original position into a comment must still yield the superseded
+    /// incomplete list. Before the wait returned `Superseded` itself, the
+    /// comment guard exited ahead of the generation check and published a
+    /// complete-looking empty list. Covers both handlers.
+    #[test]
+    #[serial_test::serial]
+    fn mid_wait_edit_into_comment_yields_superseded_incomplete_list()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for cancellable in [false, true] {
+            let server = Arc::new(LspServer::default());
+            server.test_install_parse_worker();
+            assert!(server.test_parse_worker_installed());
+
+            let _restore = force_settle_budget(std::time::Duration::from_secs(5));
+
+            let uri = if cancellable {
+                "file:///workspace/settle_midwait_comment_cancellable.pl"
+            } else {
+                "file:///workspace/settle_midwait_comment.pl"
+            };
+            let v1 = "package SettleMidWaitComment;\nsub pred_comment_marker {}\n1;\n";
+            // Request position is (line 3, character 3): end of the typed "set".
+            let v2 = "package SettleMidWaitComment;\nsub pred_comment_marker {}\nsub settled_comment_marker {}\nset\n1;\n";
+            // The mid-wait edit comments the line out: the original position
+            // now sits inside a comment in the newer text.
+            let v3 = "package SettleMidWaitComment;\nsub pred_comment_marker {}\nsub settled_comment_marker {}\n# set\n1;\n";
+
+            server.test_apply_did_open(uri, v1, 1)?;
+            assert!(
+                server.test_wait_for_parse_worker_settled(uri, std::time::Duration::from_secs(5)),
+                "generation-1 parse must publish before the pending-window scenario starts"
+            );
+
+            server.test_parse_worker_arm_barrier(uri, 2);
+            server.test_apply_did_change(uri, v2, 2)?;
+            server.test_parse_worker_wait_until_paused();
+
+            let (wait_started_tx, wait_started_rx) = std::sync::mpsc::channel();
+            set_completion_settle_wait_started_observer(uri, wait_started_tx);
+            let requester = Arc::clone(&server);
+            let request = std::thread::spawn(move || {
+                let params = Some(json!({
+                    "textDocument": { "uri": uri, "version": 2 },
+                    "position": { "line": 3, "character": 3 }
+                }));
+                if cancellable {
+                    requester.handle_completion_cancellable(params, None)
+                } else {
+                    requester.handle_completion(params)
+                }
+            });
+            wait_started_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| "completion request never entered the settle wait")?;
+
+            server.test_apply_did_change(uri, v3, 3)?;
+            server.test_parse_worker_release_barrier();
+            assert!(
+                server.test_wait_for_parse_worker_settled(uri, std::time::Duration::from_secs(5)),
+                "generation-3 parse must publish while the request is still waiting"
+            );
+
+            let response = request
+                .join()
+                .map_err(|_| "completion request thread panicked")??
+                .ok_or("completion must answer during the pending-parse window")?;
+            assert_eq!(
+                response,
+                json!({"isIncomplete": true, "items": []}),
+                "cancellable={cancellable}: a mid-wait edit into a comment must yield the \
+                 superseded list, not a complete empty list: {response}"
+            );
+        }
+        Ok(())
+    }
+
+    /// #18760 review follow-up: a settled AST-less snapshot (a parse that
+    /// published without an AST) has no pending parse to wait for, so the
+    /// fabricated method fallback stays its answer at an arrow position.
+    /// Only the pending-parse window over a predecessor snapshot withholds
+    /// it. Covers both handlers.
+    #[test]
+    fn settled_ast_less_snapshot_keeps_fabricated_method_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for cancellable in [false, true] {
+            let server = LspServer::default();
+            let uri = "file:///workspace/settled_ast_less.pl";
+            let source = "my $obj = Thing->new;\n$obj->ren";
+            let mut doc = crate::state::DocumentState::new(source, 1);
+            let generation = doc.current_generation();
+            let snapshot = Arc::new(crate::state::ParsedSnapshot::from_parse_result(
+                generation,
+                source,
+                None,
+                Vec::new(),
+            ));
+            assert!(doc.publish_parsed_if_current(generation, snapshot));
+            let (parsed, pending) = LspServer::completion_parsed_snapshot(&doc);
+            assert!(!pending, "fixture must be settled, not pending");
+            assert!(
+                parsed.as_ref().is_some_and(|p| p.ast().is_none()),
+                "fixture must be an AST-less current snapshot"
+            );
+            server.documents_guard().insert(uri.to_string(), doc);
+
+            let params = Some(json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 1, "character": 9 }
+            }));
+            let response = if cancellable {
+                server.handle_completion_cancellable(params, None)?
+            } else {
+                server.handle_completion(params)?
+            }
+            .ok_or("completion must answer")?;
+            let labels: Vec<&str> = response["items"]
+                .as_array()
+                .ok_or("missing items")?
+                .iter()
+                .filter_map(|item| item["label"].as_str())
+                .collect();
+            assert!(
+                labels.contains(&"render"),
+                "cancellable={cancellable}: a settled AST-less snapshot keeps the fabricated \
+                 method fallback; got {labels:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// #18760: with the settle budget disabled, the pending-parse window
+    /// keeps today's honest fallback — the response is marked incomplete so
+    /// clients re-query, and the fabricated method list is withheld.
+    #[test]
+    #[serial_test::serial]
+    fn zero_settle_budget_keeps_honest_incomplete_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = Arc::new(LspServer::default());
+        server.test_install_parse_worker();
+        assert!(server.test_parse_worker_installed());
+
+        let _restore = force_settle_budget(std::time::Duration::ZERO);
+
+        let uri = "file:///workspace/settle_fallback.pl";
+        let v1 = "package SettleFallback;\nsub pred_settle_marker {}\n1;\n";
+        let v2 = "package SettleFallback;\nsub pred_settle_marker {}\nsub settled_uniq_marker {}\nset\n1;\n";
+
+        server.test_apply_did_open(uri, v1, 1)?;
+        assert!(
+            server.test_wait_for_parse_worker_settled(uri, std::time::Duration::from_secs(5)),
+            "generation-1 parse must publish before the pending-window scenario starts"
+        );
+
+        server.test_parse_worker_arm_barrier(uri, 2);
+        server.test_apply_did_change(uri, v2, 2)?;
+        server.test_parse_worker_wait_until_paused();
+
+        let response = server
+            .handle_completion(Some(json!({
+                "textDocument": { "uri": uri, "version": 2 },
+                "position": { "line": 3, "character": 3 }
+            })))?
+            .ok_or("completion must answer during the pending-parse window")?;
+        let items = response["items"].as_array().ok_or("missing items")?;
+        let labels: Vec<&str> = items.iter().filter_map(|item| item["label"].as_str()).collect();
+        assert!(
+            !labels.contains(&"settled_uniq_marker"),
+            "unsettled fallback must not answer from the pending generation; got {labels:?}"
+        );
+        assert_eq!(
+            response["isIncomplete"],
+            json!(true),
+            "the expiry path must tell the client to re-query: {response}"
+        );
+
+        // The re-query the incomplete marker triggers lands the settled answer.
+        server.test_parse_worker_release_barrier();
+        assert!(
+            server.test_wait_for_parse_worker_settled(uri, std::time::Duration::from_secs(5)),
+            "released generation-2 parse must publish"
+        );
+        let settled = server
+            .handle_completion(Some(json!({
+                "textDocument": { "uri": uri, "version": 2 },
+                "position": { "line": 3, "character": 3 }
+            })))?
+            .ok_or("completion must answer after settling")?;
+        let settled_items = settled["items"].as_array().ok_or("missing settled items")?;
+        let settled_labels: Vec<&str> =
+            settled_items.iter().filter_map(|item| item["label"].as_str()).collect();
+        assert!(
+            settled_labels.contains(&"settled_uniq_marker"),
+            "re-queried completion must offer generation-2's subroutine; got {settled_labels:?}"
+        );
+        Ok(())
+    }
+
+    /// #18760 review follow-up: through both real handlers, the pending-parse
+    /// window over a predecessor snapshot withholds the fabricated method
+    /// list at an arrow position (budget zero, so the fallback answers). Pins
+    /// the call-site gate, not just `lexical_complete`'s flag.
+    #[test]
+    #[serial_test::serial]
+    fn pending_window_handlers_withhold_fabricated_method_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for cancellable in [false, true] {
+            let server = Arc::new(LspServer::default());
+            server.test_install_parse_worker();
+            assert!(server.test_parse_worker_installed());
+
+            let _restore = force_settle_budget(std::time::Duration::ZERO);
+
+            let uri = if cancellable {
+                "file:///workspace/pending_withhold_cancellable.pl"
+            } else {
+                "file:///workspace/pending_withhold.pl"
+            };
+            let v1 = "my $obj = Thing->new;\n1;\n";
+            let v2 = "my $obj = Thing->new;\n$obj->ren\n1;\n";
+
+            server.test_apply_did_open(uri, v1, 1)?;
+            assert!(
+                server.test_wait_for_parse_worker_settled(uri, std::time::Duration::from_secs(5)),
+                "generation-1 parse must publish before the pending-window scenario starts"
+            );
+            server.test_parse_worker_arm_barrier(uri, 2);
+            server.test_apply_did_change(uri, v2, 2)?;
+            server.test_parse_worker_wait_until_paused();
+
+            let params = Some(json!({
+                "textDocument": { "uri": uri, "version": 2 },
+                "position": { "line": 1, "character": 9 }
+            }));
+            let response = if cancellable {
+                server.handle_completion_cancellable(params, None)?
+            } else {
+                server.handle_completion(params)?
+            }
+            .ok_or("completion must answer during the pending-parse window")?;
+            server.test_parse_worker_release_barrier();
+
+            let labels: Vec<&str> = response["items"]
+                .as_array()
+                .ok_or("missing items")?
+                .iter()
+                .filter_map(|item| item["label"].as_str())
+                .collect();
+            assert!(
+                !labels.contains(&"render"),
+                "cancellable={cancellable}: the pending window must not invent method names; \
+                 got {labels:?}"
+            );
+            assert_eq!(
+                response["isIncomplete"],
+                json!(true),
+                "cancellable={cancellable}: the pending fallback must stay incomplete: {response}"
+            );
+        }
+        Ok(())
+    }
+
+    /// #18760: the fabricated common-method fallback is withheld in the
+    /// pending-parse window (a predecessor snapshot exists) and kept only
+    /// for documents that will never publish a parse.
+    #[test]
+    fn fabricated_method_fallback_only_serves_never_parsed_documents() {
+        let server = LspServer::default();
+        let source = "my $obj = Thing->new;\n$obj->ren";
+
+        let fabricated = server.lexical_complete(source, source.len(), None, true);
+        assert!(
+            fabricated.iter().any(|item| item.label == "render"),
+            "never-parsed documents keep the fabricated method list; got {:?}",
+            fabricated.iter().map(|item| item.label.as_ref()).collect::<Vec<_>>()
+        );
+
+        let honest = server.lexical_complete(source, source.len(), None, false);
+        assert!(
+            honest.is_empty(),
+            "the pending-parse window must not invent method names; got {:?}",
+            honest.iter().map(|item| item.label.as_ref()).collect::<Vec<_>>()
+        );
     }
 }
