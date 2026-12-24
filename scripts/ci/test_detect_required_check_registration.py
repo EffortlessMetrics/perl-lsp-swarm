@@ -57,17 +57,16 @@ OTHER = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 MERGE = "cccccccccccccccccccccccccccccccccccccccc"
 GITHUB_ACTIONS_APP = 15368
 OTHER_APP = 999
+# Keep the historic multiple-context fixture for stale, mixed and missing controls.
+NATIVE_CONTEXT = "Perl LSP CI Result"
 REQUIRED = (
     "Perl LSP Rust Small Result",
     "ripr+ New Gap Gate",
     "Compile All Targets (bit-rot guard)",
     "Conflict marker check",
     "validate-title",
+    "Gate Enforcement Contract",
 )
-CONDITIONAL_REQUIRED_JOBS = {
-    ("Compile All Targets (bit-rot guard)", "check-all-targets"),
-    ("Conflict marker check", "conflict-markers"),
-}
 
 
 def required_bindings():
@@ -273,18 +272,23 @@ class ClassifierTests(unittest.TestCase):
 
     def test_policy_loader_matches_checked_in_required_names(self) -> None:
         names = detector.required_names_from_policy(POLICY.read_text(encoding="utf-8"))
-        self.assertEqual(tuple(sorted(REQUIRED)), names)
+        self.assertEqual((NATIVE_CONTEXT,), names)
 
     def test_policy_loader_carries_ruleset_integration_id(self) -> None:
         contexts = detector.required_contexts_from_policy(POLICY.read_text(encoding="utf-8"))
         self.assertEqual(
-            [{"name": name, "app_id": GITHUB_ACTIONS_APP} for name in sorted(REQUIRED)],
+            [{"name": NATIVE_CONTEXT, "app_id": GITHUB_ACTIONS_APP}],
             contexts,
         )
 
     def test_cli_policy_supplies_app_bound_contexts(self) -> None:
         data = payload()
         del data["required_contexts"]
+        # Legacy greens and a different app cannot satisfy the native binding.
+        data["check_runs"].append({**data["check_runs"][0], "name": NATIVE_CONTEXT, "app": {"id": OTHER_APP}})
+        missing = run_cli(data, extra_args=["--policy", str(POLICY)])
+        self.assertEqual("REQUIRED_ABSENT", json.loads(missing.stdout)["verdict"])
+        data["check_runs"][-1]["app"]["id"] = GITHUB_ACTIONS_APP
         proc = run_cli(data, extra_args=["--policy", str(POLICY)])
         self.assertEqual(0, proc.returncode, proc.stderr)
         self.assertEqual("COMPLETE_GREEN", json.loads(proc.stdout)["verdict"])
@@ -448,17 +452,13 @@ class LiveWorkflowStructureTests(unittest.TestCase):
                 mismatched.append((row["name"], job.condition_class))
         self.assertEqual([], mismatched)
 
-    def test_conditional_required_jobs_are_the_known_draft_or_superseded_pair(self) -> None:
-        observed = {
-            (row["name"], row["job"])
-            for row in self.required_rows
-            if row.get("applicability") == "conditional"
-        }
-        self.assertEqual(CONDITIONAL_REQUIRED_JOBS, observed)
-        for name, job_id in sorted(observed):
-            row = next(item for item in self.required_rows if item["name"] == name)
-            job = self.workflows[row["workflow"]].jobs[job_id]
-            self.assertEqual("conditional", job.condition_class, name)
+    def test_native_required_producer_is_never_conditional(self) -> None:
+        self.assertEqual([(NATIVE_CONTEXT, "result", "always-or-scoped-noop")],
+                         [(r["name"], r["job"], r["applicability"]) for r in self.required_rows])
+        for row in self.required_rows:
+            job = self.workflows[row["workflow"]].jobs[row["job"]]
+            self.assertEqual("always", job.condition_class)
+            self.assertIsNone(job.condition)
 
     def test_required_events_are_not_path_filtered(self) -> None:
         filtered = []
