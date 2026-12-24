@@ -26,6 +26,10 @@ REPO_ID = 1244101844
 RESULT = "Perl LSP CI Result"
 CHECK_LINK = f"https://github.com/{REPO}/actions/runs/18/job/29"
 CHECK_URL = f"https://api.github.com/repos/{REPO}/check-runs/29"
+MAIN = "b" * 40
+GUARD = "912de727229b095ab97a7f1722e269a17c55ef18"
+GUARD_FILE = ".github/workflows/cutover-guard.yml"
+GUARD_JOB = "Reviewed installer only"
 
 
 class NativeRequest(unittest.TestCase):
@@ -52,8 +56,11 @@ class NativeRequest(unittest.TestCase):
             "databaseId": REPO_ID,
             "nameWithOwner": REPO,
             "viewerPermission": "WRITE",
+            "ref": {"target": {"oid": MAIN}},
             "pullRequest": self.state,
         }
+        self.merge_bases = ["f" * 40]
+        self.installer_api = {}
         self.member = {
             "number": N,
             "head": {"sha": H, "repo": {"id": 310}},
@@ -175,12 +182,87 @@ class NativeRequest(unittest.TestCase):
         self.queue()
         return {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "MQE_123"}}}}
 
+    def installer(self):
+        branch = "ci/19326-native-selected"
+        self.state.update(headRefName=branch, headRepository={"databaseId": REPO_ID})
+        self.member["head"]["repo"]["id"] = REPO_ID
+        self.workflow.update(head_branch=branch, head_repository={"id": REPO_ID})
+        rule = {
+            "type": "workflows",
+            "parameters": {
+                "do_not_enforce_on_create": False,
+                "workflows": [{"path": GUARD_FILE, "repository_id": REPO_ID, "sha": GUARD}],
+            },
+        }
+        self.guard = {
+            "id": 30419555,
+            "target": "branch",
+            "enforcement": "active",
+            "source_type": "Organization",
+            "source": "EffortlessMetrics",
+            "bypass_actors": [],
+            "conditions": {
+                "repository_id": {"repository_ids": [REPO_ID]},
+                "ref_name": {"include": ["refs/heads/main"], "exclude": []},
+            },
+            "rules": [rule],
+        }
+        self.rules.append(
+            dict(
+                copy.deepcopy(rule),
+                ruleset_id=30419555,
+                ruleset_source_type="Organization",
+                ruleset_source="EffortlessMetrics",
+            )
+        )
+        self.guard_row = dict(
+            self.required[0],
+            name=GUARD_JOB,
+            workflow="Protected installer selection",
+            link=f"https://github.com/{REPO}/actions/runs/20/job/32",
+        )
+        self.required.append(self.guard_row)
+        self.all_checks.append(self.guard_row)
+        url = f"https://api.github.com/repos/{REPO}/check-runs/32"
+        self.installer_api = {
+            "check-runs/32": dict(
+                self.check,
+                id=32,
+                name=GUARD_JOB,
+                url=url,
+                check_suite={"id": 21},
+                details_url=self.guard_row["link"],
+            ),
+            "actions/jobs/32": dict(
+                self.job,
+                id=32,
+                run_id=20,
+                run_attempt=1,
+                name=GUARD_JOB,
+                check_run_url=url,
+                workflow_name="Protected installer selection",
+            ),
+            "actions/runs/20": dict(
+                self.workflow,
+                id=20,
+                run_attempt=1,
+                check_suite_id=21,
+                path=GUARD_FILE,
+                name="Protected installer selection",
+                display_title="installer",
+            ),
+        }
+
     def transport(self, argv, **kwargs):
         self.calls.append(argv)
         if "scripts/ci/classify-pre-merge-status.py" in argv:
             # The status and advisory rule is the production owner, not a
             # green test double. It reads the live-shaped JSON over stdin.
             return RUN(argv, **kwargs)
+        if argv[:3] == ["git", "merge-base", "--all"]:
+            self.assertIn(argv[3], (MAIN, self.repo["ref"]["target"]["oid"]))
+            self.assertEqual(argv[4:], [self.review["reviewed_head"]])
+            return subprocess.CompletedProcess(argv, 0, stdout="\n".join(self.merge_bases) + "\n", stderr="")
         if argv[:3] == ["gh", "pr", "checks"]:
             self.assertEqual(argv[3:6], [str(N), "--repo", REPO])
             value = self.required if "--required" in argv else self.all_checks
@@ -198,10 +280,14 @@ class NativeRequest(unittest.TestCase):
                 else:
                     self.assertEqual(argv[7:], ["-F", f"n={N}"])
                     value = {"data": {"repository": self.repo}}
+            elif route == "orgs/EffortlessMetrics/rulesets/30419555":
+                self.assertEqual(len(argv), 5)
+                value = self.guard
             else:
                 self.assertTrue(route.startswith(f"repos/{REPO}/"))
                 route = route.removeprefix(f"repos/{REPO}/")
                 responses = {
+                    **self.installer_api,
                     "rules/branches/main?per_page=100": [self.rules[:1], self.rules[1:]],
                     "branches/main/protection": {"required_status_checks": self.classic},
                     "check-runs/29": self.check,
@@ -262,6 +348,65 @@ class NativeRequest(unittest.TestCase):
             self.assertEqual(row["admission"], {"run": 18, "job": 29, "attempt": 2})
             self.assertEqual(row["review"]["reviewed_head"], "e" * 40)
             self.assertEqual(row["head"], H)
+
+    def test_review_anchor_must_be_the_unique_merge_base_not_the_reviewed_head(self):
+        for bases in ([], ["e" * 40], ["f" * 40, "e" * 40]):
+            with self.subTest(bases=bases):
+                self.merge_bases = bases
+                self.invoke("--enqueue", status=1)
+        self.merge_bases = [H]
+        self.review["merge_base"] = H
+        self.review["subject_sha256"] = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        self.invoke("--enqueue", status=1)
+
+    def test_unrelated_main_advance_can_keep_the_same_reviewed_range(self):
+        self.on_review = lambda: self.repo["ref"]["target"].update(oid="c" * 40)
+        self.assertEqual(self.invoke()["status"], "DRY_RUN")
+        self.assertEqual(
+            [cmd[3:] for cmd in self.calls if cmd[:3] == ["git", "merge-base", "--all"]],
+            [[MAIN, H], ["c" * 40, H]],
+        )
+
+    def test_reviewed_range_uses_real_git_objects_and_accepts_only_the_cumulative_base(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(request, "ROOT", Path(folder)):
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+            def git(*args):
+                return RUN(
+                    ["git", *args],
+                    cwd=folder,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                    env=env,
+                ).stdout.strip()
+
+            def commit(message):
+                Path(folder, "source.txt").write_text(message)
+                git("add", "--", "source.txt")
+                git(
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-qm",
+                    message,
+                )
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            base = commit("start")
+            partial = commit("first change")
+            head = commit("last change")
+            git("switch", "-q", "--detach", base)
+            pr = {"mainOid": commit("independent base movement")}
+            review = {"reviewed_head": head, "merge_base": base}
+            request.review_range(pr, review)
+            for wrong in (partial, head):
+                with self.subTest(wrong=wrong), self.assertRaises(request.subject.Refused):
+                    request.review_range(pr, dict(review, merge_base=wrong))
 
     def test_one_conditional_request_and_duplicate_readback(self):
         row = self.invoke("--enqueue", mutations=1)
@@ -429,7 +574,7 @@ class NativeRequest(unittest.TestCase):
         self.on_review = lambda: self.required[0].update(link=CHECK_LINK + "-other")
         self.invoke("--enqueue", status=1)
 
-    def test_supplementary_installer_workflow_must_also_pass(self):
+    def test_unrelated_extra_job_is_not_an_installer_guard(self):
         extra = {
             "name": "Installation hold",
             "link": "https://example.invalid/installation",
@@ -441,8 +586,95 @@ class NativeRequest(unittest.TestCase):
         self.all_checks.append(extra)
         self.invoke("--enqueue", status=1)
         self.rules.append({"type": "workflows", "parameters": {"workflows": [{"path": "installer.yml"}]}})
-        self.assertEqual(self.invoke()["status"], "DRY_RUN")
+        self.invoke("--enqueue", status=1)
         extra.update(bucket="skipping", state="SKIPPED")
+        self.invoke("--enqueue", status=1)
+
+    def test_installer_branch_needs_active_exact_pinned_rule_without_bypass(self):
+        self.installer()
+        for record, fields in (
+            (self.guard, {"enforcement": "disabled"}),
+            (self.guard, {"bypass_actors": [{"actor_type": "Team"}]}),
+            (self.guard, {"source": "other"}),
+            (self.guard, {"conditions": {}}),
+            (self.guard, {"rules": []}),
+            (self.rules[-1], {"ruleset_id": 1}),
+            (self.rules[-1], {"ruleset_source_type": "Repository"}),
+            (self.rules[-1]["parameters"], {"workflows": []}),
+        ):
+            with self.subTest(fields=fields), patch.dict(record, fields):
+                self.invoke("--enqueue", status=1)
+        for rule in (self.guard["rules"][0], self.rules[-1]):
+            for wrong in ({"sha": H}, {"path": "other.yml"}, {"repository_id": 77}):
+                with self.subTest(wrong=wrong), patch.dict(rule["parameters"]["workflows"][0], wrong):
+                    self.invoke("--enqueue", status=1)
+        del self.guard["bypass_actors"]
+        self.invoke("--enqueue", status=1)
+        self.guard["bypass_actors"] = []
+        with patch.dict(self.state, headRefName="other"):
+            self.invoke("--enqueue", status=1)
+        self.rules.pop()
+        self.required.pop()
+        self.all_checks.pop()
+        self.invoke("--enqueue", status=1)
+
+    def test_guard_requires_one_real_success_even_when_required_view_omits_workflow(self):
+        self.installer()
+        row = self.invoke()
+        self.assertEqual(row["installer"]["run"], 20)
+        self.assertEqual(row["installer"]["job"], 32)
+        self.required.pop()
+        self.assertEqual(self.invoke()["status"], "DRY_RUN")
+        for verdict in ("SKIPPED", "CANCELLED", "NEUTRAL", "FAILURE"):
+            with self.subTest(verdict=verdict), patch.dict(self.guard_row, state=verdict):
+                self.invoke("--enqueue", status=1)
+        self.all_checks.append(self.guard_row)
+        self.invoke("--enqueue", status=1)
+        self.all_checks = self.all_checks[:1]
+        self.invoke("--enqueue", status=1)
+
+    def test_guard_rechecks_organization_authority_and_installer_base_before_mutation(self):
+        self.installer()
+        self.on_review = lambda: self.guard.update(enforcement="disabled")
+        self.invoke("--enqueue", status=1)
+        self.guard.update(enforcement="active")
+        self.on_review = lambda: self.repo["ref"]["target"].update(oid="d" * 40)
+        self.invoke("--enqueue", status=1)
+
+    def test_installation_checks_do_not_prevent_one_protected_enqueue(self):
+        self.installer()
+        answer = self.invoke("--enqueue", mutations=1)
+        self.assertEqual(answer["status"], "QUEUED")
+        self.assertEqual(
+            answer["installer"],
+            {
+                "ruleset": 30419555,
+                "source": GUARD,
+                "run": 20,
+                "attempt": 1,
+                "job": 32,
+            },
+        )
+
+    def test_guard_rejects_wrong_pr_run_source_check_attempt_and_late_drift(self):
+        self.installer()
+        for target, fields in (
+            ("check-runs/32", {"app": {"id": 91}}),
+            ("check-runs/32", {"conclusion": "skipped"}),
+            ("actions/jobs/32", {"head_sha": "c" * 40}),
+            ("actions/jobs/32", {"run_id": 18}),
+            ("actions/jobs/32", {"runner_id": 0}),
+            ("actions/runs/20", {"path": ".github/workflows/native-queue.yml"}),
+            ("actions/runs/20", {"head_branch": "other"}),
+            ("actions/runs/20", {"event": "workflow_dispatch"}),
+            ("actions/runs/20", {"head_repository": {"id": 77}}),
+        ):
+            with self.subTest(target=target, fields=fields), patch.dict(self.installer_api[target], fields):
+                self.invoke("--enqueue", status=1)
+        run, job = self.installer_api["actions/runs/20"], self.installer_api["actions/jobs/32"]
+        with patch.dict(run, run_attempt=2), patch.dict(job, run_attempt=2):
+            self.invoke("--enqueue", status=1)
+        self.on_review = lambda: job.update(conclusion="cancelled")
         self.invoke("--enqueue", status=1)
 
     def test_real_advisory_classifier_requires_evidence_on_exact_head(self):

@@ -13,6 +13,9 @@ entry even on a lost response. If the readback fails, inspect the PR timeline
 and rerun WITHOUT --enqueue before deciding whether another request is safe.
 An existing entry is observed only. A queue entry never proves qualification.
 PRE_MERGE_ADVISORY_EVIDENCE retains the pre-merge guard's head-bound format.
+Keep live main and the reviewed head available in the checkout for the
+merge-base check. Installation additionally requires read access to the
+organization rule including its bypass list and the pinned guard's real job.
 """
 
 from __future__ import annotations
@@ -36,10 +39,17 @@ require = subject.require
 RESULT = "Perl LSP CI Result"
 WORKFLOW = ".github/workflows/native-queue.yml"
 APP = 15368
+INSTALLER_BRANCH = "ci/19326-native-selected"
+GUARD_RULE = 30419555
+GUARD_SHA = "912de727229b095ab97a7f1722e269a17c55ef18"
+GUARD_FILE = ".github/workflows/cutover-guard.yml"
+GUARD_JOB = "Reviewed installer only"
+GUARD_NAME = "Protected installer selection"
 STATE = """
 query($n: Int!) {
   repository(owner: "EffortlessMetrics", name: "perl-lsp-swarm") {
     databaseId nameWithOwner viewerPermission
+    ref(qualifiedName: "refs/heads/main") { target { oid } }
     pullRequest(number: $n) {
       id number state isDraft headRefName headRefOid baseRefName headRepository { databaseId }
       reviewRequests(first: 1) { totalCount }
@@ -126,7 +136,7 @@ def read_pr(n, head):
     require(
         pr["isInMergeQueue"] is (pr["mergeQueueEntry"] is not None), "native queue membership is inconsistent"
     )
-    return pr
+    return dict(pr, mainOid=subject.oid(repo["ref"]["target"]["oid"]))
 
 
 def entry(pr):
@@ -169,7 +179,51 @@ def eligible(pr):
     return member
 
 
-def protection():
+def installer_required(pr, rules):
+    """Verify the effective rule and the full owner read, including bypass authority."""
+    workflows = [r for r in rules if r["type"] == "workflows"]
+    if not workflows and pr["headRefName"] != INSTALLER_BRANCH:
+        return False
+    org = REPO.split("/")[0]
+    parameters = {
+        "do_not_enforce_on_create": False,
+        "workflows": [{"repository_id": REPO_ID, "path": GUARD_FILE, "sha": GUARD_SHA}],
+    }
+    require(
+        pr["headRefName"] == INSTALLER_BRANCH
+        and pr["headRepository"]["databaseId"] == REPO_ID
+        and len(workflows) == 1
+        and workflows[0].get("ruleset_id") == GUARD_RULE
+        and workflows[0].get("ruleset_source_type") == "Organization"
+        and workflows[0].get("ruleset_source") == org
+        and workflows[0]["parameters"] == parameters,
+        "installer requires the exact protected branch and pinned workflow rule",
+    )
+    rule = json.loads(
+        run(
+            ["gh", "api", "--hostname", "github.com", f"orgs/{org}/rulesets/{GUARD_RULE}"],
+            "installer organization rule",
+        )
+    )
+    require(
+        rule["id"] == GUARD_RULE
+        and rule["source_type"] == "Organization"
+        and rule["source"] == org
+        and rule["enforcement"] == "active"
+        and rule["target"] == "branch"
+        and rule.get("bypass_actors") == []
+        and rule["conditions"]
+        == {
+            "repository_id": {"repository_ids": [REPO_ID]},
+            "ref_name": {"include": ["refs/heads/main"], "exclude": []},
+        }
+        and rule["rules"] == [{"type": "workflows", "parameters": parameters}],
+        "installer guard is inactive, bypassable, unavailable or changed",
+    )
+    return True
+
+
+def protection(pr):
     pages = api("rules/branches/main?per_page=100", "--paginate", "--slurp")
     require(
         isinstance(pages, list) and pages and all(isinstance(page, list) for page in pages),
@@ -206,7 +260,7 @@ def protection():
         len(checks) == 1 and checks[0]["context"] == RESULT and checks[0]["integration_id"] == APP,
         f"expected only {RESULT} from Actions app {APP} in the effective rules",
     )
-    return {"rules": rules, "classic": classic}
+    return {"rules": rules, "classic": classic, "installer": installer_required(pr, rules)}
 
 
 def checks(n, required=False):
@@ -238,13 +292,10 @@ def required_result(n, policy):
         all(c["state"] == "SUCCESS" and c["bucket"] == "pass" for c in required),
         "every required check must finish successfully",
     )
-    # An independent repository/organization workflow rule can add a temporary
-    # required installer job. Keep those checks blocking, outside the single
-    # named status contract classified by classify-pre-merge-status.py.
-    if len(required) > 1:
-        require(any(r["type"] == "workflows" for r in policy["rules"]), "unexpected additional requirements")
     selected = [c for c in required if c["name"] == RESULT]
     require(len(selected) == 1, "missing or ambiguous current native admission")
+    extra = [c["name"] for c in required if c["name"] != RESULT]
+    require(not extra or (policy["installer"] and extra == [GUARD_JOB]), "unexpected additional requirements")
     return selected[0], required
 
 
@@ -252,6 +303,18 @@ def classified_checks(pr, policy):
     result, required = required_result(pr["number"], policy)
     all_checks = checks(pr["number"])
     require(all(all_checks.count(c) == 1 for c in required), "required and current PR checks disagree")
+    # A required workflow is independent of the named status contract. Read
+    # its actual job even if gh --required only projects named status checks.
+    guards = [c for c in all_checks if c["name"] == GUARD_JOB]
+    if policy["installer"]:
+        require(
+            len(guards) == 1
+            and guards[0]["workflow"] == GUARD_NAME
+            and guards[0]["state"] == "SUCCESS"
+            and guards[0]["bucket"] == "pass",
+            "missing, ambiguous or unsuccessful installer guard",
+        )
+        required = [result, *guards]
     data = dict(policy, pr=pr, checks=all_checks, required_checks=[result])
     if os.environ.get("PRE_MERGE_ADVISORY_EVIDENCE"):
         data["evidence"] = json.loads(Path(os.environ["PRE_MERGE_ADVISORY_EVIDENCE"]).read_bytes())
@@ -311,6 +374,46 @@ def admission(pr, policy):
         "wrong admission producer, event or PR",
     )
     return {"run": run_id, "attempt": job["run_attempt"], "job": job_id}, required
+
+
+def guard_job(pr, required):
+    """The separate installer must have actually run on this PR head, once."""
+    (_, row) = required
+    match = re.fullmatch(
+        rf"https://github\.com/{REPO}/actions/runs/([1-9][0-9]*)/job/([1-9][0-9]*)", row["link"]
+    )
+    require(match, "installer guard link is not a native job in this repository")
+    run_id, job_id = map(int, match.groups())
+    check = api(f"check-runs/{job_id}")
+    job = api(f"actions/jobs/{job_id}")
+    workflow = api(f"actions/runs/{run_id}")
+    require(
+        all(
+            item["head_sha"] == pr["headRefOid"]
+            and item["status"] == "completed"
+            and item["conclusion"] == "success"
+            for item in (check, job, workflow)
+        )
+        and check["app"]["id"] == APP
+        and check["id"] == job["id"] == job_id
+        and check["name"] == job["name"] == GUARD_JOB
+        and check["details_url"] == row["link"]
+        and check["url"] == job["check_run_url"] == f"https://api.github.com/repos/{REPO}/check-runs/{job_id}"
+        and type(check["check_suite"]["id"]) is int
+        and check["check_suite"]["id"] == workflow["check_suite_id"] > 0
+        and job["run_id"] == workflow["id"] == run_id
+        and type(job["runner_id"]) is int
+        and job["runner_id"] > 0
+        and type(job["run_attempt"]) is type(workflow["run_attempt"]) is int
+        and job["run_attempt"] == workflow["run_attempt"] == 1
+        and job["workflow_name"] == workflow["name"] == GUARD_NAME
+        and workflow["event"] == "pull_request"
+        and workflow["repository"]["id"] == workflow["head_repository"]["id"] == REPO_ID
+        and workflow["head_branch"] == INSTALLER_BRANCH
+        and workflow["path"] in {GUARD_FILE, f"{GUARD_FILE}@{GUARD_SHA}", f"{REPO}/{GUARD_FILE}@{GUARD_SHA}"},
+        "installer guard job, attempt, workflow or PR head mismatch",
+    )
+    return {"ruleset": GUARD_RULE, "source": GUARD_SHA, "run": run_id, "attempt": 1, "job": job_id}
 
 
 def bash():
@@ -394,6 +497,21 @@ def review(n, head):
     }
 
 
+def review_range(pr, review):
+    # The semantic reducer verifies the digest over the marker's *claimed*
+    # range. Check that its starting commit actually covers the cumulative PR.
+    reviewed = review["reviewed_head"]
+    bases = run(
+        ["git", "merge-base", "--all", pr["mainOid"], reviewed],
+        "review merge base (fetch current main and the reviewed commit)",
+        accepted=(0, 1),
+    ).splitlines()
+    require(
+        bases == [review["merge_base"]] and reviewed != review["merge_base"],
+        "review does not cover the unique cumulative PR range",
+    )
+
+
 def request(n, head, enqueue):
     require(
         not any(
@@ -411,14 +529,25 @@ def request(n, head, enqueue):
     active = entry(pr)
     if active:
         return dict(receipt, status="ALREADY_QUEUED", entry=active)
-    policy = protection()
+    policy = protection(pr)
     member = eligible(pr)
     receipt["admission"], required = admission(pr, policy)
+    if policy["installer"]:
+        receipt["installer"] = guard_job(pr, required)
     receipt["review"] = review(n, head)
-    require(protection() == policy, "protection changed during checks")
+    review_range(pr, receipt["review"])
+    require(protection(pr) == policy, "protection changed during checks")
     require(classified_checks(pr, policy)[1] == required, "required checks changed during validation")
+    if policy["installer"]:
+        require(guard_job(pr, required) == receipt["installer"], "installer job changed during review")
     current = read_pr(n, head)
-    require(current["id"] == pr["id"], "PR identity changed")
+    require(
+        current["id"] == pr["id"] and current["headRefName"] == pr["headRefName"],
+        "PR identity changed",
+    )
+    if current["mainOid"] != pr["mainOid"]:
+        require(not policy["installer"], "installer base changed during review")
+        review_range(current, receipt["review"])
     active = entry(current)
     if active:
         return dict(receipt, status="ALREADY_QUEUED", entry=active)
