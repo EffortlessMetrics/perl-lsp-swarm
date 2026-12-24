@@ -146,24 +146,28 @@ disposition = "provisional-observation"
     };
     assert!(matches!(escape, FixtureError::PathEscape(path) if path.contains("..")));
 
-    package.write_manifest(&wrap_manifest(
+    // Path classification precedes I/O. Use a fixed, host-absolute TOML-safe
+    // spelling so neither a relative TMPDIR nor special characters can affect it.
+    let absolute_source = if cfg!(windows) { "C:/outside.pl" } else { "/outside.pl" };
+    assert!(std::path::Path::new(absolute_source).is_absolute());
+    package.write_manifest(&wrap_manifest(&format!(
         r#"
 [[fixtures]]
 id = "absolute"
 family = "path"
-source = "/tmp/outside.pl"
+source = "{absolute_source}"
 classification = "valid"
 execution_modes = ["embedded"]
 observation_owner = "8419"
 disposition = "provisional-observation"
 "#,
-    ))?;
+    )))?;
     let absolute = match load_manifest(package.root()) {
         Err(error) => error,
         Ok(_) => return Err("absolute path must fail".into()),
     };
     assert!(
-        matches!(absolute, FixtureError::AbsolutePath(ref path) if path.contains("/tmp/outside.pl")),
+        matches!(absolute, FixtureError::AbsolutePath(ref path) if path == absolute_source),
         "absolute path must fail as AbsolutePath, got {absolute}"
     );
     Ok(())
