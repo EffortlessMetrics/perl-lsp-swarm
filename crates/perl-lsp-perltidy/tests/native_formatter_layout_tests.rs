@@ -1,4 +1,5 @@
 #![deny(clippy::map_err_ignore)] // Cohort C0 activation (#12598): census-clean on all targets; new findings move the crate to C1.
+use perl_lsp_perltidy::native::{FormatContext, FormatDisposition};
 use perl_lsp_perltidy::{
     BracePlacement, ElsePlacement, FinalNewline, FormatConfig, KeywordSpacing, NativeFormatter,
     PerlFormatter, TextPosition, TextRange, TrailingComma,
@@ -321,7 +322,7 @@ fn native_formatter_formats_simple_trailing_comment_matrix() {
         concat!(
             "# leading file comment\n",
             "my $x = 1; # trailing assignment comment\n",
-            "if($x){ # trailing block opener comment\n",
+            "if ($x) { # trailing block opener comment\n",
             "    return $x; # trailing return comment\n",
             "}\n",
         )
@@ -1224,5 +1225,153 @@ fn native_range_formatter_formats_selected_simple_if_elsif_else_line() {
     assert_eq!(
         result.edits[0].new_text,
         "if ($ok) {\n    return 1;\n} elsif ($maybe) {\n    return 2;\n} else {\n    return 0;\n}"
+    );
+}
+
+/// Format `source`, then check that the second pass changes nothing and is
+/// recognized as already formatted rather than refused.
+fn format_to_fixed_point(source: &str, config: &FormatConfig) -> String {
+    let formatter = NativeFormatter::new();
+    let context = FormatContext::default();
+    let first = formatter.format_document_typed(source, config, &context);
+    assert_eq!(first.outcome.disposition, FormatDisposition::Applied, "source: {source}");
+    let formatted = first.result.formatted;
+
+    let second = formatter.format_document_typed(&formatted, config, &context);
+    assert_eq!(
+        second.outcome.disposition,
+        FormatDisposition::NoChange,
+        "second pass over: {formatted}"
+    );
+    assert_eq!(second.result.formatted, formatted);
+
+    let code = |text: &str| text.split_whitespace().collect::<String>();
+    assert_eq!(code(&formatted), code(source), "only whitespace may move");
+    formatted
+}
+
+#[test]
+fn native_formatter_formats_everyday_list_operators_and_pairs() {
+    let cases = [
+        (
+            "my @a = map {$_*2} grep {$_>1} (1,2,3);\n",
+            "my @a = map { $_ * 2 } grep { $_ > 1 } (1, 2, 3);\n",
+        ),
+        ("my %h=(a=>1,b=>2);\n", "my %h = (a => 1, b => 2);\n"),
+        ("my %seen=map{$_=>1} @x;\n", "my %seen = map { $_ => 1 } @x;\n"),
+        ("my @n=sort {$a<=>$b} @x;\n", "my @n = sort { $a <=> $b } @x;\n"),
+        ("my @r=reverse sort keys %h;\n", "my @r = reverse sort keys %h;\n"),
+        ("my @g=grep {$_ eq 'a'} @x;\n", "my @g = grep { $_ eq 'a' } @x;\n"),
+        ("configure($x+1,name=>'a');\n", "configure($x + 1, name => 'a');\n"),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(format_to_fixed_point(source, &FormatConfig::default()), expected);
+    }
+}
+
+#[test]
+fn native_formatter_keeps_a_missing_final_semicolon_missing() {
+    assert_eq!(
+        format_to_fixed_point("sub  f{my($x)=@_;return $x+1}\n", &FormatConfig::default()),
+        "sub f {\n    my ($x) = @_;\n    return $x + 1\n}\n"
+    );
+    // Nested braces must not be mistaken for the end of the one-line body.
+    assert_eq!(
+        format_to_fixed_point(
+            "if($x){my @y=map{lc($_)} @z;return @y}else{return 0}\n",
+            &FormatConfig::default()
+        ),
+        "if ($x) {\n    my @y = map { lc($_) } @z;\n    return @y\n} else {\n    return 0\n}\n"
+    );
+}
+
+#[test]
+fn native_formatter_does_not_treat_a_continued_line_as_an_unterminated_statement() {
+    // `foo(1)` lacks a semicolon because the statement goes on, so neither its
+    // spacing nor its hand-aligned indentation may be touched.
+    let source = "sub f {\n    my $x =\n          foo( 1 )\n}\n";
+    let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
+    assert_eq!(result.formatted, source);
+
+    let source = "sub f {\n    return foo( 1 )\n        . bar();\n}\n";
+    let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
+    assert_eq!(result.formatted, source);
+}
+
+#[test]
+fn native_formatter_normalizes_multiline_block_headers() {
+    let source = concat!(
+        "for my $k(sort keys %h){\n",
+        "if( $k ){\n",
+        "print $k;\n",
+        "}elsif($x){\n",
+        "next;\n",
+        "}else{\n",
+        "last;\n",
+        "}\n",
+        "}\n",
+        "for(@x){\n",
+        "print $_;\n",
+        "}\n",
+        "sub  f{\n",
+        "return 1;\n",
+        "}\n",
+    );
+    assert_eq!(
+        format_to_fixed_point(source, &FormatConfig::default()),
+        concat!(
+            "for my $k (sort keys %h) {\n",
+            "    if ($k) {\n",
+            "        print $k;\n",
+            "    } elsif ($x) {\n",
+            "        next;\n",
+            "    } else {\n",
+            "        last;\n",
+            "    }\n",
+            "}\n",
+            "for (@x) {\n",
+            "    print $_;\n",
+            "}\n",
+            "sub f {\n",
+            "    return 1;\n",
+            "}\n",
+        )
+    );
+}
+
+#[test]
+fn native_formatter_leaves_a_comment_aligned_after_a_canonical_header() {
+    let source = "if ($x) {      # aligned by hand\n    $y = 1;\n}\n";
+    let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
+    assert_eq!(result.formatted, source);
+}
+
+#[test]
+fn native_formatter_still_refuses_list_operator_forms_it_cannot_lay_out() {
+    let sources = [
+        "my @a = map {my $y=$_;$y} @x;\n",
+        "my @a = map {$_->{name}} @x;\n",
+        "my @a = (1,2,);\n",
+        "my @s = sort   by_num @x;\n",
+    ];
+    for source in sources {
+        let typed = NativeFormatter::new().format_document_typed(
+            source,
+            &FormatConfig::default(),
+            &FormatContext::default(),
+        );
+        assert_eq!(typed.outcome.disposition, FormatDisposition::Refused, "source: {source}");
+        assert_eq!(typed.result.formatted, source);
+    }
+}
+
+#[test]
+fn native_range_formatter_formats_selected_everyday_lines() {
+    let source = "my $keep=1;\nmy @a=map{$_*2} @x;\nsub f{my($x)=@_;return $x}\n";
+    let range = TextRange::new(TextPosition::new(1, 0), TextPosition::new(3, 0));
+    let result = NativeFormatter::new().format_range(source, range, &FormatConfig::default());
+    assert_eq!(
+        result.formatted,
+        "my $keep=1;\nmy @a = map { $_ * 2 } @x;\nsub f {\n    my ($x) = @_;\n    return $x\n}\n"
     );
 }

@@ -368,7 +368,7 @@ fn typed_document_result_still_refuses_a_block_whose_body_is_unsupported() {
     // form and its body line parses cleanly with no diagnostic, so only the
     // already-formatted admission can refuse it.
     let formatter = NativeFormatter::new();
-    let source = "while ($ok) {\n    my %h = (a => 1, b => 2);\n}\n";
+    let source = "while ($ok) {\n    my %h = map { my $k = $_; $k => 1 } @x;\n}\n";
 
     let typed = formatter.format_document_typed(
         source,
@@ -707,7 +707,7 @@ fn typed_range_result_refuses_unsupported_body_with_same_reason_as_document() {
     // A range over a construct the document path refuses must refuse with
     // the same typed reason — no silent divergence between targets.
     let formatter = NativeFormatter::new();
-    let source = "sub f {\n    my %h = (a => 1, b => 2);\n}\n";
+    let source = "sub f {\n    my %h = map { my $k = $_; $k => 1 } @x;\n}\n";
 
     let document = formatter.format_document_typed(
         source,

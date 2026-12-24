@@ -128,10 +128,12 @@ impl NativeFormatter {
         // are literal bytes, not code: never reindent them and never let
         // their contents move the block stack.
         let literal_lines = preserve_region_lines(source);
+        let unterminated_lines = unterminated_statement_lines(source);
 
         for (line_index, line) in source.split_inclusive('\n').enumerate() {
             processed_lines = processed_lines.saturating_add(1);
             let (body, line_ending) = split_line_ending(line);
+            let unterminated = unterminated_lines.contains(&line_index);
             // Line directives are preserved exactly: Perl honors them only
             // at column zero, so reindenting one inside a block would
             // change source-location semantics (PR #17704 review).
@@ -157,7 +159,7 @@ impl NativeFormatter {
                 if role.opens_block {
                     indent_stack.push(indent.clone());
                 }
-                match format_simple_line(&format!("{indent}{}", body.trim_start()), config) {
+                match format_simple_line(&format!("{indent}{}", body.trim_start()), config, false) {
                     Some(formatted) => formatted,
                     None => format!("{indent}{}", body.trim_start()),
                 }
@@ -180,7 +182,7 @@ impl NativeFormatter {
                 match indent {
                     Some(indent) => {
                         let candidate = format!("{indent}{}", body.trim_start());
-                        let formatted = match format_simple_line(&candidate, config) {
+                        let formatted = match format_simple_line(&candidate, config, unterminated) {
                             Some(formatted) => formatted,
                             // Structural lines and lines opening a multiline
                             // literal only move leading whitespace, which
@@ -200,8 +202,8 @@ impl NativeFormatter {
                         formatted
                     }
                     None => {
-                        let formatted =
-                            format_simple_line(body, config).unwrap_or_else(|| body.to_string());
+                        let formatted = format_simple_line(body, config, unterminated)
+                            .unwrap_or_else(|| body.to_string());
                         if opens {
                             let leading = body[..body.len() - body.trim_start().len()].to_string();
                             indent_stack.push(leading);
@@ -234,12 +236,14 @@ impl NativeFormatter {
         let mut indent_stack: Vec<String> = Vec::new();
         let unit = indent_unit(config);
         let literal_lines = preserve_region_lines(source);
+        let unterminated_lines = unterminated_statement_lines(source);
 
         for (line_index, line) in source.split_inclusive('\n').enumerate() {
             processed_lines = processed_lines.saturating_add(1);
             let in_range = range_includes_line(range, line_index as u32);
             let line_index_u32 = line_index as u32;
             let (body, line_ending) = split_line_ending(line);
+            let unterminated = unterminated_lines.contains(&line_index);
             let generated_line_ending =
                 if line_ending.is_empty() { fallback_line_ending } else { line_ending };
             let formatted_body = if literal_lines.contains(&line_index)
@@ -261,7 +265,11 @@ impl NativeFormatter {
                     indent_stack.push(indent.clone());
                 }
                 if in_range {
-                    match format_simple_line(&format!("{indent}{}", body.trim_start()), config) {
+                    match format_simple_line(
+                        &format!("{indent}{}", body.trim_start()),
+                        config,
+                        false,
+                    ) {
                         Some(formatted) => Some(formatted),
                         None => Some(format!("{indent}{}", body.trim_start())),
                     }
@@ -282,7 +290,7 @@ impl NativeFormatter {
                     Some(indent) => {
                         let candidate = format!("{indent}{}", body.trim_start());
                         let formatted = if in_range {
-                            match format_simple_line(&candidate, config) {
+                            match format_simple_line(&candidate, config, unterminated) {
                                 Some(formatted) => Some(formatted),
                                 None if closes
                                     || opens
@@ -306,7 +314,7 @@ impl NativeFormatter {
                             indent_stack
                                 .push(body[..body.len() - body.trim_start().len()].to_string());
                         }
-                        if in_range { format_simple_line(body, config) } else { None }
+                        if in_range { format_simple_line(body, config, unterminated) } else { None }
                     }
                 }
             };
@@ -537,6 +545,49 @@ pub(super) fn multiline_literal_lines(source: &str) -> std::collections::HashSet
     lines
 }
 
+/// Line indices (0-based) holding exactly one statement that ends at its
+/// enclosing block's closing brace instead of at a `;`.
+///
+/// Perl lets the last statement of a block omit its semicolon. One line cannot
+/// show whether a missing `;` means that or a statement continuing on the next
+/// line, so this is decided on the whole document's tokens: the statement must
+/// start its line right after `;`, `{`, or `}`, and the next token after the
+/// line must be the closing brace.
+pub(super) fn unterminated_statement_lines(source: &str) -> std::collections::HashSet<usize> {
+    use perl_parser_core::TokenKind;
+
+    let line_starts: Vec<usize> =
+        std::iter::once(0).chain(source.match_indices('\n').map(|(index, _)| index + 1)).collect();
+    let line_of = |offset: usize| line_starts.partition_point(|start| *start <= offset) - 1;
+    let ends_statement = |kind: TokenKind| {
+        matches!(kind, TokenKind::Semicolon | TokenKind::LeftBrace | TokenKind::RightBrace)
+    };
+
+    let mut lines = std::collections::HashSet::new();
+    let mut stream = perl_parser_core::TokenStream::new(source);
+    let mut previous: Option<(TokenKind, usize)> = None;
+    let mut line_starts_statement = false;
+    while let Ok(token) = stream.next() {
+        if token.kind() == TokenKind::Eof {
+            break;
+        }
+        let line = line_of(token.start());
+        let starts_line = previous.is_none_or(|(_, previous_line)| previous_line != line);
+        if starts_line {
+            if let Some((kind, previous_line)) = previous
+                && token.kind() == TokenKind::RightBrace
+                && line_starts_statement
+                && !ends_statement(kind)
+            {
+                lines.insert(previous_line);
+            }
+            line_starts_statement = previous.is_none_or(|(kind, _)| ends_statement(kind));
+        }
+        previous = Some((token.kind(), line_of(token.end().saturating_sub(1).max(token.start()))));
+    }
+    lines
+}
+
 impl PerlFormatter for NativeFormatter {
     fn format_document(&self, source: &str, config: &FormatConfig) -> FormatResult {
         // Counted inside the pipeline so an adapter double-invoke â€” even one
@@ -672,12 +723,60 @@ pub(super) fn range_includes_line(range: TextRange, line: u32) -> bool {
         && (line < range.end.line || line == range.end.line && range.end.character > 0)
 }
 
-pub(super) fn format_simple_line(line: &str, config: &FormatConfig) -> Option<String> {
-    format_simple_control_block_line(line, config)
-        .or_else(|| format_simple_subroutine_line(line, config))
-        .or_else(|| format_simple_module_line(line, config))
-        .or_else(|| format_simple_statement_line(line, config))
-        .or_else(|| format_simple_lexical_line(line, config))
+/// Format one physical line, or return None when it is outside the safe subset.
+///
+/// `unterminated` marks a line from [`unterminated_statement_lines`].
+pub(super) fn format_simple_line(
+    line: &str,
+    config: &FormatConfig,
+    unterminated: bool,
+) -> Option<String> {
+    let formatted = if unterminated {
+        format_simple_statement_line(line, config, true)
+    } else {
+        format_simple_block_header_line(line, config)
+            .or_else(|| format_simple_control_block_line(line, config))
+            .or_else(|| format_simple_subroutine_line(line, config))
+            .or_else(|| format_simple_module_line(line, config))
+            .or_else(|| format_simple_statement_line(line, config, false))
+            .or_else(|| format_simple_lexical_line(line, config))
+    }?;
+    preserves_code_tokens(line, &formatted).then_some(formatted)
+}
+
+/// Whether `formatted` carries exactly the tokens of `line`, so that the
+/// rewrite moved whitespace and nothing else.
+///
+/// The one permitted difference is the comma before a closing delimiter that
+/// [`TrailingComma::AddWhenWrapped`] asks for.
+fn preserves_code_tokens(line: &str, formatted: &str) -> bool {
+    use perl_parser_core::TokenKind;
+
+    fn code_tokens(text: &str) -> Option<Vec<perl_parser_core::Token>> {
+        let tokens = lex_rendered_line(text)?;
+        let mut kept: Vec<perl_parser_core::Token> = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            if matches!(token.kind(), TokenKind::RightParen | TokenKind::RightBrace)
+                && kept.last().is_some_and(|last| last.kind() == TokenKind::Comma)
+            {
+                kept.pop();
+            }
+            kept.push(token);
+        }
+        Some(kept)
+    }
+
+    if line == formatted {
+        return true;
+    }
+    let (Some(before), Some(after)) = (code_tokens(line), code_tokens(formatted)) else {
+        return false;
+    };
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(&after)
+            .all(|(left, right)| left.kind() == right.kind() && left.text == right.text)
 }
 
 /// Whether `line` is a block boundary that the native block renderers own,
@@ -889,52 +988,22 @@ fn rendered_c_style_for_header_is_supported(
 
 /// Whether `tokens` is a rendered foreach-style header (`for my $x (@list) {`,
 /// `for (@list) {`, `foreach ...`, or the `BracePlacement::NextLine` form
-/// without the brace), validated with the same iterator and list formatters
-/// the renderer used.
+/// without the brace), validated with the same header formatter the renderer
+/// used.
 fn rendered_foreach_header_is_supported(
     tokens: &[perl_parser_core::Token],
     config: &FormatConfig,
 ) -> bool {
-    use perl_parser_core::TokenKind;
-
-    let Some(first_kind) = tokens.first().map(|token| token.kind()) else {
+    let Some((_, header_end)) = format_simple_foreach_header_tokens(tokens, config) else {
         return false;
     };
-    if !matches!(first_kind, TokenKind::For | TokenKind::Foreach) {
-        return false;
-    }
-    let Some(second_kind) = tokens.get(1).map(|token| token.kind()) else {
-        return false;
-    };
-    let variable_index = if matches!(second_kind, TokenKind::My | TokenKind::Our | TokenKind::State)
-    {
-        2
-    } else {
-        1
-    };
-    // The renderer always names an iterator variable, lexically declared or not.
-    let Some((_, after_variable)) = format_variable_tokens(tokens, variable_index) else {
-        return false;
-    };
-    let Some(TokenKind::LeftParen) = tokens.get(after_variable).map(|token| token.kind()) else {
-        return false;
-    };
-    let list_start = after_variable + 1;
-    let Some(list_close) = tokens[list_start..]
-        .iter()
-        .position(|token| token.kind() == TokenKind::RightParen)
-        .map(|offset| list_start + offset)
-    else {
-        return false;
-    };
-    if format_simple_expression_tokens(tokens, list_start, list_close, config, 0).is_none() {
-        return false;
-    }
-    match tokens.get(list_close + 1) {
+    match tokens.get(header_end) {
         // `NextLine`: the header ends at the list's closing paren.
         None => true,
         // `SameLine`: the closing paren is immediately followed by the brace.
-        Some(brace) => brace.kind() == TokenKind::LeftBrace && list_close + 2 == tokens.len(),
+        Some(brace) => {
+            brace.kind() == perl_parser_core::TokenKind::LeftBrace && header_end + 1 == tokens.len()
+        }
     }
 }
 
@@ -948,6 +1017,94 @@ fn lex_rendered_line(body: &str) -> Option<Vec<perl_parser_core::Token>> {
             return Some(tokens);
         }
         tokens.push(token);
+    }
+}
+
+/// Normalize the spacing of a line that opens a block whose body follows on
+/// later lines: `if($x){`, `sub  f{`, `for my $k(sort keys %h){`, `}else{`.
+///
+/// Returns None when the spacing is already canonical, so an aligned trailing
+/// comment on such a line stays where its author put it. Layouts that move the
+/// brace or the `else` to another line are left to the one-line renderers.
+fn format_simple_block_header_line(line: &str, config: &FormatConfig) -> Option<String> {
+    use perl_parser_core::TokenKind;
+
+    if config.brace_placement != BracePlacement::SameLine {
+        return None;
+    }
+    let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let (indent, body) = line.split_at(indent_len);
+    let (body, trailing_comment) = split_trailing_comment(body);
+    let tokens = lex_rendered_line(body)?;
+    let (brace, header) = tokens.split_last()?;
+    if brace.kind() != TokenKind::LeftBrace {
+        return None;
+    }
+
+    let (tail, header) = match header.split_first()? {
+        (first, clause) if first.kind() == TokenKind::RightBrace => {
+            let continues_block = matches!(
+                clause.first()?.kind(),
+                TokenKind::Else | TokenKind::Elsif | TokenKind::Continue
+            );
+            if !continues_block || config.else_placement != ElsePlacement::Cuddled {
+                return None;
+            }
+            ("} ", clause)
+        }
+        _ => ("", header),
+    };
+    let formatted = format!("{tail}{} {{", format_simple_block_header_tokens(header, config)?);
+    (formatted != body.trim_end())
+        .then(|| format!("{indent}{}", append_trailing_comment(formatted, trailing_comment)))
+}
+
+/// Render one block header, without its opening brace.
+fn format_simple_block_header_tokens(
+    header: &[perl_parser_core::Token],
+    config: &FormatConfig,
+) -> Option<String> {
+    use perl_parser_core::TokenKind;
+
+    let keyword = header.first()?;
+    match keyword.kind() {
+        TokenKind::Else | TokenKind::Continue if header.len() == 1 => {
+            Some(keyword.text.to_string())
+        }
+        TokenKind::Sub if header.len() == 2 && header[1].kind() == TokenKind::Identifier => {
+            Some(format!("sub {}", header[1].text))
+        }
+        TokenKind::If
+        | TokenKind::Elsif
+        | TokenKind::Unless
+        | TokenKind::While
+        | TokenKind::Until => {
+            if header.get(1)?.kind() != TokenKind::LeftParen {
+                return None;
+            }
+            let (condition, close) = format_simple_condition_tokens(header, 2, config)?;
+            let gap = keyword_condition_gap(config);
+            (close + 1 == header.len()).then(|| format!("{}{gap}({condition})", keyword.text))
+        }
+        TokenKind::For | TokenKind::Foreach => {
+            if let Some((formatted, end)) = format_simple_foreach_header_tokens(header, config) {
+                return (end == header.len()).then_some(formatted);
+            }
+            if keyword.kind() != TokenKind::For || header.get(1)?.kind() != TokenKind::LeftParen {
+                return None;
+            }
+            let (first, second, close) = find_for_header_boundaries(header, 1)?;
+            if close + 1 != header.len() {
+                return None;
+            }
+            let init = format_simple_for_init_clause(header, 2, first, config)?;
+            let condition = format_simple_for_condition_clause(header, first + 1, second, config)?;
+            let update = format_simple_for_update_clause(header, second + 1, close, config)?;
+            render_simple_for_header(&init, &condition, &update)
+                .strip_suffix(" {")
+                .map(str::to_string)
+        }
+        _ => None,
     }
 }
 
@@ -1039,7 +1196,11 @@ fn format_simple_control_block_line(line: &str, config: &FormatConfig) -> Option
     Some(append_trailing_comment(formatted, trailing_comment))
 }
 
-fn format_simple_statement_line(line: &str, config: &FormatConfig) -> Option<String> {
+fn format_simple_statement_line(
+    line: &str,
+    config: &FormatConfig,
+    unterminated: bool,
+) -> Option<String> {
     let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
     let (indent, body) = line.split_at(indent_len);
     if body.is_empty() {
@@ -1057,7 +1218,11 @@ fn format_simple_statement_line(line: &str, config: &FormatConfig) -> Option<Str
         tokens.push(token);
     }
 
-    let formatted = format_simple_statement_tokens(&tokens, config)?;
+    let formatted = if unterminated {
+        format_unterminated_statement_tokens(&tokens, config)?
+    } else {
+        format_simple_statement_tokens(&tokens, config)?
+    };
     Some(format!("{indent}{}", append_trailing_comment(formatted, trailing_comment)))
 }
 
@@ -1171,10 +1336,7 @@ fn format_simple_control_block_tokens(
     }
 
     let body_start = next_index + 2;
-    let body_end = tokens[body_start..]
-        .iter()
-        .position(|token| token.kind() == TokenKind::RightBrace)
-        .map(|offset| body_start + offset)?;
+    let body_end = matching_close(tokens, body_start - 1)?;
     let body_tokens = &tokens[body_start..body_end];
     let statements = format_simple_statement_block(body_tokens, config)?;
 
@@ -1247,10 +1409,7 @@ fn format_simple_c_style_for_block_tokens(
     let update = format_simple_for_update_clause(tokens, second_semicolon + 1, header_end, config)?;
 
     let body_start = header_end + 2;
-    let body_end = tokens[body_start..]
-        .iter()
-        .position(|token| token.kind() == TokenKind::RightBrace)
-        .map(|offset| body_start + offset)?;
+    let body_end = matching_close(tokens, body_start - 1)?;
     let statements = format_simple_statement_block(&tokens[body_start..body_end], config)?;
 
     let body_indent = format!("{indent}{}", indent_unit(config));
@@ -1385,11 +1544,12 @@ fn format_simple_for_update_clause(
     format_simple_assignment_clause(tokens, start, end, config)
 }
 
-fn format_simple_foreach_block_tokens(
+/// Format a foreach-style header (`for my $x (LIST)`, `foreach (LIST)`) at the
+/// start of `tokens`, returning it with the index after its closing paren.
+fn format_simple_foreach_header_tokens(
     tokens: &[perl_parser_core::Token],
-    indent: &str,
     config: &FormatConfig,
-) -> Option<String> {
+) -> Option<(String, usize)> {
     use perl_parser_core::TokenKind;
 
     let keyword = match tokens.first()?.kind() {
@@ -1398,45 +1558,45 @@ fn format_simple_foreach_block_tokens(
         _ => return None,
     };
 
-    let mut index = 1;
-    let iterator =
-        if matches!(tokens.get(index)?.kind(), TokenKind::My | TokenKind::Our | TokenKind::State) {
-            let lexical = tokens[index].text.as_ref();
-            let (variable, next_index) = format_variable_tokens(tokens, index + 1)?;
-            index = next_index;
-            format!("{lexical} {variable}")
-        } else {
-            let (variable, next_index) = format_variable_tokens(tokens, index)?;
-            index = next_index;
-            variable
-        };
-
-    if tokens.get(index)?.kind() != TokenKind::LeftParen {
+    let (iterator, open) = match tokens.get(1)?.kind() {
+        TokenKind::LeftParen => (String::new(), 1),
+        TokenKind::My | TokenKind::Our | TokenKind::State => {
+            let (variable, next_index) = format_variable_tokens(tokens, 2)?;
+            (format!("{} {variable} ", tokens[1].text), next_index)
+        }
+        _ => {
+            let (variable, next_index) = format_variable_tokens(tokens, 1)?;
+            (format!("{variable} "), next_index)
+        }
+    };
+    if tokens.get(open)?.kind() != TokenKind::LeftParen {
         return None;
     }
-    let list_start = index + 1;
-    let list_end = tokens[list_start..]
-        .iter()
-        .position(|token| token.kind() == TokenKind::RightParen)
-        .map(|offset| list_start + offset)?;
-    let list = format_simple_expression_tokens(tokens, list_start, list_end, config, 0)?;
+    let close = matching_close(tokens, open)?;
+    let header_config = FormatConfig { line_width: u32::MAX, ..config.clone() };
+    let items = format_simple_items(tokens, open + 1, close, &header_config, 0)?;
+    Some((format!("{keyword} {iterator}({})", items.join(", ")), close + 1))
+}
 
-    if tokens.get(list_end)?.kind() != TokenKind::RightParen
-        || tokens.get(list_end + 1)?.kind() != TokenKind::LeftBrace
-    {
+fn format_simple_foreach_block_tokens(
+    tokens: &[perl_parser_core::Token],
+    indent: &str,
+    config: &FormatConfig,
+) -> Option<String> {
+    use perl_parser_core::TokenKind;
+
+    let (header, header_end) = format_simple_foreach_header_tokens(tokens, config)?;
+    if tokens.get(header_end)?.kind() != TokenKind::LeftBrace {
         return None;
     }
 
-    let body_start = list_end + 2;
-    let body_end = tokens[body_start..]
-        .iter()
-        .position(|token| token.kind() == TokenKind::RightBrace)
-        .map(|offset| body_start + offset)?;
+    let body_start = header_end + 1;
+    let body_end = matching_close(tokens, body_start - 1)?;
     let body_tokens = &tokens[body_start..body_end];
     let statements = format_simple_statement_block(body_tokens, config)?;
     let body_indent = format!("{indent}{}", indent_unit(config));
     let mut formatted = render_simple_block_doc(
-        format!("{indent}{keyword} {iterator} ({list}) {{"),
+        format!("{indent}{header} {{"),
         &statements,
         indent,
         &body_indent,
@@ -1586,10 +1746,7 @@ fn format_simple_control_tail(
         }
 
         let elsif_body_start = next_index + 2;
-        let elsif_body_end = tokens[elsif_body_start..]
-            .iter()
-            .position(|token| token.kind() == TokenKind::RightBrace)
-            .map(|offset| elsif_body_start + offset)?;
+        let elsif_body_end = matching_close(tokens, elsif_body_start - 1)?;
         let statements =
             format_simple_statement_block(&tokens[elsif_body_start..elsif_body_end], config)?;
         tail.elsif_branches.push((condition, statements));
@@ -1670,7 +1827,26 @@ fn format_simple_statement_block(
         start = idx + 1;
     }
 
-    (start == tokens.len()).then_some(statements)
+    // The last statement of a block may omit its semicolon.
+    if start < tokens.len() {
+        statements.push(format_unterminated_statement_tokens(&tokens[start..], config)?);
+    }
+    Some(statements)
+}
+
+/// Format a statement that ends at its block's closing brace, without adding
+/// the semicolon its author left out.
+fn format_unterminated_statement_tokens(
+    tokens: &[perl_parser_core::Token],
+    config: &FormatConfig,
+) -> Option<String> {
+    use perl_parser_core::{Token, TokenKind};
+
+    let end = tokens.last()?.end();
+    let mut terminated = tokens.to_vec();
+    terminated.push(Token::new_checked(TokenKind::Semicolon, ";", end, end + 1).ok()?);
+    let formatted = format_simple_statement_tokens(&terminated, config)?;
+    formatted.strip_suffix(';').map(str::to_string)
 }
 
 fn format_simple_statement_tokens(
@@ -1711,33 +1887,7 @@ fn format_simple_list_operator_tokens(
     }
     // A second bare identifier/variable argument would be the filehandle
     // form or a bareword list; only comma-separated expressions are safe.
-    let mut args = Vec::new();
-    let mut index = 1;
-    loop {
-        // Bound the argument at the next top-level comma, then format that
-        // segment as one simple expression.
-        let mut end = index;
-        let mut depth = 0_i32;
-        while end < semicolon_index {
-            match tokens[end].kind() {
-                TokenKind::LeftParen | TokenKind::LeftBracket | TokenKind::LeftBrace => depth += 1,
-                TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace => {
-                    depth -= 1;
-                }
-                TokenKind::Comma if depth == 0 => break,
-                _ => {}
-            }
-            end += 1;
-        }
-        let arg = format_simple_expression_tokens(tokens, index, end, config, 0)?;
-        args.push(arg);
-        index = end;
-        match tokens.get(index)?.kind() {
-            TokenKind::Comma => index += 1,
-            _ if index == semicolon_index => break,
-            _ => return None,
-        }
-    }
+    let args = format_simple_items(tokens, 1, semicolon_index, config, 0)?;
     Some(format!("{} {};", operator.text, args.join(", ")))
 }
 
@@ -1922,10 +2072,14 @@ fn format_variable_tokens(
 
     let sigil = first;
     let name = tokens.get(start + 1)?;
-    if !matches!(
-        sigil.kind(),
-        TokenKind::ScalarSigil | TokenKind::ArraySigil | TokenKind::HashSigil
-    ) {
+    // After `my` the lexer reports the `%` of `my %h` as the modulus operator.
+    // Every caller asks at an operand position, where only a sigil can stand.
+    let is_sigil = match sigil.kind() {
+        TokenKind::ScalarSigil | TokenKind::ArraySigil | TokenKind::HashSigil => true,
+        TokenKind::Percent => sigil.end() == name.start(),
+        _ => false,
+    };
+    if !is_sigil {
         return None;
     }
     if name.kind() != TokenKind::Identifier {
@@ -2044,10 +2198,10 @@ fn format_simple_condition_tokens(
 ) -> Option<(String, usize)> {
     use perl_parser_core::TokenKind;
 
-    let end = tokens[start..]
-        .iter()
-        .position(|token| token.kind() == TokenKind::RightParen)
-        .map(|offset| start + offset)?;
+    let end = matching_close(tokens, start.checked_sub(1)?)?;
+    if tokens[end].kind() != TokenKind::RightParen {
+        return None;
+    }
     let condition_config = FormatConfig { line_width: u32::MAX, ..config.clone() };
     let condition = format_simple_expression_tokens(tokens, start, end, &condition_config, 0)?;
     Some((condition, end))
@@ -2060,6 +2214,10 @@ fn format_simple_expression_tokens(
     config: &FormatConfig,
     start_column: usize,
 ) -> Option<String> {
+    if let Some(formatted) = format_list_operator_expression_tokens(tokens, start, end, config) {
+        return Some(formatted);
+    }
+
     let (left, next_index) = format_simple_atom_tokens(tokens, start, config, start_column)?;
     if next_index == end {
         return Some(left);
@@ -2070,6 +2228,147 @@ fn format_simple_expression_tokens(
     let (right, final_index) =
         format_simple_atom_tokens(tokens, next_index + 1, config, right_column)?;
     (final_index == end).then(|| format!("{left} {operator} {right}"))
+}
+
+/// Index of the delimiter closing the one at `open`, counting every bracket
+/// kind; None when `open` is not an opener or the brackets do not pair up.
+fn matching_close(tokens: &[perl_parser_core::Token], open: usize) -> Option<usize> {
+    use perl_parser_core::TokenKind;
+
+    let mut expected = Vec::new();
+    for (index, token) in tokens.iter().enumerate().skip(open) {
+        match token.kind() {
+            TokenKind::LeftParen => expected.push(TokenKind::RightParen),
+            TokenKind::LeftBrace => expected.push(TokenKind::RightBrace),
+            TokenKind::LeftBracket => expected.push(TokenKind::RightBracket),
+            kind @ (TokenKind::RightParen | TokenKind::RightBrace | TokenKind::RightBracket) => {
+                (expected.pop()? == kind).then_some(())?;
+            }
+            _ => {}
+        }
+        if expected.is_empty() {
+            return (index > open).then_some(index);
+        }
+    }
+    None
+}
+
+/// Format `tokens[start..end]` as expressions separated by `,` or `=>`.
+///
+/// Each returned item ends where a comma stood, so a `key => value` pair is
+/// one item and stays on one line when the list wraps. Empty items (`(1,,2)`,
+/// a trailing comma) have no layout here and are refused.
+fn format_simple_items(
+    tokens: &[perl_parser_core::Token],
+    start: usize,
+    end: usize,
+    config: &FormatConfig,
+    start_column: usize,
+) -> Option<Vec<String>> {
+    use perl_parser_core::TokenKind;
+
+    let mut items = Vec::new();
+    let mut item = String::new();
+    let mut item_column = start_column;
+    let mut index = start;
+    loop {
+        let mut expression_end = index;
+        while expression_end < end {
+            match tokens[expression_end].kind() {
+                TokenKind::Comma | TokenKind::FatArrow => break,
+                TokenKind::LeftParen | TokenKind::LeftBrace | TokenKind::LeftBracket => {
+                    expression_end = matching_close(tokens, expression_end)? + 1;
+                }
+                _ => expression_end += 1,
+            }
+        }
+        if expression_end == index || expression_end > end {
+            return None;
+        }
+        let column = advance_column(item_column, &item);
+        item.push_str(&format_simple_expression_tokens(
+            tokens,
+            index,
+            expression_end,
+            config,
+            column,
+        )?);
+        if expression_end == end {
+            items.push(item);
+            return Some(items);
+        }
+        if tokens[expression_end].kind() == TokenKind::FatArrow {
+            item.push_str(" => ");
+        } else {
+            item_column = advance_column(item_column, &item) + 2;
+            items.push(std::mem::take(&mut item));
+        }
+        index = expression_end + 1;
+    }
+}
+
+/// Format an unparenthesized list or named unary operator together with
+/// everything it takes to its right, up to `end`: `map { $_ * 2 } @x`,
+/// `grep { $_ > 1 } (1, 2, 3)`, `sort keys %h`, `scalar @x`.
+///
+/// Only a block holding expressions is accepted, not one holding statements.
+/// The result always stays on one line, because nothing here can lay out a
+/// wrapped operand list.
+fn format_list_operator_expression_tokens(
+    tokens: &[perl_parser_core::Token],
+    start: usize,
+    end: usize,
+    config: &FormatConfig,
+) -> Option<String> {
+    use perl_parser_core::TokenKind;
+
+    let operator = tokens.get(start)?;
+    let operand = tokens[..end].get(start + 1)?;
+    if operator.kind() != TokenKind::Identifier {
+        return None;
+    }
+    let config = FormatConfig { line_width: u32::MAX, ..config.clone() };
+
+    let (prefix, list_start) = if operand.kind() == TokenKind::LeftBrace
+        && matches!(operator.text.as_ref(), "map" | "grep" | "sort")
+    {
+        let close = matching_close(tokens, start + 1)?;
+        let block = format_simple_items(tokens, start + 2, close, &config, 0)?.join(", ");
+        (format!("{} {{ {block} }}", operator.text), close + 1)
+    } else if is_prefix_operator(operator)
+        && (format_variable_tokens(tokens, start + 1).is_some() || is_prefix_operator(operand))
+    {
+        (operator.text.to_string(), start + 1)
+    } else {
+        return None;
+    };
+    if list_start >= end {
+        return None;
+    }
+    let operands = format_simple_items(tokens, list_start, end, &config, 0)?;
+    Some(format!("{prefix} {}", operands.join(", ")))
+}
+
+/// Builtins commonly written without parentheses in front of a variable or of
+/// one another.
+fn is_prefix_operator(token: &perl_parser_core::Token) -> bool {
+    token.kind() == perl_parser_core::TokenKind::Identifier
+        && matches!(
+            token.text.as_ref(),
+            "map"
+                | "grep"
+                | "sort"
+                | "reverse"
+                | "keys"
+                | "values"
+                | "scalar"
+                | "defined"
+                | "ref"
+                | "shift"
+                | "pop"
+                | "lc"
+                | "uc"
+        )
 }
 
 fn format_simple_atom_tokens(
@@ -2153,31 +2452,8 @@ fn format_simple_method_call_segment(
         return None;
     }
 
-    let mut args = Vec::new();
-    let mut index = arrow_index + 3;
-    if tokens.get(index)?.kind() == TokenKind::RightParen {
-        return Some((format!("{receiver}->{}()", method.text), index + 1));
-    }
-
     let open = format!("{receiver}->{}(", method.text);
-    let mut arg_column = start_column + open.chars().count();
-    loop {
-        let (arg, next_index) = format_simple_atom_tokens(tokens, index, config, arg_column)?;
-        arg_column = advance_column(arg_column, &arg) + 2;
-        args.push(arg);
-        index = next_index;
-
-        match tokens.get(index)?.kind() {
-            TokenKind::Comma => index += 1,
-            TokenKind::RightParen => {
-                return Some((
-                    render_delimited_doc(&open, ")", &args, config, start_column),
-                    index + 1,
-                ));
-            }
-            _ => return None,
-        }
-    }
+    format_simple_delimited_tokens(tokens, arrow_index + 2, &open, config, start_column)
 }
 
 fn format_simple_call_tokens(
@@ -2194,31 +2470,8 @@ fn format_simple_call_tokens(
         return None;
     }
 
-    let mut args = Vec::new();
-    let mut index = start + 2;
-    if tokens.get(index)?.kind() == TokenKind::RightParen {
-        return Some((format!("{}()", name.text), index + 1));
-    }
-
     let open = format!("{}(", name.text);
-    let mut arg_column = start_column + open.chars().count();
-    loop {
-        let (arg, next_index) = format_simple_atom_tokens(tokens, index, config, arg_column)?;
-        arg_column = advance_column(arg_column, &arg) + 2;
-        args.push(arg);
-        index = next_index;
-
-        match tokens.get(index)?.kind() {
-            TokenKind::Comma => index += 1,
-            TokenKind::RightParen => {
-                return Some((
-                    render_delimited_doc(&open, ")", &args, config, start_column),
-                    index + 1,
-                ));
-            }
-            _ => return None,
-        }
-    }
+    format_simple_delimited_tokens(tokens, start + 1, &open, config, start_column)
 }
 
 fn format_simple_list_tokens(
@@ -2233,30 +2486,25 @@ fn format_simple_list_tokens(
         return None;
     }
 
-    let mut items = Vec::new();
-    let mut index = start + 1;
-    if tokens.get(index)?.kind() == TokenKind::RightParen {
-        return Some(("()".to_string(), index + 1));
-    }
+    format_simple_delimited_tokens(tokens, start, "(", config, start_column)
+}
 
-    let mut item_column = start_column + 1;
-    loop {
-        let (item, next_index) = format_simple_atom_tokens(tokens, index, config, item_column)?;
-        item_column = advance_column(item_column, &item) + 2;
-        items.push(item);
-        index = next_index;
-
-        match tokens.get(index)?.kind() {
-            TokenKind::Comma => index += 1,
-            TokenKind::RightParen => {
-                return Some((
-                    render_delimited_doc("(", ")", &items, config, start_column),
-                    index + 1,
-                ));
-            }
-            _ => return None,
-        }
+/// Format the parenthesized items opening at `open_index`, prefixed by `open`
+/// (the text up to and including the paren).
+fn format_simple_delimited_tokens(
+    tokens: &[perl_parser_core::Token],
+    open_index: usize,
+    open: &str,
+    config: &FormatConfig,
+    start_column: usize,
+) -> Option<(String, usize)> {
+    let close = matching_close(tokens, open_index)?;
+    if close == open_index + 1 {
+        return Some((format!("{open})"), close + 1));
     }
+    let item_column = start_column + open.chars().count();
+    let items = format_simple_items(tokens, open_index + 1, close, config, item_column)?;
+    Some((render_delimited_doc(open, ")", &items, config, start_column), close + 1))
 }
 
 fn format_simple_hash_tokens(
@@ -2383,6 +2631,12 @@ fn simple_binary_operator_text(token: &perl_parser_core::Token) -> Option<&str> 
             | TokenKind::WordOr
     )
     .then_some(token.text.as_ref())
+    // The lexer reports the string comparisons as plain identifiers.
+    .or_else(|| {
+        (token.kind() == TokenKind::Identifier
+            && matches!(token.text.as_ref(), "eq" | "ne" | "lt" | "gt" | "le" | "ge"))
+        .then_some(token.text.as_ref())
+    })
 }
 
 /// One body-nesting level as the renderers emit it: `push_simple_block_body_docs`
