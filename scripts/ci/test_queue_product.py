@@ -212,22 +212,25 @@ class SelectionTests(unittest.TestCase):
 
 class EvidenceTests(unittest.TestCase):
     def test_runtime_requires_exact_case_identities_and_nonzero_execution(self):
-        good = (
-            "test a ... ok\ntest b ... ignored, rationale\n"
-            "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;\n"
-        )
-        self.assertEqual(runner.evidence({"a", "b"}, {"b"}, good)["passed_cases"], 1)
-        for output in [
-            "",
-            good.replace("test a", "test c"),
-            good.replace("1 passed", "2 passed"),
-            "test a ... ok\n" + good,
-            good.replace("0 filtered", "1 filtered"),
+        log = "ok a\nignored b\n"
+        summary = "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;\n"
+        nested = "test a ... ok\n" + summary + "\nok\n" + summary
+        for transcript in (log, "ok a\nignored: an explicit reason b\n"):
+            self.assertEqual(runner.evidence({"a", "b"}, {"b"}, transcript, nested)["passed_cases"], 1)
+        for records, output in [
+            ("", summary),
+            (log.replace("ok a", "ok c"), summary),
+            (log, summary.replace("1 passed", "2 passed")),
+            ("ok a\n" + log, summary),
+            (log + "unexpected\n", summary),
+            (log, summary.replace("0 filtered", "1 filtered")),
+            (log, ""),
+            (log, summary + "test result: FAILED\n"),
         ]:
             with self.assertRaises(ValueError):
-                runner.evidence({"a", "b"}, {"b"}, output)
+                runner.evidence({"a", "b"}, {"b"}, records, output)
         with self.assertRaises(ValueError):
-            runner.evidence(set(), set(), "")
+            runner.evidence(set(), set(), "", "")
         with self.assertRaises(ValueError):
             runner.listed("a: test\na: test\n")
 

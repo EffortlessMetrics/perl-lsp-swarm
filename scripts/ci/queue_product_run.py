@@ -136,16 +136,20 @@ def case_digest(cases):
     return hashlib.sha256(json.dumps(sorted(cases)).encode()).hexdigest()
 
 
-def evidence(expected, ignored, output):
-    passed = re.findall(r"^test (.+?) \.\.\. ok$", output, re.M)
-    skipped = re.findall(r"^test (.+?) \.\.\. ignored(?:, .*)?$", output, re.M)
+def evidence(expected, ignored, records, output):
+    # Child processes may write their own libtest reports to stdout. Only the
+    # outer harness owns this file and the final unfiltered summary.
+    passed = re.findall(r"^ok (.+)$", records, re.M)
+    skipped = re.findall(r"^ignored(?:: [^\n]*)? (\S+)$", records, re.M)
+    summary = output.rstrip().rpartition("\n")[2]
     required = expected - ignored
     if (
         not required
         or not ignored <= expected
         or sorted(passed) != sorted(required)
         or sorted(skipped) != sorted(ignored)
-        or SUMMARY.findall(output) != [(str(len(required)), str(len(ignored)))]
+        or len(records.splitlines()) != len(expected)
+        or SUMMARY.findall(summary) != [(str(len(required)), str(len(ignored)))]
     ):
         raise ValueError("libtest census did not match complete nonempty execution")
     return {
@@ -195,15 +199,21 @@ def run_suite(binary, suite, pkg, cwd, env, active, deadline, tripwire):
             cases - ignored
         ) < 8:
             raise ValueError("incomplete public LSP real-process proof")
-        output = run(
-            *extra,
-            "--format",
-            "pretty",
-            "--color",
-            "never",
-            "--test-threads=" + env["RUST_TEST_THREADS"],
-        )
-        return {**suite, "sha256": binary.sha256, **evidence(cases, ignored, output)}
+        with tempfile.NamedTemporaryFile(dir=tripwire.parent) as log:
+            output = run(
+                *extra,
+                "--logfile",
+                log.name,
+                "--format",
+                "pretty",
+                "--color",
+                "never",
+                "--test-threads=" + env["RUST_TEST_THREADS"],
+            )
+            if os.fstat(log.fileno()).st_size > (64 << 20):
+                raise ValueError("libtest case log too large")
+            records = log.read().decode("utf-8")
+        return {**suite, "sha256": binary.sha256, **evidence(cases, ignored, records, output)}
 
 
 def artifacts(output):
@@ -313,6 +323,10 @@ class Worker:
             PERL_LSP_UX_REQUIRE_BINARY="1",
             PERL_LSP_UX_WAIVER_EXPIRY="enforce",
         )
+        if package == "xtask":
+            # The devex-plan CLI tests traverse the entire command tree on a
+            # libtest thread. The Linux default stack aborts in debug builds.
+            env["RUST_MIN_STACK"] = str(16 << 20)
         for name, binary in self.products.items():
             env[f"CARGO_BIN_EXE_{name}"] = str(binary.path)
             env["PERL_LSP_BIN" if name == "perllsp" else "PERL_DAP_TEST_BINARY"] = str(binary.path)

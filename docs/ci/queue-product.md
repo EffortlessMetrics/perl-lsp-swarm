@@ -108,8 +108,13 @@ compile-time CARGO in test harnesses. This is a cooperative test contract,
 not a sandbox for arbitrary code.
 
 Each test invocation lists cases on the same opened executable it runs.
-The worker reconciles runnable and ignored names with libtest output. Missing
-artifacts, altered bytes, empty suites, missing cases and failed commands
+The worker matches runnable and ignored names against libtest's case log
+and the final unfiltered summary. Child test processes can print their own
+reports on stdout. The pinned stable libtest supports `--logfile`, which
+is deprecated. Requalify the parser on a toolchain update. Loss of the
+case log refuses proof. Serialized xtask tests receive a 16 MiB thread
+stack for debug CLI traversal. Missing artifacts, altered bytes, empty
+suites, missing cases and failed commands
 reject the attempt. Doctest summaries and case counts are checked separately.
 An execution failure stops later commands and leaves their rows
 `unattempted`. A timeout or lost receipt supplies no positive evidence.

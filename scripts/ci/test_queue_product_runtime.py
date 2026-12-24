@@ -349,6 +349,25 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("exit 101", result["error"])
         self.assertEqual([r["status"] for r in result["results"]], ["failed", "unattempted"])
 
+    def test_child_libtest_output_cannot_add_or_erase_outer_cases(self):
+        self.write(
+            "sensor/tests/second.rs",
+            """
+#[test]
+fn child_writes_its_own_report() -> std::io::Result<()> {
+    if std::env::var_os("CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .env("CHILD", "yes").status()?;
+        if !status.success() { return Err(std::io::Error::other("child failed")); }
+    }
+    Ok(())
+}
+""",
+        )
+        self.head = self.commit()
+        self.assertEqual(self.invoke("run")["passed_cases"], 1)
+        self.assertEqual(self.invoke("verify")["passed_cases"], 1)
+
     def test_ignored_only_suite_is_not_runtime_proof(self):
         self.write("sensor/tests/second.rs", '#[test] #[ignore = "fixture"] fn silent() {}\n')
         self.head = self.commit()
