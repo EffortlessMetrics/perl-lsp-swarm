@@ -235,7 +235,7 @@ def conserve(prior, candidate):
         if row == other:
             continue
         if other and row["kind"] == "test" and other["kind"] == "test":
-            if all(row[k] == other[k] for k in ("profile", "package", "features")) and all(
+            if all(row[k] == other[k] for k in ("profile", "package", "features", "resolved_features", "products", "companions")) and all(
                 s in other["suites"] for s in row["suites"]
             ):
                 continue
@@ -300,6 +300,7 @@ def validate(packet, identity, plan):
     ):
         raise ValueError("wrong product receipt identity, plan or status")
     total = 0
+    products = {}
     for row, result in zip(plan["obligations"], packet["results"], strict=True):
         if row["id"] != result["id"] or result["status"] != "passed":
             raise ValueError("selected obligation missing, duplicated or not successful")
@@ -310,10 +311,14 @@ def validate(packet, identity, plan):
             raise ValueError("no Cargo build evidence")
         if row["kind"] == "product" and (
             not re.fullmatch("[0-9a-f]{64}", result["sha256"])
+            or result["target"] != row["target"]
+            or result["executable"] != row["executable"]
             or result["profile"] != row["profile"]
             or result["features"] != row["features"]
         ):
             raise ValueError("unverified normal product")
+        if row["kind"] == "product":
+            products[row["package"]] = result["sha256"]
         if row["kind"] in ("doc", "test"):
             count = result["expected_cases"]
             if (
@@ -326,10 +331,25 @@ def validate(packet, identity, plan):
                 raise ValueError("empty or incomplete runtime evidence")
             total += count
             if row["kind"] == "test":
+                companions = result["companion_sha256"]
+                if (
+                    sorted(products) != row["products"]
+                    or result["product_sha256"] != products
+                    or sorted(companions) != row["companions"]
+                    or any(not re.fullmatch("[a-f0-9]{64}", sha) for sha in companions.values())
+                ):
+                    raise ValueError("missing or substituted runtime product or companion")
                 for suite, proof in zip(row["suites"], result["suites"], strict=True):
+                    runner.verify_test_path(proof["executable"], row["package"], suite["name"])
+                    mandatory = suite.get("required_cases", ())
+                    if suite.get("include_ignored"):
+                        mandatory = (*mandatory, suite["required_case"])
+                    runner.verify_census(proof, mandatory)
                     if (
                         any(proof[key] != value for key, value in suite.items())
                         or (suite.get("include_ignored") and proof["ignored_cases"] != 0)
+                        or proof["profile"] != row["profile"]
+                        or proof["features"] != row["resolved_features"]
                         or not set(row["features"]) <= set(proof["features"])
                         or not re.fullmatch("[0-9a-f]{64}", proof["sha256"])
                         or not re.fullmatch("[0-9a-f]{64}", proof["case_sha256"])

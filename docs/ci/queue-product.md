@@ -135,17 +135,30 @@ input digest. Each digest covers its sorted relative paths and bytes,
 NUL-terminated separately. These checks catch fallback builds in cooperative
 test code. The worker offers no sandbox for arbitrary programs.
 
+The worker checks Cargo's output list and package, target, feature set and
+profile against the plan. It verifies the Linux split build directory and
+executable name before opening each harness. The plan enumerates conventional
+companion binaries enabled by its features. The result binds their digests
+and the preserved products to each runtime row. A missing selected server
+or renamed target fails the corresponding plan or verification.
+
 Each test invocation lists cases on the same opened executable it runs.
 For `module_filters` the worker enumerates exact names rooted at each module,
 requires runnable cases under every selected root and invokes libtest with
 `--exact`. The filtered count must equal the number of cases outside the
 selected roots. Other suites require zero filtered cases.
 The worker matches runnable and ignored names against libtest's case log
-and the final summary. Child test processes can print their own
+and the final summary. The worker retains the expected, passed and ignored
+names and their digests. The product and merge-surface readers verify those
+lists and require every mandatory case to have run. Child test processes can print their own
 reports on stdout. The pinned stable libtest supports `--logfile`, which
 is deprecated. Requalify the parser on a toolchain update. Loss of the
 case log refuses proof. Serialized xtask tests receive a 16 MiB thread
-stack for debug CLI traversal. Missing artifacts, altered bytes, empty
+stack for debug CLI traversal. The unoptimized `perl_lsp` library and
+`lsp_behavioral_tests` harnesses use the same stack for fatal-parse diagnostics.
+Other LSP harnesses retain their usual stack. LSP tests use two threads
+except for the serial semantic and API smoke targets.
+Missing artifacts, altered bytes, empty
 suites, missing cases and failed commands
 reject the attempt. Doctest summaries and case counts are checked separately.
 An execution failure stops later commands and leaves their rows

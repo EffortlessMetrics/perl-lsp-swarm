@@ -68,6 +68,7 @@ class NativeRequest(unittest.TestCase):
             "base": {"ref": "main", "repo": {"id": REPO_ID}},
             "draft": False,
             "title": "ci: install native checks (#17900)",
+            "body": None,
             "labels": [],
             "user": {"login": "dev"},
         }
@@ -640,6 +641,17 @@ class NativeRequest(unittest.TestCase):
         self.guard.update(enforcement="active")
         self.on_review = lambda: self.repo["ref"]["target"].update(oid="d" * 40)
         self.invoke("--enqueue", status=1)
+
+    def test_installer_requires_direct_review_even_for_equivalent_subjects(self):
+        self.installer()
+        self.review.update(reviewed_head="e" * 40, carried_forward=True)
+        # A required workflow can be absent from gh's named check projection.
+        for projected in (True, False):
+            if not projected:
+                self.required.remove(self.guard_row)
+            for mode in ("--dry-run", "--enqueue"):
+                with self.subTest(projected=projected, mode=mode), patch.dict(self.state):
+                    self.invoke(mode, status=1)
 
     def test_installation_checks_do_not_prevent_one_protected_enqueue(self):
         self.installer()

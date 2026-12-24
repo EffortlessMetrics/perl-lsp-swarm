@@ -195,6 +195,12 @@ class WorkerTests(unittest.TestCase):
             any(s["ignored_cases"] == 1 for r in proof["results"] for s in r.get("suites", []))
         )
         self.assertIn("exit 98", decoy.read_text())
+        for key, bad in (("profile", "release"), ("target", "other"), ("executable", "wrong")):
+            with self.subTest(product=key):
+                altered = copy.deepcopy(proof)
+                altered["results"][0][key] = bad
+                self.receipt.write_text(json.dumps(altered))
+                self.invoke("verify", False)
         proof["results"][0]["features"].append("instrument")
         self.receipt.write_text(json.dumps(proof))
         self.invoke("verify", False)
@@ -226,6 +232,13 @@ fn invokes_exact_binary() -> Result<(), Box<dyn std::error::Error>> {
             {"consumer": hashlib.sha256(binary.read_bytes()).hexdigest()},
         )
 
+        for invalid in ({}, {"consumer": "no-digest"}, {"other": "c" * 64}):
+            with self.subTest(companions=invalid):
+                altered = copy.deepcopy(proof)
+                altered["results"][0]["companion_sha256"] = invalid
+                self.receipt.write_text(json.dumps(altered))
+                self.invoke("verify", False)
+
     def test_renamed_nested_required_feature_and_rejection_of_incomplete_receipts(self):
         self.write("sensor/tests/nested/main.rs", RENAMED + "\n")
         self.head = self.commit()
@@ -233,6 +246,15 @@ fn invokes_exact_binary() -> Result<(), Box<dyn std::error::Error>> {
         self.assertEqual(proof["expected_cases"], 1)
         (suite,) = proof["results"][0]["suites"]
         self.assertEqual((suite["name"], suite["features"]), ("renamed", ["extra"]))
+        for key, bad in (
+            ("executable", "other"), ("profile", "release"), ("features", ["extra", "foreign"]),
+            ("passed_names", ["substitute"]), ("expected_names", []), ("ignored_names", ["unplanned"]),
+        ):
+            with self.subTest(test=key):
+                altered = copy.deepcopy(proof)
+                altered["results"][0]["suites"][0][key] = bad
+                self.receipt.write_text(json.dumps(altered))
+                self.invoke("verify", False)
         for corrupt in (
             "missing",
             "duplicate",

@@ -123,10 +123,12 @@ def current_member(n, head, source_id):
         f"PR #{n} changed head, base or state",
     )
     title, author, draft = pr["title"], pr["user"]["login"], pr["draft"]
+    body = pr["body"] if pr["body"] is not None else ""
     require(isinstance(pr["labels"], list), f"PR #{n} label list unavailable")
     labels = [label["name"] for label in pr["labels"]]
     require(
         isinstance(title, str)
+        and isinstance(body, str)
         and isinstance(author, str)
         and author
         and type(draft) is bool
@@ -136,13 +138,16 @@ def current_member(n, head, source_id):
     skip = "skip-title-check" in labels
     kind = title_kind(title, author, skip)
     # Capture relevant same-SHA changes without printing untrusted titles.
-    metadata = json.dumps([title, author, skip], separators=(",", ":")).encode()
+    # Match the protected CP00 evaluator's length-preserving title/NUL/body input.
+    title_body = hashlib.sha256(title.encode() + b"\0" + body.encode()).hexdigest()
+    metadata = json.dumps([title_body, author, skip], separators=(",", ":")).encode()
     return {
         "number": n,
         "head": head,
         "head_repository_id": source_id,
         "draft": draft,
         "title_kind": kind,
+        "title_body_sha256": title_body,
         "metadata_sha256": hashlib.sha256(metadata).hexdigest(),
     }
 

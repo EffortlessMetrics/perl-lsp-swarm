@@ -54,8 +54,9 @@ jobs:
           /usr/bin/python3 -IB scripts/ci/queue_subject.py > "$evidence/subject.json"
           /usr/bin/python3 -B scripts/ci/native_queue.py plan "$evidence"
 
-      - name: Install the pinned formatter and group toolchain
+      - name: Install the pinned group toolchain
         id: rust
+        if: github.event_name == 'merge_group'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable (master)
         with:
           toolchain: 1.100.0

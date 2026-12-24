@@ -167,9 +167,14 @@ CONTEXTS = {
     ("perl-parser", "missing_docs_ac_tests"): ("doc-coverage",),
     ("perl-parser-comparison", "current_upstream_subject"): ("current-upstream",),
     ("perl-lsp-rs", "lsp_capabilities_contract_lock"): ("lsp-ga-lock",),
+    ("perl-lsp-rs", "utf16_round_trip_tests"): ("utf16-complete",),
+    ("perl-lsp-rs", "execute_command_mutation_hardening_public_api_tests"): ("legacy-runner",),
+    ("perl-lsp-rs", "workspace_e2e_test"): ("expose_lsp_test_api", "workspace"),
+    ("perl-lsp-rs", "workspace_uri_edge_cases_test"): ("expose_lsp_test_api", "workspace"),
     **{
         ("perl-lsp-rs", name): ("expose_lsp_test_api",)
         for name in (
+            "error_recovery_analysis_tests",
             "lsp_ai_inline_completion_tests",
             "lsp_perlcritic_diagnostics_tests",
             "multi_root_workspace_tests",
@@ -177,6 +182,7 @@ CONTEXTS = {
             "slow_operation_timeout_route_tests",
             "startup_indexing_gate_test",
             "syntax_only_diagnostics_test",
+            "test_api_protocol_product_exclusion_tests",
             "ux_neovim_ranged_typing_latency_receipt",
         )
     },
@@ -582,6 +588,8 @@ def plan(ws, scope, portfolio, covered=frozenset()):
 
     affected = ws.affected(owners)
     workload = owners | {pkg for pkg, _ in selected}
+    if (scope.vim or scope.extension or workload & (LSP | {DAP})) and "perllsp" not in all_names:
+        raise ValueError("missing normal server for a selected LSP consumer")
     for binary, consumers in (("perllsp", LSP | {DAP}), (DAP, {DAP}), ("xtask", set())):
         editor = (scope.vim or scope.wide) and binary in {"perllsp", "xtask"}
         if binary in all_names and (
@@ -596,6 +604,8 @@ def plan(ws, scope, portfolio, covered=frozenset()):
                 ["build", "--locked", "-p", binary, "--bin", binary],
                 package=binary,
                 profile="dev",
+                target=binary,
+                executable=f"products/{binary}",
                 features=sorted(enabled_features(local, ["default"] if "default" in local else [])),
             )
 
@@ -682,6 +692,7 @@ def plan(ws, scope, portfolio, covered=frozenset()):
             ],
         )
 
+    products = sorted(row["package"] for row in rows if row["kind"] == "product")
     for (pkg, features), members in sorted(selected.items()):
         # The same Rust registry source is also an auto-discovered integration
         # root. Only fold it when both would run in this exact feature context.
@@ -697,6 +708,17 @@ def plan(ws, scope, portfolio, covered=frozenset()):
                 standalone = Path(ws.targets[pkg, *key]["src_path"])
                 if standalone == source.with_name("lsp_client_support_registry.rs"):
                     members.remove(key)
+        local = ws.packages[pkg]["features"]
+        requested = [*features, *(["default"] if "default" in local else [])]
+        resolved = enabled_features(local, requested)
+        companions = []
+        if any(kind == "test" for kind, _ in members):
+            companions = [
+                name
+                for name in ws.members(pkg, "bin")
+                if name not in products
+                and set(ws.targets[pkg, "bin", name].get("required-features", ())) <= resolved
+            ]
         args = ["test", "--locked", "--no-run", "-p", pkg, *feature_args(features)]
         suites = []
         for kind, name in sorted(members):
@@ -723,6 +745,9 @@ def plan(ws, scope, portfolio, covered=frozenset()):
             package=pkg,
             profile="test",
             features=list(features),
+            resolved_features=sorted(resolved),
+            companions=companions,
+            products=products,
             suites=suites,
         )
     for pkg in sorted(owners & portfolio.docs):

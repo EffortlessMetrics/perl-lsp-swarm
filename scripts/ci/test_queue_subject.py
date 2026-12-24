@@ -7,6 +7,7 @@ import contextlib
 import copy
 import importlib.util
 import io
+import hashlib
 import json
 import os
 import subprocess
@@ -116,6 +117,7 @@ class NativeSubject(unittest.TestCase):
                 "labels": [],
                 "user": {"login": "contributor"},
                 "title": f"fix: case {n} (#42)",
+                "body": None,
                 "head": {"sha": head, "repo": {"id": src}},
                 "base": {"ref": "main", "sha": self.base, "repo": {"id": ID}},
             }
@@ -299,6 +301,23 @@ class NativeSubject(unittest.TestCase):
         self.assertNotEqual(
             repaired["members"][0]["metadata_sha256"], result["members"][0]["metadata_sha256"]
         )
+
+    def test_same_head_body_edit_changes_live_containment_subject(self):
+        self.admission()
+        before = self.invoke()["members"][0]
+        pr = self.pulls[7]
+        pr["body"] = ""
+        self.assertEqual(self.invoke()["members"][0], before)
+        pr["body"] = "Closes #42\r\n\u00e9"
+        updated = self.invoke()["members"][0]
+        self.assertEqual(before["head"], updated["head"])
+        self.assertNotEqual(before["metadata_sha256"], updated["metadata_sha256"])
+        raw = (pr["title"] + "\0" + pr["body"]).encode()
+        self.assertEqual(updated["title_body_sha256"], hashlib.sha256(raw).hexdigest())
+        pr["body"] = False
+        self.invoke(1)
+        del pr["body"]
+        self.invoke(2)
 
     def test_generated_head_and_current_admission_are_native_only(self):
         self.admission()

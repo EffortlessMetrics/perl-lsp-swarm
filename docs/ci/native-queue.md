@@ -47,6 +47,14 @@ compares selection changes against the protected selector. The
 [Rust worker](queue-product.md) also compares supported targets and
 feature contexts against the protected catalog. The first installation
 has no predecessor and needs an independently pinned reviewed tree.
+Installer authorization requires a direct review of the exact source head.
+A review carried forward from an equivalent subject cannot authorize it.
+PR admission runs offline with preinstalled Cargo and rustfmt, preferring
+the repository pin and otherwise using the runner's stable tools. It records
+both versions and the full target inventory. It never installs the toolchain
+or probes rustc. G installs the pin and independently checks formatted
+sources with the pinned tool versions. Its verifier rejects PR-only receipts.
+
 No mutable shared Cargo output or PR-provided executable transfers between
 events. All compatible product work shares a private build tree on G.
 Tool-only evaluation of the protected base has its own lockfile subset.
@@ -65,6 +73,16 @@ live subject, attempt, ordered obligations and outcomes, then checks the
 worker evidence. A missing, skipped, duplicate, stale, partial or failed
 selected result blocks success. An empty product plan requires an explicit
 inapplicability result. Unselected diagnostics make no coverage claim.
+
+Before each producer returns success, retain the bytes of its selected
+reports and commit their digests to that step's native output. The final
+step must compare the retained reports, the checkout and workflow identity,
+and both the outcome and conclusion of each required step. Bind the
+protected semantic-close evaluator's live title and body snapshot to
+every source head at selection and final observation. Exercise missing,
+rewritten and stale reports through the same final command used by Actions.
+These controls target incomplete evidence in one job. They provide no
+cross-run reuse, retry authority or isolation from arbitrary code in that job.
 
 Download the Actions artifact `native-<run>-<attempt>-<sha>` within seven
 days. Keep these files together when investigating a result.

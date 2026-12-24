@@ -69,15 +69,21 @@ def build(base: Path, work: Path):
     )
 
 
-def workflow_security(trusted, output, paths):
+def security_selected(paths):
     baseline = ".ci/workflow-security-baseline.json"
     script = "scripts/ci/workflow_security_ratchet.py"
-    if not any(
+    return any(
         p.startswith((".github/workflows/", ".github/actions/"))
         or p in {baseline, script, "scripts/ci/test_workflow_security_ratchet.py"}
         for p in paths
-    ):
+    )
+
+
+def workflow_security(trusted, output, paths):
+    if not security_selected(paths):
         return
+    baseline = ".ci/workflow-security-baseline.json"
+    script = "scripts/ci/workflow_security_ratchet.py"
     for mode, authority in (("check", trusted), ("validate-baseline", Path.cwd())):
         invoke(
             sys.executable,
@@ -116,6 +122,40 @@ def exact_event(subject):
     return "merge_group" if len(actual) == 1 else "native_queue_stack"
 
 
+def validate_containment(record, member, repo):
+    """Compare CP00's independent live REST snapshot with this member of G."""
+    snapshot = record["subject_snapshot"]
+    codes = ("PASS_NOT_APPLICABLE", "PASS_NO_HIGH_CONFIDENCE_CONTRADICTION")
+    if not (
+        record["schema_version"] == "semantic_close_containment_report.v1"
+        and record["repository"].casefold() == repo.casefold()
+        and record["pull_request_number"] == member["number"]
+        and record["posture"] == "PASS"
+        and record["aggregate_code"] in codes
+        and all(row["code"] in codes for row in record["rows"])
+        and snapshot["source"] == "pulls_api"
+        and snapshot["event_head_sha"] == snapshot["head_sha"] == member["head"]
+        and snapshot["title_body_sha256"] == member["title_body_sha256"]
+    ):
+        raise ValueError("CP00 verdict or live title/body snapshot changed")
+
+
+def validate_tree(record, subject, event_name):
+    base, head = subject["base"], subject["head"]
+    if (
+        record["outcome"] != "pass"
+        or record["event_name"] != event_name
+        or (
+            record["base_sha"],
+            record["subject_sha"],
+            record["evaluator_commit"],
+            record["subject_tree_sha"],
+        )
+        != (base, head, base, subject["tree"])
+    ):
+        raise ValueError("exact-tree evaluator returned a different subject")
+
+
 def evaluate(subject, output: Path, token: str, paths):
     """The base is a separate worktree. Read G only via its immutable object."""
     base, head = subject["base"], subject["head"]
@@ -131,18 +171,7 @@ def evaluate(subject, output: Path, token: str, paths):
             receipt = output / "non-rust.json"
             invoke(tools / "exact-tree", base, head, receipt, repo, event_name, cwd=trusted)
             record = json.loads(receipt.read_text())
-            if (
-                record["outcome"] != "pass"
-                or record["event_name"] != event_name
-                or (
-                    record["base_sha"],
-                    record["subject_sha"],
-                    record["evaluator_commit"],
-                    record["subject_tree_sha"],
-                )
-                != (base, head, base, subject["tree"])
-            ):
-                raise ValueError("exact-tree evaluator returned a different subject")
+            validate_tree(record, subject, event_name)
             for member in subject["members"]:
                 event = root / "locator.json"
                 repository = {"full_name": repo}
@@ -158,12 +187,18 @@ def evaluate(subject, output: Path, token: str, paths):
                         }
                     )
                 )
-                invoke(
-                    tools / "containment",
-                    "--event",
-                    event,
-                    cwd=trusted,
-                    env={**os.environ, "GH_TOKEN": token},
-                )
+                report = output / f"cp00-{member['number']}.json"
+                with report.open("xb") as stream:
+                    invoke(
+                        tools / "containment",
+                        "--event",
+                        event,
+                        "--format",
+                        "json",
+                        cwd=trusted,
+                        env={**os.environ, "GH_TOKEN": token},
+                        stdout=stream,
+                    )
+                validate_containment(json.loads(report.read_bytes()), member, repo)
         finally:
             invoke("git", "worktree", "remove", "--force", trusted)

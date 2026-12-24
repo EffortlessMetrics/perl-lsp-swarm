@@ -397,7 +397,7 @@ def bash():
     return "bash"
 
 
-def review(n, head):
+def review(n, head, *, installer):
     args = [str(n), REPO]
     semantic = json.loads(
         run(
@@ -423,6 +423,11 @@ def review(n, head):
         and re.fullmatch("[0-9a-f]{64}", semantic["subject_sha256"]),
         "missing live semantic review of this PR and subject",
     )
+    if installer:
+        require(
+            semantic["reviewed_head"] == head and semantic["carried_forward"] is False,
+            "the held installer requires direct review of this exact head",
+        )
     reviewer = semantic["reviewer"]
     require(re.fullmatch("[A-Za-z0-9-]{1,39}", reviewer), "unusable reviewer identity")
     permission = api(f"collaborators/{reviewer}/permission")
@@ -505,7 +510,7 @@ def request(n, head, enqueue):
     receipt["admission"], required = admission(pr, policy)
     if policy["installer"]:
         receipt["installer"] = guard_job(pr, required)
-    receipt["review"] = review(n, head)
+    receipt["review"] = review(n, head, installer=policy["installer"])
     review_range(pr, receipt["review"])
     require(protection(pr) == policy, "protection changed during checks")
     require(classified_checks(pr, policy)[1] == required, "required checks changed during validation")

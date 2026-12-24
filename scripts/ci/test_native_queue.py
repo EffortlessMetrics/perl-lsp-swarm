@@ -24,10 +24,6 @@ from native_policy import group_checks
 
 
 class NativeResult(unittest.TestCase):
-    def test_held_installer_must_be_rejected(self):
-        """#10065. Remove this single failure after the protected group refuses to land."""
-        self.fail("Expected #10065 installer refusal on the actual protected merge group")
-
     def setUp(self):
         self.subject = {
             "phase": "qualification",
@@ -43,7 +39,7 @@ class NativeResult(unittest.TestCase):
             "run_attempt": "1",
             "obligations": [*queue.ADMISSION, "trusted-policy", "product"],
         }
-        self.steps = {name: {"outcome": "success"} for name in queue.STEPS}
+        self.steps = {name: {"outcome": "success", "conclusion": "success"} for name in queue.STEPS}
         self.evidence = self.records()
 
     def records(self):
@@ -69,7 +65,7 @@ class NativeResult(unittest.TestCase):
         for step in self.steps:
             for outcome in ("skipped", "failure", "cancelled", "timed_out", ""):
                 with self.subTest(step=step, outcome=outcome), self.assertRaises(ValueError):
-                    steps = {**self.steps, step: {"outcome": outcome}}
+                    steps = {**self.steps, step: {**self.steps[step], "outcome": outcome}}
                     queue.verify(self.packet, self.subject, steps, self.evidence)
 
     def test_wrong_attempt_and_omitted_or_failed_results(self):
@@ -91,8 +87,8 @@ class NativeResult(unittest.TestCase):
     def test_admission_cannot_consume_group_steps(self):
         self.subject["phase"] = "admission"
         self.packet["obligations"] = list(queue.ADMISSION)
-        for name in ("just", "qualification"):
-            self.steps[name]["outcome"] = "skipped"
+        for name in ("rust", "just", "qualification"):
+            self.steps[name].update(outcome="skipped", conclusion="skipped")
         evidence = self.records()[:1]
         queue.verify(self.packet, self.subject, self.steps, evidence)
         self.steps["qualification"]["outcome"] = "success"
@@ -108,14 +104,24 @@ class NativeResult(unittest.TestCase):
             | {"run_id": "20", "run_attempt": "1"},
             "plan": {
                 "obligations": [
-                    {"id": "runtime", "kind": "test", "suites": [suite], "features": ["cli"]},
+                    {
+                        "id": "runtime", "kind": "test", "suites": [suite], "features": ["cli"],
+                        "profile": "test", "package": "demo", "resolved_features": ["cli"],
+                        "companions": [], "products": [],
+                    },
                     {"id": "compile", "kind": "check"},
                 ]
             },
         }
         cases = {"expected_cases": 2, "passed_cases": 2}
         built = {"status": "passed", "fresh": 1, "rebuilt": 0}
-        proof = {**suite, **cases, "features": ["cli"], "case_sha256": "a" * 64, "sha256": "b" * 64}
+        names = ["one", "two"]
+        proof = {
+            **suite, **cases, "features": ["cli"], "profile": "test", "sha256": "b" * 64,
+            "case_sha256": queue_product_run.case_digest(names), "passed_names": names, "expected_names": names,
+            "ignored_cases": 0, "ignored_names": [], "ignored_sha256": queue_product_run.case_digest([]),
+            "executable": "build/debug/build/demo/0123456789abcdef/out/cli-0123456789abcdef",
+        }
         product = {
             **copy.deepcopy(job),
             **cases,
@@ -123,6 +129,7 @@ class NativeResult(unittest.TestCase):
             "results": [
                 {
                     "id": "runtime",
+                    "companion_sha256": {}, "product_sha256": {},
                     **built,
                     **cases,
                     "case_sha256": queue_product_run.case_digest([proof["case_sha256"]]),
@@ -249,7 +256,7 @@ class NativeSelection(unittest.TestCase):
         self.assertEqual(steps["final"]["if"], "always()")
         self.assertIn("native_queue.py final", steps["final"]["run"])
         self.assertIn("native_queue.py qualification", steps["qualification"]["run"])
-        for name in ("just", "qualification"):
+        for name in ("rust", "just", "qualification"):
             self.assertEqual(steps[name]["if"], "github.event_name == 'merge_group'")
         self.assertFalse(steps["source"]["with"]["persist-credentials"])
 
@@ -278,6 +285,18 @@ class NativeSelection(unittest.TestCase):
             packet = queue.plan(subject)
             self.assertEqual(packet["obligations"], queue.ADMISSION)
             self.assertIn("old name\nfile", packet["paths"])
+
+    def test_admission_uses_installed_formatter_and_does_not_resolve_a_compiler(self):
+        with patch.object(queue.subprocess, "check_output", return_value="/bin/cargo"), patch.object(
+            queue.subprocess, "run"
+        ) as invoked:
+            queue.formatting({"head": "a" * 40, "tree": "b" * 40, "phase": "admission"}, Path("evidence"))
+        self.assertEqual(invoked.call_count, 2)
+        for call in invoked.call_args_list:
+            self.assertIn("--formatter-only", call.args[0])
+            self.assertNotIn("--rustc", call.args[0])
+            self.assertEqual(call.kwargs["env"]["RUSTUP_AUTO_INSTALL"], "0")
+            self.assertEqual(call.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
 
     def test_docs_and_mixed_group_obligations(self):
         self.assertEqual(

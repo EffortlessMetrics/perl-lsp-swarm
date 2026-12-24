@@ -19,9 +19,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 if __package__:
-    from .queue_product_plan import enabled_features
+    from .queue_product_plan import SMOKE_CASES, enabled_features
 else:
-    from queue_product_plan import enabled_features
+    from queue_product_plan import SMOKE_CASES, enabled_features
 
 
 class Rejected(RuntimeError):
@@ -161,7 +161,36 @@ def evidence(expected, ignored, records, output, filtered=0):
         "passed_cases": len(passed),
         "ignored_cases": len(ignored),
         "case_sha256": case_digest(passed),
+        "expected_names": sorted(required),
+        "passed_names": sorted(passed),
+        "ignored_names": sorted(ignored),
+        "ignored_sha256": case_digest(ignored),
     }
+
+
+def verify_census(record, mandatory=()):
+    """Recheck the exact runnable and ignored names, including the libtest denominator."""
+    expected = record["expected_names"]
+    passed = record["passed_names"]
+    ignored = record["ignored_names"]
+    for names, field in ((expected, "expected_cases"), (passed, "passed_cases"), (ignored, "ignored_cases")):
+        if (
+            type(record[field]) is not int
+            or not isinstance(names, list)
+            or not all(isinstance(name, str) and name for name in names)
+            or len(set(names)) != len(names)
+            or len(names) != record[field]
+        ):
+            raise ValueError("missing or duplicated case identities")
+    if (
+        not expected
+        or expected != passed
+        or not set(expected).isdisjoint(ignored)
+        or not set(mandatory) <= set(expected)
+        or case_digest(passed) != record["case_sha256"]
+        or case_digest(ignored) != record["ignored_sha256"]
+    ):
+        raise ValueError("execution differs from the named case census")
 
 
 def require_cases(suite, runnable):
@@ -170,7 +199,38 @@ def require_cases(suite, runnable):
         raise ValueError(f"missing mandatory runtime cases in {suite['name']}: {sorted(missing)}")
 
 
+def verify_test_path(relative, pkg, name):
+    """Require the Linux layout emitted by the pinned Cargo with a split build dir."""
+    parts = Path(relative).parts
+    if (
+        len(parts) != 7
+        or parts[:4] != ("build", "debug", "build", pkg)
+        or not re.fullmatch("[a-f0-9]{16}", parts[4])
+        or parts[5] != "out"
+        or parts[6] != name.replace("-", "_") + "-" + parts[4]
+    ):
+        raise ValueError(f"wrong prepared executable for {pkg}:{name}")
+
+
+def suite_env(pkg, suite, env):
+    """Apply per-harness limits without changing the shared product environment."""
+    if pkg != "perl-lsp-rs":
+        return env
+    smoke = suite["kind"] == "test" and suite["name"] in SMOKE_CASES
+    result = dict(env, RUST_TEST_THREADS="1" if smoke else "2")
+    if (suite["kind"], suite["name"]) in {
+        ("lib", "perl_lsp"),
+        ("test", "lsp_behavioral_tests"),
+    }:
+        # Unoptimized fatal-parse diagnostics overflow the default libtest stack
+        # in these two harnesses. Leave other server processes unchanged.
+        result["RUST_MIN_STACK"] = str(16 << 20)
+    return result
+
+
 def run_suite(binary, suite, pkg, cwd, env, active, deadline, tripwire):
+    env = suite_env(pkg, suite, env)
+
     def run(*args):
         for artifact in [binary, *active]:
             artifact.verify()
@@ -261,6 +321,7 @@ def initial_env(root):
             "RUSTC_WRAPPER",
             "RUSTC_WORKSPACE_WRAPPER",
             "RUSTFLAGS",
+            "RUST_MIN_STACK",
             "CARGO_ENCODED_RUSTFLAGS",
             "PERL_LSP_BIN",
             "PERL_DAP_TEST_BINARY",
@@ -348,7 +409,7 @@ class Worker:
             CARGO_MANIFEST_DIR=str(Path(pkg["manifest_path"]).parent),
             LD_LIBRARY_PATH=os.pathsep.join(filter(None, (self.libdir, env.get("LD_LIBRARY_PATH")))),
             RUST_TEST_THREADS=(
-                "1" if package in {"perl-lsp-rs", "perl-lsp-ux-tests", "perl-dap", "xtask"} else "4"
+                "1" if package in {"perl-lsp-ux-tests", "perl-dap", "xtask"} else "4"
             ),
             PERL_LSP_DAP_REQUIRE_PERL="1",
             PERL_LSP_UX_REQUIRE_BINARY="1",
@@ -381,15 +442,17 @@ class Worker:
         target = self.ws.targets[pkg, kind, name]
         if (
             not message["executable"]
+            or message["filenames"] != [message["executable"]]
             or message["target"]["src_path"] != target["src_path"]
-            or not profile["debug_assertions"]
+            or profile["debug_assertions"] is not True
             or profile["opt_level"] != self.optimization[test or row.get("kind") == "test"]
             or not set(row.get("features", ())) <= set(message["features"])
+            or ("resolved_features" in row and sorted(message["features"]) != row["resolved_features"])
         ):
             raise ValueError(f"wrong profile, feature or executable for {pkg}:{name}")
         path = Path(message["executable"])
         if test:
-            path.relative_to(self.root / "build" / "debug")
+            verify_test_path(path.relative_to(self.root), pkg, name)
         elif path != self.root / "target" / "debug" / name:
             raise ValueError("wrong product output path")
         return Executable.bind(path), message["features"]
@@ -406,7 +469,13 @@ class Worker:
         if binary.sha256 != existing.sha256:
             raise ValueError(f"product changed while preserving {name}")
         self.products[name] = binary
-        return {"sha256": binary.sha256, "features": sorted(features), "profile": "dev"}
+        return {
+            "sha256": binary.sha256,
+            "features": sorted(features),
+            "profile": "dev",
+            "target": name,
+            "executable": binary.path.relative_to(self.root).as_posix(),
+        }
 
     def bind_companions(self, units, row, env):
         """Implement Cargo's runtime binary lookup even with split build and target dirs."""
@@ -418,16 +487,8 @@ class Worker:
             and unit["target"]["kind"] == ["bin"]
             and not unit["profile"]["test"]
         }
-        if any(suite["kind"] == "test" for suite in row["suites"]):
-            required = {
-                name
-                for name in self.ws.members(package, "bin")
-                if not self.ws.targets[package, "bin", name].get("required-features")
-            }
-            if required - names:
-                raise ValueError(
-                    f"missing companion executable for {package}: {sorted(required - names)}"
-                )
+        if names - self.products.keys() != set(row["companions"]):
+            raise ValueError(f"missing or unexpected companion executable for {package}")
         companions = {}
         for name in sorted(names - self.products.keys()):
             binary, _ = self.artifact(units, row, "bin", name, test=False)
@@ -474,6 +535,7 @@ class Worker:
             pkg = row["package"]
             env = self.runtime_env(pkg)
             companions = self.bind_companions(units, row, env)
+            result["product_sha256"] = {name: binary.sha256 for name, binary in self.products.items()}
             result["companion_sha256"] = {name: binary.sha256 for name, binary in companions.items()}
             results = result["suites"] = []
             with expose_products(self.products, self.root / "target") as active:
@@ -489,7 +551,12 @@ class Worker:
                         self.deadline,
                         self.tripwire,
                     )
-                    results.append(dict(proof, features=sorted(features)))
+                    results.append(dict(
+                        proof,
+                        features=sorted(features),
+                        profile="test",
+                        executable=binary.path.relative_to(self.root).as_posix(),
+                    ))
             result.update(
                 expected_cases=sum(s["expected_cases"] for s in results),
                 passed_cases=sum(s["passed_cases"] for s in results),

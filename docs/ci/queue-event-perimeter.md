@@ -60,7 +60,13 @@ candidate and its exact tree.
    fixture. The group uses the actual non-Rust and containment predicates
    from the protected base via `native_trusted.py` and `queue_tool_build.py`.
 3. `aggregate-ci-lane-history.yml` and `post-merge-status.yml` are manual
-   only. Their writers verify a single open same-repository proposal with the
+   only. Unchanged payloads skip publication. Missing decisions, PR numbers
+   or heads fail an attempted publication. Only a regeneration at the live
+   tip with no status changes can close an older marked status proposal.
+   The sweep rechecks ancestry and identity and leaves drafts, forks,
+   unmarked or moved proposals untouched. The history snapshot keeps its
+   original observations. New lanes start at policy floors with zero samples.
+   Writers verify a single open same-repository proposal with the
    expected base, branch, PR number and head. They carry no Actions write
    privilege. A generated PR requires normal review and native admission.
    If an event is suppressed or awaits approval, hold the proposal. Do not

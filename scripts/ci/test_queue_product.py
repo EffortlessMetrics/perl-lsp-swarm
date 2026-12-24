@@ -239,6 +239,21 @@ class SelectionTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "mandatory runtime cases"):
                             runner.require_cases(suites[key], expected - {name} | {"unrelated"})
 
+    def test_gated_lsp_suites_have_runnable_feature_contexts(self):
+        required = {
+            "error_recovery_analysis_tests": ("expose_lsp_test_api",),
+            "execute_command_mutation_hardening_public_api_tests": ("legacy-runner",),
+            "test_api_protocol_product_exclusion_tests": ("expose_lsp_test_api",),
+            "utf16_round_trip_tests": ("utf16-complete",),
+            "workspace_e2e_test": ("expose_lsp_test_api", "workspace"),
+            "workspace_uri_edge_cases_test": ("expose_lsp_test_api", "workspace"),
+        }
+        for name, features in required.items():
+            with self.subTest(target=name):
+                plan = self.selected(f"crates/perl-lsp-rs/tests/{name}.rs")
+                actual = [f for pkg, _, target, f in self.cases(plan) if pkg == "perl-lsp-rs" and target == name]
+                self.assertEqual(actual, [features])
+
     def test_supported_portfolio_is_nonempty_without_all_features(self):
         broad = self.selected("Cargo.lock")
         expected = self.cases(broad)
@@ -373,6 +388,24 @@ class SelectionTests(unittest.TestCase):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_lsp_limits_are_local_to_the_selected_harness(self):
+        base = {"RUST_TEST_THREADS": "4"}
+
+        def env(kind, name, package="perl-lsp-rs"):
+            return runner.suite_env(package, {"kind": kind, "name": name}, base)
+
+        library = env("lib", "perl_lsp")
+        self.assertEqual(library["RUST_MIN_STACK"], str(16 << 20))
+        self.assertEqual(library["RUST_TEST_THREADS"], "2")
+        self.assertEqual(env("test", "lsp_behavioral_tests"), library)
+        for name in ("pending_parse_provider_freshness_tests", "pull_diagnostics_freshness_tests"):
+            self.assertEqual(env("test", name), {"RUST_TEST_THREADS": "2"})
+        for name in ("semantic_definition", "lsp_api_contracts"):
+            self.assertEqual(env("test", name), {"RUST_TEST_THREADS": "1"})
+        self.assertEqual(env("lib", "perl_lsp", "other"), base)
+        self.assertEqual(env("test", "perl_lsp"), {"RUST_TEST_THREADS": "2"})
+        self.assertEqual(base, {"RUST_TEST_THREADS": "4"})
+
     def test_runtime_requires_exact_case_identities_and_nonzero_execution(self):
         log = "ok a\nignored b\n"
         summary = "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;\n"
@@ -469,6 +502,7 @@ class EvidenceTests(unittest.TestCase):
                 "package_id": "perllsp-v1",
                 "features": ["default"],
                 "executable": str(target),
+                "filenames": [str(target)],
             }
             worker = object.__new__(runner.Worker)
             worker.root = root
@@ -490,6 +524,8 @@ class EvidenceTests(unittest.TestCase):
                 [],
                 [record, record],
                 [dict(record, package_id="stale")],
+                [dict(record, filenames=[])],
+                [dict(record, filenames=[str(root / "other")])],
                 [dict(record, profile=dict(record["profile"], test=True))],
                 [dict(record, profile=dict(record["profile"], opt_level="3"))],
                 [dict(record, executable=str(root / "target/release/perllsp"))],
@@ -499,6 +535,33 @@ class EvidenceTests(unittest.TestCase):
             target.unlink()
             with self.assertRaises(OSError):
                 bind([record])
+
+    def test_a_foreign_test_binary_inside_the_build_directory_is_not_a_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            folder = root / "build/debug/build/demo/0123456789abcdef/out"
+            folder.mkdir(parents=True)
+            worker = object.__new__(runner.Worker)
+            worker.root = root
+            worker.optimization = {True: "0"}
+            target = {"kind": ["test"], "name": "my-case", "src_path": "tests/original.rs"}
+            worker.ws = type("Fixture", (), {
+                "packages": {"demo": {"id": "demo-v1"}},
+                "targets": {("demo", "test", "my-case"): target},
+            })()
+
+            def bind(executable):
+                path = folder / executable
+                path.write_bytes(b"binary")
+                path.chmod(0o755)
+                record = dict(target=target, executable=str(path), package_id="demo-v1", features=[],
+                              profile=dict(test=True, opt_level="0", debug_assertions=True), filenames=[str(path)])
+                return worker.artifact([record], {"package": "demo"}, "test", "my-case")
+
+            bind("my_case-0123456789abcdef")
+            for wrong in ("other-0123456789abcdef", "my_case-ffffffffffffffff", "my_case"):
+                with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                    bind(wrong)
 
     def test_missing_cargo_result_refuses_even_after_artifacts(self):
         artifact = json.dumps({"reason": "compiler-artifact"})

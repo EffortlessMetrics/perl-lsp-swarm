@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -16,6 +15,7 @@ import tomllib
 
 import yaml
 
+import native_receipts
 from native_policy import reviewed_checks, run_control
 from native_trusted import evaluate as trusted_checks
 
@@ -134,6 +134,7 @@ def producer(data):
     for step in result["steps"]:
         name = step.get("id")
         condition = {
+            "rust": "github.event_name == 'merge_group'",
             "just": "github.event_name == 'merge_group'",
             "qualification": "github.event_name == 'merge_group'",
             "final": "always()",
@@ -185,8 +186,21 @@ def formatting(subject, output):
     receipt = output / "formatter.json"
     producer = "scripts/ci/rustfmt_check.py"
 
+    # The PR runner image supplies stable Cargo and rustfmt. No proxy may
+    # install the repository compiler just to enumerate or format packages.
+    admission = subject["phase"] == "admission"
+    env = dict(os.environ, RUSTUP_AUTO_INSTALL="0", CARGO_NET_OFFLINE="true")
+    if admission:
+        installed = subprocess.check_output(["rustup", "toolchain", "list"], text=True, env=env)
+        pin = "1.100.0"
+        pinned = any(line.startswith(pin + "-") for line in installed.splitlines())
+        env["RUSTUP_TOOLCHAIN"] = pin if pinned else "stable"
+
     def tool(name):
-        return subprocess.check_output(["rustup", "which", name], text=True).strip()
+        return subprocess.check_output(["rustup", "which", name], text=True, env=env).strip()
+
+    cargo = tool("cargo")
+    env["PATH"] = os.pathsep.join((str(Path(cargo).parent), env["PATH"]))
 
     args = [
         "--root",
@@ -198,15 +212,22 @@ def formatting(subject, output):
         "--candidate-tree-sha",
         subject["tree"],
         "--cargo",
-        shutil.which("cargo"),
+        cargo,
         "--rustfmt",
         tool("rustfmt"),
-        "--rustc",
-        tool("rustc"),
+        *(["--formatter-only"] if admission else ["--rustc", tool("rustc")]),
     ]
-    subprocess.run([sys.executable, producer, *args], check=True)
+    try:
+        subprocess.run([sys.executable, producer, *args], check=True, env=env, stdout=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        if receipt.is_file():
+            failure = read(receipt)
+            for key in ("instrument_failures", "findings"):
+                for item in failure.get(key, [])[:10]:
+                    print(f"  | {json.dumps(item)[:1000]}", file=sys.stderr)
+        raise
     subprocess.run(
-        [sys.executable, "scripts/ci/verify_rustfmt_receipt.py", "--producer", producer, *args], check=True
+        [sys.executable, "scripts/ci/verify_rustfmt_receipt.py", "--producer", producer, *args], check=True, env=env
     )
 
 
@@ -358,6 +379,7 @@ def perform(phase, packet, output):
         row["status"] = "failed"
         try:
             execute(name, packet, output, token)
+            row["reports"] = native_receipts.reports(name, packet, output)
             row["status"] = "passed"
         finally:
             row["seconds"] = round(time.monotonic() - start, 3)
@@ -370,9 +392,11 @@ def verify(packet, current, steps, evidence):
     group = current["phase"] == "qualification"
     require(not group or packet["run_attempt"] == "1", "cannot certify replayed qualification")
     for name in STEPS:
-        required = group or name not in ("qualification", "just")
+        required = group or name not in ("qualification", "just", "rust")
+        expected = "success" if required else "skipped"
         require(
-            steps[name]["outcome"] == ("success" if required else "skipped"), f"wrong {name} step outcome"
+            steps[name].get("outcome") == steps[name].get("conclusion") == expected,
+            f"wrong {name} step outcome or conclusion",
         )
     phases = ["admission", "qualification"] if group else ["admission"]
     require([e["phase"] for e in evidence] == phases, "phase evidence differs")
@@ -383,15 +407,47 @@ def verify(packet, current, steps, evidence):
         require(all(r["status"] == "passed" for r in item["results"]), "incomplete checks")
 
 
+def check_retained(packet, steps, evidence, output):
+    subject = packet["subject"]
+    require(
+        os.environ["GITHUB_JOB"] == "result"
+        and os.environ["GITHUB_WORKFLOW_REF"] == f"{packet['repo']}/{WORKFLOW}@{os.environ['GITHUB_REF']}"
+        and os.environ["GITHUB_WORKFLOW_SHA"] == steps["source"]["outputs"]["commit"] == subject["head"],
+        "wrong workflow, job or checkout",
+    )
+    expected = {"subject": ("subject", "plan"), **{e["phase"]: (e["phase"],) for e in evidence}}
+    for name, reports in expected.items():
+        for stem in reports:
+            require(
+                steps[name]["outputs"][stem + "_sha256"] == native_receipts.digest(output / f"{stem}.json"),
+                f"missing or changed {stem} step evidence",
+            )
+    for item in evidence:
+        for row in item["results"]:
+            require(
+                row["reports"] == native_receipts.reports(row["id"], packet, output),
+                f"changed {row['id']} evidence",
+            )
+
+
+def publish(path, output, *stems):
+    # Native step outputs survive a rewrite of the files in RUNNER_TEMP.
+    with open(path, "a", encoding="utf-8") as stream:
+        for stem in stems:
+            print(f"{stem}_sha256={native_receipts.digest(output / (stem + '.json'))}", file=stream)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["plan", "admission", "qualification", "final"])
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     output = args.output.resolve()
+    step_file = os.environ.pop("GITHUB_OUTPUT", None)
     packet = plan(read(output / "subject.json"))
     if args.action == "plan":
         save(output / "plan.json", packet)
+        publish(step_file, output, "subject", "plan")
         print(
             f"{packet['subject']['phase']} on {packet['subject']['head']} "
             f"({len(packet['paths'])} changed paths): {', '.join(packet['obligations'])}"
@@ -400,13 +456,15 @@ def main():
     require(packet == read(output / "plan.json"), "selection drift")
     if args.action != "final":
         perform(args.action, packet, output)
+        publish(step_file, output, args.action)
         return
     phase = packet["subject"]["phase"]
-    steps = json.loads(os.environ["STEP_OUTCOMES"])
+    steps = json.loads(os.environ["STEP_OUTCOMES"], object_pairs_hook=unique)
     evidence = [read(output / "admission.json")]
     if phase == "qualification":
         evidence.append(read(output / "qualification.json"))
     verify(packet, read(output / "current.json"), steps, evidence)
+    check_retained(packet, steps, evidence, output)
     if phase == "qualification":
         product_report = read(output / "product-run.json")
         validate_product(packet, read(output / "product-plan.json"), product_report)

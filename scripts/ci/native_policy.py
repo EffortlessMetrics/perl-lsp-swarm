@@ -357,6 +357,14 @@ def changed_tests(paths):
     return chosen
 
 
+# The other selected scripts all use the native unittest case ledger.
+SCRIPT_PROTOCOLS = (
+    "test_pre_push_validation_child",
+    "test-rebuild-11983-reject-identities",
+    "test_dap_nullability_inventory",
+)
+
+
 def script_test(name, output):
     path = Path("scripts/tests", name + ".py")
     if name == "test_pre_push_validation_child":
@@ -526,6 +534,7 @@ def run_control(check, packet, output):
         )
         if not {
             "test_native_queue",
+            "test_native_receipts",
             "test_queue_subject",
             "test_queue_product",
             "test_queue_product_runtime",

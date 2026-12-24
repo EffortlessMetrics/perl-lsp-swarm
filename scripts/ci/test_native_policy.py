@@ -35,13 +35,21 @@ class Transfer(unittest.TestCase):
             dict(
                 target=target["name"].replace("-", "_"),
                 args=target["args"],
-                expected_cases=1,
-                passed_cases=1,
+                expected_cases=len(names),
+                passed_cases=len(names),
+                expected_names=names,
+                passed_names=names,
+                ignored_names=[],
+                ignored_sha256=queue_product.runner.case_digest([]),
                 ignored_cases=0,
                 sha256="a" * 64,
-                case_sha256="b" * 64,
+                case_sha256=queue_product.runner.case_digest(names),
             )
             for target in targets
+            for names in [
+                sorted(a for a in target["args"] if not a.startswith("-"))
+                if "--exact" in target["args"] else ["actual"]
+            ]
         ]
         prepared = {}
         for target in targets:
@@ -58,12 +66,22 @@ class Transfer(unittest.TestCase):
             dict(args=["--ignored"]),
             dict(sha256="b" * 64),
             dict(ignored_cases=1),
+            dict(passed_names=["other"]),
+            dict(ignored_names=["unexpected"]),
+            dict(expected_names=["duplicate", "duplicate"], expected_cases=2),
             dict(passed_cases=0, expected_cases=0),
             dict(passed_cases=0),
             dict(sha256=""),
             dict(case_sha256=None),
         ):
             with patch.dict(rows[0], change), self.assertRaises((ValueError, TypeError)):
+                check(rows)
+
+        exact = next(row for row in rows if "--exact" in row["args"])
+        replacement = [*exact["expected_names"][:-1], "substituted"]
+        with patch.dict(exact, expected_names=replacement, passed_names=replacement,
+                        case_sha256=queue_product.runner.case_digest(replacement)):
+            with self.assertRaisesRegex(ValueError, "census"):
                 check(rows)
 
     def test_editor_controls_follow_product_and_require_server_identity(self):

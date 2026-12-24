@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-from queue_product_run import Executable, SUMMARY, artifacts, evidence, execute, listed
+from queue_product_run import Executable, SUMMARY, artifacts, evidence, execute, listed, verify_census, verify_test_path
 
 SCRIPT = Path("scripts/ci/required-merge-surface.sh")
 RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
@@ -83,7 +83,9 @@ def prepare(commands, env):
                 and u["executable"]
             ]
             path = Path(item["executable"])
-            if not path.is_relative_to(Path(env["CARGO_BUILD_BUILD_DIR"])):
+            build_root = Path(env["CARGO_BUILD_BUILD_DIR"])
+            verify_test_path(Path("build") / path.relative_to(build_root), package, name)
+            if item["filenames"] != [item["executable"]] or not item["profile"]["debug_assertions"]:
                 raise ValueError("foreign merge surface executable")
             prepared[name] = Executable.bind(path).sha256
         products[package] = {
@@ -105,6 +107,9 @@ def validate(source, packet):
     if expected != Counter((row["target"], tuple(row["args"]), row["sha256"]) for row in rows):
         raise ValueError("missing or substituted merge surface execution")
     for row in rows:
+        args = row["args"]
+        required = [arg for arg in args if not arg.startswith("-")] if "--exact" in args else []
+        verify_census(row, required)
         if not (
             type(row["expected_cases"]) is int
             and type(row["passed_cases"]) is int

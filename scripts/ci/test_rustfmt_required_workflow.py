@@ -477,7 +477,7 @@ class NativeFormatterTests(unittest.TestCase):
         from unittest.mock import patch
         with patch.object(sys, "path", [str(ROOT / "scripts" / "ci"), *sys.path]):
             import native_queue
-        subject = {"head": "b" * 40, "tree": "c" * 40}
+        subject = {"head": "b" * 40, "tree": "c" * 40, "phase": "qualification"}
         evidence = Path("evidence")
         with patch.object(native_queue.subprocess, "check_output", return_value="/fixture/tool"), \
                 patch.object(native_queue.subprocess, "run") as invoked:
@@ -490,6 +490,8 @@ class NativeFormatterTests(unittest.TestCase):
                                              "--producer", script])
         args = produce.args[0][2:]
         self.assertEqual(args, verify.args[0][4:])
+        self.assertIn("--rustc", args)
+        self.assertNotIn("--formatter-only", args)
         for option, expected in [("--candidate-sha", subject["head"]),
                                  ("--candidate-tree-sha", subject["tree"]),
                                  ("--receipt", evidence / "formatter.json")]:

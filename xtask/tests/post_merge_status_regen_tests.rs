@@ -156,7 +156,7 @@ fn test_gate_registry_policy_does_not_require_status_check()
     Ok(())
 }
 
-/// A post-merge workflow must exist that regenerates status subsystem files on push to master.
+/// Operators must be able to regenerate the status subsystem files on demand.
 #[test]
 fn test_post_merge_status_workflow_exists() {
     let root = project_root();
@@ -165,7 +165,7 @@ fn test_post_merge_status_workflow_exists() {
     assert!(
         workflow_path.exists(),
         "Missing post-merge status workflow at .github/workflows/post-merge-status.yml.\n\
-         This workflow is required to auto-regenerate status files after merges.\n\
+         This workflow regenerates status files on request.\n\
          See issue #2296 and issue #2801."
     );
 }
@@ -421,14 +421,8 @@ fn test_post_merge_workflow_guards_stale_queued_run_publication()
         .find(|step| step_name(step) == "Verify generated proposal")
         .ok_or("open-pr must verify the published identity")?;
     let guard = verification.get("if").and_then(Value::as_str).ok_or("verification guard")?;
-    for condition in [
-        "steps.freshness.outputs.publish == 'true'",
-        "steps.create-pr.outputs.pull-request-number != '0'",
-        "steps.create-pr.outputs.pull-request-number != ''",
-    ] {
-        if !guard.contains(condition) {
-            return Err(format!("verification lost condition {condition}").into());
-        }
+    if guard != "steps.freshness.outputs.publish == 'true'" {
+        return Err("every publication must verify its outputs, including absent PR numbers".into());
     }
 
     // The sweep identifies proposals by a machine-readable marker in the PR
