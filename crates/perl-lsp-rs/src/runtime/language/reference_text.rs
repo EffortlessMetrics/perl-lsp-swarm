@@ -1435,7 +1435,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn text_tier_keeps_code_after_regex_hash() -> Result<(), Box<dyn Error>> {
         // #19207: code after `s/#.*//;` on the same line is proven Code by the
         // region index and must survive, while a real comment stays dropped.
