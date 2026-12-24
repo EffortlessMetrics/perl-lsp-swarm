@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import sys
@@ -168,6 +169,8 @@ class SelectionTests(unittest.TestCase):
             ("perl-parser", "test", "perl_parse_cli", ("cli",)),
             ("perl-parser-core", "test", "postfix_hash_slice_tests", ()),
             ("perl-lsp-rs", "test", "lsp_smoke", ()),
+            ("perl-lsp-rs", "test", "lsp_api_contracts", ()),
+            ("perl-lsp-rs", "test", "semantic_definition", ()),
             (
                 "perl-lsp-rs",
                 "test",
@@ -181,6 +184,47 @@ class SelectionTests(unittest.TestCase):
         shared = self.selected("crates/perl-workspace/src/lib.rs")
         self.assertTrue({"perllsp", "perl-dap"} <= set(shared["runtime_packages"]))
         self.assertIn("xtask", self.ws.affected({"perl-parser"}))
+
+    def test_lsp_smoke_requires_the_actual_cases_including_registry_only_edits(self):
+        registry = Path("crates/perl-lsp-rs/tests/lsp_client_support_registry.rs")
+        declared = set(re.findall(r"^#\[test\]\s+fn (\w+)\(", registry.read_text(), re.M))
+        self.assertEqual(set(selector.REGISTRY_CASES), declared)
+        children = Path("xtask/src/tasks/lsp_smoke_atomic.rs").read_text()
+        for path in (
+            "crates/perl-ast/src/lib.rs",
+            "crates/perl-dap/src/lib.rs",
+            "crates/perl-lsp-rs-core/src/lib.rs",
+            "Cargo.lock",
+            "policy/lsp-client-support.toml",
+            "docs/project/status/lsp_clients.md",
+            "docs/how-to/EDITOR_SETUP.md",
+            "docs/receipts/lsp-clients/actual/vim.json",
+            "vscode-extension/README.md",
+            registry.as_posix(),
+        ):
+            with self.subTest(path=path):
+                plan = self.selected(path)
+                suites = {
+                    s["name"]: s
+                    for r in plan["obligations"]
+                    if r.get("package") == "perl-lsp-rs"
+                    for s in r.get("suites", ())
+                }
+                self.assertNotIn("lsp_client_support_registry", suites)
+                api = suites["lsp_api_contracts"]["required_cases"]
+                self.assertEqual(api, ["test_text_document_sync_option_keys_use_lsp_camel_case"])
+                semantic = set(suites["semantic_definition"]["required_cases"])
+                additional = semantic - {"client_support_registry::" + name for name in declared}
+                self.assertEqual(len(semantic), 4 + len(declared))
+                self.assertEqual(len(additional), 4)
+                for name in additional:
+                    self.assertIn('"' + name + '"', children)
+                for key in ("lsp_api_contracts", "semantic_definition"):
+                    expected = set(suites[key]["required_cases"])
+                    runner.require_cases(suites[key], expected)
+                    for name in expected:
+                        with self.assertRaisesRegex(ValueError, "mandatory runtime cases"):
+                            runner.require_cases(suites[key], expected - {name} | {"unrelated"})
 
     def test_supported_portfolio_is_nonempty_without_all_features(self):
         broad = self.selected("Cargo.lock")

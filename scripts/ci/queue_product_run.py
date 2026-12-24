@@ -164,6 +164,12 @@ def evidence(expected, ignored, records, output, filtered=0):
     }
 
 
+def require_cases(suite, runnable):
+    missing = set(suite.get("required_cases", ())) - runnable
+    if missing:
+        raise ValueError(f"missing mandatory runtime cases in {suite['name']}: {sorted(missing)}")
+
+
 def run_suite(binary, suite, pkg, cwd, env, active, deadline, tripwire):
     def run(*args):
         for artifact in [binary, *active]:
@@ -202,6 +208,7 @@ def run_suite(binary, suite, pkg, cwd, env, active, deadline, tripwire):
             ignored = set()
         if not cases - ignored:
             raise ValueError(f"{pkg}:{suite['name']} has no runnable cases")
+        require_cases(suite, cases - ignored)
         for module in suite.get("required_modules", filters):
             if not any(name.startswith(module) for name in cases - ignored):
                 raise ValueError(f"missing runnable module {module} in {pkg}:{suite['name']}")

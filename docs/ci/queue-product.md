@@ -84,6 +84,15 @@ and [#9151](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/9151).
 The old universal all-features compilation is replaced by explicit supported
 configurations. Reverse consumers receive compile coverage and named behavioral
 widening. This is not an exhaustive run of every integration test of every consumer.
+The [LSP smoke gate](../../xtask/src/tasks/lsp_smoke_atomic.rs) names
+textDocumentSync camelCase, four definition cases and the support registry.
+Those `required_cases` must appear in the runnable lists, even when a
+different test could replace one in the count. The registry is also included
+in `semantic_definition`. When those same sources would run twice in one
+feature context the worker keeps the combined suite. The registry ledger,
+its source document, named evidence, generated status and receipt paths
+select the gate independently of Cargo source changes.
+
 [Gate policy](../../.ci/gate-policy.yaml) and the
 [locked parser targets](../../.ci/parser-integration-targets.json) supply
 retained test names and feature contexts. Package groups share compilation only

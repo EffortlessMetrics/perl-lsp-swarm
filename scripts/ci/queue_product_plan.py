@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+import tomllib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -121,12 +122,38 @@ GATE_TESTS = {
     "lsp_tier_a",
     "lsp_tier_b",
 }
+# Required behavior children of xtask's lsp_smoke_atomic (#8063). The registry
+# is compiled into semantic_definition, including its Unix-only symlink guard.
+REGISTRY_CASES = (
+    "client_registry_matches_documented_editor_population",
+    "client_registry_rejects_claim_inflation_and_missing_evidence",
+    "protocol_profiles_are_bound_to_the_named_client_and_scenario",
+    "registry_schema_rejects_unknown_persisted_fields",
+    "bridge_boundaries_do_not_misrepresent_lsp_as_mcp_or_native_zed_registration",
+    "generated_client_status_is_fresh",
+    "repository_paths_reject_absolute_traversal_and_untracked_files",
+    "repository_paths_reject_symlink_escape",
+    "executable_receipt_schema_accepts_actual_client_and_rejects_relabeling",
+    "executable_receipt_schema_rejects_failed_assertions_and_missing_product_artifact",
+    "executable_subjects_require_reachable_source_and_bound_bytes",
+    "executable_transcripts_require_existing_matching_bytes",
+)
+SMOKE_CASES = {
+    "lsp_api_contracts": ("test_text_document_sync_option_keys_use_lsp_camel_case",),
+    "semantic_definition": (
+        "semantic_definition_tests::definition_finds_scalar_variable_declaration",
+        "semantic_definition_tests::definition_finds_subroutine_declaration",
+        "semantic_definition_tests::definition_resolves_scoped_variables",
+        "semantic_definition_tests::definition_handles_package_qualified_calls",
+        *("client_support_registry::" + name for name in REGISTRY_CASES),
+    ),
+}
 # Additional runtime contracts from rust_small_proof::CARGO_STEPS, #17855,
 # #19598 and #19486 not already named by the gate catalog or parser manifest.
 SMOKE = {
     "perl-parser": ("parser_accuracy_e2e", "parser_accuracy_nodekind_vocabulary"),
     "perl-parser-core": ("postfix_hash_slice_tests",),
-    "perl-lsp-rs": ("lsp_smoke", "lsp_features_snapshot_test"),
+    "perl-lsp-rs": ("lsp_smoke", "lsp_features_snapshot_test", *SMOKE_CASES),
     "perllsp": ("lsp_critic_native_only_process",),
     "perl-lsp-ux-tests": ("ux_process_lifecycle_e2e",),
     DAP: ("dap_exact_session_matrix", "dap_lifecycle_matrix_tests"),
@@ -306,10 +333,32 @@ class Selection:
     bins: set[tuple[str, str]] = field(default_factory=set)
 
 
+def registry_changed(root, paths):
+    source = "policy/lsp-client-support.toml"
+    if any(
+        path.startswith("docs/receipts/lsp-clients/")
+        or path
+        in {
+            source,
+            "docs/project/status/lsp_clients.md",
+            "xtask/src/tasks/lsp_smoke_atomic.rs",
+            "crates/perl-lsp-rs/tests/lsp_client_support_registry.rs",
+        }
+        for path in paths
+    ):
+        return True
+    registry = tomllib.loads((root / source).read_text(encoding="utf-8"))
+    evidence = {e["path"] for client in registry["client"] for e in client["evidence"]}
+    evidence.add(registry["meta"]["source_document"])
+    return not evidence.isdisjoint(paths)
+
+
 def select(ws, paths, installed, policy_paths=None):
     # A covered Rust test body still contributes to the workflow-policy path set.
     policy_paths = paths if policy_paths is None else policy_paths
     scope = Selection(vim=requires_vim(policy_paths))
+    if "perl-lsp-rs" in ws.packages and registry_changed(ws.root, policy_paths):
+        scope.tests.update(("perl-lsp-rs", name) for name in SMOKE_CASES)
     if "xtask" in ws.packages:
         if any(path.startswith(CONTROL + BUILD) for path in policy_paths):
             scope.tests.update(("xtask", name) for name in WORKFLOW_CONTRACTS)
@@ -634,6 +683,20 @@ def plan(ws, scope, portfolio, covered=frozenset()):
         )
 
     for (pkg, features), members in sorted(selected.items()):
+        # The same Rust registry source is also an auto-discovered integration
+        # root. Only fold it when both would run in this exact feature context.
+        if pkg == "perl-lsp-rs" and ("test", "semantic_definition") in members:
+            source = Path(ws.targets[pkg, "test", "semantic_definition"]["src_path"])
+            if (
+                '#[path = "lsp_client_support_registry.rs"]\nmod client_support_registry;'
+                not in source.read_text(encoding="utf-8")
+            ):
+                raise ValueError("semantic_definition lost its client registry")
+            key = "test", "lsp_client_support_registry"
+            if key in members:
+                standalone = Path(ws.targets[pkg, *key]["src_path"])
+                if standalone == source.with_name("lsp_client_support_registry.rs"):
+                    members.remove(key)
         args = ["test", "--locked", "--no-run", "-p", pkg, *feature_args(features)]
         suites = []
         for kind, name in sorted(members):
@@ -646,6 +709,8 @@ def plan(ws, scope, portfolio, covered=frozenset()):
                     item["required_modules"] = sorted(CONTROL_MODULES | scope.xtask_modules)
                 elif scope.xtask_modules:
                     item["module_filters"] = sorted(scope.xtask_modules)
+            if pkg == "perl-lsp-rs" and kind == "test" and name in SMOKE_CASES:
+                item["required_cases"] = sorted(SMOKE_CASES[name])
             if kind == "test" and (pkg, name) == CHANGIE:
                 item.update(
                     include_ignored=True, required_case="official_renderer_exercises_the_advisory_cli"
