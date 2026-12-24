@@ -2,7 +2,7 @@
 """Declared hosted formatter producer inventory (#9959).
 
 One claim: after protected rustfmt parity, the advisory meta shard must not
-re-execute `fmt`. Live merge blocking stays on required Rust Small (#9127);
+re-execute `fmt`. The native result runs formatter verification on both PRs and groups;
 the dedicated `Rust formatting` job stays the advisory receipt producer;
 local `fmt` / `rustfmt_staged` stay shift-left; PR Smoke `pr-fast` overlap
 stays #9166.
@@ -46,7 +46,7 @@ RUST_SMALL_LANE_JOBS = frozenset(
 )
 PARITY_REASON_NEEDLES = (
     "advisory receipt-producing dedicated formatter",
-    "perl lsp rust small result",
+    "perl lsp ci result",
 )
 
 
@@ -245,7 +245,7 @@ def undeclared_hosted_formatter_sites(workflows: dict[str, str]) -> list[str]:
     """Return undeclared workspace-formatter executions across hosted workflows.
 
     Declared producers of the workspace rustfmt fact:
-    - required Rust Small lanes (`cargo fmt --all -- --check`, #9127)
+    - manual rollback Rust Small lanes (`cargo fmt --all -- --check`, #9127)
     - dedicated `rust-formatting` (`rustfmt_check.py` receipts)
     - advisory PR Smoke `pr-fast` overlap (#9166)
     """
@@ -362,7 +362,7 @@ def validate_hosted_formatter_inventory(
         or entry.get("job") != DEDICATED_JOB_ID
     ):
         raise AssertionError(
-            "dedicated formatter context must remain advisory; live blocking stays on Rust Small"
+            "dedicated formatter context must remain advisory; the native result owns formatting"
         )
     reason = str(entry.get("reason", "")).lower()
     missing = [needle for needle in PARITY_REASON_NEEDLES if needle not in reason]
