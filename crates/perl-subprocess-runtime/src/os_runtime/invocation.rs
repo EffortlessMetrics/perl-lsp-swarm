@@ -1,7 +1,5 @@
 #[cfg(windows)]
-use super::windows::{
-    resolve_cmd_exe, resolve_windows_program, windows_quote_for_cmd, windows_requires_cmd_shell,
-};
+use super::windows::{resolve_cmd_exe, resolve_windows_program, windows_requires_cmd_shell};
 use crate::SubprocessError;
 use std::process::Command;
 
@@ -15,9 +13,9 @@ use std::process::Command;
 ///   `CMDEXTVERSION`, `CMDCMDLINE`, `HIGHESTNUMANODENUMBER`.
 /// - Undocumented pseudo-variables that cmd.exe never exports to the
 ///   environment block: `__CD__`, `__APPDIR__`.
-/// - Variables cmd.exe supplies itself when the parent has none, as when an
-///   editor launches the language server directly: `PROMPT` (`$P$G`) and
-///   `PATHEXT`.
+/// - Variables cmd.exe defines itself when the parent has none, as when an
+///   editor launches the language server directly: `PROMPT` (`$P$G`),
+///   `PATHEXT` and `COMSPEC`.
 ///
 /// Names that begin with `=` (`%=C:%`, `%=ExitCode%`) are handled by a prefix
 /// rule in [`is_cmd_defined`], because the per-drive set is open-ended and
@@ -36,6 +34,7 @@ const CMD_SUPPLIED_VARIABLES: &[&str] = &[
     "__APPDIR__",
     "PROMPT",
     "PATHEXT",
+    "COMSPEC",
 ];
 
 /// Whether cmd.exe would treat `name` as defined for `%NAME%` command-line expansion.
@@ -64,6 +63,38 @@ fn cmd_would_expand(arg: &str, env_lookup: impl Fn(&str) -> bool) -> bool {
     })
 }
 
+/// The per-token-quoted `/C` command line for `tokens` (program first).
+#[cfg(any(windows, test))]
+fn cmd_command_line(tokens: &[&str]) -> String {
+    tokens
+        .iter()
+        .map(|token| super::cmd_quote::windows_quote_for_cmd(token))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The text the guard refuses, if any: the first token that cmd.exe would
+/// expand, or else the assembled `command_line`.
+///
+/// The assembled line is checked as well because cmd.exe's `%` pass ignores
+/// quotes, so a span can pair across tokens: `x%TEMP:` and `=%` are each
+/// harmless, but `"x%TEMP:" "=%"` is a replacement-form span on `TEMP`.
+#[cfg(any(windows, test))]
+fn cmd_percent_refusal(
+    tokens: &[&str],
+    command_line: &str,
+    env_lookup: impl Fn(&str) -> bool,
+) -> Option<String> {
+    tokens
+        .iter()
+        .find(|token| cmd_would_expand(token, &env_lookup))
+        .map(|token| format!("{token:?}"))
+        .or_else(|| {
+            cmd_would_expand(command_line, &env_lookup)
+                .then(|| format!("the assembled command line {command_line:?}"))
+        })
+}
+
 /// Resolve `(program, args)` into a spawnable [`Command`], failing closed on
 /// Windows when the program cannot be resolved to a safe absolute path.
 ///
@@ -85,7 +116,8 @@ fn cmd_would_expand(arg: &str, env_lookup: impl Fn(&str) -> bool) -> bool {
 ///
 /// Batch wrappers are launched as `cmd.exe /D /V:OFF /S /C <payload>` where
 /// `<payload>` is composed in *cmd.exe* quoting conventions
-/// ([`windows_quote_for_cmd`]: per-token `"…"`, `""` doubling, `%` verbatim).
+/// ([`windows_quote_for_cmd`](super::cmd_quote::windows_quote_for_cmd):
+/// per-token `"…"`, `""` doubling, `%` verbatim).
 /// It is therefore appended with `CommandExt::raw_arg` — std's default MSVC
 /// escaping would rewrite the payload's `"` into `\"`, which cmd.exe does not
 /// understand, and after `/S` quote-stripping the program token became
@@ -96,8 +128,9 @@ fn cmd_would_expand(arg: &str, env_lookup: impl Fn(&str) -> bool) -> bool {
 /// `bat_wrapper_arguments_round_trip_through_real_cmd_spawn` in `crate::tests`.
 ///
 /// `%` has no command-line escape in cmd.exe: a `%NAME%` span naming a defined
-/// environment variable would be silently substituted before the child sees it,
-/// so such arguments are refused (fail closed) rather than corrupted.
+/// environment variable, or a name cmd.exe supplies itself, would be silently
+/// substituted before the child sees it, so such arguments are refused (fail
+/// closed) rather than corrupted.
 pub(crate) fn resolve_command_invocation(
     program: &str,
     args: &[&str],
@@ -123,20 +156,17 @@ pub(crate) fn resolve_command_invocation(
             // has no command-line escape. Pass such arguments through and the tool
             // silently receives the substituted text — fail closed with the
             // offending argument named instead (#17371, #17437).
-            for arg in std::iter::once(resolved_program.as_str()).chain(args.iter().copied()) {
-                if cmd_would_expand(arg, |name| std::env::var_os(name).is_some()) {
-                    return Err(SubprocessError::new(format!(
-                        "argument contains a %...% reference that cmd.exe would substitute \
-                         with an environment variable, and % has no command-line escape: \
-                         {arg:?}"
-                    )));
-                }
+            let tokens: Vec<&str> =
+                std::iter::once(resolved_program.as_str()).chain(args.iter().copied()).collect();
+            let command_line = cmd_command_line(&tokens);
+            if let Some(refused) =
+                cmd_percent_refusal(&tokens, &command_line, |name| std::env::var_os(name).is_some())
+            {
+                return Err(SubprocessError::new(format!(
+                    "argument contains a %...% reference that cmd.exe would substitute, \
+                     and % has no command-line escape: {refused}"
+                )));
             }
-            let command_line = std::iter::once(resolved_program.as_str())
-                .chain(args.iter().copied())
-                .map(windows_quote_for_cmd)
-                .collect::<Vec<_>>()
-                .join(" ");
             // /D    - disable AutoRun registry commands.
             // /V:OFF  disable delayed expansion so that !VAR! patterns in
             //       arguments are not expanded even when the caller's
@@ -171,7 +201,10 @@ pub(crate) fn resolve_command_invocation(
 
 #[cfg(test)]
 mod tests {
-    use super::{CMD_SUPPLIED_VARIABLES, cmd_would_expand, is_cmd_defined};
+    use super::{
+        CMD_SUPPLIED_VARIABLES, cmd_command_line, cmd_percent_refusal, cmd_would_expand,
+        is_cmd_defined,
+    };
 
     /// An empty parent environment: the case of an editor that launches the
     /// language server directly, so cmd.exe is the only source of these names.
@@ -206,6 +239,7 @@ mod tests {
             "__APPDIR__",
             "PROMPT",
             "PATHEXT",
+            "COMSPEC",
         ];
         assert_eq!(
             names.len(),
@@ -266,5 +300,43 @@ mod tests {
         assert!(cmd_would_expand(r"--out=%TEMP%\x", lookup));
         assert!(cmd_would_expand(r"--out=%temp%\x", lookup));
         assert!(!cmd_would_expand(r"--out=%TEMP%\x", no_env));
+    }
+
+    /// The production refusal names the first offending token.
+    #[test]
+    fn refusal_names_the_offending_token() {
+        let tokens = [r"C:\tools\wrapper.bat", "--ok", "--label=%__CD__%"];
+        let line = cmd_command_line(&tokens);
+        assert_eq!(
+            cmd_percent_refusal(&tokens, &line, no_env),
+            Some("\"--label=%__CD__%\"".to_string())
+        );
+    }
+
+    /// cmd.exe's `%` pass ignores quotes, so two tokens that are each harmless
+    /// can pair into a replacement-form span on a defined name.
+    #[test]
+    fn refusal_catches_spans_that_pair_across_tokens() {
+        let lookup = |name: &str| name.eq_ignore_ascii_case("TEMP");
+        let tokens = [r"C:\tools\wrapper.bat", "x%TEMP:", "=%"];
+        let line = cmd_command_line(&tokens);
+        assert!(tokens.iter().all(|token| !cmd_would_expand(token, lookup)));
+        let refused = cmd_percent_refusal(&tokens, &line, lookup);
+        assert!(
+            refused.as_deref().is_some_and(|text| text.starts_with("the assembled command line")),
+            "cross-token span must be refused; got {refused:?}"
+        );
+    }
+
+    /// A perlcritic invocation with a format string and a file path passes.
+    #[test]
+    fn refusal_allows_perlcritic_format_with_other_tokens() {
+        let tokens = [
+            r"C:\Strawberry\perl\bin\perlcritic.bat",
+            "--verbose=%f:%l:%c:%s:%p:%m\\n",
+            r"C:\work\lib\Foo.pm",
+        ];
+        let line = cmd_command_line(&tokens);
+        assert_eq!(cmd_percent_refusal(&tokens, &line, no_env), None);
     }
 }
