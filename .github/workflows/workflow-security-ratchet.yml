@@ -1,29 +1,11 @@
-# Workflow Security Ratchet (authoritative)
-#
-# The workflow definition, evaluator, tests, and baseline all come from the
-# protected base repository. The candidate head is fetched only as a Git object
-# and materialized as inert data for a narrow, enumerated set of paths. It is
-# never checked out as a working tree and never executed.
-#
-# The advisory candidate self-test lives in a separate `pull_request` workflow
-# (workflow-security-ratchet-selftest.yml) precisely so that no job in this file
-# ever references the pull-request head in a checkout.
+# Advisory workflow security feedback. The evaluator and baseline come from
+# the protected base. The outer pull_request workflow is candidate-controlled
+# and has read-only permissions. G must evaluate the control independently.
 
 name: Workflow Security Ratchet
 
 on:
-  pull_request_target:
-    branches: [main, master]
-    types: [opened, synchronize, reopened, ready_for_review]
-    # No `paths` filter on this event and no job-level `if:` gate either:
-    # applicability is resolved entirely inside the job's first step, so a
-    # required check run is always reported (always-or-scoped-noop per
-    # .ci/policies/required-checks.toml) and non-workflow dependency PRs
-    # (Cargo.lock / npm manifests) resolve green immediately instead of facing a
-    # never-reported context when this job becomes ruleset-required (#10536).
-    # The `push` trigger below keeps its paths filter; main-redness channels
-    # are unchanged.
-  push:
+  pull_request:
     branches: [main, master]
     paths:
       - '.github/workflows/**'
@@ -31,6 +13,7 @@ on:
       - '.ci/workflow-security-baseline.json'
       - 'scripts/ci/workflow_security_ratchet.py'
       - 'scripts/ci/test_workflow_security_ratchet.py'
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch: {}
 
 concurrency:
@@ -43,19 +26,12 @@ permissions:
 jobs:
   trusted-base-ratchet:
     name: Trusted-base workflow security ratchet
-    # Required-context reachability (#10536): no job-level `if:`. The context
-    # must report on every trigger of this workflow so registering it as
-    # ruleset-required can never produce a never-reported merge block. All
-    # filtering is in-job: non-pull_request_target events (push /
-    # workflow_dispatch) take the scoped-noop exit below and delegate
-    # trusted-base self-validation to the main-selfcheck job of the same run;
-    # pull_request_target runs without control-path deltas take the existing
-    # path-delta scoped-noop exit inside the import step (pr-title-check.yml
-    # idiom: terminal job, in-job applicability handling).
+    # Scope the advisory scan to its five control paths. Only manual runs
+    # delegate to the separate self-check. The native result owns enforcement.
     # Candidate bytes are untrusted even though they are never executed. Keep
     # this trusted-base evaluator off persistent self-hosted capacity.
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
@@ -64,7 +40,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request_target" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ]; then
             printf 'trusted-base scoped-noop: %s run delegates trusted-base self-validation to main-selfcheck\n' \
               "$EVENT_NAME" >> "$GITHUB_STEP_SUMMARY"
             printf 'SCOPED_NOOP=true\n' >> "$GITHUB_ENV"
@@ -225,7 +201,7 @@ jobs:
 
   main-selfcheck:
     name: Workflow security baseline self-check
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

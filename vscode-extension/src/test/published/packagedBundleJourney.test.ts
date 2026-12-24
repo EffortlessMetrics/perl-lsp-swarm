@@ -1298,8 +1298,11 @@ suite('Packaged VSIX bundled-server journey', function () {
         'installed DAP differs from verified VSIX member',
       );
     }
-    if (process.platform === 'linux') {
-      assert.ok(builtDapSha256, 'Linux packaged DAP proof requires the built adapter SHA-256');
+    if (
+      process.platform === 'linux' ||
+      process.env.PERL_LSP_SMOKE_SOURCE_LABEL?.startsWith('rolling-installed-')
+    ) {
+      assert.ok(builtDapSha256, 'packaged DAP proof requires the built adapter SHA-256');
     }
     if (builtDapSha256) {
       assert.match(builtDapSha256, /^[0-9a-f]{64}$/i, 'built DAP SHA-256 is invalid');
