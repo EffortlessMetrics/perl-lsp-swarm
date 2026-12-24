@@ -1,47 +1,15 @@
-# ripr - required receipt gate with advisory static sensor output
-#
-# Badges are repo-scoped public state. This workflow produces diff-scoped PR
-# evidence under target/ripr/ and mutation-routing receipts under target/xtask/.
-#
-# Runner routing (em-ci capability contract, #15889): the workflow targets the
-# `rust-standard` capability pool for non-fork, non-bot PRs and falls back to
-# GitHub-hosted when no current capacity satisfies that pool. Large diffs
-# (27-PR merge trains, 487-file syncs) have historically OOM'd on the
-# GitHub-hosted ubuntu-24.04 runner (~7 GB; evidence: runs 27069450554,
-# 27053186621 (x2), killed at 2 m 21 s with exit 143 (SIGTERM / OOM eviction)),
-# so the honest capacity surfacing matters: "no rust-standard capacity online"
-# is reported as a capacity fact, never as a physical host's power state.
-#
-# The required-check name "ripr+ New Gap Gate" is owned by the result
-# aggregator job at the bottom of this file, matching the branch-protection
-# entry in .ci/policies/required-checks.toml.
-#
-# merge_group added in #1232: required for GitHub merge queue.
-# All evidence lanes compare the event's immutable base SHA with the exact
-# checked-out integration SHA. PR receipts retain the raw event head separately;
-# merge-group receipts leave PR_HEAD_SHA empty because a queue contains multiple PRs.
-# The shared checkout guard refuses unavailable or contradictory event objects.
-
+# #16126: weekly repository scan, plus explicit exact-subject diagnostics.
+# Neither job is an automatic PR, merge-group, push or release prerequisite.
 name: ripr
+run-name: "${{ (github.event_name == 'schedule' || inputs.seed_cache == true) && 'RIPR campaign' || 'RIPR diagnostic' }} ${{ github.sha }}"
 
 on:
-  pull_request:
-    branches: [master, main]
-    types: [opened, synchronize, reopened, ready_for_review]
-  merge_group:
-  push:
-    branches: [master, main]
-  # #12563: seed the ripr rust caches from a main-ref run so hosted PR runs
-  # restore warm artifacts instead of cold-building into the runner-eviction
-  # window. Pull_request runs stay restore-only (docs/ci/cache-policy.md):
-  # PR-created caches are scoped to the PR merge ref and cannot warm other
-  # PRs, they only burn the 10 GB quota.
   schedule:
-    - cron: '23 11 * * *'
+    - cron: '23 11 * * 1'
   workflow_dispatch:
     inputs:
       seed_cache:
-        description: 'Seed the shared RIPR Cargo cache from canonical main/master'
+        description: 'Run the full repository campaign on canonical main/master and seed its caches'
         required: false
         default: false
         type: boolean
@@ -55,11 +23,8 @@ on:
         type: string
 
 concurrency:
-  group: ripr-${{ github.event.pull_request.number || github.ref }}
-  # RIPR is evidence production, not a disposable fast-feedback check. A
-  # newer PR head must queue behind an active analysis instead of terminating
-  # it and turning an infrastructure cancellation into a false red required
-  # check. The latest completed head remains authoritative for its own SHA.
+  # One active campaign. GitHub coalesces pending requests independently of diagnostics.
+  group: ripr-${{ (github.event_name == 'schedule' || inputs.seed_cache == true) && 'campaign' || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -1471,14 +1436,10 @@ jobs:
           key: ripr-plus-receipt-v1-${{ env.RIPR_VERSION }}-${{ github.sha }}-${{ hashFiles('policy/ripr-suppressions.toml') }}
 
   # -------------------------------------------------------------------------
-  # 3. Cache seed (#12563) -- scheduled or explicit canonical main-ref run that
-  # warms the shared ripr rust-cache key so hosted PR runs restore instead of cold-building ~6.5m
-  # into the runner-eviction window. Pull_request runs stay restore-only
-  # (docs/ci/cache-policy.md); this job is the only writer. Builds the same
-  # artifacts the analysis jobs build (ripr binary + xtask).
-  # -------------------------------------------------------------------------
+  # 3. The weekly default-branch campaign is the sole automatic RIPR scan.
+  # Reuse the existing trusted cache writer and publish its own fresh evidence.
   seed-cache:
-    name: Seed ripr rust cache
+    name: RIPR repository campaign
     if: >-
       (github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.seed_cache == true)) &&
@@ -1496,6 +1457,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Toolchain (rust-toolchain.toml pins 1.100.0)
         run: rustc --version
@@ -1513,7 +1477,7 @@ jobs:
         run: cargo install ripr --git "$RIPR_GIT_REPOSITORY" --rev "$RIPR_GIT_REV" --locked
 
       - name: Build xtask
-        run: cargo build -p xtask --locked
+        run: cargo build -p xtask --locked --bin xtask
 
       # #16126: ripr derives its fact cache from the workspace root, so it
       # lands inside the per-run checkout and never survives. Point it at the
@@ -1524,23 +1488,50 @@ jobs:
       - name: Point ripr's fact cache outside the workspace
         run: echo "RIPR_CACHE_DIR=$RUNNER_TEMP/ripr-facts" >> "$GITHUB_ENV"
 
-      # #16126: until now this job warmed only the cargo cache, so ripr's own
-      # fact cache had no writer anywhere and every analysis lane paid the cold
-      # ~31 minutes. Run the repo-wide scan once here, on main, so the lanes
-      # restore it. This is the same command ripr.yml already runs twice per
-      # analysis job; it produces no receipt anyone consumes from this job.
-      - name: Warm the ripr fact cache
+      - name: Analyze the requested repository subject
+        id: analysis
         run: |
-          # The gap verdict belongs to the analysis lanes and the required
-          # check, not to the seeder -- the lanes already spell this the same
-          # way, guarding generation with `|| RIPR_FAILED=1` so a finding still
-          # yields artifacts. A finding here must not cost the whole warm
-          # cache, and a partial scan still leaves sound entries: each one is
-          # keyed on its own content, so a later lane hits only where the
-          # inputs match and recomputes everything else.
-          status=0
-          cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json || status=$?
-          echo "repo-wide scan exit: $status"
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -s policy/ripr-suppressions.toml
+          receipt=target/receipts/quality/ripr-plus.json
+          producer=target/receipts/quality/ripr-badge-producer.json
+          rm -f "$receipt" "$producer"
+          cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json
+          # Never substitute zero for omitted, malformed or stale counts. The
+          # packet's suppressed total is separate from actionable findings.
+          unresolved=$(jq -ers --arg sha "$GITHUB_SHA" '
+            def count: type == "number" and . >= 0 and floor == .;
+            select(length == 1) | .[0] |
+            select(.schema_version == 2 and .kind == "ripr_plus_baseline" and
+                   .head == $sha and .root == "." and .suppressions.invalid_patterns == [] and
+                   (.counts | [.unsuppressed_exposure_gaps, .unsuppressed_test_efficiency_findings,
+                               .suppressed_exposure_gaps, .suppressed_test_efficiency_findings] |
+                               all(.[]; count)) and
+                   .unresolved == .active_unresolved and
+                   .active_unresolved == (.counts.unsuppressed_exposure_gaps +
+                                          .counts.unsuppressed_test_efficiency_findings) and
+                   .suppressed_unresolved == (.counts.suppressed_exposure_gaps +
+                                              .counts.suppressed_test_efficiency_findings)) |
+            .unresolved' "$receipt")
+          printf '{"schema_version":1,"kind":"ripr_badge_producer","head":"%s","root":".","source_format":"ripr-plus repo-badge-json","ripr_version":"%s"}\n' "$GITHUB_SHA" "$RIPR_VERSION" > "$producer"
+          outcome=clean
+          if [ "$unresolved" != 0 ]; then
+            outcome=findings
+            echo "::warning::$unresolved actionable RIPR findings. CI maintainer triage and severity disposition required (#16126)."
+          fi
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+          echo "RIPR $outcome on $GITHUB_SHA ($unresolved actionable). See #16126 for triage." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish completed analysis
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ripr-campaign-${{ github.run_attempt }}-${{ github.sha }}-${{ steps.analysis.outputs.outcome }}
+          path: |
+            target/receipts/quality/ripr-plus.json
+            target/receipts/quality/ripr-badge-producer.json
+          retention-days: 30
+          if-no-files-found: error
 
       # Read the size into the log. docs/ci/cache-policy.md budgets against a
       # 10 GB account-wide quota and this entry's size on this repository was
@@ -1574,7 +1565,7 @@ jobs:
           key: ripr-facts-${{ env.RIPR_VERSION }}-${{ github.sha }}
 
   # -------------------------------------------------------------------------
-  # 4. Result aggregator -- owns the "ripr+ New Gap Gate" required-check name.
+  # 4. Manual diagnostic verdict only. A campaign has its own evidence.
   # -------------------------------------------------------------------------
   ripr:
     name: ripr+ New Gap Gate
@@ -1583,7 +1574,7 @@ jobs:
       - ripr-selfhosted
       - ripr-github
       - ripr-fallback
-    if: always()
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.seed_cache != true
     runs-on: ubuntu-latest
     # #16431: the retrieval budget is 660s minus the 60s finalization reserve
     # (~600s of bounded log/annotation retrieval). The previous 300s budget
