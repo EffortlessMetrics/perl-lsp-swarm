@@ -787,9 +787,17 @@ sub helper_function {
     assert!(symbols.is_array());
 
     let syms = symbols.as_array().ok_or("Expected symbols array")?;
-    assert!(syms.iter().any(|s| s["name"] == "MyApp"));
-    assert!(syms.iter().any(|s| s["name"] == "new"));
-    assert!(syms.iter().any(|s| s["name"] == "method1"));
+    let members = syms
+        .iter()
+        .find(|symbol| symbol["name"] == "MyApp")
+        .and_then(|symbol| symbol["children"].as_array())
+        .ok_or("MyApp must own its members")?;
+    for name in ["new", "method1"] {
+        assert!(
+            members.iter().any(|child| child["name"] == name),
+            "MyApp must contain {name}: {members:?}"
+        );
+    }
     Ok(())
 }
 

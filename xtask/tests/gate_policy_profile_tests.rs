@@ -473,11 +473,13 @@ fn package_args(command: &str) -> Vec<String> {
         .collect()
 }
 
-const DAP_HELPER_TARGETS: [&str; 5] = [
+const DAP_HELPER_TARGETS: [&str; 7] = [
     "eval_ref_cache_miss_resume_tests",
     "dap_evaluate_comprehensive_tests",
     "dap_variable_reference_hardening_tests",
     "pause_signal_delivery_tests",
+    "dap_capability_advertising_tests",
+    "dap_step_through_tests",
     // Not feature-gated; the #18491 entry-stop stackTrace regression proof
     // must execute on this required lane (PR #18536 review F1).
     "dap_entry_stop_stack_trace_18491",
@@ -697,6 +699,9 @@ fn lsp_unit_lanes_partition_the_surface_exactly() -> Result<(), Box<dyn std::err
                  changes what is executed"
             );
         }
+        // Presence checks cannot detect a flag added to only one lane (the
+        // exact divergence the identical-flags contract warns about), so the
+        // non-package flag sequence is compared across lanes below.
 
         // The union check below is satisfied by any partition of the surface,
         // including swapping the two lanes or collapsing everything into one.
@@ -725,6 +730,35 @@ fn lsp_unit_lanes_partition_the_surface_exactly() -> Result<(), Box<dyn std::err
 
         seen.extend(packages);
     }
+
+    // Flag-set equality: strip each lane's package selection (`-p <crate>`
+    // pairs) and require the remaining token sequences to be identical, so
+    // a flag added to one lane (for example an extra `--test` selection)
+    // fails here instead of silently changing what one lane executes.
+    let flag_sequence = |lane_name: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let lane = parsed
+            .gates
+            .iter()
+            .find(|gate| gate.name == lane_name)
+            .ok_or_else(|| format!("gate '{lane_name}' must exist"))?;
+        let tokens: Vec<&str> = lane.command.split_whitespace().collect();
+        let mut flags = Vec::new();
+        let mut index = 0;
+        while index < tokens.len() {
+            if tokens[index] == "-p" {
+                index += 2;
+                continue;
+            }
+            flags.push(tokens[index].to_string());
+            index += 1;
+        }
+        Ok(flags)
+    };
+    assert_eq!(
+        flag_sequence("unit_lsp_core_full")?,
+        flag_sequence("unit_lsp_full")?,
+        "LSP unit lanes must run under identical flags; only their package sets may differ"
+    );
 
     let mut deduped = seen.clone();
     deduped.sort();

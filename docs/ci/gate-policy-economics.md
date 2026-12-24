@@ -4,8 +4,10 @@
 
 `.ci/gate-policy.yaml` defines **what executes**; `policy/ci-lanes.toml` defines **what
 it costs and why**. This doc is the cross-reference between the two. The mapping
-itself lives in `scripts/ci/validate_gate_lane_mapping.py` so it can be checked by
-running:
+itself lives in `.ci/gate-policy.yaml`: each gate block carries a `lanes: [...]`
+field, which is the single owner of that gate's lane assignment.
+`scripts/ci/validate_gate_lane_mapping.py` derives the mapping from it and
+checks it, and this doc's lane table, by running:
 
 ```bash
 python3 scripts/ci/validate_gate_lane_mapping.py
@@ -87,15 +89,16 @@ required check. See
 
 The two lists above partition the lane set: 14 mapped + 12 unmapped = 26 lanes,
 matching the count block. Both are checkable against
-`scripts/ci/validate_gate_lane_mapping.py` and `policy/ci-lanes.toml`; if the
+the `lanes:` fields in `.ci/gate-policy.yaml` (via `scripts/ci/validate_gate_lane_mapping.py`) and `policy/ci-lanes.toml`; if the
 arithmetic stops reconciling, this page has drifted from its stated authority.
 
 ---
 
 ## What this PR does not do
 
-- Does **not** add fields to `.ci/gate-policy.yaml`. The mapping table lives in the
-  validator script so the policy file's existing schema and parser are unchanged.
+- Does **not** keep a second copy of the mapping in the validator script. The
+  `lanes:` field in `.ci/gate-policy.yaml` is the only place a gate's lane is
+  declared (#19553); the gate runner's serde structs ignore the extra key.
 - Does **not** create a separate workflow or branch-protection context for
   `clippy_tests_kernel`. The gate runs inside the existing advisory `pr-smoke`
   invocation; its `required: true` setting is enforced by the pr-fast runner,
@@ -109,14 +112,21 @@ arithmetic stops reconciling, this page has drifted from its stated authority.
 
 When you add a new gate to `.ci/gate-policy.yaml`:
 
-1. Open `scripts/ci/validate_gate_lane_mapping.py`.
-2. Add an entry to `GATE_TO_LANE_MAP`:
-   ```python
-   "your_new_gate": {"lanes": ["lane_id_from_ci_lanes_toml"]},
+1. Add a `lanes:` field to the gate's block in `.ci/gate-policy.yaml`, naming
+   lane keys from `policy/ci-lanes.toml` (a flow list; use two entries when the
+   gate runs in two lanes):
+   ```yaml
+   - name: your_new_gate
+     tier: pr_fast
+     lanes: [lane_id_from_ci_lanes_toml]
    ```
-3. Run `python3 scripts/ci/validate_gate_lane_mapping.py` to confirm.
+2. Add the gate to its lane's row in the lane table above.
+3. If the gate depends on another gate, record that in
+   `.ci/gate-shard-execution.json` (`requires`); dependencies are not lane data,
+   and the validator rejects execution rows that name a gate absent from the policy.
+4. Run `python3 scripts/ci/validate_gate_lane_mapping.py` to confirm.
 
 When a gate runs inside an existing workflow lane, map it to that lane rather than
 creating a duplicate economics row. When you add a new lane to `policy/ci-lanes.toml`
-and want one or more gates to roll up under it, update the validator's mapping table.
-The lane key in `ci-lanes.toml` is the `lanes:` value in the validator.
+and want one or more gates to roll up under it, set those gates' `lanes:` field in
+`.ci/gate-policy.yaml`. The lane key in `ci-lanes.toml` is the `lanes:` value.

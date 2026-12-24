@@ -496,7 +496,8 @@ class DeadlineCancelTest(unittest.TestCase):
         reaper = (
             ROOT / ".github" / "workflows" / "policy-validators-nano-reaper.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn("schedule:", reaper)
+        self.assertIn("  workflow_dispatch: {}", reaper)
+        self.assertNotIn("  schedule:", reaper)
         self.assertNotIn("pull_request", reaper)
         self.assertIn("actions: write", reaper)
         self.assertNotIn("actions/checkout", reaper)
@@ -577,10 +578,13 @@ class DecisionTableTest(unittest.TestCase):
         self.assertIn('"$nano"', result)
         self.assertIn('"$HOSTED_RESULT"', result)
 
-    def test_workflow_paths_cover_decision_table(self):
+    def test_decision_table_is_an_explicit_diagnostic(self):
         text = read_workflow()
-        self.assertIn(f"- '{AGGREGATE_SCRIPT}'", text)
-        self.assertIn(f"- '{CONTRACT_TEST_FILE}'", text)
+        self.assertIn("  workflow_dispatch: {}", text)
+        self.assertNotIn("  pull_request:", text)
+        self.assertNotIn("  merge_group:", text)
+        self.assertIn(AGGREGATE_SCRIPT, job_block(text, DIAGNOSTIC_JOB))
+        self.assertIn(CONTRACT_TEST_FILE, job_block(text, RESULT_JOB))
 
     def test_full_truth_table_verdict_depends_only_on_hosted_success(self):
         statuses = ("success", "failure", "skipped", "cancelled", "pending", "timed_out", "")

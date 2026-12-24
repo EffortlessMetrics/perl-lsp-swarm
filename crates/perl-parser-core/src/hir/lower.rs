@@ -4528,15 +4528,16 @@ impl<'a> BodyBuilder2<'a> {
             // Compound declarations such as `my $x += $x` can put a cloned
             // assignment in `initializer` instead. Its LHS is the declaration
             // place, not a second ordinary occurrence or a second write.
-            // The repetition operator is the exception: `my $value x= 3`
-            // keeps the generic declaration shape (a simple declaration
-            // assignment of the `x=` result) pinned by
-            // repetition_assignment_preserves_hir_declaration_reachability,
-            // so it falls through to the generic initializer branch below.
+            // Every compound operator reads its own LHS, including the
+            // repetition assignment `my $value x= 3` (`$value = $value x 3`),
+            // so it lowers once as a read-modify-write against the declared
+            // place exactly like `+=`. An earlier exception routed `x=`
+            // through the generic initializer branch and produced
+            // `AssignMode::Simple` with a write-only place, which hides the
+            // read of the previous value from every downstream consumer.
             (Some(init_node), _)
                 if !is_legacy_call
                     && initializer_is_target_assignment(init_node, binding_node)
-                    && !matches!(&init_node.kind, NodeKind::Assignment { op, .. } if op == "x=")
                     && binding.is_some() =>
             {
                 binding.map(|id| self.lower_assignment_with_declared_place(init_node, id))
