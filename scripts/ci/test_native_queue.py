@@ -24,6 +24,10 @@ from native_policy import group_checks
 
 
 class NativeResult(unittest.TestCase):
+    def test_held_installer_must_be_rejected(self):
+        """#10065. Remove this single failure after the protected group refuses to land."""
+        self.fail("Expected #10065 installer refusal on the actual protected merge group")
+
     def setUp(self):
         self.subject = {
             "phase": "qualification",
