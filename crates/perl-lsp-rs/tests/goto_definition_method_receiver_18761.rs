@@ -738,10 +738,14 @@ sub main {
     return Runner->new->run;
 }
 
+sub again {
+    return __PACKAGE__->new->run;
+}
+
 1;
 "#;
 
-/// A constructor chain (`Runner->new->run`) resolves to the class: `new`
+/// A constructor chain (`Runner->new->run`, `__PACKAGE__->new->run`) resolves to the class: `new`
 /// returns an instance of its receiver's class, so the receiver is known.
 #[test]
 fn constructor_chain_resolves_to_constructor_class() -> TestResult {
@@ -763,5 +767,18 @@ fn constructor_chain_resolves_to_constructor_class() -> TestResult {
         })
     });
     assert!(lands_on_run, "Runner->new->run must land on `sub run`, got: {}", describe(&result));
+
+    let (line, character) = pos_of(CONSTRUCTOR_CHAIN_PM, "->run", 1)?;
+    let result = goto_def(&mut harness, &uri, line, character + 2)?;
+    let lands_on_run = result.as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item.pointer("/range/start/line").and_then(Value::as_u64) == Some(u64::from(decl_line))
+        })
+    });
+    assert!(
+        lands_on_run,
+        "__PACKAGE__->new->run must land on `sub run`, got: {}",
+        describe(&result)
+    );
     Ok(())
 }

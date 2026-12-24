@@ -1601,7 +1601,13 @@ fn infer_receiver_package_with_chains(
     receiver_packages: &std::collections::HashMap<String, String>,
 ) -> Option<String> {
     infer_receiver_package(object, current_pkg, receiver_packages)
+        .map(|package| resolve_package_token(package, current_pkg))
         .or_else(|| infer_chained_receiver_package(object, current_pkg, receiver_packages, ast))
+}
+
+/// `__PACKAGE__` names the package it appears in.
+fn resolve_package_token(package: String, current_pkg: &str) -> String {
+    if package == "__PACKAGE__" { current_pkg.to_string() } else { package }
 }
 
 fn infer_chained_receiver_package(
@@ -1627,7 +1633,10 @@ fn infer_chained_receiver_package(
         return None;
     }
 
-    let mut package = infer_receiver_package(innermost, current_pkg, receiver_packages)?;
+    let mut package = resolve_package_token(
+        infer_receiver_package(innermost, current_pkg, receiver_packages)?,
+        current_pkg,
+    );
     let accessor_index = super::type_inference::accessor_isa_index(ast);
     for hop in hops.iter().rev() {
         // `Pkg->new` / `$self->new` returns an instance of the receiver's
@@ -3701,6 +3710,8 @@ mod method_receiver_resolution_tests {
         let source = "package Runner;\nsub go { return Other::Thing->new->run; }\n";
         require_pkg(source, "Runner", "run", Some("Other::Thing"))?;
         let source = "package Runner;\nsub go { my ($self) = @_; return $self->new->run; }\n";
+        require_pkg(source, "Runner", "run", Some("Runner"))?;
+        let source = "package Runner;\nsub go { return __PACKAGE__->new->run; }\n";
         require_pkg(source, "Runner", "run", Some("Runner"))
     }
 
