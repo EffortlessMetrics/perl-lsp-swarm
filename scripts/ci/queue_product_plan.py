@@ -11,8 +11,10 @@ import yaml
 
 if __package__:
     from . import run_parser_integration as parser
+    from .queue_product_inputs import BUILD, CONTROL, STATUS, VIM_INPUTS, requires_vim
 else:
     import run_parser_integration as parser
+    from queue_product_inputs import BUILD, CONTROL, STATUS, VIM_INPUTS, requires_vim
 
 
 # Extra behavioral edges mirror xtask/src/tasks/ci_scope.rs::WIDENER_RULES.
@@ -53,6 +55,54 @@ CHANGIE_INPUTS = {
     "xtask/src/main.rs",
     "xtask/src/tasks/changelog.rs",
     "xtask/tests/changelog_advisory_render.rs",
+}
+# xtask/src/tasks/ci_scope.rs::is_xtask_policy_guarded_input. These are
+# additional behavioral edges. A path may still have a Cargo owner below.
+VIM_CONTRACTS = tuple(
+    f"vim_host_{topic}_contract"
+    for topic in ("runner", "diagnostics", "freshness", "lifecycle", "recovery", "save_format")
+)
+WORKFLOW_CONTRACTS = ("main_history_event_workflow_contract", "required_context_binding_contract")
+GUARDED = {
+    ".ci/schemas/ci-route-plan.v1.schema.json": ("ci_route_plan_canonical",),
+    "crates/perl-lsp-rs/tests/core_facade_contract.rs": ("lsp_internal_dependency_layers",),
+    "scripts/ci/classify-ripr-lane-termination": (
+        "ripr_e1_gap_precision_recall",
+        "classifier_scale",
+        "ripr_new_gap_gate_workflow",
+    ),
+    "vscode-extension/package.json": ("vscode_extension_types_fence",),
+    ".github/dependabot.yml": ("vscode_extension_types_fence",),
+    ".github/workflows/badge-endpoints.yml": ("badge_ripr_version_contract",),
+    ".github/workflows/post-merge-status.yml": (
+        "post_merge_status_cache_contract",
+        "post_merge_status_regen_tests",
+    ),
+    ".github/workflows/ripr.yml": (
+        "badge_ripr_version_contract",
+        "quality_ci_wiring_policy",
+        "ripr_new_gap_gate_workflow",
+        "workflow_draft_snapshot_supersession",
+        "workflow_head_freshness_supersession",
+    ),
+    ".github/workflows/release.yml": (
+        "release_artifact_size_disposition",
+        "release_package_channel_fanout",
+        "release_publication_ordering",
+    ),
+    ".github/workflows/vim-hermetic-host.yml": VIM_CONTRACTS,
+}
+MANIFEST_MODULES = {
+    "tasks::release_artifact_check::",
+    "tasks::check_version_sync::",
+    "tasks::publish_manifest_check::",
+}
+CONTROL_MODULES = {
+    "tasks::gates::",
+    "tasks::ci_scope::",
+    "tasks::workflow_policy_lint::",
+    "tasks::workflow_trigger_lint::",
+    "tasks::publication_sync::",
 }
 GATES = ".ci/gate-policy.yaml"
 MANIFEST = ".ci/parser-integration-targets.json"
@@ -251,13 +301,31 @@ class Selection:
     tests: set[tuple[str, str]] = field(default_factory=set)
     wide: set[str] = field(default_factory=set)
     ux: bool = False
+    vim: bool = False
+    xtask_modules: set[str] = field(default_factory=set)
     bins: set[tuple[str, str]] = field(default_factory=set)
 
 
-def select(ws, paths, installed):
-    scope = Selection()
+def select(ws, paths, installed, policy_paths=None):
+    # A covered Rust test body still contributes to the workflow-policy path set.
+    policy_paths = paths if policy_paths is None else policy_paths
+    scope = Selection(vim=requires_vim(policy_paths))
+    if "xtask" in ws.packages:
+        if any(path.startswith(CONTROL + BUILD) for path in policy_paths):
+            scope.tests.update(("xtask", name) for name in WORKFLOW_CONTRACTS)
+        if any(path.startswith(STATUS) for path in policy_paths):
+            scope.bins.add(("xtask", "generated-status-contract"))
+        if any(path.startswith(VIM_INPUTS) for path in policy_paths):
+            scope.tests.update(("xtask", name) for name in VIM_CONTRACTS)
     for path in sorted(paths):
         pkg, relative = ws.source_owner(path)
+        scope.tests.update(("xtask", name) for name in GUARDED.get(path, ()))
+        if path.startswith("crates/") and path.endswith("/Cargo.toml"):
+            scope.xtask_modules.update(MANIFEST_MODULES)
+        if path == ".github/workflows/release.yml":
+            scope.xtask_modules.add("tasks::release_artifact_check::")
+        if not pkg and path.startswith(VIM_INPUTS):
+            continue
         if path in CHANGIE_INPUTS:
             scope.tests.add(CHANGIE)
             if not pkg:
@@ -419,6 +487,12 @@ def plan(ws, scope, portfolio, covered=frozenset()):
             else:
                 suite(pkg, "test", name, features)
 
+    if scope.xtask_modules:
+        suite("xtask", "bin", "xtask")
+    if scope.wide and "xtask" in all_names:
+        for name in set(WORKFLOW_CONTRACTS).union(*GUARDED.values()):
+            integration("xtask", name)
+        suite("xtask", "bin", "generated-status-contract")
     if scope.wide and (CHANGIE[0], "test", CHANGIE[1]) in ws.targets:
         integration(*CHANGIE)
     if (scope.ux or scope.wide) and UX in all_names:
@@ -460,8 +534,9 @@ def plan(ws, scope, portfolio, covered=frozenset()):
 
     affected = ws.affected(owners)
     workload = owners | {pkg for pkg, _ in selected}
-    for binary, consumers in (("perllsp", LSP | {DAP}), (DAP, {DAP})):
-        if binary in all_names and consumers & workload:
+    for binary, consumers in (("perllsp", LSP | {DAP}), (DAP, {DAP}), ("xtask", set())):
+        editor = (scope.vim or scope.wide) and binary in {"perllsp", "xtask"}
+        if binary in all_names and (editor or consumers & workload):
             if binary not in ws.members(binary, "bin"):
                 raise ValueError(f"missing product {binary}")
             local = ws.packages[binary]["features"]
@@ -566,6 +641,11 @@ def plan(ws, scope, portfolio, covered=frozenset()):
             if kind != "lib":
                 args.append(name)
             item = {"kind": kind, "name": name}
+            if (pkg, kind, name) == ("xtask", "bin", "xtask"):
+                if pkg in owners:
+                    item["required_modules"] = sorted(CONTROL_MODULES | scope.xtask_modules)
+                elif scope.xtask_modules:
+                    item["module_filters"] = sorted(scope.xtask_modules)
             if kind == "test" and (pkg, name) == CHANGIE:
                 item.update(
                     include_ignored=True, required_case="official_renderer_exercises_the_advisory_cli"

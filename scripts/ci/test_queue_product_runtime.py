@@ -287,6 +287,8 @@ fn invokes_exact_binary() -> Result<(), Box<dyn std::error::Error>> {
         self.write("xtask/Cargo.toml", '[package]\nname="xtask"\nversion="0.1.0"\nedition="2024"\n')
         self.write("xtask/src/main.rs", "fn main() {}\n" + GOOD)
         self.write("xtask/tests/ci_subject.rs", GOOD)
+        for target in queue.selector.WORKFLOW_CONTRACTS:
+            self.write(f"xtask/tests/{target}.rs", GOOD)
         for path in owners:
             self.write(path, fixture)
         self.call("cargo", "generate-lockfile", "--offline")
@@ -329,14 +331,14 @@ fn invokes_exact_binary() -> Result<(), Box<dyn std::error::Error>> {
         self.assertEqual(scoped["covered_test_modules"], owners)
         self.assertEqual(scoped["source"], [])
         (row,) = scoped["obligations"]
-        (suite,) = row["suites"]
+        suite = next(s for s in row["suites"] if s["name"] == "changelog_advisory_render")
         self.assertTrue(suite["include_ignored"])
         self.assertEqual(suite["required_case"], required)
         self.env.pop("CHANGIE_ARCHIVE", None)
         self.assertIn("CHANGIE_ARCHIVE", self.invoke("run", False, *flags)["error"])
         self.env.update(CHANGIE_ARCHIVE=str(surface), QUEUE_PRODUCT_ROOT=str(self.tmp / "another"))
         proof = self.invoke("run", True, *flags)
-        self.assertEqual(proof["passed_cases"], 2)
+        self.assertEqual(proof["passed_cases"], 2 + len(queue.selector.WORKFLOW_CONTRACTS))
         self.assertEqual(proof, self.invoke("verify", True, *flags))
         proof["results"][0]["suites"][0]["ignored_cases"] = 1
         self.receipt.write_text(json.dumps(proof))
@@ -355,6 +357,36 @@ fn invokes_exact_binary() -> Result<(), Box<dyn std::error::Error>> {
         receipt.update(head=self.head, head_at_receipt=self.head)
         surface.write_text(json.dumps(receipt))
         self.assertEqual(self.invoke("plan", True, *flags)["plan"]["source"], ["xtask"])
+
+    def test_release_route_runs_exact_module_and_refuses_a_missing_or_ignored_module(self):
+        self.write("Cargo.toml", MANIFEST.replace('["sensor"', '["xtask", "sensor"'))
+        self.write("xtask/Cargo.toml", '[package]\nname="xtask"\nversion="0.1.0"\nedition="2024"\n')
+        release = ".github/workflows/release.yml"
+        for target in queue.selector.WORKFLOW_CONTRACTS + queue.selector.GUARDED[release]:
+            self.write(f"xtask/tests/{target}.rs", GOOD)
+        for i, fixture in enumerate((GOOD, "", "#[ignore] " + GOOD)):
+            self.write(
+                "xtask/src/main.rs",
+                "fn main() {}\n"
+                "mod tasks { pub mod release_artifact_check { " + fixture + " } }\n"
+                "mod other { mod tasks { mod release_artifact_check {\n"
+                '#[test] fn unrelated() -> Result<(), String> { Err("wrong module".into()) }\n'
+                "} } }\n",
+            )
+            self.call("cargo", "generate-lockfile", "--offline")
+            self.base = self.commit()
+            self.write(release, f"# release fixture {i}\n")
+            self.head = self.commit()
+            self.env["QUEUE_PRODUCT_ROOT"] = str(self.tmp / f"release-{i}")
+            proof = self.invoke("run", i == 0)
+            if i:
+                self.assertEqual(proof["status"], "not_proven")
+                self.assertIn("no runnable cases", proof["error"])
+            else:
+                self.assertEqual(self.invoke("verify"), proof)
+                suite = proof["results"][0]["suites"][0]
+                self.assertEqual(suite["module_filters"], ["tasks::release_artifact_check::"])
+                self.assertEqual(suite["passed_cases"], 1)
 
     def test_first_rejection_stops_follow_on_without_retry(self):
         marker = self.tmp / "first"
@@ -487,7 +519,11 @@ fn child_writes_its_own_report() -> std::io::Result<()> {
         self.assertIn("nested Cargo build attempted", result["error"])
 
     def test_base_policy_is_reloaded_and_does_not_lose_the_old_change_side(self):
-        for name in (queue.PLANNER, "scripts/ci/run_parser_integration.py"):
+        for name in (
+            queue.PLANNER,
+            "scripts/ci/run_parser_integration.py",
+            "scripts/ci/queue_product_inputs.py",
+        ):
             self.write(name, (WORKSPACE / name).read_text(encoding="utf-8"))
         self.base = self.commit()
         self.git("mv", "sensor/tests/second.rs", "sensor/tests/new_name.rs")

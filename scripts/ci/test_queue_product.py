@@ -52,10 +52,98 @@ class SelectionTests(unittest.TestCase):
             "tests/test_docs_agents_contract_workflows.py",
             "scripts/bash_binary.py",
         )
-        self.assertEqual(self.selected(*paths, installed=False)["obligations"], [])
+        initial = self.selected(*paths, installed=False)
+        self.assertFalse(initial["source"] or initial["wide"])
+        self.assertEqual(
+            self.cases(initial),
+            {("xtask", "test", name, ()) for name in selector.WORKFLOW_CONTRACTS},
+        )
         self.assertEqual(set(self.selected(*paths)["consumers"]), set(self.ws.packages))
         mixed = self.selected(*paths, "crates/perl-token/tests/conformance_guards.rs", installed=False)
         self.assertIn(("perl-token", "test", "conformance_guards", ()), self.cases(mixed))
+
+    def test_non_cargo_inputs_reach_their_exact_xtask_integration_owners(self):
+        for path, target in (
+            (".ci/schemas/ci-route-plan.v1.schema.json", "ci_route_plan_canonical"),
+            ("crates/perl-lsp-rs/tests/core_facade_contract.rs", "lsp_internal_dependency_layers"),
+            ("scripts/ci/classify-ripr-lane-termination", "ripr_e1_gap_precision_recall"),
+            ("scripts/ci/classify-ripr-lane-termination", "classifier_scale"),
+            ("vscode-extension/package.json", "vscode_extension_types_fence"),
+            (".github/dependabot.yml", "vscode_extension_types_fence"),
+            (".ci/policies/required-checks.toml", "required_context_binding_contract"),
+            (".github/workflows/post-merge-status.yml", "post_merge_status_regen_tests"),
+            (".github/workflows/release.yml", "release_package_channel_fanout"),
+            (".github/workflows/badge-endpoints.yml", "badge_ripr_version_contract"),
+            (".github/workflows/ripr.yml", "workflow_head_freshness_supersession"),
+            (".github/workflows/vim-hermetic-host.yml", "vim_host_save_format_contract"),
+        ):
+            with self.subTest(path=path, target=target):
+                plan = self.selected(path)
+                self.assertIn(("xtask", "test", target, ()), self.cases(plan))
+                self.assertFalse(plan["wide"])
+        paths = (
+            "crates/perl-lsp-rs/tests/core_facade_contract.rs",
+            ".github/workflows/post-merge-status.yml",
+            "vscode-extension/package.json",
+        )
+        scope = selector.select(self.ws, paths, True)
+        covered = {("xtask", "post_merge_status_regen_tests")}
+        plan = selector.plan(self.ws, scope, self.policy, covered)
+        self.assertEqual(plan["covered_by_merge_surface"], [["xtask", "post_merge_status_regen_tests"]])
+        cases = self.cases(plan)
+        self.assertNotIn(("xtask", "test", "post_merge_status_regen_tests", ()), cases)
+        for package, target in (
+            ("perl-lsp-rs", "core_facade_contract"),
+            ("xtask", "lsp_internal_dependency_layers"),
+            ("xtask", "vscode_extension_types_fence"),
+            ("xtask", "post_merge_status_cache_contract"),
+        ):
+            self.assertIn((package, "test", target, ()), cases)
+
+    def test_manifest_modules_never_narrow_an_independent_source_obligation(self):
+        def xtask_suite(*paths):
+            plan = self.selected(*paths)
+            return next(
+                s
+                for r in plan["obligations"]
+                for s in r.get("suites", ())
+                if s["kind"] == "bin" and s["name"] == "xtask"
+            )
+
+        manifest = "crates/perl-token/Cargo.toml"
+        release = ".github/workflows/release.yml"
+        self.assertEqual(xtask_suite(release)["module_filters"], ["tasks::release_artifact_check::"])
+        self.assertEqual(
+            set(xtask_suite(manifest, release)["module_filters"]), selector.MANIFEST_MODULES
+        )
+        full = xtask_suite(manifest, "xtask/src/tasks/ci_scope.rs")
+        self.assertNotIn("module_filters", full)
+        self.assertEqual(
+            set(full["required_modules"]), selector.CONTROL_MODULES | selector.MANIFEST_MODULES
+        )
+        status = self.cases(self.selected("docs/project/status/index.md"))
+        self.assertEqual(status, {("xtask", "bin", "generated-status-contract", ())})
+
+    def test_vim_production_and_editor_inputs_prepare_both_normal_binaries_once(self):
+        for path in (
+            "crates/perl-lsp-perltidy/src/lib.rs",
+            "crates/perl-parser-core/Cargo.toml",
+            "crates/perl-workspace/build.rs",
+            "scripts/test/vim-host-driver.vim",
+            "xtask/src/vim_host_run.rs",
+            ".github/workflows/vim-hermetic-host.yml",
+        ):
+            with self.subTest(path=path):
+                plan = self.selected(path)
+                ids = [row["id"] for row in plan["obligations"]]
+                for binary in ("perllsp", "xtask"):
+                    self.assertEqual(ids.count("build:" + binary), 1)
+        for path in (
+            "docs/intro.md",
+            "xtask/tests/vim_host_runner_contract.rs",
+            "crates/pkg/tests/a.rs",
+        ):
+            self.assertFalse(selector.requires_vim([path]))
 
     def test_rename_delete_and_mixed_helper_widen_the_same_package(self):
         exact = "crates/perl-dap/tests/eval_ref_cache_miss_resume_tests.rs"
@@ -250,6 +338,18 @@ class EvidenceTests(unittest.TestCase):
             runner.evidence(set(), set(), "", "")
         with self.assertRaises(ValueError):
             runner.listed("a: test\na: test\n")
+        names = "tasks::target::a: test\nother::tasks::target::a: test\n"
+        self.assertEqual(runner.listed(names, ["tasks::target::"]), {"tasks::target::a"})
+        with self.assertRaises(ValueError):
+            runner.listed(names + names, ["tasks::target::"])
+        self.assertEqual(
+            runner.evidence({"a", "b"}, {"b"}, log, summary.replace("0 filtered", "3 filtered"), 3)[
+                "passed_cases"
+            ],
+            1,
+        )
+        with self.assertRaises(ValueError):
+            runner.evidence({"a", "b"}, {"b"}, log, summary, 3)
 
     def test_replaced_missing_or_nonexecutable_preparation_refuses(self):
         with tempfile.TemporaryDirectory() as tmp:

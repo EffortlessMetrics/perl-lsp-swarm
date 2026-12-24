@@ -69,7 +69,10 @@ portfolio. Missing metadata or an invalid diff refuses qualification.
 
 | Change | Required Rust work |
 | --- | --- |
-| Documentation and governed non-product inputs | No product commands. Other owners still enforce applicable policy, editor and workflow checks. |
+| Documentation and unrelated non-product inputs | No product commands. Other owners still enforce applicable checks. |
+| Workflow policy, generated status and external xtask inputs | [Shared paths](../../scripts/ci/queue_product_inputs.py) select the binding and history contracts, and generated-status binary tests. Route plan, facade, editor, release, RIPR and status inputs also select their specific xtask suites. Any direct package obligation still applies. |
+| Release workflow or crate manifest | Select release artifact tests. Manifests add publish and version checks. A full xtask source selection keeps its complete binary tests and checks that the control-plane modules are present. |
+| Vim host, editor receipts and workspace production crates | Prepare normal `xtask` and `perllsp` for the editor owner. Crate tests, examples and benches alone do not trigger the Vim journey. The six Vim host contract targets also cover changes to the workflow and driver inputs. |
 | Test target | Resolve the Cargo target from its source path. Include manifest-required features. An unresolved helper or removed target selects its package test portfolio even in a mixed change. |
 | Package source | Check affected consumers, apply relevant Clippy policy, execute owner units and integrations. xtask selects library, main binary, changed binary and CI subject proof. Changed xtask test roots select their integration suites. |
 | Parser, AST, lexer, position, semantic and workspace | Add downstream behavior including LSP and DAP. Include locked parser integration targets, parser incremental tests, parser accuracy, smoke, scorecard, named LSP feature contexts and DAP helper tests. |
@@ -91,7 +94,8 @@ their consumers. The public facade's unit tests live in its binary.
 
 The first addition of the planner has no protected predecessor. Its CI-only
 installation exercises an offline Cargo workspace, the actual repository's
-compiler-free `plan --portfolio` and any changed package inputs. Later control
+compiler-free `plan --portfolio`, affected workflow contracts and any
+changed package or editor inputs. Later control
 changes widen execution, include protected and candidate catalog entries and
 compare obligations with the protected planner on the same G metadata.
 Incompatible reductions refuse. The workflow and review controls must protect
@@ -122,8 +126,12 @@ NUL-terminated separately. These checks catch fallback builds in cooperative
 test code. The worker offers no sandbox for arbitrary programs.
 
 Each test invocation lists cases on the same opened executable it runs.
+For `module_filters` the worker enumerates exact names rooted at each module,
+requires runnable cases under every selected root and invokes libtest with
+`--exact`. The filtered count must equal the number of cases outside the
+selected roots. Other suites require zero filtered cases.
 The worker matches runnable and ignored names against libtest's case log
-and the final unfiltered summary. Child test processes can print their own
+and the final summary. Child test processes can print their own
 reports on stdout. The pinned stable libtest supports `--logfile`, which
 is deprecated. Requalify the parser on a toolchain update. Loss of the
 case log refuses proof. Serialized xtask tests receive a 16 MiB thread

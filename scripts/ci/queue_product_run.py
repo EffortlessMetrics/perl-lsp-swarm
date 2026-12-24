@@ -119,15 +119,19 @@ def expose_products(products, target):
             backup.replace(path)
 
 
-def listed(output):
-    names = [line.removesuffix(": test") for line in output.splitlines() if line.endswith(": test")]
+def case_names(output):
+    return [line.removesuffix(": test") for line in output.splitlines() if line.endswith(": test")]
+
+
+def listed(output, filters=()):
+    names = [name for name in case_names(output) if not filters or name.startswith(tuple(filters))]
     if len(set(names)) != len(names) or any(not name for name in names):
         raise ValueError("duplicate or empty test identity")
     return set(names)
 
 
 SUMMARY = re.compile(
-    r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; 0 filtered out;",
+    r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; (\d+) filtered out;",
     re.M,
 )
 
@@ -136,9 +140,9 @@ def case_digest(cases):
     return hashlib.sha256(json.dumps(sorted(cases)).encode()).hexdigest()
 
 
-def evidence(expected, ignored, records, output):
+def evidence(expected, ignored, records, output, filtered=0):
     # Child processes may write their own libtest reports to stdout. Only the
-    # outer harness owns this file and the final unfiltered summary.
+    # outer harness owns this file and the final summary.
     passed = re.findall(r"^ok (.+)$", records, re.M)
     skipped = re.findall(r"^ignored(?:: [^\n]*)? (\S+)$", records, re.M)
     summary = output.rstrip().rpartition("\n")[2]
@@ -149,7 +153,7 @@ def evidence(expected, ignored, records, output):
         or sorted(passed) != sorted(required)
         or sorted(skipped) != sorted(ignored)
         or len(records.splitlines()) != len(expected)
-        or SUMMARY.findall(summary) != [(str(len(required)), str(len(ignored)))]
+        or SUMMARY.findall(summary) != [(str(len(required)), str(len(ignored)), str(filtered))]
     ):
         raise ValueError("libtest census did not match complete nonempty execution")
     return {
@@ -187,14 +191,24 @@ def run_suite(binary, suite, pkg, cwd, env, active, deadline, tripwire):
             if not archive.is_absolute() or not archive.is_file():
                 raise ValueError("strict Changie test requires CHANGIE_ARCHIVE")
             extra.append("--include-ignored")
-        cases = listed(run(*extra, "--list", "--format", "terse"))
-        ignored = listed(run("--list", "--ignored", "--format", "terse"))
+        filters = suite.get("module_filters", ())
+        listing = run(*extra, "--list", "--format", "terse")
+        cases = listed(listing, filters)
+        ignored = listed(run("--list", "--ignored", "--format", "terse"), filters)
+        filtered = len(case_names(listing)) - len(cases)
         if extra:
             if ignored != {suite["required_case"]} or not ignored <= cases:
                 raise ValueError("missing or unexpected strict Changie case")
             ignored = set()
         if not cases - ignored:
             raise ValueError(f"{pkg}:{suite['name']} has no runnable cases")
+        for module in suite.get("required_modules", filters):
+            if not any(name.startswith(module) for name in cases - ignored):
+                raise ValueError(f"missing runnable module {module} in {pkg}:{suite['name']}")
+        if filters:
+            # libtest's default filter matches arbitrary substrings. Bind the
+            # selected module roots to exact names from this same executable.
+            extra.extend(["--exact", *sorted(cases)])
         if pkg == "perl-lsp-rs" and suite["kind"] == "lib":
             scorecard = [name for name in cases - ignored if "references_tier_scorecard_tests::" in name]
             if len(scorecard) < 18:
@@ -217,7 +231,7 @@ def run_suite(binary, suite, pkg, cwd, env, active, deadline, tripwire):
             if os.fstat(log.fileno()).st_size > (64 << 20):
                 raise ValueError("libtest case log too large")
             records = log.read().decode("utf-8")
-        return {**suite, "sha256": binary.sha256, **evidence(cases, ignored, records, output)}
+        return {**suite, "sha256": binary.sha256, **evidence(cases, ignored, records, output, filtered)}
 
 
 def artifacts(output):
@@ -339,7 +353,8 @@ class Worker:
             env["RUST_MIN_STACK"] = str(16 << 20)
         for name, binary in self.products.items():
             env[f"CARGO_BIN_EXE_{name}"] = str(binary.path)
-            env["PERL_LSP_BIN" if name == "perllsp" else "PERL_DAP_TEST_BINARY"] = str(binary.path)
+            if name in ("perllsp", "perl-dap"):
+                env["PERL_LSP_BIN" if name == "perllsp" else "PERL_DAP_TEST_BINARY"] = str(binary.path)
         return env
 
     def artifact(self, units, row, kind, name, test=True):
@@ -417,7 +432,7 @@ class Worker:
         argv = row["argv"].copy()
         if row["kind"] == "doc":
             output = self.command(argv)
-            summaries = SUMMARY.findall(output)
+            summaries = [(n, i) for n, i, filtered in SUMMARY.findall(output) if filtered == "0"]
             count = sum(int(n) for n, _ in summaries)
             if not count or sum(
                 int(v) for v in re.findall(r"^running (\d+) tests?$", output, re.M)
