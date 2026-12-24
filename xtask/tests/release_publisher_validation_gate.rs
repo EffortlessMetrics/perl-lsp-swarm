@@ -70,7 +70,10 @@ const PUBLISH_COMMANDS: [&str; 7] = [
 /// Write scopes that sign provenance rather than publish to a channel.
 const PROVENANCE_WRITE_SCOPES: [&str; 3] = ["id-token", "attestations", "artifact-metadata"];
 
-const STATUS_FUNCTIONS: [&str; 3] = ["always()", "failure()", "cancelled()"];
+/// Any status function in `if:` replaces GitHub's implicit `success()`, so even
+/// `success() || true` can start a job after a failed dependency. Names are
+/// case-insensitive; matching the opening parenthesis also catches `!success()`.
+const STATUS_FUNCTIONS: [&str; 4] = ["always(", "failure(", "cancelled(", "success("];
 
 fn workflow(name: &str) -> Result<Value> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -172,12 +175,15 @@ fn simulate(document: &Value, failed: Option<&str>) -> Result<BTreeSet<String>> 
             if !dependencies.iter().all(|dependency| outcome.contains_key(dependency)) {
                 continue;
             }
-            let condition = job.get("if").map(rendered).transpose()?.unwrap_or_default();
+            let condition =
+                job.get("if").map(rendered).transpose()?.unwrap_or_default().to_lowercase();
+            let compact: String = condition.chars().filter(|c| !c.is_whitespace()).collect();
+            let never = matches!(compact.as_str(), "false" | "${{false}}");
             let status_override =
                 STATUS_FUNCTIONS.iter().any(|function| condition.contains(function));
             let needs_succeeded =
                 dependencies.iter().all(|dependency| outcome.get(dependency) == Some(&true));
-            let runs = status_override || needs_succeeded;
+            let runs = !never && (status_override || needs_succeeded);
             if runs {
                 entered.insert(name.to_string());
             }
@@ -217,6 +223,7 @@ fn validate_gate(name: &str, document: &Value, gates: &[&str]) -> Result<()> {
             );
         }
         for predecessor in &predecessors {
+            validate_no_masked_failure(name, document, predecessor)?;
             let entered = simulate(document, Some(predecessor))?;
             ensure!(
                 !entered.contains(publisher),
@@ -232,6 +239,27 @@ fn validate_gate(name: &str, document: &Value, gates: &[&str]) -> Result<()> {
         ensure!(
             !rendered(job)?.contains("secrets."),
             "{name}: validation job `{gate}` must not receive publisher credentials"
+        );
+    }
+    Ok(())
+}
+
+/// `continue-on-error` on a predecessor job or any of its steps lets a failed
+/// validation report success, so publishers would start behind it.
+fn validate_no_masked_failure(name: &str, document: &Value, job_name: &str) -> Result<()> {
+    let job = jobs(document)?
+        .get(Value::String(job_name.to_string()))
+        .with_context(|| format!("{name}: missing job `{job_name}`"))?;
+    ensure!(
+        job.get("continue-on-error").is_none(),
+        "{name}: publisher predecessor `{job_name}` masks its failure with continue-on-error"
+    );
+    let steps = job.get("steps").and_then(Value::as_sequence).cloned().unwrap_or_default();
+    for step in steps {
+        ensure!(
+            step.get("continue-on-error").is_none(),
+            "{name}: a step of publisher predecessor `{job_name}` masks its failure with \
+             continue-on-error"
         );
     }
     Ok(())
@@ -504,6 +532,69 @@ fn unconditional_dry_run_token_is_rejected() -> Result<()> {
     ensure!(
         validate_crates_dry_run_token(&document).is_err(),
         "unconditional registry token on dry runs was admitted"
+    );
+    Ok(())
+}
+
+#[test]
+fn success_function_or_case_variant_bypass_is_rejected() -> Result<()> {
+    for condition in ["success() || true", "${{ !success() }}", "Always()"] {
+        let document = mutated("release.yml", |document| {
+            job_mut(document, "publish-release")?.insert("if".into(), condition.into());
+            Ok(())
+        })?;
+        ensure!(
+            validate_gate("release.yml", &document, gates_for("release.yml")?).is_err(),
+            "`if: {condition}` on publish-release was admitted"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn masked_validation_failure_is_rejected() -> Result<()> {
+    let step_level = mutated("release.yml", |document| {
+        let job = job_mut(document, "candidate")?;
+        let steps = job.get_mut("steps").and_then(Value::as_sequence_mut).context("steps")?;
+        let sbom = steps
+            .iter_mut()
+            .find(|step| {
+                step.get("run")
+                    .and_then(Value::as_str)
+                    .is_some_and(|run| run.contains("sbom-spdx.json"))
+            })
+            .and_then(Value::as_mapping_mut)
+            .context("SBOM step")?;
+        sbom.insert("continue-on-error".into(), true.into());
+        Ok(())
+    })?;
+    ensure!(
+        validate_gate("release.yml", &step_level, gates_for("release.yml")?).is_err(),
+        "continue-on-error on the SBOM validation step was admitted"
+    );
+
+    let job_level = mutated("publish-extension.yml", |document| {
+        job_mut(document, "prepare-vsix")?.insert("continue-on-error".into(), true.into());
+        Ok(())
+    })?;
+    ensure!(
+        validate_gate("publish-extension.yml", &job_level, gates_for("publish-extension.yml")?)
+            .is_err(),
+        "job-level continue-on-error on VSIX validation was admitted"
+    );
+    Ok(())
+}
+
+#[test]
+fn never_running_publisher_fails_the_success_path_control() -> Result<()> {
+    let document = mutated("publish-extension.yml", |document| {
+        job_mut(document, "publish-open-vsx")?.insert("if".into(), false.into());
+        Ok(())
+    })?;
+    ensure!(
+        validate_gate("publish-extension.yml", &document, gates_for("publish-extension.yml")?)
+            .is_err(),
+        "a publisher that can never run passed the success-path control"
     );
     Ok(())
 }
