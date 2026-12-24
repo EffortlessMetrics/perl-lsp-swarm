@@ -233,6 +233,14 @@ the policy blob, receipt digests, sorted change paths, selected checks,
 compiler counts, product digests and feature identities, runtime cases,
 member admissions and candidate chain. For #19776 and later receipts, bind
 the raw subject, plan and both phase files to the step hashes in the Result.
+
+Use a trusted checkout with the verifier and toolchain pin for the measured
+policy generation. A later reader may need evidence an older producer never
+recorded, such as the path to each prepared executable. Retain the original
+verified report alongside the raw archive in that case. A replay missing
+those inputs must withhold qualification credit, even when job timestamps
+are complete. Never reconstruct omitted fields or load code from an archive.
+
 The reader compares the recorded paths to GitHub's base-to-group diff,
 including both sides of renames. A saturated 300-file response leaves the
 set unverified. The same local validators that govern the queue check

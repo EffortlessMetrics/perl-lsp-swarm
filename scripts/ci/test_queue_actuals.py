@@ -546,6 +546,11 @@ class Attribution(unittest.TestCase):
         self.docs["product-run"] = dict(
             product_plan,
             status="passed",
+            worker={
+                "jobs": "4",
+                "rustc": "rustc 1.100.0 (build)\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0",
+                "cargo": "cargo 1.100.0 (build)",
+            },
             expected_cases=3,
             passed_cases=3,
             results=[
