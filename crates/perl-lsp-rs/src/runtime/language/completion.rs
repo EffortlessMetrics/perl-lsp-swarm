@@ -1710,14 +1710,18 @@ impl LspServer {
         Ok(CompletionSettle::Ready)
     }
 
-    /// The response for an answer whose document generation advanced while
-    /// the request was analyzing (#18760). The computed page is stale, but
-    /// the client must still re-query: an empty `isIncomplete=false` list
-    /// reads as "no suggestions" and nothing re-triggers, which is the
-    /// "0 items on every keystroke" half of the defect. Marking the page
-    /// incomplete is honest — the document moved under the request — and
-    /// clients honoring `isIncomplete` refill the popup with the settled
-    /// answer.
+    /// The handler-level response for an answer whose document generation
+    /// advanced while the request was analyzing (#18760): the computed page
+    /// is stale, so the handler never returns it as a complete answer.
+    ///
+    /// Over the wire the scheduler's delivery check
+    /// (`send_response_if_fresh`) sees the same generation move and replaces
+    /// any handler result with `-32800 RequestCancelled` ("Request
+    /// superseded"), so clients receive that, not this list; the edit that
+    /// moved the generation is itself the keystroke that triggers the next
+    /// completion request. This value covers callers that invoke the handler
+    /// directly, where an `isIncomplete=false` empty list would read as a
+    /// confident "no suggestions".
     fn superseded_completion_list() -> Value {
         json!({"isIncomplete": true, "items": []})
     }
@@ -6570,8 +6574,8 @@ our $single_root_var;
 
         // While the request waits, land the next keystroke (generation 3)
         // and let both the held generation-2 parse and generation 3's parse
-        // publish. The wait keeps running until generation 3 -- the current
-        // generation -- publishes.
+        // publish. The wait sees the generation move and returns the
+        // superseded list without analyzing the stale position.
         server.test_apply_did_change(uri, v3, 3)?;
         server.test_parse_worker_release_barrier();
         assert!(
@@ -6808,6 +6812,70 @@ our $single_root_var;
             settled_labels.contains(&"settled_uniq_marker"),
             "re-queried completion must offer generation-2's subroutine; got {settled_labels:?}"
         );
+        Ok(())
+    }
+
+    /// #18760 review follow-up: through both real handlers, the pending-parse
+    /// window over a predecessor snapshot withholds the fabricated method
+    /// list at an arrow position (budget zero, so the fallback answers). Pins
+    /// the call-site gate, not just `lexical_complete`'s flag.
+    #[test]
+    #[serial_test::serial]
+    fn pending_window_handlers_withhold_fabricated_method_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for cancellable in [false, true] {
+            let server = Arc::new(LspServer::default());
+            server.test_install_parse_worker();
+            assert!(server.test_parse_worker_installed());
+
+            let _restore = force_settle_budget(std::time::Duration::ZERO);
+
+            let uri = if cancellable {
+                "file:///workspace/pending_withhold_cancellable.pl"
+            } else {
+                "file:///workspace/pending_withhold.pl"
+            };
+            let v1 = "my $obj = Thing->new;\n1;\n";
+            let v2 = "my $obj = Thing->new;\n$obj->ren\n1;\n";
+
+            server.test_apply_did_open(uri, v1, 1)?;
+            assert!(
+                server.test_wait_for_parse_worker_settled(uri, std::time::Duration::from_secs(5)),
+                "generation-1 parse must publish before the pending-window scenario starts"
+            );
+            server.test_parse_worker_arm_barrier(uri, 2);
+            server.test_apply_did_change(uri, v2, 2)?;
+            server.test_parse_worker_wait_until_paused();
+
+            let params = Some(json!({
+                "textDocument": { "uri": uri, "version": 2 },
+                "position": { "line": 1, "character": 9 }
+            }));
+            let response = if cancellable {
+                server.handle_completion_cancellable(params, None)?
+            } else {
+                server.handle_completion(params)?
+            }
+            .ok_or("completion must answer during the pending-parse window")?;
+            server.test_parse_worker_release_barrier();
+
+            let labels: Vec<&str> = response["items"]
+                .as_array()
+                .ok_or("missing items")?
+                .iter()
+                .filter_map(|item| item["label"].as_str())
+                .collect();
+            assert!(
+                !labels.contains(&"render"),
+                "cancellable={cancellable}: the pending window must not invent method names; \
+                 got {labels:?}"
+            );
+            assert_eq!(
+                response["isIncomplete"],
+                json!(true),
+                "cancellable={cancellable}: the pending fallback must stay incomplete: {response}"
+            );
+        }
         Ok(())
     }
 

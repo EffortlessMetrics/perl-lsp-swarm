@@ -222,7 +222,7 @@ outcome_owner = "#10230"
 # fabricated `lexical_complete` method list only in the pending-parse window over
 # a predecessor snapshot. None of these is a candidate append, route, or
 # finalizer change; the same 41 files, 60 producers and 18 classes remain current.
-source_digest = "sha256:b30448a7292970b5212fcfcb4def5bedbdade237ce146e0fe2c2f9870c0a793e"
+source_digest = "sha256:604e9a47f0085b70be8c6bda9f39fd949fcfc1da5a11604a35024c1119fedcf3"
 
 [[delegations]]
 module = "dancer2"
