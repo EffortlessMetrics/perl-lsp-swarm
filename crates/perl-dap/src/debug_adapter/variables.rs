@@ -466,7 +466,19 @@ impl DebugAdapter {
     /// during a read-only inspection; it also lost NV-only scalars entirely
     /// (they dumped as `undef`). Reading the referent of a reference is still
     /// not done here.
+    ///
+    /// Scalar text is bounded by the #7358 snapshot policy
+    /// ([`SnapshotBudget::defaults`]): a string longer than
+    /// `max_scalar_bytes / 4` characters (so at most `max_scalar_bytes` bytes
+    /// once UTF-8 encoded) is clipped and ends in `...`, the same marker the
+    /// renderer uses, and once the dump would pass `max_total_bytes` every later
+    /// scalar renders as `...`. Every local is still listed, but one
+    /// multi-megabyte string can no longer flood the debugger control stream on
+    /// every `variables` request.
+    ///
+    /// [`SnapshotBudget::defaults`]: crate::variables::lexical_snapshot::SnapshotBudget::defaults
     pub(super) fn build_locals_b_eval_cmd() -> String {
+        let budget = crate::variables::lexical_snapshot::SnapshotBudget::defaults();
         format!(
             concat!(
                 "p eval {{ require B; require overload; ",
@@ -505,6 +517,11 @@ impl DebugAdapter {
                 "    elsif ($f & B::SVf_NOK()) {{ $v=eval{{$s->NV}}//'undef' }} ",
                 "    else {{ $v='undef' }} ",
                 "  }} ",
+                // Clip in characters before encoding so a cut never splits a
+                // UTF-8 sequence; the total check below runs on encoded bytes.
+                "  if (defined $v && !ref($v) && length($v)>{max_chars}) {{ ",
+                "    $v=substr($v,0,{max_chars}).'...' ",
+                "  }} ",
                 // A flagged (wide) PV must not reach perl5db's print: the resulting
                 // "Wide character in print" warning echoes this whole eval back
                 // into the control stream on every locals request and can blow
@@ -514,10 +531,13 @@ impl DebugAdapter {
                 // Latin-1 bytes that would break the control reader's UTF-8
                 // line decoding.
                 "  if (defined $v && !ref($v) && utf8::is_utf8($v)) {{ utf8::encode($v) }} ",
+                "  if (length($o)+length($v)>{max_total}) {{ $v='...' }} ",
                 "  $o.=\"$pv = $v\\n\" ",
                 "}} $o }}",
             ),
             frame = 0,
+            max_chars = budget.max_scalar_bytes / 4,
+            max_total = budget.max_total_bytes,
         )
     }
 
@@ -1414,6 +1434,86 @@ mod hazard_invariant_tests {
             "child rows must retain typed facts, got {:?}",
             children[250].typed
         );
+    }
+
+    /// Run the real locals command under `perl` against adversarial lexicals
+    /// (#7358): tied hash/array/scalar counters, a self-referential array, a
+    /// 1,024 x 100 nested structure, and a 10 MB string. The dump must call no
+    /// tie method, stay inside the snapshot byte envelope, still list every
+    /// local, and mark the clipped string.
+    #[test]
+    fn build_locals_b_eval_cmd_is_bounded_and_side_effect_free_under_perl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if std::process::Command::new("perl").arg("-e").arg("1").output().is_err() {
+            return Ok(());
+        }
+        let cmd = DebugAdapter::build_locals_b_eval_cmd();
+        let body = cmd.strip_prefix("p ").ok_or("locals command must be a perl5db p command")?;
+        let script = r#"
+            package Spy; our %hit;
+            for my $m (qw(FETCH STORE FIRSTKEY NEXTKEY FETCHSIZE EXISTS SCALAR)) {
+                no strict 'refs'; *{"Spy::$m"} = sub { $hit{$m}++; return };
+            }
+            sub TIEHASH { bless {}, shift } sub TIEARRAY { bless {}, shift }
+            sub TIESCALAR { bless {}, shift }
+            package main;
+            my %tied_hash; tie %tied_hash, 'Spy';
+            my @tied_array; tie @tied_array, 'Spy';
+            my $tied_scalar; tie $tied_scalar, 'Spy';
+            my @cycle; push @cycle, \@cycle;
+            my @nested = map { [ map { { k => $_ } } 1 .. 100 ] } 1 .. 1024;
+            my $huge = 'x' x 10_000_000;
+            my $wide = "\x{263A}" x 1_000_000;
+            my $small = 'ok';
+            __MANY__
+            my $out = eval $ENV{LOCALS_CMD}; die $@ if $@;
+            print join(',', map { "$_=$Spy::hit{$_}" } sort keys %Spy::hit), "\n", $out;
+        "#;
+        // Eighty 10 KB strings: each clips alone, together they exhaust the
+        // total byte budget.
+        let many: String = (0..80).map(|i| format!("my $many{i:02} = 'y' x 10_000; ")).collect();
+        let script = script.replace("__MANY__", &many);
+        let output = std::process::Command::new("perl")
+            .arg("-e")
+            .arg(script)
+            .env("LOCALS_CMD", body)
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8(output.stdout)?;
+        let (hits, dump) = stdout.split_once('\n').ok_or("missing hit line")?;
+        assert_eq!(hits, "", "a read-only locals dump must call no tie method");
+
+        let budget = crate::variables::lexical_snapshot::SnapshotBudget::defaults();
+        assert!(
+            dump.len() <= budget.max_total_bytes + budget.max_scalar_bytes,
+            "locals dump must stay inside the snapshot envelope, got {} bytes",
+            dump.len()
+        );
+        let huge = dump
+            .lines()
+            .find(|line| line.starts_with("$huge = "))
+            .ok_or("every local must still be listed")?;
+        assert!(huge.ends_with("..."), "a clipped scalar must carry the truncation marker");
+        assert!(huge.len() <= budget.max_scalar_bytes + 16);
+        let wide = dump
+            .lines()
+            .find(|line| line.starts_with("$wide = "))
+            .ok_or("the wide string must still be listed")?;
+        assert!(wide.ends_with("..."));
+        assert!(wide.len() <= budget.max_scalar_bytes + 16, "wide clip is bounded in bytes");
+        let many_rows: Vec<&str> = dump.lines().filter(|l| l.starts_with("$many")).collect();
+        assert_eq!(many_rows.len(), 80, "an exhausted total budget must not drop locals");
+        assert!(
+            many_rows.iter().any(|l| l.ends_with(" = ...")),
+            "locals past the total byte budget render only the marker"
+        );
+        for line in ["%tied_hash = HASH(0x0)", "@tied_array = ARRAY(0x0)", "$tied_scalar = undef"] {
+            assert!(dump.lines().any(|l| l == line), "missing {line:?} in {dump}");
+        }
+        assert!(dump.lines().any(|l| l == "@cycle = ARRAY(0x0)"));
+        assert!(dump.lines().any(|l| l == "@nested = ARRAY(0x0)"));
+        assert!(dump.lines().any(|l| l == "$small = ok"));
+        Ok(())
     }
 
     #[test]
