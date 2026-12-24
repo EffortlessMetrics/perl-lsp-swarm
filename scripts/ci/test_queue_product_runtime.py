@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -248,6 +249,82 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["results"][0]["status"], "failed")
         self.assertTrue(all(r["status"] == "unattempted" for r in result["results"][1:]))
+
+    def test_verified_module_filters_leave_uncovered_xtask_work_and_strict_rendering(self):
+        fixture = "fn production() {}\n#[cfg(test)]\nmod tests {\n    #[test] fn ok() {}\n}\n"
+        owners = {f"xtask/src/tasks/{n}.rs": i for n, (i, _) in queue.MODULE_COMMANDS.items()}
+        self.write("Cargo.toml", MANIFEST.replace('["sensor"', '["xtask", "sensor"'))
+        self.write("xtask/Cargo.toml", '[package]\nname="xtask"\nversion="0.1.0"\nedition="2024"\n')
+        self.write("xtask/src/main.rs", "fn main() {}\n" + GOOD)
+        self.write("xtask/tests/ci_subject.rs", GOOD)
+        for path in owners:
+            self.write(path, fixture)
+        self.call("cargo", "generate-lockfile", "--offline")
+        # A future ordinary Cargo invocation would still omit the ignored case.
+        script = self.write(
+            queue.MERGE_SURFACE,
+            (WORKSPACE / queue.MERGE_SURFACE).read_text()
+            + "\n# required merge surface command 40: ordinary invocation\n"
+            "cargo test -p xtask --test changelog_advisory_render --locked -- --nocapture\n",
+        )
+        self.base = self.commit()
+        for path in owners:
+            self.write(path, fixture.replace("fn ok()", "fn new_case()"))
+        target = "xtask/tests/changelog_advisory_render.rs"
+        required = "official_renderer_exercises_the_advisory_cli"
+        self.write(target, GOOD + '#[test] #[ignore = "explicit"] fn ' + required + "() {}\n")
+        self.head = self.commit()
+        names = [
+            line.split(": ", 1)[1]
+            for line in script.read_text().splitlines()
+            if line.startswith("# required merge surface command ")
+        ]
+        surface = self.tmp / "surface.json"
+        receipt = dict(
+            kind="required_merge_surface_admission",
+            result="pass",
+            head=self.head,
+            head_at_receipt=self.head,
+            tracked_tree_clean=True,
+            exit_code=0,
+            script_sha256=hashlib.sha256(script.read_bytes()).hexdigest(),
+            command_names=names,
+            commands_required=len(names),
+            commands_attempted=len(names),
+        )
+        surface.write_text(json.dumps(receipt))
+        flags = ("--merge-surface", str(surface))
+        self.assertEqual(self.invoke("plan")["plan"]["source"], ["xtask"])
+        scoped = self.invoke("plan", True, *flags)["plan"]
+        self.assertEqual(scoped["covered_test_modules"], owners)
+        self.assertEqual(scoped["source"], [])
+        (row,) = scoped["obligations"]
+        (suite,) = row["suites"]
+        self.assertTrue(suite["include_ignored"])
+        self.assertEqual(suite["required_case"], required)
+        self.env.pop("CHANGIE_ARCHIVE", None)
+        self.assertIn("CHANGIE_ARCHIVE", self.invoke("run", False, *flags)["error"])
+        self.env.update(CHANGIE_ARCHIVE=str(surface), QUEUE_PRODUCT_ROOT=str(self.tmp / "another"))
+        proof = self.invoke("run", True, *flags)
+        self.assertEqual(proof["passed_cases"], 2)
+        self.assertEqual(proof, self.invoke("verify", True, *flags))
+        proof["results"][0]["suites"][0]["ignored_cases"] = 1
+        self.receipt.write_text(json.dumps(proof))
+        self.invoke("verify", False, *flags)
+        # A different case cannot stand in for the pinned rendering proof.
+        self.write(target, GOOD + '#[test] #[ignore = "explicit"] fn other() {}\n')
+        self.head = self.commit()
+        self.env["QUEUE_PRODUCT_ROOT"] = str(self.tmp / "third")
+        self.invoke("plan", False, *flags)
+        receipt.update(head=self.head, head_at_receipt=self.head)
+        surface.write_text(json.dumps(receipt))
+        self.assertIn("strict Changie case", self.invoke("run", False, *flags)["error"])
+        # Even an otherwise complete receipt cannot cover a production edit.
+        self.write(next(iter(owners)), "// production\n" + fixture)
+        self.head = self.commit()
+        receipt.update(head=self.head, head_at_receipt=self.head)
+        surface.write_text(json.dumps(receipt))
+        self.assertEqual(self.invoke("plan", True, *flags)["plan"]["source"], ["xtask"])
 
     def test_first_rejection_stops_follow_on_without_retry(self):
         marker = self.tmp / "first"

@@ -19,7 +19,9 @@ import yaml
 
 if __package__:
     from . import queue_product_plan as selector, queue_product_run as runner
+    from .dap_authority_common import AuthorityError, scan_rust_source
 else:
+    from dap_authority_common import AuthorityError, scan_rust_source
     import queue_product_plan as selector
     import queue_product_run as runner
 
@@ -110,6 +112,76 @@ def covered_by_surface(path, head):
     )
 
 
+# The immutable required surface filters by module only for these two owners.
+# A filter never discharges other xtask tests or production code.
+MODULE_COMMANDS = {
+    "ci_cache_inventory": (
+        8,
+        "cargo test -p xtask --bin xtask tasks::ci_cache_inventory --locked -- --nocapture",
+    ),
+    "changelog": (27, "cargo test -p xtask --bin xtask --locked -- --nocapture changelog changie"),
+}
+
+
+def terminal_test_edit(before, after):
+    """Only the interior of the same final #[cfg(test)] module can differ."""
+    marker = "\n#[cfg(test)]\nmod tests {\n"
+    signatures = []
+    for blob in (before, after):
+        text = blob.decode("utf-8")
+        try:
+            _, masked = scan_rust_source(text)
+        except AuthorityError:
+            return False
+        prefix, sep, body = masked.partition(marker)
+        if not sep or marker in body or not body.endswith("\n}\n"):
+            return False
+        # The project scanner blanks literals (including raw YAML fixtures),
+        # nested comments and char literals, preserving the original offsets.
+        depth = 0
+        for brace in re.findall("[{}]", body[:-2]):
+            depth += 1 if brace == "{" else -1
+            if depth < 0:
+                return False
+        if depth:
+            return False
+        # Do not reuse a successful filtered invocation for removed/disabled
+        # tests. These modules have only ordinary #[test] and #[cfg(unix)].
+        tests = len(re.findall(r"#\[test\]\s*fn\s+\w+", body))
+        remainder = body.replace("#[test]", "").replace("#[cfg(unix)]", "")
+        if not tests or tests != body.count("#[test]") or re.search(r"#\s*!?\s*\[", remainder):
+            return False
+        signatures.append((text[: len(prefix) + len(marker)], body.count("#[cfg(unix)]"), tests))
+    old, new = signatures
+    return before != after and old[:2] == new[:2] and old[2] <= new[2]
+
+
+def covered_modules(base, head, paths):
+    """Discharge changed test bodies only after verifying the complete surface."""
+    if {
+        MERGE_SURFACE,
+        "scripts/ci/dap_authority_common.py",
+        "xtask/src/tasks/mod.rs",
+        "xtask/src/main.rs",
+        "xtask/Cargo.toml",
+    }.intersection(paths):
+        return {}
+    discharged = {}
+    for module, (number, command) in MODULE_COMMANDS.items():
+        path = f"xtask/src/tasks/{module}.rs"
+        if path not in paths:
+            continue
+        script = Path(MERGE_SURFACE).read_text(encoding="utf-8")
+        prefix = rf"^# required merge surface command {number}: [^\n]+\n"
+        expected = "_step_index=$((_step_index + 1))\n" + command
+        if not re.search(prefix + re.escape(expected) + "$", script, re.M):
+            continue
+        if all(git("ls-tree", ref, "--", path).startswith(b"100644 blob ") for ref in (base, head)):
+            if terminal_test_edit(git("show", f"{base}:{path}"), git("show", f"{head}:{path}")):
+                discharged[path] = number
+    return discharged
+
+
 def portfolio(read):
     policy = selector.Portfolio()
     policy.include(*(read(path) for path in (selector.GATES, selector.MANIFEST, selector.LOCK)))
@@ -177,10 +249,13 @@ def select(identity, merge_surface, force=False):
     )
     workspace = selector.Workspace(Path.cwd(), metadata)
     policy = portfolio(lambda path: Path(path).read_bytes())
-    scope = selector.select(workspace, paths, installed)
+    controls = any(p in selector.CONTROLS or p.startswith("scripts/ci/queue_product") for p in paths)
+    modules = {}
+    if merge_surface and not force and not (installed and controls):
+        modules = covered_modules(base, head, paths)
+    scope = selector.select(workspace, set(paths) - modules.keys(), installed)
     if force:
         scope.wide.add("portfolio preview")
-    controls = any(p in selector.CONTROLS or p.startswith("scripts/ci/queue_product") for p in paths)
     if controls:
         # A catalog edit cannot reduce the old suite/feature set. A removed
         # Cargo target fails closed until its migration has been reviewed.
@@ -191,6 +266,7 @@ def select(identity, merge_surface, force=False):
     if installed and controls:
         conserve(prior_plan(base, metadata, paths, covered), plan)
     plan["changed_paths"] = paths
+    plan["covered_test_modules"] = modules
     return plan, workspace
 
 
@@ -231,8 +307,8 @@ def validate(packet, identity, plan):
             if row["kind"] == "test":
                 for suite, proof in zip(row["suites"], result["suites"], strict=True):
                     if (
-                        suite["name"] != proof["name"]
-                        or suite["kind"] != proof["kind"]
+                        any(proof[key] != value for key, value in suite.items())
+                        or (suite.get("include_ignored") and proof["ignored_cases"] != 0)
                         or not set(row["features"]) <= set(proof["features"])
                         or not re.fullmatch("[0-9a-f]{64}", proof["sha256"])
                         or not re.fullmatch("[0-9a-f]{64}", proof["case_sha256"])

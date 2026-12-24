@@ -156,6 +156,26 @@ class SelectionTests(unittest.TestCase):
             queue.conserve(old, narrower)
         queue.conserve(old, old)
 
+    def test_module_deduplication_requires_an_intact_terminal_cfg_test_boundary(self):
+        for owner in queue.MODULE_COMMANDS:
+            path = Path(f"xtask/src/tasks/{owner}.rs")
+            before = path.read_text(encoding="utf-8").encode()
+            change = b'mod tests {\n    // new fixture\n    const DATA: &str = r##"}"##;\n'
+            after = before.replace(b"mod tests {\n", change)
+            self.assertTrue(queue.terminal_test_edit(before, after))
+            for corrupt in (
+                b"// production\n" + after,
+                after.replace(b"#[cfg(test)]", b"#[cfg(any())]"),
+                after.replace(b"mod tests {", b"mod others {"),
+                after.replace(b"#[test]", b"#[ignore] #[test]", 1),
+                after.replace(b"#[test]", b"", 1),
+                after.replace(b"#[test]", b"#[cfg(any())] #[test]", 1),
+                after.replace(b"// new fixture", b"} fn escapes() {} mod replacement {"),
+                after + b"fn trailing_production() {}\n",
+                after[:-2],
+            ):
+                self.assertFalse(queue.terminal_test_edit(before, corrupt))
+
     def test_merge_surface_deduplicates_only_bound_complete_commands(self):
         digest = "a" * 40
         source = Path(queue.MERGE_SURFACE).read_bytes()

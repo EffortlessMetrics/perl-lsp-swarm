@@ -170,10 +170,21 @@ def run_suite(binary, suite, pkg, cwd, env, active, deadline, tripwire):
         return output
 
     with binary.path.open("rb") as stream:
-        if os.fstat(stream.fileno()).st_ino != binary.identity[1]:
+        info = os.fstat(stream.fileno())
+        if (info.st_dev, info.st_ino) != binary.identity[:2]:
             raise ValueError("different test executable opened")
-        cases = listed(run("--list", "--format", "terse"))
+        extra = []
+        if suite.get("include_ignored"):
+            archive = Path(env.get("CHANGIE_ARCHIVE", ""))
+            if not archive.is_absolute() or not archive.is_file():
+                raise ValueError("strict Changie test requires CHANGIE_ARCHIVE")
+            extra.append("--include-ignored")
+        cases = listed(run(*extra, "--list", "--format", "terse"))
         ignored = listed(run("--list", "--ignored", "--format", "terse"))
+        if extra:
+            if ignored != {suite["required_case"]} or not ignored <= cases:
+                raise ValueError("missing or unexpected strict Changie case")
+            ignored = set()
         if not cases - ignored:
             raise ValueError(f"{pkg}:{suite['name']} has no runnable cases")
         if pkg == "perl-lsp-rs" and suite["kind"] == "lib":
@@ -185,7 +196,12 @@ def run_suite(binary, suite, pkg, cwd, env, active, deadline, tripwire):
         ) < 8:
             raise ValueError("incomplete public LSP real-process proof")
         output = run(
-            "--format", "pretty", "--color", "never", "--test-threads=" + env["RUST_TEST_THREADS"]
+            *extra,
+            "--format",
+            "pretty",
+            "--color",
+            "never",
+            "--test-threads=" + env["RUST_TEST_THREADS"],
         )
         return {**suite, "sha256": binary.sha256, **evidence(cases, ignored, output)}
 
@@ -289,7 +305,7 @@ class Worker:
             CARGO_PKG_NAME=package,
             CARGO_PKG_VERSION=pkg["version"],
             CARGO_MANIFEST_DIR=str(Path(pkg["manifest_path"]).parent),
-            LD_LIBRARY_PATH=os.pathsep.join((self.libdir, env.get("LD_LIBRARY_PATH", ""))),
+            LD_LIBRARY_PATH=os.pathsep.join(filter(None, (self.libdir, env.get("LD_LIBRARY_PATH")))),
             RUST_TEST_THREADS=(
                 "1" if package in {"perl-lsp-rs", "perl-lsp-ux-tests", "perl-dap", "xtask"} else "4"
             ),
@@ -378,7 +394,10 @@ class Worker:
             for name in row["examples"]:
                 self.artifact(units, row, "example", name)
         elif row["kind"] == "test":
-            bins = [(suite, self.artifact(units, row, **suite)) for suite in row["suites"]]
+            bins = [
+                (suite, self.artifact(units, row, suite["kind"], suite["name"]))
+                for suite in row["suites"]
+            ]
             pkg = row["package"]
             env = self.runtime_env(pkg)
             results = result["suites"] = []

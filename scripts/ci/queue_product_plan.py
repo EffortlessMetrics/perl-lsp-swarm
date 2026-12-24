@@ -39,6 +39,7 @@ ANALYSIS = {
 }
 LSP = {"perl-lsp-rs", "perl-lsp-rs-core", "perllsp", "perl-lsp-ux-tests"}
 DAP = "perl-dap"
+CHANGIE = ("xtask", "changelog_advisory_render")
 GATES = ".ci/gate-policy.yaml"
 MANIFEST = ".ci/parser-integration-targets.json"
 LOCK = ".ci/parser-integration-targets.lock.json"
@@ -390,7 +391,8 @@ def plan(ws, scope, portfolio, covered=frozenset()):
             return
         for features in named.get(key, [CONTEXTS.get(key, ())]):
             if (
-                (pkg, name) in covered
+                key in covered
+                and key != CHANGIE  # An unfiltered command would skip the required ignored case.
                 and not features
                 and not ws.targets[pkg, "test", name].get("required-features")
             ):
@@ -542,7 +544,12 @@ def plan(ws, scope, portfolio, covered=frozenset()):
             args.append("--" + kind)
             if kind != "lib":
                 args.append(name)
-            suites.append({"kind": kind, "name": name})
+            item = {"kind": kind, "name": name}
+            if kind == "test" and (pkg, name) == CHANGIE:
+                item.update(
+                    include_ignored=True, required_case="official_renderer_exercises_the_advisory_cli"
+                )
+            suites.append(item)
         add(
             ":".join(("test", pkg, ",".join(features) or "default")),
             "test",

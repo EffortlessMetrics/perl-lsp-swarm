@@ -35,6 +35,24 @@ subject, clean success and command population. Only the listed unfiltered
 default-feature integration commands can satisfy the same test obligation.
 A filtered xtask binary command cannot stand in for its entire test suite.
 
+Commands 8 and 27 also exercise the complete `ci_cache_inventory` and
+`changelog` test modules respectively. The planner records the file and command
+in `covered_test_modules` when only the body of the terminal `#[cfg(test)] mod
+tests` changes. It compares both Git blobs, preserves the production prefix,
+checks the closing brace after masking comments and literals, and rejects a
+reduced test count or added suppression. Changes to the source scanner, module
+wiring, Cargo manifest or command producer disable this optimization. A missing
+surface leaves xtask source proof selected. A stale or incomplete receipt fails.
+Every other changed path still selects its own work.
+
+When the `xtask` integration target `changelog_advisory_render` is selected,
+supply an absolute `CHANGIE_ARCHIVE` path to the pinned Linux x86_64 archive.
+The renderer integration validates the pin. The worker uses
+`--include-ignored` for both listing and execution, requires
+`official_renderer_exercises_the_advisory_cli` as the one explicitly ignored
+case and requires zero ignored results. Other suites keep their usual
+ignored-test behavior.
+
 ## What changes select
 
 [The planner](../../scripts/ci/queue_product_plan.py) uses the exact B-to-G
