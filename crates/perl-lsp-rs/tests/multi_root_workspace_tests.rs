@@ -196,13 +196,19 @@ fn wait_for_index(
         if remaining < POLL {
             return Err(missing().into());
         }
+        // The harness rounds requests of at least two seconds up to as
+        // much as twelve in CI. Do not let that floor extend this poll.
+        let timeout = if remaining >= Duration::from_secs(12) {
+            request_timeout()
+        } else {
+            remaining.min(Duration::from_millis(1900))
+        };
         let reply = harness
-            .request_with_timeout(
-                "workspace/symbol",
-                json!({"query": ""}),
-                remaining.min(request_timeout()),
-            )
+            .request_with_timeout("workspace/symbol", json!({"query": ""}), timeout)
             .map_err(|error| format!("{}: workspace/symbol failed: {error}", missing()))?;
+        if std::time::Instant::now() >= deadline {
+            return Err(missing().into());
+        }
         let symbols = reply.as_array().ok_or("workspace/symbol must return an array")?;
         if index_matches(symbols, required, removed) {
             return Ok(());
@@ -1109,13 +1115,22 @@ fn test_completion_does_not_leak_symbols_across_folders() -> TestResult {
     let ws = TempWorkspace::new()?;
 
     let folder_a_uri = create_folder_with_config(&ws, "folder-a", &["lib"])?;
-    create_module(&ws, "folder-a/lib/LibA.pm", "package LibA;\nsub only_in_a { return 1; }\n1;\n")?;
+    create_module(
+        &ws,
+        "folder-a/lib/LibA.pm",
+        "package LibA;\nour $scope_a;\nsub only_in_a { return 1; }\n1;\n",
+    )?;
 
     let folder_b_uri = create_folder_with_config(&ws, "folder-b", &["lib"])?;
-    create_module(&ws, "folder-b/lib/LibB.pm", "package LibB;\nsub only_in_b { return 2; }\n1;\n")?;
+    create_module(
+        &ws,
+        "folder-b/lib/LibB.pm",
+        "package LibB;\nour $scope_b;\nsub only_in_b { return 2; }\n1;\n",
+    )?;
 
-    // Script in folder-A — completing "only_i" should yield only folder-A symbols.
-    let script_a_uri = create_script(&ws, "folder-a/script.pl", "only_i\n")?;
+    let source = "only_i\n$scope\n";
+    let script_a_uri = create_script(&ws, "folder-a/script.pl", source)?;
+    let script_b_uri = create_script(&ws, "folder-b/script.pl", source)?;
 
     let mut harness = initialized_workspace(
         &[
@@ -1125,22 +1140,38 @@ fn test_completion_does_not_leak_symbols_across_folders() -> TestResult {
         json!({}),
     )?;
 
-    harness.open(&script_a_uri, "only_i\n")?;
-
-    let result = harness.request_with_timeout(
-        "textDocument/completion",
-        json!({
-            "textDocument": { "uri": script_a_uri },
-            "position": { "line": 0, "character": 6 }
-        }),
-        request_timeout(),
-    )?;
-    let items =
-        result.get("items").unwrap_or(&result).as_array().ok_or("missing completion items")?;
-    for item in items {
-        let label = item.get("label").and_then(Value::as_str).ok_or("missing completion label")?;
-        if label == "only_in_b" {
-            return Err("folder B leaked only_in_b into folder A".into());
+    // #11158 withdraws unimported subs before folder filtering. Keep that
+    // negative check, then require an eligible variable from each root.
+    for (uri, local, other) in
+        [(&script_a_uri, "$scope_a", "$scope_b"), (&script_b_uri, "$scope_b", "$scope_a")]
+    {
+        harness.open(uri, source)?;
+        for line in [0, 1] {
+            let reply = harness.request_with_timeout(
+                "textDocument/completion",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line, "character": 6 }
+                }),
+                request_timeout(),
+            )?;
+            let items = reply
+                .get("items")
+                .and_then(Value::as_array)
+                .or_else(|| reply.as_array())
+                .ok_or("missing completion items")?;
+            let labels = items
+                .iter()
+                .map(|item| {
+                    item.get("label").and_then(Value::as_str).ok_or("missing completion label")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if labels.contains(&other) || (uri == &script_a_uri && labels.contains(&"only_in_b")) {
+                return Err(format!("cross-folder completion in {uri}: {labels:?}").into());
+            }
+            if line == 1 && !labels.contains(&local) {
+                return Err(format!("missing {local} in {uri}: {labels:?}").into());
+            }
         }
     }
     Ok(())
