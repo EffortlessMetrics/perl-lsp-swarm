@@ -469,12 +469,13 @@ impl DebugAdapter {
     ///
     /// Scalar text is bounded by the #7358 snapshot policy
     /// ([`SnapshotBudget::defaults`]): a string longer than
-    /// `max_scalar_bytes / 4` characters (so at most `max_scalar_bytes` bytes
-    /// once UTF-8 encoded) is clipped and ends in `...`, the same marker the
-    /// renderer uses, and once the dump would pass `max_total_bytes` every later
-    /// scalar renders as `...`. Every local is still listed, but one
-    /// multi-megabyte string can no longer flood the debugger control stream on
-    /// every `variables` request.
+    /// `max_scalar_bytes / 4` characters is clipped (to at most
+    /// `max_scalar_bytes` bytes for Unicode code points once UTF-8 encoded,
+    /// never splitting a sequence) and ends in `...`, the same marker the
+    /// renderer uses. Once the dump would pass `max_total_bytes`, every later
+    /// value longer than 64 bytes renders as `...`. Every local is still
+    /// listed, but one multi-megabyte string can no longer flood the debugger
+    /// control stream on every `variables` request.
     ///
     /// [`SnapshotBudget::defaults`]: crate::variables::lexical_snapshot::SnapshotBudget::defaults
     pub(super) fn build_locals_b_eval_cmd() -> String {
@@ -517,10 +518,17 @@ impl DebugAdapter {
                 "    elsif ($f & B::SVf_NOK()) {{ $v=eval{{$s->NV}}//'undef' }} ",
                 "    else {{ $v='undef' }} ",
                 "  }} ",
-                // Clip in characters before encoding so a cut never splits a
-                // UTF-8 sequence; the total check below runs on encoded bytes.
+                // A flagged string is clipped in characters before it is
+                // encoded, so the cut cannot split a sequence. An unflagged
+                // string is bytes, often undecoded UTF-8 read from a file: drop
+                // a trailing lead byte and its continuation bytes so the cut
+                // cannot leave a partial sequence, which the adapter's UTF-8
+                // record reader rejects by ending the session. The total check
+                // below runs on encoded bytes.
                 "  if (defined $v && !ref($v) && length($v)>{max_chars}) {{ ",
-                "    $v=substr($v,0,{max_chars}).'...' ",
+                "    $v=substr($v,0,{max_chars}); ",
+                "    $v=~s/[\\xC0-\\xFF][\\x80-\\xBF]*\\z// unless utf8::is_utf8($v); ",
+                "    $v.='...' ",
                 "  }} ",
                 // A flagged (wide) PV must not reach perl5db's print: the resulting
                 // "Wide character in print" warning echoes this whole eval back
@@ -531,13 +539,17 @@ impl DebugAdapter {
                 // Latin-1 bytes that would break the control reader's UTF-8
                 // line decoding.
                 "  if (defined $v && !ref($v) && utf8::is_utf8($v)) {{ utf8::encode($v) }} ",
-                "  if (length($o)+length($v)>{max_total}) {{ $v='...' }} ",
+                // Past the total budget only long text is replaced: numbers,
+                // references, `undef` and aggregate markers (all short) keep
+                // their real value instead of turning into a `...` string.
+                "  if (length($v)>{max_kept} && length($o)+length($v)>{max_total}) {{ $v='...' }} ",
                 "  $o.=\"$pv = $v\\n\" ",
                 "}} $o }}",
             ),
             frame = 0,
             max_chars = budget.max_scalar_bytes / 4,
             max_total = budget.max_total_bytes,
+            max_kept = 64,
         )
     }
 
@@ -1465,7 +1477,12 @@ mod hazard_invariant_tests {
             my $huge = 'x' x 10_000_000;
             my $wide = "\x{263A}" x 1_000_000;
             my $small = 'ok';
+            # Undecoded UTF-8 (byte strings) whose 4,096-byte cut lands inside
+            # a 2-byte and a 3-byte sequence.
+            my $bytes2 = 'a' . ("\xc3\xa9" x 3000);
+            my $bytes3 = 'author: ' . ("\xe6\x97\xa5" x 2000);
             __MANY__
+            my $last_number = 424242;
             my $out = eval $ENV{LOCALS_CMD}; die $@ if $@;
             print join(',', map { "$_=$Spy::hit{$_}" } sort keys %Spy::hit), "\n", $out;
         "#;
@@ -1479,6 +1496,8 @@ mod hazard_invariant_tests {
             .env("LOCALS_CMD", body)
             .output()?;
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        // The adapter's debugger record reader is strict UTF-8 and ends the
+        // session on a bad record, so the whole dump must decode.
         let stdout = String::from_utf8(output.stdout)?;
         let (hits, dump) = stdout.split_once('\n').ok_or("missing hit line")?;
         assert_eq!(hits, "", "a read-only locals dump must call no tie method");
@@ -1513,6 +1532,17 @@ mod hazard_invariant_tests {
         assert!(dump.lines().any(|l| l == "@cycle = ARRAY(0x0)"));
         assert!(dump.lines().any(|l| l == "@nested = ARRAY(0x0)"));
         assert!(dump.lines().any(|l| l == "$small = ok"));
+        for name in ["$bytes2 = ", "$bytes3 = "] {
+            let row = dump
+                .lines()
+                .find(|line| line.starts_with(name))
+                .ok_or("byte strings must still be listed")?;
+            assert!(row.ends_with("..."), "{name} must be clipped");
+        }
+        assert!(
+            dump.lines().any(|l| l == "$last_number = 424242"),
+            "a short value past the total budget keeps its real value"
+        );
         Ok(())
     }
 

@@ -11,7 +11,7 @@
 //! records the first global truncation reason together with the exact work
 //! counters that observed it.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Cumulative budget for one collection snapshot.
@@ -103,7 +103,8 @@ pub enum NodeOutcome {
     Unavailable(UnavailableReason),
     /// The node's referent was already captured earlier in this snapshot (an
     /// alias or a cycle back-edge). It is not traversed again; the earlier
-    /// node with the same [`SnapshotNode::identity`] carries its contents.
+    /// node with the same [`SnapshotNode::identity`] carries its contents, and
+    /// ancestors of the repeat inherit that node's completeness.
     Repeated,
 }
 
@@ -223,7 +224,10 @@ impl<'a> SourceValue<'a> {
 struct BudgetCursor<'e> {
     budget: SnapshotBudget,
     expired: &'e mut dyn FnMut() -> bool,
-    seen: HashSet<u64>,
+    /// Referents whose contents this snapshot traversed, mapped to their
+    /// final outcome (`None` while the traversal is still in progress, i.e.
+    /// the referent is an ancestor of the current node).
+    seen: HashMap<u64, Option<NodeOutcome>>,
     deadline_hit: bool,
     visited: usize,
     rendered_bytes: usize,
@@ -260,7 +264,7 @@ pub fn capture_snapshot_until(
     let mut cursor = BudgetCursor {
         budget,
         expired: &mut expired,
-        seen: HashSet::new(),
+        seen: HashMap::new(),
         deadline_hit: false,
         visited: 0,
         rendered_bytes: 0,
@@ -328,11 +332,11 @@ fn build_node(value: SourceValue<'_>, depth: usize, cursor: &mut BudgetCursor<'_
         return unretained(NodeOutcome::Truncated(TruncationReason::TotalByteLimit));
     }
 
-    // A referent already captured in this snapshot is an alias or a cycle
-    // back-edge: keep the identity, never traverse it again.
-    if let Some(id) = value.identity
-        && !cursor.seen.insert(id)
-    {
+    // A referent whose contents this snapshot already traversed is an alias or
+    // a cycle back-edge: keep the identity, never traverse it again. Only an
+    // actual traversal claims the identity (below), so a referent first met at
+    // the depth limit or as tied is still traversed where it is next reachable.
+    if value.identity.is_some_and(|id| cursor.seen.contains_key(&id)) {
         return labelled(value, NodeOutcome::Repeated);
     }
 
@@ -357,6 +361,9 @@ fn build_node(value: SourceValue<'_>, depth: usize, cursor: &mut BudgetCursor<'_
     if depth >= cursor.budget.max_depth && (!source_children.is_empty() || source_clipped) {
         cursor.record_truncation(TruncationReason::DepthLimit);
         return labelled(value, NodeOutcome::Truncated(TruncationReason::DepthLimit));
+    }
+    if let Some(id) = value.identity {
+        cursor.seen.insert(id, None);
     }
     let admitted = source_children.len().min(cursor.budget.max_items_per_container);
     if admitted < source_children.len() {
@@ -384,7 +391,19 @@ fn build_node(value: SourceValue<'_>, depth: usize, cursor: &mut BudgetCursor<'_
             break;
         }
         let node = build_node(*child, depth + 1, cursor);
-        match node.outcome {
+        // A repeat stands for its first occurrence: inherit that occurrence's
+        // completeness, so an alias of a truncated or partly unavailable
+        // referent cannot make this container look complete. A repeat of a
+        // referent still in progress is a cycle back to an ancestor, whose own
+        // outcome already covers it.
+        let effective = match node.outcome {
+            NodeOutcome::Repeated => node
+                .identity
+                .and_then(|id| cursor.seen.get(&id).copied().flatten())
+                .unwrap_or(NodeOutcome::Complete),
+            outcome => outcome,
+        };
+        match effective {
             NodeOutcome::Truncated(reason) => {
                 truncation.get_or_insert(reason);
             }
@@ -396,6 +415,13 @@ fn build_node(value: SourceValue<'_>, depth: usize, cursor: &mut BudgetCursor<'_
         snapshot_children.push(node);
     }
 
+    let outcome = truncation
+        .map(NodeOutcome::Truncated)
+        .or_else(|| first_unavailable.map(NodeOutcome::Partial))
+        .unwrap_or(NodeOutcome::Complete);
+    if let Some(id) = value.identity {
+        cursor.seen.insert(id, Some(outcome));
+    }
     SnapshotNode {
         name: value.name.to_string(),
         kind_label: value.kind_label.to_string(),
@@ -403,10 +429,7 @@ fn build_node(value: SourceValue<'_>, depth: usize, cursor: &mut BudgetCursor<'_
         children: snapshot_children,
         identity: value.identity,
         known_len: value.known_len,
-        outcome: truncation
-            .map(NodeOutcome::Truncated)
-            .or_else(|| first_unavailable.map(NodeOutcome::Partial))
-            .unwrap_or(NodeOutcome::Complete),
+        outcome,
     }
 }
 
@@ -909,5 +932,75 @@ mod tests {
         let snapshot = capture_snapshot(root, budget);
 
         assert_eq!(snapshot.root.outcome, NodeOutcome::Truncated(TruncationReason::DepthLimit));
+    }
+
+    #[test]
+    fn a_referent_first_met_at_the_depth_limit_is_traversed_where_reachable() {
+        let leaf = [scalar("x", "1")];
+        let shared =
+            SourceValue { identity: Some(9), ..SourceValue::container("s", "array", &leaf) };
+        let deep = [shared];
+        let a = [SourceValue::container("a", "array", &deep)];
+        let shallow = [shared];
+        let kids = [
+            SourceValue::container("A", "array", &a),
+            SourceValue::container("B", "array", &shallow),
+        ];
+        // `shared` sits at depth 3 under A (cut by the depth limit) and at
+        // depth 2 under B, where it can be traversed.
+        let budget = SnapshotBudget { max_depth: 3, ..SnapshotBudget::defaults() };
+        let snapshot = capture_snapshot(SourceValue::container("@r", "array", &kids), budget);
+
+        let under_a = &snapshot.root.children[0].children[0].children[0];
+        assert_eq!(under_a.outcome, NodeOutcome::Truncated(TruncationReason::DepthLimit));
+        let under_b = &snapshot.root.children[1].children[0];
+        assert_eq!(
+            under_b.outcome,
+            NodeOutcome::Complete,
+            "a cut referent is not 'already captured'"
+        );
+        assert_eq!(under_b.children.len(), 1);
+        assert_eq!(snapshot.root.children[1].outcome, NodeOutcome::Complete);
+    }
+
+    #[test]
+    fn an_alias_of_an_incomplete_referent_is_not_complete() {
+        let leaves = [SourceValue {
+            flags: SourceFlags { tied: true, ..SourceFlags::PLAIN },
+            ..scalar("t", "")
+        }];
+        let shared =
+            SourceValue { identity: Some(5), ..SourceValue::container("s", "hash", &leaves) };
+        let first = [shared];
+        let second = [shared];
+        let kids = [
+            SourceValue::container("A", "array", &first),
+            SourceValue::container("B", "array", &second),
+        ];
+        let snapshot = capture_snapshot(
+            SourceValue::container("@r", "array", &kids),
+            SnapshotBudget::defaults(),
+        );
+
+        let b = &snapshot.root.children[1];
+        assert_eq!(b.children[0].outcome, NodeOutcome::Repeated);
+        assert_eq!(b.outcome, NodeOutcome::Partial(UnavailableReason::Tied));
+
+        let wide: Vec<SourceValue<'_>> = (0..8).map(|_| scalar("s", "v")).collect();
+        let clipped =
+            SourceValue { identity: Some(6), ..SourceValue::container("c", "array", &wide) };
+        let first = [clipped];
+        let second = [clipped];
+        let kids = [
+            SourceValue::container("A", "array", &first),
+            SourceValue::container("B", "array", &second),
+        ];
+        let budget = SnapshotBudget { max_items_per_container: 4, ..SnapshotBudget::defaults() };
+        let snapshot = capture_snapshot(SourceValue::container("@r", "array", &kids), budget);
+        assert_eq!(
+            snapshot.root.children[1].outcome,
+            NodeOutcome::Truncated(TruncationReason::ContainerItemLimit),
+            "an alias of a clipped referent stays truncated"
+        );
     }
 }
