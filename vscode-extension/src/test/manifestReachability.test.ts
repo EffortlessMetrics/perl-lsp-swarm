@@ -189,6 +189,36 @@ describe('manifest reachability recurrence controls (#7765)', () => {
     ]);
   });
 
+  test('a menu alternate command must be registered and contributed', () => {
+    const withAlt = (m: FixtureManifest) => {
+      m.contributes.menus['editor/context'] = [
+        { command: 'perl-lsp.restart', alt: 'perl-lsp.secondary' },
+      ];
+    };
+    expect(ids(fixture(withAlt))).toEqual(['commandReference:perl-lsp.secondary']);
+    const registered = `vscode.commands.registerCommand('perl-lsp.secondary', () => undefined);`;
+    expect(checkManifestReachability(fixture(withAlt, registered)).map((v) => v.reason)).toEqual([
+      'menus.editor/context.alt targets a command that is not contributed',
+    ]);
+    expect(
+      ids(
+        fixture((m) => {
+          withAlt(m);
+          m.contributes.commands.push({ command: 'perl-lsp.secondary' });
+        }, registered),
+      ),
+    ).toEqual([]);
+    expect(
+      ids(
+        fixture((m) => {
+          m.contributes.menus['editor/context'] = [
+            { command: 'perl-lsp.restart', alt: 'vscode.other' },
+          ];
+        }),
+      ),
+    ).toEqual([]);
+  });
+
   test('a menu entry for a registered but uncontributed command fails', () => {
     const input = fixture(
       (m) => m.contributes.menus.commandPalette.push({ command: 'perl-lsp.internal' }),

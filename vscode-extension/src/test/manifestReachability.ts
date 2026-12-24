@@ -228,6 +228,9 @@ function manifestCommandReferences(
     for (const entry of objects(entries)) {
       const id = str(entry.command);
       if (id !== undefined) refs.push({ id, where: `menus.${menu}`, menu: true });
+      // VS Code runs `alt` when the item is Alt-selected, so it is a target too.
+      const alt = str(entry.alt);
+      if (alt !== undefined) refs.push({ id: alt, where: `menus.${menu}.alt`, menu: true });
     }
   }
   for (const binding of objects(contributes.keybindings)) {
