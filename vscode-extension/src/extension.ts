@@ -310,17 +310,25 @@ export function createBinaryIdentityCommand(
  */
 export function resolveSelectedBinaryRole(input: {
   configuredPath: string | undefined;
+  workspaceRoot: string | undefined;
   resolvedPath: string | null;
   managedManifestPresent: boolean;
-}): { selectedRole: SelectedBinaryRole; serverBinaryResolved: boolean } {
+  resolutionFailed: boolean;
+}): { selectedRole: SelectedBinaryRole; serverBinaryResolved?: boolean } {
   const configured = input.configuredPath?.trim() ?? '';
   if (input.resolvedPath === null) {
-    return {
-      selectedRole: configured === '' ? 'managed' : 'user_supplied',
-      serverBinaryResolved: false,
-    };
+    const selectedRole: SelectedBinaryRole = configured === '' ? 'managed' : 'user_supplied';
+    // A null path also means resolution never ran (untrusted workspace,
+    // dormant gate); only a failed start attempt is evidence of absence.
+    return input.resolutionFailed
+      ? { selectedRole, serverBinaryResolved: false }
+      : { selectedRole };
   }
-  if (configured !== '' && path.resolve(configured) === path.resolve(input.resolvedPath)) {
+  if (
+    configured !== '' &&
+    path.resolve(resolveConfiguredServerPath(configured, input.workspaceRoot)) ===
+      path.resolve(input.resolvedPath)
+  ) {
     return { selectedRole: 'user_supplied', serverBinaryResolved: true };
   }
   if (input.managedManifestPresent) {
@@ -1201,10 +1209,12 @@ async function runExtensionActivation(
         // role is attributed from the resolved binary, never assumed.
         const role = resolveSelectedBinaryRole({
           configuredPath: vscode.workspace.getConfiguration('perl-lsp').get<string>('serverPath'),
+          workspaceRoot: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
           resolvedPath: serverPath,
           managedManifestPresent:
             serverPath !== null &&
             readInstalledManagedCandidateManifest(path.dirname(serverPath)) !== null,
+          resolutionFailed: vscode.workspace.isTrusted && serverDemand?.snapshot.state === 'failed',
         });
         return {
           extensionVersion: (context.extension.packageJSON.version as string) ?? 'unknown',

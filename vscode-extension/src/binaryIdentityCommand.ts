@@ -12,8 +12,20 @@ import {
   type BinaryIdentityPresentation,
   type SelectedBinaryRole,
   projectBinaryIdentityStatus,
+  projectIdentityMethodUnsupported,
   projectUnavailableBinaryIdentity,
 } from './binaryIdentityStatus';
+
+/** JSON-RPC "method not found": the server predates or omits the identity handler. */
+const JSON_RPC_METHOD_NOT_FOUND = -32601;
+
+function isMethodNotFound(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === JSON_RPC_METHOD_NOT_FOUND
+  );
+}
 
 export const SHOW_BINARY_IDENTITY_COMMAND = 'perl-lsp.showBinaryIdentity' as const;
 
@@ -102,11 +114,21 @@ export async function showBinaryIdentityStatus(
 ): Promise<BinaryIdentityPresentation> {
   // The response is untrusted wire data; the projection validates it and maps
   // anything it cannot read to `not_proven`.
-  const response = await client.sendRequest<BinaryIdentityResponseV1 | null>(
-    BINARY_IDENTITY_METHOD,
-    request(input),
-  );
-  const presentation = projectBinaryIdentityStatus(response, input.selectedRole);
+  let presentation: BinaryIdentityPresentation;
+  try {
+    const response = await client.sendRequest<BinaryIdentityResponseV1 | null>(
+      BINARY_IDENTITY_METHOD,
+      request(input),
+    );
+    presentation = projectBinaryIdentityStatus(response, input.selectedRole);
+  } catch (error: unknown) {
+    // Only an explicit unknown-method rejection is a verdict about the
+    // server; every other failure stays an error for the caller to report.
+    if (!isMethodNotFound(error)) {
+      throw error;
+    }
+    presentation = projectIdentityMethodUnsupported();
+  }
   const action = await host.show(presentation);
   await applyAction(action, presentation, host);
   return presentation;

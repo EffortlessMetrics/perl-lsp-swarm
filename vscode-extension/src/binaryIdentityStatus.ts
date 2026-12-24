@@ -61,6 +61,7 @@ export const CLIENT_REASON_RESPONSE_MALFORMED = 'client_response_malformed';
 export const CLIENT_REASON_COMPATIBILITY_UNKNOWN = 'client_compatibility_unknown';
 export const CLIENT_REASON_SERVER_NOT_RUNNING = 'client_server_not_running';
 export const CLIENT_REASON_MANAGED_BINARY_ABSENT = 'client_managed_binary_absent';
+export const CLIENT_REASON_METHOD_NOT_SUPPORTED = 'client_identity_method_not_supported';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -455,6 +456,26 @@ export function projectUnavailableBinaryIdentity(
     'The language server is not running, so its identity cannot be read yet. Start the server and try again.',
     'none',
   );
+}
+
+/**
+ * Projection for a server that rejects the identity request as an unknown
+ * method (JSON-RPC -32601). That is the honest `unsupported` state: ordinary
+ * LSP keeps working and nothing about parity is claimed either way.
+ */
+export function projectIdentityMethodUnsupported(): BinaryIdentityPresentation {
+  const state: BinaryIdentityUiState = 'unsupported';
+  const reasons = [CLIENT_REASON_METHOD_NOT_SUPPORTED];
+  return {
+    state,
+    action: 'none',
+    quiet: true,
+    label: 'This server does not report binary identity',
+    detail:
+      'The running server does not answer identity requests. Ordinary LSP remains available; exact extension/server parity is not proven.',
+    reasons,
+    supportPacket: supportPacket(undefined, state, reasons),
+  };
 }
 
 export class BinaryIdentityNoticeTracker {

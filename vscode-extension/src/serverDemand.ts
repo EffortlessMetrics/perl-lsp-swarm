@@ -122,6 +122,9 @@ export interface ServerEntryPointRow {
  * running server provides. Commands not listed here (status, test, critic,
  * navigation, …) only read the current client projection and
  * behave as `never`: they report the server as not running when dormant.
+ * The uncontributed `perl-lsp.showBinaryIdentity` command is the exception:
+ * it is invoked only explicitly and starts a dormant server before reading
+ * identity, like Run Health Check.
  *
  * `on-first-use` means the command routes through `ensureStarted` and may start
  * a dormant server, because the user explicitly asked for something that needs
@@ -143,11 +146,6 @@ export const SERVER_ENTRY_POINT_LEDGER: readonly ServerEntryPointRow[] = [
     command: 'perl-lsp.showVersion',
     perllsp: 'on-first-use',
     note: 'Reports the resolved server version, which requires a resolved binary.',
-  },
-  {
-    command: 'perl-lsp.showBinaryIdentity',
-    perllsp: 'on-first-use',
-    note: 'Identity is read from the running server; a dormant server is started first so the answer is not a false "not installed".',
   },
   {
     command: 'perl-lsp.showWorkspaceStatus',

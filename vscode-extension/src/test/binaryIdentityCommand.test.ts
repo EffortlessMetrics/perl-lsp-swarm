@@ -1,3 +1,4 @@
+import * as os from 'os';
 import * as path from 'path';
 
 import type { BinaryIdentityResponseV1 } from '../binaryIdentityProtocol.generated';
@@ -438,6 +439,28 @@ describe('binary identity command', () => {
     expect(host.repairManagedPair).not.toHaveBeenCalled();
   });
 
+  test('a server without the identity handler (-32601) is unsupported, not an error', async () => {
+    const reportError = jest.fn();
+    const error = Object.assign(new Error('Unhandled method perl/binaryIdentity'), {
+      code: -32601,
+    });
+    const client: BinaryIdentityRequestClient = {
+      sendRequest: jest.fn().mockRejectedValue(error),
+    };
+
+    const result = await createBinaryIdentityCommand(
+      () => client,
+      () => ({ extensionVersion: '0.18.0', selectedRole: 'managed' }),
+      recordingHost(),
+      reportError,
+    )();
+
+    expect(result).toEqual(
+      expect.objectContaining({ state: 'unsupported', quiet: true, action: 'none' }),
+    );
+    expect(reportError).not.toHaveBeenCalled();
+  });
+
   test('a malformed identity response is projected as not_proven, not thrown', async () => {
     const client: BinaryIdentityRequestClient = {
       sendRequest: jest.fn().mockResolvedValue({ feature_version: 1 }),
@@ -476,6 +499,8 @@ describe('binary identity command', () => {
           configuredPath: ` ${userPath} `,
           resolvedPath: userPath,
           managedManifestPresent: false,
+          workspaceRoot: undefined,
+          resolutionFailed: false,
         }),
       ).toEqual({ selectedRole: 'user_supplied', serverBinaryResolved: true });
     });
@@ -486,6 +511,8 @@ describe('binary identity command', () => {
           configuredPath: undefined,
           resolvedPath: managedPath,
           managedManifestPresent: true,
+          workspaceRoot: undefined,
+          resolutionFailed: false,
         }),
       ).toEqual({ selectedRole: 'managed', serverBinaryResolved: true });
     });
@@ -496,6 +523,8 @@ describe('binary identity command', () => {
           configuredPath: userPath,
           resolvedPath: managedPath,
           managedManifestPresent: true,
+          workspaceRoot: undefined,
+          resolutionFailed: false,
         }),
       ).toEqual({ selectedRole: 'managed', serverBinaryResolved: true });
     });
@@ -506,25 +535,61 @@ describe('binary identity command', () => {
           configuredPath: '',
           resolvedPath: path.resolve('/usr/local/bin/perllsp'),
           managedManifestPresent: false,
+          workspaceRoot: undefined,
+          resolutionFailed: false,
         }),
       ).toEqual({ selectedRole: 'unknown', serverBinaryResolved: true });
     });
 
-    test('nothing resolved keeps the selection but marks the binary unresolved', () => {
+    test('nothing resolved after a failed start marks the binary unresolved', () => {
+      for (const [configuredPath, selectedRole] of [
+        [undefined, 'managed'],
+        [userPath, 'user_supplied'],
+      ] as const) {
+        expect(
+          resolveSelectedBinaryRole({
+            configuredPath,
+            workspaceRoot: undefined,
+            resolvedPath: null,
+            managedManifestPresent: false,
+            resolutionFailed: true,
+          }),
+        ).toEqual({ selectedRole, serverBinaryResolved: false });
+      }
+    });
+
+    test('nothing resolved without a failed start (untrusted, dormant) claims no absence', () => {
+      const role = resolveSelectedBinaryRole({
+        configuredPath: undefined,
+        workspaceRoot: undefined,
+        resolvedPath: null,
+        managedManifestPresent: false,
+        resolutionFailed: false,
+      });
+      expect(role).toEqual({ selectedRole: 'managed' });
+      expect(role).not.toHaveProperty('serverBinaryResolved');
+    });
+
+    test('home-relative and workspace-relative configured paths are user-supplied', () => {
+      const workspaceRoot = path.resolve('/work/project');
       expect(
         resolveSelectedBinaryRole({
-          configuredPath: undefined,
-          resolvedPath: null,
-          managedManifestPresent: false,
+          configuredPath: 'tools/perllsp',
+          workspaceRoot,
+          resolvedPath: path.join(workspaceRoot, 'tools', 'perllsp'),
+          managedManifestPresent: true,
+          resolutionFailed: false,
         }),
-      ).toEqual({ selectedRole: 'managed', serverBinaryResolved: false });
+      ).toEqual({ selectedRole: 'user_supplied', serverBinaryResolved: true });
       expect(
         resolveSelectedBinaryRole({
-          configuredPath: userPath,
-          resolvedPath: null,
+          configuredPath: '~/bin/perllsp',
+          workspaceRoot,
+          resolvedPath: path.join(os.homedir(), 'bin', 'perllsp'),
           managedManifestPresent: false,
+          resolutionFailed: false,
         }),
-      ).toEqual({ selectedRole: 'user_supplied', serverBinaryResolved: false });
+      ).toEqual({ selectedRole: 'user_supplied', serverBinaryResolved: true });
     });
   });
 });
