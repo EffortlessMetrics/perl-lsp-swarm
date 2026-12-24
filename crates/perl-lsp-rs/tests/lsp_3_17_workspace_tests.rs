@@ -59,50 +59,72 @@ fn test_workspace_symbol_partial_result_streaming_3_17() -> TestResult {
     let mut harness = LspHarness::new();
     harness.initialize(None)?;
     let uri = "file:///test_partial_result_3_17.pl";
-    harness.open(uri, "sub test { return 1; }\nsub other { return 2; }\n")?;
+    // 150 matching subs: more than two 64-row chunks, below the 200 symbol cap.
+    let matching_count = 150;
+    let mut source = String::new();
+    for i in 0..matching_count {
+        source.push_str(&format!("sub stream_sym_{i} {{ return {i}; }}\n"));
+    }
+    source.push_str("sub unrelated_other { return 0; }\n");
+    harness.open(uri, &source)?;
+    let _ = harness.drain_notifications(None, 100);
 
+    let one_shot = harness.request_with_timeout(
+        "workspace/symbol",
+        json!({ "query": "stream_sym" }),
+        Duration::from_secs(5),
+    )?;
+    let one_shot_rows = one_shot.as_array().cloned().ok_or("one-shot result must be an array")?;
     let _ = harness.drain_notifications(None, 100);
 
     let token = "ws-symbol-partial-1776";
     let final_response = harness.request_with_timeout(
         "workspace/symbol",
-        json!({
-            "query": "test",
-            "partialResultToken": token
-        }),
+        json!({ "query": "stream_sym", "partialResultToken": token }),
         Duration::from_secs(5),
     )?;
-
     assert!(
         final_response.is_null(),
-        "final workspace/symbol response must be null when partialResultToken is set; got {final_response:?}"
+        "final workspace/symbol response must be null once partials were sent; got {final_response:?}"
     );
 
     let progress = harness.drain_notifications(Some("$/progress"), 500);
-    let matching: Vec<_> = progress
+    let batches = progress
         .iter()
         .filter(|notification| {
             notification.pointer("/params/token").and_then(Value::as_str) == Some(token)
         })
-        .collect();
+        .count();
     assert!(
-        !matching.is_empty(),
-        "expected workspace/symbol partial $/progress for token {token}; notifications: {progress:?}"
+        batches >= 2,
+        "{} matching rows must stream in more than one $/progress batch; got {batches}",
+        one_shot_rows.len()
     );
 
     let streamed_rows = partial_progress_symbol_rows(&progress, token);
-    let matching_rows: Vec<_> = streamed_rows
+    let document_rows: Vec<_> = streamed_rows
         .iter()
         .filter(|symbol| symbol.pointer("/location/uri").and_then(Value::as_str) == Some(uri))
-        .filter(|symbol| symbol["name"].as_str() == Some("test"))
         .collect();
+    let document_names: std::collections::BTreeSet<_> =
+        document_rows.iter().filter_map(|symbol| symbol["name"].as_str()).collect();
+    for i in 0..matching_count {
+        let name = format!("stream_sym_{i}");
+        assert!(document_names.contains(name.as_str()), "partials are missing {name}");
+    }
     assert!(
-        !matching_rows.is_empty(),
-        "streamed partial results must include the open-document symbol; got {streamed_rows:?}"
+        !document_names.contains("unrelated_other"),
+        "partials must not include non-matching symbols"
     );
-    assert!(
-        matching_rows.iter().all(|symbol| symbol["name"].as_str() == Some("test")),
-        "every streamed row for this document must be the expected symbol"
+
+    assert_eq!(
+        streamed_rows.len(),
+        one_shot_rows.len(),
+        "streamed partials must carry exactly the one-shot row count"
+    );
+    assert_eq!(
+        streamed_rows, one_shot_rows,
+        "streamed partials must deliver exactly the one-shot rows, once each, in order"
     );
 
     Ok(())

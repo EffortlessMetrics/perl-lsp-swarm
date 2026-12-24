@@ -174,8 +174,8 @@ impl LspServer {
             }
             "textDocument/prepareRename" => self.handle_prepare_rename_dispatch(request.params),
             "workspace/symbol" => {
-                return self.route_cancellable(id, method, should_respond, |_| {
-                    self.handle_workspace_symbols_dispatch(request.params)
+                return self.route_cancellable(id, method, should_respond, |request_id| {
+                    self.handle_workspace_symbols_dispatch(request.params, request_id)
                 });
             }
             // LSP spec name; the legacy `workspace/symbol/resolve` spelling
