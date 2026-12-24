@@ -416,10 +416,12 @@ def check_retained(packet, steps, evidence, output):
         "wrong workflow, job or checkout",
     )
     expected = {"subject": ("subject", "plan"), **{e["phase"]: (e["phase"],) for e in evidence}}
+    digests = {}
     for name, reports in expected.items():
         for stem in reports:
+            digests[f"{stem}.json"] = steps[name]["outputs"][stem + "_sha256"]
             require(
-                steps[name]["outputs"][stem + "_sha256"] == native_receipts.digest(output / f"{stem}.json"),
+                digests[f"{stem}.json"] == native_receipts.digest(output / f"{stem}.json"),
                 f"missing or changed {stem} step evidence",
             )
     for item in evidence:
@@ -428,6 +430,7 @@ def check_retained(packet, steps, evidence, output):
                 row["reports"] == native_receipts.reports(row["id"], packet, output),
                 f"changed {row['id']} evidence",
             )
+    return digests
 
 
 def publish(path, output, *stems):
@@ -464,7 +467,7 @@ def main():
     if phase == "qualification":
         evidence.append(read(output / "qualification.json"))
     verify(packet, read(output / "current.json"), steps, evidence)
-    check_retained(packet, steps, evidence, output)
+    step_sha256 = check_retained(packet, steps, evidence, output)
     if phase == "qualification":
         product_report = read(output / "product-run.json")
         validate_product(packet, read(output / "product-plan.json"), product_report)
@@ -476,7 +479,13 @@ def main():
     subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], check=True)
     save(
         output / "result.json",
-        {"phase": phase, "plan_sha256": digest(packet), "status": "passed", "subject": packet["subject"]},
+        {
+            "phase": phase,
+            "plan_sha256": digest(packet),
+            "step_sha256": step_sha256,
+            "status": "passed",
+            "subject": packet["subject"],
+        },
     )
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
         print(

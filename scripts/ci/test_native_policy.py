@@ -47,8 +47,8 @@ class Transfer(unittest.TestCase):
             )
             for target in targets
             for names in [
-                sorted(a for a in target["args"] if not a.startswith("-"))
-                if "--exact" in target["args"] else ["actual"]
+                sorted(a for a in target["args"] if not a.startswith("-") and a != "never")
+                or ["actual"]
             ]
         ]
         prepared = {}
@@ -75,6 +75,21 @@ class Transfer(unittest.TestCase):
             dict(case_sha256=None),
         ):
             with patch.dict(rows[0], change), self.assertRaises((ValueError, TypeError)):
+                check(rows)
+
+        for row in rows:
+            names = row["expected_names"]
+            if names == ["actual"]:
+                continue
+            if "--exact" in row["args"]:
+                different = [*names, "extra"]
+            else:
+                different = ["unrelated::ok"]
+            digest = queue_product.runner.case_digest(different)
+            with self.subTest(args=row["args"]), patch.dict(
+                row, expected_names=different, passed_names=different, case_sha256=digest,
+                expected_cases=len(different), passed_cases=len(different),
+            ), self.assertRaisesRegex(ValueError, "filter"):
                 check(rows)
 
         exact = next(row for row in rows if "--exact" in row["args"])

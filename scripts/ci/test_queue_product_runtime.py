@@ -409,6 +409,15 @@ fn invokes_exact_binary() -> Result<(), Box<dyn std::error::Error>> {
                 suite = proof["results"][0]["suites"][0]
                 self.assertEqual(suite["module_filters"], ["tasks::release_artifact_check::"])
                 self.assertEqual(suite["passed_cases"], 1)
+                # A self-consistent census must still describe the selected module.
+                unrelated = ["other::tasks::release_artifact_check::unrelated"]
+                suite.update(expected_names=unrelated, passed_names=unrelated,
+                             case_sha256=queue.runner.case_digest(unrelated))
+                proof["results"][0]["case_sha256"] = queue.runner.case_digest(
+                    case["case_sha256"] for case in proof["results"][0]["suites"]
+                )
+                self.receipt.write_text(json.dumps(proof))
+                self.invoke("verify", False)
 
     def test_first_rejection_stops_follow_on_without_retry(self):
         marker = self.tmp / "first"

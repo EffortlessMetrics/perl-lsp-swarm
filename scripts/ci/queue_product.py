@@ -341,13 +341,12 @@ def validate(packet, identity, plan):
                     raise ValueError("missing or substituted runtime product or companion")
                 for suite, proof in zip(row["suites"], result["suites"], strict=True):
                     runner.verify_test_path(proof["executable"], row["package"], suite["name"])
-                    mandatory = suite.get("required_cases", ())
-                    if suite.get("include_ignored"):
-                        mandatory = (*mandatory, suite["required_case"])
-                    runner.verify_census(proof, mandatory)
+                    runner.verify_census(proof)
+                    runner.require_suite_cases(
+                        row["package"], suite, set(proof["expected_names"]), set(proof["ignored_names"])
+                    )
                     if (
                         any(proof[key] != value for key, value in suite.items())
-                        or (suite.get("include_ignored") and proof["ignored_cases"] != 0)
                         or proof["profile"] != row["profile"]
                         or proof["features"] != row["resolved_features"]
                         or not set(row["features"]) <= set(proof["features"])

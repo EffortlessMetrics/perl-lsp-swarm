@@ -1,6 +1,7 @@
 """Run the production final command after mutating one fixture at a time."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -136,6 +137,11 @@ class NativeFiles(unittest.TestCase):
     def test_selected_files_and_phase_bytes_are_required(self):
         self.produce()
         self.final(ok=True)
+        result = queue.read(self.out / "result.json")
+        self.assertEqual(result["step_sha256"], {
+            f"{stem}.json": hashlib.sha256((self.out / f"{stem}.json").read_bytes()).hexdigest()
+            for stem in ("subject", "plan", "admission", "qualification")
+        })
         for name in self.reports:
             with self.subTest(removed=name):
                 path = self.out / f"{name}.json"

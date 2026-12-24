@@ -137,6 +137,30 @@ class GeneratedMetadataDispatchTests(unittest.TestCase):
                                          env={key: value})
                     self.assertEqual(run.returncode == 0, value in {"true", "false"}, run)
 
+    def test_changed_history_requires_current_default_branch_before_writing(self):
+        steps = self.jobs("aggregate-ci-lane-history.yml")["open-pr"]["steps"]
+        checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+        writer = next(i for i, step in enumerate(steps) if step.get("id") == "create-pr")
+        guard = steps[writer - 1]
+        self.assertEqual(guard["if"], steps[writer]["if"])
+        self.assertEqual(guard["env"]["DEFAULT_BRANCH"], "${{ github.event.repository.default_branch }}")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "gh").write_text(STUB)
+            (root / "gh").chmod(0o755)
+            for tip in ("a" * 40, "d" * 40, "", "not-an-object"):
+                log = root / "log"
+                log.write_text("")
+                env = dict(PATH=directory + os.pathsep + os.environ["PATH"], SWEEP="1",
+                           GH_SPY_LOG=str(log), GITHUB_REPOSITORY="fixture/repo",
+                           DEFAULT_BRANCH="main", TIP=tip, GITHUB_SHA="a" * 40)
+                run = subprocess.run(["bash", "-c", guard["run"]], cwd=root, capture_output=True,
+                                     text=True, timeout=10, env=env)
+                self.assertEqual(run.returncode == 0, tip == "a" * 40, run)
+                self.assertEqual(json.loads(log.read_text()),
+                                 ["api", "repos/fixture/repo/branches/main", "--jq", ".commit.sha"])
+
     def test_history_stages_only_a_real_change(self):
         steps = self.jobs("aggregate-ci-lane-history.yml")["open-pr"]["steps"]
         step = next(step for step in steps if step.get("id") == "payload")

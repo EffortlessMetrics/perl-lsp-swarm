@@ -95,7 +95,7 @@ days. Keep these files together when investigating a result.
 | `product-plan.json`, `product-run.json` | Package, profile, feature and target identities, compiler work, prepared byte and runtime case digests |
 | `merge-surface.json`, `merge-suites.json` | Original command ledger, prepared binary digests, observed invocations, arguments and libtest case counts |
 | `vim-host.json`, `vim-*.json`, `extension-tests.json` | Selected Linux host journeys, extension toolchain and executed test counts, including explicit Node exclusions |
-| `result.json` | Successful final validation. Only a completed required check can authorize the group. |
+| `result.json` | Successful final validation with the native step digests for the subject, plan and phase reports. Recheck those bytes and the listed report digests when reading an artifact. The artifact alone cannot authorize the group. |
 
 ## Coverage transfer
 

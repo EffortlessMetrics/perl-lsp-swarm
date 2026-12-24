@@ -97,6 +97,21 @@ def prepare(commands, env):
     return products
 
 
+def case_filters(args):
+    """Parse only libtest options in the protected command inventory."""
+    filters = []
+    remaining = iter(args)
+    for arg in remaining:
+        if arg == "--color" and next(remaining, None) == "never":
+            continue
+        if arg in {"--exact", "--test-threads=1", "--nocapture"}:
+            continue
+        if not arg or arg.startswith("-"):
+            raise ValueError("unclassified merge surface filter")
+        filters.append(arg)
+    return filters
+
+
 def validate(source, packet):
     commands = inventory(source)
     products, rows = packet["prepared"], packet["runs"]
@@ -108,8 +123,14 @@ def validate(source, packet):
         raise ValueError("missing or substituted merge surface execution")
     for row in rows:
         args = row["args"]
-        required = [arg for arg in args if not arg.startswith("-")] if "--exact" in args else []
-        verify_census(row, required)
+        filters = case_filters(args)
+        exact = "--exact" in args
+        verify_census(row, filters if exact else ())
+        names = row["expected_names"]
+        if exact and sorted(names) != sorted(filters):
+            raise ValueError("unexpected cases outside exact filter")
+        if filters and any(not any(f in name for f in filters) for name in names):
+            raise ValueError("case outside merge surface filters")
         if not (
             type(row["expected_cases"]) is int
             and type(row["passed_cases"]) is int

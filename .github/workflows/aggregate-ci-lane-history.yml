@@ -295,7 +295,7 @@ jobs:
       - name: Checkout trusted default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.aggregate.outputs.default_branch }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Download generated evidence outside the checkout
@@ -345,6 +345,19 @@ jobs:
         env:
           CHANGED: ${{ steps.payload.outputs.changed }}
         run: '[[ "$CHANGED" == true || "$CHANGED" == false ]]'
+
+      - name: Refuse stale lane history before writing the proposal
+        if: steps.payload.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/branches/$DEFAULT_BRANCH" --jq .commit.sha)
+          if [[ ! "$tip" =~ ^[0-9a-f]{40}$ || "$tip" != "$GITHUB_SHA" ]]; then
+            echo "::error::Lane history needs regeneration at the current default branch tip"
+            exit 1
+          fi
 
       - name: Create lane-history refresh PR
         id: create-pr

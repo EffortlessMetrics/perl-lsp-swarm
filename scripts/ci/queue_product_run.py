@@ -199,6 +199,25 @@ def require_cases(suite, runnable):
         raise ValueError(f"missing mandatory runtime cases in {suite['name']}: {sorted(missing)}")
 
 
+def require_suite_cases(pkg, suite, runnable, ignored):
+    """Use the same selection contract before execution and during receipt verification."""
+    require_cases(suite, runnable)
+    if suite.get("include_ignored") and (ignored or suite["required_case"] not in runnable):
+        raise ValueError("missing or unexpected strict Changie case")
+    filters = tuple(suite.get("module_filters", ()))
+    if filters and any(not case.startswith(filters) for case in runnable | ignored):
+        raise ValueError("unrelated case outside selected module filters")
+    for module in suite.get("required_modules", filters):
+        if not any(name.startswith(module) for name in runnable):
+            raise ValueError(f"missing runnable module {module} in {pkg}:{suite['name']}")
+    if pkg == "perl-lsp-rs" and suite["kind"] == "lib":
+        scorecard = [name for name in runnable if "references_tier_scorecard_tests::" in name]
+        if len(scorecard) < 18:
+            raise ValueError("incomplete references scorecard")
+    if (pkg, suite["name"]) == ("perllsp", "lsp_critic_native_only_process") and len(runnable) < 8:
+        raise ValueError("incomplete public LSP real-process proof")
+
+
 def verify_test_path(relative, pkg, name):
     """Require the Linux layout emitted by the pinned Cargo with a split build dir."""
     parts = Path(relative).parts
@@ -268,22 +287,11 @@ def run_suite(binary, suite, pkg, cwd, env, active, deadline, tripwire):
             ignored = set()
         if not cases - ignored:
             raise ValueError(f"{pkg}:{suite['name']} has no runnable cases")
-        require_cases(suite, cases - ignored)
-        for module in suite.get("required_modules", filters):
-            if not any(name.startswith(module) for name in cases - ignored):
-                raise ValueError(f"missing runnable module {module} in {pkg}:{suite['name']}")
+        require_suite_cases(pkg, suite, cases - ignored, ignored)
         if filters:
             # libtest's default filter matches arbitrary substrings. Bind the
             # selected module roots to exact names from this same executable.
             extra.extend(["--exact", *sorted(cases)])
-        if pkg == "perl-lsp-rs" and suite["kind"] == "lib":
-            scorecard = [name for name in cases - ignored if "references_tier_scorecard_tests::" in name]
-            if len(scorecard) < 18:
-                raise ValueError("incomplete references scorecard")
-        if (pkg, suite["name"]) == ("perllsp", "lsp_critic_native_only_process") and len(
-            cases - ignored
-        ) < 8:
-            raise ValueError("incomplete public LSP real-process proof")
         with tempfile.NamedTemporaryFile(dir=tripwire.parent) as log:
             output = run(
                 *extra,
