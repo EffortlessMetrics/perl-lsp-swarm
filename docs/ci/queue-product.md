@@ -28,6 +28,16 @@ subject=(--base "$B" --head "$G")
 "${worker[@]}" verify "${subject[@]}" --receipt "$RUNNER_TEMP/result.json"
 ```
 
+If the plan selects the UX `quarantine_registry_contract` harness, pause
+between `plan` and `run` in a full clone. The native workflow provisions two
+pre-squash commits for the harness. A direct worker invocation needs the same
+objects. From the repository root, run the following command. It fetches only
+missing objects from the public origin and leaves branches and tags untouched.
+
+```bash
+PYTHONPATH=scripts/ci python3 -B -c 'from native_queue import provision_ux_history; provision_ux_history()'
+```
+
 When the complete merge surface ran earlier in this same attempt, pass
 `--merge-surface target/receipts/required-merge-surface.json` to all three
 commands. The caller owns freshness. The worker checks its source digest,
