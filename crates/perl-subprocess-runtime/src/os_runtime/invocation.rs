@@ -5,8 +5,9 @@ use std::process::Command;
 
 /// Names cmd.exe expands on the `/C` command line even when they are absent
 /// from the parent environment, so the environment lookup cannot see them
-/// (#17437). Each was probed against real cmd.exe; see the issue and the
-/// reviews on #18571 and #19016.
+/// (#17437). Every name except `COMSPEC` was probed against real cmd.exe (see
+/// the issue and the reviews on #18571 and #19016); `COMSPEC` is listed from
+/// cmd.exe's documented behaviour of defining it when absent, not from a probe.
 ///
 /// - Documented dynamic variables (command extensions are on by default; we
 ///   never pass `/E:OFF`): `CD`, `DATE`, `TIME`, `RANDOM`, `ERRORLEVEL`,
@@ -154,8 +155,9 @@ pub(crate) fn resolve_command_invocation(
             // cmd.exe expands a `%NAME%` span on the /C line when NAME is defined
             // in the environment or is a name cmd.exe supplies itself, and `%`
             // has no command-line escape. Pass such arguments through and the tool
-            // silently receives the substituted text — fail closed with the
-            // offending argument named instead (#17371, #17437).
+            // silently receives the substituted text — fail closed, naming the
+            // offending argument, or the assembled line when a span pairs across
+            // tokens (#17371, #17437).
             let tokens: Vec<&str> =
                 std::iter::once(resolved_program.as_str()).chain(args.iter().copied()).collect();
             let command_line = cmd_command_line(&tokens);
