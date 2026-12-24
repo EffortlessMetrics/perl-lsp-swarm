@@ -241,6 +241,14 @@ verified report alongside the raw archive in that case. A replay missing
 those inputs must withhold qualification credit, even when job timestamps
 are complete. Never reconstruct omitted fields or load code from an archive.
 
+When the plan splits the xtask binary suite, use the checkout with the
+combined verifier. It reconciles the original filtered invocations, compiler
+records and remaining names against one full listing. The product suite's
+`cases` count covers only its own execution. The `partition` field records
+the full and filtered counts and digests. Do not add the filtered cases to
+both phases. Missing or misordered surface evidence denies credit. A legacy
+verifier can still check its own unsplit receipts.
+
 The reader compares the recorded paths to GitHub's base-to-group diff,
 including both sides of renames. A saturated 300-file response leaves the
 set unverified. The same local validators that govern the queue check

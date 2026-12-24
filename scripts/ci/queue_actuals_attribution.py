@@ -97,16 +97,13 @@ def native_readers():
 
 def verify_reports(directory, plan, steps, reports):
     """Use the same trusted readers as the producer, including conditional evidence."""
-    with native_readers() as (queue, retained, surface):
+    with native_readers() as (queue, retained, _):
         for phase in ("admission", "qualification"):
             for step in steps[phase]["results"]:
                 require(
                     step["reports"] == retained.reports(step["id"], plan, directory),
                     "wrong selected reports",
                 )
-        if "merge-surface" in plan["obligations"]:
-            source = Path(__file__).with_name(surface.SCRIPT.name).read_text(encoding="utf-8")
-            surface.validate(source, reports["merge-suites.json"])
         queue.validate_editors(plan, reports["product-run.json"], directory)
 
 
@@ -173,20 +170,66 @@ def extension(reports, identity, results):
     }
 
 
+def verify_surface_command(report, head, source):
+    """Check the shell producer independently of the libtest case ledger."""
+    names = re.findall(r"^# required merge surface command \d+: (.*)$", source.decode(), re.M)
+    expected = dict(
+        schema_version=1,
+        kind="required_merge_surface_admission",
+        result="pass",
+        head=head,
+        head_at_receipt=head,
+        tracked_tree_clean=True,
+        exit_code=0,
+        script_sha256=hashlib.sha256(source).hexdigest(),
+        command_names=names,
+        commands_required=len(names),
+        commands_attempted=len(names),
+    )
+    require(
+        names and isinstance(report, dict)
+        and all(type(report.get(k)) is type(v) and report[k] == v for k, v in expected.items()),
+        "unverified merge surface command receipt",
+    )
+
+
 def product(reports, plan, row):
     """Use trusted local verification code. Never import code from a downloaded run."""
-    if __package__:
-        from . import queue_product
-    else:
-        import queue_product
-
     subject = plan["subject"]
     record = reports["product-run.json"]
     expected = reports["product-plan.json"]
     identity = {key: subject[key] for key in ("base", "head", "tree")}
     identity.update(run_id=str(row["run_id"]), run_attempt=str(row["attempt"]))
-    queue_product.validate_selection(expected, identity, record["plan"])
-    queue_product.validate(record, identity, expected["plan"])
+    require(record["subject"] == identity, "wrong product attempt")
+    obligations = plan["obligations"]
+    surface = reports.get("merge-suites.json")
+    require((surface is not None) == ("merge-surface" in obligations), "wrong merge surface selection")
+    split = "split_xtask" in expected["plan"]
+    if surface is not None:
+        require(
+            obligations.index("product-plan") < obligations.index("merge-surface") < obligations.index("product"),
+            "misordered merge surface",
+        )
+        if not split:
+            require(
+                not {"shared_xtask", "xtask_census"}.intersection(surface)
+                and not any({"context_sha256", "full_census"}.intersection(r) for r in surface["runs"]),
+                "unexpected shared merge surface",
+            )
+    if split:
+        require(expected["plan"]["split_xtask"] is True and surface is not None, "missing merge surface")
+    with native_readers() as (queue, _, verifier):
+        if surface is not None:
+            source = Path(__file__).with_name(verifier.SCRIPT.name).read_bytes()
+            verify_surface_command(reports.get("merge-surface.json"), identity["head"], source)
+        if hasattr(verifier, "sharing_row"):
+            queue.validate_product(plan, expected, record, surface)
+        else:
+            # Historical unsplit producers lack the combined verifier.
+            require(not split, "unsupported merge surface")
+            if surface is not None:
+                verifier.validate(source.decode(), surface)
+            queue.validate_product(plan, expected, record)
     require(
         plan["paths"] and names(plan["paths"]) and record["plan"]["changed_paths"] == sorted(plan["paths"]),
         "stale product plan",
@@ -217,6 +260,11 @@ def product(reports, plan, row):
         if kind in ("test", "doc"):
             require(digest256(actual["case_sha256"]), "missing runtime digest")
             result.update(cases=actual["passed_cases"], case_sha256=actual["case_sha256"])
+        require(
+            (split and target["id"] == "test:xtask:default" and kind == "test")
+            or not {"shared_preparation", "shared_fresh"}.intersection(actual),
+            "unplanned shared preparation",
+        )
         if kind == "test":
             require(
                 target["profile"] == "test" and names(target["features"])
@@ -238,8 +286,10 @@ def product(reports, plan, row):
                     executable=proof["executable"],
                     features=proof["features"],
                 ))
+                if "partition" in proof:
+                    require(split, "unplanned partial test suite")
+                    result["suites"][-1]["partition"] = proof["partition"]
         results.append(result)
-    obligations = plan["obligations"]
     if "extension-tests" in obligations:
         require(
             obligations.index("product") < obligations.index("extension-tests"), "premature extension"

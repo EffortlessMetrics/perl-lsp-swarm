@@ -1133,6 +1133,67 @@ class Attribution(unittest.TestCase):
         self.bind(self.docs)
         self.assertEqual(self.measure()["qualification_attempts_with_receipts"], 0)
 
+    def test_surface_shell_receipt_is_bound_to_source_and_complete_execution(self):
+        source = b"# required merge surface command 1: one\n# required merge surface command 2: two\n"
+        receipt = dict(
+            schema_version=1, kind="required_merge_surface_admission", result="pass",
+            head=G, head_at_receipt=G, tracked_tree_clean=True, exit_code=0,
+            script_sha256=hashlib.sha256(source).hexdigest(), command_names=["one", "two"],
+            commands_required=2, commands_attempted=2,
+        )
+        attribution.verify_surface_command(receipt, G, source)
+        for key, value in (
+            ("head_at_receipt", H), ("head", H), ("script_sha256", H), ("result", "fail"),
+            ("command_names", ["two", "one"]), ("commands_required", 1), ("commands_attempted", 0),
+            ("commands_attempted", 2.0), ("schema_version", True), ("exit_code", False),
+            ("exit_code", 17), ("tracked_tree_clean", False), ("tracked_tree_clean", 1),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                attribution.verify_surface_command(dict(receipt, **{key: value}), G, source)
+        for missing in receipt:
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                attribution.verify_surface_command({k: v for k, v in receipt.items() if k != missing}, G, source)
+        with self.assertRaises(ValueError):
+            attribution.verify_surface_command(receipt, G, source + b"# changed script\n")
+
+    def test_partial_suites_require_a_selected_and_bound_merge_surface(self):
+        record = self.docs["product-run"]
+        target, = record["results"]
+        suite, = target["suites"]
+        for obj, key, value in (
+            (record["plan"], "split_xtask", True),
+            (record["plan"], "split_xtask", False),
+            (target, "shared_fresh", []),
+            (suite, "partition", {"surface_cases": 3}),
+        ):
+            with self.subTest(field=key, value=value), patch.dict(obj, {key: value}):
+                self.assertEqual(self.measure()["qualification_attempts_with_receipts"], 0)
+
+    def test_surface_credit_needs_original_selection_order_and_receipts(self):
+        plan = self.docs["plan"]
+        reports = {k + ".json": self.docs[k] for k in ("product-plan", "product-run")}
+        row = dict(run_id=2, attempt=1)
+        ordered = ["product-plan", "merge-surface", "product"]
+        for extra in ({"shared_xtask": None}, {"xtask_census": {}},
+                      {"runs": [{"context_sha256": "d" * 64}]}, {"runs": [{"full_census": {}}]}):
+            reports["merge-suites.json"] = extra
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "merge surface"):
+                attribution.product(reports, dict(plan, obligations=ordered), row)
+        with patch.dict(self.docs["product-plan"]["plan"], {"split_xtask": True}):
+            del reports["merge-suites.json"]
+            with self.assertRaises(ValueError):
+                attribution.product(reports, plan, row)
+        reports["merge-suites.json"] = {}
+        for marker in ({}, {"split_xtask": True}):
+            for order in (
+                ["product-plan", "product"],
+                ["product-plan", "product", "merge-surface"],
+                ["merge-surface", "product-plan", "product"],
+            ):
+                with self.subTest(order=order, marker=marker), patch.dict(self.docs["product-plan"]["plan"], marker):
+                    with self.assertRaisesRegex(ValueError, "merge surface"):
+                        attribution.product(reports, dict(plan, obligations=order), row)
+
     def test_missing_extension_receipt_never_credits_the_server_build(self):
         self.extension_only()
         del self.docs["extension-tests"]
