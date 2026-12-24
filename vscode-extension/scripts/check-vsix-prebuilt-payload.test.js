@@ -383,17 +383,20 @@ async function runTests() {
     const checker = path.join(__dirname, 'check-vsix-prebuilt-payload.js');
     const archiveDigest = sha256(fs.readFileSync(fixture.archive));
     const wrongArchive = runChecker(checker, fixture.archive, sha256(value), [
-      '--vsix-sha256', 'b'.repeat(64),
+      '--vsix-sha256',
+      'b'.repeat(64),
     ]);
     assert.notEqual(wrongArchive.status, 0);
     assert.match(wrongArchive.stderr ?? '', /VSIX SHA mismatch before payload verification/);
     const wrongMember = runChecker(checker, fixture.archive, 'c'.repeat(64), [
-      '--vsix-sha256', archiveDigest,
+      '--vsix-sha256',
+      archiveDigest,
     ]);
     assert.notEqual(wrongMember.status, 0);
     assert.match(wrongMember.stderr ?? '', /archive payload SHA mismatch/);
     const exact = runChecker(checker, fixture.archive, sha256(value), [
-      '--vsix-sha256', archiveDigest,
+      '--vsix-sha256',
+      archiveDigest,
     ]);
     assert.equal(exact.status, 0, exact.stderr ?? '');
   });
