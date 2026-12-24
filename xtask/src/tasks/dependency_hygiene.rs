@@ -404,8 +404,12 @@ const MACHETE_INSTALL_HINT: &str = "install with: cargo install cargo-machete --
 
 /// Probe for cargo-machete: prefer the standalone binary, then fall back to the cargo subcommand.
 pub fn probe_machete_version() -> ProbeOutcome {
-    match probe_machete_binary("cargo-machete") {
-        ProbeOutcome::NotInstalled(_) => probe_machete_with_cargo("cargo"),
+    probe_machete_version_with("cargo-machete", "cargo")
+}
+
+fn probe_machete_version_with(standalone: &str, cargo: &str) -> ProbeOutcome {
+    match probe_machete_binary(standalone) {
+        ProbeOutcome::NotInstalled(_) => probe_machete_with_cargo(cargo),
         other => other,
     }
 }
@@ -810,14 +814,60 @@ mod tests {
     }
 
     #[test]
-    fn test_probe_machete_version_uses_real_binary_when_installed() {
-        let outcome = probe_machete_version();
-        if Command::new("cargo-machete").arg("--version").output().is_ok() {
-            assert!(
-                matches!(outcome, ProbeOutcome::Available(_)),
-                "expected Available when cargo-machete is on PATH, got {outcome:?}"
-            );
+    fn test_probe_machete_version_uses_real_binary_when_installed() -> Result<()> {
+        // The optional real-tool check must never ask the host Cargo for a
+        // missing subcommand. Exercise that fallback separately below.
+        match Command::new("cargo-machete").arg("--version").output() {
+            Ok(_) => {
+                let outcome = probe_machete_version();
+                if !matches!(outcome, ProbeOutcome::Available(_)) {
+                    bail!("expected Available when cargo-machete is on PATH, got {outcome:?}");
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let outcome = probe_machete_binary("cargo-machete");
+                if outcome != ProbeOutcome::NotInstalled(MACHETE_INSTALL_HINT.to_owned()) {
+                    bail!("missing standalone tool was incorrectly classified: {outcome:?}");
+                }
+            }
+            Err(e) => return Err(e).context("check installed cargo-machete"),
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_standalone_uses_only_the_machete_version_subcommand() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let standalone = dir.path().join("cargo-machete");
+        let cargo = dir.path().join("cargo");
+        fs::write(
+            &cargo,
+            "#!/bin/sh\n[ \"$#\" -eq 2 ] && [ \"$1\" = machete ] && [ \"$2\" = --version ] || exit 96\necho 'cargo-machete 0.9.2'\n",
+        )?;
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700))?;
+        let probe = || -> Result<ProbeOutcome> {
+            use color_eyre::eyre::ContextCompat;
+            Ok(probe_machete_version_with(
+                standalone.to_str().context("non-UTF-8 standalone path")?,
+                cargo.to_str().context("non-UTF-8 fake Cargo path")?,
+            ))
+        };
+        let fallback = probe()?;
+        if fallback != ProbeOutcome::Available("cargo-machete 0.9.2".to_owned()) {
+            bail!("missing standalone did not use the exact Cargo fallback: {fallback:?}");
+        }
+
+        // A bad instrument must stay visible even with a working fallback.
+        fs::write(&standalone, "#!/bin/sh\necho 'Analyzing dependencies'\n")?;
+        fs::set_permissions(&standalone, fs::Permissions::from_mode(0o700))?;
+        let malformed = probe()?;
+        if !matches!(malformed, ProbeOutcome::MalformedOutput(_)) {
+            bail!("malformed standalone was masked: {malformed:?}");
+        }
+        Ok(())
     }
 
     #[test]
