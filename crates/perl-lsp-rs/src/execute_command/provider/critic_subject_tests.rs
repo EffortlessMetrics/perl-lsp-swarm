@@ -3,6 +3,7 @@
 use super::ExecuteCommandProvider;
 use crate::LspServer;
 use crate::protocol::{JsonRpcId, JsonRpcRequest};
+use parking_lot::Mutex;
 use perl_lsp_rs_core::config::ServerConfig;
 use perl_lsp_rs_core::tooling::perl_critic::NativeCriticRunCompleteness;
 use serde_json::{Value, json};
@@ -10,6 +11,7 @@ use std::error::Error;
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tempfile::tempdir;
 use url::Url;
 
@@ -180,6 +182,119 @@ fn dispatcher_attaches_current_accepted_config_for_unopened_critic() -> Result<(
         } else {
             assert!(violations.is_empty(), "disabled live state must reach the service: {result}");
         }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct SharedOutput(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Each registered folder owns the critic policy of its files, in either
+/// registration order and whether or not the file is open. A registered folder
+/// without a project file must not inherit an unrelated folder's policy.
+#[test]
+fn nested_folders_use_their_own_critic_policy_in_both_orders() -> Result<(), Box<dyn Error>> {
+    const STRICT: &str = "native.testing.require_use_strict";
+    const WARNINGS: &str = "native.testing.require_use_warnings";
+    const SOURCE: &str = "print \"hello\\n\";\n";
+    let temp = tempdir()?;
+    let parent = temp.path().join("parent");
+    let child = parent.join("child");
+    let bare = temp.path().join("bare");
+    fs::create_dir_all(&child)?;
+    fs::create_dir(&bare)?;
+    for (folder, rule) in [(&parent, STRICT), (&child, WARNINGS)] {
+        fs::write(folder.join(".perl-lsp.toml"), format!("[critic]\ninclude = [\"{rule}\"]\n"))?;
+    }
+    for folder in [&parent, &child, &bare] {
+        fs::write(folder.join("sample.pl"), SOURCE)?;
+    }
+
+    for roots in [[&parent, &child, &bare], [&child, &bare, &parent], [&bare, &parent, &child]] {
+        let output = SharedOutput::default();
+        let server =
+            LspServer::with_io(Box::new(Cursor::new(Vec::<u8>::new())), Box::new(output.clone()));
+        let folders = roots
+            .iter()
+            .map(|root| {
+                let uri = Url::from_directory_path(root).map_err(|()| "invalid folder URI")?;
+                Ok(json!({"uri": uri.as_str(), "name": root.to_string_lossy()}))
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        request_result(
+            &server,
+            1,
+            "initialize",
+            json!({"rootUri": null, "capabilities": {}, "workspaceFolders": folders}),
+        )?;
+
+        let policies = |folder: &PathBuf| -> Result<Vec<String>, Box<dyn Error>> {
+            let uri = Url::from_file_path(folder.join("sample.pl")).map_err(|()| "file URI")?;
+            let result = request_result(
+                &server,
+                2,
+                "workspace/executeCommand",
+                json!({"command": "perl.runCritic", "arguments": [uri.as_str()]}),
+            )?;
+            assert_eq!(result["status"], "success", "{result}");
+            let rows = result["violations"].as_array().ok_or("violations must be an array")?;
+            Ok(rows.iter().filter_map(|row| row["policy"].as_str().map(str::to_owned)).collect())
+        };
+
+        assert!(server.documents.lock().is_empty());
+        assert_eq!(policies(&parent)?, [STRICT], "unopened parent file, roots {roots:?}");
+        assert_eq!(policies(&child)?, [WARNINGS], "unopened child file, roots {roots:?}");
+        let bare_unopened = policies(&bare)?;
+        assert!(
+            bare_unopened.iter().any(|policy| policy == STRICT)
+                && bare_unopened.iter().any(|policy| policy == WARNINGS),
+            "a folder with no project file must keep the unfiltered defaults: {bare_unopened:?}"
+        );
+
+        // The open-document route resolves the same owner and policy. It reports
+        // these two rules under their built-in diagnostic codes.
+        for folder in [&parent, &child] {
+            let uri = Url::from_file_path(folder.join("sample.pl")).map_err(|()| "file URI")?;
+            server.handle_request(JsonRpcRequest {
+                _jsonrpc: "2.0".to_string(),
+                id: None,
+                method: "textDocument/didOpen".to_string(),
+                params: Some(json!({"textDocument": {
+                    "uri": uri.as_str(), "languageId": "perl", "version": 1, "text": SOURCE,
+                }})),
+            });
+        }
+        assert_eq!(server.documents.lock().len(), 2);
+        assert_eq!(policies(&parent)?, ["PL100"], "open parent file, roots {roots:?}");
+        assert_eq!(policies(&child)?, ["PL101"], "open child file, roots {roots:?}");
+
+        // Client settings outrank every folder's project file.
+        server.handle_request(JsonRpcRequest {
+            _jsonrpc: "2.0".to_string(),
+            id: None,
+            method: "workspace/didChangeConfiguration".to_string(),
+            params: Some(json!({"settings": {"perl": {"critic": {"enabled": false}}}})),
+        });
+        for folder in [&parent, &child, &bare] {
+            assert!(policies(folder)?.is_empty(), "client disable must reach {folder:?}");
+        }
+
+        let sent = String::from_utf8_lossy(&output.0.lock()).into_owned();
+        assert!(
+            !sent.contains("conflicting .perl-lsp.toml"),
+            "honored per-folder policies must not be reported as ignored: {sent}"
+        );
     }
     Ok(())
 }

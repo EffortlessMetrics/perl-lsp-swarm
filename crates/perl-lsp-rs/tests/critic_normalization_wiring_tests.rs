@@ -13,13 +13,12 @@
 //! gate turns a consumer that reverts to unaccounted, unnormalized, or
 //! unmerged emission red instead.
 //!
-//! #11919 extends the gate to the remaining raw-producer consumers: both must
-//! feed their candidates through the accounting entrypoint AND apply the shared
-//! post-merge policy so alias-aware exclusion/suppression can never leave a
-//! second spelling active on a consumer surface. The `perl.runCritic` command
-//! surface still calls the entrypoints directly; the diagnostic transports and
-//! the quickfix surface are service-routed, and their gate binds them to the
-//! service entrypoint rather than to the moved internals.
+//! #11919 extends the gate to every other consumer surface, so alias-aware
+//! exclusion/suppression can never leave a second spelling active on one. The
+//! `perl.runCritic` command was the last to call the entrypoints directly; since
+//! #6969 it is service-routed like the diagnostic transports and the quickfix
+//! surface, and the gate binds all of them to the service entrypoint rather than
+//! to the moved internals.
 //!
 //! #13972 makes the unaccounted-candidate ownership check iterate every
 //! `MIGRATED_TRANSPORTS` entry instead of indexing two fixed positions, and
@@ -30,13 +29,11 @@
 use std::fs;
 use std::path::Path;
 
-const ACCOUNTING_ENTRYPOINT: &str = "native_finding_candidates_with_accounting(";
 const POST_MERGE_POLICY_ENTRYPOINT: &str = "normalize_with_native_policy(";
 const UNACCOUNTED_IDENT: &str = "native_finding_candidates";
 /// The one service entrypoint every migrated consumer must reach (#9062).
 const SERVICE_ANALYSIS_ENTRYPOINT: &str = "NativeCriticService::analyze(";
-/// The service-side rejection-accounting seam (#7475): the split form of the
-/// accounting entrypoint the direct consumers call.
+/// The service-side rejection-accounting seam (#7475).
 const SERVICE_REJECTION_ACCOUNTING: &str = "account_unresolved_native_identities(";
 
 /// Diagnostic transports currently in the native-critic ownership gate.
@@ -47,17 +44,16 @@ const MIGRATED_TRANSPORTS: [&str; 2] = ["runtime/diagnostics.rs", "features/diag
 
 /// Consumers that reach native critic production only through the one
 /// `NativeCriticService::analyze` entrypoint (#9062/#15418): the two
-/// diagnostic transports plus the quickfix surface. Their accounting, post
+/// diagnostic transports, the quickfix surface, and the `perl.runCritic`
+/// command (#6969). Their accounting, post
 /// -merge policy, and built-in overlap conversion ride on the service, so the
 /// binding gate is the routing call, not the moved internals.
-const SERVICE_ROUTED_SOURCES: [&str; 3] =
-    ["runtime/diagnostics.rs", "features/diagnostics/pull.rs", "runtime/language/code_actions.rs"];
-
-/// The remaining raw-producer consumer that still calls the accounting and
-/// post-merge entrypoints directly (#11919). Kept as a separate gate so this
-/// leaf does not merge code-action / command ownership into the diagnostic
-/// transport denominator.
-const DIRECT_NATIVE_CONSUMER_SOURCES: [&str; 1] = ["execute_command/provider.rs"];
+const SERVICE_ROUTED_SOURCES: [&str; 4] = [
+    "runtime/diagnostics.rs",
+    "features/diagnostics/pull.rs",
+    "runtime/language/code_actions.rs",
+    "execute_command/provider.rs",
+];
 
 /// The service internals that now own what the transports used to: rejection
 /// accounting (#7475), the built-in overlap conversion (#11918), and the
@@ -239,16 +235,6 @@ fn the_native_critic_service_accounts_for_rejected_producer_identities() -> Resu
 }
 
 #[test]
-fn direct_native_consumers_account_for_rejected_producer_identities() -> Result<(), String> {
-    let sources = load_sources(DIRECT_NATIVE_CONSUMER_SOURCES.as_slice())?;
-    require_each_contains(
-        sources.iter().map(|(rel_path, source)| (*rel_path, source.as_str())),
-        ACCOUNTING_ENTRYPOINT,
-        "must route native candidates through the accounting entrypoint (#7475, #11919)",
-    )
-}
-
-#[test]
 fn rejected_producer_identities_stay_accounted_on_migrated_transports() -> Result<(), String> {
     let sources = load_sources(MIGRATED_TRANSPORTS.as_slice())?;
     require_no_unguarded_candidate_collection(
@@ -257,8 +243,8 @@ fn rejected_producer_identities_stay_accounted_on_migrated_transports() -> Resul
 }
 
 #[test]
-fn no_direct_native_consumer_uses_the_unaccounted_candidate_entrypoint() -> Result<(), String> {
-    let sources = load_sources(DIRECT_NATIVE_CONSUMER_SOURCES.as_slice())?;
+fn no_service_routed_consumer_uses_the_unaccounted_candidate_entrypoint() -> Result<(), String> {
+    let sources = load_sources(SERVICE_ROUTED_SOURCES.as_slice())?;
     require_no_unguarded_candidate_collection(
         sources.iter().map(|(rel_path, source)| (*rel_path, source.as_str())),
     )
@@ -341,17 +327,6 @@ fn unaccounted_candidate_guard_accepts_the_accounting_entrypoint() -> Result<(),
 #[test]
 fn the_native_critic_service_applies_the_post_merge_normalized_policy() -> Result<(), String> {
     let sources = load_core_sources(SERVICE_SOURCES.as_slice())?;
-    require_each_contains(
-        sources.iter().map(|(rel_path, source)| (*rel_path, source.as_str())),
-        POST_MERGE_POLICY_ENTRYPOINT,
-        "must apply the shared post-merge policy so alias exclusion/suppression \
-         cannot leave a second spelling active (#7475 bullet 7, #11919)",
-    )
-}
-
-#[test]
-fn direct_native_consumers_apply_the_post_merge_normalized_policy() -> Result<(), String> {
-    let sources = load_sources(DIRECT_NATIVE_CONSUMER_SOURCES.as_slice())?;
     require_each_contains(
         sources.iter().map(|(rel_path, source)| (*rel_path, source.as_str())),
         POST_MERGE_POLICY_ENTRYPOINT,
