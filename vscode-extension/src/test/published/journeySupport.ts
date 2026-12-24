@@ -259,24 +259,44 @@ export function pathsEquivalent(left: unknown, right: string): boolean {
 /** Serialize the Perl fixture and locate its breakpoint in the bytes written to disk. */
 export function buildPackagedDapFixture(): { bytes: Buffer; breakpointLine: number } {
   const breakpointStatement = 'my $deadline = time + 120;';
-  const bytes = Buffer.from([
-    'use strict;',
-    'use warnings;',
-    'my ($pid_file, $release_file, $environment_file) = @ARGV;',
-    'open my $environment, q{>}, $environment_file or die "environment file: $!";',
-    String.raw`print {$environment} "PERL_RL=$ENV{PERL_RL}\nPERLDB_OPTS=$ENV{PERLDB_OPTS}\n"; close $environment or die "environment close: $!";`,
-    'open my $pid, q{>}, $pid_file or die "pid file: $!";',
-    'print {$pid} $$; close $pid or die "pid close: $!";',
-    breakpointStatement,
-    'while (!-e $release_file && time < $deadline) { select undef, undef, undef, 0.1; }',
-    'open my $ended, q{>}, $pid_file or die "exit marker: $!";',
-    'print {$ended} "completed-without-stop"; close $ended or die "exit marker close: $!";',
-    '',
-  ].join('\n'), 'utf8');
+  const bytes = Buffer.from(
+    [
+      'use strict;',
+      'use warnings;',
+      'my ($pid_file, $release_file, $environment_file) = @ARGV;',
+      'open my $environment, q{>}, $environment_file or die "environment file: $!";',
+      String.raw`print {$environment} "PERL_RL=$ENV{PERL_RL}\nPERLDB_OPTS=$ENV{PERLDB_OPTS}\n"; close $environment or die "environment close: $!";`,
+      'open my $pid, q{>}, $pid_file or die "pid file: $!";',
+      'print {$pid} $$; close $pid or die "pid close: $!";',
+      breakpointStatement,
+      'while (!-e $release_file && time < $deadline) { select undef, undef, undef, 0.1; }',
+      'open my $ended, q{>}, $pid_file or die "exit marker: $!";',
+      'print {$ended} "completed-without-stop"; close $ended or die "exit marker close: $!";',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
   const physicalLines = bytes.toString('utf8').split('\n');
   const index = physicalLines.indexOf(breakpointStatement);
   assert.ok(index >= 0 && index === physicalLines.lastIndexOf(breakpointStatement));
   return { bytes, breakpointLine: index + 1 };
+}
+
+/** Read only a live identity published to this journey's unique marker. */
+export async function observePublishedDebuggee<T>(
+  pidFile: string,
+  observe: (pid: number) => Promise<T | null>,
+): Promise<T | undefined> {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(pidFile, 'utf8').trim();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  const pid = /^\d+$/.test(raw) ? Number(raw) : 0;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  return (await observe(pid)) ?? undefined;
 }
 
 type TrackedBreakpoint = { id?: number; verified?: boolean };
@@ -330,21 +350,36 @@ export function requirePackagedBreakpointStop(
       requestSequence = undefined;
       const breakpoints = record.body?.breakpoints;
       const breakpoint = breakpoints?.length === 1 ? breakpoints[0] : undefined;
+      // The response supersedes verification events received while the request was pending.
+      verifiedIds.clear();
       requestedId = breakpoint?.id;
       if (requestedId !== undefined && breakpoint?.verified === true) verifiedIds.add(requestedId);
     } else if (record.type === 'event' && record.event === 'breakpoint') {
       const breakpoint = record.body?.breakpoint;
-      if (breakpoint?.id !== undefined && record.body?.reason === 'changed') {
+      if (breakpoint?.id !== undefined && record.body?.reason === 'removed') {
+        verifiedIds.delete(breakpoint.id);
+        if (requestedId === breakpoint.id) requestedId = undefined;
+      } else if (breakpoint?.id !== undefined && record.body?.reason === 'changed') {
         if (breakpoint.verified === true) verifiedIds.add(breakpoint.id);
         else verifiedIds.delete(breakpoint.id);
       }
     } else if (record.type === 'event' && record.event === 'stopped') {
-      assert.equal(record.body?.reason, 'breakpoint', 'first DAP stop must be the source breakpoint');
+      assert.equal(
+        record.body?.reason,
+        'breakpoint',
+        'first DAP stop must be the source breakpoint',
+      );
       assert.ok(
-        requestedId !== undefined && Number.isSafeInteger(requestedId) && verifiedIds.has(requestedId),
+        requestedId !== undefined &&
+          Number.isSafeInteger(requestedId) &&
+          verifiedIds.has(requestedId),
         'fixture breakpoint was not verified before the first stop',
       );
-      assert.deepEqual(record.body?.hitBreakpointIds, [requestedId], 'wrong breakpoint hit identity');
+      assert.deepEqual(
+        record.body?.hitBreakpointIds,
+        [requestedId],
+        'wrong breakpoint hit identity',
+      );
       const threadId = record.body?.threadId;
       assert.ok(typeof threadId === 'number' && Number.isSafeInteger(threadId) && threadId > 0);
       return { breakpoint_id: requestedId, thread_id: threadId };

@@ -236,6 +236,7 @@ jobs:
             # These explicit identities bind that construction to this exact
             # default-main workflow subject and row artifact set.
             printf 'PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=1\n' >> "$GITHUB_ENV"
+            printf 'PERL_LSP_PACKAGED_DAP_BREAKPOINT=1\n' >> "$GITHUB_ENV"
             printf 'PERL_LSP_CANDIDATE_ID=rolling-%s-%s-%s\n' "$SOURCE_SHA" "$GITHUB_RUN_ID" "$ROW_ID" >> "$GITHUB_ENV"
             printf 'PERL_LSP_ARTIFACT_SET_ID=rolling-%s-%s\n' "$SOURCE_SHA" "$ROW_ID" >> "$GITHUB_ENV"
             printf 'PERL_LSP_CURRENT_SOURCE_SHA=%s\n' "$SOURCE_SHA" >> "$GITHUB_ENV"

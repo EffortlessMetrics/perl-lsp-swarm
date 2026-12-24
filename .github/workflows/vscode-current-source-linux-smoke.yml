@@ -123,6 +123,8 @@ jobs:
           # The local runner keeps this installed Test Explorer leg separate
           # from first-hour smoke while reusing the same staged VSIX/server.
           PERL_LSP_TEST_EXPLORER_JOURNEY: '1'
+          # Require one verified source breakpoint hit from the installed debugger (#6694).
+          PERL_LSP_PACKAGED_DAP_BREAKPOINT: '1'
         run: xvfb-run -a npm run test:published:local
 
       - name: Run installed first-hour byte leaf under Xvfb

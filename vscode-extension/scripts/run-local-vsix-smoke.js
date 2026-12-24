@@ -1339,6 +1339,34 @@ function validateVerifiedCandidateReceipt({
         );
       }
     }
+    if (env.PERL_LSP_PACKAGED_DAP_BREAKPOINT === '1') {
+      const hit = sourceReceipt?.dap_startup?.breakpoint;
+      const workspaces = sourceReceipt?.workspaces;
+      const workspace =
+        Array.isArray(workspaces) && workspaces.length === 1 ? workspaces[0]?.path : undefined;
+      const paths = expectedPlatform === 'windows' ? path.win32 : path.posix;
+      const file = typeof hit?.source === 'string' ? paths.basename(hit.source) : '';
+      // The editor checks the correlated stop and top frame before teardown. Pin its
+      // serialized buildPackagedDapFixture() bytes and physical deadline line here.
+      if (
+        !expectedDap ||
+        !Number.isSafeInteger(hit?.breakpoint_id) ||
+        !Number.isSafeInteger(hit?.thread_id) ||
+        hit.thread_id <= 0 ||
+        hit.line !== 8 ||
+        hit.fixture_sha256 !== 'e318e64d0506a9bec5b3ea202258f06c93c02748f2d2931636665cf2030fb2d6' ||
+        !/^packaged_dap_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.pl$/.test(
+          file,
+        ) ||
+        typeof workspace !== 'string' ||
+        !paths.isAbsolute(workspace) ||
+        // win32.isAbsolute also accepts a lone separator as the root (current drive).
+        (expectedPlatform === 'windows' && paths.parse(workspace).root.length === 1) ||
+        hit.source !== paths.join(workspace, file)
+      ) {
+        violations.push('packaged source receipt lacks the requested verified fixture breakpoint');
+      }
+    }
     const expectedBundleMarker =
       expectedPlatform === 'windows' ? 'win32-x64' : `${expectedPlatform}-x64`;
     const sourceStartup = sourceReceipt?.startup;

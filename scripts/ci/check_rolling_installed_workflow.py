@@ -330,6 +330,7 @@ def _require_candidate_exports_inside_windows_guard(run: Any) -> None:
         return
     exports = (
         "PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=1",
+        "PERL_LSP_PACKAGED_DAP_BREAKPOINT=1",
         "PERL_LSP_CANDIDATE_ID=",
         "PERL_LSP_ARTIFACT_SET_ID=",
     )
@@ -487,6 +488,7 @@ def validate(document: dict[str, Any]) -> None:
     configure_runs = "\n".join(configure_lines)
     for export in (
         "PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=1",
+        "PERL_LSP_PACKAGED_DAP_BREAKPOINT=1",
         "PERL_LSP_CANDIDATE_ID=",
         "PERL_LSP_ARTIFACT_SET_ID=",
     ):
@@ -651,6 +653,13 @@ def expect_failure(text: str, mutation: str) -> None:
             "REMOVED_CANDIDATE_CONSTRUCTION=1",
             mutation,
         )
+    elif mutation == "drop_breakpoint_requirement":
+        mutated = replace_once(
+            text,
+            "PERL_LSP_PACKAGED_DAP_BREAKPOINT=1",
+            "REMOVED_DAP_BREAKPOINT=1",
+            mutation,
+        )
     elif mutation == "lift_candidate_exports":
         guard = '          if [ "$PLATFORM" = "windows" ]; then\n'
         start = text.find(guard)
@@ -662,9 +671,9 @@ def expect_failure(text: str, mutation: str) -> None:
         end += len("          fi\n")
         block = text[start:end]
         exports = [line for line in block.splitlines() if "printf 'PERL_LSP_" in line]
-        if len(exports) != 4:
+        if len(exports) != 5:
             raise WorkflowError(
-                f"negative-control setup {mutation} expected four candidate exports, found {len(exports)}"
+                f"negative-control setup {mutation} expected five candidate exports, found {len(exports)}"
             )
         retained = [line for line in block.splitlines() if line not in exports]
         mutated = text[:start] + "\n".join(exports + retained) + "\n" + text[end:]
@@ -754,6 +763,7 @@ def main() -> int:
             "omit_debugger_export",
             "wrong_debugger_source",
             "drop_candidate_construction",
+            "drop_breakpoint_requirement",
             "lift_candidate_exports",
             "duplicate_candidate_exports_outside_guard",
             "drop_candidate_cli_identity",
