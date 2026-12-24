@@ -50,8 +50,48 @@ def receipt(directory, name):
     return json.loads(path.read_bytes(), object_pairs_hook=unique)
 
 
-def product(directory, subject, row):
-    """The native finalizer owns detailed validation. Do not credit an empty runtime."""
+def names(values):
+    return (
+        isinstance(values, list)
+        and all(isinstance(v, str) and v for v in values)
+        and len(set(values)) == len(values)
+    )
+
+
+def digest256(value):
+    return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value) and value != "0" * 64
+
+
+def extension(directory, identity, results):
+    """The extension runs its real tests on the selected server without a Cargo test suite."""
+    (server,) = [r for r in results if r["id"] == "build:perllsp"]
+    record = receipt(directory, "extension-tests")
+    node = record["node_helpers"]
+    require(
+        record["subject"] == identity
+        and record["perllsp_sha256"] == server["sha256"]
+        and digest256(record["jest_sha256"])
+        and type(record["passed_cases"]) is int
+        and type(record["passed_suites"]) is int
+        and record["passed_cases"] >= record["passed_suites"] > 0
+        and record["grammar_fixtures"]
+        and names(record["grammar_fixtures"])
+        and type(node["passed"]) is int
+        and type(node["total"]) is int
+        and node["passed"] > 0
+        and names(node["skipped"])
+        and node["total"] == node["passed"] + len(node["skipped"]),
+        "unbound or incomplete extension proof",
+    )
+    server["extension"] = {
+        k: record[k]
+        for k in ("node_helpers", "passed_cases", "passed_suites", "jest_sha256", "grammar_fixtures")
+    }
+
+
+def product(directory, plan, row):
+    """Validate the observed v1 proof independently of the installed checkout."""
+    subject = plan["subject"]
     record = receipt(directory, "product-run")
     expected = receipt(directory, "product-plan")
     identity = {key: subject[key] for key in ("base", "head", "tree")}
@@ -60,7 +100,10 @@ def product(directory, subject, row):
         expected["schema"] == record["schema"] == "queue-product.v1"
         and expected["subject"] == record["subject"] == identity
         and expected["status"] == "planned"
-        and expected["plan"] == record["plan"],
+        and expected["plan"] == record["plan"]
+        and plan["paths"]
+        and names(plan["paths"])
+        and record["plan"]["changed_paths"] == sorted(plan["paths"]),
         "stale product plan",
     )
     selected = record["plan"]["obligations"]
@@ -76,19 +119,42 @@ def product(directory, subject, row):
     for target, actual in zip(selected, record["results"], strict=True):
         require(target["id"] == actual["id"] and actual["status"] == "passed", "unexecuted product")
         result = {"id": target["id"], "rebuilt": actual.get("rebuilt"), "fresh": actual.get("fresh")}
-        if target["kind"] in ("test", "doc"):
+        kind = target["kind"]
+        require(kind in ("product", "test", "doc", "check", "lint", "examples"), "unknown product type")
+        require((kind == "product") == target["id"].startswith("build:"), "wrong build obligation")
+        if kind != "doc":
+            require(
+                all(type(actual[k]) is int and actual[k] >= 0 for k in ("fresh", "rebuilt"))
+                and actual["fresh"] + actual["rebuilt"] > 0,
+                "invalid Cargo unit counts",
+            )
+        if kind == "product":
+            require(
+                target["package"]
+                and target["id"] == "build:" + target["package"]
+                and digest256(actual["sha256"])
+                and actual["profile"] == target["profile"] == "dev"
+                and names(actual["features"])
+                and actual["features"] == target["features"],
+                "unverified product identity",
+            )
+            result.update({k: actual[k] for k in ("sha256", "profile", "features")})
+        if kind in ("test", "doc"):
             count = actual["expected_cases"]
             require(
                 type(count) is int
                 and type(actual["passed_cases"]) is int
                 and count > 0
                 and count == actual["passed_cases"]
-                and re.fullmatch("[0-9a-f]{64}", actual["case_sha256"]),
+                and digest256(actual["case_sha256"]),
                 "empty product runtime",
             )
             total += count
             result.update(cases=count, case_sha256=actual["case_sha256"])
-            if target["kind"] == "test":
+            if kind == "test":
+                require(
+                    target["profile"] == "test" and names(target["features"]), "invalid test profile"
+                )
                 suites = []
                 for suite, proof in zip(target["suites"], actual["suites"], strict=True):
                     require(
@@ -97,11 +163,21 @@ def product(directory, subject, row):
                         and type(proof["expected_cases"]) is int
                         and 0 < proof["passed_cases"] == proof["expected_cases"]
                         and proof["passed_cases"] >= len(suite.get("required_cases", ()))
-                        and re.fullmatch("[a-f0-9]{64}", proof["case_sha256"]),
+                        and (not suite.get("include_ignored") or proof["ignored_cases"] == 0)
+                        and names(proof["features"])
+                        and set(target["features"]) <= set(proof["features"])
+                        and digest256(proof["sha256"])
+                        and digest256(proof["case_sha256"]),
                         "missing test suite",
                     )
                     suites.append(
-                        dict(suite, cases=proof["passed_cases"], case_sha256=proof["case_sha256"])
+                        dict(
+                            suite,
+                            cases=proof["passed_cases"],
+                            case_sha256=proof["case_sha256"],
+                            sha256=proof["sha256"],
+                            features=proof["features"],
+                        )
                     )
                 require(sum(s["cases"] for s in suites) == count, "wrong suite total")
                 case_ids = sorted(s["case_sha256"] for s in suites)
@@ -111,11 +187,22 @@ def product(directory, subject, row):
                 )
                 result["suites"] = suites
         results.append(result)
+    obligations = plan["obligations"]
+    if "extension-tests" in obligations:
+        require(
+            obligations.index("product") < obligations.index("extension-tests"), "premature extension"
+        )
+        extension(directory, identity, results)
     require(
-        all(type(record[k]) is int and record[k] == total for k in ("expected_cases", "passed_cases"))
-        and (not selected or total > 0),
-        "zero-case or compile-only result",
+        all(type(record[k]) is int and record[k] == total for k in ("expected_cases", "passed_cases")),
+        "wrong product case count",
     )
+    if not total:
+        require(record["plan"]["runtime_packages"] == [], "missing selected runtime")
+        require(
+            not selected or (len(results) == 1 and "extension" in results[0]),
+            "zero-case or compile-only result",
+        )
     return results
 
 
@@ -177,7 +264,7 @@ def native(report, row, evidence, read):
         policy=policy,
         paths=plan["paths"],
         selected_and_executed=executed,
-        product=product(directory, subject, row),
+        product=product(directory, plan, row),
     )
     return subject["members"]
 
@@ -250,16 +337,19 @@ def landing(report, row, edges, read):
     """Require the same PR order, base and tree at every main edge."""
     landed = row["base"]
     commits = []
+    merged_times = []
+    needed_prefix = 0
     for number, head, candidate in edges:
         pull = read(f"pulls/{number}")
+        merged = datetime.fromisoformat(pull["merged_at"])
         require(
             pull["number"] == number
             and pull["base"]["ref"] == "main"
             and pull["head"]["sha"] == head
             and pull["base"]["repo"]["id"] == report["repository_id"]
             and pull["merged"] is True
-            and datetime.fromisoformat(row["jobs"][0]["completed_at"])
-            <= datetime.fromisoformat(pull["merged_at"])
+            and datetime.fromisoformat(row["created_at"])
+            <= merged
             <= datetime.fromisoformat(report["as_of"]),
             "unverified merge on main",
         )
@@ -273,18 +363,55 @@ def landing(report, row, edges, read):
         )
         landed = m
         commits.append(m)
+        merged_times.append(merged)
+        # A prefix can land while the larger group is still running. Its
+        # own consistent completed qualification must then be in this sample.
+        if merged < datetime.fromisoformat(row["jobs"][0]["completed_at"]):
+            needed_prefix = len(commits)
     comparison = read(f"compare/{landed}...main?per_page=1")
     require(
         comparison["status"] in ("identical", "ahead")
         and comparison["merge_base_commit"]["sha"] == landed,
         "landed tip not on main",
     )
-    return commits
+    return commits, merged_times, needed_prefix
+
+
+def conflicting_landings(histories):
+    """A queue may qualify [A], then [A, B] on the same base before either lands.
+
+    A single ordered chain must explain every verified prefix. Neither a
+    second verdict on the same tip nor a different landing for a shared
+    admission is evidence for charging the same change twice.
+    """
+    owners = {}
+    longest = {}
+    seen_lengths = set()
+    conflicts = set()
+    for base, chain in histories.values():
+        for member, _, main, _ in chain:
+            for identity in (
+                ("pr", member["number"]),
+                ("entry", member["queue_entry"]),
+                ("candidate", member["commit"]),
+                ("main", main),
+            ):
+                earlier = owners.setdefault(identity, base)
+                if earlier != base:
+                    conflicts.update((earlier, base))
+        previous = longest.get(base, [])
+        n = min(len(chain), len(previous))
+        if (base, len(chain)) in seen_lengths or previous[:n] != chain[:n]:
+            conflicts.add(base)
+        seen_lengths.add((base, len(chain)))
+        if len(chain) > len(previous):
+            longest[base] = chain
+    return {key for key, (base, _) in histories.items() if base in conflicts}
 
 
 def attribute(report, read, evidence):
     rows = {(r["run_id"], r["attempt"]): r for r in report["attempts"]}
-    unmatched, candidates, costs = {}, [], defaultdict(list)
+    unmatched, candidates, histories = {}, [], {}
     qualified = []
     for key, row in rows.items():
         if row["bucket"] != "merge_group" or row["workflow"] != WORKFLOW:
@@ -306,10 +433,15 @@ def attribute(report, read, evidence):
             row["members"] = members
             qualified.append(key)
             row["qualification"] = "verified_receipts"
-            commits = landing(report, row, edges, read)
-            candidates.append((key, numbers, commits, links))
-            for number in numbers:
-                costs[number].append(key)
+            commits, merged_times, needed_prefix = landing(report, row, edges, read)
+            candidates.append((key, numbers, commits, links, needed_prefix))
+            chain = [
+                (member, candidate["tree"]["sha"], main_sha, merged)
+                for member, (_, _, candidate), main_sha, merged in zip(
+                    members, edges, commits, merged_times, strict=True
+                )
+            ]
+            histories[key] = row["base"], chain
         except Mismatch as error:
             unmatched[key] = str(error)
         except (
@@ -324,11 +456,18 @@ def attribute(report, read, evidence):
             # No untrusted API text or receipt payload in diagnostics.
             unmatched[key] = f"incomplete attempt or landing evidence ({type(error).__name__})"
 
+    ambiguous = conflicting_landings(histories)
     accepted, linked, main = set(), set(), set()
-    for key, numbers, commits, links in candidates:
-        if any(len(costs[n]) != 1 for n in numbers):
+    verified_prefix = defaultdict(int)
+    for key, numbers, commits, links, needed in sorted(candidates, key=lambda entry: len(entry[2])):
+        if key in ambiguous:
             unmatched[key] = "ambiguous landing"
             continue
+        base = rows[key]["base"]
+        if needed > verified_prefix[base]:
+            unmatched[key] = "landing preceded verified qualification"
+            continue
+        verified_prefix[base] = len(commits)
         rows[key]["main_commits"] = commits
         linked.update(links | {key})
         accepted.update(numbers)
@@ -346,7 +485,16 @@ def attribute(report, read, evidence):
         )
     # Do not backfill a denominator from successful workflow conclusions.
     comparable = report["sample_completeness"] == "complete" and not unmatched and accepted
-    values = [rows[key]["runner_seconds"] for key in qualified]
+    occupied_misses = [
+        {"run_id": rid, "attempt": attempt, "runner_seconds": rows[rid, attempt]["runner_seconds"]}
+        for rid, attempt in qualified
+        if not rows[rid, attempt]["occupied_under_20m"]
+    ]
+    elapsed_misses = [
+        {"run_id": rid, "attempt": attempt, "elapsed_seconds": rows[rid, attempt]["elapsed_seconds"]}
+        for rid, attempt in qualified
+        if not rows[rid, attempt]["elapsed_within_20m"]
+    ]
     strata = defaultdict(list)
     for key in qualified:
         item = rows[key]
@@ -364,7 +512,7 @@ def attribute(report, read, evidence):
             dict(run_id=rid, attempt=attempt, reason=reason)
             for (rid, attempt), reason in sorted(unmatched.items())
         ],
-        "qualification_attempts_with_receipts": len(values),
+        "qualification_attempts_with_receipts": len(qualified),
         "qualification_distributions": [
             {
                 "policy": policy,
@@ -379,14 +527,11 @@ def attribute(report, read, evidence):
             }
             for (policy, runner, workload), items in sorted(strata.items())
         ],
-        "qualification_budget_misses": [
-            {"run_id": rid, "attempt": attempt, "runner_seconds": rows[rid, attempt]["runner_seconds"]}
-            for rid, attempt in qualified
-            if not rows[rid, attempt]["occupied_under_20m"]
-        ],
+        "qualification_budget_misses": occupied_misses,
+        "qualification_elapsed_budget_misses": elapsed_misses,
         "window_runner_seconds_per_verified_change": (
             report["runner_seconds"] / len(accepted) if comparable else None
         ),
         "all_in_cost_per_landing": None,
-        "decision": "REPAIR_REQUIRED" if any(v >= BUDGET for v in values) else "NOT_PROVEN",
+        "decision": "REPAIR_REQUIRED" if occupied_misses or elapsed_misses else "NOT_PROVEN",
     }

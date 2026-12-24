@@ -336,8 +336,6 @@ class Attribution(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.directory = self.root / f"native-2-1-{G}"
-        self.directory.mkdir()
         self.pr = dict(run(1, end=25), display_title=f"Admission PR 9 @ {H}")
         self.group = run(2, start=60, end=1260, head=G, event="merge_group")
         self.group["head_branch"] = "gh-readonly-queue/main/pr-9-" + B
@@ -410,12 +408,33 @@ class Attribution(unittest.TestCase):
                 results=[dict(id=check, status="passed") for check in checks],
             )
         suite = {"kind": "lib", "name": "foo"}
-        proof = dict(suite, expected_cases=3, passed_cases=3, case_sha256="a" * 64)
+        proof = dict(
+            suite,
+            expected_cases=3,
+            passed_cases=3,
+            case_sha256="a" * 64,
+            sha256="b" * 64,
+            features=["default", "workspace"],
+            ignored_cases=0,
+        )
         product_plan = dict(
             schema="queue-product.v1",
             status="planned",
             subject=dict(base=B, head=G, tree=TREE, run_id="2", run_attempt="1"),
-            plan={"obligations": [dict(id="foo", kind="test", suites=[suite])]},
+            plan={
+                "changed_paths": list(plan["paths"]),
+                "runtime_packages": ["foo"],
+                "obligations": [
+                    dict(
+                        id="test:foo:workspace",
+                        kind="test",
+                        package="foo",
+                        profile="test",
+                        features=["workspace"],
+                        suites=[suite],
+                    )
+                ],
+            },
         )
         self.docs["product-plan"] = product_plan
         self.docs["product-run"] = dict(
@@ -425,7 +444,7 @@ class Attribution(unittest.TestCase):
             passed_cases=3,
             results=[
                 dict(
-                    id="foo",
+                    id="test:foo:workspace",
                     status="passed",
                     expected_cases=3,
                     passed_cases=3,
@@ -437,9 +456,21 @@ class Attribution(unittest.TestCase):
             ],
         )
 
+    def write(self, docs):
+        plan = docs["plan"]
+        directory = self.root / f"native-{plan['run_id']}-1-{docs['subject']['head']}"
+        directory.mkdir(exist_ok=True)
+        for name, payload in docs.items():
+            (directory / (name + ".json")).write_text(json.dumps(payload))
+
+    @staticmethod
+    def bind(docs):
+        digest = hashlib.sha256(json.dumps(docs["plan"], sort_keys=True).encode()).hexdigest()
+        for key in ("admission", "qualification", "result"):
+            docs[key]["plan_sha256"] = digest
+
     def measure(self):
-        for name, payload in self.docs.items():
-            (self.directory / (name + ".json")).write_text(json.dumps(payload))
+        self.write(self.docs)
         return self.api.report(evidence=self.root)
 
     def test_verified_admission_and_squash_tree_include_cost_on_both_sides(self):
@@ -473,7 +504,7 @@ class Attribution(unittest.TestCase):
         self.assertEqual(report["observed_runner_seconds"], 1345)
         self.assertIsNone(report["window_runner_seconds_per_verified_change"])
 
-    def test_two_pr_group_counts_once_and_every_landed_edge_must_match(self):
+    def two_pr_group(self):
         second_head, first_g, first_m = ("1" * 40, "2" * 40, "3" * 40)
         pr = dict(run(3, end=25, head=second_head), display_title=f"Admission PR 8 @ {second_head}")
         self.api.add(pr)
@@ -490,9 +521,7 @@ class Attribution(unittest.TestCase):
                 admission={"run": 3, "attempt": 1, "job": 30001},
             ),
         )
-        digest = hashlib.sha256(json.dumps(self.docs["plan"], sort_keys=True).encode()).hexdigest()
-        for key in ("admission", "qualification", "result"):
-            self.docs[key]["plan_sha256"] = digest
+        self.bind(self.docs)
         self.api.data["pulls/8"] = dict(
             self.api.data["pulls/9"], number=8, head={"sha": second_head}, merge_commit_sha=first_m
         )
@@ -501,6 +530,10 @@ class Attribution(unittest.TestCase):
                 sha=old, parents=[{"sha": B}], tree={"sha": first_g}
             )
             self.api.data[f"git/commits/{new}"]["parents"] = [{"sha": old}]
+        return first_g, first_m
+
+    def test_two_pr_group_counts_once_and_every_landed_edge_must_match(self):
+        first_g, first_m = self.two_pr_group()
         report = self.measure()
         self.assertEqual(report["verified_change_numbers"], [8, 9])
         self.assertEqual(report["window_runner_seconds_per_verified_change"], 625)
@@ -510,6 +543,90 @@ class Attribution(unittest.TestCase):
         self.api.data[f"git/commits/{first_m}"]["tree"] = {"sha": first_g}
         self.api.data[f"git/commits/{M}"]["parents"] = [{"sha": B}]
         self.assertEqual(self.measure()["verified_change_numbers"], [])
+
+    def stacked_groups(self):
+        first_g, first_m = self.two_pr_group()
+        for rid in (1, 3):
+            self.api.data[f"actions/runs/{rid}/attempts/1/jobs"][0]["started_at"] = at(22)
+        earlier = run(4, start=29, end=1229, head=first_g, event="merge_group")
+        earlier["head_branch"] = "gh-readonly-queue/main/pr-8-" + B
+        self.api.add(earlier)
+        self.api.runs.append(earlier)
+        self.api.data[f"contents/{attribution.WORKFLOW}?ref={first_g}"] = {"sha": POLICY}
+        self.api.data[f"compare/{first_m}...main?per_page=1"] = {
+            "status": "ahead",
+            "merge_base_commit": {"sha": first_m},
+        }
+        docs = copy.deepcopy(self.docs)
+        docs["subject"].update(head=first_g, tree=first_g, members=docs["subject"]["members"][:1])
+        docs["plan"]["run_id"] = "4"
+        for name in ("product-plan", "product-run"):
+            docs[name]["subject"].update(run_id="4", head=first_g, tree=first_g)
+        self.bind(docs)
+        self.write(docs)
+        return docs
+
+    def test_stacked_groups_charge_all_four_runs_and_only_two_changes(self):
+        self.stacked_groups()
+        result = self.measure()
+        self.assertEqual(result["status"], "COMPLETE")
+        self.assertEqual(result["runner_seconds"], 2406)
+        self.assertEqual(result["verified_change_numbers"], [8, 9])
+        self.assertEqual(result["qualification_attempts_with_receipts"], 2)
+        self.assertEqual(result["window_runner_seconds_per_verified_change"], 1203)
+        self.assertEqual(result["observed_runner_seconds_by_bucket"]["merge_group"], 2400)
+
+    def test_early_landing_requires_a_completed_consistent_prefix(self):
+        self.stacked_groups()
+        self.api.data["pulls/8"]["merged_at"] = at(1230)
+        self.assertEqual(self.measure()["window_runner_seconds_per_verified_change"], 1203)
+        self.api.data["pulls/8"]["merged_at"] = at(1228)
+        early = self.measure()
+        self.assertEqual(early["status"], "PARTIAL")
+        self.assertEqual(early["verified_change_numbers"], [])
+        self.assertIsNone(early["window_runner_seconds_per_verified_change"])
+
+    def test_stacked_groups_refuse_a_divergent_or_ambiguous_prefix(self):
+        first = self.stacked_groups()
+        member = first["subject"]["members"][0]
+        for field, value in (("queue_entry", "other"), ("head", H), ("number", 10), ("commit", G)):
+            with self.subTest(field=field), patch.dict(member, {field: value}):
+                self.bind(first)
+                self.write(first)
+                result = self.measure()
+                self.assertEqual(result["status"], "PARTIAL")
+                self.assertEqual(result["runner_seconds"], 2406)
+                self.assertIsNone(result["window_runner_seconds_per_verified_change"])
+                if field == "queue_entry":
+                    self.assertEqual(result["verified_change_numbers"], [])
+        self.bind(first)
+        self.write(first)
+        old_main = self.api.data["pulls/8"]["merge_commit_sha"]
+        for field, value in (("parents", [{"sha": H}]), ("tree", {"sha": TREE})):
+            with self.subTest(field=field), patch.dict(
+                self.api.data[f"git/commits/{old_main}"], {field: value}
+            ):
+                result = self.measure()
+                self.assertEqual(result["status"], "PARTIAL")
+                self.assertEqual(result["verified_change_numbers"], [])
+
+    def test_elapsed_budget_misses_are_independent_of_occupation(self):
+        self.group["updated_at"] = at(1330)
+        self.api.data["actions/runs/2/attempts/1/jobs"][0]["completed_at"] = at(1250)
+        self.api.data["pulls/9"]["merged_at"] = at(1350)
+        report = self.measure()
+        self.assertEqual(report["status"], "COMPLETE")
+        self.assertEqual(report["attempts"][1]["runner_seconds"], 1190)
+        self.assertEqual(report["qualification_budget_misses"], [])
+        self.assertEqual(
+            report["qualification_elapsed_budget_misses"],
+            [dict(run_id=2, attempt=1, elapsed_seconds=1270)],
+        )
+        self.assertEqual(report["decision"], "REPAIR_REQUIRED")
+        self.group["updated_at"] = at(1260)
+        report = self.measure()
+        self.assertEqual(report["qualification_elapsed_budget_misses"], [])
+        self.assertEqual(report["decision"], "NOT_PROVEN")
 
     def test_no_credit_for_stale_proof_or_unrelated_merge(self):
         for path, key, value in (
@@ -527,6 +644,113 @@ class Attribution(unittest.TestCase):
                 self.assertIsNone(report["window_runner_seconds_per_verified_change"])
                 self.assertEqual(report["runner_seconds"], 1225)
 
+    def extension_only(self):
+        plan = self.docs["plan"]
+        plan["paths"] = ["vscode-extension/src/z.ts", "vscode-extension/src/a.ts"]
+        plan["obligations"].append("extension-tests")
+        self.docs["qualification"]["results"].append({"id": "extension-tests", "status": "passed"})
+        self.bind(self.docs)
+        product = self.docs["product-run"]
+        server = dict(
+            id="build:perllsp",
+            kind="product",
+            package="perllsp",
+            profile="dev",
+            features=["default", "full", "product-extras"],
+        )
+        product["plan"].update(
+            changed_paths=sorted(plan["paths"]), runtime_packages=[], obligations=[server]
+        )
+        actual = dict(
+            id=server["id"],
+            profile=server["profile"],
+            features=list(server["features"]),
+            status="passed",
+            sha256="a" * 64,
+            fresh=0,
+            rebuilt=100,
+        )
+        product.update(expected_cases=0, passed_cases=0, results=[actual])
+        self.docs["extension-tests"] = dict(
+            subject=copy.deepcopy(product["subject"]),
+            perllsp_sha256=actual["sha256"],
+            node_helpers=dict(passed=3, total=3, skipped=[]),
+            passed_cases=7,
+            passed_suites=3,
+            grammar_fixtures=["hello.pl"],
+            jest_sha256="b" * 64,
+        )
+
+    def test_only_bound_extension_runtime_can_substitute_for_an_empty_cargo_selection(self):
+        self.extension_only()
+        report = self.measure()
+        self.assertEqual(report["status"], "COMPLETE")
+        (result,) = report["attempts"][1]["product"]
+        self.assertEqual(result["sha256"], "a" * 64)
+        self.assertEqual(result["extension"]["passed_cases"], 7)
+        record = self.docs["extension-tests"]
+        product = self.docs["product-run"]
+        for obj, key, value in (
+            (record, "perllsp_sha256", "d" * 64),
+            (record, "passed_cases", 0),
+            (record, "passed_suites", 8),
+            (record, "jest_sha256", "fake"),
+            (record, "grammar_fixtures", []),
+            (record["node_helpers"], "total", 7),
+            (record["subject"], "run_attempt", "2"),
+            (record["subject"], "tree", B),
+            (product["plan"], "runtime_packages", ["omitted"]),
+        ):
+            with self.subTest(key=key), patch.dict(obj, {key: value}):
+                self.assertEqual(self.measure()["qualification_attempts_with_receipts"], 0)
+        plan = self.docs["plan"]
+        plan["obligations"].pop()
+        self.docs["qualification"]["results"].pop()
+        self.bind(self.docs)
+        self.assertEqual(self.measure()["qualification_attempts_with_receipts"], 0)
+
+    def test_missing_extension_receipt_never_credits_the_server_build(self):
+        self.extension_only()
+        del self.docs["extension-tests"]
+        report = self.measure()
+        self.assertEqual(report["qualification_attempts_with_receipts"], 0)
+        self.assertIsNone(report["window_runner_seconds_per_verified_change"])
+
+    def test_not_applicable_requires_an_empty_runtime_plan(self):
+        product = self.docs["product-run"]
+        product["plan"]["obligations"].clear()
+        product.update(status="not_applicable", expected_cases=0, passed_cases=0, results=[])
+        self.assertEqual(self.measure()["qualification_attempts_with_receipts"], 0)
+        product["plan"]["runtime_packages"].clear()
+        self.docs["plan"]["paths"] = product["plan"]["changed_paths"] = ["docs/notes.md"]
+        self.bind(self.docs)
+        self.assertEqual(self.measure()["qualification_attempts_with_receipts"], 1)
+
+    def test_invalid_product_units_identities_or_paths_never_receive_credit(self):
+        self.extension_only()
+        product = self.docs["product-run"]
+        (server,) = product["results"]
+        (selection,) = product["plan"]["obligations"]
+        for obj, key, value in (
+            (product["plan"], "changed_paths", ["another/path"]),
+            (product["plan"], "changed_paths", self.docs["plan"]["paths"]),
+            (selection, "package", "perl-dap"),
+            (server, "features", ["default"]),
+            (server, "profile", "test"),
+            (server, "fresh", -1),
+            (server, "fresh", True),
+            (server, "rebuilt", -1),
+            (server, "rebuilt", "100"),
+            (server, "rebuilt", 0),
+            (server, "sha256", "not-an-identity"),
+        ):
+            with self.subTest(key=key, value=value), patch.dict(obj, {key: value}):
+                self.assertEqual(self.measure()["qualification_attempts_with_receipts"], 0)
+        for key in ("sha256", "profile", "features", "fresh", "rebuilt"):
+            with self.subTest(key=key), patch.dict(server):
+                del server[key]
+                self.assertEqual(self.measure()["qualification_attempts_with_receipts"], 0)
+
     def test_wrong_generation_omitted_steps_and_compile_only_or_empty_runtime_refuse(self):
         product = self.docs["product-run"]
         (row,) = product["results"]
@@ -536,6 +760,11 @@ class Attribution(unittest.TestCase):
             (self.docs["plan"], "run_attempt", "2"),
             (row, "suites", []),
             (row["suites"][0], "passed_cases", 0),
+            (row["suites"][0], "features", ["default"]),
+            (row["suites"][0], "sha256", ""),
+            (row, "fresh", False),
+            (row, "rebuilt", -1),
+            (product["plan"], "changed_paths", ["stale"]),
             (row, "expected_cases", 0),
             (product["plan"]["obligations"][0], "kind", "check"),
             (product, "status", "not_applicable"),

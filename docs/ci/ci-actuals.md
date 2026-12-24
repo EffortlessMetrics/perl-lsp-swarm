@@ -207,12 +207,26 @@ one subdirectory per attempt. The [attribution reader](../../scripts/ci/queue_ac
 joins these files with read-only repository, PR and commit lookups.
 Keep the originals. The reader expects the native queue v1 plan, subject,
 current observation, phases, result and product receipts. It cross-checks
-the policy blob, receipt digests, selected checks, runtime cases, member
-admissions and candidate chain. A retry cannot replace the first verdict.
-A landing additionally requires PR head, order, base, every squash tree and
-main ancestry to agree. This checks the consistency of supplied evidence.
-It cannot authenticate an arbitrary artifact or establish historical
-ruleset enforcement on its own.
+the policy blob, receipt digests, sorted change paths, selected checks,
+compiler counts, product digests and feature identities, runtime cases,
+member admissions and candidate chain. The reader checks identities in
+the receipts. It cannot authenticate arbitrary files, inspect binaries
+from an expired runner or establish historical ruleset enforcement.
+
+A selected Rust runtime needs nonzero cases. An extension-only selection
+may prepare just `build:perllsp` with no Cargo cases when the plan has no
+Rust runtime packages. The selected `extension-tests.json` must match that
+attempt, tree and server digest, with positive Node, Jest and grammar
+evidence. Those results stay separate from Cargo case counts.
+
+A retry cannot replace the first verdict. A landing additionally requires
+PR head, order, base, every squash tree and main ancestry to agree. If
+groups `[8]` and `[8, 9]` qualify on the same base, both runs contribute
+their full duration. Shared members count once if the smaller group is an
+exact prefix, including the same admission, queue entry and landed commits.
+A member landing before the larger job finishes needs its own earlier
+verified prefix. A conflicting chain or duplicate tip leaves the per-change
+ratio unknown.
 
 `queue-actuals.v1` separates sample completeness from attribution.
 `PARTIAL` (exit 2) retains unmatched rows and suppresses the per-change
@@ -225,8 +239,11 @@ cost per landing remains unknown without allocation evidence.
 For each measured native attempt the reader reports independent
 20-minute runner and elapsed comparisons. #17075 additionally uses a
 strict **under** 20 occupied minutes, so exactly 1,200 seconds misses that
-issue's budget even though it satisfies an inclusive ceiling. A verified
-miss yields `REPAIR_REQUIRED`. Otherwise the economic decision remains
+issue's budget even though it satisfies an inclusive ceiling.
+`qualification_budget_misses` lists occupied times of 1,200 seconds or
+more. `qualification_elapsed_budget_misses` independently lists elapsed
+times above 1,200 seconds. Either yields `REPAIR_REQUIRED` for a verified
+qualification. Otherwise the economic decision remains
 `NOT_PROVEN` pending the representative cohort, resource and coverage
 comparison. No single sample establishes savings. Remove this companion
 reader and its tests for rollback without changing gate receipt emission.
