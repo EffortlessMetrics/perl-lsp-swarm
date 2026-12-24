@@ -174,7 +174,9 @@ python3 scripts/ci/queue_actuals.py \
   Reconcile the parent and child IDs and count overlapping observations once.
   A saturated single second is unresolved. Missing pages, conflicting IDs,
   changing counts, malformed intervals and incomplete attempts prevent a
-  complete sample. Fetch every [attempt's jobs](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)
+  complete sample. Conflicts include the admission title and check suite
+  identity. Retain observed work for a disputed ID but withhold credit from
+  every qualification or admission that uses it. Fetch every [attempt's jobs](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)
   separately. The request cap includes retries and attribution reads.
   A transient 500/502/503/504 gets one retry. A permission or rate-limit
   refusal stops further requests.
@@ -192,7 +194,9 @@ python3 scripts/ci/queue_actuals.py \
 ### Interpreting the evidence
 
 A job contributes the interval from assignment start through completion
-once. A skipped job without a runner contributes zero. A settled skipped,
+once. A skipped job contributes zero only with explicit null identifiers
+and names for the runner and group and an empty step list. Missing fields
+or conflicting assignment data make the sample partial. A settled skipped,
 startup-failed or approval-blocked attempt with a complete zero-count jobs
 response has zero assigned seconds. A cancelled job counts its full assigned
 interval unless both runner identifiers are explicitly zero, both names are
@@ -258,7 +262,13 @@ ratio unknown.
 
 `queue-actuals.v1` separates sample completeness from attribution.
 `PARTIAL` (exit 2) retains unmatched rows and suppresses the per-change
-ratio. Inspect the new JSON report for gaps. An invalid invocation can also
+ratio. An indirect attempt marked skipped with a complete, nonempty list
+of skipped jobs, explicitly null runner and group identifiers and names,
+and empty step arrays remains visible as `unassigned_skips`. It carries
+zero work to allocate. The placeholder timestamps on those jobs do not
+measure runner time. This treatment never supplies admission, qualification
+or landing proof. Failed and cancelled attempts remain in the ledger.
+Inspect the JSON report for gaps. An invalid invocation can also
 exit 2 without creating a report. `COMPLETE` (exit 0) describes only the
 observed window. A ratio requires at least one linked landing. It divides
 the window total by unique landed PRs, charging a batch once. The all-in

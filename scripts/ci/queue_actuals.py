@@ -97,6 +97,7 @@ class Collection:
         self.errors = []
         self.partitions = []
         self.runs = {}
+        self.disputed = set()
         self.repo_id = None
         self.jobs = {}
         self.overlaps = 0
@@ -148,6 +149,8 @@ class Collection:
         self.repo_id = repository["id"]
         if rid in self.runs:
             fields = (
+                "check_suite_id",
+                "display_title",
                 "head_sha",
                 "head_branch",
                 "created_at",
@@ -159,7 +162,11 @@ class Collection:
                 "status",
                 "run_started_at",
             )
-            if any(self.runs[rid].get(k) != run.get(k) for k in fields):
+            previous = self.runs[rid]
+            if any(
+                type(previous.get(k)) is not type(run.get(k)) or previous.get(k) != run.get(k)
+                for k in fields
+            ):
                 raise ValueError("conflicting run identity")
             self.overlaps += 1
         else:
@@ -192,9 +199,14 @@ class Collection:
                     try:
                         rid = self.admit(run, lo, hi)
                         if rid in ids:
+                            self.disputed.add(rid)
                             self.errors.append(f"{period}: duplicate run {rid}")
                         ids.add(rid)
                     except INVALID:
+                        # A disputed observation must not inherit credit from
+                        # the first copy. Keep any measurable job intervals.
+                        if isinstance(run, dict) and positive(run.get("id")):
+                            self.disputed.add(run["id"])
                         self.errors.append(f"{period}: invalid or conflicting run")
             if split:
                 middle = (lo + hi) // 2
@@ -202,6 +214,7 @@ class Collection:
                 right = self.window(middle + int(middle == lo), hi) if not self.blocked else set()
                 children = left | right
                 if not ids <= children:
+                    self.disputed.update(ids - children)
                     self.errors.append(f"{period}: run lost under subdivision")
                 ids.update(children)
             if len(ids) != total and not (total == LIMIT and len(ids) > LIMIT):
@@ -236,6 +249,15 @@ class Collection:
             )
         }
         record["cancelled_before_assignment"] = unassigned_cancellation(job)
+        # GitHub can invert the placeholder timestamps for skipped checks.
+        # Demand an explicit no-runner shape before allocating no work.
+        record["skipped_before_assignment"] = (
+            job["conclusion"] == "skipped"
+            and all(k in job and job[k] is None for k in (
+                "runner_id", "runner_name", "runner_group_id", "runner_group_name"
+            ))
+            and job.get("steps") == []
+        )
         if jid in self.jobs:
             owner, earlier = self.jobs[jid]
             # Preserve an identical observation once. Conflicting ownership
@@ -251,7 +273,7 @@ class Collection:
             or not job["conclusion"]
         ):
             raise ValueError("unfinished job")
-        if job["conclusion"] == "skipped" and not job.get("runner_id"):
+        if record["skipped_before_assignment"]:
             record["runner_seconds"] = 0
             return record
         began, ended = timestamp(job["started_at"]), timestamp(job["completed_at"])
@@ -321,7 +343,7 @@ class Collection:
             "conclusion": None,
             "elapsed_seconds": None,
             "jobs": [],
-            "gaps": [],
+            "gaps": ["disputed run identity"] if rid in self.disputed else [],
         }
         try:
             # The unfiltered listing contains the latest attempt. Never substitute

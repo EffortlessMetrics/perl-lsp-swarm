@@ -584,6 +584,16 @@ def attribute(report, read, evidence):
     for key, row in rows.items():
         if key in linked or (row["bucket"] == "main" and row["head"] in main):
             continue
+        if (
+            row["bucket"] == "indirect"
+            and row["conclusion"] == "skipped"
+            and row["runner_seconds"] == 0
+            and row["jobs"]
+            and not row["gaps"]
+            and all(job["skipped_before_assignment"] for job in row["jobs"])
+        ):
+            row["attribution"] = "unassigned_skips"
+            continue
         unmatched.setdefault(
             key,
             (

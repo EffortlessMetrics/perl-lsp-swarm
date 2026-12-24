@@ -137,7 +137,8 @@ class Acquisition(unittest.TestCase):
         item = run(2, end=600)
         api = Api(item)
         jobs = [job(item, i + 1) for i in range(10)]
-        jobs.append(dict(job(item, 11), conclusion="skipped", runner_id=None))
+        jobs.append(dict(job(item, 11), conclusion="skipped", runner_id=None, runner_group_id=None,
+                         runner_name=None, runner_group_name=None, steps=[]))
         api.data["actions/runs/2/attempts/1/jobs"] = jobs
         result = api.report()
         self.assertEqual(result["runner_seconds"], 6000)
@@ -192,6 +193,7 @@ class Acquisition(unittest.TestCase):
 
     def test_conflicting_run_in_saturated_overlapping_window_does_not_get_double_charged(self):
         api = Api(*(run(i + 1, i % 3, i % 3 + 1) for i in range(1200)))
+        api.runs[1].update(check_suite_id=1, display_title=f"Admission PR 9 @ {H}")
 
         def corrupt(path):
             payload = api(path)
@@ -199,13 +201,17 @@ class Acquisition(unittest.TestCase):
                 query = parse_qs(urlsplit(path).query)
                 if query["created"] == [at(1) + ".." + at(2)]:
                     payload["workflow_runs"] = [
-                        dict(r, head_sha=M) if r["id"] == 2 else r for r in payload["workflow_runs"]
+                        dict(r, **conflict) if r["id"] == 2 else r for r in payload["workflow_runs"]
                     ]
             return payload
 
-        report = actuals.Collection(REPO, at(0), at(2), at(100), corrupt, 2000).report()
-        self.assertEqual(report["sample_completeness"], "partial_sample")
-        self.assertLessEqual(report["observed_runner_seconds"], 1200)
+        for conflict in ({"head_sha": M}, {"check_suite_id": 2}, {"check_suite_id": True},
+                         {"display_title": f"Admission PR 10 @ {H}"}):
+            with self.subTest(conflict=conflict):
+                report = actuals.Collection(REPO, at(0), at(2), at(100), corrupt, 2000).report()
+                self.assertEqual(report["sample_completeness"], "partial_sample")
+                self.assertIsNone(report["runner_seconds"])
+                self.assertLessEqual(report["observed_runner_seconds"], 1200)
 
     def test_partial_cli_output_is_written_and_not_a_success_exit(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(actuals, "github", Api(run(1), run(2))):
@@ -624,6 +630,46 @@ class Attribution(unittest.TestCase):
         self.write(self.docs)
         return self.api.report(evidence=self.root)
 
+    def test_conflicting_run_pages_void_only_the_disputed_member_or_group(self):
+        self.write(self.docs)
+        for i in range(3, 1002):
+            row = dict(run(i, start=i % 100, end=100, event="issue_comment", outcome="skipped"),
+                       path="review.yml")
+            self.api.runs.append(row)
+            self.api.add(row)
+            self.api.data[f"actions/runs/{i}/attempts/1/jobs"] = [
+                dict(job(row, 100000 + i), runner_id=None, runner_name=None,
+                     runner_group_id=None, runner_group_name=None, steps=[])
+            ]
+
+        def corrupt(path):
+            value = self.api(path)
+            if "/runs?" in path:
+                interval = parse_qs(urlsplit(path).query)["created"]
+                if interval == [at(lo) + ".." + at(lo + 50)]:
+                    value["workflow_runs"] = [
+                        dict(r, **change) if r["id"] == disputed else r for r in value["workflow_runs"]
+                    ]
+            return value
+
+        for disputed, lo, change in (
+            (1, 0, {"display_title": f"Admission PR 10 @ {H}"}),
+            (2, 50, {"conclusion": "failure"}),
+            (2, 50, {"run_attempt": 2}),
+            (2, 50, {"head_sha": M}),
+            (2, 50, {"head_sha": "invalid"}),
+            (3, 0, {"check_suite_id": 149}),
+        ):
+            with self.subTest(run=disputed, change=change):
+                report = actuals.Collection(REPO, at(0), at(100), at(5000), corrupt, 2000).report(self.root)
+                self.assertEqual(report["status"], "PARTIAL")
+                self.assertEqual(report["observed_runner_seconds"], 1225)
+                self.assertIsNone(report["window_runner_seconds_per_verified_change"])
+                self.assertEqual(report["verified_change_numbers"], [9] if disputed == 3 else [])
+                self.assertEqual(report["qualification_attempts_with_receipts"], int(disputed == 3))
+                row, = [r for r in report["attempts"] if r["run_id"] == disputed]
+                self.assertIn("disputed run identity", row["gaps"])
+
     def test_changed_step_bytes_or_missing_selected_reports_preserve_cost_without_credit(self):
         for name in ("subject", "plan", "admission", "qualification", "formatter", "non-rust",
                      "cp00-9", "product-plan", "product-run"):
@@ -767,6 +813,87 @@ class Attribution(unittest.TestCase):
         self.assertEqual(group["runner_seconds"], 1200)
         self.assertIsNone(group["last_enqueue_to_last_job_seconds"])
         self.assertFalse(report["verified_change_numbers"])
+
+    def test_terminal_callback_with_only_unassigned_skips_retains_the_record_at_zero(self):
+        for event in ("issue_comment", "pull_request_review", "pull_request_review_comment"):
+            callback = dict(run(3, event=event, outcome="skipped"), path=".github/workflows/droid.yml")
+            self.api.runs[:] = [r for r in self.api.runs if r["id"] != 3] + [callback]
+            self.api.add(callback)
+            skipped = dict(job(callback, 31), runner_id=None, runner_group_id=None, runner_name=None,
+                           runner_group_name=None, steps=[], started_at=at(10), completed_at=at(5))
+            jobs = self.api.data["actions/runs/3/attempts/1/jobs"]
+            jobs[:] = [skipped, dict(skipped, id=32)]
+            report = self.measure()
+            self.assertEqual(report["status"], "COMPLETE")
+            self.assertEqual(report["window_runner_seconds_per_verified_change"], 1225)
+            self.assertIsNone(report["all_in_cost_per_landing"])
+            row, = [r for r in report["attempts"] if r["run_id"] == 3]
+            self.assertEqual(row["attribution"], "unassigned_skips")
+            self.assertEqual(row["conclusion"], "skipped")
+            self.assertEqual(len(row["jobs"]), 2)
+            self.assertEqual(row["runner_seconds"], 0)
+            self.assertEqual(report["verified_change_numbers"], [9])
+
+    def test_skipped_job_contradictions_in_linked_push_or_companion_void_all_budget_totals(self):
+        for event in ("push", "merge_group"):
+            item = dict(run(3, start=60, end=63, event=event, head=G, outcome="skipped"), path="other.yml")
+            self.api.runs[:] = [r for r in self.api.runs if r["id"] != 3] + [item]
+            self.api.add(item)
+            clean = dict(job(item, 31), runner_id=None, runner_group_id=None, runner_name=None,
+                         runner_group_name=None, steps=[])
+            jobs = self.api.data["actions/runs/3/attempts/1/jobs"]
+            jobs[:] = [clean]
+            self.assertEqual(self.measure()["sample_completeness"], "complete")
+            for bad in ({k: v for k, v in clean.items() if k != "runner_id"},
+                        dict(clean, runner_id=False), dict(clean, runner_group_id=0),
+                        dict(clean, runner_name="assigned", steps=[{"conclusion": "success"}]),
+                        dict(clean, steps=[{"conclusion": "skipped"}])):
+                with self.subTest(event=event, job=bad):
+                    jobs[:] = [bad]
+                    report = self.measure()
+                    self.assertEqual(report["sample_completeness"], "partial_sample")
+                    self.assertIsNone(report["runner_seconds"])
+                    self.assertIsNone(report["window_runner_seconds_per_verified_change"])
+                    group, = report["merge_group_costs"]
+                    self.assertIsNone(group["occupied_within_20m"])
+                    self.assertIsNone(group["elapsed_within_20m"])
+
+    def test_no_work_requires_a_complete_and_consistent_skipped_callback(self):
+        callback = dict(run(3, event="pull_request_review", outcome="skipped"), path="review.yml")
+        self.api.runs.append(callback)
+        self.api.add(callback)
+        skipped = dict(job(callback, 31), runner_id=None, runner_group_id=None, runner_name=None,
+                       runner_group_name=None, steps=[])
+        jobs = self.api.data["actions/runs/3/attempts/1/jobs"]
+        for delta in ({"runner_id": 0}, {"runner_id": False}, {"runner_group_id": 1},
+                      {"runner_name": "host"}, {"runner_group_name": "hosted"}, {"steps": [{}]},
+                      {"status": "queued"}, {"conclusion": "cancelled"}, {"runner_id": 21}):
+            with self.subTest(delta=delta):
+                jobs[:] = [skipped, dict(skipped, id=32, **delta)]
+                self.assertIsNone(self.measure()["window_runner_seconds_per_verified_change"])
+        for key in ("steps", "runner_group_id", "runner_id", "runner_group_name", "runner_name"):
+            with self.subTest(key=key):
+                jobs[:] = [{k: v for k, v in skipped.items() if k != key}]
+                self.assertIsNone(self.measure()["window_runner_seconds_per_verified_change"])
+        jobs[:] = []
+        self.assertIsNone(self.measure()["window_runner_seconds_per_verified_change"])
+        jobs[:] = [skipped]
+        for outcome in ("failure", "cancelled", "startup_failure"):
+            with self.subTest(outcome=outcome):
+                callback["conclusion"] = outcome
+                self.assertIsNone(self.measure()["window_runner_seconds_per_verified_change"])
+
+    def test_skipped_native_events_never_acquire_or_stand_in_for_landing_proof(self):
+        for event in ("pull_request", "merge_group", "pull_request_target"):
+            item = run(3, event=event, outcome="skipped")
+            self.api.runs[:] = [r for r in self.api.runs if r["id"] != 3] + [item]
+            self.api.add(item)
+            self.api.data["actions/runs/3/attempts/1/jobs"] = [
+                dict(job(item, 31), runner_id=None, runner_group_id=None, runner_name=None,
+                     runner_group_name=None, steps=[])]
+            report = self.measure()
+            self.assertEqual(report["status"], "PARTIAL")
+            self.assertIsNone(report["window_runner_seconds_per_verified_change"])
 
     def test_partial_jobs_or_unallocated_fanout_never_support_per_change_claims(self):
         for workflow in (
