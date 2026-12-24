@@ -45,6 +45,20 @@ def positive(value):
     return type(value) is int and value > 0
 
 
+def zero(value):
+    return type(value) is int and value == 0
+
+
+def unassigned_cancellation(job):
+    return (
+        job["conclusion"] == "cancelled"
+        and zero(job.get("runner_id"))
+        and zero(job.get("runner_group_id"))
+        and job.get("runner_name") == job.get("runner_group_name") == ""
+        and job.get("steps") == []
+    )
+
+
 def bucket(run):
     event = run["event"]
     if event in ("pull_request", "pull_request_target"):
@@ -221,6 +235,7 @@ class Collection:
                 "completed_at",
             )
         }
+        record["cancelled_before_assignment"] = unassigned_cancellation(job)
         if jid in self.jobs:
             owner, earlier = self.jobs[jid]
             # Preserve an identical observation once. Conflicting ownership
@@ -241,12 +256,12 @@ class Collection:
             return record
         began, ended = timestamp(job["started_at"]), timestamp(job["completed_at"])
         if (
-            not positive(job.get("runner_id"))
+            (not positive(job.get("runner_id")) and not record["cancelled_before_assignment"])
             or job["conclusion"] == "skipped"
             or not timestamp(run["created_at"]) <= began <= ended <= self.as_of
         ):
             raise ValueError("unbound job interval")
-        record["runner_seconds"] = ended - began
+        record["runner_seconds"] = 0 if record["cancelled_before_assignment"] else ended - began
         # This is only the first observable failing step, not fault diagnosis.
         try:
             failed = [
@@ -259,6 +274,28 @@ class Collection:
         except INVALID:
             pass
         return record
+
+    def empty_cancelled_suite(self, run):
+        # A suite can span reruns. Only the sole attempt can use this witness.
+        sid = run.get("check_suite_id")
+        if run["run_attempt"] != 1 or not positive(sid):
+            return None
+        endpoint = f"check-suites/{sid}"
+        suite = self.read(endpoint)
+        if (
+            suite["id"] != sid
+            or not positive(suite["id"])
+            or suite["repository"]["id"] != self.repo_id
+            or not positive(suite["repository"]["id"])
+            or suite["head_sha"] != run["head_sha"]
+            or suite["app"]["id"] != 15368
+            or suite["status"] != "completed"
+            or suite["conclusion"] != "cancelled"
+            or not zero(suite["latest_check_runs_count"])
+        ):
+            return None
+        count, checks = self.page(endpoint + "/check-runs", "check_runs", 1, filter="all")
+        return sid if not count and not checks else None
 
     def attempt(self, run, index):
         rid = run["id"]
@@ -319,8 +356,13 @@ class Collection:
         try:
             total, page = self.page(endpoint + "/jobs", "jobs", 1)
             row["job_count"] = total
-            if not total and row["conclusion"] != "skipped":
-                row["gaps"].append("no job evidence")
+            # These terminal states can precede scheduling. A complete zero-count
+            # jobs response measures assigned occupancy only, never a pass.
+            if not total and row["conclusion"] not in {"skipped", "startup_failure", "action_required"}:
+                if row["conclusion"] == "cancelled" and not row["gaps"]:
+                    row["empty_cancelled_suite_id"] = self.empty_cancelled_suite(run)
+                if not row.get("empty_cancelled_suite_id"):
+                    row["gaps"].append("no job evidence")
             for number in range(1, max(1, (total + SIZE - 1) // SIZE) + 1):
                 if number > 1:
                     current, page = self.page(endpoint + "/jobs", "jobs", number)
@@ -335,12 +377,12 @@ class Collection:
                         row["gaps"].append(f"unmeasurable or duplicate job on page {number}")
             if len(row["jobs"]) != total:
                 row["gaps"].append("job population mismatch")
-            charged = [j for j in row["jobs"] if j["conclusion"] != "skipped"]
-            if row["conclusion"] == "success" and not charged:
+            timed = [j for j in row["jobs"] if j["conclusion"] != "skipped"]
+            if row["conclusion"] == "success" and not any(positive(j["runner_id"]) for j in timed):
                 row["gaps"].append("successful run without assigned jobs")
             if row["elapsed_seconds"] is not None and any(
                 timestamp(j["started_at"]) < began or timestamp(j["completed_at"]) > ended
-                for j in charged
+                for j in timed
             ):
                 row["gaps"].append("job outside attempt interval")
         except Unavailable as error:
@@ -368,6 +410,7 @@ class Collection:
             jobs = [j for j in row["jobs"] if j["conclusion"] != "skipped"]
             if any(j["runner_seconds"] is None for j in jobs):
                 row["gaps"].append("ambiguous job identity")
+            jobs = [j for j in jobs if not j["cancelled_before_assignment"]]
             row["observed_runner_seconds"] = sum(j["runner_seconds"] or 0 for j in jobs)
             row["runner_seconds"] = None if row["gaps"] else row["observed_runner_seconds"]
             row["active_span_seconds"] = (

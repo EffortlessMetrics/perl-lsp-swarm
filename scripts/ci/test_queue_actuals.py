@@ -294,6 +294,92 @@ class Acquisition(unittest.TestCase):
                 if change == "conflicting-owner":
                     self.assertEqual(result["observed_runner_seconds"], 0)
 
+    def test_charge_assigned_cancellation_but_exclude_confirmed_unassigned_from_span(self):
+        item = run(8, outcome="cancelled")
+        api = Api(item)
+        endpoint = "actions/runs/8/attempts/1/jobs"
+        assigned = dict(job(item, 1), started_at=at(10), completed_at=at(14))
+        unassigned = dict(
+            job(item, 2), runner_id=0, runner_name="", runner_group_id=0, runner_group_name="", steps=[]
+        )
+        api.data[endpoint] = [assigned, unassigned]
+        row, = api.report()["attempts"]
+        self.assertEqual(row["runner_seconds"], 4)
+        self.assertEqual(row["active_span_seconds"], 4)
+        self.assertEqual([j["runner_seconds"] for j in row["jobs"]], [4, 0])
+        self.assertTrue(row["jobs"][1]["cancelled_before_assignment"])
+        for field, invalid in {
+            "steps": [{"conclusion": "cancelled"}], "runner_id": False,
+            "runner_group_id": False, "runner_group_name": "Hosted", "runner_name": "assigned",
+            "started_at": at(65), "completed_at": at(66), "status": "queued", "conclusion": "success",
+        }.items():
+            for remove in (False, True):
+                with self.subTest(field=field, remove=remove):
+                    bad = dict(unassigned)
+                    if remove:
+                        del bad[field]
+                    else:
+                        bad[field] = invalid
+                    api.data[endpoint] = [assigned, bad]
+                    report = api.report()
+                    self.assertIsNone(report["runner_seconds"])
+                    self.assertEqual(report["attempts"][0]["observed_runner_seconds"], 4)
+        api.data[endpoint] = [unassigned]
+        row, = api.report()["attempts"]
+        self.assertEqual(row["runner_seconds"], 0)
+        self.assertIsNone(row["active_span_seconds"])
+        item["conclusion"] = "success"
+        self.assertIsNone(api.report()["runner_seconds"])
+
+    def test_jobless_cancellation_requires_same_completed_empty_actions_suite(self):
+        item = dict(run(9, outcome="cancelled"), check_suite_id=149)
+        api = Api(item)
+        api.data["actions/runs/9/attempts/1/jobs"] = []
+        suite = "check-suites/149"
+        runs = suite + "/check-runs?filter=all&per_page=100&page=1"
+        api.data[suite] = dict(
+            id=149, head_sha=H, app={"id": 15368}, repository={"id": 7},
+            status="completed", conclusion="cancelled", latest_check_runs_count=0,
+        )
+        api.data[runs] = dict(total_count=0, check_runs=[])
+        report = api.report()
+        row, = report["attempts"]
+        self.assertEqual(report["runner_seconds"], 0)
+        self.assertEqual(row["empty_cancelled_suite_id"], 149)
+        self.assertFalse(report["verified_change_numbers"])
+        for table, field, value in (
+            (item, "check_suite_id", False), (item, "run_attempt", 2),
+            (api.data[suite], "id", 150), (api.data[suite], "head_sha", G),
+            (api.data[suite], "app", {"id": 123}), (api.data[suite], "repository", {"id": 8}),
+            (api.data[suite], "status", "queued"), (api.data[suite], "conclusion", "success"),
+            (api.data[suite], "latest_check_runs_count", 1),
+            (api.data[suite], "latest_check_runs_count", False),
+            (api.data[runs], "total_count", 1), (api.data[runs], "total_count", False),
+            (api.data[runs], "check_runs", [{"id": 1}]),
+        ):
+            with self.subTest(field=field, value=value), patch.dict(table, {field: value}):
+                self.assertIsNone(api.report()["attempts"][0]["runner_seconds"])
+        for endpoint in (runs, suite):
+            del api.data[endpoint]
+            self.assertIsNone(api.report()["runner_seconds"])
+
+    def test_only_terminal_nonstarts_can_have_a_confirmed_empty_jobs_page(self):
+        for outcome in ("skipped", "startup_failure", "action_required", "failure", "success", "cancelled"):
+            with self.subTest(conclusion=outcome):
+                api = Api(run(7, outcome=outcome, event="pull_request_target", end=0))
+                endpoint = "actions/runs/7/attempts/1/jobs"
+                api.data[endpoint] = []
+                report = api.report()
+                row, = report["attempts"]
+                self.assertEqual(row["conclusion"], outcome)
+                self.assertEqual(row["job_count"], 0)
+                expected = 0 if outcome in ("skipped", "startup_failure", "action_required") else None
+                self.assertEqual(row["runner_seconds"], expected)
+                self.assertEqual(report["runner_seconds"], expected)
+                self.assertFalse(report["verified_change_numbers"])
+                del api.data[endpoint]
+                self.assertIsNone(api.report()["runner_seconds"])
+
     def test_empty_is_distinct_from_failed_request_or_broken_pagination(self):
         self.assertEqual(Api().report()["sample_completeness"], "complete")
         for payload in (
@@ -370,6 +456,9 @@ class Attribution(unittest.TestCase):
                 dict(
                     number=9,
                     head=H,
+                    draft=False,
+                    title_kind="issue",
+                    title_body_sha256="a" * 64,
                     commit=G,
                     queue_entry="entry",
                     enqueued_at=at(30),
@@ -392,9 +481,10 @@ class Attribution(unittest.TestCase):
                 "product",
             ],
             subject=subject,
-            paths=["crates/foo/src/lib.rs"],
+            paths=["crates/foo/tests/abc.rs"],
             policy=POLICY,
         )
+        self.changed_paths(G, plan["paths"])
         digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
         result = dict(phase="qualification", subject=subject, status="passed", plan_sha256=digest)
         self.docs = {"subject": subject, "current": subject, "plan": plan, "result": result}
@@ -408,11 +498,18 @@ class Attribution(unittest.TestCase):
                 results=[dict(id=check, status="passed") for check in checks],
             )
         suite = {"kind": "lib", "name": "foo"}
+        names = ["a", "b", "c"]
         proof = dict(
             suite,
             expected_cases=3,
             passed_cases=3,
-            case_sha256="a" * 64,
+            executable="build/debug/build/foo/0123456789abcdef/out/foo-0123456789abcdef",
+            profile="test",
+            expected_names=names,
+            passed_names=list(names),
+            ignored_names=[],
+            ignored_sha256=hashlib.sha256(b"[]").hexdigest(),
+            case_sha256=hashlib.sha256(json.dumps(names).encode()).hexdigest(),
             sha256="b" * 64,
             features=["default", "workspace"],
             ignored_cases=0,
@@ -431,6 +528,9 @@ class Attribution(unittest.TestCase):
                         package="foo",
                         profile="test",
                         features=["workspace"],
+                        resolved_features=proof["features"][:],
+                        products=[],
+                        companions=["cli"],
                         suites=[suite],
                     )
                 ],
@@ -451,17 +551,68 @@ class Attribution(unittest.TestCase):
                     case_sha256=hashlib.sha256(json.dumps([proof["case_sha256"]]).encode()).hexdigest(),
                     rebuilt=125,
                     fresh=140,
+                    product_sha256={},
+                    companion_sha256={"cli": "c" * 64},
                     suites=[proof],
                 )
             ],
         )
 
+    def changed_paths(self, group, paths):
+        self.api.data[f"compare/{B}...{group}?per_page=1"] = {
+            "merge_base_commit": {"sha": B},
+            "status": "ahead",
+            "files": [{"filename": path, "status": "modified"} for path in paths],
+        }
+
     def write(self, docs):
+        docs = copy.deepcopy(docs)
         plan = docs["plan"]
         directory = self.root / f"native-{plan['run_id']}-1-{docs['subject']['head']}"
         directory.mkdir(exist_ok=True)
-        for name, payload in docs.items():
-            (directory / (name + ".json")).write_text(json.dumps(payload))
+        members = docs["subject"]["members"]
+        reports = {
+            "formatting": ["formatter"],
+            "product-plan": ["product-plan"],
+            "trusted-policy": ["non-rust", *(f"cp00-{m['number']}" for m in members)],
+            "product": ["product-run"],
+            "extension-tests": ["extension-tests"],
+        }
+        s = docs["subject"]
+        docs.setdefault("formatter", {
+            "result": "pass", "subject": {"repository_sha": s["head"], "repository_tree_sha": s["tree"]},
+        })
+        docs.setdefault("non-rust", {
+            "outcome": "pass", "event_name": "merge_group" if len(members) == 1 else "native_queue_stack",
+            "base_sha": s["base"], "evaluator_commit": s["base"],
+            "subject_sha": s["head"], "subject_tree_sha": s["tree"],
+        })
+        for m in members:
+            docs.setdefault(f"cp00-{m['number']}", {
+                "schema_version": "semantic_close_containment_report.v1",
+                "repository": REPO, "pull_request_number": m["number"],
+                "posture": "PASS", "aggregate_code": "PASS_NOT_APPLICABLE", "rows": [],
+                "subject_snapshot": {
+                    "source": "pulls_api", "event_head_sha": m["head"], "head_sha": m["head"],
+                    "title_body_sha256": m["title_body_sha256"],
+                },
+            })
+
+        def raw(stem):
+            return json.dumps(docs[stem]).encode()
+
+        def fingerprint(stem):
+            return hashlib.sha256(raw(stem)).hexdigest() if stem in docs else "b" * 64
+
+        for phase in ("admission", "qualification"):
+            for step in docs[phase]["results"]:
+                step["reports"] = {name + ".json": fingerprint(name) for name in reports.get(step["id"], [])}
+        docs["result"]["step_sha256"] = {
+            key + ".json": fingerprint(key) for key in ("subject", "plan", "admission", "qualification")
+        }
+        for name in docs:
+            (directory / (name + ".json")).write_bytes(raw(name))
+        return directory
 
     @staticmethod
     def bind(docs):
@@ -472,6 +623,101 @@ class Attribution(unittest.TestCase):
     def measure(self):
         self.write(self.docs)
         return self.api.report(evidence=self.root)
+
+    def test_changed_step_bytes_or_missing_selected_reports_preserve_cost_without_credit(self):
+        for name in ("subject", "plan", "admission", "qualification", "formatter", "non-rust",
+                     "cp00-9", "product-plan", "product-run"):
+            with self.subTest(name=name):
+                directory = self.write(self.docs)
+                path = directory / f"{name}.json"
+                if name in ("non-rust", "cp00-9"):
+                    path.unlink()
+                else:
+                    path.write_bytes(path.read_bytes() + b" ")
+                report = self.api.report(evidence=self.root)
+                self.assertEqual(report["runner_seconds"], 1225)
+                self.assertEqual(report["qualification_attempts_with_receipts"], 0)
+                self.assertEqual(report["verified_change_numbers"], [])
+                self.assertIsNone(report["window_runner_seconds_per_verified_change"])
+
+    def test_rehashed_invalid_verdicts_and_ineligible_members_preserve_cost_only(self):
+        for name, value in (
+            ("cp00-9", {"posture": "FAIL", "aggregate_code": "BLOCK"}),
+            ("non-rust", {"outcome": "fail"}),
+            ("formatter", {"result": "pass", "subject": {"repository_sha": H, "repository_tree_sha": TREE}}),
+        ):
+            with self.subTest(name=name), patch.dict(self.docs, {name: value}):
+                report = self.measure()
+                self.assertEqual(report["runner_seconds"], 1225)
+                self.assertEqual(report["verified_change_numbers"], [])
+        member = self.docs["subject"]["members"][0]
+        for key, value in (("draft", True), ("title_kind", "placeholder"), ("title_body_sha256", "bad")):
+            with self.subTest(key=key), patch.dict(member, {key: value}):
+                self.bind(self.docs)
+                self.assertEqual(self.measure()["qualification_attempts_with_receipts"], 0)
+
+    def test_retained_check_requires_all_its_own_reports(self):
+        for check in ("policy:check_from_raw", "python:test_dap_protocol_authority", "ripr-contract"):
+            with self.subTest(check=check):
+                docs = copy.deepcopy(self.docs)
+                docs["plan"]["obligations"].append(check)
+                docs["qualification"]["results"].append(dict(id=check, status="passed"))
+                self.bind(docs)
+                self.write(docs)
+                self.assertEqual(self.api.report(evidence=self.root)["verified_change_numbers"], [])
+
+    def test_matching_plans_must_identify_the_actual_paths_on_both_sides_of_renames(self):
+        for paths in (["docs/fake.md"], ["../fake"], ["x/./y"], ["/root"], ["x//y"]):
+            with self.subTest(paths=paths):
+                docs = copy.deepcopy(self.docs)
+                docs["plan"]["paths"] = docs["product-run"]["plan"]["changed_paths"] = paths
+                self.bind(docs)
+                self.write(docs)
+                self.assertEqual(self.api.report(evidence=self.root)["verified_change_numbers"], [])
+        comparison = self.api.data[f"compare/{B}...{G}?per_page=1"]
+        item = comparison["files"][0]
+        item.update(status="renamed", previous_filename="crates/foo/tests/old.rs")
+        self.assertEqual(self.measure()["verified_change_numbers"], [])
+        paths = [item["filename"], item["previous_filename"]]
+        self.docs["plan"]["paths"] = self.docs["product-run"]["plan"]["changed_paths"] = paths
+        self.bind(self.docs)
+        self.assertEqual(self.measure()["verified_change_numbers"], [9])
+        comparison["merge_base_commit"]["sha"] = H
+        self.assertEqual(self.measure()["verified_change_numbers"], [])
+
+    def test_batch_landing_order_cannot_invert_the_verified_squash_chain(self):
+        self.two_pr_group()
+        self.api.data["pulls/8"]["merged_at"] = at(1890)
+        self.api.data["pulls/9"]["merged_at"] = at(1340)
+        self.assertEqual(self.measure()["verified_change_numbers"], [])
+
+    def test_result_cannot_omit_or_reassign_a_step_digest(self):
+        for replacement in (None, {}, {"../subject.json": "a" * 64}, {"plan.json": "0" * 64}):
+            with self.subTest(replacement=replacement):
+                path = self.write(self.docs) / "result.json"
+                result = json.loads(path.read_bytes())
+                if replacement is None:
+                    del result["step_sha256"]
+                else:
+                    result["step_sha256"] = replacement
+                path.write_bytes(json.dumps(result).encode())
+                self.assertEqual(self.api.report(evidence=self.root)["verified_change_numbers"], [])
+
+    def test_matching_file_digests_do_not_authorize_another_harness_or_case(self):
+        row = self.docs["product-run"]["results"][0]
+        proof = row["suites"][0]
+        for obj, key, value in (
+            (row, "companion_sha256", {}),
+            (row, "product_sha256", {"unexpected": "a" * 64}),
+            (proof, "profile", "dev"),
+            (proof, "features", [*proof["features"], "unselected"]),
+            (proof, "executable", "build/debug/build/foo/0123456789abcdef/out/other-0123456789abcdef"),
+            (proof, "expected_names", ["a", "b", "d"]),
+            (proof, "passed_names", ["a", "b", "b"]),
+            (proof, "ignored_names", ["c"]),
+        ):
+            with self.subTest(key=key), patch.dict(obj, {key: value}):
+                self.assertEqual(self.measure()["qualification_attempts_with_receipts"], 0)
 
     def test_verified_admission_and_squash_tree_include_cost_on_both_sides(self):
         report = self.measure()
@@ -484,6 +730,43 @@ class Attribution(unittest.TestCase):
             report["qualification_budget_misses"], [dict(run_id=2, attempt=1, runner_seconds=1200)]
         )
         self.assertIsNone(report["all_in_cost_per_landing"])
+
+    def test_group_budget_counts_all_companions_and_dispatch_wait_once(self):
+        guard = dict(run(3, start=55, end=62, event="merge_group", head=G), path="guard.yml")
+        self.api.runs.append(guard)
+        self.api.add(guard)
+        push = run(4, start=62, end=81, event="push", head=G)
+        self.api.runs.append(push)
+        self.api.add(push)
+        group, = self.measure()["merge_group_costs"]
+        self.assertEqual(group["head"], G)
+        self.assertEqual(group["attempts"], [[2, 1], [3, 1]])
+        self.assertEqual(group["runner_seconds"], 1207)
+        self.assertEqual(group["dispatch_to_last_job_seconds"], 1205)
+        self.assertEqual(group["last_enqueue_to_last_job_seconds"], 1230)
+        self.assertFalse(group["occupied_within_20m"])
+        self.assertFalse(group["elapsed_within_20m"])
+        self.assertEqual(group["observed_runner_seconds"], 1207)
+        del self.api.data["actions/runs/3/attempts/1/jobs"]
+        group, = self.measure()["merge_group_costs"]
+        self.assertEqual(group["observed_runner_seconds"], 1200)
+        for key in ("runner_seconds", "dispatch_to_last_job_seconds", "last_enqueue_to_last_job_seconds",
+                    "occupied_within_20m", "elapsed_within_20m"):
+            self.assertIsNone(group[key])
+
+    def test_group_budget_preserves_rejections_and_inclusive_twenty_minute_target(self):
+        group, = self.measure()["merge_group_costs"]
+        self.assertEqual(group["runner_seconds"], 1200)
+        self.assertEqual(group["dispatch_to_last_job_seconds"], 1200)
+        self.assertTrue(group["elapsed_within_20m"])
+        self.assertTrue(group["occupied_within_20m"])
+        self.group["conclusion"] = "failure"
+        self.api.add(self.group)
+        report = self.measure()
+        group, = report["merge_group_costs"]
+        self.assertEqual(group["runner_seconds"], 1200)
+        self.assertIsNone(group["last_enqueue_to_last_job_seconds"])
+        self.assertFalse(report["verified_change_numbers"])
 
     def test_partial_jobs_or_unallocated_fanout_never_support_per_change_claims(self):
         for workflow in (
@@ -515,6 +798,9 @@ class Attribution(unittest.TestCase):
             dict(
                 number=8,
                 head=second_head,
+                draft=False,
+                title_kind="issue",
+                title_body_sha256="d" * 64,
                 commit=first_g,
                 queue_entry="earlier",
                 enqueued_at=at(27),
@@ -563,6 +849,7 @@ class Attribution(unittest.TestCase):
         for name in ("product-plan", "product-run"):
             docs[name]["subject"].update(run_id="4", head=first_g, tree=first_g)
         self.bind(docs)
+        self.changed_paths(first_g, docs["plan"]["paths"])
         self.write(docs)
         return docs
 
@@ -647,6 +934,7 @@ class Attribution(unittest.TestCase):
     def extension_only(self):
         plan = self.docs["plan"]
         plan["paths"] = ["vscode-extension/src/z.ts", "vscode-extension/src/a.ts"]
+        self.changed_paths(G, plan["paths"])
         plan["obligations"].append("extension-tests")
         self.docs["qualification"]["results"].append({"id": "extension-tests", "status": "passed"})
         self.bind(self.docs)
@@ -655,6 +943,8 @@ class Attribution(unittest.TestCase):
             id="build:perllsp",
             kind="product",
             package="perllsp",
+            target="perllsp",
+            executable="products/perllsp",
             profile="dev",
             features=["default", "full", "product-extras"],
         )
@@ -663,6 +953,8 @@ class Attribution(unittest.TestCase):
         )
         actual = dict(
             id=server["id"],
+            target=server["target"],
+            executable=server["executable"],
             profile=server["profile"],
             features=list(server["features"]),
             status="passed",
@@ -722,7 +1014,9 @@ class Attribution(unittest.TestCase):
         product.update(status="not_applicable", expected_cases=0, passed_cases=0, results=[])
         self.assertEqual(self.measure()["qualification_attempts_with_receipts"], 0)
         product["plan"]["runtime_packages"].clear()
+        self.assertEqual(self.measure()["qualification_attempts_with_receipts"], 0)
         self.docs["plan"]["paths"] = product["plan"]["changed_paths"] = ["docs/notes.md"]
+        self.changed_paths(G, ["docs/notes.md"])
         self.bind(self.docs)
         self.assertEqual(self.measure()["qualification_attempts_with_receipts"], 1)
 

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 import json
+from pathlib import Path
 import re
+import sys
 
 if __package__:
     from .aggregate_lane_history import percentile
@@ -41,13 +44,94 @@ def unique(pairs):
     return dict(pairs)
 
 
-def receipt(directory, name):
-    path = directory / f"{name}.json"
+def receipt(directory, filename, expected=None):
+    require(re.fullmatch(r"[a-zA-Z0-9_-]+[.]json", filename), "invalid receipt filename")
+    path = directory / filename
     require(
-        not directory.is_symlink() and not path.is_symlink() and path.stat().st_size <= 16 << 20,
+        not directory.is_symlink() and not path.is_symlink() and path.is_file()
+        and path.stat().st_size <= 16 << 20,
         "invalid receipt path",
     )
-    return json.loads(path.read_bytes(), object_pairs_hook=unique)
+    data = path.read_bytes()
+    if expected is not None:
+        require(hashlib.sha256(data).hexdigest() == expected, "receipt digest mismatch")
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def checked_steps(directory, result):
+    anchors = result["step_sha256"]
+    require(
+        isinstance(anchors, dict)
+        and set(anchors) == {"subject.json", "plan.json", "admission.json", "qualification.json"}
+        and all(digest256(value) for value in anchors.values()),
+        "missing native step evidence",
+    )
+    return {key[:-5]: receipt(directory, key, digest) for key, digest in anchors.items()}
+
+
+def retain_reports(directory, step, reports):
+    observed = step["reports"]
+    require(isinstance(observed, dict), "missing selected reports")
+    for filename, digest in observed.items():
+        require(digest256(digest) and filename not in reports, "invalid or repeated report binding")
+        reports[filename] = receipt(directory, filename, digest)
+
+
+@contextmanager
+def native_readers():
+    # The queue executables use sibling imports. Also support package callers
+    # without permanently changing their search path or importing from G.
+    local = str(Path(__file__).resolve().parent)
+    if __package__:
+        sys.path.insert(0, local)
+    try:
+        import native_queue
+        import native_receipts
+        import native_surface
+
+        yield native_queue, native_receipts, native_surface
+    finally:
+        if __package__:
+            sys.path.remove(local)
+
+
+def verify_reports(directory, plan, steps, reports):
+    """Use the same trusted readers as the producer, including conditional evidence."""
+    with native_readers() as (queue, retained, surface):
+        for phase in ("admission", "qualification"):
+            for step in steps[phase]["results"]:
+                require(
+                    step["reports"] == retained.reports(step["id"], plan, directory),
+                    "wrong selected reports",
+                )
+        if "merge-surface" in plan["obligations"]:
+            source = Path(__file__).with_name(surface.SCRIPT.name).read_text(encoding="utf-8")
+            surface.validate(source, reports["merge-suites.json"])
+        queue.validate_editors(plan, reports["product-run.json"], directory)
+
+
+def verify_paths(subject, paths, read):
+    """Compare the complete B..G path set. Refuse a saturated GitHub file list."""
+    base, head = sha(subject["base"]), sha(subject["head"])
+    diff = read(f"compare/{base}...{head}?per_page=1")
+    files = diff["files"]
+    require(
+        diff["status"] == "ahead" and diff["merge_base_commit"]["sha"] == base
+        and isinstance(files, list) and 0 < len(files) < 300,
+        "unverified group diff",
+    )
+    actual = set()
+    for item in files:
+        require(item["status"] in {"added", "modified", "removed", "renamed", "copied", "changed"},
+                "unknown file change")
+        actual.add(item["filename"])
+        if item["status"] == "renamed":
+            actual.add(item["previous_filename"])
+    require(
+        names(paths) and set(paths) == actual
+        and all(not set(p.split("/")) & {"", ".", ".."} and "\0" not in p for p in paths),
+        "wrong candidate paths",
+    )
 
 
 def names(values):
@@ -62,10 +146,10 @@ def digest256(value):
     return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value) and value != "0" * 64
 
 
-def extension(directory, identity, results):
+def extension(reports, identity, results):
     """The extension runs its real tests on the selected server without a Cargo test suite."""
     (server,) = [r for r in results if r["id"] == "build:perllsp"]
-    record = receipt(directory, "extension-tests")
+    record = reports["extension-tests.json"]
     node = record["node_helpers"]
     require(
         record["subject"] == identity
@@ -89,25 +173,25 @@ def extension(directory, identity, results):
     }
 
 
-def product(directory, plan, row):
-    """Validate the observed v1 proof independently of the installed checkout."""
+def product(reports, plan, row):
+    """Use trusted local verification code. Never import code from a downloaded run."""
+    if __package__:
+        from . import queue_product
+    else:
+        import queue_product
+
     subject = plan["subject"]
-    record = receipt(directory, "product-run")
-    expected = receipt(directory, "product-plan")
+    record = reports["product-run.json"]
+    expected = reports["product-plan.json"]
     identity = {key: subject[key] for key in ("base", "head", "tree")}
     identity.update(run_id=str(row["run_id"]), run_attempt=str(row["attempt"]))
+    queue_product.validate_selection(expected, identity, record["plan"])
+    queue_product.validate(record, identity, expected["plan"])
     require(
-        expected["schema"] == record["schema"] == "queue-product.v1"
-        and expected["subject"] == record["subject"] == identity
-        and expected["status"] == "planned"
-        and expected["plan"] == record["plan"]
-        and plan["paths"]
-        and names(plan["paths"])
-        and record["plan"]["changed_paths"] == sorted(plan["paths"]),
+        plan["paths"] and names(plan["paths"]) and record["plan"]["changed_paths"] == sorted(plan["paths"]),
         "stale product plan",
     )
     selected = record["plan"]["obligations"]
-    require(record["status"] == ("passed" if selected else "not_applicable"), "wrong product status")
     require(
         isinstance(selected, list)
         and all(isinstance(t["id"], str) and t["id"] for t in selected)
@@ -115,90 +199,66 @@ def product(directory, plan, row):
         "invalid or duplicate product obligation",
     )
     results = []
-    total = 0
     for target, actual in zip(selected, record["results"], strict=True):
-        require(target["id"] == actual["id"] and actual["status"] == "passed", "unexecuted product")
         result = {"id": target["id"], "rebuilt": actual.get("rebuilt"), "fresh": actual.get("fresh")}
         kind = target["kind"]
         require(kind in ("product", "test", "doc", "check", "lint", "examples"), "unknown product type")
         require((kind == "product") == target["id"].startswith("build:"), "wrong build obligation")
-        if kind != "doc":
-            require(
-                all(type(actual[k]) is int and actual[k] >= 0 for k in ("fresh", "rebuilt"))
-                and actual["fresh"] + actual["rebuilt"] > 0,
-                "invalid Cargo unit counts",
-            )
         if kind == "product":
             require(
                 target["package"]
                 and target["id"] == "build:" + target["package"]
                 and digest256(actual["sha256"])
-                and actual["profile"] == target["profile"] == "dev"
-                and names(actual["features"])
-                and actual["features"] == target["features"],
+                and actual["profile"] == "dev"
+                and names(actual["features"]),
                 "unverified product identity",
             )
-            result.update({k: actual[k] for k in ("sha256", "profile", "features")})
+            result.update({k: actual[k] for k in ("target", "executable", "sha256", "profile", "features")})
         if kind in ("test", "doc"):
-            count = actual["expected_cases"]
+            require(digest256(actual["case_sha256"]), "missing runtime digest")
+            result.update(cases=actual["passed_cases"], case_sha256=actual["case_sha256"])
+        if kind == "test":
             require(
-                type(count) is int
-                and type(actual["passed_cases"]) is int
-                and count > 0
-                and count == actual["passed_cases"]
-                and digest256(actual["case_sha256"]),
-                "empty product runtime",
+                target["profile"] == "test" and names(target["features"])
+                and all(digest256(v) for v in actual["companion_sha256"].values()),
+                "invalid test profile or companion",
             )
-            total += count
-            result.update(cases=count, case_sha256=actual["case_sha256"])
-            if kind == "test":
+            result["companion_sha256"] = actual["companion_sha256"]
+            result["suites"] = []
+            for suite, proof in zip(target["suites"], actual["suites"], strict=True):
                 require(
-                    target["profile"] == "test" and names(target["features"]), "invalid test profile"
+                    names(proof["features"]) and digest256(proof["sha256"]) and digest256(proof["case_sha256"]),
+                    "missing suite evidence",
                 )
-                suites = []
-                for suite, proof in zip(target["suites"], actual["suites"], strict=True):
-                    require(
-                        all(proof[k] == v for k, v in suite.items())
-                        and type(proof["passed_cases"]) is int
-                        and type(proof["expected_cases"]) is int
-                        and 0 < proof["passed_cases"] == proof["expected_cases"]
-                        and proof["passed_cases"] >= len(suite.get("required_cases", ()))
-                        and (not suite.get("include_ignored") or proof["ignored_cases"] == 0)
-                        and names(proof["features"])
-                        and set(target["features"]) <= set(proof["features"])
-                        and digest256(proof["sha256"])
-                        and digest256(proof["case_sha256"]),
-                        "missing test suite",
-                    )
-                    suites.append(
-                        dict(
-                            suite,
-                            cases=proof["passed_cases"],
-                            case_sha256=proof["case_sha256"],
-                            sha256=proof["sha256"],
-                            features=proof["features"],
-                        )
-                    )
-                require(sum(s["cases"] for s in suites) == count, "wrong suite total")
-                case_ids = sorted(s["case_sha256"] for s in suites)
-                require(
-                    hashlib.sha256(json.dumps(case_ids).encode()).hexdigest() == actual["case_sha256"],
-                    "wrong case digest",
-                )
-                result["suites"] = suites
+                result["suites"].append(dict(
+                    suite,
+                    cases=proof["passed_cases"],
+                    case_sha256=proof["case_sha256"],
+                    sha256=proof["sha256"],
+                    executable=proof["executable"],
+                    features=proof["features"],
+                ))
         results.append(result)
     obligations = plan["obligations"]
     if "extension-tests" in obligations:
         require(
             obligations.index("product") < obligations.index("extension-tests"), "premature extension"
         )
-        extension(directory, identity, results)
-    require(
-        all(type(record[k]) is int and record[k] == total for k in ("expected_cases", "passed_cases")),
-        "wrong product case count",
-    )
-    if not total:
+        extension(reports, identity, results)
+    if not record["passed_cases"]:
         require(record["plan"]["runtime_packages"] == [], "missing selected runtime")
+        # An empty Cargo receipt can be legitimate for documentation. It
+        # cannot establish proof of a changed Rust source or build context.
+        if __package__:
+            from .queue_product_inputs import BUILD, CONTROL
+        else:
+            from queue_product_inputs import BUILD, CONTROL
+
+        require(
+            not any(p.endswith((".rs", "/Cargo.toml", "/Cargo.lock")) or p.startswith(BUILD + CONTROL)
+                    for p in plan["paths"]),
+            "missing runtime for changed Rust or CI inputs",
+        )
         require(
             not selected or (len(results) == 1 and "extension" in results[0]),
             "zero-case or compile-only result",
@@ -210,9 +270,10 @@ def native(report, row, evidence, read):
     require(evidence is not None, "missing native evidence")
     rid, index, head = row["run_id"], row["attempt"], row["head"]
     directory = evidence / f"native-{rid}-{index}-{head}"
-    plan = receipt(directory, "plan")
-    subject = receipt(directory, "subject")
-    result = receipt(directory, "result")
+    result = receipt(directory, "result.json")
+    steps = checked_steps(directory, result)
+    plan, subject = steps["plan"], steps["subject"]
+    reports = {}
     digest = hashlib.sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest()
     require(
         plan["schema"] == "native-queue.v1"
@@ -223,17 +284,27 @@ def native(report, row, evidence, read):
         and subject["phase"] == "qualification"
         and subject["queue_eligible"] is True
         and subject["head"] == head
-        and plan["subject"] == subject == result["subject"] == receipt(directory, "current")
+        and plan["subject"] == subject == result["subject"] == receipt(directory, "current.json")
         and result["plan_sha256"] == digest
         and result["status"] == "passed"
         and result["phase"] == "qualification",
         "missing or stale attempt proof",
     )
+    members = subject["members"]
+    require(
+        isinstance(members, list) and members and all(
+            m["draft"] is False and m["title_kind"] in {"issue", "exempt"}
+            and digest256(m["title_body_sha256"]) and type(m["number"]) is int and m["number"] > 0
+            for m in members
+        ),
+        "ineligible member",
+    )
+    verify_paths(subject, plan["paths"], read)
     policy = sha(plan["policy"])
     require(read(f"contents/{WORKFLOW}?ref={head}")["sha"] == policy, "wrong policy generation")
     executed = []
     for phase in ("admission", "qualification"):
-        items = receipt(directory, phase)
+        items = steps[phase]
         require(
             items["phase"] == phase and items["plan_sha256"] == digest and items["results"],
             "missing phase",
@@ -248,6 +319,7 @@ def native(report, row, evidence, read):
                 isinstance(step["id"], str) and step["id"] and step["status"] == "passed",
                 "unexecuted obligation",
             )
+            retain_reports(directory, step, reports)
             executed.append(step["id"])
     require(
         plan["obligations"] == executed
@@ -258,13 +330,15 @@ def native(report, row, evidence, read):
         and len(set(executed)) == len(executed),
         "wrong obligation sequence",
     )
+    verify_reports(directory, plan, steps, reports)
     row.update(
         base=sha(subject["base"]),
         tree=sha(subject["tree"]),
         policy=policy,
         paths=plan["paths"],
         selected_and_executed=executed,
-        product=product(directory, plan, row),
+        step_sha256=result["step_sha256"],
+        product=product(reports, plan, row),
     )
     return subject["members"]
 
@@ -363,6 +437,7 @@ def landing(report, row, edges, read):
         )
         landed = m
         commits.append(m)
+        require(not merged_times or merged >= merged_times[-1], "inverted landing order")
         merged_times.append(merged)
         # A prefix can land while the larger group is still running. Its
         # own consistent completed qualification must then be in this sample.
@@ -409,6 +484,39 @@ def conflicting_landings(histories):
     return {key for key, (base, _) in histories.items() if base in conflicts}
 
 
+def group_costs(report):
+    """All observed work on one merge-group SHA, including companion jobs and failures."""
+    groups = defaultdict(list)
+    for row in report["attempts"]:
+        if row["bucket"] == "merge_group":
+            groups[row["head"]].append(row)
+    for head, rows in sorted(groups.items()):
+        observed = sum(r["observed_runner_seconds"] for r in rows)
+        complete = report["sample_completeness"] == "complete"
+        last = max(
+            (datetime.fromisoformat(j["completed_at"]) for r in rows for j in r["jobs"] if j["runner_id"]),
+            default=None,
+        )
+        elapsed, requested = None, None
+        if complete and last:
+            first = min(datetime.fromisoformat(r["created_at"]) for r in rows)
+            elapsed = int((last - first).total_seconds())
+            verified = [r["members"] for r in rows if r.get("qualification") == "verified_receipts"]
+            if len(verified) == 1:
+                queued = max(datetime.fromisoformat(m["enqueued_at"]) for m in verified[0])
+                requested = int((last - queued).total_seconds())
+        yield {
+            "head": head,
+            "attempts": [[r["run_id"], r["attempt"]] for r in rows],
+            "observed_runner_seconds": observed,
+            "runner_seconds": observed if complete else None,
+            "dispatch_to_last_job_seconds": elapsed,
+            "last_enqueue_to_last_job_seconds": requested,
+            "occupied_within_20m": observed <= BUDGET if complete else None,
+            "elapsed_within_20m": elapsed <= BUDGET if elapsed is not None else None,
+        }
+
+
 def attribute(report, read, evidence):
     rows = {(r["run_id"], r["attempt"]): r for r in report["attempts"]}
     unmatched, candidates, histories = {}, [], {}
@@ -450,6 +558,7 @@ def attribute(report, read, evidence):
             ValueError,
             OSError,
             AttributeError,
+            ImportError,
             TypeError,
             OverflowError,
         ) as error:
@@ -508,6 +617,7 @@ def attribute(report, read, evidence):
         strata[item["policy"], runner, workload].append(item)
     return {
         "verified_change_numbers": sorted(accepted),
+        "merge_group_costs": list(group_costs(report)),
         "unmatched": [
             dict(run_id=rid, attempt=attempt, reason=reason)
             for (rid, attempt), reason in sorted(unmatched.items())

@@ -192,7 +192,16 @@ python3 scripts/ci/queue_actuals.py \
 ### Interpreting the evidence
 
 A job contributes the interval from assignment start through completion
-once. A skipped job without a runner contributes zero. Concurrent jobs
+once. A skipped job without a runner contributes zero. A settled skipped,
+startup-failed or approval-blocked attempt with a complete zero-count jobs
+response has zero assigned seconds. A cancelled job counts its full assigned
+interval unless both runner identifiers are explicitly zero, both names are
+empty and the step list is empty. In this case retain the cancellation with
+zero occupied seconds and exclude it from the active span. A cancelled run
+with no jobs also needs a single attempt and an independently empty, cancelled
+Actions check suite on the same repository and head, including all check
+runs. Keep its original conclusion and suite ID. Missing pages or unexplained
+empty job sets leave the sample incomplete. Concurrent jobs
 add independently. `active_span_seconds` measures first start to last end.
 `elapsed_seconds` uses the workflow attempt's start through its recorded
 update, which can include waiting. `first_failed_step_seconds` is the
@@ -200,6 +209,15 @@ first observed failing step completion relative to that start, when
 available. These timestamps have second precision. The reader preserves
 runner group and labels. Core count, memory, cache state, CPU time, billing,
 currency, transfer volume and campaign allocation need independent evidence.
+
+`merge_group_costs` totals every observed merge-group attempt on a SHA,
+including independent guards and failures. It sums assigned seconds and
+separately measures earliest dispatch to last job completion, plus wait from
+the latest member enqueue when a unique receipt supplies that evidence.
+The inclusive 1,200-second comparisons describe the observed window.
+A partial sample withholds both comparisons. A quick failure earns no
+landing credit. Keep these measurements separate from per-workflow times
+and the stricter under-20 policy below.
 
 For native groups, optionally supply `--evidence DIR` containing trusted
 extractions of the actual `native-<run>-<attempt>-<group-sha>` artifacts,
@@ -209,9 +227,18 @@ Keep the originals. The reader expects the native queue v1 plan, subject,
 current observation, phases, result and product receipts. It cross-checks
 the policy blob, receipt digests, sorted change paths, selected checks,
 compiler counts, product digests and feature identities, runtime cases,
-member admissions and candidate chain. The reader checks identities in
-the receipts. It cannot authenticate arbitrary files, inspect binaries
-from an expired runner or establish historical ruleset enforcement.
+member admissions and candidate chain. For #19776 and later receipts, bind
+the raw subject, plan and both phase files to the step hashes in the Result.
+The reader compares the recorded paths to GitHub's base-to-group diff,
+including both sides of renames. A saturated 300-file response leaves the
+set unverified. The same local validators that govern the queue check
+conditional reports, member eligibility, title and body bindings, editor
+results, merge-surface execution, product paths, companion identities,
+resolved features and the exact roster. A Rust change cannot claim an
+empty runtime plan. Missing reports, obsolete shapes or changed bytes
+preserve cost and withhold credit. The reader cannot authenticate arbitrary
+files, inspect binaries from an expired runner, reproduce the full historical
+selector or establish historical ruleset enforcement.
 
 A selected Rust runtime needs nonzero cases. An extension-only selection
 may prepare just `build:perllsp` with no Cargo cases when the plan has no
@@ -220,7 +247,8 @@ attempt, tree and server digest, with positive Node, Jest and grammar
 evidence. Those results stay separate from Cargo case counts.
 
 A retry cannot replace the first verdict. A landing additionally requires
-PR head, order, base, every squash tree and main ancestry to agree. If
+PR head, order, base, every squash tree and main ancestry to agree. Merge
+times must follow the chain, with equal timestamps allowed. If
 groups `[8]` and `[8, 9]` qualify on the same base, both runs contribute
 their full duration. Shared members count once if the smaller group is an
 exact prefix, including the same admission, queue entry and landed commits.
