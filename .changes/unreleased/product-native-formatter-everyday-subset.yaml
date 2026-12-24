@@ -8,6 +8,6 @@ body: >-
   semicolon, and the spacing of multi-line block headers such as `if($x){`.
 time: 2026-12-24T23:40:00Z
 custom:
-  PR: "16649"
+  PR: "19815"
   Slug: native-formatter-everyday-subset
   Breaking: "no"
