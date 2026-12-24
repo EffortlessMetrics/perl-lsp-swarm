@@ -1,10 +1,15 @@
 name: VS Code Installed First-Hour Windows
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      accepted_base_sha:
+        description: Exact accepted base commit to compare with the dispatched candidate
+        required: true
+        type: string
 
 concurrency:
-  group: vscode-installed-first-hour-windows-${{ github.event.pull_request.number }}
+  group: vscode-installed-first-hour-windows-${{ github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -22,12 +27,12 @@ jobs:
         working-directory: vscode-extension
 
     steps:
-      - name: Checkout exact pull-request head
+      - name: Checkout exact dispatch commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
 
       - name: Install Perl
         uses: shogo82148/actions-setup-perl@8b574cdc2dffdae49f803204a4f2b716a2fa1db7  # v1.44.2
@@ -53,7 +58,7 @@ jobs:
         shell: pwsh
         env:
           QUALIFIED_DEFINITION_BINARY: ${{ runner.temp }}/perl-lsp-first-hour-target/release/perllsp.exe
-          QUALIFIED_DEFINITION_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          QUALIFIED_DEFINITION_SOURCE_SHA: ${{ github.sha }}
         run: |
           python scripts/ci/test_qualified_definition_protocol_probe.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -67,9 +72,9 @@ jobs:
           PERL_LSP_VSCODE_VERSION: stable
           PERL_LSP_FIRST_HOUR_SERVER_PATH: ${{ runner.temp }}/perl-lsp-first-hour-target/release/perllsp.exe
           PERL_LSP_DAP_PATH: ${{ runner.temp }}/perl-lsp-first-hour-target/release/perl-dap.exe
-          PERL_LSP_PACKAGE_BASE_MODE: pull_request
-          PERL_LSP_PACKAGE_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PERL_LSP_SERVER_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          PERL_LSP_PACKAGE_BASE_MODE: accepted
+          PERL_LSP_PACKAGE_BASE_SHA: ${{ inputs.accepted_base_sha }}
+          PERL_LSP_SERVER_SOURCE_SHA: ${{ github.sha }}
           PERL_LSP_SMOKE_SOURCE_LABEL: hosted-windows-installed-first-hour
           PERL_LSP_SMOKE_RECEIPTS_DIR: ${{ github.workspace }}/target/receipts/vscode-smoke/installed-first-hour-windows
         run: npm run test:published:local
@@ -78,7 +83,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: vscode-installed-first-hour-windows-${{ github.event.pull_request.head.sha }}
+          name: vscode-installed-first-hour-windows-${{ github.sha }}
           path: target/receipts/vscode-smoke/installed-first-hour-windows/**
           if-no-files-found: warn
           retention-days: 14
