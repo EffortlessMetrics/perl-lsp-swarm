@@ -1,0 +1,224 @@
+//! Strict diagnostics on Perl that `perl -c` accepts, and the invalid
+//! neighbours that must keep failing. Every snippet was checked against
+//! perl 5.38: `accepts` snippets compile, `rejects` snippets do not.
+
+use perl_semantic_analyzer::Parser;
+use perl_semantic_analyzer::analysis::scope_analyzer::{IssueKind, ScopeAnalyzer, ScopeIssue};
+use perl_semantic_analyzer::pragma_tracker::PragmaTracker;
+use perl_tdd_support::must;
+
+fn analyze(code: &str) -> Vec<ScopeIssue> {
+    let code = format!("use strict; use warnings;\n{code}");
+    let ast = must(Parser::new(&code).parse());
+    let pragmas = PragmaTracker::build(&ast);
+    ScopeAnalyzer::new().analyze(&ast, &code, &pragmas)
+}
+
+/// Names reported at Error severity by the strict checks.
+fn strict_errors(code: &str) -> Vec<String> {
+    analyze(code)
+        .into_iter()
+        .filter(|issue| {
+            matches!(issue.kind, IssueKind::UndeclaredVariable | IssueKind::UnquotedBareword)
+        })
+        .map(|issue| issue.variable_name)
+        .collect()
+}
+
+#[track_caller]
+fn accepts(snippets: &[&str]) {
+    for code in snippets {
+        assert_eq!(strict_errors(code), Vec::<String>::new(), "valid Perl: {code}");
+    }
+}
+
+#[track_caller]
+fn rejects(snippets: &[(&str, &str)]) {
+    for (code, name) in snippets {
+        assert_eq!(strict_errors(code), [*name], "invalid Perl: {code}");
+    }
+}
+
+#[test]
+fn element_access_reads_the_builtin_container() {
+    accepts(&[
+        "my $x = $ENV{HOME};",
+        "$SIG{INT} = 'IGNORE';",
+        "local $SIG{ALRM} = sub { die };",
+        "print $INC{'strict.pm'}, $INC[0];",
+        "print join ',', @ENV{qw(HOME PATH)};",
+    ]);
+    rejects(&[("my $x = $ENVX{HOME};", "$ENVX")]);
+}
+
+#[test]
+fn last_index_reads_the_array() {
+    accepts(&["my @l = (1); print $#l;", "sub f { return $#_ }", "print $#INC;"]);
+    rejects(&[("print $#missing;", "$#missing")]);
+
+    let issues = analyze("my @l; print $#l;");
+    assert!(issues.is_empty(), "$#l uses @l, and is -1 when empty: {issues:?}");
+}
+
+#[test]
+fn elements_of_arrays_named_like_sort_variables_count_as_uses() {
+    let issues = analyze("my @a = (1); my %b = (k => 1); print $a[0], $b{k};");
+    assert!(issues.is_empty(), "@a and %b are used: {issues:?}");
+
+    let issues = analyze("my @a = (1); print $b[0];");
+    assert!(issues.iter().any(|i| i.kind == IssueKind::UnusedVariable && i.variable_name == "@a"));
+}
+
+#[test]
+fn glob_slots_and_topic_method_names_resolve() {
+    accepts(&[
+        "my $g = \\*STDOUT; print *$g{PACKAGE};",
+        "my $o = shift; my @v = map { $o->$_() } qw(a b);",
+        "print $<, $>, $(, $);",
+    ]);
+}
+
+#[test]
+fn bareword_filehandles_are_legal_in_handle_positions() {
+    accepts(&[
+        "print STDERR 'hi';",
+        "printf STDERR '%s', 1;",
+        "print(STDERR 'hi');",
+        "open(FH, '<', 'x') or die; print FH 'x'; close(FH);",
+        "open(FH, '<', 'x') || die; close(FH) || die;",
+        "open FH, '<x' or die; close FH;",
+        "open(my $copy, '>&', STDERR) or die; close $copy;",
+        "opendir(DIR, '.') or die; closedir DIR;",
+        "flock(FH, 2); seek(FH, 0, 0); binmode(STDOUT, ':utf8'); eof(FH);",
+        "pipe(R, W) or die;",
+        "open(OUT, '>x') or die; while (<STDIN>) { print OUT; }",
+        "open(OUT, '>x') || die; while (<STDIN>) { print OUT; }",
+        "print STDOUT;",
+        "print 1 if -t STDIN;",
+        "print 1 if -e 'x' && -f _;",
+    ]);
+    rejects(&[
+        ("my $x = STDERR;", "STDERR"),
+        // Only `print {*STDERR}` and `print {$fh}` are blocks Perl accepts.
+        ("print {STDERR} 'hi';", "STDERR"),
+        ("seek(1, 0, FOO);", "FOO"),
+        ("my $x = ref(FOO);", "FOO"),
+    ]);
+}
+
+#[test]
+fn quoted_and_label_words_are_not_barewords() {
+    accepts(&[
+        "my %o = (-verbose => 1); print $o{-verbose};",
+        "my $x = -verbose; print $x;",
+        "sub f { goto done; done: return 1 }",
+        "my $class = Foo::Bar::; print $class;",
+    ]);
+}
+
+#[test]
+fn implicit_topic_is_not_a_bareword() {
+    accepts(&["for (1 .. 2) { s/a/b/; }", "for (1 .. 2) { tr/a/b/; y/a/b/; }"]);
+}
+
+#[test]
+fn imported_constants_and_functions_resolve() {
+    accepts(&[
+        "use Fcntl qw(:flock); my $l = LOCK_EX; print $l;",
+        "use Fcntl qw(:mode); my $l = S_IRUSR; print $l;",
+        "use Fcntl; my $f = O_RDONLY; print $f;",
+        "use POSIX qw(:sys_wait_h); my $f = WNOHANG; print $f;",
+        "use POSIX; my $e = EINTR; print $e;",
+        "use POSIX (); my $e = POSIX::EINTR; print $e;",
+        "use Cwd; my $d = cwd; print $d;",
+    ]);
+    rejects(&[
+        ("use Fcntl (); my $f = O_RDONLY; print $f;", "O_RDONLY"),
+        ("use Fcntl qw(:flock); my $f = LOCK_EXX; print $f;", "LOCK_EXX"),
+        ("use Cwd; my $d = cdw; print $d;", "cdw"),
+        ("use Scalar::Util; my $f = blessed; print $f;", "blessed"),
+        ("my $c = Foo::Bar; print $c;", "Foo::Bar"),
+        ("package A; use POSIX; package B; my $e = EINTR; print $e;", "EINTR"),
+    ]);
+}
+
+#[test]
+fn imported_variables_are_declared() {
+    accepts(&[
+        "use Config; my $c = $Config{osname}; print $c, @Config{qw(a b)};",
+        "use Config qw(%Config); print $Config{osname};",
+        "use English qw(-no_match_vars); print $OS_ERROR, $PID, @ARG;",
+        "use vars qw[$A1 @A2]; print $A1, @A2;",
+        "use vars qw/\n  $A1\n/; print $A1;",
+        "use vars '$A1', \"%A3\"; print $A1, %A3;",
+        "BEGIN { use vars qw($A1); } print $A1;",
+        "sub f { use Config; return 1 } print $Config{osname};",
+    ]);
+    rejects(&[
+        ("print $Config{osname};", "$Config"),
+        ("use Config (); print $Conf{osname};", "$Conf"),
+        ("use vars qw($A1); print $A2;", "$A2"),
+    ]);
+}
+
+#[test]
+fn compound_assignment_declares_its_target() {
+    accepts(&["our $V ||= 0; print $V;", "my $x .= 'a'; print $x;"]);
+    rejects(&[("my $x .= $y; print $x;", "$y")]);
+}
+
+#[test]
+fn package_statement_ends_with_its_block() {
+    accepts(&[
+        "our $V = 1; sub f { package DB; return 1 } print $V;",
+        "our $V = 1; { package Q; print 1; } print $V;",
+        "our $V = 1; BEGIN { package Q; } print $V;",
+    ]);
+}
+
+#[test]
+fn localizing_an_element_declares_nothing() {
+    let issues = analyze("local $ENV{A} = 1; local $ENV{B}; local $SIG{ALRM} = sub { 1 };");
+    assert!(issues.is_empty(), "elements of builtin hashes: {issues:?}");
+    let issues =
+        analyze("our %h; local $h{a} = 1; local $h{b} = 2; my $r = {}; local $r->{c} = 1;");
+    assert!(issues.is_empty(), "elements of declared hashes: {issues:?}");
+    rejects(&[("local $h{a} = 1;", "$h")]);
+}
+
+#[test]
+fn undef_placeholders_declare_nothing() {
+    let issues = analyze("sub f { my (undef, undef, $x) = @_; return $x }");
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+/// #19641: a bareword call to a sub that is already declared.
+#[test]
+fn declared_subs_can_be_called_as_barewords() {
+    accepts(&[
+        "sub myConst () {0.1234}\nmy $value = myConst; print $value;",
+        "sub later; my $x = later; print $x;",
+        "{ sub inner { 1 } } my $x = inner; print $x;",
+        "BEGIN { *DEBUG = sub () { 0 }; } print 1 if DEBUG;",
+        "sub A::K () { 1 } my $x = A::K; print $x;",
+        "use feature 'state'; my sub foo { 1 } my $x = foo; print $x;",
+        "use feature 'state'; state sub foo { 1 } my $x = foo; print $x;",
+        "my sub foo { 1 } sub user { return foo }",
+        "package A; our sub foo { 1 } package B; my $x = foo; print $x;",
+        "{ our sub foo { 1 } } my $x = foo; print $x;",
+    ]);
+}
+
+#[test]
+fn undeclared_and_out_of_scope_subs_are_still_barewords() {
+    rejects(&[
+        ("my $x = nowhere; print $x;", "nowhere"),
+        ("my $x = late; print $x; sub late { 1 }", "late"),
+        ("sub rec { my $x = rec; return $x }", "rec"),
+        ("package Other; sub k { 1 } package main; my $x = k; print $x;", "k"),
+        ("{ my sub foo { 1 } } my $x = foo; print $x;", "foo"),
+        ("use feature 'state'; { state sub foo { 1 } } my $x = foo; print $x;", "foo"),
+        ("sub f { my sub foo { 1 } return 1 } my $x = foo; print $x;", "foo"),
+        ("*DEBUG = sub () { 0 }; print 1 if DEBUG;", "DEBUG"),
+    ]);
+}

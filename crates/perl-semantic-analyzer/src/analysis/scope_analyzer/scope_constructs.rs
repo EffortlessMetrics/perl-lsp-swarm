@@ -20,9 +20,11 @@ pub(super) fn handle_block<'a>(
 ) {
     let block_scope = Rc::new(Scope::with_parent(scope.clone()));
     ancestors.push(node);
-    for stmt in statements {
-        analyzer.analyze_node(stmt, &block_scope, ancestors, issues, context);
-    }
+    context.with_block_package(statements, || {
+        for stmt in statements {
+            analyzer.analyze_node(stmt, &block_scope, ancestors, issues, context);
+        }
+    });
     ancestors.pop();
     analyzer.collect_unused_variables(&block_scope, issues, context);
 }

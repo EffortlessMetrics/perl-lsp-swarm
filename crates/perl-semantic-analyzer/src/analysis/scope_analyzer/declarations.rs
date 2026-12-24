@@ -1,9 +1,7 @@
 //! Handlers for declaration node kinds in scope analysis.
 
-use super::{
-    AnalysisContext, IssueKind, Scope, ScopeAnalyzer, ScopeIssue, is_builtin_global,
-    split_variable_name,
-};
+use super::imports::imported_variables;
+use super::{AnalysisContext, IssueKind, Scope, ScopeAnalyzer, ScopeIssue, is_builtin_global};
 use crate::ast::{Node, NodeKind};
 use std::rc::Rc;
 
@@ -33,6 +31,33 @@ pub(super) fn handle_variable_declaration<'a>(
         analyzer.analyze_node(rhs, scope, ancestors, issues, context);
         return false;
     }
+
+    // `local $ENV{PATH} = ...` localizes one element; it declares no variable.
+    let localized = match &variable.kind {
+        NodeKind::Assignment { lhs, .. } => lhs.as_ref(),
+        _ => variable,
+    };
+    if declarator == "local"
+        && matches!(&localized.kind, NodeKind::Binary { op, .. } if op.ends_with(['}', ']']))
+    {
+        if let Some(init) = initializer {
+            analyzer.analyze_node(init, scope, ancestors, issues, context);
+        }
+        analyzer.mark_initialized(localized, scope, context);
+        analyzer.analyze_node(variable, scope, ancestors, issues, context);
+        return false;
+    }
+
+    // `my $x .= expr` carries its target twice: as the declared variable and as
+    // the left side of the compound assignment. Only `expr` is a use.
+    let initializer = match initializer.map(|init| &init.kind) {
+        Some(NodeKind::Assignment { lhs, rhs, .. })
+            if lhs.location.start == variable.location.start =>
+        {
+            Some(rhs.as_ref())
+        }
+        _ => initializer,
+    };
 
     let extracted = analyzer.extract_variable_name(variable);
     let (sigil, var_name_part) = extracted.parts();
@@ -204,6 +229,10 @@ pub(super) fn handle_variable_list_declaration<'a>(
     for variable in variables {
         let extracted = analyzer.extract_variable_name(variable);
         let (sigil, var_name_part) = extracted.parts();
+        // `my (undef, $x) = @_;` skips a value without declaring a variable.
+        if extracted.is_empty() {
+            continue;
+        }
 
         // For `our` list elements, compute the qualified name for package-aware checking.
         let our_qualified =
@@ -292,7 +321,8 @@ pub(super) fn handle_variable_list_declaration<'a>(
     }
 }
 
-/// Handle `NodeKind::Use` — register `use vars` variable declarations.
+/// Handle `NodeKind::Use` — register variables declared by `use vars` and by
+/// imports such as `use Config;` or `use Foo qw($bar)`.
 pub(super) fn handle_use(
     analyzer: &ScopeAnalyzer,
     node: &Node,
@@ -301,47 +331,22 @@ pub(super) fn handle_use(
     scope: &Rc<Scope>,
     context: &AnalysisContext<'_>,
 ) {
-    // Handle 'use vars' pragma for global variable declarations
-    if module == "vars" {
-        for arg in args {
-            // Parse qw() style arguments to extract individual variable names
-            if arg.starts_with("qw(") && arg.ends_with(")") {
-                let content = &arg[3..arg.len() - 1]; // Remove qw( and )
-                for var_name in content.split_whitespace() {
-                    if !var_name.is_empty() {
-                        let (sigil, name) = split_variable_name(var_name);
-                        if !sigil.is_empty() {
-                            // Declare these variables as globals in the current scope
-                            analyzer.declare_variable_parts_in_context(
-                                scope,
-                                sigil,
-                                name,
-                                node.location.start,
-                                true,
-                                true,
-                                context,
-                            ); // true = is_our (global), true = initialized (assumed)
-                        }
-                    }
-                }
-            } else {
-                // Handle regular variable names (not in qw())
-                let var_name = arg.trim();
-                if !var_name.is_empty() {
-                    let (sigil, name) = split_variable_name(var_name);
-                    if !sigil.is_empty() {
-                        analyzer.declare_variable_parts_in_context(
-                            scope,
-                            sigil,
-                            name,
-                            node.location.start,
-                            true,
-                            true,
-                            context,
-                        );
-                    }
-                }
-            }
-        }
+    // `use` declares package globals, which outlive the enclosing block:
+    // `BEGIN { use vars qw($DEBUG) }` is visible in the rest of the file.
+    let mut root = scope;
+    while let Some(parent) = &root.parent {
+        root = parent;
+    }
+    for (sigil, name) in imported_variables(module, args) {
+        // Package globals that are assumed to be initialized by the exporter.
+        analyzer.declare_variable_parts_in_context(
+            root,
+            sigil,
+            name,
+            node.location.start,
+            true,
+            true,
+            context,
+        );
     }
 }

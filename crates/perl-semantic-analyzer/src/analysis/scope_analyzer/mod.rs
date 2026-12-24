@@ -51,6 +51,7 @@
 
 mod calls_and_exprs;
 mod declarations;
+mod imports;
 mod interpolation;
 mod require_operand;
 mod scope_constructs;
@@ -621,6 +622,8 @@ pub(super) struct AnalysisContext<'a> {
     /// feature-gate diagnostic when a user has shadowed a feature-gated keyword
     /// with their own `sub` (e.g. `sub say { ... } say(...)`).
     defined_subs: HashSet<String>,
+    /// Subs that barewords can call, by source position.
+    visible_subs: imports::VisibleSubs,
     /// Package names declared anywhere in this file via `package Foo;` or
     /// `package Foo { ... }` (excluding the implicit `main`).  Used by the
     /// strict-subs check for package-qualified calls (#3014): a call to
@@ -661,6 +664,7 @@ impl<'a> AnalysisContext<'a> {
             pragma_cursor: RefCell::new(PragmaQueryCursor::new()),
             imported_barewords: collect_imported_barewords(ast),
             defined_subs: collect_defined_subs(ast),
+            visible_subs: imports::VisibleSubs::collect(ast, code),
             defined_packages: collect_defined_packages(ast),
             has_declared_version: has_declared_perl_version(ast),
             line_starts: RefCell::new(None),
@@ -689,6 +693,27 @@ impl<'a> AnalysisContext<'a> {
         } else {
             let pkg = self.current_package.borrow();
             self.defined_subs.contains(&format!("{}::{}", pkg.as_str(), name))
+        }
+    }
+
+    /// Whether the bareword `name` at `offset` calls, or may call, a sub.
+    fn may_resolve_bareword(&self, name: &str, offset: usize) -> bool {
+        let package = self.current_package.borrow();
+        self.visible_subs
+            .may_resolve(name, offset, package.as_str(), |target| self.has_defined_package(target))
+    }
+
+    /// Run `body`, which analyzes the statements of one block. A `package Foo;`
+    /// statement among them ends with the block.
+    fn with_block_package(&self, statements: &[Node], body: impl FnOnce()) {
+        let switches_package = statements
+            .iter()
+            .any(|node| matches!(&node.kind, NodeKind::Package { block: None, .. }));
+        let saved = switches_package.then(|| self.current_package.borrow().clone());
+        body();
+        if let Some(package) = saved {
+            self.package_change_generation.set(self.package_change_generation.get() + 1);
+            *self.current_package.borrow_mut() = package;
         }
     }
 
@@ -1345,6 +1370,14 @@ impl ScopeAnalyzer {
             return None;
         };
 
+        // `$#array` parses as a scalar named `#array` but reads `@array`.
+        if sigil == "$"
+            && let Some(array) = name.strip_prefix('#')
+            && !array.is_empty()
+        {
+            return Some(("@", array));
+        }
+
         // Explicit scalar-reference dereference forms should count as uses of the
         // underlying scalar lexical (`$ref`) rather than a container lexical of the
         // same bare name. This covers compact and braced syntaxes such as:
@@ -1375,6 +1408,14 @@ impl ScopeAnalyzer {
                 "{}" if self.is_dynamic_method_deref_rhs(right)
                     || self.is_dynamic_method_deref_context(parent, ancestors)
                     || self.is_braced_dynamic_method_call(parent, context) =>
+                {
+                    return Some(("$", name));
+                }
+                // `*$glob{IO}` reads a slot of the glob held in `$glob`.
+                "{}" if matches!(
+                    ancestors.iter().rev().nth(1).map(|node| &node.kind),
+                    Some(NodeKind::Unary { op, .. }) if op == "*"
+                ) =>
                 {
                     return Some(("$", name));
                 }
@@ -1510,7 +1551,7 @@ impl ScopeAnalyzer {
         let (variable_used, is_initialized) =
             self.use_variable_parts_in_context(scope, sigil, name, context);
         if !variable_used {
-            if strict_vars_mode {
+            if strict_vars_mode && !is_builtin_global(sigil, name) {
                 self.push_undeclared_variable_issue(issues, context, node, sigil, name);
             }
         } else if !is_initialized {
@@ -1655,9 +1696,11 @@ impl ScopeAnalyzer {
     ) {
         if let NodeKind::Block { statements } = &node.kind {
             ancestors.push(node);
-            for stmt in statements {
-                self.analyze_node(stmt, scope, ancestors, issues, context);
-            }
+            context.with_block_package(statements, || {
+                for stmt in statements {
+                    self.analyze_node(stmt, scope, ancestors, issues, context);
+                }
+            });
             ancestors.pop();
         } else {
             self.analyze_node(node, scope, ancestors, issues, context);
@@ -2410,7 +2453,7 @@ pub(super) fn is_builtin_global(sigil: &str, name: &str) -> bool {
             // Special variables
             "_" | "!" | "@" | "?" | "^" | "$" | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8"
             | "9" | "." | "," | "/" | "\\" | "\"" | ";" | "%" | "=" | "-" | "~" | "|" | "&"
-            | "`" | "'" | "+" | "[" | "]" | ":" | "^A" | "^C" | "^D" | "^E" | "^F" | "^H" | "^I" | "^L"
+            | "`" | "'" | "+" | "[" | "]" | ":" | "<" | ">" | "(" | ")" | "^A" | "^C" | "^D" | "^E" | "^F" | "^H" | "^I" | "^L"
             | "^M" | "^N" | "^O" | "^P" | "^R" | "^S" | "^T" | "^V" | "^W" | "^X" |
             // Common globals
             "ARGV" | "VERSION" | "AUTOLOAD" |
