@@ -1,0 +1,314 @@
+"""Compiler-free selection and evidence controls for the native Rust worker."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import sys
+import time
+import unittest
+
+if __package__:
+    from . import queue_product as queue, queue_product_plan as selector, queue_product_run as runner
+else:
+    import queue_product as queue
+    import queue_product_plan as selector
+    import queue_product_run as runner
+
+
+class SelectionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.metadata = json.loads(
+            subprocess.check_output(
+                ["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1", "--locked"]
+            )
+        )
+        cls.ws = selector.Workspace(Path.cwd(), cls.metadata)
+        cls.policy = queue.portfolio(lambda path: Path(path).read_bytes())
+
+    def selected(self, *paths, installed=True):
+        return selector.plan(self.ws, selector.select(self.ws, paths, installed), self.policy)
+
+    @staticmethod
+    def cases(plan):
+        return {
+            (r["package"], s["kind"], s["name"], tuple(r["features"]))
+            for r in plan["obligations"]
+            if r["kind"] == "test"
+            for s in r["suites"]
+        }
+
+    def test_initial_addition_is_ci_only_but_cannot_exempt_later_changes(self):
+        paths = (
+            "docs/ci/queue-product.md",
+            "scripts/ci/queue_product_plan.py",
+            ".github/workflows/native-queue.yml",
+            "tests/test_docs_agents_contract_workflows.py",
+        )
+        self.assertEqual(self.selected(*paths, installed=False)["obligations"], [])
+        self.assertEqual(set(self.selected(*paths)["consumers"]), set(self.ws.packages))
+        mixed = self.selected(*paths, "crates/perl-token/tests/conformance_guards.rs", installed=False)
+        self.assertIn(("perl-token", "test", "conformance_guards", ()), self.cases(mixed))
+
+    def test_rename_delete_and_mixed_helper_widen_the_same_package(self):
+        exact = "crates/perl-dap/tests/eval_ref_cache_miss_resume_tests.rs"
+        direct = self.selected(exact)
+        self.assertEqual(
+            self.cases(direct),
+            {("perl-dap", "test", "eval_ref_cache_miss_resume_tests", ("test-helpers",))},
+        )
+        widened = self.selected(exact, "crates/perl-dap/tests/common/helpers.rs")
+        self.assertEqual(len(self.cases(widened)), len(self.ws.members("perl-dap", "test")))
+        self.assertEqual(widened, self.selected("crates/perl-dap/tests/common/helpers.rs", exact))
+        removed = self.selected("crates/perl-dap/tests/old.rs", exact)
+        self.assertEqual(self.cases(widened), self.cases(removed))
+        self.assertIn(("perl-dap", "test", "dap_exact_session_matrix", ()), self.cases(removed))
+        self.assertIn(("perl-dap", "test", "dap_lifecycle_matrix_tests", ()), self.cases(removed))
+
+    def test_behavioral_consumers_and_incremental_profiles(self):
+        cases = self.cases(self.selected("crates/perl-ast/src/lib.rs"))
+        for expected in [
+            ("perl-parser", "test", "parser_accuracy_e2e", ()),
+            ("perl-parser", "test", "incremental_parse_snapshot", ("incremental",)),
+            ("perl-parser", "test", "perl_parse_cli", ("cli",)),
+            ("perl-parser-core", "test", "postfix_hash_slice_tests", ()),
+            ("perl-lsp-rs", "test", "lsp_smoke", ()),
+            (
+                "perl-lsp-rs",
+                "test",
+                "pending_parse_provider_freshness_tests",
+                ("expose_lsp_test_api", "workspace"),
+            ),
+            ("perl-dap", "test", "dap_step_through_tests", ("test-helpers",)),
+            ("perllsp", "test", "lsp_critic_native_only_process", ()),
+        ]:
+            self.assertIn(expected, cases)
+        shared = self.selected("crates/perl-workspace/src/lib.rs")
+        self.assertTrue({"perllsp", "perl-dap"} <= set(shared["runtime_packages"]))
+        self.assertIn("xtask", self.ws.affected({"perl-parser"}))
+
+    def test_supported_portfolio_is_nonempty_without_all_features(self):
+        broad = self.selected("Cargo.lock")
+        expected = self.cases(broad)
+        self.assertEqual(set(broad["consumers"]), set(self.ws.packages))
+        for pkg, kind, name in (
+            ("xtask", "lib", "xtask"),
+            ("xtask", "bin", "xtask"),
+            ("perl-core-test-runner", "bin", "perl-core-test-runner"),
+            ("perl-core-test-runner", "test", "cli"),
+            ("perl-lsp-ux-tests", "test", "ux_process_lifecycle_e2e"),
+        ):
+            self.assertIn((pkg, kind, name, ()), expected)
+        rows = {r["id"]: r for r in broad["obligations"]}
+        self.assertTrue(
+            {
+                "build:perllsp",
+                "build:perl-dap",
+                "parser:minimal",
+                "parser:incremental",
+                "lint:kernel",
+                "lint:lib",
+                "lint:bins",
+                "doc:xtask",
+            }
+            <= rows.keys()
+        )
+        self.assertIn("--no-default-features", rows["parser:minimal"]["argv"])
+        self.assertNotIn("--features", rows["parser:minimal"]["argv"])
+        self.assertIn("incremental", rows["parser:incremental"]["argv"])
+        self.assertTrue(any(r["kind"] == "examples" for r in rows.values()))
+        self.assertTrue(
+            all("--all-features" not in r["argv"] and "--locked" in r["argv"] for r in rows.values())
+        )
+        self.assertEqual(self.selected("unknown/product")["obligations"], broad["obligations"])
+
+    def test_ux_uses_one_normal_product_and_active_default_scenarios(self):
+        for path in ("crates/perllsp/src/lib.rs", "tests/ux/input", "scripts/ux-record.py"):
+            plan = self.selected(path)
+            cases = self.cases(plan)
+            ux = {name for pkg, kind, name, _ in cases if pkg == selector.UX and kind == "test"}
+            self.assertEqual(ux, set(self.ws.members(selector.UX, "test")) - selector.UX_DEEP)
+            self.assertEqual([r["id"] for r in plan["obligations"]].count("build:perllsp"), 1)
+
+    def test_metadata_loss_and_duplicate_target_are_rejected(self):
+        data = copy.deepcopy(self.metadata)
+        data["packages"].pop()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            selector.Workspace(Path.cwd(), data)
+        data = copy.deepcopy(self.metadata)
+        targets = data["packages"][0]["targets"]
+        targets.append(targets[0])
+        with self.assertRaisesRegex(ValueError, "ambiguous target"):
+            selector.Workspace(Path.cwd(), data)
+
+    def test_removing_selected_suite_cannot_conserve_old_plan(self):
+        old = self.selected("Cargo.lock")
+        narrower = copy.deepcopy(old)
+        row = next(r for r in narrower["obligations"] if len(r.get("suites", ())) > 1)
+        row["suites"].pop()
+        with self.assertRaisesRegex(ValueError, "conserve"):
+            queue.conserve(old, narrower)
+        queue.conserve(old, old)
+
+    def test_merge_surface_deduplicates_only_bound_complete_commands(self):
+        digest = "a" * 40
+        source = Path(queue.MERGE_SURFACE).read_bytes()
+        names = [
+            s.split(": ", 1)[1]
+            for s in source.decode().splitlines()
+            if s.startswith("# required merge surface command ")
+        ]
+        receipt = dict(
+            kind="required_merge_surface_admission",
+            result="pass",
+            head=digest,
+            head_at_receipt=digest,
+            tracked_tree_clean=True,
+            exit_code=0,
+            script_sha256=hashlib.sha256(source).hexdigest(),
+            command_names=names,
+            commands_required=len(names),
+            commands_attempted=len(names),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "proof.json"
+            file.write_text(json.dumps(receipt))
+            covered = queue.covered_by_surface(file, digest)
+            self.assertIn(("xtask", "post_merge_status_regen_tests"), covered)
+            self.assertNotIn(("xtask", "gate_policy_profile_tests"), covered)
+            self.assertNotIn(("xtask", "xtask"), covered)
+            with self.assertRaises(ValueError):
+                queue.covered_by_surface(file, "b" * 40)
+            file.write_text(json.dumps(dict(receipt, commands_attempted=len(names) - 1)))
+            with self.assertRaises(ValueError):
+                queue.covered_by_surface(file, digest)
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_runtime_requires_exact_case_identities_and_nonzero_execution(self):
+        good = (
+            "test a ... ok\ntest b ... ignored, rationale\n"
+            "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;\n"
+        )
+        self.assertEqual(runner.evidence({"a", "b"}, {"b"}, good)["passed_cases"], 1)
+        for output in [
+            "",
+            good.replace("test a", "test c"),
+            good.replace("1 passed", "2 passed"),
+            "test a ... ok\n" + good,
+            good.replace("0 filtered", "1 filtered"),
+        ]:
+            with self.assertRaises(ValueError):
+                runner.evidence({"a", "b"}, {"b"}, output)
+        with self.assertRaises(ValueError):
+            runner.evidence(set(), set(), "")
+        with self.assertRaises(ValueError):
+            runner.listed("a: test\na: test\n")
+
+    def test_replaced_missing_or_nonexecutable_preparation_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            binary = root / "product"
+            binary.write_bytes(b"original")
+            binary.chmod(0o755)
+            prepared = runner.Executable.bind(binary)
+            prepared.verify()
+            binary.write_bytes(b"changed bytes")
+            with self.assertRaises(ValueError):
+                prepared.verify()
+            binary.unlink()
+            with self.assertRaises(OSError):
+                prepared.verify()
+            if os.name == "posix":
+                binary.write_bytes(b"original")
+                binary.chmod(0o644)
+                with self.assertRaises(ValueError):
+                    runner.Executable.bind(binary)
+                binary.chmod(0o755)
+                alias = root / "alias"
+                alias.symlink_to(binary)
+                with self.assertRaises(ValueError):
+                    runner.Executable.bind(alias)
+
+    def test_feature_off_context_includes_only_declared_local_feature_closure(self):
+        features = {
+            "default": ["workspace"],
+            "workspace": [],
+            "incremental": ["helper"],
+            "helper": ["dep:helper"],
+        }
+        self.assertEqual(runner.enabled_features(features, []), set())
+        self.assertEqual(runner.enabled_features(features, ["incremental"]), {"helper", "incremental"})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process group boundary")
+    def test_deadline_stops_worker_and_its_unstarted_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                runner.execute(
+                    [sys.executable, "-c", "import time;time.sleep(60)"],
+                    env=os.environ,
+                    cwd=Path(tmp),
+                    deadline=time.monotonic() + 0.2,
+                )
+            with self.assertRaises(TimeoutError):
+                runner.execute(["does-not-exist"], env=os.environ, cwd=Path(tmp), deadline=0)
+
+    def test_wrong_profile_foreign_package_and_missing_product_refuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target = root / "target/debug/perllsp"
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"binary")
+            target.chmod(0o755)
+            record = {
+                "target": {"kind": ["bin"], "name": "perllsp", "src_path": "src/main.rs"},
+                "profile": {"test": False, "opt_level": "0", "debug_assertions": True},
+                "package_id": "perllsp-v1",
+                "features": ["default"],
+                "executable": str(target),
+            }
+            worker = object.__new__(runner.Worker)
+            worker.root = root
+            worker.optimization = {False: "0"}
+            worker.ws = type(
+                "Fixture",
+                (),
+                {
+                    "packages": {"perllsp": {"id": "perllsp-v1"}},
+                    "targets": {("perllsp", "bin", "perllsp"): record["target"]},
+                },
+            )()
+
+            def bind(records):
+                return worker.artifact(records, {"package": "perllsp"}, "bin", "perllsp", test=False)
+
+            self.assertEqual(bind([record])[0].path, target)
+            for units in (
+                [],
+                [record, record],
+                [dict(record, package_id="stale")],
+                [dict(record, profile=dict(record["profile"], test=True))],
+                [dict(record, profile=dict(record["profile"], opt_level="3"))],
+                [dict(record, executable=str(root / "target/release/perllsp"))],
+            ):
+                with self.assertRaises(ValueError):
+                    bind(units)
+            target.unlink()
+            with self.assertRaises(OSError):
+                bind([record])
+
+    def test_missing_cargo_result_refuses_even_after_artifacts(self):
+        artifact = json.dumps({"reason": "compiler-artifact"})
+        for output in ("", artifact, artifact + '\n{"reason":"build-finished","success":false}'):
+            with self.assertRaises(ValueError):
+                runner.artifacts(output)
+
+
+if __name__ == "__main__":
+    unittest.main()

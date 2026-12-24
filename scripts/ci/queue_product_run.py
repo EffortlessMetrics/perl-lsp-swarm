@@ -1,0 +1,420 @@
+"""Single-worker execution of the exact Cargo and libtest obligations in a queue plan."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+if __package__:
+    from .queue_product_plan import enabled_features
+else:
+    from queue_product_plan import enabled_features
+
+
+class Rejected(RuntimeError):
+    """A selected process actually returned a failure."""
+
+
+def execute(argv, *, env, cwd, deadline, fd=None):
+    """Keep candidate output out of Actions commands and cap diagnostic replay."""
+    timeout = min(1500, deadline - time.monotonic())
+    if timeout <= 0:
+        raise TimeoutError("worker deadline expired")
+    binding = {} if fd is None else {"executable": f"/proc/self/fd/{fd}", "pass_fds": (fd,)}
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        with subprocess.Popen(
+            argv, env=env, cwd=cwd, stdout=out, stderr=err, start_new_session=True, **binding
+        ) as child:
+            try:
+                code = child.wait(timeout=timeout)
+            except BaseException:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+        if code:
+            for stream in (out, err):
+                stream.seek(max(0, stream.tell() - 16384))
+                for line in stream.read(16384).decode("utf-8", "replace").splitlines():
+                    print(f"  | {line}", file=sys.stderr)
+            raise Rejected(f"exit {code} from {Path(argv[0]).name}")
+        if out.tell() > (64 << 20):
+            raise ValueError("producer output exceeds receipt parser bound")
+        out.seek(0)
+        return out.read().decode("utf-8")
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def fingerprint(path):
+    info = path.lstat()
+    if not path.is_file() or not os.access(path, os.X_OK) or path.resolve() != path:
+        raise ValueError(f"not a regular unaliased executable: {path}")
+    return (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size)
+
+
+@dataclass(frozen=True)
+class Executable:
+    path: Path
+    identity: tuple
+    sha256: str
+
+    @classmethod
+    def bind(cls, path: Path):
+        binary = cls(path, fingerprint(path), digest(path))
+        binary.verify()
+        return binary
+
+    def verify(self):
+        if self.identity != fingerprint(self.path):
+            raise ValueError(f"executable changed after preparation: {self.path.name}")
+
+
+@contextmanager
+def expose_products(products, target):
+    """Handle both runtime overrides and option_env!("CARGO_BIN_EXE_perllsp").
+
+    Cargo may replace its dev executable with an instrumented edition during
+    test preparation. Keep the original Cargo output and restore it before
+    any further Cargo command, without modifying a linked artifact in place.
+    """
+    backups = {}
+    active = []
+    try:
+        for name, product in products.items():
+            product.verify()
+            conventional = target / "debug" / name
+            existing = Executable.bind(conventional)
+            if existing.sha256 != product.sha256:
+                backup = product.path.with_name(f"{name}.cargo")
+                conventional.rename(backup)
+                backups[conventional] = backup
+                shutil.copy2(product.path, conventional)
+                existing = Executable.bind(conventional)
+                if existing.sha256 != product.sha256:
+                    raise ValueError(f"wrong installed {name} bytes")
+            active.extend((existing, product))
+        yield active
+        for binary in active:
+            binary.verify()
+    finally:
+        for path, backup in backups.items():
+            backup.replace(path)
+
+
+def listed(output):
+    names = [line.removesuffix(": test") for line in output.splitlines() if line.endswith(": test")]
+    if len(set(names)) != len(names) or any(not name for name in names):
+        raise ValueError("duplicate or empty test identity")
+    return set(names)
+
+
+SUMMARY = re.compile(
+    r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; 0 filtered out;",
+    re.M,
+)
+
+
+def case_digest(cases):
+    return hashlib.sha256(json.dumps(sorted(cases)).encode()).hexdigest()
+
+
+def evidence(expected, ignored, output):
+    passed = re.findall(r"^test (.+?) \.\.\. ok$", output, re.M)
+    skipped = re.findall(r"^test (.+?) \.\.\. ignored(?:, .*)?$", output, re.M)
+    required = expected - ignored
+    if (
+        not required
+        or not ignored <= expected
+        or sorted(passed) != sorted(required)
+        or sorted(skipped) != sorted(ignored)
+        or SUMMARY.findall(output) != [(str(len(required)), str(len(ignored)))]
+    ):
+        raise ValueError("libtest census did not match complete nonempty execution")
+    return {
+        "expected_cases": len(required),
+        "passed_cases": len(passed),
+        "ignored_cases": len(ignored),
+        "case_sha256": case_digest(passed),
+    }
+
+
+def run_suite(binary, suite, pkg, cwd, env, active, deadline, tripwire):
+    def run(*args):
+        for artifact in [binary, *active]:
+            artifact.verify()
+        output = execute(
+            [str(binary.path), *args], env=env, cwd=cwd, deadline=deadline, fd=stream.fileno()
+        )
+        if tripwire.exists():
+            raise ValueError("nested Cargo build attempted from a prepared runtime")
+        for artifact in [binary, *active]:
+            artifact.verify()
+        return output
+
+    with binary.path.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_ino != binary.identity[1]:
+            raise ValueError("different test executable opened")
+        cases = listed(run("--list", "--format", "terse"))
+        ignored = listed(run("--list", "--ignored", "--format", "terse"))
+        if not cases - ignored:
+            raise ValueError(f"{pkg}:{suite['name']} has no runnable cases")
+        if pkg == "perl-lsp-rs" and suite["kind"] == "lib":
+            scorecard = [name for name in cases - ignored if "references_tier_scorecard_tests::" in name]
+            if len(scorecard) < 18:
+                raise ValueError("incomplete references scorecard")
+        if (pkg, suite["name"]) == ("perllsp", "lsp_critic_native_only_process") and len(
+            cases - ignored
+        ) < 8:
+            raise ValueError("incomplete public LSP real-process proof")
+        output = run(
+            "--format", "pretty", "--color", "never", "--test-threads=" + env["RUST_TEST_THREADS"]
+        )
+        return {**suite, "sha256": binary.sha256, **evidence(cases, ignored, output)}
+
+
+def artifacts(output):
+    messages = [json.loads(line) for line in output.splitlines()]
+    built = [m for m in messages if m["reason"] == "compiler-artifact"]
+    final = {"reason": "build-finished", "success": True}
+    if not built or messages[-1] != final or sum(m["reason"] == "build-finished" for m in messages) != 1:
+        raise ValueError("missing Cargo units or final build result")
+    return built
+
+
+def initial_env(root):
+    """Keep CI service tokens and step file commands out of worker subprocesses."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("ACTIONS_", "GITHUB_", "GH_", "GIT_", "CARGO_BIN_EXE_"))
+        and k
+        not in {
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "PERL_LSP_BIN",
+            "PERL_DAP_TEST_BINARY",
+        }
+    }
+    env.update(
+        CARGO_TARGET_DIR=str(root / "target"),
+        CARGO_BUILD_BUILD_DIR=str(root / "build"),
+        CARGO_INCREMENTAL="0",
+        CARGO_PROFILE_DEV_DEBUG="0",
+        CARGO_PROFILE_TEST_DEBUG="0",
+        CARGO_BUILD_JOBS=str(min(4, os.cpu_count() or 2, max(1, int(env.get("CARGO_BUILD_JOBS", "4"))))),
+        RUSTUP_AUTO_INSTALL="0",
+        INSTA_UPDATE="no",
+        CARGO_TERM_COLOR="never",
+    )
+    return env
+
+
+class Worker:
+    def __init__(self, ws, root, deadline):
+        self.ws = ws
+        self.root = root
+        self.deadline = deadline
+        self.env = initial_env(root)
+        self.products = {}
+        self.output = root / "products"
+        self.output.mkdir(mode=0o700)
+        self.tripwire = self.output / "cargo-attempt"
+        self.guard = self.output / "cargo"
+        # Metadata readers are allowed, but no fallback build can silently
+        # replace prebuilt test inputs. Detect even an ignored nonzero exit.
+        self.guard.write_text(
+            '#!/bin/sh\ncase "$1" in\n'
+            " metadata|tree|locate-project|--version|-V|version) exec "
+            + shlex.quote(shutil.which("cargo") or "/missing/cargo")
+            + ' "$@";;\n'
+            " *) touch " + shlex.quote(str(self.tripwire)) + "; exit 96;;\nesac\n"
+        )
+        self.guard.chmod(0o500)
+        # Cargo supplies its own absolute executable to env!("CARGO"). Bind
+        # that compile-time fallback as well as runtime CARGO and PATH.
+        self.wrapper = self.output / "rustc-wrapper"
+        self.wrapper.write_text(
+            "#!/bin/sh\nfor arg do\n"
+            '  if [ "$arg" = --test ]; then export CARGO='
+            + shlex.quote(str(self.guard))
+            + '; break; fi\ndone\nexec "$@"\n'
+        )
+        self.wrapper.chmod(0o500)
+        profiles = tomllib.loads((ws.root / "Cargo.toml").read_text(encoding="utf-8")).get("profile", {})
+        dev = self.env.get("CARGO_PROFILE_DEV_OPT_LEVEL", profiles.get("dev", {}).get("opt-level", 0))
+        test = self.env.get(
+            "CARGO_PROFILE_TEST_OPT_LEVEL", profiles.get("test", {}).get("opt-level", dev)
+        )
+        self.optimization = {False: str(dev), True: str(test)}
+        self.compiler = self.command(["rustc", "-vV"]).strip()
+        self.cargo = self.command(["cargo", "-V"]).strip()
+        self.libdir = self.command(["rustc", "--print", "target-libdir"]).strip()
+        pin = ws.root / "rust-toolchain.toml"
+        if pin.exists():
+            channel = tomllib.loads(pin.read_text(encoding="utf-8"))["toolchain"]["channel"]
+            if "release: " + channel not in self.compiler.splitlines() or not self.cargo.startswith(
+                "cargo " + channel + " "
+            ):
+                raise ValueError("worker does not have the pinned Rust toolchain")
+
+    def command(self, argv):
+        return execute(argv, env=self.env, cwd=self.ws.root, deadline=self.deadline)
+
+    def runtime_env(self, package):
+        pkg = self.ws.packages[package]
+        env = self.env.copy()
+        env.update(
+            CARGO=str(self.guard),
+            PATH=f"{self.output}:{env['PATH']}",
+            CARGO_PKG_NAME=package,
+            CARGO_PKG_VERSION=pkg["version"],
+            CARGO_MANIFEST_DIR=str(Path(pkg["manifest_path"]).parent),
+            LD_LIBRARY_PATH=os.pathsep.join((self.libdir, env.get("LD_LIBRARY_PATH", ""))),
+            RUST_TEST_THREADS=(
+                "1" if package in {"perl-lsp-rs", "perl-lsp-ux-tests", "perl-dap", "xtask"} else "4"
+            ),
+            PERL_LSP_DAP_REQUIRE_PERL="1",
+            PERL_LSP_UX_REQUIRE_BINARY="1",
+            PERL_LSP_UX_WAIVER_EXPIRY="enforce",
+        )
+        for name, binary in self.products.items():
+            env[f"CARGO_BIN_EXE_{name}"] = str(binary.path)
+            env["PERL_LSP_BIN" if name == "perllsp" else "PERL_DAP_TEST_BINARY"] = str(binary.path)
+        return env
+
+    def artifact(self, units, row, kind, name, test=True):
+        pkg = row["package"]
+        matches = [
+            m
+            for m in units
+            if m["package_id"] == self.ws.packages[pkg]["id"]
+            and m["target"]["name"] == name
+            and m["target"]["kind"] == [kind]
+            and m["profile"]["test"] is test
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"expected exactly one {pkg}:{kind}:{name} artifact")
+        (message,) = matches
+        profile = message["profile"]
+        target = self.ws.targets[pkg, kind, name]
+        if (
+            not message["executable"]
+            or message["target"]["src_path"] != target["src_path"]
+            or not profile["debug_assertions"]
+            or profile["opt_level"] != self.optimization[test]
+            or not set(row.get("features", ())) <= set(message["features"])
+        ):
+            raise ValueError(f"wrong profile, feature or executable for {pkg}:{name}")
+        path = Path(message["executable"])
+        if test:
+            path.relative_to(self.root / "build" / "debug")
+        elif path != self.root / "target" / "debug" / name:
+            raise ValueError("wrong product output path")
+        return Executable.bind(path), message["features"]
+
+    def build_product(self, units, row):
+        name = row["package"]
+        existing, features = self.artifact(units, row, "bin", name, test=False)
+        if sorted(features) != row["features"]:
+            raise ValueError(f"unexpected normal product features on {name}")
+        dest = self.output / name
+        shutil.copyfile(existing.path, dest)
+        dest.chmod(0o500)
+        binary = Executable.bind(dest)
+        if binary.sha256 != existing.sha256:
+            raise ValueError(f"product changed while preserving {name}")
+        self.products[name] = binary
+        return {"sha256": binary.sha256, "features": sorted(features), "profile": "dev"}
+
+    def perform(self, row, result):
+        argv = row["argv"].copy()
+        if row["kind"] == "doc":
+            output = self.command(argv)
+            summaries = SUMMARY.findall(output)
+            count = sum(int(n) for n, _ in summaries)
+            if not count or sum(
+                int(v) for v in re.findall(r"^running (\d+) tests?$", output, re.M)
+            ) != sum(int(n) + int(i) for n, i in summaries):
+                raise ValueError("missing nonempty doctest execution")
+            cases = re.findall(r"^test (.+?) \.\.\. ok$", output, re.M)
+            if len(cases) != count:
+                raise ValueError("missing doctest case names")
+            result.update(
+                expected_cases=count,
+                passed_cases=count,
+                case_sha256=case_digest(cases),
+                ignored_cases=sum(int(i) for _, i in summaries),
+            )
+            return
+        argv.insert(2, "--message-format=json-render-diagnostics")
+        env = self.env
+        if row["kind"] == "test":
+            env = dict(env, RUSTC_WRAPPER=str(self.wrapper))
+        units = artifacts(execute(argv, env=env, cwd=self.ws.root, deadline=self.deadline))
+        result.update(rebuilt=sum(not m["fresh"] for m in units), fresh=sum(m["fresh"] for m in units))
+        if row["kind"] == "product":
+            result.update(self.build_product(units, row))
+        elif row["kind"] == "examples":
+            for name in row["examples"]:
+                self.artifact(units, row, "example", name)
+        elif row["kind"] == "test":
+            bins = [(suite, self.artifact(units, row, **suite)) for suite in row["suites"]]
+            pkg = row["package"]
+            env = self.runtime_env(pkg)
+            results = result["suites"] = []
+            with expose_products(self.products, self.root / "target") as active:
+                for suite, (binary, features) in bins:
+                    print(f"  {pkg}:{suite['kind']}:{suite['name']}", flush=True)
+                    proof = run_suite(
+                        binary,
+                        suite,
+                        pkg,
+                        Path(env["CARGO_MANIFEST_DIR"]),
+                        env,
+                        active,
+                        self.deadline,
+                        self.tripwire,
+                    )
+                    results.append(dict(proof, features=sorted(features)))
+            result.update(
+                expected_cases=sum(s["expected_cases"] for s in results),
+                passed_cases=sum(s["passed_cases"] for s in results),
+                case_sha256=case_digest(s["case_sha256"] for s in results),
+            )
+        elif row["kind"] in {"lint", "check"}:
+            packages = {argv[i + 1] for i, arg in enumerate(argv) if arg == "-p"}
+            observed = {m["package_id"] for m in units if m["target"]["kind"] != ["custom-build"]}
+            if not packages or any(self.ws.packages[pkg]["id"] not in observed for pkg in packages):
+                raise ValueError("missing selected compiler units")
+            if row["id"].startswith("parser:"):
+                libs = [
+                    m
+                    for m in units
+                    if m["package_id"] == self.ws.packages["perl-parser"]["id"]
+                    and m["target"]["kind"] == ["lib"]
+                ]
+                expected = enabled_features(self.ws.packages["perl-parser"]["features"], row["features"])
+                if len(libs) != 1 or set(libs[0]["features"]) != expected:
+                    raise ValueError("incorrect minimal parser feature context")
+        else:
+            raise ValueError("unexpected obligation")

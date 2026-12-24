@@ -1,0 +1,119 @@
+# Rust qualification on a native merge group
+
+[CI replacement #19326](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/19326)
+places this worker inside one Linux qualification on the actual merge group.
+Run it from a clean checkout of the group commit `G` with its protected base `B`
+available locally. The admission phase never calls the worker or its compiling
+fixtures. GitHub owns group membership, authorization and landing.
+
+## Commands
+
+The workflow supplies pinned repository Rust, Clippy, Perl, Git, Python 3.11+
+and PyYAML. For a local Linux reproduction export `B` and `G` as full commit IDs.
+Use a disposable checkout and a private directory outside it.
+
+```bash
+set -euo pipefail
+export RUNNER_TEMP="$(mktemp -d)"
+export QUEUE_PRODUCT_ROOT="$(mktemp -d "$RUNNER_TEMP/product.XXXXXXXX")"
+export CARGO_TARGET_DIR="$QUEUE_PRODUCT_ROOT/target"
+export CARGO_BUILD_BUILD_DIR="$QUEUE_PRODUCT_ROOT/build"
+export CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+export CARGO_PROFILE_DEV_OPT_LEVEL=0 CARGO_PROFILE_TEST_OPT_LEVEL=0
+worker=(python3 scripts/ci/queue_product.py)
+subject=(--base "$B" --head "$G")
+"${worker[@]}" plan "${subject[@]}" --receipt "$RUNNER_TEMP/plan.json"
+"${worker[@]}" run "${subject[@]}" --receipt "$RUNNER_TEMP/result.json"
+"${worker[@]}" verify "${subject[@]}" --receipt "$RUNNER_TEMP/result.json"
+```
+
+When the complete merge surface ran earlier in this same attempt, pass
+`--merge-surface target/receipts/required-merge-surface.json` to all three
+commands. The caller owns freshness. The worker checks its source digest,
+subject, clean success and command population. Only the listed unfiltered
+default-feature integration commands can satisfy the same test obligation.
+A filtered xtask binary command cannot stand in for its entire test suite.
+
+## What changes select
+
+[The planner](../../scripts/ci/queue_product_plan.py) uses the exact B-to-G
+change with the NUL-delimited, rename-as-delete/add behavior of
+[change_set](../../xtask/src/tasks/change_set.rs). It projects
+[ci_scope](../../xtask/src/tasks/ci_scope.rs) package and behavioral edges
+without building xtask. Offline Cargo metadata supplies package paths,
+target identities, declared features and optional, dev and build dependencies.
+Optional edges widen the consumer set. Unknown ownership widens to the supported
+portfolio. Missing metadata or an invalid diff refuses qualification.
+
+| Change | Required Rust work |
+| --- | --- |
+| Documentation and governed non-product inputs | No product commands. Other owners still enforce applicable policy, editor and workflow checks. |
+| Test target | Resolve the Cargo target from its source path. Include manifest-required features. An unresolved helper or removed target selects its package test portfolio even in a mixed change. |
+| Package source | Check affected consumers, apply relevant Clippy policy, execute owner units and integrations. xtask selects library, main binary, changed binary and CI subject proof. Changed xtask test roots select their integration suites. |
+| Parser, AST, lexer, position, semantic and workspace | Add downstream behavior including LSP and DAP. Include locked parser integration targets, parser incremental tests, parser accuracy, smoke, scorecard, named LSP feature contexts and DAP helper tests. |
+| Public server, LSP host or UX | Use the prepared server for the default UX suite, apply waiver expiry, require a binary and serialize scenarios. |
+| Root build inputs, shared build scripts, unknown paths and installed selector changes | Use the conservative supported portfolio with default all-target compilation, applicable lint, example test builds, parser minimal and incremental profiles, normal products and selected runtime suites. |
+
+This changes verification policy under [#17483](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/17483)
+and [#9151](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/9151).
+The old universal all-features compilation is replaced by explicit supported
+configurations. Reverse consumers receive compile coverage and named behavioral
+widening. This is not an exhaustive run of every integration test of every consumer.
+[Gate policy](../../.ci/gate-policy.yaml) and the
+[locked parser targets](../../.ci/parser-integration-targets.json) supply
+retained test names and feature contexts. Package groups share compilation only
+within compatible feature contexts. Explicit `outside_default` entries identify
+Windows, UX integration, performance, profiling and quarantined tests that
+require their separate platform or campaign. Helper-only Cargo targets widen to
+their consumers. The public facade's unit tests live in its binary.
+
+The first addition of the planner has no protected predecessor. Its CI-only
+installation exercises an offline Cargo workspace, the actual repository's
+compiler-free `plan --portfolio` and any changed package inputs. Later control
+changes widen execution, include protected and candidate catalog entries and
+compare obligations with the protected planner on the same G metadata.
+Incompatible reductions refuse. The workflow and review controls must protect
+the caller independently.
+
+## Runtime and evidence
+
+[The worker](../../scripts/ci/queue_product_run.py) performs ordered preparation
+and execution without test retries. One private Cargo output tree is shared
+within a job. The normal dev products are copied from exact Cargo artifact
+records before test contexts can overwrite their paths. For strict consumers
+compiled with `CARGO_BIN_EXE_perllsp`, the worker temporarily installs those
+same bytes at the conventional path and restores Cargo's own file before
+another build. Runtime environment overrides point to the preserved copies.
+Guards reject nested Cargo build fallbacks through PATH, runtime CARGO and
+compile-time CARGO in test harnesses. This is a cooperative test contract,
+not a sandbox for arbitrary code.
+
+Each test invocation lists cases on the same opened executable it runs.
+The worker reconciles runnable and ignored names with libtest output. Missing
+artifacts, altered bytes, empty suites, missing cases and failed commands
+reject the attempt. Doctest summaries and case counts are checked separately.
+An execution failure stops later commands and leaves their rows
+`unattempted`. A timeout or lost receipt supplies no positive evidence.
+
+The [entry point](../../scripts/ci/queue_product.py) emits `queue-product.v1`
+with `subject.{base,head,tree,run_id,run_attempt}`, `plan.obligations`, ordered
+`results`, and total `expected_cases` and `passed_cases`. Test rows include
+suite identities, executable and case digests, features and counts.
+Compile-only rows report rebuilt and fresh units. `planned` is explanatory.
+`passed` requires complete selected success. `not_applicable` requires no
+selected product commands. Neither `failed` nor `not_proven` permits landing.
+The parent compares the planned and executed obligations and requires
+`verify` against the current group. Local runs carry the distinct `local` run ID.
+
+Run the fixture suite on Linux with the repository toolchain.
+
+```bash
+python3 -m unittest discover -s scripts/ci -p 'test_queue_product*.py'
+```
+
+The tests use local, offline Cargo inputs and cover both successful execution
+and refusals. They cannot establish hosted cost, platform parity, protected
+landing or release readiness. Restore the reviewed worker, planner and caller
+together through the protected queue for rollback. Discard the attempt's
+private workspace only after collecting its evidence.
