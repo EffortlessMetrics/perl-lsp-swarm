@@ -13,23 +13,6 @@ use support::lsp_harness::LspHarness;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Flatten an outline recursively. Since #18111 the top level holds package
-/// roots spanning their extents and every member nests under its package, so
-/// member lookups must descend (#18769).
-fn flatten_symbols(symbols: &[serde_json::Value]) -> Vec<&serde_json::Value> {
-    let mut out = Vec::new();
-    fn collect<'a>(symbols: &'a [serde_json::Value], out: &mut Vec<&'a serde_json::Value>) {
-        for symbol in symbols {
-            out.push(symbol);
-            if let Some(children) = symbol.get("children").and_then(|c| c.as_array()) {
-                collect(children, out);
-            }
-        }
-    }
-    collect(symbols, &mut out);
-    out
-}
-
 /// Test that a file with subroutines returns Function symbols
 #[test]
 fn test_document_symbol_subroutines() -> TestResult {
@@ -125,41 +108,22 @@ sub load {
 
     let symbols = response.as_array().ok_or("response is not an array")?;
 
-    // Check for MyApp::Util package
-    let util_pkg = symbols.iter().find(|s| {
-        let name = s["name"].as_str().unwrap_or("");
-        name == "MyApp::Util" || name == "MyApp/Util" || name.contains("Util")
-    });
-    assert!(
-        util_pkg.is_some(),
-        "Should find MyApp::Util package symbol. Symbols: {:?}",
-        symbols.iter().map(|s| s["name"].as_str().unwrap_or("?")).collect::<Vec<_>>()
-    );
-    let util_pkg = util_pkg.ok_or("MyApp::Util not found")?;
-    // Package kind is 4 or Module kind is 2
-    let kind = util_pkg["kind"].as_i64().unwrap_or(0);
-    assert!(
-        kind == 2 || kind == 4,
-        "Package should have kind 2 (Module) or 4 (Package), got {}",
-        kind
-    );
-
-    // Check for MyApp::Config package
-    let config_pkg = symbols.iter().find(|s| {
-        let name = s["name"].as_str().unwrap_or("");
-        name == "MyApp::Config" || name == "MyApp/Config" || name.contains("Config")
-    });
-    assert!(config_pkg.is_some(), "Should find MyApp::Config package symbol");
-
-    // Check for subroutines. They nest under their package root (#18111), so
-    // the lookup descends the outline instead of reading top-level names
-    // only (#18769).
-    let all_symbols = flatten_symbols(symbols);
-    let helper = all_symbols.iter().any(|s| s["name"].as_str() == Some("helper"));
-    assert!(helper, "Should find 'helper' sub symbol");
-
-    let load = all_symbols.iter().any(|s| s["name"].as_str() == Some("load"));
-    assert!(load, "Should find 'load' sub symbol");
+    // Each sub belongs to its own package, even with multiple packages in one file.
+    for (package, member) in [("MyApp::Util", "helper"), ("MyApp::Config", "load")] {
+        let owner = symbols
+            .iter()
+            .find(|s| s["name"] == package)
+            .ok_or_else(|| format!("missing {package} in {symbols:?}"))?;
+        assert!(
+            matches!(owner["kind"].as_i64(), Some(2 | 4)),
+            "expected module or package for {owner:?}"
+        );
+        let children = owner["children"].as_array().ok_or("missing package children")?;
+        assert!(
+            children.iter().any(|child| child["name"] == member),
+            "{package} must contain {member}: {children:?}"
+        );
+    }
 
     Ok(())
 }
@@ -455,41 +419,24 @@ sub multiply {
 
     let symbols = response.as_array().ok_or("response is not an array")?;
 
-    // Should have at least the package and two subs. Members nest under the
-    // package root (#18111), so the count and lookups descend the outline
-    // instead of reading top-level names only (#18769).
-    let all_symbols = flatten_symbols(symbols);
-    assert!(
-        all_symbols.len() >= 3,
-        "Should have at least 3 symbols (package + 2 subs), got {}",
-        all_symbols.len()
-    );
-
-    // The package root is kept at the top level and owns both subs.
-    let util = symbols
+    let members = symbols
         .iter()
-        .find(|s| s["name"].as_str() == Some("Util"))
-        .ok_or("Should find the 'Util' package root at the top level")?;
-    let util_children = util["children"].as_array().ok_or("'Util' root has no children")?;
-    for sub in ["add", "multiply"] {
+        .find(|s| s["name"] == "Util")
+        .and_then(|s| s["children"].as_array())
+        .ok_or("Util must own its subroutines")?;
+    for name in ["add", "multiply"] {
         assert!(
-            util_children.iter().any(|s| s["name"].as_str() == Some(sub)),
-            "'{sub}' should nest under the 'Util' package root"
+            members.iter().any(|child| child["name"] == name),
+            "Util must contain {name}: {members:?}"
         );
     }
 
-    // Verify each symbol has a valid range
-    for symbol in &all_symbols {
-        if symbol["range"].is_object() {
-            assert!(
-                symbol["range"]["start"]["line"].is_number(),
-                "Symbol range start line should be a number"
-            );
-            assert!(
-                symbol["range"]["start"]["character"].is_number(),
-                "Symbol range start character should be a number"
-            );
-        }
+    for symbol in symbols.iter().chain(members) {
+        let start = &symbol["range"]["start"];
+        assert!(
+            start["line"].is_number() && start["character"].is_number(),
+            "missing symbol range start: {symbol:?}"
+        );
     }
 
     Ok(())

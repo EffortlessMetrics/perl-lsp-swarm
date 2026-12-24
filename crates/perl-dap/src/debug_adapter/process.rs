@@ -1548,6 +1548,16 @@ impl DebugAdapter {
         DebuggerCapabilityProbe::Incapable(detail)
     }
 
+    /// Wall-clock budget for the pre-launch `perl -c` compile.
+    ///
+    /// `perl -c` is not a version probe: it executes the script's `BEGIN`
+    /// blocks, so a program that loads real modules can legitimately take far
+    /// longer than the 5-second version-probe budget it used to inherit, and a
+    /// slow `BEGIN` must not fail launch. The budget stays bounded so a
+    /// genuinely hung interpreter still fails launch with a typed timeout
+    /// instead of blocking the adapter forever (#2316).
+    const SYNTAX_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
     /// Run `perl -c <script>` and return `Ok(())` if the syntax is valid,
     /// or `Err(message)` with a user-friendly error describing the problem.
     ///
@@ -1563,6 +1573,24 @@ impl DebugAdapter {
         program: &str,
         env_overrides: &HashMap<String, String>,
         cwd_override: Option<PathBuf>,
+    ) -> Result<(), String> {
+        Self::check_syntax_with_timeout(
+            perl_interpreter,
+            program,
+            env_overrides,
+            cwd_override,
+            Self::SYNTAX_CHECK_TIMEOUT,
+        )
+    }
+
+    /// [`Self::check_syntax`] with an explicit deadline, so the timeout
+    /// mechanism can be proven without waiting out the production budget.
+    fn check_syntax_with_timeout(
+        perl_interpreter: &str,
+        program: &str,
+        env_overrides: &HashMap<String, String>,
+        cwd_override: Option<PathBuf>,
+        timeout: Duration,
     ) -> Result<(), String> {
         // PerlOracleEnv denies ambient PERL5LIB/PERL5OPT (#8688); explicit
         // env_overrides from launch.json are honored via extra_env.
@@ -1580,7 +1608,6 @@ impl DebugAdapter {
             prog_cwd,
         );
         oracle.extra_env.extend(env_overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
-        let timeout = oracle.timeout;
         let mut syntax_cmd = oracle.into_command();
         syntax_cmd.arg("-c").arg("--").arg(program).stdout(Stdio::piped()).stderr(Stdio::piped());
         let output = match crate::bounded_subprocess::output_with_timeout(syntax_cmd, timeout) {
@@ -6990,11 +7017,15 @@ mod tests {
             .map_err(|error| error.to_string())?;
 
         let start = Instant::now();
-        let result = DebugAdapter::check_syntax(
+        let result = DebugAdapter::check_syntax_with_timeout(
             fake_perl.to_str().ok_or("non-utf8 fake perl path")?,
             script.to_str().ok_or("non-utf8 script path")?,
             &HashMap::new(),
             Some(temp.path().to_path_buf()),
+            // The production budget is the compile budget in
+            // `SYNTAX_CHECK_TIMEOUT`; this proves the deadline mechanism
+            // itself without waiting it out.
+            Duration::from_millis(500),
         );
 
         assert!(result.is_err(), "hanging syntax check must fail, got {result:?}");
@@ -7005,10 +7036,42 @@ mod tests {
         );
         assert!(
             start.elapsed() < Duration::from_secs(8),
-            "syntax check should respect the 5s oracle timeout, took {:?}",
+            "syntax check should respect its deadline, took {:?}",
             start.elapsed()
         );
         Ok(())
+    }
+
+    /// A slow `BEGIN` block must not fail launch: `perl -c` executes `BEGIN`
+    /// blocks, so the pre-launch syntax check needs its own compile budget
+    /// rather than the 5-second version-probe budget it used to inherit.
+    #[test]
+    fn check_syntax_tolerates_a_slow_begin_block() -> Result<(), String> {
+        if perl_lsp_rs_core::config::PerlOracleEnv::for_dap_test_fixture().is_none() {
+            // Skip-when-missing: this proof needs a real interpreter.
+            return Ok(());
+        }
+
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let script = temp.path().join("slow_begin.pl");
+        // Deliberately longer than the version-probe budget the check used to
+        // inherit, and far shorter than the compile budget it now uses.
+        std::fs::write(&script, "BEGIN { sleep 6; }\nmy $ok = 1;\n1;\n")
+            .map_err(|error| error.to_string())?;
+
+        let result = DebugAdapter::check_syntax(
+            "perl",
+            script.to_str().ok_or("non-utf8 script path")?,
+            &HashMap::new(),
+            Some(temp.path().to_path_buf()),
+        );
+
+        match result {
+            Ok(()) => Ok(()),
+            Err(message) => Err(format!(
+                "a slow BEGIN block must not fail the pre-launch syntax check: {message}"
+            )),
+        }
     }
 
     /// Verify that a failed launch returns a response whose message mentions Perl.

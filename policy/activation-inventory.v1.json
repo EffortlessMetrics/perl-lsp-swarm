@@ -17,7 +17,7 @@
       "rule": "cargo-test-features",
       "authority": "crates/*/Cargo.toml",
       "emits": "test_api",
-      "considered": 81,
+      "considered": 96,
       "emitted": 27,
       "not_seeded_reason": "a feature is seeded when its NAME declares test-only intent (test-*, expose_*, experimental-*, stress-tests, slow_tests, integration-test) or its USAGE proves it (at least one cfg(feature = \"...\") site, all under tests/ or benches/). Each row records which signal settled it. A feature with no cfg sites at all is not seeded by usage: an unused feature is neither shown to gate tests nor shown not to. A feature gating both production and test code is seeded only if its name declares the intent, since gating production code is what an exposed test API does"
     },
@@ -5109,7 +5109,7 @@
       "promotion": {
         "state": "not_evaluated"
       },
-      "notes": "Focused control-plane owner proof (#13698): xtask bin unit tests for the gate runner, route plan/ci-scope, and workflow policy/trigger-lint owner modules (the generated-inventory and badge owners keep their proof in the broad tests cohort)"
+      "notes": "Focused control-plane owner proof (#13698): xtask bin unit tests for the gate runner, route plan/ci-scope, workflow policy/trigger-lint, and publication-sync owner modules (the generated-inventory and badge owners keep their proof in the broad tests cohort)"
     },
     {
       "surface_id": "gate:unit_core",

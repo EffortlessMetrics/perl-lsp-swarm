@@ -1,42 +1,8 @@
-# ripr liveness — report a ripr run that has scheduled no jobs.
-#
-# `ripr.yml` serialises per pull request (`concurrency: ripr-<pr>` with
-# `cancel-in-progress: false`, deliberately, so a newer head queues behind an
-# active analysis rather than cancelling it). A queued run schedules no jobs at
-# all, and GitHub posts a check run only for a scheduled job, so the required
-# context `ripr+ New Gap Gate` is not red and not pending on that head: it is
-# absent. Branch protection renders that the same way it renders a check that
-# is still running.
-#
-# Measured 2026-09-20: run 35487554523 (PR #16083) sat `pending` with zero jobs
-# for 47 minutes while 74 other check runs reported on that head.
-#
-# This workflow posts an advisory `ripr+ liveness` check so the silence is
-# visible. It deliberately does NOT post under the required context's own name:
-# writing that name from here could change whether a pull request is mergeable,
-# and a check run this workflow left behind could outlive the real one. The
-# classifier can never emit a `success` conclusion.
-#
-# It also carries state between fires, by reading back the check runs it has
-# already written, which buys the two transitions a check run is supposed to
-# support and this reporter previously could not make:
-#
-# * a stall that clears is *withdrawn*, by updating the check run that carries
-#   the red rather than adding a contradicting one beside it;
-# * a run that is working says so, naming the step currently running, because
-#   the run object is no evidence either way -- GitHub advances `updated_at`
-#   only on run- and job-level transitions, not while a step executes.
-#
-# Neither transition can red anything: `infra-no-proof` is the only `failure`
-# this reporter can write, and no path reaches it from a run that has jobs.
+# Explicit legacy diagnosis only. No per-PR analysis remains to poll (#16126).
 
 name: ripr liveness
 
 on:
-  schedule:
-    # Every 15 minutes. The floor below is 10, so a run that crosses it is
-    # reported within one further interval.
-    - cron: '*/15 * * * *'
   workflow_dispatch:
     inputs:
       floor_minutes:
