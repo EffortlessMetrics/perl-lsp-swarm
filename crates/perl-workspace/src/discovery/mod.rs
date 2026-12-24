@@ -542,31 +542,32 @@ fn git_ignored_paths(root: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
 
     let (direct_paths, beyond_symlink_paths): (Vec<PathBuf>, Vec<PathBuf>) = relative_paths
         .into_iter()
-        .partition(|relative| !relative_path_crosses_workspace_symlink(root, relative));
+        .partition(|relative| first_symlink_prefix(root, relative).is_none());
 
     let mut ignored = git_check_ignore_relative_paths(root, &direct_paths);
     ignored.extend(git_check_ignore_beyond_symlink_paths(root, &beyond_symlink_paths));
     ignored
 }
 
-fn relative_path_crosses_workspace_symlink(root: &Path, relative: &Path) -> bool {
+/// The shortest prefix of `relative` that is a symlink inside `root`, if any.
+fn first_symlink_prefix(root: &Path, relative: &Path) -> Option<PathBuf> {
     if !is_safe_relative_git_path(relative) {
-        return false;
+        return None;
     }
 
-    let mut current = root.to_path_buf();
+    let mut prefix = PathBuf::new();
     for component in relative.components() {
         let Component::Normal(name) = component else {
             continue;
         };
-        current.push(name);
-        if std::fs::symlink_metadata(&current)
+        prefix.push(name);
+        if std::fs::symlink_metadata(root.join(&prefix))
             .is_ok_and(|metadata| metadata.file_type().is_symlink())
         {
-            return true;
+            return Some(prefix);
         }
     }
-    false
+    None
 }
 
 fn git_check_ignore_relative_paths(root: &Path, relative_paths: &[PathBuf]) -> HashSet<PathBuf> {
@@ -596,8 +597,24 @@ fn git_check_ignore_beyond_symlink_paths(
         Ok(probe_root) => probe_root,
         Err(_) => return HashSet::new(),
     };
-    let ignored = git_check_ignore_relative_paths(&probe_root, relative_paths);
+    // The probe has real directories where the workspace has links. A rule such as
+    // `vendor/` matches the directory but not a symlink named `vendor`, so git
+    // tracks that link. Ask about each link itself, and keep its files when the
+    // rule covers the whole link rather than something inside it.
+    let links: HashSet<PathBuf> =
+        relative_paths.iter().filter_map(|path| first_symlink_prefix(root, path)).collect();
+    let mut queries: Vec<PathBuf> = relative_paths.to_vec();
+    for link in &links {
+        if std::fs::create_dir_all(probe_root.join(link)).is_ok() {
+            queries.push(link.clone());
+        }
+    }
+    let mut ignored = git_check_ignore_relative_paths(&probe_root, &queries);
     let _ = std::fs::remove_dir_all(&probe_root);
+
+    let ignored_links: Vec<&PathBuf> =
+        links.iter().filter(|link| ignored.contains(*link)).collect();
+    ignored.retain(|path| !ignored_links.iter().any(|link| path.starts_with(link)));
     ignored
 }
 
@@ -1350,6 +1367,30 @@ mod tests {
             other => panic!("expected a complete git discovery, got {other:?}"),
         }
 
+        Ok(())
+    }
+
+    /// `linked_lib/` does not match a symlink of that name, so git tracks the
+    /// link; the library behind it must stay visible.
+    #[cfg(unix)]
+    #[test]
+    fn directory_only_rule_naming_a_tracked_symlink_keeps_the_library_visible() -> TestResult {
+        if !git_on_path() {
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        create_file(root, "shared/Module.pm")?;
+        fs::write(root.join(".gitignore"), "linked_lib/\n")?;
+        std::os::unix::fs::symlink(root.join("shared"), root.join("linked_lib"))?;
+        for args in [&["init", "--quiet"][..], &["add", "linked_lib"][..]] {
+            let status = std::process::Command::new("git").args(args).current_dir(root).status()?;
+            assert!(status.success(), "git {args:?} must succeed for the fixture");
+        }
+
+        let result = super::discover_perl_files(root);
+        assert_eq!(result.method, DiscoveryMethod::Git);
+        assert!(result.files.iter().any(|path| path.ends_with("linked_lib/Module.pm")));
         Ok(())
     }
 
