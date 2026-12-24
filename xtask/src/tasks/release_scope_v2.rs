@@ -1,19 +1,25 @@
-//! Structural model for the final v0.18 release-scope receipt.
+//! Final v0.18 release-scope receipt: structure, and semantic `emit`/`verify`.
 //!
-//! This module can represent a final freeze and serialize it deterministically.
-//! It deliberately performs no GitHub observation, readiness evaluation,
-//! preparation, synchronization, candidate selection, or publication.
+//! This file owns the receipt's shape and canonical bytes. [`semantic`] decides
+//! whether explicit immutable inputs support a given receipt. Neither performs
+//! GitHub observation, readiness evaluation, preparation, synchronization,
+//! candidate selection, or publication.
+//!
+//! Until executed installed-acceptance and release-integrity authorities land,
+//! both commands refuse with `not-proven`: no real input can authorize a freeze.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "policy:allow-13855-staged-contract: FF02 #13856 will consume this structural model"
-    )
-)]
+mod authorities;
+mod inputs;
+mod refusal;
+mod semantic;
+mod subjects;
 
+use color_eyre::eyre::{Result as CommandResult, WrapErr, eyre};
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
 
+#[cfg(test)]
 pub(crate) const RELEASE_SCOPE_V2_SCHEMA_PATH: &str = "schemas/release_scope.v2.schema.json";
 pub(crate) const RELEASE_SCOPE_V2_SCHEMA_VERSION: &str = "perl_lsp.release_scope.v2";
 const RELEASE_SCOPE_V2_CHECK: &str = "release-scope-v2";
@@ -213,6 +219,18 @@ pub(crate) enum InvalidatedStage {
     Authorization,
 }
 
+impl InvalidatedStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Freeze => "freeze",
+            Self::Preparation => "preparation",
+            Self::PublicationSync => "publication-sync",
+            Self::Candidate => "candidate",
+            Self::Authorization => "authorization",
+        }
+    }
+}
+
 const PRODUCT_INVALIDATIONS: &[InvalidatedStage] = &[
     InvalidatedStage::Freeze,
     InvalidatedStage::Preparation,
@@ -375,6 +393,45 @@ impl ReleaseScopeV2 {
     }
 }
 
+/// Verify one receipt against its explicit immutable inputs.
+pub(crate) fn verify(packet: &Path, inputs: &Path) -> CommandResult<()> {
+    let bytes =
+        fs::read(packet).wrap_err_with(|| format!("cannot read packet {}", packet.display()))?;
+    let receipt = with_evaluation(inputs, |evaluation| semantic::verify(evaluation, &bytes))?;
+    println!("release-scope-v2: verified frozen product {}", receipt.frozen_product_sha);
+    Ok(())
+}
+
+/// Emit the one canonical receipt that the inputs support, or write nothing.
+pub(crate) fn emit(inputs: &Path, output: &Path) -> CommandResult<()> {
+    let receipt = with_evaluation(inputs, semantic::emit)?;
+    xtask::durable_publish::publish_atomically(output, receipt.as_bytes())
+        .map_err(|error| eyre!("release-scope-v2: cannot write the receipt: {error}"))?;
+    println!("release-scope-v2: wrote {}", output.display());
+    Ok(())
+}
+
+fn with_evaluation<T>(
+    path: &Path,
+    evaluate: impl FnOnce(
+        &semantic::Evaluation<'_, authorities::LandedAuthorities>,
+    ) -> Result<T, refusal::Refusal>,
+) -> CommandResult<T> {
+    let refused = |refusal: refusal::Refusal| eyre!("release-scope-v2 refused: {refusal}");
+    let verifier_root = crate::utils::project_root()?;
+    let path = std::path::absolute(path)?;
+    let inputs = inputs::ReleaseScopeInputs::load(&path).map_err(refused)?;
+    let landed = authorities::LandedAuthorities { verifier_root: verifier_root.clone() };
+    evaluate(&semantic::Evaluation {
+        inputs: &inputs,
+        base: path.parent().unwrap_or(Path::new(".")),
+        verifier_root: &verifier_root,
+        authorities: &landed,
+    })
+    .map_err(refused)
+}
+
+#[cfg(test)]
 pub(crate) fn parse_release_scope_v2(input: &str) -> Result<ReleaseScopeV2, String> {
     let model: ReleaseScopeV2 = serde_json::from_str(input)
         .map_err(|error| format!("invalid release_scope.v2 JSON: {error}"))?;
@@ -575,5 +632,7 @@ fn require(condition: bool, message: impl Into<String>) -> Result<(), String> {
     if condition { Ok(()) } else { Err(message.into()) }
 }
 
+#[cfg(test)]
+mod semantic_tests;
 #[cfg(test)]
 mod tests;
