@@ -538,6 +538,11 @@ impl DebugAdapter {
                 // never fails on code points above 255) and never emits raw
                 // Latin-1 bytes that would break the control reader's UTF-8
                 // line decoding.
+                // A byte string that is not valid UTF-8 (Latin-1 text such as
+                // "caf\xe9", stray continuation bytes) would likewise end the
+                // session at the strict reader; read it as Latin-1 instead, so
+                // the encode below emits valid UTF-8.
+                "  if (defined $v && !ref($v) && !utf8::is_utf8($v)) {{ my $t=$v; utf8::upgrade($v) unless utf8::decode($t) }} ",
                 "  if (defined $v && !ref($v) && utf8::is_utf8($v)) {{ utf8::encode($v) }} ",
                 // Past the total budget only long text is replaced: numbers,
                 // references, `undef` and aggregate markers (all short) keep
@@ -1481,6 +1486,9 @@ mod hazard_invariant_tests {
             # a 2-byte and a 3-byte sequence.
             my $bytes2 = 'a' . ("\xc3\xa9" x 3000);
             my $bytes3 = 'author: ' . ("\xe6\x97\xa5" x 2000);
+            # Not UTF-8 at all: Latin-1 text and stray continuation bytes.
+            my $latin = "caf\xe9";
+            my $conts = "\x80\x80";
             __MANY__
             my $last_number = 424242;
             my $out = eval $ENV{LOCALS_CMD}; die $@ if $@;
@@ -1539,6 +1547,8 @@ mod hazard_invariant_tests {
                 .ok_or("byte strings must still be listed")?;
             assert!(row.ends_with("..."), "{name} must be clipped");
         }
+        assert!(dump.lines().any(|l| l == "$latin = caf\u{e9}"), "Latin-1 bytes read as Latin-1");
+        assert!(dump.lines().any(|l| l == "$conts = \u{80}\u{80}"));
         assert!(
             dump.lines().any(|l| l == "$last_number = 424242"),
             "a short value past the total budget keeps its real value"
