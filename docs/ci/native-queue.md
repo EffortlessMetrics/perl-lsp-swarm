@@ -31,6 +31,29 @@ python3 -I scripts/ci/queue_request.py "$PR" --expected-head "$H"
 python3 -I scripts/ci/queue_request.py "$PR" --expected-head "$H" --enqueue
 ```
 
+### What authorizes a queue request
+
+[Review currentness](../agents/REVIEW_CURRENTNESS.md) governs substantive
+review. A neutral edit can preserve `REVIEW_CURRENT`. For
+[queue entry](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/17900),
+review the exact source head. A new request, including
+its dry run, requires `reviewed_head == H` and `carried_forward == false`.
+This requirement applies only to the request. The semantic verdict and
+GitHub approval rules remain unchanged. Review the affected changes
+and record the judgment on H. Unrelated main movement alone requires
+neither a new review nor a rebase. Reading an existing entry grants no
+new authorization.
+
+The operator checks PR admission before and after review. Each group
+observation independently checks every member. The selected run's
+`workflow_id` must match the active registration for `native-queue.yml`. The
+complete `GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{run_attempt}/jobs`
+response must identify one successful **Perl LSP CI Result** on the
+GitHub-hosted Ubuntu runner and agree with the selected job and check on H.
+Missing or conflicting evidence blocks the request or group. The recorded
+admission stays `{run, attempt, job}`. It never substitutes for the
+[group result](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/9159).
+
 The [subject verifier](queue-subject.md) binds the current PR head H to
 the preview P or to its actual squash edge in a group G on base B. GitHub
 can build several related groups. A merge limit alone cannot combine their
@@ -47,8 +70,6 @@ compares selection changes against the protected selector. The
 [Rust worker](queue-product.md) also compares supported targets and
 feature contexts against the protected catalog. The first installation
 has no predecessor and needs an independently pinned reviewed tree.
-Installer authorization requires a direct review of the exact source head.
-A review carried forward from an equivalent subject cannot authorize it.
 PR admission runs offline with preinstalled Cargo and rustfmt, preferring
 the repository pin and otherwise using the runner's stable tools. It records
 both versions and the full target inventory. It never installs the toolchain

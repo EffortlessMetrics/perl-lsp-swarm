@@ -231,13 +231,50 @@ def formatting(subject, output):
     )
 
 
+def missing_ux_history():
+    # These exact proof commits from #16952 and #17042 predate squash.
+    # Neither the untrusted ledger nor a mutable PR ref selects a fetch.
+    commits = ("35148aedd111bda2d918f91c637fb24353ff541a", "42cd94189150bfe082b692627bb19232a38d31db")
+    source = "crates/perl-lsp-ux-tests/tests/ux_scenario_14_inc_conformance.rs"
+    return [
+        sha for sha in commits
+        if subprocess.run(["git", "cat-file", "-e", f"{sha}:{source}"], stderr=subprocess.DEVNULL).returncode
+    ]
+
+
+def provision_ux_history():
+    """Restore only missing Git objects. The selected Rust test verifies each recorded blob."""
+    require(git("rev-parse", "--is-shallow-repository").strip() == b"false", "shallow UX evidence")
+    missing = missing_ux_history()
+    if not missing:
+        return
+    subprocess.run(
+        [
+            "git", "-c", "credential.helper=", "fetch", "--no-tags", "--no-write-fetch-head",
+            "--no-recurse-submodules", "--no-auto-maintenance",
+            "https://github.com/EffortlessMetrics/perl-lsp-swarm.git", *missing,
+        ],
+        env={
+            "PATH": os.environ["PATH"],
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        },
+        check=True,
+        timeout=60,
+    )
+    require(not missing_ux_history(), "missing UX verification objects")
+
+
 def provision_tools(preview):
-    """Obtain governed renderer only for its real selected Linux fixture."""
+    """Supply external inputs only to the selected Linux fixtures."""
     suites = {
         (row.get("package"), suite["name"])
         for row in preview["plan"]["obligations"]
         for suite in row.get("suites", [])
     }
+    if ("perl-lsp-ux-tests", "quarantine_registry_contract") in suites:
+        provision_ux_history()
     if ("xtask", "changelog_advisory_render") not in suites:
         return
     owner = ".github/workflows/changelog-advisory.yml"

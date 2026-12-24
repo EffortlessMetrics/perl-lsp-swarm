@@ -260,6 +260,49 @@ class NativeSelection(unittest.TestCase):
             self.assertEqual(steps[name]["if"], "github.event_name == 'merge_group'")
         self.assertFalse(steps["source"]["with"]["persist-credentials"])
 
+    def test_ux_history_is_only_acquired_for_the_selected_contract(self):
+        def selection(package, name):
+            return {"plan": {"obligations": [{"package": package, "suites": [{"name": name}]}]}}
+
+        with patch.object(queue, "provision_ux_history") as load:
+            queue.provision_tools(selection("perl-lsp-ux-tests", "other"))
+            queue.provision_tools(selection("another", "quarantine_registry_contract"))
+            load.assert_not_called()
+            queue.provision_tools(selection("perl-lsp-ux-tests", "quarantine_registry_contract"))
+            load.assert_called_once_with()
+
+    def test_ux_history_needs_full_history_and_rechecks_a_bounded_credential_free_fetch(self):
+        pins = ("35148aedd111bda2d918f91c637fb24353ff541a", "42cd94189150bfe082b692627bb19232a38d31db")
+        with patch.object(queue, "git", return_value=b"true\n"), self.assertRaisesRegex(ValueError, "shallow"):
+            queue.provision_ux_history()
+        with patch.object(queue, "git", return_value=b"false\n"), patch.object(
+            queue, "missing_ux_history", return_value=[]
+        ), patch.object(queue.subprocess, "run") as fetch:
+            queue.provision_ux_history()
+            fetch.assert_not_called()
+        with patch.object(queue, "git", return_value=b"false\n"), patch.object(
+            queue, "missing_ux_history", side_effect=[list(pins), []]
+        ), patch.object(queue.subprocess, "run") as fetch, patch.dict(
+            os.environ, GH_TOKEN="unused", GITHUB_TOKEN="unused", GIT_ASKPASS="unused"
+        ):
+            queue.provision_ux_history()
+            fetch.assert_called_once()
+            args, kwargs = fetch.call_args
+            command, = args
+            self.assertEqual(command[-3:], ["https://github.com/EffortlessMetrics/perl-lsp-swarm.git", *pins])
+            self.assertIn("--no-write-fetch-head", command)
+            self.assertIn("--no-tags", command)
+            self.assertIn("credential.helper=", command)
+            self.assertNotIn("--depth", command)
+            self.assertTrue(kwargs["check"])
+            self.assertLessEqual(kwargs["timeout"], 60)
+            self.assertEqual(kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+            self.assertFalse({"GH_TOKEN", "GITHUB_TOKEN", "GIT_ASKPASS"} & kwargs["env"].keys())
+        with patch.object(queue, "git", return_value=b"false\n"), patch.object(
+            queue, "missing_ux_history", return_value=[pins[0]]
+        ), patch.object(queue.subprocess, "run"), self.assertRaisesRegex(ValueError, "missing UX"):
+            queue.provision_ux_history()
+
     def test_pr_inventory_cannot_call_product_planner_even_on_build_inputs(self):
         subject = {
             "phase": "admission",
