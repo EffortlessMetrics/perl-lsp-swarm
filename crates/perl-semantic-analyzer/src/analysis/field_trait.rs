@@ -169,6 +169,10 @@ fn decode_argument_body(body: &str) -> FieldTraitArgument {
 /// Reuses [`parse_module_token`] so generated accessor names follow the same
 /// Unicode Word ∩ XID rules as module identifiers, without admitting qualified
 /// names or the lexer's broader emoji allowances (#14999).
+///
+/// This is deliberately not `char::is_alphanumeric`: that rejects combining
+/// marks Perl accepts (`e\u{0301}`), and admits names Perl rejects, such as a
+/// superscript digit (`a\u{00B2}`) or a leading combining mark (`\u{0345}x`).
 fn is_static_name(name: &str) -> bool {
     if name.is_empty() || name.contains("::") || name.contains('\'') {
         return false;
@@ -326,6 +330,8 @@ mod tests {
             ("reader(manĝis)", FieldTraitArgument::StaticName("manĝis".to_owned())),
             ("writer(naïve)", FieldTraitArgument::StaticName("naïve".to_owned())),
             ("accessor(कvalue)", FieldTraitArgument::StaticName("कvalue".to_owned())),
+            // `char::is_alphanumeric` rejects the combining mark.
+            ("mutator(e\u{0301})", FieldTraitArgument::StaticName("e\u{0301}".to_owned())),
         ];
         for (spelling, argument) in unicode_cases {
             assert_eq!(
@@ -343,6 +349,9 @@ mod tests {
             "reader(Foo'bar)",
             "reader(🙂)",
             "reader(℘name)",
+            // `char::is_alphabetic` / `is_alphanumeric` admit these two.
+            "reader(\u{0345}x)",
+            "reader(a\u{00B2})",
         ];
         for spelling in rejected {
             assert!(
