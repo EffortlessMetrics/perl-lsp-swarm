@@ -1,36 +1,21 @@
 # ripr — Static Oracle-Gap Detection
 
-> **Context**: This document is part of perl-lsp's [Industrialized AI](why-industrialized.md) CI architecture. The choices here are responses to operating at 1000+ PRs/day, not premature optimization.
-
-> **Doctrine**: `ripr` is static mutation-exposure analysis. It catches the
-> same class of findings mutation testing catches — weak test/oracle
-> exposure — but earlier and cheaper because it is static and PR-time.
-> Mutation testing remains the slower runtime backstop for findings that
-> static analysis cannot predict. `ripr` shifts mutation signal left.
-
-`ripr` adds **mutation-testing-lite oracle-gap detection at static-analysis prices**. It
-sits between coverage and runtime mutation testing on the verification ladder: more
-oracle-aware than coverage, far cheaper than mutation testing.
-
-> Companion: [verification-ladder.md](verification-ladder.md),
-> [labels.md](labels.md), [`policy/ripr-suppressions.toml`](../../policy/ripr-suppressions.toml).
-> Workflow: [`.github/workflows/ripr.yml`](../../.github/workflows/ripr.yml).
-
----
+RIPR is static mutation-exposure analysis. It identifies weak test oracles.
+Runtime mutation tests remain the empirical backstop. See
+[the workflow](../../.github/workflows/ripr.yml),
+[the verification ladder](verification-ladder.md) and
+[the suppression policy](../../policy/ripr-suppressions.toml).
 
 ## Current routing posture
 
-During the proof-lane rollout, the `ripr` workflow blocks PRs that introduce
-named new diff-scoped gaps in changed production files or fail to produce
-current receipts. This is one required deterministic contract: current diff,
-review, and Repo-wide receipts must be generated and validated. The
-static `ripr` sensor itself remains advisory (`policy/ub-review.toml`); a sensor
-availability failure is not treated as a clean result or as a receipt-integrity
-pass. Non-production-only static findings remain visible in the receipts but do
-not create a merge-blocking repair packet. Repo-wide RIPR+ total zero remains a burn-down target
-until the final enforcement slice. The workflow still runs for
-every PR when it is ready for review so docs-only, policy-only, workflow-only,
-and code PRs all carry current proof receipts.
+The replacement in #16126 deliberately reduces pre-merge detection. Ordinary
+PRs, merge groups and main pushes do not run full RIPR analysis. Merge
+qualification still selects the actual integration, evidence and suppression
+contract tests on affected changes. A green merge does not imply an analyzed
+or clean repository. RIPR+ total zero remains a burn-down target.
+
+The former required context remains authoritative until the protected
+#17080 cutover. The workflow change alone cannot activate the replacement.
 
 ## PR integration comparison identity
 
@@ -130,30 +115,42 @@ never infer success from emptiness.
 
 ## When it runs
 
-- Every PR targeting `master` or `main`.
-- No path filter is applied: docs-only, policy-only, workflow-only, and code
-  PRs all run the RIPR proof workflow so every merge has current proof receipts.
-- Draft PRs are skipped while draft, then the explicit `ready_for_review`
-  trigger runs the workflow before the PR can merge.
-- Manual via `workflow_dispatch`.
-- Labels can still route deeper or more expensive evidence lanes elsewhere, but
-  this proof workflow is no longer label-gated.
-
----
+- Monday at 11:23 UTC on the default branch, or explicit
+  `workflow_dispatch` with `seed_cache=true` on canonical main/master.
+  Select a campaign after analyzer, suppression or policy changes. Both paths
+  use the immutable event SHA and a single Ubuntu worker for at most
+  90 minutes. One campaign may run and one replacement may wait. GitHub
+  coalesces older pending requests. An active campaign is never cancelled by
+  a newer request. The scheduled success callback alone can propose badge
+  changes. It consumes the same run attempt, head and versioned receipt.
+- Retain `ripr-campaign-<attempt>-<sha>-<clean|findings>` for 30 days.
+  Run `python3 scripts/ci/ripr_campaign_status.py` to see the newest requested,
+  newest completed and newest clean analyzed subjects. Missing, expired,
+  cancelled, malformed and failed evidence cannot establish clean status.
+  A completed subject older than eight days is stale. Inspect the linked run
+  and re-request a campaign if no recent result exists.
+- The CI maintainer owns overdue and failed runs. Inspect the receipt's
+  `top_active_files` and `top_active_gap_kinds`, open or update a defect
+  linked to #16126 with SHA, run URL, evidence and explicit severity, and
+  assign a product owner. Escalate release-impacting findings to that owner
+  before release. Add a regression test or repair the selector when the
+  missing property belongs in qualification. The issue stays open until
+  verified on a later analyzed subject.
+- A manual diagnostic with `seed_cache=false` needs both `base_sha` and
+  `head_sha`. It runs the retained differential diagnostic and does not
+  establish a weekly campaign result.
 
 ## Behavior
 
-- When a ripr evidence lane is killed by platform runner teardown instead of
-  failing on findings (#6807, #12563, #12771, #16431), the gate classifies the
-  lane log through `scripts/ci/classify-ripr-lane-termination` and emits a
-  machine-checkable `RIPR_GATE_VERDICT` into its run log. The boundary: a
-  genuine gap receipt ("quality gate failed") always classifies ripr-failure,
-  so real reds are never auto-retried; only positive teardown evidence yields
-  `classification=infra-no-proof`, handed to `ripr-infra-retry.yml` strictly as
-  data for exactly one automatic same-head retry while run attempt is 1. A
-  second eviction surfaces `RIPR_GATE_VERDICT=not-proven-infra-retry-exhausted`
-  loudly and falls back to the documented manual rerun. The gate never greens
-  on absent evidence.
+The weekly campaign uses `cargo xtask ripr-plus` once, validates the fresh
+packet's schema, source and raw counts, then uploads the baseline and badge
+producer. Actionable findings remain distinct from instrument failures.
+The following applies to the retained manual differential diagnostic.
+
+- The historical gate classifies platform teardown with
+  `scripts/ci/classify-ripr-lane-termination`. A genuine gap receipt remains
+  a failure. A positive teardown marker yields `classification=infra-no-proof`.
+  Automatic retry is retired. A manual rerun must retain the requested input.
   When the bounded lane-log fetch fails or comes back with neither a receipt
   nor teardown markers (#16431), the gate falls back to API-side evidence for
   the same lane job — its check-run annotations (including the hosted-runner
@@ -227,32 +224,37 @@ never infer success from emptiness.
   sorting and truncation, so excluded seams cannot crowd out a production seam
   from the named-evidence list. Findings with no resolvable path are never
   classified non-production (fail closed).
-- In CI, review guidance has an explicit timeout. When the guidance pass does
-  not finish, the harness emits an `incomplete` receipt that names the
-  gate-actionable seams (`reachable_unrevealed` / `no_static_path`) from the
-  completed diff-scoped raw check, so the quality gate blocks on named
-  file/line/seam evidence instead of an unnameable count (#10054). The
-  suggested-proof text on these fallback names is generic, not
-  analyzer-derived, and the receipt warning says so. Only when the raw check
-  is also unavailable does the gate report the missing repair packet.
+- In an explicit diagnostic, the completed diff-scoped raw check owns its new-gap verdict.
+  review guidance is advisory. Timeout, absence, or an oversized guidance pass
+  leaves an `incomplete` advisory receipt but adds no independent blocker.
+  Actionable raw gaps still block on named file/line/seam evidence when fallback
+  guidance can supply it. Missing, stale, malformed, or required-scope partial
+  analysis remains `NOT_PROVEN` and blocks, including every limitation that names
+  a Rust path. A bounded `language_scope_unsupported` limitation confined to a
+  non-Rust file, or RIPR 0.11.0's `language_adapter_unavailable` limitation for
+  the named Python-preview absence, does not add a blocker when the required raw
+  gap count is zero; its reason remains visible rather than being relabelled as
+  clean. Other adapter-unavailable limitations still block. Fallback
+  suggested-proof text is generic, not analyzer-derived, and the advisory receipt
+  warning says so.
+- The raw count remains authoritative in both `enforce-new-ripr` and `enforce`.
+  Guidance declaring no changed production files cannot override a positive raw
+  count: production exclusions belong to the counted producer basis. Current,
+  auditable `static_limitation` cards remain advisory and appear as unspent
+  identities in JSON and Markdown. Matching head/base, file/line, or the number
+  of guidance cards does not prove that they identify the counted raw findings.
+  Until a producer-backed per-finding join exists, the gate grants no
+  static-limitation clearing credit (#18412). The full hosted-16619 regression
+  retains all three raw blockers and reports zero cleared findings.
 - Emits non-blocking warning annotations from `comments[]` only.
 - Produces mutation-routing evidence under
   `target/xtask/impacted-evidence/`.
 - Uploads the `ripr-pr-evidence` artifact with required-artifact semantics.
 - Appends `target/ripr/pr/summary.md` and
   `target/receipts/quality/quality-gate-ripr.md` to the GitHub step summary.
-- Queues newer PR heads behind an active RIPR run. RIPR is evidence production,
-  so normal synchronization must not terminate the current analysis and turn
-  the resulting no-verdict into a false required-check failure. A lane that is
-  still externally or manually cancelled remains blocking because it produced
-  no proof.
-
-The evaluated `HEAD` in CI is a merge-test ref. It is not silently presented as
-the contributor's PR head: PR runs pass both identities to `xtask`, while
-`merge_group` runs record a null PR head because one queue ref can contain more
-than one PR.
-
----
+- Keeps active diagnostics isolated from campaign coalescing. Cancelled
+  or interrupted diagnostics establish no proof. Historical PR and group
+  operand forms remain covered by integration tests for rollback.
 
 ## Suppressions
 
@@ -286,31 +288,25 @@ Current suppressed non-production proof surfaces include:
 
 ---
 
-## Promotion path
+## Policy changes
 
-| PR | What happens |
-|---:|---|
-| 1 | Unfiltered ready-for-review workflow routing plus current RIPR receipts; no CI enforcement. |
-| 8 | Blocking new-gap gate for diff-scoped RIPR PR evidence and receipt freshness. |
-| Later | Total RIPR+ unresolved count reaches zero, then full `quality-gate --mode enforce` becomes blocking. |
-
-This slice blocks new RIPR gaps and stale or missing RIPR proof receipts. It does
-not require repo-wide RIPR+ total zero; that remains exception-backed until the
-burn-down closes.
-
----
+Any restoration of mandatory repository scans needs a fresh coverage and
+cost decision, a reachable protected producer, and a coordinated ruleset
+transition. Advisory campaign findings have no retroactive merge effect.
 
 ## Toolchain
 
-`rust-toolchain.toml` pins `1.95.0`. The workflow installs `ripr` `0.10.0` as
-the current advisory version for this lane.
+`rust-toolchain.toml` pins `1.100.0`. The workflow installs `ripr` `0.11.0` as
+the current advisory version for this lane, built from
+`https://github.com/EffortlessMetrics/ripr-swarm.git` at revision
+`9b9143798615bbf1a14c2dbd23a2359a29942078`.
 
 ---
 
 ## Running locally
 
 ```bash
-cargo install ripr --version 0.10.0 --locked
+cargo install ripr --git https://github.com/EffortlessMetrics/ripr-swarm.git --rev 9b9143798615bbf1a14c2dbd23a2359a29942078 --locked
 ripr doctor
 cargo xtask ripr-pr --base origin/HEAD --head HEAD --pr-head "$PR_HEAD_SHA"
 cargo xtask ripr-plus --receipt target/receipts/quality/ripr-plus.json
