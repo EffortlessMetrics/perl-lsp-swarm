@@ -243,6 +243,41 @@ class Transfer(unittest.TestCase):
         self.assertEqual(group.count("python:test_dap_scorecard_runtime"), 1)
         self.assertTrue({"python:" + name for name in p.DAP_TESTS}.issubset(group))
 
+    def test_public_api_optimization_is_local_to_the_pinned_tool_install(self):
+        key = "CARGO_PROFILE_RELEASE_OPT_LEVEL"
+        install = ("cargo", "install", "cargo-public-api", "--locked", "--version", "0.50.1")
+        filter_args = (sys.executable, "scripts/ci/native_suites.py", Path("proof/api-filter.json"))
+        steps = [
+            (*filter_args, "test_public_api_filter"),
+            ("rustup", "toolchain", "install", "nightly", "--profile", "minimal"),
+            install,
+            ("just", "public-api-check"),
+        ]
+
+        def attempt(caller, fail):
+            seen = []
+
+            def invoke(argv, *, check, env=None):
+                self.assertTrue(check)
+                self.assertEqual(dict(os.environ), caller)
+                expected = {**caller, key: "0"} if argv == install else caller
+                self.assertEqual(dict(os.environ if env is None else env), expected)
+                seen.append(argv)
+                if fail and argv == install:
+                    raise subprocess.CalledProcessError(1, argv)
+
+            with patch.dict(os.environ, caller, clear=True), patch.object(p.subprocess, "run", invoke):
+                outcome = self.assertRaises(subprocess.CalledProcessError) if fail else contextlib.nullcontext()
+                with outcome:
+                    p.run_control("public-api", {}, Path("proof"))
+                self.assertEqual(dict(os.environ), caller)
+                self.assertEqual(seen, steps[:3] if fail else steps)
+
+        for caller in ({"CARGO_HOME": "tools"}, {"CARGO_HOME": "tools", key: "2"}):
+            for fail in (False, True):
+                with self.subTest(caller=caller, fail=fail):
+                    attempt(caller, fail)
+
     def test_trigger_and_security_controls_are_checked_by_the_protected_source(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(native_trusted, "invoke") as call:
             base, out = Path(tmp) / "protected", Path(tmp) / "out"

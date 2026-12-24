@@ -660,7 +660,9 @@ def run_control(check, packet, output):
     elif check == "public-api":
         tests(["test_public_api_filter"], output / "api-filter.json")
         run("rustup", "toolchain", "install", "nightly", "--profile", "minimal")
-        run("cargo", "install", "cargo-public-api", "--locked", "--version", "0.50.1")
+        # Skip optimization only while building the short-lived API checker (#19795).
+        install_env = {**os.environ, "CARGO_PROFILE_RELEASE_OPT_LEVEL": "0"}
+        run("cargo", "install", "cargo-public-api", "--locked", "--version", "0.50.1", env=install_env)
         run("just", "public-api-check")
     elif check.startswith("policy:"):
         from validate_policy_checks_inventory import check_paths
