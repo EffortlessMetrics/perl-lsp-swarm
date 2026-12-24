@@ -227,27 +227,12 @@ fn pull_request_activity_types(workflow: &str) -> Option<Vec<&str>> {
     })
 }
 
-const PUBLIC_API_POLICY_INPUTS: [&str; 7] = [
-    "justfile",
-    "docs/ci/labels.md",
-    ".github/ci-config.yml",
-    "scripts/gh/ensure-labels.sh",
-    "scripts/tests/test-public-api-ratchet.sh",
-    "scripts/tests/test-public-api-label.sh",
-    "xtask/tests/public_api_pr_gating_workflow.rs",
-];
-
 fn workflow_policy_covers_public_api_inputs(workflow: &str) -> bool {
-    let Some(pull_request) = event_section(workflow, "pull_request") else {
-        return false;
-    };
-    let Some(push) = event_section(workflow, "push") else {
-        return false;
-    };
-    PUBLIC_API_POLICY_INPUTS.iter().all(|path| {
-        let watched = format!("      - '{path}'");
-        pull_request.matches(&watched).count() == 1 && push.matches(&watched).count() == 1
-    }) && workflow.matches("name: Install just for executable recipe proofs").count() == 1
+    event_section(workflow, "workflow_dispatch").is_some()
+        && event_section(workflow, "pull_request").is_none()
+        && event_section(workflow, "push").is_none()
+        && event_section(workflow, "merge_group").is_none()
+        && workflow.matches("name: Install just for executable recipe proofs").count() == 1
         && workflow.matches("uses: taiki-e/install-action@").count() == 1
         && workflow.matches("name: Public API trigger label contract").count() == 1
         && workflow
@@ -832,11 +817,15 @@ fn ci_yml_runs_both_compatibility_rails_on_pull_requests() -> Result<(), Box<dyn
         "public-api-pr is the hard ratchet and must propagate breakage"
     );
     assert!(
-        semver.contains("continue-on-error: true"),
-        "semver-pr stays advisory until #2266's confidence window closes"
+        !semver.contains("continue-on-error: true"),
+        "semver-pr must propagate detected breaks for a truthful conclusion (#17208); merge posture stays advisory via required=false"
     );
     assert!(
-        semver.contains("cargo-semver-checks --version 0.47.0 --locked"),
+        semver.contains("bash scripts/ci/semver_pr_check.sh"),
+        "semver-pr must delegate to the shared check script exercised by scripts/ci/test_semver_pr_check.py"
+    );
+    assert!(
+        semver.contains("cargo-semver-checks --version 0.51.0 --locked"),
         "semver-pr must pin the same cargo-semver-checks version as the nightly lane"
     );
     assert!(
@@ -915,50 +904,31 @@ fn scope_selection_is_job_level_and_never_label_gated() -> Result<(), Box<dyn st
 }
 
 #[test]
-fn registry_records_the_new_advisory_contexts() -> Result<(), Box<dyn std::error::Error>> {
+fn selected_group_owns_the_api_ratchet_and_nightly_retains_compatibility()
+-> Result<(), Box<dyn std::error::Error>> {
     let root = project_root()?;
     let policy = read(&root, ".ci/policies/required-checks.toml")?;
-
-    for (context, job) in [
-        ("Public API Surface (facade PR)", "public-api-pr"),
-        ("Semver Compatibility (facade PR)", "semver-pr"),
-    ] {
-        let row_start = policy
-            .find(&format!("name = \"{context}\""))
-            .ok_or_else(|| format!("required-checks.toml must inventory {context}"))?;
-        let row = &policy[row_start..];
-        let row_end = row.find("[[checks]]").unwrap_or(row.len());
-        let row = &row[..row_end];
-        assert!(row.contains(&format!("job = \"{job}\"")), "{context} binds {job}");
-        assert!(
-            row.contains("required = false"),
-            "{context} starts advisory; ruleset promotion is a separate owner act"
-        );
-        // Contract-model classification: both rails are preconditioned jobs
-        // (event + preflight + run_ci), so applicability is "conditional" per
-        // validate_gate_enforcement_contract.py; scoped-noop green settlement
-        // happens at the step level inside each job.
-        assert!(
-            row.contains("applicability = \"conditional\""),
-            "{context} follows the prerequisite-selected applicability convention"
-        );
-        if job == "public-api-pr" {
-            assert!(
-                row.contains("events = [\"pull_request\", \"push\"]"),
-                "{context} must be reachable on pull_request and push (#16815)"
-            );
-            assert!(
-                row.contains("#16815"),
-                "{context} policy reason must name the main-push ratchet claim"
-            );
-        } else {
-            assert!(
-                row.contains("events = [\"pull_request\"]") && !row.contains("\"push\""),
-                "{context} stays pull_request-only"
-            );
+    for context in ["Public API Surface (facade PR)", "Semver Compatibility (facade PR)"] {
+        if policy.contains(&format!("name = \"{context}\"")) {
+            return Err(format!("{context} is not an active event producer").into());
         }
     }
-
+    let native = read(&root, "scripts/ci/native_policy.py")?;
+    for obligation in [
+        "facade_scope(paths, base)",
+        "result.append(\"public-api\")",
+        "run(\"just\", \"public-api-check\")",
+    ] {
+        if !native.contains(obligation) {
+            return Err(format!("missing native ratchet obligation {obligation}").into());
+        }
+    }
+    let nightly = read(&root, ".github/workflows/ci-nightly.yml")?;
+    for command in ["cargo semver-checks", "inputs.run_semver", "inputs.run_public_api"] {
+        if !nightly.contains(command) {
+            return Err(format!("lost explicit compatibility proof {command}").into());
+        }
+    }
     Ok(())
 }
 
@@ -1231,14 +1201,10 @@ fn nightly_public_api_label_is_governed_and_provisioned() -> Result<(), Box<dyn 
 {
     let root = project_root()?;
     let nightly = read(&root, ".github/workflows/ci-nightly.yml")?;
-    let activities = pull_request_activity_types(&nightly)
-        .ok_or("ci-nightly.yml must declare pull_request activity types")?;
-    let expected_activities = ["opened", "synchronize", "reopened", "ready_for_review", "labeled"];
-    if activities != expected_activities {
-        return Err(format!(
-            "public API label authorization must use the bounded activity set; got {activities:?}"
-        )
-        .into());
+    if event_section(&nightly, "pull_request").is_some()
+        || event_section(&nightly, "merge_group").is_some()
+    {
+        return Err("labels must not allocate an independent nightly build".into());
     }
     if !nightly.contains(
         "group: ci-nightly-${{ github.event.pull_request.number || github.ref }}",
@@ -1266,11 +1232,14 @@ fn nightly_public_api_label_is_governed_and_provisioned() -> Result<(), Box<dyn 
     if job_has_effective_read_only_permissions(&workflow_write, "public-api-check") {
         return Err("a workflow-level write permission must fail the authority oracle".into());
     }
-    let without_labeled = nightly.replace(", labeled", "");
-    let without_labeled_activities = pull_request_activity_types(&without_labeled)
-        .ok_or("labeled-removal fixture must retain a pull_request activity list")?;
-    if without_labeled_activities.contains(&"labeled") {
-        return Err("removing labeled activity must fail the dispatch contract".into());
+    // Keep the old label parser's negative controls for rollback.
+    let without_labeled =
+        "name: fixture\n\non:\n  pull_request:\n    types: [opened]\n  schedule:\n";
+    if pull_request_activity_types(without_labeled)
+        .ok_or("fixture activity list")?
+        .contains(&"labeled")
+    {
+        return Err("missing labels cannot satisfy the historical selector".into());
     }
     for false_positive in ["unlabeled", "labeled-extra"] {
         let fixture = format!(
@@ -1444,25 +1413,11 @@ fn nightly_public_api_label_is_governed_and_provisioned() -> Result<(), Box<dyn 
             "workflow policy must cover and execute every public API authority input".into()
         );
     }
-    for input in PUBLIC_API_POLICY_INPUTS {
-        let without_input = policy.replace(&format!("      - '{input}'\n"), "");
-        if workflow_policy_covers_public_api_inputs(&without_input) {
-            return Err(
-                format!("removing {input} coverage must fail the recurrence contract").into()
-            );
+    for event in ["pull_request", "push", "merge_group"] {
+        let with_event = policy.replace("on:\n", &format!("on:\n  {event}:\n"));
+        if workflow_policy_covers_public_api_inputs(&with_event) {
+            return Err(format!("manual policy unexpectedly admits {event}").into());
         }
-    }
-    let watched = "      - 'justfile'\n";
-    let push_section =
-        event_section(&policy, "push").ok_or("Workflow Policy must retain a push mapping")?;
-    let push_without_watched = push_section.replacen(watched, "", 1);
-    let unbalanced = policy.replacen(push_section, &push_without_watched, 1).replacen(
-        watched,
-        &format!("{watched}{watched}"),
-        1,
-    );
-    if workflow_policy_covers_public_api_inputs(&unbalanced) {
-        return Err("duplicate pull_request coverage must not replace missing push coverage".into());
     }
     for executable_proof in [
         "      - name: Install just for executable recipe proofs\n",

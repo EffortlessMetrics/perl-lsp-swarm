@@ -70,20 +70,16 @@ mod tests {
         }
     }
 
-    fn fast_command() -> Command {
-        #[cfg(windows)]
-        {
-            let mut cmd = Command::new("powershell");
-            cmd.args(["-NoProfile", "-Command", "[Console]::Out.Write('hello')"]);
-            cmd
-        }
+    #[cfg(windows)]
+    mod windows;
+    #[cfg(windows)]
+    use windows::{fast_command, stderr_command};
 
-        #[cfg(not(windows))]
-        {
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", "printf hello"]);
-            cmd
-        }
+    #[cfg(not(windows))]
+    fn fast_command() -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf hello"]);
+        cmd
     }
 
     fn guaranteed_nonzero_exit_command() -> Command {
@@ -129,20 +125,11 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     fn stderr_command() -> Command {
-        #[cfg(windows)]
-        {
-            let mut cmd = Command::new("powershell");
-            cmd.args(["-NoProfile", "-Command", "[Console]::Error.Write('diagnostic')"]);
-            cmd
-        }
-
-        #[cfg(not(windows))]
-        {
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", "printf diagnostic >&2"]);
-            cmd
-        }
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf diagnostic >&2"]);
+        cmd
     }
 
     #[test]
@@ -187,46 +174,45 @@ mod tests {
         }
     }
 
-    /// #17305 regression guard: a spawned child's stdin reaches EOF.
-    ///
-    /// The child reads its whole stdin before printing. Under the fixed helper
-    /// the stdin is the null device, so the read ends immediately. If the
-    /// helper ever stops pinning `Stdio::null()`, the child inherits this
-    /// process's stdin (a live pipe or console under `cargo test`), the read
-    /// blocks, and the short deadline turns the regression into a timeout
-    /// failure instead of a hang.
+    /// #17305: the child must read EOF even when given an open input pipe.
     #[test]
-    fn unit_child_stdin_reaches_eof_instead_of_inheriting_the_transport() {
-        #[cfg(windows)]
-        let cmd = {
-            let mut cmd = Command::new("powershell");
-            cmd.args([
-                "-NoProfile",
-                "-Command",
-                "$null = [Console]::In.ReadToEnd(); [Console]::Out.Write('stdin-eof')",
-            ]);
-            cmd
-        };
+    fn unit_child_stdin_reaches_eof_instead_of_inheriting_the_transport()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
 
-        #[cfg(not(windows))]
-        let cmd = {
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", "cat > /dev/null; printf stdin-eof"]);
-            cmd
-        };
+        const CHILD: &str = "PERL_LSP_COMMAND_TIMEOUT_EOF_CHILD";
+        const MARKER: &[u8] = b"stdin-eof";
+        if std::env::var_os(CHILD).is_some() {
+            // A successful zero-byte read into a nonempty buffer proves EOF.
+            // A read error or any input must not produce the success marker.
+            assert_eq!(std::io::stdin().read(&mut [0; 1])?, 0);
+            // libtest writes its own progress to stdout.
+            std::io::stderr().write_all(MARKER)?;
+            return Ok(());
+        }
 
+        let (_, module) = module_path!().split_once("::").ok_or("missing test module")?;
+        let name =
+            format!("{module}::unit_child_stdin_reaches_eof_instead_of_inheriting_the_transport");
+        let (reader, writer) = std::io::pipe()?;
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .stdin(reader);
+
+        // Keep the writer alive so removing the null-stdin override blocks
+        // on the read, even if cargo itself has closed stdin (#17317).
         let start = Instant::now();
         let result = run_command_with_timeout(cmd, 10);
-
-        assert!(
-            result.as_ref().is_ok_and(|output| output.stdout == b"stdin-eof"),
-            "child must observe EOF on stdin and complete: {result:?}"
-        );
-        // Well under the deadline; a blocked stdin read burns the full budget.
+        drop(writer);
+        let output = result.map_err(|err| format!("child must observe EOF on stdin: {err}"))?;
+        assert!(output.status.success(), "EOF child failed: {output:?}");
+        assert_eq!(output.stderr, MARKER);
         assert!(
             start.elapsed() < Duration::from_secs(9),
             "stdin reader must not approach the timeout: {:?}",
             start.elapsed()
         );
+        Ok(())
     }
 }

@@ -246,7 +246,7 @@ def validate_static_contract(source: list[str]) -> None:
     # its step's command text is longer than the command. `field` already
     # drops comment lines, so a command named only in prose still fails here.
     commands = [field(step, "run", 8) or "" for step in workflow_steps(seed)]
-    for command in ('cargo install ripr --version "$RIPR_VERSION" --locked',
+    for command in ('cargo install ripr --git "$RIPR_GIT_REPOSITORY" --rev "$RIPR_GIT_REV" --locked',
                     'cargo build -p xtask --locked',
                     # #16126: the seed must actually produce the fact cache it
                     # saves. Without this the save step stores an empty
@@ -498,11 +498,13 @@ class RiprCacheAuthorityTests(unittest.TestCase):
         condition = field(router, "if", 4) or ""
         self.assertEqual(EXPECTED_ROUTER, condition)
 
-    def test_self_test_trigger_reaches_this_contract(self) -> None:
-        trigger = block(self_test_lines(), "on", 0)
-        pull_request = block(trigger, "pull_request", 2)
-        paths = block(pull_request, "paths", 4)
-        self.assertIn("      - 'scripts/ci/test_ripr_cache_authority_15055.py'", paths)
+    def test_manual_self_test_and_qualification_keep_the_contract(self) -> None:
+        source = self_test_lines()
+        trigger = block(source, "on", 0)
+        self.assertIn("  workflow_dispatch: {}", trigger)
+        self.assertNotIn("  pull_request:", trigger)
+        self.assertIn("run: python3 -m unittest scripts/ci/test_ripr_cache_authority_15055.py",
+                      {line.strip() for line in source})
 
     def test_seed_is_one_canonical_writer_and_analysis_is_restore_only(self) -> None:
         steps = cache_steps(self.source)
@@ -601,7 +603,7 @@ class RiprCacheAuthorityTests(unittest.TestCase):
                 1,
             ),
         }
-        for command in ('cargo install ripr --version "$RIPR_VERSION" --locked',
+        for command in ('cargo install ripr --git "$RIPR_GIT_REPOSITORY" --rev "$RIPR_GIT_REV" --locked',
                         'cargo build -p xtask --locked',
                         SEED_SCAN):
             mutations[f"seed omits {command}"] = text.replace(
@@ -630,8 +632,8 @@ class RiprCacheAuthorityTests(unittest.TestCase):
             "", 1
         )
         mutations["fact cache path returns to a job-level env"] = text.replace(
-            "    env:\n      RIPR_VERSION: \"0.10.0\"\n",
-            "    env:\n      RIPR_VERSION: \"0.10.0\"\n"
+            "    env:\n      RIPR_VERSION: \"0.11.0\"\n",
+            "    env:\n      RIPR_VERSION: \"0.11.0\"\n"
             "      RIPR_CACHE_DIR: ${{ runner.temp }}/ripr-facts\n", 1
         )
         mutations["self-hosted lane loses its durable fact cache path"] = text.replace(
