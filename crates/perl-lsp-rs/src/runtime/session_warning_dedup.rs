@@ -103,7 +103,7 @@ pub(crate) enum SessionWarningFamily {
     ProjectConfig,
     /// Core-module goto-definition notices (subject: module name,
     /// fingerprinted). Per-module, not per-session: F12 on `strict` must not
-    /// silence the notice for `warnings` (#16666).
+    /// silence the notice for `warnings` (#16551).
     CoreModuleNotice,
 }
 
@@ -345,10 +345,7 @@ mod tests {
         assert_eq!(state.cap, 2, "the returned state must carry the configured cap");
         assert_eq!(state.note(identity("strict")), SessionWarningDecision::EmitFirst);
         assert_eq!(state.note(identity("warnings")), SessionWarningDecision::EmitFirst);
-        assert_eq!(
-            state.note(identity("utf8")),
-            SessionWarningDecision::EmitWithoutRetaining
-        );
+        assert_eq!(state.note(identity("utf8")), SessionWarningDecision::EmitWithoutRetaining);
         assert_eq!(state.seen.len(), 2);
         assert_eq!(state.emitted_without_retaining, 1);
     }
@@ -369,14 +366,8 @@ mod tests {
         );
         assert_eq!(store.note(identity("strict")), SessionWarningDecision::EmitFirst);
         assert_eq!(store.note(identity("warnings")), SessionWarningDecision::EmitFirst);
-        assert_eq!(
-            store.note(identity("utf8")),
-            SessionWarningDecision::EmitWithoutRetaining
-        );
-        assert_eq!(
-            store.note(identity("utf8")),
-            SessionWarningDecision::EmitWithoutRetaining
-        );
+        assert_eq!(store.note(identity("utf8")), SessionWarningDecision::EmitWithoutRetaining);
+        assert_eq!(store.note(identity("utf8")), SessionWarningDecision::EmitWithoutRetaining);
         assert_eq!(store.note(identity("strict")), SessionWarningDecision::Suppress);
         let counters = store.counters();
         assert_eq!(counters.entries, 2);

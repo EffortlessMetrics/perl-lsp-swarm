@@ -226,7 +226,7 @@ fn critic_configuration_clear_preserves_the_engine_availability_identity() {
 
 /// The closed core-module catalog has 34 names; the core-module family cap
 /// (64) must retain all of them, otherwise the last modules would repeat
-/// their notice on every F12 (#16666).
+/// their notice on every F12 (#16551).
 #[test]
 fn core_module_notice_retains_the_full_closed_module_set() {
     const CLOSED_MODULE_SET: [&str; 34] = [

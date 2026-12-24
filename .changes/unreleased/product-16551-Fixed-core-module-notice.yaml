@@ -9,6 +9,6 @@ body: >-
   module stay silent.
 time: 2026-11-14T00:00:00Z
 custom:
-  PR: "16666"
+  PR: "19424"
   Slug: core-module-notice-per-module
   Breaking: "no"

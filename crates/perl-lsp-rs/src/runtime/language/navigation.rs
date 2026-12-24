@@ -1918,14 +1918,17 @@ impl LspServer {
     }
 
     /// Emit the core-module goto-definition notice at most once per module
-    /// per server session. Returns whether *this* call emitted (#16551, #16666).
+    /// per server session. Returns whether *this* call queued it for
+    /// the client (#16551).
     ///
     /// Dedup is per module through the typed session-warning store,
     /// fingerprinted on the module name: F12 on `strict` does not silence
-    /// `warnings`, while a repeat on the same module stays silent. A failed
-    /// send rolls the retention back, so the notice can retry next time.
+    /// `warnings`, while a repeat on the same module stays silent. A refused
+    /// send returns `false` and rolls the retention back, so the notice can
+    /// retry next time.
     fn emit_core_module_notice_once(&self, module_name: &str) -> bool {
-        let decision = self.session_warning_dedup.emit_once_with(
+        let mut queued = false;
+        self.session_warning_dedup.emit_once_with(
             super::super::session_warning_dedup::SessionWarningFamily::CoreModuleNotice,
             super::super::session_warning_dedup::SessionWarningIdentity::fingerprinted(
                 super::super::session_warning_dedup::SessionWarningCode::CoreModuleGotoDefNotice,
@@ -1933,18 +1936,20 @@ impl LspServer {
                 module_name,
             ),
             || {
-                self.log_message(
-                    crate::runtime::window::MessageType::Info,
-                    &format!(
-                        "'{module_name}' is a Perl core module. \
-                         No source file is available for goto-definition. \
-                         Use hover (K) to view documentation."
-                    ),
-                )
-                .is_ok()
+                queued = self
+                    .log_message(
+                        crate::runtime::window::MessageType::Info,
+                        &format!(
+                            "'{module_name}' is a Perl core module. \
+                             No source file is available for goto-definition. \
+                             Use hover (K) to view documentation."
+                        ),
+                    )
+                    .is_ok();
+                queued
             },
         );
-        !matches!(decision, super::super::session_warning_dedup::SessionWarningDecision::Suppress)
+        queued
     }
 
     /// Handle textDocument/definition request
@@ -2248,7 +2253,7 @@ impl LspServer {
                             // time the user presses F12 on `use strict`, filling the
                             // Output panel with a line they have already read. A
                             // different core module still gets its own notice, since
-                            // its name is the subject the user jumped on (#16666).
+                            // its name is the subject the user jumped on (#16551).
                             self.emit_core_module_notice_once(&module_name);
                             tracing::debug!(
                                 module = %module_name,
@@ -5911,7 +5916,7 @@ mod tests {
     }
 
     /// The core-module goto-definition notice must reach the output channel
-    /// once per module per server session, not once per F12 (#16551, #16666).
+    /// once per module per server session, not once per F12 (#16551).
     ///
     /// `window/logMessage` is a per-request action path, so an unguarded notice
     /// repeats on every jump to `use strict` and trains the user to ignore the
@@ -5969,6 +5974,20 @@ mod tests {
                     as Box<dyn std::io::Write + Send>,
             )));
         (server, bytes)
+    }
+
+    /// A notice refused by the outbound channel is neither reported as sent
+    /// nor retained, so the next request can still emit it.
+    #[test]
+    fn core_module_notice_refused_by_the_channel_is_not_retained() {
+        let server = crate::runtime::LspServer::new();
+        server.outbound.close_admission();
+        assert!(!server.emit_core_module_notice_once("strict"), "a refused send is not a notice");
+        assert_eq!(
+            server.session_warning_dedup_snapshot().core_module_notice.entries,
+            0,
+            "a refused send must not silence the next attempt"
+        );
     }
 
     fn core_module_log_messages(
