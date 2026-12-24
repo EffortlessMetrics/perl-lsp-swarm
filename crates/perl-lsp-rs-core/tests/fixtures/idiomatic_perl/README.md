@@ -18,7 +18,9 @@ provider and fails if any row has ERROR severity. Warnings and hints are allowed
 ## When a file fails
 
 Fix the diagnostic, not the Perl. If the fix has to come later, add the file to
-`EXPECTED_FAILURES` in the test with an open issue number and the false codes.
+`EXPECTED_FAILURES` in the test with an open issue number and the false rows, as
+`code:line`.
 
-An entry must be deleted once its file is clean: the test fails until it is, so
-the list can only shrink. A listed file still fails on any code not in its entry.
+The rows must match exactly. A new false row fails the test, and so does a fix
+until the row is deleted, or the whole entry once the file is clean. Adding or
+removing lines in a listed file moves its row numbers too.

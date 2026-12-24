@@ -6,17 +6,17 @@
 //! scope here; only ERROR rows, the ones that say "this code is broken", fail.
 //!
 //! Files that still trip a known defect are listed in [`EXPECTED_FAILURES`].
-//! The list only shrinks: an entry whose file has become clean fails the test
-//! until the entry is deleted. See the README next to the corpus.
+//! Entries match exactly: a fix that clears a row fails the test until the row,
+//! or the whole entry once the file is clean, is deleted. See the README next to the corpus.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use perl_lsp_rs_core::providers::diagnostics::{DiagnosticSeverity, DiagnosticsProvider};
-use perl_parser::Parser;
+use perl_parser_core::parse_source_with_regex_analysis;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -25,58 +25,106 @@ struct ExpectedFailure {
     file: &'static str,
     /// Open issue that tracks the defect.
     issue: u32,
-    /// ERROR codes the defect produces. Any other ERROR code is a regression.
-    codes: &'static [&'static str],
+    /// Every false ERROR row in the file, as `code:line` in source order. The match is
+    /// exact, so neither a new row nor a fixed one goes unnoticed.
+    rows: &'static [&'static str],
 }
 
 const EXPECTED_FAILURES: &[ExpectedFailure] = &[
-    ExpectedFailure { file: "bareword_filehandle.pl", issue: 19811, codes: &["PL109"] },
-    ExpectedFailure { file: "config_hash.pl", issue: 19811, codes: &["PL103"] },
-    ExpectedFailure { file: "declared_sub_bareword.pl", issue: 19641, codes: &["PL109"] },
-    ExpectedFailure { file: "directory_handle.pl", issue: 19811, codes: &["PL109"] },
-    ExpectedFailure { file: "element_and_slice_access.pl", issue: 19811, codes: &["PL103"] },
-    ExpectedFailure { file: "env_element.pl", issue: 19811, codes: &["PL103"] },
-    ExpectedFailure { file: "fcntl_default_exports.pl", issue: 19811, codes: &["PL109"] },
-    ExpectedFailure { file: "fcntl_flock.pl", issue: 19811, codes: &["PL109"] },
-    ExpectedFailure { file: "file_tests_and_stat.pl", issue: 19811, codes: &["PL109"] },
-    ExpectedFailure { file: "implicit_topic.pl", issue: 19811, codes: &["PL109"] },
-    ExpectedFailure { file: "inc_lookup.pl", issue: 19811, codes: &["PL103"] },
-    ExpectedFailure { file: "posix_functions.pl", issue: 19811, codes: &["PL109"] },
-    ExpectedFailure { file: "process_globals.pl", issue: 19811, codes: &["PL103"] },
-    ExpectedFailure { file: "program_arguments.pl", issue: 19811, codes: &["PL103"] },
-    ExpectedFailure { file: "read_stdin.pl", issue: 19811, codes: &["PL109"] },
-    ExpectedFailure { file: "signal_handlers.pl", issue: 19811, codes: &["PL103", "PL105"] },
-    ExpectedFailure { file: "standard_handles.pl", issue: 19811, codes: &["PL103", "PL109"] },
+    ExpectedFailure { file: "bareword_filehandle.pl", issue: 19811, rows: &["PL109:4", "PL109:7"] },
+    ExpectedFailure { file: "config_hash.pl", issue: 19811, rows: &["PL103:7", "PL103:8"] },
+    ExpectedFailure {
+        file: "declared_sub_bareword.pl",
+        issue: 19641,
+        rows: &["PL109:6", "PL109:8"],
+    },
+    ExpectedFailure {
+        file: "directory_handle.pl",
+        issue: 19811,
+        rows: &["PL109:7", "PL109:8", "PL109:9"],
+    },
+    ExpectedFailure { file: "element_and_slice_access.pl", issue: 19811, rows: &["PL103:6"] },
+    ExpectedFailure {
+        file: "env_element.pl",
+        issue: 19811,
+        rows: &["PL103:4", "PL103:6", "PL103:6"],
+    },
+    ExpectedFailure {
+        file: "fcntl_default_exports.pl",
+        issue: 19811,
+        rows: &["PL109:6", "PL109:7", "PL109:8"],
+    },
+    ExpectedFailure {
+        file: "fcntl_flock.pl",
+        issue: 19811,
+        rows: &["PL109:7", "PL109:7", "PL109:9"],
+    },
+    ExpectedFailure { file: "file_tests_and_stat.pl", issue: 19811, rows: &["PL109:9"] },
+    ExpectedFailure { file: "implicit_topic.pl", issue: 19811, rows: &["PL109:6", "PL109:7"] },
+    ExpectedFailure {
+        file: "inc_lookup.pl",
+        issue: 19811,
+        rows: &["PL103:4", "PL103:5", "PL103:7"],
+    },
+    ExpectedFailure { file: "posix_functions.pl", issue: 19811, rows: &["PL109:8"] },
+    ExpectedFailure { file: "print_to_chosen_handle.pl", issue: 19818, rows: &["PL001:7"] },
+    ExpectedFailure { file: "process_globals.pl", issue: 19811, rows: &["PL103:6", "PL103:7"] },
+    ExpectedFailure { file: "program_arguments.pl", issue: 19811, rows: &["PL103:6"] },
+    ExpectedFailure {
+        file: "read_stdin.pl",
+        issue: 19811,
+        rows: &["PL109:4", "PL109:8", "PL109:10"],
+    },
+    ExpectedFailure {
+        file: "signal_handlers.pl",
+        issue: 19811,
+        rows: &["PL103:5", "PL103:6", "PL105:8"],
+    },
+    ExpectedFailure {
+        file: "standard_handles.pl",
+        issue: 19811,
+        rows: &["PL109:4", "PL109:5", "PL109:7"],
+    },
 ];
 
 fn corpus_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/idiomatic_perl")
 }
 
-/// ERROR-severity rows for `source`, as code -> rendered `line: message` rows.
-fn error_rows(source: &str, path: &Path) -> BTreeMap<String, Vec<String>> {
-    let output = Parser::new(source).parse_with_recovery();
+/// One ERROR-severity diagnostic.
+struct ErrorRow {
+    /// `code:line`, the identity used in [`ExpectedFailure::rows`].
+    key: String,
+    message: String,
+}
+
+/// ERROR-severity rows for `source`, in source order.
+fn error_rows(source: &str, path: &Path) -> Vec<ErrorRow> {
+    let (output, regex_analysis) = parse_source_with_regex_analysis(source).into_parts();
     let ast = Arc::new(output.ast);
     // The corpus is about code, not installation: treat every module as found.
     let every_module_resolves = |_: &str, _: usize| true;
-    let mut rows: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for diagnostic in DiagnosticsProvider::new().get_diagnostics_with_path(
-        &ast,
-        &output.diagnostics,
-        source,
-        Some(&every_module_resolves),
-        &[],
-        Some(path),
-    ) {
-        if diagnostic.severity == DiagnosticSeverity::Error {
-            let line =
-                source.bytes().take(diagnostic.range.0).filter(|byte| *byte == b'\n').count() + 1;
-            rows.entry(diagnostic.code.unwrap_or_else(|| "(no code)".to_string()))
-                .or_default()
-                .push(format!("line {line}: {}", diagnostic.message));
-        }
-    }
-    rows
+    let mut errors = DiagnosticsProvider::new()
+        .with_regex_analysis(Arc::new(regex_analysis))
+        .get_diagnostics_with_path(
+            &ast,
+            &output.diagnostics,
+            source,
+            Some(&every_module_resolves),
+            &[],
+            Some(path),
+        );
+    errors.retain(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error);
+    errors.sort_by(|a, b| (a.range.0, &a.code).cmp(&(b.range.0, &b.code)));
+    errors
+        .into_iter()
+        .map(|diagnostic| {
+            let before = source.bytes().take(diagnostic.range.0);
+            let line = before.filter(|byte| *byte == b'\n').count() + 1;
+            let code = diagnostic.code.as_deref().unwrap_or("(no code)");
+            ErrorRow { key: format!("{code}:{line}"), message: diagnostic.message }
+        })
+        .collect()
 }
 
 #[test]
@@ -92,20 +140,24 @@ fn idiomatic_perl_has_no_error_diagnostics() -> TestResult {
         let file =
             path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let rows = error_rows(&fs::read_to_string(&path)?, &path);
-        let known = EXPECTED_FAILURES.iter().find(|known| known.file == file);
+        let shown: Vec<String> =
+            rows.iter().map(|row| format!("{} {}", row.key, row.message)).collect();
+        let shown = shown.join("; ");
+        let keys: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
 
-        if let Some(known) = known
-            && rows.is_empty()
-        {
-            problems.push(format!(
+        match EXPECTED_FAILURES.iter().find(|known| known.file == file) {
+            Some(known) if rows.is_empty() => problems.push(format!(
                 "{file}: now clean. Delete its EXPECTED_FAILURES entry (#{}).",
                 known.issue
-            ));
-        }
-        for (code, messages) in &rows {
-            if !known.is_some_and(|known| known.codes.contains(&code.as_str())) {
-                problems.push(format!("{file}: false {code}: {}", messages.join("; ")));
+            )),
+            Some(known) if keys != known.rows => problems.push(format!(
+                "{file}: false ERROR rows changed (#{}). Expected {:?}, got {keys:?}: {shown}",
+                known.issue, known.rows
+            )),
+            None if !rows.is_empty() => {
+                problems.push(format!("{file}: false ERROR rows: {shown}"));
             }
+            _ => {}
         }
         seen.insert(file);
     }
@@ -129,14 +181,13 @@ fn idiomatic_perl_has_no_error_diagnostics() -> TestResult {
 /// Control: the gate means nothing if this pipeline never reports an ERROR.
 #[test]
 fn broken_perl_still_has_error_diagnostics() {
-    let path = Path::new("control.pl");
+    let keys = |source: &str| -> Vec<String> {
+        error_rows(source, Path::new("control.pl")).into_iter().map(|row| row.key).collect()
+    };
 
-    let undeclared = error_rows("use strict;\nuse warnings;\nprint $undeclared;\n", path);
-    assert!(undeclared.contains_key("PL103"), "undeclared variable: {undeclared:?}");
-
-    let bareword = error_rows("use strict;\nuse warnings;\nmy $x = nonsense;\n", path);
-    assert!(bareword.contains_key("PL109"), "strict-subs bareword: {bareword:?}");
-
-    let syntax = error_rows("my $x = ;\n", path);
-    assert!(!syntax.is_empty(), "syntax error must be reported");
+    assert_eq!(keys("use strict;\nuse warnings;\nprint $undeclared;\n"), ["PL103:3"]);
+    assert_eq!(keys("use strict;\nuse warnings;\nmy $x = nonsense;\n"), ["PL109:3"]);
+    assert!(!keys("my $x = ;\n").is_empty(), "syntax error must be reported");
+    // Needs the parser-retained regex table, as the server passes it.
+    assert!(!keys("my $x = 'a' =~ m/a/k;\n").is_empty(), "bad regex modifier must be reported");
 }
