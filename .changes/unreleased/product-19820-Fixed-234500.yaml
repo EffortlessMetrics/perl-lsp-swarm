@@ -1,0 +1,15 @@
+project: product
+component: Performance and reliability
+kind: Fixed
+body: >-
+  When the editor and server lose sync on a file, renaming a symbol from
+  another file is now refused instead of returning edits based on
+  out-of-date text, and renaming a module file skips the affected file with a
+  warning. Workspace symbols, selection ranges, inline values, signature help
+  and type hierarchy also stop answering from the old text until the file is
+  resent or reopened.
+time: 2026-12-24T23:45:00Z
+custom:
+  PR: 19820
+  Slug: full-sync-stale-answers
+  Breaking: "no"
