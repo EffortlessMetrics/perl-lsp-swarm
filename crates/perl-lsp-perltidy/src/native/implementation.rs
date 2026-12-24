@@ -128,12 +128,12 @@ impl NativeFormatter {
         // are literal bytes, not code: never reindent them and never let
         // their contents move the block stack.
         let literal_lines = preserve_region_lines(source);
-        let unterminated_lines = unterminated_statement_lines(source);
+        let line_statements = line_statements(source);
 
         for (line_index, line) in source.split_inclusive('\n').enumerate() {
             processed_lines = processed_lines.saturating_add(1);
             let (body, line_ending) = split_line_ending(line);
-            let unterminated = unterminated_lines.contains(&line_index);
+            let statement = line_statement(&line_statements, line_index);
             // Line directives are preserved exactly: Perl honors them only
             // at column zero, so reindenting one inside a block would
             // change source-location semantics (PR #17704 review).
@@ -159,7 +159,11 @@ impl NativeFormatter {
                 if role.opens_block {
                     indent_stack.push(indent.clone());
                 }
-                match format_simple_line(&format!("{indent}{}", body.trim_start()), config, false) {
+                match format_simple_line(
+                    &format!("{indent}{}", body.trim_start()),
+                    config,
+                    LineStatement::Whole,
+                ) {
                     Some(formatted) => formatted,
                     None => format!("{indent}{}", body.trim_start()),
                 }
@@ -182,7 +186,7 @@ impl NativeFormatter {
                 match indent {
                     Some(indent) => {
                         let candidate = format!("{indent}{}", body.trim_start());
-                        let formatted = match format_simple_line(&candidate, config, unterminated) {
+                        let formatted = match format_simple_line(&candidate, config, statement) {
                             Some(formatted) => formatted,
                             // Structural lines and lines opening a multiline
                             // literal only move leading whitespace, which
@@ -202,7 +206,7 @@ impl NativeFormatter {
                         formatted
                     }
                     None => {
-                        let formatted = format_simple_line(body, config, unterminated)
+                        let formatted = format_simple_line(body, config, statement)
                             .unwrap_or_else(|| body.to_string());
                         if opens {
                             let leading = body[..body.len() - body.trim_start().len()].to_string();
@@ -236,14 +240,14 @@ impl NativeFormatter {
         let mut indent_stack: Vec<String> = Vec::new();
         let unit = indent_unit(config);
         let literal_lines = preserve_region_lines(source);
-        let unterminated_lines = unterminated_statement_lines(source);
+        let line_statements = line_statements(source);
 
         for (line_index, line) in source.split_inclusive('\n').enumerate() {
             processed_lines = processed_lines.saturating_add(1);
             let in_range = range_includes_line(range, line_index as u32);
             let line_index_u32 = line_index as u32;
             let (body, line_ending) = split_line_ending(line);
-            let unterminated = unterminated_lines.contains(&line_index);
+            let statement = line_statement(&line_statements, line_index);
             let generated_line_ending =
                 if line_ending.is_empty() { fallback_line_ending } else { line_ending };
             let formatted_body = if literal_lines.contains(&line_index)
@@ -268,7 +272,7 @@ impl NativeFormatter {
                     match format_simple_line(
                         &format!("{indent}{}", body.trim_start()),
                         config,
-                        false,
+                        LineStatement::Whole,
                     ) {
                         Some(formatted) => Some(formatted),
                         None => Some(format!("{indent}{}", body.trim_start())),
@@ -290,7 +294,7 @@ impl NativeFormatter {
                     Some(indent) => {
                         let candidate = format!("{indent}{}", body.trim_start());
                         let formatted = if in_range {
-                            match format_simple_line(&candidate, config, unterminated) {
+                            match format_simple_line(&candidate, config, statement) {
                                 Some(formatted) => Some(formatted),
                                 None if closes
                                     || opens
@@ -314,7 +318,7 @@ impl NativeFormatter {
                             indent_stack
                                 .push(body[..body.len() - body.trim_start().len()].to_string());
                         }
-                        if in_range { format_simple_line(body, config, unterminated) } else { None }
+                        if in_range { format_simple_line(body, config, statement) } else { None }
                     }
                 }
             };
@@ -545,47 +549,67 @@ pub(super) fn multiline_literal_lines(source: &str) -> std::collections::HashSet
     lines
 }
 
-/// Line indices (0-based) holding exactly one statement that ends at its
-/// enclosing block's closing brace instead of at a `;`.
+/// How the code on one physical line relates to statement boundaries.
 ///
-/// Perl lets the last statement of a block omit its semicolon. One line cannot
-/// show whether a missing `;` means that or a statement continuing on the next
-/// line, so this is decided on the whole document's tokens: the statement must
-/// start its line right after `;`, `{`, or `}`, and the next token after the
-/// line must be the closing brace.
-pub(super) fn unterminated_statement_lines(source: &str) -> std::collections::HashSet<usize> {
+/// One line cannot show this by itself, so it is decided on the whole
+/// document's tokens.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LineStatement {
+    /// The line starts where a statement can start.
+    #[default]
+    Whole,
+    /// The line holds one whole statement that ends at its block's closing
+    /// brace, where Perl lets the `;` be omitted.
+    Unterminated,
+    /// The line continues a statement begun on an earlier line. Its indentation
+    /// is the author's alignment, even when its text would parse by itself.
+    Continued,
+}
+
+/// The [`LineStatement`] of every line that is not [`LineStatement::Whole`].
+pub(super) fn line_statements(source: &str) -> std::collections::HashMap<usize, LineStatement> {
     use perl_parser_core::TokenKind;
 
     let line_starts: Vec<usize> =
         std::iter::once(0).chain(source.match_indices('\n').map(|(index, _)| index + 1)).collect();
     let line_of = |offset: usize| line_starts.partition_point(|start| *start <= offset) - 1;
+    // `:` ends a statement label.
     let ends_statement = |kind: TokenKind| {
-        matches!(kind, TokenKind::Semicolon | TokenKind::LeftBrace | TokenKind::RightBrace)
+        matches!(
+            kind,
+            TokenKind::Semicolon | TokenKind::LeftBrace | TokenKind::RightBrace | TokenKind::Colon
+        )
     };
 
-    let mut lines = std::collections::HashSet::new();
+    let mut statements = std::collections::HashMap::new();
     let mut stream = perl_parser_core::TokenStream::new(source);
     let mut previous: Option<(TokenKind, usize)> = None;
-    let mut line_starts_statement = false;
     while let Ok(token) = stream.next() {
         if token.kind() == TokenKind::Eof {
             break;
         }
         let line = line_of(token.start());
-        let starts_line = previous.is_none_or(|(_, previous_line)| previous_line != line);
-        if starts_line {
-            if let Some((kind, previous_line)) = previous
-                && token.kind() == TokenKind::RightBrace
-                && line_starts_statement
-                && !ends_statement(kind)
-            {
-                lines.insert(previous_line);
+        if let Some((kind, previous_line)) = previous
+            && previous_line != line
+            && !ends_statement(kind)
+        {
+            if token.kind() == TokenKind::RightBrace {
+                statements.entry(previous_line).or_insert(LineStatement::Unterminated);
+            } else {
+                statements.insert(line, LineStatement::Continued);
             }
-            line_starts_statement = previous.is_none_or(|(kind, _)| ends_statement(kind));
         }
         previous = Some((token.kind(), line_of(token.end().saturating_sub(1).max(token.start()))));
     }
-    lines
+    statements
+}
+
+/// Look `line` up in the result of [`line_statements`].
+pub(super) fn line_statement(
+    statements: &std::collections::HashMap<usize, LineStatement>,
+    line: usize,
+) -> LineStatement {
+    statements.get(&line).copied().unwrap_or_default()
 }
 
 impl PerlFormatter for NativeFormatter {
@@ -725,35 +749,39 @@ pub(super) fn range_includes_line(range: TextRange, line: u32) -> bool {
 
 /// Format one physical line, or return None when it is outside the safe subset.
 ///
-/// `unterminated` marks a line from [`unterminated_statement_lines`].
+/// `statement` comes from [`line_statements`]. A continued line is outside it.
 pub(super) fn format_simple_line(
     line: &str,
     config: &FormatConfig,
-    unterminated: bool,
+    statement: LineStatement,
 ) -> Option<String> {
-    let formatted = if unterminated {
-        format_simple_statement_line(line, config, true)
-    } else {
-        format_simple_block_header_line(line, config)
+    let formatted = match statement {
+        LineStatement::Continued => None,
+        LineStatement::Unterminated => format_simple_statement_line(line, config, true),
+        LineStatement::Whole => format_simple_block_header_line(line, config)
             .or_else(|| format_simple_control_block_line(line, config))
             .or_else(|| format_simple_subroutine_line(line, config))
             .or_else(|| format_simple_module_line(line, config))
             .or_else(|| format_simple_statement_line(line, config, false))
-            .or_else(|| format_simple_lexical_line(line, config))
+            .or_else(|| format_simple_lexical_line(line, config)),
     }?;
     preserves_code_tokens(line, &formatted).then_some(formatted)
 }
 
-/// Whether `formatted` carries exactly the tokens of `line`, so that the
-/// rewrite moved whitespace and nothing else.
+/// Whether `formatted` carries exactly the tokens and trailing comment of
+/// `line`, so that the rewrite moved whitespace and nothing else.
+///
+/// The comment is compared because the lexer drops it: after `$"` or `$'`,
+/// [`split_trailing_comment`] sees an open string and misses the comment.
 ///
 /// The one permitted difference is the comma before a closing delimiter that
 /// [`TrailingComma::AddWhenWrapped`] asks for.
 fn preserves_code_tokens(line: &str, formatted: &str) -> bool {
     use perl_parser_core::TokenKind;
 
-    fn code_tokens(text: &str) -> Option<Vec<perl_parser_core::Token>> {
+    fn code_tokens(text: &str) -> Option<(Vec<perl_parser_core::Token>, &str)> {
         let tokens = lex_rendered_line(text)?;
+        let comment = text.get(tokens.last()?.end()..)?.trim();
         let mut kept: Vec<perl_parser_core::Token> = Vec::with_capacity(tokens.len());
         for token in tokens {
             if matches!(token.kind(), TokenKind::RightParen | TokenKind::RightBrace)
@@ -763,16 +791,19 @@ fn preserves_code_tokens(line: &str, formatted: &str) -> bool {
             }
             kept.push(token);
         }
-        Some(kept)
+        Some((kept, comment))
     }
 
     if line == formatted {
         return true;
     }
-    let (Some(before), Some(after)) = (code_tokens(line), code_tokens(formatted)) else {
+    let (Some((before, before_comment)), Some((after, after_comment))) =
+        (code_tokens(line), code_tokens(formatted))
+    else {
         return false;
     };
-    before.len() == after.len()
+    before_comment == after_comment
+        && before.len() == after.len()
         && before
             .iter()
             .zip(&after)
@@ -1885,10 +1916,47 @@ fn format_simple_list_operator_tokens(
     if semicolon_index == 1 {
         return Some(format!("{};", operator.text));
     }
+    let first_argument = 1 + usize::from(tokens[1].kind() == TokenKind::LeftParen);
+    if may_read_as_filehandle(tokens, first_argument) {
+        return None;
+    }
     // A second bare identifier/variable argument would be the filehandle
     // form or a bareword list; only comma-separated expressions are safe.
     let args = format_simple_items(tokens, 1, semicolon_index, config, 0)?;
     Some(format!("{} {};", operator.text, args.join(", ")))
+}
+
+/// Whether the first argument of `print`, `printf`, or `say`, at `first`, is a
+/// scalar or bareword that Perl may take for a filehandle because of the
+/// spacing after it.
+///
+/// `print $fh -1` prints `-1` to `$fh`, while `print $fh - 1` prints a
+/// difference; `printf OUT ("x")` prints to `OUT`, while `printf OUT("x")`
+/// calls it. The tokens are the same, so respacing would change the program.
+fn may_read_as_filehandle(tokens: &[perl_parser_core::Token], first: usize) -> bool {
+    use perl_parser_core::TokenKind;
+
+    let after_first = match format_variable_tokens(tokens, first) {
+        Some((_, next_index)) => next_index,
+        None if tokens.get(first).is_some_and(|token| token.kind() == TokenKind::Identifier) => {
+            first + 1
+        }
+        None => return false,
+    };
+    let (Some(argument), Some(next)) = (tokens.get(after_first - 1), tokens.get(after_first))
+    else {
+        return false;
+    };
+    let operand = tokens.get(after_first + 1);
+    let touches_operand = operand.is_some_and(|token| token.start() == next.end());
+    // `.` starts a term only as part of a number such as `.5`, and after a
+    // bareword Perl reads it that way even without a space in between.
+    if next.kind() == TokenKind::Dot {
+        return touches_operand && operand.is_some_and(|token| token.kind() == TokenKind::Number);
+    }
+    argument.end() != next.start()
+        && (next.kind() == TokenKind::LeftParen
+            || (touches_operand && simple_binary_operator_text(next).is_some()))
 }
 
 fn format_simple_module_tokens(
@@ -2466,6 +2534,11 @@ fn format_simple_call_tokens(
 
     let name = tokens.get(start)?;
     if name.kind() != TokenKind::Identifier || tokens.get(start + 1)?.kind() != TokenKind::LeftParen
+    {
+        return None;
+    }
+    if matches!(name.text.as_ref(), "print" | "printf" | "say")
+        && may_read_as_filehandle(tokens, start + 2)
     {
         return None;
     }

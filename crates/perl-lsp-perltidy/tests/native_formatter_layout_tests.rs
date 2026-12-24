@@ -1375,3 +1375,53 @@ fn native_range_formatter_formats_selected_everyday_lines() {
         "my $keep=1;\nmy @a = map { $_ * 2 } @x;\nsub f {\n    my ($x) = @_;\n    return $x\n}\n"
     );
 }
+
+#[test]
+fn native_formatter_never_drops_a_comment_after_a_quote_named_variable() {
+    // `$"`, `$'`, and `` $` `` look like the start of a string to a scanner.
+    let sources = [
+        "sub f {\n    return join($\", @x) # keep\n}\n",
+        "my %h = (sep => $\"); # keep\n",
+        "my @a=map{$_.$`} @x; # keep\n",
+        "if($x eq $\"){ # keep\n}\n",
+        "my $s=$'; # keep\n",
+    ];
+    for source in sources {
+        let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
+        assert!(result.formatted.contains("# keep\n"), "{source} became {}", result.formatted);
+    }
+}
+
+#[test]
+fn native_formatter_keeps_spacing_that_selects_a_filehandle() {
+    let sources = [
+        "print $fh -1;\n",
+        "print $fh .5;\n",
+        "print OUT.5;\n",
+        "print $fh %h;\n",
+        "print $fh *STDOUT;\n",
+        "print($fh -1);\n",
+        "printf STDOUT (\"x\", 1);\n",
+        "sub f{print $fh -1}\n",
+        "sub f {\n    print $fh -1\n}\n",
+    ];
+    for source in sources {
+        let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
+        assert_eq!(result.formatted, source);
+    }
+    // Without the space, or with it on both sides, only the operator reading
+    // is possible.
+    assert_eq!(format_to_fixed_point("print $x-1;\n", &FormatConfig::default()), "print $x - 1;\n");
+    assert_eq!(
+        format_to_fixed_point("print $x .\"\\n\";\n", &FormatConfig::default()),
+        "print $x . \"\\n\";\n"
+    );
+}
+
+#[test]
+fn native_formatter_keeps_the_alignment_of_a_continued_statement() {
+    // The last line parses by itself, but belongs to the statement above it.
+    let source = "sub f {\n    my $x = $y ||\n        foo(a => 1);\n}\n";
+    let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
+    assert_eq!(result.formatted, source);
+}

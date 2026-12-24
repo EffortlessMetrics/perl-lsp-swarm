@@ -9,9 +9,8 @@ use super::result::{FormatDiagnosticSeverity, FormatResult, TextEdit, TextRange}
 #[cfg(feature = "engine")]
 use super::{
     NativeFormatter, PerlFormatter, format_simple_line, indent_unit, is_perl_line_directive,
-    is_rendered_block_boundary_line, literal_preserve_region, preserve_region_lines,
-    range_includes_line, rendered_boundary_role, split_trailing_comment,
-    unterminated_statement_lines,
+    is_rendered_block_boundary_line, line_statement, line_statements, literal_preserve_region,
+    preserve_region_lines, range_includes_line, rendered_boundary_role, split_trailing_comment,
 };
 use serde::{Deserialize, Serialize};
 
@@ -745,7 +744,7 @@ fn target_has_only_supported_lines(
     // stack and are never adjudicated, so string content shaped like a
     // block header cannot invent an opener for a later range.
     let literal_lines = preserve_region_lines(source);
-    let unterminated_lines = unterminated_statement_lines(source);
+    let line_statements = line_statements(source);
     for (line, text) in split_lines_for_range_validation(source).into_iter().enumerate() {
         if literal_lines.contains(&line) {
             continue;
@@ -824,7 +823,7 @@ fn target_has_only_supported_lines(
             if code.ends_with('{') && !code.starts_with('{') {
                 open_blocks.push(indent);
             }
-        } else if format_simple_line(text, config, unterminated_lines.contains(&line)).is_none()
+        } else if format_simple_line(text, config, line_statement(&line_statements, line)).is_none()
             || open_blocks
                 .last()
                 .is_some_and(|open| !indent.starts_with(&format!("{open}{body_indent}")))
