@@ -31,7 +31,7 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 INSTALLER_HINT="bash scripts/install-githooks.sh"
 
 if [[ $# -eq 0 ]]; then
@@ -77,6 +77,23 @@ if [[ -z "$NEW_WT" ]]; then
   echo "ERROR: worktree created but the new path could not be determined from the arguments; hooks NOT provisioned" >&2
   echo "    Fix: cd into the new worktree and run: $INSTALLER_HINT" >&2
   exit 1
+fi
+
+# Pin the absolute spelling before anything is derived from it. The installer
+# below runs as `(cd "$NEW_WT" && bash "$INSTALLER")`, and WORKTREE_PROTOCOL.md
+# documents a RELATIVE destination (`.worktrees/<short-slot>`): with a relative
+# NEW_WT the derived installer path is re-resolved against the new worktree
+# instead of the caller's cwd, so hook provisioning fails on every fresh clone
+# that follows the documented usage. Already-absolute destinations are left
+# exactly as the caller spelled them.
+if [[ "$NEW_WT" != /* ]]; then
+  # Do not search CDPATH or let cd print a second path into the result.
+  if ! NEW_WT_ABS="$(CDPATH= cd -P -- "$NEW_WT" 2>&1 && pwd -P)"; then
+    printf 'ERROR: worktree created but cannot resolve %s (%.160s)\n' "$NEW_WT" "$NEW_WT_ABS" >&2
+    echo "    Fix: cd into the new worktree and run: $INSTALLER_HINT" >&2
+    exit 1
+  fi
+  NEW_WT="$NEW_WT_ABS"
 fi
 
 AUTHORITY="$NEW_WT/hooks/pre-push"
