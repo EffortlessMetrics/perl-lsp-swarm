@@ -11,7 +11,7 @@ const {
   runSmoke,
 } = require('./run-workspace-capability-smoke');
 
-test('authors distinct folder-scoped include paths and same-named module definitions', () => {
+void test('authors distinct folder-scoped include paths and same-named module definitions', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'two-root-fixture-'));
   try {
     const descriptor = writeMultiRootFixture(directory);
@@ -39,7 +39,7 @@ test('authors distinct folder-scoped include paths and same-named module definit
   }
 });
 
-test('refuses every inherited selector that can replace the first-hour observer', () => {
+void test('refuses every inherited selector that can replace the first-hour observer', () => {
   assert.doesNotThrow(() => requireFirstHourRoute({ PERL_LSP_CURRENT_SOURCE_SMOKE: '1' }));
   for (const selector of [
     'PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST',
@@ -84,7 +84,7 @@ function completeReceipt() {
   };
 }
 
-test('requires this invocation and all four distinct completed generation-bound observations', () => {
+void test('requires this invocation and all four distinct completed generation-bound observations', () => {
   requireMultiRootReceipt(completeReceipt(), 'this-run');
   assert.throws(() => requireMultiRootReceipt({ outcome: 'completed' }, 'this-run'), /missing/);
   assert.throws(() => requireMultiRootReceipt(completeReceipt(), 'another-run'), /stale/);
@@ -111,7 +111,7 @@ test('requires this invocation and all four distinct completed generation-bound 
   }
 });
 
-test('real wrapper refuses exit zero without a fresh observer receipt and forwards its explicit claim', () => {
+void test('real wrapper refuses exit zero without a fresh observer receipt and forwards its explicit claim', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'two-root-wrapper-'));
   const platform =
     process.platform === 'win32'
@@ -159,7 +159,19 @@ test('real wrapper refuses exit zero without a fresh observer receipt and forwar
       fs.writeFileSync(receiptFile, JSON.stringify(receipt));
       return { status: 0 };
     });
-    assert.throws(() => run(() => ({ status: 9 })), /exit 9/);
+    assert.throws(() => run(() => ({ status: 9 })), /exit 9; two-root definitions not proven/);
+    assert.throws(
+      () =>
+        run((_command, _args, options) => {
+          const receipt = completeReceipt();
+          receipt.multi_root_definitions.run_id =
+            options.env.PERL_LSP_MULTI_ROOT_DEFINITION_OBSERVER;
+          fs.writeFileSync(receiptFile, JSON.stringify(receipt));
+          return { status: 9 };
+        }),
+      /exit 9; two-root definitions passed/,
+      'a passing observation must not hide a failed child',
+    );
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

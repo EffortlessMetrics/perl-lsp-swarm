@@ -128,10 +128,24 @@ function runSmoke(
     shell: process.platform === 'win32',
     windowsHide: true,
   });
-  if (result.status !== 0) {
-    throw new Error(`${label} workspace capability smoke failed with exit ${result.status}`);
+  // The child also exits non-zero for package-only failures, so report the
+  // definition verdict separately. It never turns a failed child into a pass.
+  let observation = '';
+  if (runId) {
+    try {
+      requireMultiRootReceipt(JSON.parse(fs.readFileSync(receiptPath, 'utf8')), runId);
+      observation = '; two-root definitions passed';
+      process.stdout.write(`${label}: exact definitions passed in both roots across restart\n`);
+    } catch (error) {
+      if (result.status === 0) throw error;
+      observation = `; two-root definitions not proven: ${error instanceof Error ? error.message : String(error)}`;
+    }
   }
-  if (runId) requireMultiRootReceipt(JSON.parse(fs.readFileSync(receiptPath, 'utf8')), runId);
+  if (result.status !== 0) {
+    throw new Error(
+      `${label} workspace capability smoke failed with exit ${result.status}${observation}`,
+    );
+  }
 }
 
 function main() {
