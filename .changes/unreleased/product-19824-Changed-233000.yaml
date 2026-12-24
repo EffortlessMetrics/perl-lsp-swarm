@@ -10,6 +10,6 @@ body: >-
   unchanged (#9068).
 time: 2026-12-24T23:30:00Z
 custom:
-  PR: "9068"
+  PR: "19824"
   Slug: doctor-retires-external-perlcritic
   Breaking: "no"
