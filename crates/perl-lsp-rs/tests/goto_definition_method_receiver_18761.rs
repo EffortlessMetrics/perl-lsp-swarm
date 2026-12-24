@@ -651,3 +651,117 @@ fn hover_on_untyped_chain_does_not_borrow_accessor_name_as_package() -> TestResu
     );
     Ok(())
 }
+
+const WIDGET_PM: &str = r#"package W;
+
+sub frob {
+    my ($self) = @_;
+    return 1;
+}
+
+1;
+"#;
+
+const WIDGET_CALLER_PM: &str = r#"package Caller;
+
+sub poke {
+    my ($self, $w) = @_;
+    return $w->frob;
+}
+
+1;
+"#;
+
+/// Scope boundary: definition refuses an unresolved receiver, but Find
+/// References stays name-keyed — the cross-file `sub frob` declaration is
+/// still reported for an untyped `$w->frob` call.
+#[test]
+fn references_on_untyped_receiver_still_include_cross_file_declaration() -> TestResult {
+    let workspace = TempWorkspace::new()?;
+    workspace.write("lib/W.pm", WIDGET_PM)?;
+    workspace.write("lib/Caller.pm", WIDGET_CALLER_PM)?;
+
+    let mut harness = LspHarness::new();
+    harness.initialize_with_root(&workspace.root_uri, None)?;
+    open_files(
+        &mut harness,
+        &workspace,
+        &[("lib/W.pm", WIDGET_PM), ("lib/Caller.pm", WIDGET_CALLER_PM)],
+    )?;
+    wait_ready(&mut harness, &workspace, "frob", "lib/W.pm")?;
+
+    let caller_uri = workspace.uri("lib/Caller.pm");
+    let (line, character) = pos_of(WIDGET_CALLER_PM, "$w->frob", 0)?;
+    let cursor = character + "$w->".len() as u32;
+
+    let definition = goto_def(&mut harness, &caller_uri, line, cursor)?;
+    assert_refusal(&definition, "definition on an untyped receiver");
+
+    let references = harness.request_with_timeout(
+        "textDocument/references",
+        json!({
+            "textDocument": {"uri": caller_uri},
+            "position": {"line": line, "character": cursor},
+            "context": {"includeDeclaration": true}
+        }),
+        Duration::from_secs(3),
+    )?;
+    let (decl_line, _) = pos_of(WIDGET_PM, "sub frob", 0)?;
+    let has_declaration = references.as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item.get("uri").and_then(Value::as_str).is_some_and(|uri| uri.ends_with("lib/W.pm"))
+                && item.pointer("/range/start/line").and_then(Value::as_u64)
+                    == Some(u64::from(decl_line))
+        })
+    });
+    assert!(
+        has_declaration,
+        "references must still report W.pm's `sub frob`, got: {}",
+        describe(&references)
+    );
+    Ok(())
+}
+
+const CONSTRUCTOR_CHAIN_PM: &str = r#"package Runner;
+
+sub new {
+    my ($class) = @_;
+    return bless {}, $class;
+}
+
+sub run {
+    my ($self) = @_;
+    return 1;
+}
+
+sub main {
+    return Runner->new->run;
+}
+
+1;
+"#;
+
+/// A constructor chain (`Runner->new->run`) resolves to the class: `new`
+/// returns an instance of its receiver's class, so the receiver is known.
+#[test]
+fn constructor_chain_resolves_to_constructor_class() -> TestResult {
+    let workspace = TempWorkspace::new()?;
+    workspace.write("lib/Runner.pm", CONSTRUCTOR_CHAIN_PM)?;
+
+    let mut harness = LspHarness::new();
+    harness.initialize_with_root(&workspace.root_uri, None)?;
+    open_files(&mut harness, &workspace, &[("lib/Runner.pm", CONSTRUCTOR_CHAIN_PM)])?;
+    wait_ready(&mut harness, &workspace, "run", "lib/Runner.pm")?;
+
+    let uri = workspace.uri("lib/Runner.pm");
+    let (line, character) = pos_of(CONSTRUCTOR_CHAIN_PM, "->run", 0)?;
+    let result = goto_def(&mut harness, &uri, line, character + 2)?;
+    let (decl_line, _) = pos_of(CONSTRUCTOR_CHAIN_PM, "sub run", 0)?;
+    let lands_on_run = result.as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item.pointer("/range/start/line").and_then(Value::as_u64) == Some(u64::from(decl_line))
+        })
+    });
+    assert!(lands_on_run, "Runner->new->run must land on `sub run`, got: {}", describe(&result));
+    Ok(())
+}

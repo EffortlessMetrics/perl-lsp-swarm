@@ -1630,6 +1630,12 @@ fn infer_chained_receiver_package(
     let mut package = infer_receiver_package(innermost, current_pkg, receiver_packages)?;
     let accessor_index = super::type_inference::accessor_isa_index(ast);
     for hop in hops.iter().rev() {
+        // `Pkg->new` / `$self->new` returns an instance of the receiver's
+        // class, the same fact `infer_constructor_package` records for
+        // `my $x = Pkg->new`; any other hop needs an accessor-`isa` fact.
+        if *hop == "new" {
+            continue;
+        }
         package = accessor_index.get(&(package.clone(), (*hop).to_string()))?.1.clone();
     }
     Some(package)
@@ -1841,6 +1847,7 @@ fn symbol_at_cursor_internal(
     offset: usize,
     current_pkg: &str,
     source_text: &str,
+    receiver_policy: MethodReceiverPolicy,
 ) -> Option<SymbolKey> {
     fn collect_node_path_at_offset<'a>(
         node: &'a Node,
@@ -2390,15 +2397,30 @@ fn symbol_at_cursor_internal(
             }
             let mut receiver_packages = std::collections::HashMap::new();
             record_receiver_assignment(ast, offset, current_pkg, &mut receiver_packages);
-            // #18761: chained receivers resolve through the class model's
-            // accessor-`isa` facts. An unknown receiver yields no key at all —
-            // the old current-package fallback attributed the method to the
-            // caller's own package and navigation landed on a local same-named
-            // sub (or, failing that, an enclosing-sub artifact) instead of an
-            // honest empty answer (#18110 precedent: wrong-target navigation
-            // is strictly worse than empty).
-            let pkg =
-                infer_receiver_package_with_chains(object, ast, current_pkg, &receiver_packages)?;
+            let pkg = match receiver_policy {
+                // Name-keyed consumers (references, rename, monikers) keep the
+                // historical current-package key for an unknown receiver: they
+                // gather every same-named method, so the key's package is a
+                // grouping hint, not a navigation target.
+                MethodReceiverPolicy::CurrentPackageFallback => {
+                    infer_receiver_package(object, current_pkg, &receiver_packages)
+                        .unwrap_or_else(|| current_pkg.to_string())
+                }
+                // #18761: definition resolves chained receivers through the
+                // class model's accessor-`isa` facts, and an unknown receiver
+                // yields no key at all — the current-package fallback
+                // attributed the method to the caller's own package and
+                // navigation landed on a local same-named sub (or an
+                // enclosing-sub artifact) instead of an honest empty answer
+                // (#18110 precedent: wrong-target navigation is strictly
+                // worse than empty).
+                MethodReceiverPolicy::ResolvedOnly => infer_receiver_package_with_chains(
+                    object,
+                    ast,
+                    current_pkg,
+                    &receiver_packages,
+                )?,
+            };
             Some(SymbolKey {
                 pkg: pkg.into(),
                 name: method.clone().into(),
@@ -2466,7 +2488,46 @@ pub fn symbol_at_cursor_with_source(
     current_pkg: &str,
     source_text: &str,
 ) -> Option<SymbolKey> {
-    symbol_at_cursor_internal(ast, offset, current_pkg, source_text)
+    symbol_at_cursor_internal(
+        ast,
+        offset,
+        current_pkg,
+        source_text,
+        MethodReceiverPolicy::CurrentPackageFallback,
+    )
+}
+
+/// How a `->method` cursor's key is formed when the receiver's class is
+/// unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MethodReceiverPolicy {
+    /// Key the method under the caller's package (the historical behavior).
+    CurrentPackageFallback,
+    /// Resolve the receiver (including accessor-`isa` chains) or return no key.
+    ResolvedOnly,
+}
+
+/// [`symbol_at_cursor_with_source`] for definition navigation (#18761).
+///
+/// A `->method` cursor keys the method under the package its receiver
+/// resolves to — through constructor bindings, `$self`, barewords and
+/// accessor-`isa` chains — and yields `None` when the receiver's class is
+/// unknown, instead of attributing the method to the caller's package. Every
+/// other cursor shape is keyed exactly as [`symbol_at_cursor_with_source`]
+/// keys it.
+pub fn resolved_symbol_at_cursor_with_source(
+    ast: &Node,
+    offset: usize,
+    current_pkg: &str,
+    source_text: &str,
+) -> Option<SymbolKey> {
+    symbol_at_cursor_internal(
+        ast,
+        offset,
+        current_pkg,
+        source_text,
+        MethodReceiverPolicy::ResolvedOnly,
+    )
 }
 
 /// Extract a symbol key at a cursor offset.
@@ -2474,7 +2535,13 @@ pub fn symbol_at_cursor_with_source(
 /// This keeps the historical API and defers to [`symbol_at_cursor_with_source`]
 /// without source text-specific disambiguation.
 pub fn symbol_at_cursor(ast: &Node, offset: usize, current_pkg: &str) -> Option<SymbolKey> {
-    symbol_at_cursor_internal(ast, offset, current_pkg, "")
+    symbol_at_cursor_internal(
+        ast,
+        offset,
+        current_pkg,
+        "",
+        MethodReceiverPolicy::CurrentPackageFallback,
+    )
 }
 
 /// Determines the current package context at the given offset.
@@ -3545,7 +3612,7 @@ mod method_receiver_resolution_tests {
     fn selector_key(source: &str, package: &str, method: &str) -> ProofResult<Option<SymbolKey>> {
         let ast = parse(source)?;
         let offset = source.rfind(&format!("->{method}")).ok_or("missing method selector")? + 2;
-        Ok(symbol_at_cursor_with_source(&ast, offset, package, source))
+        Ok(resolved_symbol_at_cursor_with_source(&ast, offset, package, source))
     }
 
     fn require_pkg(
@@ -3603,6 +3670,38 @@ mod method_receiver_resolution_tests {
             "sub total_cents { my ($self) = @_; return $self->order->total_cents; }\n",
         );
         require_pkg(source, "Store::Receipt", "total_cents", None)
+    }
+
+    /// Name-keyed consumers (references, rename) keep the historical
+    /// current-package key for an unknown receiver; only the definition
+    /// variant refuses it.
+    #[test]
+    fn unknown_receiver_policy_differs_only_for_definition() -> ProofResult {
+        let source = concat!(
+            "package Store::Order;\n",
+            "sub add_item { my ($self, $product) = @_; return $product->in_stock; }\n",
+        );
+        let ast = parse(source)?;
+        let offset = source.rfind("->in_stock").ok_or("missing selector")? + 2;
+        let fallback = symbol_at_cursor_with_source(&ast, offset, "Store::Order", source)
+            .ok_or("name-keyed lookup must still key the method")?;
+        assert_eq!(fallback.pkg.as_ref(), "Store::Order");
+        assert_eq!(fallback.name.as_ref(), "in_stock");
+        assert!(
+            resolved_symbol_at_cursor_with_source(&ast, offset, "Store::Order", source).is_none(),
+            "definition lookup must refuse an unknown receiver"
+        );
+        Ok(())
+    }
+
+    /// A constructor hop keeps the receiver's class: `Pkg->new->run` and
+    /// `$self->new->run` are instances of `Pkg` / the current package.
+    #[test]
+    fn constructor_hop_keeps_receiver_class() -> ProofResult {
+        let source = "package Runner;\nsub go { return Other::Thing->new->run; }\n";
+        require_pkg(source, "Runner", "run", Some("Other::Thing"))?;
+        let source = "package Runner;\nsub go { my ($self) = @_; return $self->new->run; }\n";
+        require_pkg(source, "Runner", "run", Some("Runner"))
     }
 
     /// Step 2: a sub-param receiver (positional `@_` unpacking) is unknown —

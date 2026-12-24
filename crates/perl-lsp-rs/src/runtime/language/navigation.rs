@@ -2684,24 +2684,25 @@ impl LspServer {
                                 // Restricted to bare subs on purpose: qualified
                                 // package variables (`$Foo::bar`) legitimately
                                 // resolve through the same-file variable path.
-                                let unresolved_bare_sub =
-                                    parsed
-                                        .as_ref()
-                                        .and_then(|snapshot| snapshot.ast())
-                                        .is_some_and(|ast| {
-                                            crate::declaration::symbol_at_cursor_with_source(
-                                                ast,
-                                                offset,
-                                                crate::declaration::current_package_at(ast, offset),
-                                                &doc.text,
-                                            )
-                                            .is_some_and(|key| {
+                                let unresolved_bare_sub = parsed
+                                    .as_ref()
+                                    .and_then(|snapshot| snapshot.ast())
+                                    .is_some_and(|ast| {
+                                        crate::declaration::resolved_symbol_at_cursor_with_source(
+                                            ast,
+                                            offset,
+                                            crate::declaration::current_package_at(ast, offset),
+                                            &doc.text,
+                                        )
+                                        .is_some_and(
+                                            |key| {
                                                 let key = super::to_workspace_symbol_key(&key);
                                                 key.sigil.is_none()
                                                     && key.kind
                                                         == crate::workspace_index::SymKind::Sub
-                                            })
-                                        });
+                                            },
+                                        )
+                                    });
                                 if unresolved_bare_sub {
                                     cross_package_qualified_sub = Some(package);
                                 }
@@ -2922,7 +2923,7 @@ impl LspServer {
                             let current_package =
                                 crate::declaration::current_package_at(ast, offset);
                             let cursor_symbol_key =
-                                crate::declaration::symbol_at_cursor_with_source(
+                                crate::declaration::resolved_symbol_at_cursor_with_source(
                                     ast,
                                     offset,
                                     current_package,
@@ -3105,12 +3106,14 @@ impl LspServer {
                         let workspace_index = coordinator.index();
                         // Use symbol_at_cursor to get the symbol key
                         let current_package = crate::declaration::current_package_at(ast, offset);
-                        if let Some(symbol_key) = crate::declaration::symbol_at_cursor_with_source(
-                            ast,
-                            offset,
-                            current_package,
-                            &doc.text,
-                        ) {
+                        if let Some(symbol_key) =
+                            crate::declaration::resolved_symbol_at_cursor_with_source(
+                                ast,
+                                offset,
+                                current_package,
+                                &doc.text,
+                            )
+                        {
                             tracing::debug!(symbol_key = ?symbol_key, "looking for definition");
                             let workspace_symbol_key = super::to_workspace_symbol_key(&symbol_key);
 
@@ -3613,7 +3616,7 @@ impl LspServer {
         let parsed = doc.current_parsed();
         if let Some(ast) = parsed.as_ref().and_then(|p| p.ast()) {
             let current_package = crate::declaration::current_package_at(ast, offset);
-            if let Some(symbol_key) = crate::declaration::symbol_at_cursor_with_source(
+            if let Some(symbol_key) = crate::declaration::resolved_symbol_at_cursor_with_source(
                 ast,
                 offset,
                 current_package,
