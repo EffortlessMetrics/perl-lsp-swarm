@@ -18,6 +18,7 @@ development_repository = "EffortlessMetrics/perl-lsp-swarm"
 [server]
 primary_executable = "perllsp"
 cargo_package = "perllsp"
+documentation_url = "https://docs.rs/perllsp"
 package_manifest = "crates/perllsp/Cargo.toml"
 implementation_crate = "perl-lsp-rs"
 implementation_manifest = "crates/perl-lsp-rs/Cargo.toml"
@@ -40,6 +41,21 @@ identity = "crates.io/perl-lsp"
 relation = "different_project"
 remediation = "Install perllsp."
 "#;
+
+const FACADE_README_PATH: &str = "crates/perllsp/README.md";
+const FACADE_ROOT_PATH: &str = "crates/perllsp/src/lib.rs";
+const LIBRARY_ROOT_PATH: &str = "crates/perl-lsp-rs/src/lib.rs";
+
+/// Includes a labeled library link, which must stay valid beside the product badge.
+const ROOT_README: &str = r#"<a href="https://docs.rs/perllsp"><img src="https://docs.rs/perllsp/badge.svg" alt="docs.rs" /></a>
+
+Embedding? See the [`perl-lsp-rs` library API](https://docs.rs/perl-lsp-rs).
+"#;
+const EXTENSION_README: &str =
+    "[![docs.rs](https://docs.rs/perllsp/badge.svg)](https://docs.rs/perllsp)\n";
+const FACADE_README: &str = "# perllsp\n\n[Guide](https://github.com/EffortlessMetrics/perl-lsp/blob/master/docs/guide.md#start) and [below](#install).\n";
+const FACADE_ROOT: &str = "#![doc = include_str!(\"../README.md\")]\n";
+const LIBRARY_ROOT: &str = "//! Product docs: [`perllsp`](https://docs.rs/perllsp).\n";
 
 #[test]
 fn coherent_identity_contract_passes_in_both_declared_repositories() -> Result<()> {
@@ -352,6 +368,9 @@ server_impl = { package = "perl-lsp-rs", path = "crates/perl-lsp-rs" }
         r#"[package]
 name = "perllsp"
 repository.workspace = true
+documentation = "https://docs.rs/perllsp"
+readme = "README.md"
+include = ["src/**", "README.md"]
 
 [[bin]]
 name = "perllsp"
@@ -373,6 +392,9 @@ fn direct_in_tree_path_dependency_is_accepted() -> Result<()> {
         r#"[package]
 name = "perllsp"
 repository.workspace = true
+documentation = "https://docs.rs/perllsp"
+readme = "README.md"
+include = ["src/**", "README.md"]
 
 [[bin]]
 name = "perllsp"
@@ -394,6 +416,9 @@ fn implicit_primary_binary_is_accepted() -> Result<()> {
         r#"[package]
 name = "perllsp"
 repository.workspace = true
+documentation = "https://docs.rs/perllsp"
+readme = "README.md"
+include = ["src/**", "README.md"]
 
 [dependencies]
 perl-lsp-rs = { workspace = true }
@@ -423,6 +448,105 @@ perl-lsp-rs = { workspace = true }
     )?;
 
     expect_failure(repo.path(), "does not expose binary \"perllsp\"")
+}
+
+/// Replace `from` in one fixture file and expect the identity check to reject the result.
+fn expect_drift(relative: &str, from: &str, to: &str, expected: &str) -> Result<()> {
+    let repo = fixture_repo()?;
+    let original = fs::read_to_string(repo.path().join(relative))?;
+    let changed = original.replace(from, to);
+    if changed == original {
+        bail!("fixture {relative} does not contain {from:?}");
+    }
+    write(repo.path(), relative, &changed)?;
+    expect_failure(repo.path(), expected)
+}
+
+#[test]
+fn documentation_url_must_name_the_public_package() -> Result<()> {
+    expect_drift(
+        "policy/product-identity.toml",
+        "https://docs.rs/perllsp",
+        "https://docs.rs/perl-lsp-rs",
+        "server.documentation_url drifted",
+    )?;
+    expect_drift(
+        "crates/perllsp/Cargo.toml",
+        "https://docs.rs/perllsp",
+        "https://docs.rs/perl-lsp-rs",
+        "package documentation drifted",
+    )
+}
+
+#[test]
+fn front_door_badges_must_show_and_open_the_product() -> Result<()> {
+    for page in ["README.md", "vscode-extension/README.md"] {
+        // Both halves on the implementation crate: the original defect.
+        expect_drift(page, "docs.rs/perllsp", "docs.rs/perl-lsp-rs", "must show and open")?;
+        // Only the image, then only the destination.
+        expect_drift(page, "perllsp/badge.svg", "perl-lsp-rs/badge.svg", "must show and open")?;
+    }
+    expect_drift(
+        "README.md",
+        "href=\"https://docs.rs/perllsp\"",
+        "href=\"https://docs.rs/perl-lsp-rs\"",
+        "must show and open",
+    )?;
+    expect_drift(
+        "vscode-extension/README.md",
+        "](https://docs.rs/perllsp)",
+        "](https://docs.rs/perl-lsp-rs)",
+        "must show and open",
+    )
+}
+
+#[test]
+fn front_door_badge_must_exist_and_be_linked() -> Result<()> {
+    expect_drift(
+        "vscode-extension/README.md",
+        EXTENSION_README,
+        "No badge.\n",
+        "must have a docs.rs badge",
+    )?;
+    expect_drift(
+        "README.md",
+        "Embedding?",
+        "![docs.rs](https://docs.rs/perl-lsp-rs/badge.svg)\n\nEmbedding?",
+        "every one must be a link",
+    )
+}
+
+#[test]
+fn facade_landing_page_must_be_the_packaged_readme() -> Result<()> {
+    expect_drift(
+        FACADE_ROOT_PATH,
+        FACADE_ROOT,
+        "//! Install with cargo.\n",
+        "must publish the package README",
+    )?;
+    expect_drift(FACADE_ROOT_PATH, "#![doc", "// #![doc", "must publish the package README")?;
+    expect_drift("crates/perllsp/Cargo.toml", ", \"README.md\"]", "]", "include list must contain")
+}
+
+#[test]
+fn facade_landing_page_links_must_work_outside_the_checkout() -> Result<()> {
+    expect_drift(FACADE_README_PATH, "docs/guide.md", "docs/moved.md", "missing repository file")?;
+    expect_drift(
+        FACADE_README_PATH,
+        "https://github.com/EffortlessMetrics/perl-lsp/blob/master/",
+        "../../",
+        "must be absolute",
+    )
+}
+
+#[test]
+fn library_documentation_must_link_back_to_the_product() -> Result<()> {
+    expect_drift(
+        LIBRARY_ROOT_PATH,
+        "https://docs.rs/perllsp",
+        "https://docs.rs/perl-lsp-rs",
+        "must link to the product documentation",
+    )
 }
 
 #[test]
@@ -470,6 +594,9 @@ perl-lsp-rs = { path = "crates/perl-lsp-rs" }
         r#"[package]
 name = "perllsp"
 repository.workspace = true
+documentation = "https://docs.rs/perllsp"
+readme = "README.md"
+include = ["src/**", "README.md"]
 
 [[bin]]
 name = "perllsp"
@@ -478,6 +605,12 @@ name = "perllsp"
 perl-lsp-rs = { workspace = true }
 "#,
     )?;
+    write(repo.path(), "README.md", ROOT_README)?;
+    write(repo.path(), "vscode-extension/README.md", EXTENSION_README)?;
+    write(repo.path(), "docs/guide.md", "# Guide\n")?;
+    write(repo.path(), FACADE_README_PATH, FACADE_README)?;
+    write(repo.path(), FACADE_ROOT_PATH, FACADE_ROOT)?;
+    write(repo.path(), LIBRARY_ROOT_PATH, LIBRARY_ROOT)?;
     write(repo.path(), "crates/perllsp/src/main.rs", "fn main() {}\n")?;
     write(
         repo.path(),
