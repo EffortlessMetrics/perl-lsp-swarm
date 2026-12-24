@@ -1,0 +1,62 @@
+name: Protected installer selection
+
+# Temporary organization ruleset, restricted to this repository ID and main.
+# The ruleset pins this file by SHA outside the candidate. No candidate checkout.
+on: [pull_request, merge_group]
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  installer:
+    name: Reviewed installer only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require the single reviewed PR and its exact tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SELECTION: ${{ vars.PERL_LSP_REVIEWED_INSTALLER }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os, pathlib, re, subprocess
+
+          def require(condition):
+              if not condition:
+                  raise SystemExit("Queue cutover in progress. Only the reviewed installer can land.")
+
+          repo = "EffortlessMetrics/perl-lsp-swarm"
+          def github(path):
+              return json.loads(subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/{path}"], timeout=15))
+
+          event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+          require(os.environ["GITHUB_REPOSITORY"] == repo and event["repository"]["id"] == 1244101844)
+          require(os.environ["GITHUB_RUN_ATTEMPT"] == "1")
+          approved = json.loads(os.environ["SELECTION"])
+          base, head, tree = (approved[key] for key in ("base", "head", "tree"))
+          require(all(re.fullmatch("[0-9a-f]{40}", oid) for oid in (base, head, tree)))
+          sha = os.environ["GITHUB_SHA"]
+          ref = os.environ["GITHUB_REF"]
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              number = event["number"]
+              require(type(number) is int and number > 0 and ref == f"refs/pull/{number}/merge")
+              require(event["pull_request"]["head"]["sha"] == head)
+              parents = [base, head]
+          else:
+              require(os.environ["GITHUB_EVENT_NAME"] == "merge_group")
+              group = event["merge_group"]
+              require(group["base_ref"] == "refs/heads/main" and group["base_sha"] == base)
+              require(group["head_ref"] == ref and group["head_sha"] == sha)
+              match = re.fullmatch(r"refs/heads/gh-readonly-queue/main/pr-([1-9][0-9]*)-" + base, ref)
+              require(match)
+              number = int(match[1])
+              parents = [base]
+          pr = github(f"pulls/{number}")
+          require(pr["head"]["ref"] == "ci/19326-native-selected" and pr["head"]["repo"]["id"] == 1244101844)
+          require(pr["head"]["sha"] == head and pr["base"]["ref"] == "main" and pr["state"] == "open")
+          require(github("git/ref/heads/main")["object"]["sha"] == base)
+          candidate = github(f"git/commits/{sha}")
+          require(candidate["sha"] == sha and candidate["tree"]["sha"] == tree)
+          require([p["sha"] for p in candidate["parents"]] == parents)
+          print(f"Approved installer #{number}: H={head}, B={base}, event={sha}, tree={tree}")
+          PY
