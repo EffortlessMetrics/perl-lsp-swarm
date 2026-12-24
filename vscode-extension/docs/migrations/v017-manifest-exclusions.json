@@ -263,36 +263,13 @@
       "default": false,
       "scope": "resource",
       "order": 40,
-      "deprecationMessage": "Deprecated: use perl-lsp.critic.enabled (with perl-lsp.critic.engine = \"legacy\" for the external binary). This alias still works but perl-lsp.critic.* wins if both are set.",
-      "markdownDeprecationMessage": "**Deprecated:** use `perl-lsp.critic.enabled` (with `perl-lsp.critic.engine` = `legacy` for the external binary). This alias still works but `perl-lsp.critic.*` wins if both are set.",
-      "description": "Enable the optional external perlcritic diagnostics for legacy compatibility. Native critic diagnostics are on by default; this setting only takes effect when the critic engine is set to legacy in .perl-lsp.toml (the perlcritic binary must then be on PATH).",
-      "markdownDescription": "Enable the optional external `perlcritic` diagnostics for legacy compatibility. Native critic diagnostics are always on by default; this setting only takes effect when `[critic].engine = \"legacy\"` is set in `.perl-lsp.toml`, in which case the `perlcritic` binary must be on `PATH`."
+      "deprecationMessage": "Deprecated: use perl-lsp.critic.enabled. An explicitly configured perl-lsp.critic.enabled value takes precedence over this compatibility alias.",
+      "markdownDeprecationMessage": "**Deprecated:** use `perl-lsp.critic.enabled`. An explicitly configured `perl-lsp.critic.enabled` value takes precedence over this compatibility alias.",
+      "description": "Compatibility alias for native critic enablement. Only explicitly configured values apply; this setting does not enable external Perl::Critic execution.",
+      "markdownDescription": "Compatibility alias for native critic enablement. Only explicitly configured values apply; this setting does not enable external Perl::Critic execution."
     },
     "issue": 7837,
     "reason": "Published formatter/critic descriptions or deprecation changed. Runtime compatibility and upgrade/rollback disposition remain unproved; do not invent an alias."
-  },
-  {
-    "key": "perl-lsp.perlcritic.profile",
-    "before": {
-      "type": "string",
-      "default": "",
-      "scope": "resource",
-      "order": 42,
-      "description": "Optional path to a .perlcriticrc profile file used by the extension when synchronizing critic settings.",
-      "markdownDescription": "Optional path to a `.perlcriticrc` profile file used by the extension when synchronizing critic settings."
-    },
-    "after": {
-      "type": "string",
-      "default": "",
-      "scope": "machine",
-      "order": 42,
-      "deprecationMessage": "Deprecated: use perl-lsp.critic.profile for the native profile, or the legacy [critic] settings in .perl-lsp.toml for an external .perlcriticrc.",
-      "markdownDeprecationMessage": "**Deprecated:** use `perl-lsp.critic.profile` for the native profile, or the legacy `[critic]` settings in `.perl-lsp.toml` for an external `.perlcriticrc`.",
-      "description": "Optional path to a .perlcriticrc profile file used by the extension when synchronizing critic settings.",
-      "markdownDescription": "Optional path to a `.perlcriticrc` profile file used by the extension when synchronizing critic settings."
-    },
-    "issue": 14968,
-    "reason": "Unresolved resource-to-machine upgrade/rollback semantics owned by #14968; preserve user choices. This exact exclusion does not authorize moving settings or widening trust."
   },
   {
     "key": "perl-lsp.perlcritic.severity",
@@ -325,36 +302,13 @@
       "default": 3,
       "scope": "resource",
       "order": 41,
-      "deprecationMessage": "Deprecated: use perl-lsp.critic.severity. This alias still works but perl-lsp.critic.* wins if both are set.",
-      "markdownDeprecationMessage": "**Deprecated:** use `perl-lsp.critic.severity`. This alias still works but `perl-lsp.critic.*` wins if both are set.",
-      "description": "Critic minimum severity (1 = least severe/reports more, 5 = most severe/reports less). Applies to the native critic; the legacy external engine uses the same scale.",
-      "markdownDescription": "Critic minimum severity (`1` = least severe/reports more, `5` = most severe/reports less). Applies to the native critic; the legacy external engine uses the same scale."
+      "deprecationMessage": "Deprecated: use perl-lsp.critic.severity. An explicitly configured perl-lsp.critic.severity value takes precedence over this compatibility alias.",
+      "markdownDeprecationMessage": "**Deprecated:** use `perl-lsp.critic.severity`. An explicitly configured `perl-lsp.critic.severity` value takes precedence over this compatibility alias.",
+      "description": "Compatibility alias for the native critic minimum severity (1 = report all severities; 5 = report only severity 5).",
+      "markdownDescription": "Compatibility alias for the native critic minimum severity (`1` = report all severities; `5` = report only severity 5)."
     },
     "issue": 7837,
     "reason": "Published formatter/critic descriptions or deprecation changed. Runtime compatibility and upgrade/rollback disposition remain unproved; do not invent an alias."
-  },
-  {
-    "key": "perl-lsp.perlcritic.theme",
-    "before": {
-      "type": "string",
-      "default": "",
-      "scope": "resource",
-      "order": 43,
-      "description": "Optional display theme label for PerlCritic settings. Reserved for editor-facing UI organization.",
-      "markdownDescription": "Optional display theme label for PerlCritic settings. Reserved for editor-facing UI organization."
-    },
-    "after": {
-      "type": "string",
-      "default": "",
-      "scope": "machine",
-      "order": 43,
-      "deprecationMessage": "This setting has no effect and will be removed. Use perl-lsp.critic.profile instead.",
-      "markdownDeprecationMessage": "**No effect.** This setting does nothing \u2014 it is a legacy placeholder from an earlier UI design and will be removed. Use `perl-lsp.critic.profile` to select the native rule profile.",
-      "description": "[No effect] Legacy placeholder \u2014 will be removed.",
-      "markdownDescription": "**[No effect]** Legacy placeholder \u2014 will be removed. Use `perl-lsp.critic.profile` instead."
-    },
-    "issue": 14968,
-    "reason": "Unresolved resource-to-machine upgrade/rollback semantics owned by #14968; preserve user choices. This exact exclusion does not authorize moving settings or widening trust."
   },
   {
     "key": "perl-lsp.perltidyConfig",
