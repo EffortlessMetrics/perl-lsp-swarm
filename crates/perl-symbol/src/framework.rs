@@ -1,7 +1,9 @@
 //! Object-framework activation mapping shared by workspace indexing and semantic extraction.
 //!
 //! [`classify_framework_module`] is the single authority for whether a `use`d module
-//! spelling activates Moo/Moose/Role::Tiny DSL semantics on the enclosing package.
+//! spelling activates Moo/Moose/Role::Tiny DSL semantics on the enclosing package, and
+//! [`namespace_symbol_kind_for_framework`] is the single mapping from a framework
+//! activation to the namespace kind that document and workspace symbols report.
 
 use crate::SymbolKind;
 
@@ -26,9 +28,16 @@ pub enum FrameworkKind {
 
 /// Classify a `use`d module name as an object-framework activation.
 ///
+/// This is the single mapping from module spelling to [`FrameworkKind`] for
+/// Moo/Moose/Role::Tiny activation. Other analyses that need to know whether a
+/// package activated Moo/Moose/Role::Tiny must call this rather than re-testing
+/// module spellings, so one authority decides what counts as activation.
+///
 /// Returns `None` for modules that do not activate an object framework,
-/// including `Class::Accessor`, which is tracked separately because it does
-/// not import the Moo/Moose DSL keywords.
+/// including `Class::Tiny` and `Class::Accessor`, which are tracked separately
+/// because they do not import the Moo/Moose DSL keywords. Callers that project
+/// namespace kinds map `Class::Tiny`/`Class::Tiny::RW` to
+/// [`FrameworkKind::ClassTiny`] themselves.
 #[must_use]
 pub fn classify_framework_module(module: &str) -> Option<FrameworkKind> {
     match module {

@@ -1,10 +1,14 @@
+use super::config::{
+    BracePlacement, ElsePlacement, FinalNewline, FormatConfig, FormatterMode, KeywordSpacing,
+    TrailingComma,
+};
+use super::counters::{self, NativePipelineCounters, PipelineCollectorScope};
 #[cfg(test)]
-use super::implementation::TextPosition;
-use super::implementation::counters::{self, NativePipelineCounters, PipelineCollectorScope};
-use super::implementation::{
-    BracePlacement, ElsePlacement, FinalNewline, FormatConfig, FormatDiagnosticSeverity,
-    FormatResult, FormatterMode, KeywordSpacing, NativeFormatter, PerlFormatter, TextEdit,
-    TextRange, TrailingComma, format_simple_line, indent_unit, is_perl_line_directive,
+use super::result::TextPosition;
+use super::result::{FormatDiagnosticSeverity, FormatResult, TextEdit, TextRange};
+#[cfg(feature = "engine")]
+use super::{
+    NativeFormatter, PerlFormatter, format_simple_line, indent_unit, is_perl_line_directive,
     is_rendered_block_boundary_line, literal_preserve_region, preserve_region_lines,
     range_includes_line, rendered_boundary_role, split_trailing_comment,
 };
@@ -277,6 +281,7 @@ impl TypedFormatResult {
     }
 }
 
+#[cfg(feature = "engine")]
 impl NativeFormatter {
     /// Format a complete document and return an explicit typed terminal outcome.
     #[must_use]
@@ -401,6 +406,7 @@ fn observe_elapsed(counters: &mut NativePipelineCounters, elapsed: std::time::Du
     counters::record_with(|outer| outer.observe_elapsed(elapsed));
 }
 
+#[cfg(feature = "engine")]
 fn classify_native_result(
     source: &str,
     config: &FormatConfig,
@@ -417,6 +423,24 @@ fn classify_native_result(
     // (#7585). Refusals and failures already render the source unchanged with
     // no edits, so this leaves their diagnostics-driven classification intact.
     if result.formatted == source && !result.edits.is_empty() {
+        result.edits.clear();
+        result.changed = false;
+    }
+    // Typed range admission is aligned with the enclosing block context
+    // (#17728): the engine's range walk reindents selected lines relative to
+    // their enclosing hand-written block (#17664), but a selection that would
+    // move a line at the wrong depth is not admitted — selection format must
+    // not reindent a line relative to hand-written surroundings. The same
+    // walk that adjudicates no-change targets
+    // (`target_has_only_supported_lines`) decides: a changed range result
+    // whose target it refuses is normalized back to unchanged so the
+    // classifier below reports `Refused`/`UnsupportedSyntax` instead of
+    // `Applied`. Document targets keep the full-document reindent contract.
+    if result.changed
+        && matches!(target, FormatRequestTarget::Range { .. })
+        && !target_has_only_supported_lines(source, config, target)
+    {
+        result.formatted = source.to_string();
         result.edits.clear();
         result.changed = false;
     }
@@ -459,6 +483,7 @@ struct Classification {
     reason: FormatReasonCode,
 }
 
+#[cfg(feature = "engine")]
 fn classify(
     source: &str,
     config: &FormatConfig,
@@ -490,7 +515,14 @@ fn classify(
     }
 
     let Some(diagnostic) = result.diagnostics.first() else {
-        return if target_has_only_supported_lines(source, config, target) {
+        // A document target that spans a preserved-literal region (#17708) is
+        // admitted on the preservation contract itself: the formatter emits
+        // literal lines byte-exact, so an unchanged result over a preserve
+        // region is already formatted preserving literals — even when an
+        // opener line (`my $m = <<'EOF';`, bare `write;`) is not a
+        // `format_simple_line` candidate and fails the rendered-layout walk
+        // (#18465).
+        return if preserving || target_has_only_supported_lines(source, config, target) {
             Classification {
                 disposition: FormatDisposition::NoChange,
                 reason: if preserving {
@@ -544,7 +576,7 @@ fn valid_range(source: &str, range: TextRange) -> bool {
         return false;
     }
     let lines = split_lines_for_range_validation(source);
-    let position_is_valid = |position: super::implementation::TextPosition| {
+    let position_is_valid = |position: super::result::TextPosition| {
         lines.get(position.line as usize).is_some_and(|line| utf16_len(line) >= position.character)
     };
     position_is_valid(range.start) && position_is_valid(range.end)
@@ -591,7 +623,7 @@ fn split_lines_for_range_validation(source: &str) -> Vec<&str> {
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 mod supported_lines_comment_tests {
     use super::{FormatConfig, FormatRequestTarget, target_has_only_supported_lines};
 
@@ -680,10 +712,12 @@ fn utf16_len(source: &str) -> u32 {
 ///
 /// A range target is judged with its enclosing block context (#17713): the
 /// walk covers the whole document with an opener stack like the document
-/// formatter's `format_safe_subset` walk — the range formatter's
-/// `format_safe_subset_range` keeps no opener stack and only rewrites
-/// selected lines with `format_simple_line` — so blocks opened before the
-/// range seed the stack and blocks closed after it balance it. Only lines
+/// formatter's `format_safe_subset` walk, so blocks opened before the
+/// range seed the stack and blocks closed after it balance it. The engine's
+/// range walk may reindent selected lines relative to that stack (#17664),
+/// but the typed admission refuses a changed range result when this walk
+/// refuses its target (#17728): selection format must not reindent a line
+/// relative to a hand-written enclosing block. Only lines
 /// inside the range are adjudicated: an out-of-range line can neither
 /// refuse the range nor be excused by it, it only moves the stack. Before
 /// this, a range was judged on its selected lines alone, so a no-change
@@ -697,6 +731,7 @@ fn utf16_len(source: &str) -> u32 {
 /// the stack with the same comment-stripped close/open shape
 /// `format_safe_subset` uses, so an inline `} else { ... }` tail closes its
 /// block instead of leaving a stale opener for a later range.
+#[cfg(feature = "engine")]
 fn target_has_only_supported_lines(
     source: &str,
     config: &FormatConfig,
@@ -798,6 +833,7 @@ fn target_has_only_supported_lines(
     open_blocks.is_empty()
 }
 
+#[cfg(feature = "engine")]
 fn safety_evidence(
     source: &str,
     result: &FormatResult,
@@ -1037,7 +1073,7 @@ const fn keyword_spacing_name(value: KeywordSpacing) -> &'static str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 mod tests {
     use super::*;
 

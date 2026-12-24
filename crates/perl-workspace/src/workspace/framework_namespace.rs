@@ -53,6 +53,9 @@ impl FrameworkNamespaceCollector {
             self.kinds.insert(self.current_package.clone(), kind);
             return;
         }
+        // `classify_framework_module` deliberately excludes Class::Tiny (it imports no
+        // Moo/Moose DSL); mirror `SymbolExtractor`'s separate Class::Tiny tracking so
+        // both projections report Class for it.
         if matches!(module, "Class::Tiny" | "Class::Tiny::RW") {
             self.kinds.insert(self.current_package.clone(), FrameworkKind::ClassTiny);
         }
@@ -79,7 +82,7 @@ mod tests {
         let source = "package age { use Moo::Role; sub helper { 1 } }";
         let uri = Url::parse("file:///workspace/role-symbol-0.pm")?;
         let index = WorkspaceIndex::new();
-        index.index_file(uri, source.to_string())?;
+        index.index_initial_file(uri, source.to_string())?;
 
         let matches: Vec<_> =
             index.search_symbols("age").into_iter().filter(|symbol| symbol.name == "age").collect();
@@ -94,12 +97,51 @@ mod tests {
     }
 
     #[test]
+    fn moo_role_package_indexes_as_role_through_batch_indexing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = "package age { use Moo::Role; sub helper { 1 } }";
+        let uri = Url::parse("file:///workspace/role-symbol-batch.pm")?;
+        let index = WorkspaceIndex::new();
+        let errors = index.index_initial_files_batch(vec![(uri, source.to_string())]);
+        assert!(errors.is_empty(), "batch indexing failed: {errors:?}");
+
+        let matches: Vec<_> =
+            index.search_symbols("age").into_iter().filter(|symbol| symbol.name == "age").collect();
+        assert_eq!(matches.len(), 1, "expected one namespace symbol for age");
+        assert_eq!(
+            matches[0].kind,
+            SymbolKind::Role,
+            "batch indexing must classify Moo::Role packages as Role, like index_initial_file"
+        );
+        assert_eq!(LspWorkspaceSymbol::from(&matches[0]).kind, 11);
+        Ok(())
+    }
+
+    #[test]
+    fn class_tiny_package_indexes_as_class_in_workspace_symbols()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = "package Point { use Class::Tiny qw(x y); }";
+        let uri = Url::parse("file:///workspace/class-tiny-symbol.pm")?;
+        let index = WorkspaceIndex::new();
+        index.index_initial_file(uri, source.to_string())?;
+
+        let matches: Vec<_> = index
+            .search_symbols("Point")
+            .into_iter()
+            .filter(|symbol| symbol.name == "Point")
+            .collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].kind, SymbolKind::Class);
+        Ok(())
+    }
+
+    #[test]
     fn plain_package_stays_module_kind_in_workspace_symbols()
     -> Result<(), Box<dyn std::error::Error>> {
         let source = "package age { use strict; sub helper { 1 } }";
         let uri = Url::parse("file:///workspace/plain-symbol.pm")?;
         let index = WorkspaceIndex::new();
-        index.index_file(uri, source.to_string())?;
+        index.index_initial_file(uri, source.to_string())?;
 
         let matches: Vec<_> =
             index.search_symbols("age").into_iter().filter(|symbol| symbol.name == "age").collect();
