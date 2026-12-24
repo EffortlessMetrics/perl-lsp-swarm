@@ -272,6 +272,9 @@ impl VisibleSubs {
     }
 
     fn declare_package_sub(&mut self, name: &str, package: &str, start: usize) {
+        // `sub ::name` names a sub of the root package, `main`.
+        let (package, name) =
+            name.strip_prefix("::").map_or((package, name), |rest| ("main", rest));
         let name =
             if name.contains("::") { name.to_string() } else { format!("{package}::{name}") };
         self.known.entry(name).or_default().push(start..usize::MAX);
