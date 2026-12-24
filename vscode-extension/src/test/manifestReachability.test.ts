@@ -141,7 +141,10 @@ function fixture(
     manifest,
     sources: new Map([
       ['src/extension.ts', OWNED_SOURCE + extraSource],
-      ['src/configurationOwnership.ts', `const ROWS = ['perl-lsp.orphanSetting'];`],
+      [
+        'src/configurationOwnership.ts',
+        `const ROWS = [{ key: 'perl-lsp.orphanSetting', owner: 'server' }];`,
+      ],
     ]),
     clientLanguageIds: ['perl'],
     descriptiveSettingSources: ['src/configurationOwnership.ts'],

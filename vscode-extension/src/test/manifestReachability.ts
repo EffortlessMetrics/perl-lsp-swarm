@@ -13,9 +13,15 @@
  *   `registerTextEditorCommand`) registers its exact ID, given as a string
  *   literal or as a `const` bound to one;
  * - a setting is owned when its key, or the key without the `perl-lsp.`
- *   section, is a string literal in runtime source outside the descriptive
- *   ownership tables (`configurationOwnership.ts` records *how* each setting
- *   is consumed; this check proves a reader still exists);
+ *   section, appears in reader position in runtime source outside the
+ *   descriptive ownership tables: the key argument (literal or string const)
+ *   of `.get(`, `.inspect(` or `.has(`, or the `key:` field of a mapping row.
+ *   Literals that only classify a setting (restart/live sets,
+ *   `affectsConfiguration`, `openSettings`) do not count. The receiver and
+ *   configuration section are not checked, so a same-named `Map.get` or
+ *   another section's read still counts; a read through a sub-section
+ *   (`getConfiguration('perl-lsp.x').get('y')`) or a wrapper is not seen and
+ *   needs an allowlist entry;
  * - an activation event is owned when its trigger has a matching runtime
  *   owner (a selector language, a registered command, a debug provider, a
  *   contributed walkthrough); an event kind the checker does not know is
