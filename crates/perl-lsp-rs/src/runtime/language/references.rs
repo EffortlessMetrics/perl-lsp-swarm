@@ -506,6 +506,46 @@ impl LexicalBindingIndex {
     }
 }
 
+/// The cursor's `my`/`state` binding in the request document (#18368).
+///
+/// Every fallback tier below the P8 slice matches variables by sigil and
+/// spelling, so an unrelated `my $x` in another file, or a different `my $x`
+/// in another scope of the same file, joins the answer. A file-local lexical
+/// cannot be referenced from another file, and within its own file only the
+/// occurrences that resolve to the same canonical HIR binding name it.
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+struct FileLocalLexicalScope {
+    uri_key: String,
+    /// The request document generation the binding was resolved against, so
+    /// result positions convert against the same text.
+    doc: crate::state::DocumentState,
+    index: LexicalBindingIndex,
+    binding: perl_parser_core::hir::HirBindingId,
+}
+
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+impl FileLocalLexicalScope {
+    /// Whether a reference location may name the cursor's lexical.
+    ///
+    /// Locations in other files never do. A same-file location that resolves to
+    /// a different binding does not either. A same-file location with no
+    /// lexical fact at all (for example, an interpolated use the fact
+    /// extractor does not anchor) is kept, so the filter never drops a use it
+    /// cannot prove foreign.
+    fn admits(&self, location_uri: &str, start_byte: Option<usize>) -> bool {
+        if perl_uri::uri_key(location_uri) != self.uri_key {
+            return false;
+        }
+        let Some(start_byte) = start_byte else {
+            return true;
+        };
+        match self.index.binding_at(start_byte) {
+            Some(binding) => binding == self.binding,
+            None => true,
+        }
+    }
+}
+
 /// An occurrence in another file that the P8 scope gate (#18369) must still
 /// prove is not a file-local lexical before the exact set can be admitted.
 #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
@@ -861,6 +901,79 @@ impl LspServer {
     /// - `latency_us`: wall-clock microseconds for the full dispatch.
     #[allow(clippy::type_complexity)]
     fn handle_references_inner(
+        &self,
+        params: Option<Value>,
+        request_id: Option<&Value>,
+        deadline: std::time::Duration,
+    ) -> Result<
+        (
+            Option<Value>,
+            ReferencesAnsweringTier,
+            &'static str,
+            usize,
+            usize,
+            u128,
+            Option<SourceBackedReferenceAttempt>,
+            ReferenceTextFallbackReceipt,
+        ),
+        JsonRpcError,
+    > {
+        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+        let lexical_scope =
+            params.as_ref().and_then(|params| self.file_local_lexical_scope(params));
+        #[allow(unused_mut)]
+        let mut outcome = self.handle_references_cascade(params, request_id, deadline)?;
+        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+        if let Some(scope) = lexical_scope.as_ref()
+            && let Some(Value::Array(locations)) = outcome.0.as_mut()
+        {
+            locations.retain(|location| {
+                let Some(location_uri) = location.get("uri").and_then(Value::as_str) else {
+                    return false;
+                };
+                let start_byte = (|| {
+                    let start = location.get("range")?.get("start")?;
+                    let line = u32::try_from(start.get("line")?.as_u64()?).ok()?;
+                    let character = u32::try_from(start.get("character")?.as_u64()?).ok()?;
+                    Some(self.pos16_to_offset(&scope.doc, line, character))
+                })();
+                scope.admits(location_uri, start_byte)
+            });
+        }
+        Ok(outcome)
+    }
+
+    /// Resolve the cursor to a file-local `my`/`state` binding (#18368).
+    ///
+    /// Returns `None` for anything that is not a sigil variable bound to a
+    /// lexical declaration in the request document, including package (`our`)
+    /// variables, whose cross-file references stay with the cascade.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn file_local_lexical_scope(&self, params: &Value) -> Option<FileLocalLexicalScope> {
+        let uri = req_uri(params).ok()?;
+        let (line, character) = req_position(params).ok()?;
+        let doc = {
+            let documents = self.documents_guard();
+            self.get_document(&documents, uri).cloned()
+        }?;
+        let parsed = doc.current_parsed();
+        let ast = parsed.as_ref().and_then(|parsed| parsed.ast())?;
+        let offset = self.pos16_to_offset(&doc, line, character);
+        let current_package = crate::declaration::current_package_at(ast, offset);
+        let symbol_key = crate::declaration::symbol_at_cursor_with_source(
+            ast,
+            offset,
+            current_package,
+            &doc.text,
+        )?;
+        let sigil = symbol_key.sigil?;
+        let index = LexicalBindingIndex::build(&doc.text, sigil, symbol_key.name.as_ref());
+        let binding = index.binding_at(offset)?;
+        Some(FileLocalLexicalScope { uri_key: perl_uri::uri_key(uri), doc, index, binding })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn handle_references_cascade(
         &self,
         params: Option<Value>,
         request_id: Option<&Value>,
@@ -5367,6 +5480,174 @@ mod tests {
                 &[package_use, closed_use],
             ),
             "a foreign member with no text to prove against must decline"
+        );
+        Ok(())
+    }
+
+    /// Run one references request and return `(file name, line, character)`
+    /// for each location, sorted, so assertions name occurrences, not spans.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn lexical_reference_points(
+        server: &crate::runtime::LspServer,
+        uri: &str,
+        line: u32,
+        character: u32,
+        include_declaration: bool,
+    ) -> Result<Vec<(String, u64, u64)>, Box<dyn Error>> {
+        let (result, ..) = server.handle_references_inner(
+            Some(json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": line, "character": character},
+                "context": {"includeDeclaration": include_declaration}
+            })),
+            None,
+            reference_search_deadline(),
+        )?;
+        let mut points = result
+            .ok_or("missing references result")?
+            .as_array()
+            .ok_or("references result is not an array")?
+            .iter()
+            .map(|location| {
+                let uri = location["uri"].as_str().ok_or("missing uri")?;
+                let file = uri.rsplit('/').next().unwrap_or(uri).to_owned();
+                Ok((
+                    file,
+                    location["range"]["start"]["line"].as_u64().ok_or("start line")?,
+                    location["range"]["start"]["character"].as_u64().ok_or("start character")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        points.sort();
+        points.dedup();
+        Ok(points)
+    }
+
+    /// #18368: a file-local `my $x` never gains another file's unrelated
+    /// `my $x`, whether that file is open or only indexed, and whether or not
+    /// the two files share a package name.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn references_on_file_local_lexical_exclude_same_named_lexicals_in_other_files()
+    -> Result<(), Box<dyn Error>> {
+        let main_text = "use strict;\nuse warnings;\nmy $x = 1;\nmy $y = $x + 1;\n";
+        let noise_text =
+            "package Noise;\nuse strict;\nuse warnings;\nmy $x = 2;\nmy $alien = $x + 2;\n1;\n";
+        // Same package name in both files: package filtering alone cannot pass.
+        let twin_main = "package Twin;\nmy $x = 1;\nmy $y = $x + 1;\n1;\n";
+        let twin_other = "package Twin;\nmy $x = 2;\nmy $z = $x + 2;\n1;\n";
+
+        for noise_open in [true, false] {
+            let server = crate::runtime::LspServer::default();
+            let main_uri = "file:///F:/refs18368/main.pl";
+            let noise_uri = "file:///F:/refs18368/lib/Noise.pm";
+            server.test_apply_did_open(main_uri, main_text, 1)?;
+            if noise_open {
+                server.test_apply_did_open(noise_uri, noise_text, 1)?;
+            }
+            for (uri, text) in [(main_uri, main_text), (noise_uri, noise_text)] {
+                server
+                    .test_index_file_in_building_state(uri, text)
+                    .map_err(std::io::Error::other)?;
+            }
+            server.test_simulate_indexing_complete();
+
+            let with_decl = lexical_reference_points(&server, main_uri, 2, 4, true)?;
+            assert_eq!(
+                with_decl,
+                vec![("main.pl".to_owned(), 2, 3), ("main.pl".to_owned(), 3, 8)],
+                "includeDeclaration:true must answer main.pl's declaration and use only \
+                 (Noise.pm open: {noise_open})"
+            );
+            let without_decl = lexical_reference_points(&server, main_uri, 3, 9, false)?;
+            assert_eq!(
+                without_decl,
+                vec![("main.pl".to_owned(), 3, 8)],
+                "includeDeclaration:false must answer main.pl's one use only \
+                 (Noise.pm open: {noise_open})"
+            );
+
+            let twin_main_uri = "file:///F:/refs18368/twin_main.pl";
+            let twin_other_uri = "file:///F:/refs18368/lib/Twin.pm";
+            server.test_apply_did_open(twin_main_uri, twin_main, 1)?;
+            if noise_open {
+                server.test_apply_did_open(twin_other_uri, twin_other, 1)?;
+            }
+            for (uri, text) in [(twin_main_uri, twin_main), (twin_other_uri, twin_other)] {
+                server
+                    .test_index_file_in_building_state(uri, text)
+                    .map_err(std::io::Error::other)?;
+            }
+            server.test_simulate_indexing_complete();
+            let twin = lexical_reference_points(&server, twin_main_uri, 1, 4, true)?;
+            assert!(
+                twin.iter().all(|(file, ..)| file == "twin_main.pl"),
+                "a same-package lexical in another file must not join: {twin:?}"
+            );
+            assert!(
+                twin.contains(&("twin_main.pl".to_owned(), 2, 8)),
+                "the same-file use must stay: {twin:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// #18368: within one file, a same-named `my` in another sub is a
+    /// different binding and must not join the answer.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn references_on_file_local_lexical_exclude_other_subs_same_named_lexical()
+    -> Result<(), Box<dyn Error>> {
+        let server = crate::runtime::LspServer::default();
+        let uri = "file:///F:/refs18368/subs.pl";
+        let text = "sub first {\n    my $data = 1;\n    return $data + 1;\n}\nsub second {\n    my $data = 2;\n    return $data * 2;\n}\n";
+        server.test_apply_did_open(uri, text, 1)?;
+        server.test_index_file_in_building_state(uri, text).map_err(std::io::Error::other)?;
+        server.test_simulate_indexing_complete();
+
+        let first = lexical_reference_points(&server, uri, 1, 8, true)?;
+        assert!(
+            first.iter().all(|(_, line, _)| *line == 1 || *line == 2),
+            "first's $data must not include second's $data: {first:?}"
+        );
+        assert!(first.contains(&("subs.pl".to_owned(), 2, 11)), "first's use must stay: {first:?}");
+        let second = lexical_reference_points(&server, uri, 6, 12, true)?;
+        assert!(
+            second.iter().all(|(_, line, _)| *line == 5 || *line == 6),
+            "second's $data must not include first's $data: {second:?}"
+        );
+        Ok(())
+    }
+
+    /// #18368 positive control: a package (`our`) variable is shared across
+    /// files, so it never resolves to a file-local scope and its cross-file
+    /// references keep the cascade's answer.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn references_on_package_variable_keep_cross_file_uses() -> Result<(), Box<dyn Error>> {
+        let server = crate::runtime::LspServer::default();
+        let lib_uri = "file:///F:/refs18368/lib/Shared.pm";
+        let main_uri = "file:///F:/refs18368/uses_shared.pl";
+        let lib_text = "package Shared;\nour $count = 0;\nsub bump { $count++ }\n1;\n";
+        let main_text = "package Shared;\nour $count;\nprint $count;\n";
+        for (uri, text) in [(lib_uri, lib_text), (main_uri, main_text)] {
+            server.test_apply_did_open(uri, text, 1)?;
+            server.test_index_file_in_building_state(uri, text).map_err(std::io::Error::other)?;
+        }
+        server.test_simulate_indexing_complete();
+        let params = json!({
+            "textDocument": {"uri": lib_uri},
+            "position": {"line": 1, "character": 5},
+            "context": {"includeDeclaration": true}
+        });
+        assert!(
+            server.file_local_lexical_scope(&params).is_none(),
+            "an `our` variable must not resolve to a file-local lexical scope"
+        );
+        let refs = lexical_reference_points(&server, lib_uri, 1, 5, true)?;
+        assert!(
+            refs.iter().any(|(file, ..)| file == "uses_shared.pl"),
+            "a package variable's uses in another file must stay: {refs:?}"
         );
         Ok(())
     }
