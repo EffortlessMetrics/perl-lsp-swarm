@@ -1568,6 +1568,15 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
+        // Gate unadvertised feature (#18464): resolve only enriches items
+        // returned by the parent workspace/symbol request, so it must refuse
+        // with the same method-not-advertised error whenever the parent
+        // workspaceSymbolProvider is not advertised (e.g. after
+        // `disabledFeatures: ["lsp.workspace_symbol"]`).
+        if !self.advertised_features.lock().workspace_symbol {
+            return Err(crate::protocol::method_not_advertised());
+        }
+
         let params = params.ok_or_else(|| {
             crate::protocol::invalid_params(
                 "workspace/symbol/resolve: missing required parameter 'params'",
@@ -4054,6 +4063,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
+    mod windows;
+
     #[test]
     fn workspace_symbol_resolve_missing_params_name_method_and_field() {
         let err = LspServer::new()
@@ -4528,6 +4539,41 @@ mod tests {
             }
             Ok(messages)
         }
+
+        /// Return the end of the observed frames so a subsequent wait cannot reuse one.
+        fn wait_for_diagnostics(
+            &self,
+            start: usize,
+            uri: &str,
+            version: i32,
+            phase: &str,
+        ) -> Result<usize, Box<dyn std::error::Error>> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let messages = self.messages()?;
+                let publications = messages.iter().skip(start).filter(|message| {
+                    message.get("method").and_then(Value::as_str)
+                        == Some("textDocument/publishDiagnostics")
+                });
+                let observed: Vec<_> = publications
+                    .map(|message| {
+                        (
+                            message.pointer("/params/uri").and_then(Value::as_str),
+                            message.pointer("/params/version").and_then(Value::as_i64),
+                        )
+                    })
+                    .collect();
+                if observed.contains(&(Some(uri), Some(i64::from(version)))) {
+                    return Ok(messages.len());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "{phase} did not publish diagnostics for {uri} at version {version}. Observed {observed:?}"
+                    ).into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
     }
 
     impl Write for OutputCapture {
@@ -4694,6 +4740,15 @@ mod tests {
             "B's scoped pull item is missing",
         )?;
 
+        // #18774's identical-content law suppresses an outbound frame whose
+        // diagnostics array is byte-identical to the last committed one. The
+        // scoped-pull refresh republishes all three documents, but only A's
+        // squiggles actually change -- B and the folderless document keep the
+        // same PL701, so their refresh frames are suppressed. This test's
+        // claim is about the wire -- "refreshes fallback consumers" with their
+        // diagnostic policy -- so detach the committed ledger and let the
+        // refresh reach the client.
+        server.test_clear_committed_push_diagnostics();
         server.handle_client_response(Some(json!({
             "id": id,
             "result": [
@@ -5084,34 +5139,33 @@ mod tests {
         // #17444: a pulled `useSystemInc` flip with identical include paths
         // must invalidate workspace identity so diagnostics refresh; the
         // include-paths-only gate left published diagnostics stale.
-        let (server, output) = server_with_output_capture();
         let temp = tempfile::tempdir()?;
-        let uri = url::Url::from_directory_path(temp.path())
+        let doc = url::Url::from_file_path(temp.path().join("main.pl"))
+            .map_err(|_| "invalid document URI")?;
+        check_pulled_resolver_toggle(temp.path(), doc.as_str(), &perl_uri::uri_key(doc.as_str()))
+    }
+
+    fn check_pulled_resolver_toggle(
+        folder: &std::path::Path,
+        doc: &str,
+        refresh_uri: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (server, output) = server_with_output_capture();
+        let uri = url::Url::from_directory_path(folder)
             .map_err(|_| "failed to create folder URI")?
             .to_string();
         server
             .workspace_folders
             .lock()
-            .push(super::WorkspaceFolderState::new(uri).with_path(temp.path().to_path_buf()));
+            .push(super::WorkspaceFolderState::new(uri).with_path(folder.to_path_buf()));
         server.client_capabilities.lock().workspace_configuration_support = true;
         server.initialized.store(true, Ordering::Release);
-        let doc = url::Url::from_file_path(temp.path().join("main.pl"))
-            .map_err(|_| "invalid document URI")?
-            .to_string();
-        server.test_apply_did_open(&doc, "use FolderScopedOnlyA;\n", 1)?;
-        server.publish_diagnostics(&doc);
-        let publications_for_doc = |messages: &[Value]| {
-            messages
-                .iter()
-                .filter(|message| {
-                    message.get("method").and_then(Value::as_str)
-                        == Some("textDocument/publishDiagnostics")
-                        && message.pointer("/params/uri").and_then(Value::as_str)
-                            == Some(doc.as_str())
-                })
-                .count()
-        };
-        let initial_publications = publications_for_doc(&output.messages()?);
+        let version = 1;
+        server.test_apply_did_open(doc, "use FolderScopedOnlyA;\n", version)?;
+        // didOpen publishes the client URI. A configuration refresh walks
+        // the document keys, which lowercase a Windows drive letter. Require
+        // a new frame after the baseline even when both spellings coincide.
+        let initial_end = output.wait_for_diagnostics(0, doc, version, "didOpen")?;
 
         let pull = |payload: serde_json::Value| -> Result<(), Box<dyn std::error::Error>> {
             server.request_workspace_configuration_for_folders();
@@ -5130,6 +5184,11 @@ mod tests {
         };
 
         let before = server.workspace_identity_generation.load(Ordering::SeqCst);
+        // Detach the committed push ledger so the flip's republish reaches the
+        // wire even when its payload is identical to what the client already has
+        // (identical-content suppression, #18774). Without this, a correct
+        // refresh is indistinguishable from no refresh at all.
+        server.test_clear_committed_push_diagnostics();
         pull(json!({ "workspace": { "useSystemInc": true } }))?;
         let after_flip = server.workspace_identity_generation.load(Ordering::SeqCst);
         assert!(
@@ -5139,16 +5198,15 @@ mod tests {
         // The flip must also republish diagnostics for open documents on
         // the push path; identity invalidation alone would leave stale
         // PL701 publications on screen.
-        let refresh_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            if publications_for_doc(&output.messages()?) > initial_publications {
-                break;
-            }
-            if std::time::Instant::now() >= refresh_deadline {
-                return Err("pulled toggle flip did not republish open-document diagnostics".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        output.wait_for_diagnostics(
+            initial_end,
+            refresh_uri,
+            version,
+            "pulled useSystemInc flip",
+        )?;
+        let refreshed = server
+            .test_last_committed_push_diagnostic(refresh_uri)
+            .ok_or("refresh missing from the diagnostic ledger")?;
 
         // Control: re-pulling the identical payload changes nothing, so no
         // further invalidation may fire.
@@ -5157,6 +5215,11 @@ mod tests {
         assert_eq!(
             after_repeat, after_flip,
             "unchanged pulled settings must not invalidate identity"
+        );
+        assert_eq!(
+            server.test_last_committed_push_diagnostic(refresh_uri),
+            Some(refreshed),
+            "unchanged settings must not commit another diagnostic refresh"
         );
         Ok(())
     }

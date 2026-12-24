@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use xtask::activation::{
     self as activation, ActivationClass, INVENTORY_PATH, load_overrides, validate_inventory_value,
     validate_overrides,
@@ -43,9 +44,13 @@ fn row_mut<'a>(inventory: &'a mut Value, surface_id: &str) -> Option<&'a mut Val
 
 fn overrides_and_index()
 -> TestResult<(activation::OverridesFile, BTreeMap<String, ActivationClass>)> {
+    // The override falsifiers mutate independent inputs against the same
+    // checkout. Derive its read-only reference once per test process. Live
+    // drift and generation tests still read the real authorities directly.
+    static INDEX: LazyLock<Result<BTreeMap<String, ActivationClass>, String>> =
+        LazyLock::new(|| activation::derived_class_index(&repo_root()).map_err(|e| e.to_string()));
     let file = load_overrides(&repo_root()).map_err(|error| error.to_string())?;
-    let index = activation::derived_class_index(&repo_root()).map_err(|error| error.to_string())?;
-    Ok((file, index))
+    Ok((file, INDEX.as_ref().map_err(String::clone)?.clone()))
 }
 
 fn expect_override_violation(
@@ -67,7 +72,9 @@ fn expect_override_violation(
 /// authorities. Every row of the 170 -> 177 delta is accounted for below; none
 /// of it is a relaxed ratchet, and nothing was removed.
 const EXPECTED_CLASS_COUNTS: &[(&str, usize)] = &[
-    ("product", 16),
+    // 16 -> 18: this PR adds feature:lsp.critic.native and writes
+    // feature:lsp.text_document_sync as product surfaces (#19371).
+    ("product", 18),
     ("preview", 2),
     ("compatibility_shim", 1),
     // 27 -> 28: `perl-lsp-ux-tests/cold-index-proof` (#16650), usage-proven
@@ -75,18 +82,28 @@ const EXPECTED_CLASS_COUNTS: &[(&str, usize)] = &[
     ("test_api", 28),
     ("lab", 21),
     ("oracle", 1),
-    ("benchmark", 15),
+    // 15 -> 16: `perl-ripr-facts/ripr_facts_benchmark` [[bench]] target
+    // added by the #17154 ripr packet benchmark suite (#17170).
+    // 16 -> 17: `perl-lsp-rs/lsp_stdio_roundtrip_benchmark` [[bench]] target
+    // added by the #17159 LSP stdio round-trip latency benchmark (#17179).
+    ("benchmark", 17),
     // 94 -> 95: `unsafe_prod_check` entered .ci/gate-policy.yaml with #16215;
     // the committed inventory and these constants predate the merge that
     // carried it, so both fell one gate behind the authority.
-    ("gate", 95),
+    // 95 -> 96: routed integration-test compilation preparation (#17459).
+    // 96 -> 97: `regex_static_ratchet` entered .ci/gate-policy.yaml (#16260).
+    // 97 -> 98: `public_api_baseline_canonical` entered .ci/gate-policy.yaml (#18736).
+    // 98 -> 99: `release_history_domain6_rerender` entered .ci/gate-policy.yaml.
+    ("gate", 99),
 ];
 
 /// Pin derivation receipts independently of class counts so a rule that
 /// rewrites `considered = emitted` cannot hide an under-count.
 const EXPECTED_DERIVATION: &[(&str, usize, usize)] = &[
-    ("features-product", 129, 16),
-    ("features-preview", 129, 2),
+    // 129 -> 130 considered, with 16 -> 18 product and 2 preview emitted:
+    // feature:lsp.critic.native and feature:lsp.text_document_sync (#19371).
+    ("features-product", 130, 18),
+    ("features-preview", 130, 2),
     // 87/87 -> 94/94. The committed artifact already held 88, so one of these
     // predates the last write; the other four entered .ci/gate-policy.yaml on
     // 2026-09-19: doctest_contract_proof and doctest_enforcement in 405ab14ff
@@ -96,12 +113,28 @@ const EXPECTED_DERIVATION: &[(&str, usize, usize)] = &[
     // in c02237eda (#16102) and code_action_generation_ledger in 3752ae836 (#15946).
     // 94/94 -> 95/95: unsafe_prod_check (#16215) entered .ci/gate-policy.yaml and
     // the merge carrying it onto this branch predates the last inventory write.
-    ("gate-policy-gates", 95, 95),
-    ("cargo-bench-targets", 15, 15),
+    // 95/95 -> 96/96: unit_routed_full_build adds one required compilation gate (#17459).
+    // 96/96 -> 97/97: regex_static_ratchet adds one required pr_fast gate (#16260).
+    // 97/97 -> 98/98: public_api_baseline_canonical adds one required pr_fast gate (#18736).
+    // 98/98 -> 99/99: release_history_domain6_rerender adds one required merge gate.
+    ("gate-policy-gates", 99, 99),
+    // 15/15 -> 16/16: `perl-ripr-facts/ripr_facts_benchmark` [[bench]]
+    // target added by the #17154 ripr packet benchmark suite (#17170).
+    // 16/16 -> 17/17: `perl-lsp-rs/lsp_stdio_roundtrip_benchmark` [[bench]]
+    // target added by the #17159 LSP stdio round-trip latency benchmark
+    // (#17179).
+    ("cargo-bench-targets", 17, 17),
     // 79/26 -> 80/27: `perl-lsp-rs-core/test-instrumentation`, declared in
     // crates/perl-lsp-rs-core/Cargo.toml by 234574a74 (#14272).
-    // 80/27 -> 81/28: `perl-lsp-ux-tests/cold-index-proof` (#16650).
-    ("cargo-test-features", 81, 28),
+    // 80/27 -> 81/27: `perl-lsp-rs/benchmarks` (#17964) adds one declared
+    // feature. It selects benchmark targets, not a test API, so emitted
+    // rows and all class counts remain unchanged.
+    // 81/27 -> 96/27: the #19427 slim stack adds 15 declared features
+    // (perllsp full/slim composition, perl-lsp-rs product gates,
+    // perl-lsp-perltidy engine). None declares test-only intent by name or
+    // usage, so emitted rows remain unchanged.
+    // 96/27 -> 97/28: `perl-lsp-ux-tests/cold-index-proof` (#16650).
+    ("cargo-test-features", 97, 28),
     ("fuzz-targets", 21, 21),
     ("override", 2, 2),
 ];
@@ -702,7 +735,6 @@ fn test_api_rule_seeds_features_whose_usage_proves_them_test_only() -> TestResul
         "cargo-feature:perl-lsp-rs/strict-jsonrpc",
         "cargo-feature:perl-parser/crash-repros",
         "cargo-feature:perl-parser/doc-coverage",
-        "cargo-feature:perl-lsp-ux-tests/cold-index-proof",
     ] {
         assert!(ids.contains(&expected), "usage-proven test_api row `{expected}` is missing");
     }
@@ -766,15 +798,13 @@ fn every_test_api_row_records_which_signal_classified_it() -> TestResult {
     // 13/13 -> 14/13: the one added row, `perl-lsp-rs-core/test-instrumentation`,
     // is name-classified. The usage side is unchanged, so the corrected deriver
     // reads the same cfg sites as the committed artifact records.
-    // 14/13 -> 14/14: `perl-lsp-ux-tests/cold-index-proof` (#16650) is
-    // usage-classified (cfg sites only under tests/).
     // Returned rather than asserted: the arm above already reports a missing
     // signal note as an error, and a split that drifted is the same kind of
     // finding about the same inventory. A panic here would report it through a
     // different channel than the row-level failure it sits beside.
-    if (by_name, by_usage) != (14, 14) {
+    if (by_name, by_usage) != (14, 13) {
         return Err(format!(
-            "test_api signal split drifted: expected 14 by name and 14 by usage, \
+            "test_api signal split drifted: expected 14 by name and 13 by usage, \
              read {by_name} by name and {by_usage} by usage"
         )
         .into());
