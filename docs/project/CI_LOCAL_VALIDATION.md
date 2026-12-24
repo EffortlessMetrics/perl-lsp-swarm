@@ -66,7 +66,7 @@ Run a downstream check only after its prerequisites pass. If an earlier gate fai
 ### Tier A: PR-Fast / Push Guard
 
 - **Command:** `just pr-fast`
-- **Use when:** during normal iteration and before every push (the pre-push hook runs this tier)
+- **Use when:** during normal iteration and before every push (run it yourself; the pre-push hook checks only ref safety and starts no build)
 - **Checks:** fast formatting/lint/test coverage meant to catch obvious regressions quickly
 
 ### Tier B: Merge Gate
@@ -98,9 +98,11 @@ Run a downstream check only after its prerequisites pass. If an earlier gate fai
 bash scripts/install-githooks.sh
 ```
 
-The hook runs `nix develop -c just pr-fast` when Nix is available, or
-`just pr-fast` otherwise. Use `git push --no-verify` only if you intentionally
-need to bypass the fast local push guard.
+The hook checks ref safety only: it refuses deleting a protected branch and
+non-fast-forward pushes, and starts no build (#17484). Run `just pr-fast` (or
+`nix develop -c just pr-fast`) yourself before pushing. Do not use
+`git push --no-verify` to get past a guard; use the
+`PERL_LSP_ALLOW_HISTORY_REWRITE` admit list the refusal prints.
 
 ---
 
@@ -310,7 +312,7 @@ just ci-parser-features-check
 
 ### MSRV Validation
 
-Validate against Minimum Supported Rust Version (1.95.0):
+Validate against Minimum Supported Rust Version (1.100.0):
 
 ```bash
 # Fast merge gate on MSRV
@@ -320,7 +322,7 @@ just ci-gate-msrv
 just ci-full-msrv
 
 # Or manually
-RUSTUP_TOOLCHAIN=1.95.0 just ci-gate
+RUSTUP_TOOLCHAIN=1.100.0 just ci-gate
 ```
 
 ### Cost Estimation
@@ -394,7 +396,7 @@ just ci-workflow-audit
 The practical order is:
 
 1. `just pr-fast` while iterating.
-2. Let the pre-push hook re-run `just pr-fast` on push, or run it manually first.
+2. Run `just pr-fast` yourself before pushing. The pre-push hook checks only ref safety (protected-ref deletion and non-fast-forward updates) and starts no build (#17484).
 3. `nix develop -c just ci-gate` before merge.
 4. `just ci-full` for large refactors or release confidence.
 5. `just release-check` before tagging a release.
@@ -460,7 +462,7 @@ flake.nix
 ### Reproducibility Guarantees
 
 1. **Rust Version Pinning**
-   - MSRV 1.95.0 is specified in `flake.nix`
+   - MSRV 1.100.0 is specified in `flake.nix`
    - Also enforced via `rust-toolchain.toml`
    - CI workflows use the same version
 
@@ -511,7 +513,7 @@ nix develop -c just ci-gate
 1. Make changes
 2. Run: just ci-gate
 3. If passing, commit and push
-4. Pre-push hook validates again
+4. Pre-push hook checks ref safety only (no build)
 5. GitHub Actions confirms
 ```
 
@@ -567,7 +569,7 @@ nix --experimental-features 'nix-command flakes' develop
 # Wrong (uses system Rust):
 just ci-gate
 
-# Correct (uses Nix Rust 1.95.0):
+# Correct (uses Nix Rust 1.100.0):
 nix develop -c just ci-gate
 ```
 

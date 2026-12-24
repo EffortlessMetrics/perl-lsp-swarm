@@ -140,6 +140,173 @@ job overhead like cache restore and toolchain setup.
 
 ---
 
+## Native queue job occupancy
+
+[Issue #17075](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/17075)
+requires the full cost of a qualification and its surrounding work. Gate
+durations omit setup, transfer and finalization. The existing
+`ci-cost-monitor.v1` rounds elapsed workflow minutes and projects a price.
+The companion [queue reader](../../scripts/ci/queue_actuals.py) preserves
+both interfaces and measures job occupancy separately.
+
+Use Python 3.11+ and an authenticated `gh` with read access to Actions.
+The reader runs once. It never dispatches work or changes GitHub settings.
+
+```bash
+python3 scripts/ci/queue_actuals.py \
+  --repo EffortlessMetrics/perl-lsp-swarm \
+  --from 2026-12-24T11:00:00Z --through 2026-12-24T11:59:59Z \
+  --as-of 2026-12-24T12:24:00Z --max-requests 250 \
+  --json-out target/ci/queue-actuals.json
+```
+
+### What a period covers
+
+* Select every visible workflow **created** between the two inclusive UTC
+  seconds. Include all events and conclusions. Include all attempts of each
+  run through the observation cutoff, even if a job runs past the final
+  creation second. Attempts of runs created before the start fall outside
+  this cohort. Reruns or updates later than the cutoff can make historical
+  coverage partial. GitHub cannot reconstruct deleted records or an atomic
+  historical snapshot from this interface.
+* Use [the workflow runs endpoint](https://docs.github.com/en/rest/actions/workflow-runs)
+  with 100 rows per page. At 1,000 results, subdivide the interval.
+  Reconcile the parent and child IDs and count overlapping observations once.
+  A saturated single second is unresolved. Missing pages, conflicting IDs,
+  changing counts, malformed intervals and incomplete attempts prevent a
+  complete sample. Conflicts include the admission title and check suite
+  identity. Retain observed work for a disputed ID but withhold credit from
+  every qualification or admission that uses it. Fetch every [attempt's jobs](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)
+  separately. The request cap includes retries and attribution reads.
+  A transient 500/502/503/504 gets one retry. A permission or rate-limit
+  refusal stops further requests.
+* The sample uses [ci_metrics](../../xtask/src/tasks/ci_metrics.rs)'s
+  `sample_completeness` values `complete` and `partial_sample`. A partial
+  sample still includes observations, explicit gaps and unread attempts.
+  `observed_runner_seconds` sums identified occupied intervals.
+  `runner_seconds` is null for an incomplete sample. A completed empty
+  response can establish a count of zero. A failed read cannot.
+* The exclusive buckets are PR events, merge groups, pushes on main and
+  indirect work. The last bucket includes schedules, callbacks, explicit
+  dispatches, release events and other branches. Failed and retry totals
+  overlap these buckets and each other. Do not add those breakdowns.
+
+### Interpreting the evidence
+
+A job contributes the interval from assignment start through completion
+once. A skipped job contributes zero only with explicit null identifiers
+and names for the runner and group and an empty step list. Missing fields
+or conflicting assignment data make the sample partial. A settled skipped,
+startup-failed or approval-blocked attempt with a complete zero-count jobs
+response has zero assigned seconds. A cancelled job counts its full assigned
+interval unless both runner identifiers are explicitly zero, both names are
+empty and the step list is empty. In this case retain the cancellation with
+zero occupied seconds and exclude it from the active span. A cancelled run
+with no jobs also needs a single attempt and an independently empty, cancelled
+Actions check suite on the same repository and head, including all check
+runs. Keep its original conclusion and suite ID. Missing pages or unexplained
+empty job sets leave the sample incomplete. Concurrent jobs
+add independently. `active_span_seconds` measures first start to last end.
+`elapsed_seconds` uses the workflow attempt's start through its recorded
+update, which can include waiting. `first_failed_step_seconds` is the
+first observed failing step completion relative to that start, when
+available. These timestamps have second precision. The reader preserves
+runner group and labels. Core count, memory, cache state, CPU time, billing,
+currency, transfer volume and campaign allocation need independent evidence.
+
+`merge_group_costs` totals every observed merge-group attempt on a SHA,
+including independent guards and failures. It sums assigned seconds and
+separately measures earliest dispatch to last job completion, plus wait from
+the latest member enqueue when a unique receipt supplies that evidence.
+The inclusive 1,200-second comparisons describe the observed window.
+A partial sample withholds both comparisons. A quick failure earns no
+landing credit. Keep these measurements separate from per-workflow times
+and the stricter under-20 policy below.
+
+For native groups, optionally supply `--evidence DIR` containing trusted
+extractions of the actual `native-<run>-<attempt>-<group-sha>` artifacts,
+one subdirectory per attempt. The [attribution reader](../../scripts/ci/queue_actuals_attribution.py)
+joins these files with read-only repository, PR and commit lookups.
+Keep the originals. The reader expects the native queue v1 plan, subject,
+current observation, phases, result and product receipts. It cross-checks
+the policy blob, receipt digests, sorted change paths, selected checks,
+compiler counts, product digests and feature identities, runtime cases,
+member admissions and candidate chain. For #19776 and later receipts, bind
+the raw subject, plan and both phase files to the step hashes in the Result.
+
+Use a trusted checkout with the verifier and toolchain pin for the measured
+policy generation. A later reader may need evidence an older producer never
+recorded, such as the path to each prepared executable. Retain the original
+verified report alongside the raw archive in that case. A replay missing
+those inputs must withhold qualification credit, even when job timestamps
+are complete. Never reconstruct omitted fields or load code from an archive.
+
+When the plan splits the xtask binary suite, use the checkout with the
+combined verifier. It reconciles the original filtered invocations, compiler
+records and remaining names against one full listing. The product suite's
+`cases` count covers only its own execution. The `partition` field records
+the full and filtered counts and digests. Do not add the filtered cases to
+both phases. Missing or misordered surface evidence denies credit. A legacy
+verifier can still check its own unsplit receipts.
+
+The reader compares the recorded paths to GitHub's base-to-group diff,
+including both sides of renames. A saturated 300-file response leaves the
+set unverified. The same local validators that govern the queue check
+conditional reports, member eligibility, title and body bindings, editor
+results, merge-surface execution, product paths, companion identities,
+resolved features and the exact roster. A Rust change cannot claim an
+empty runtime plan. Missing reports, obsolete shapes or changed bytes
+preserve cost and withhold credit. The reader cannot authenticate arbitrary
+files, inspect binaries from an expired runner, reproduce the full historical
+selector or establish historical ruleset enforcement.
+
+A selected Rust runtime needs nonzero cases. An extension-only selection
+may prepare just `build:perllsp` with no Cargo cases when the plan has no
+Rust runtime packages. The selected `extension-tests.json` must match that
+attempt, tree and server digest, with positive Node, Jest and grammar
+evidence. Those results stay separate from Cargo case counts.
+
+A retry cannot replace the first verdict. A landing additionally requires
+PR head, order, base, every squash tree and main ancestry to agree. Merge
+times must follow the chain, with equal timestamps allowed. If
+groups `[8]` and `[8, 9]` qualify on the same base, both runs contribute
+their full duration. Shared members count once if the smaller group is an
+exact prefix, including the same admission, queue entry and landed commits.
+A member landing before the larger job finishes needs its own earlier
+verified prefix. A conflicting chain or duplicate tip leaves the per-change
+ratio unknown.
+
+`queue-actuals.v1` separates sample completeness from attribution.
+`PARTIAL` (exit 2) retains unmatched rows and suppresses the per-change
+ratio. An indirect attempt marked skipped with a complete, nonempty list
+of skipped jobs, explicitly null runner and group identifiers and names,
+and empty step arrays remains visible as `unassigned_skips`. It carries
+zero work to allocate. The placeholder timestamps on those jobs do not
+measure runner time. This treatment never supplies admission, qualification
+or landing proof. Failed and cancelled attempts remain in the ledger.
+Inspect the JSON report for gaps. An invalid invocation can also
+exit 2 without creating a report. `COMPLETE` (exit 0) describes only the
+observed window. A ratio requires at least one linked landing. It divides
+the window total by unique landed PRs, charging a batch once. The all-in
+cost per landing remains unknown without allocation evidence.
+
+For each measured native attempt the reader reports independent
+20-minute runner and elapsed comparisons. #17075 additionally uses a
+strict **under** 20 occupied minutes, so exactly 1,200 seconds misses that
+issue's budget even though it satisfies an inclusive ceiling.
+`qualification_budget_misses` lists occupied times of 1,200 seconds or
+more. `qualification_elapsed_budget_misses` independently lists elapsed
+times above 1,200 seconds. Either yields `REPAIR_REQUIRED` for a verified
+qualification. Otherwise the economic decision remains
+`NOT_PROVEN` pending the representative cohort, resource and coverage
+comparison. No single sample establishes savings. Remove this companion
+reader and its tests for rollback without changing gate receipt emission.
+
+Run `python -m unittest scripts.ci.test_queue_actuals` offline. Fixtures cover
+the saturated boundary, over 1,000 runs, attempt and job pagination, failure
+then retry, overlapping jobs, incomplete pages, zero-case proof and a
+two-PR group with independent landed commits.
+
 ## Roadmap
 
 | PR | Change |

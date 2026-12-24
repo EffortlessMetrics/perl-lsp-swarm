@@ -109,48 +109,12 @@ applicability = "always-or-scoped-noop"
 enforcement = "github-ruleset"
 """
 
-# Live repository surfaces for the #10536 A2 prerequisites. Unlike the
-# fixture-based falsifiers above, the tests below read checked-in workflow
-# files directly (test_rustfmt_required_workflow.py precedent) so a shape
-# regression fails this lane instead of being rediscovered at ruleset
-# registration time.
+# Check real advisory producers alongside the required native producer.
 ROOT = Path(__file__).resolve().parents[2]
 RATCHET_WORKFLOW_RELPATH = ".github/workflows/workflow-security-ratchet.yml"
 RATCHET_JOB_ID = "trusted-base-ratchet"
 RATCHET_CONTEXT_NAME = "Trusted-base workflow security ratchet"
-MAIN_SELFCHECK_CONDITION = (
-    "github.event_name == 'push' || github.event_name == 'workflow_dispatch'"
-)
-
-# Verbatim fields of the registry row proposed for post-registration landing:
-# issue #10536, proposal comment 5431630603 (2026-08-26T22:01:53Z), Option A1.
-# The row is intentionally absent from .ci/policies/required-checks.toml until
-# owner step A2 makes its enforcement claim true (residual 1/2 in disposition
-# comment 5433849110); validity against the live catalog is pinned here so the
-# post-A2 reconciliation lands it verbatim instead of re-deriving it.
-TRUSTED_BASE_DRAFT_ROW = {
-    "name": RATCHET_CONTEXT_NAME,
-    "producer": "repository-job",
-    "workflow": RATCHET_WORKFLOW_RELPATH,
-    "job": RATCHET_JOB_ID,
-    "workflow_result": "propagate",
-    "events": ["pull_request_target"],
-    "required": True,
-    "policy_role": "required",
-    "applicability": "always-or-scoped-noop",
-    "enforcement": "github-ruleset",
-    # Single intentional deviation from proposal comment 5431630603: the
-    # reason is phrased as post-A2 rather than asserting current live
-    # enforcement, which does not exist until the owner registers the
-    # context on ruleset 16664791. Every classification-relevant field is
-    # verbatim; this validator ignores `reason` wording.
-    "reason": (
-        "Main ruleset (id 16664791) will require the trusted-base workflow "
-        "security ratchet before merge once registration A2 executes (#10536), "
-        "closing the gap where workflow-touching dependency PRs cannot land "
-        "while pin rotation creates new baseline findings."
-    ),
-}
+MAIN_SELFCHECK_CONDITION = "github.event_name == 'workflow_dispatch'"
 
 RESOLVER_STEP = "Resolve trusted-base scope"
 CHECKOUT_STEP = "Checkout exact trusted base authority"
@@ -240,28 +204,27 @@ def _job_direct_children(job_block_lines: list[str]) -> list[str]:
     return children
 
 
-class TrustedBaseRatchetRequiredShapeTests(unittest.TestCase):
-    """Live-catalog falsifiers binding the #10536 residual (#12845 follow-up).
-
-    Owner registration step A2 requires the proposed required context to
-    satisfy ``applicability == always-or-scoped-noop``, which pins
-    ``condition_class == always`` on the emitting job. These tests keep the
-    three surfaces honest together: the real workflow, this validator's
-    classification, and the deferred verbatim [[checks]] row.
-    """
+class TrustedBaseRatchetAdvisoryShapeTests(unittest.TestCase):
+    """The base evaluator is advisory. Its PR envelope is candidate-controlled."""
 
     def setUp(self) -> None:
         self.workflows, self.producers = _live_catalog()
         self.ratchet = self.workflows[RATCHET_WORKFLOW_RELPATH]
+        import tomllib
+        policy = tomllib.loads(_repo_text(".ci/policies/required-checks.toml"))
+        self.row, = [r for r in policy["checks"] if r["name"] == RATCHET_CONTEXT_NAME]
+        self.assertFalse(self.row["required"])
+        self.assertEqual(self.row["policy_role"], "advisory")
+        self.assertEqual(self.row["enforcement"], "neither")
         self.job = self.ratchet.jobs[RATCHET_JOB_ID]
         lines = _repo_text(RATCHET_WORKFLOW_RELPATH).splitlines()
         start = lines.index(f"  {RATCHET_JOB_ID}:")
         end = lines.index("  main-selfcheck:")
         self.job_block = lines[start:end]
 
-    def test_verbatim_10536_row_maps_clean_against_live_catalog(self) -> None:
+    def test_checked_in_row_maps_clean_against_live_catalog(self) -> None:
         findings, mapped = contract.validate_context(
-            TRUSTED_BASE_DRAFT_ROW,
+            self.row,
             self.workflows,
             self.producers,
         )
@@ -280,15 +243,16 @@ class TrustedBaseRatchetRequiredShapeTests(unittest.TestCase):
     def test_context_identity_is_unique_and_static(self) -> None:
         self.assertEqual(RATCHET_CONTEXT_NAME, self.job.name)
         self.assertTrue(self.job.name_static)
-        producers = self.producers.get(RATCHET_CONTEXT_NAME, [])
+        producers = self.producers.get(RATCHET_CONTEXT_NAME, {}).get("pull_request", [])
         self.assertEqual(
             [(RATCHET_WORKFLOW_RELPATH, RATCHET_JOB_ID)],
             producers,
         )
 
-    def test_declared_event_reachability_holds_for_pull_request_target(self) -> None:
-        self.assertIn("pull_request_target", self.ratchet.events)
-        self.assertNotIn("pull_request_target", self.ratchet.path_filtered_events)
+    def test_declared_event_reachability_holds_for_pull_request(self) -> None:
+        self.assertIn("pull_request", self.ratchet.events)
+        self.assertEqual({"pull_request"}, self.ratchet.path_filtered_events)
+        self.assertEqual({"pull_request", "workflow_dispatch"}, self.ratchet.events)
 
     def test_all_filtering_resolves_in_job_not_at_job_level(self) -> None:
         children = _job_direct_children(self.job_block)
@@ -320,15 +284,15 @@ class TrustedBaseRatchetRequiredShapeTests(unittest.TestCase):
         resolver = steps[RESOLVER_STEP]
         self.assertIn('EVENT_NAME: ${{ github.event_name }}', resolver)
         self.assertEqual(1, resolver.count("${{"))
-        self.assertIn('"$EVENT_NAME" != "pull_request_target"', resolver)
+        self.assertIn('"$EVENT_NAME" != "pull_request"', resolver)
         self.assertIn("SCOPED_NOOP=true", resolver)
         # Delegation target must remain real: main-selfcheck still owns
-        # push / workflow_dispatch validation of the trusted base.
+        # workflow_dispatch validation of the trusted base.
         sibling = self.ratchet.jobs["main-selfcheck"]
         self.assertEqual(MAIN_SELFCHECK_CONDITION, sibling.condition)
-        self.assertIn("push", self.ratchet.events)
+        self.assertNotIn("push", self.ratchet.events)
 
-    def test_reintroduced_job_level_event_gate_reddens_the_draft_row(self) -> None:
+    def test_job_level_event_gate_invalidates_the_advisory_row(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             workflow_dir = root / ".github/workflows"
@@ -336,7 +300,7 @@ class TrustedBaseRatchetRequiredShapeTests(unittest.TestCase):
             regressed = _repo_text(RATCHET_WORKFLOW_RELPATH).replace(
                 f"  {RATCHET_JOB_ID}:\n",
                 f"  {RATCHET_JOB_ID}:\n"
-                "    if: github.event_name == 'pull_request_target'\n",
+                "    if: github.event_name == 'pull_request'\n",
                 1,
             )
             (workflow_dir / "workflow-security-ratchet.yml").write_text(
@@ -347,7 +311,7 @@ class TrustedBaseRatchetRequiredShapeTests(unittest.TestCase):
             job = workflows[RATCHET_WORKFLOW_RELPATH].jobs[RATCHET_JOB_ID]
             self.assertEqual("conditional", job.condition_class)
             findings, _ = contract.validate_context(
-                TRUSTED_BASE_DRAFT_ROW,
+                self.row,
                 workflows,
                 contract.build_producer_index(workflows),
             )
@@ -618,6 +582,33 @@ class ContractTests(unittest.TestCase):
         self.assertIn("job_unreachable", codes)
         self.assertIn("required_event_path_filtered", codes)
 
+    def test_quoted_workflow_trigger_cannot_hide_required_path_filter(self) -> None:
+        for key in ('"paths"', "'paths-ignore'"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                workflow = WORKFLOW.replace("on:\n", '"on":\n').replace(
+                    "  pull_request:\n", f'  pull_request:\n    {key}: ["src/**"]\n'
+                )
+                policy = fixture(root, REQUIRED, workflow=workflow)
+                result = contract.validate(root, policy)
+                self.assertIn(
+                    "required_event_path_filtered",
+                    {finding["code"] for finding in result["findings"]},
+                )
+
+    def test_inline_event_configuration_cannot_hide_required_path_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflow = WORKFLOW.replace("on:\n", '"on":\n').replace(
+                "  pull_request:\n", '  pull_request: {paths: ["src/**"]}\n'
+            )
+            policy = fixture(root, REQUIRED, workflow=workflow)
+            result = contract.validate(root, policy)
+            self.assertIn(
+                "unresolved_producer_events",
+                {finding["code"] for finding in result["findings"]},
+            )
+
     def test_conditional_applicability_must_match_observed_job_condition(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -679,6 +670,197 @@ class ContractTests(unittest.TestCase):
             "duplicate_emitted_context",
             {finding["code"] for finding in result["findings"]},
         )
+
+    def test_quoted_trigger_cannot_hide_a_duplicate_producer(self) -> None:
+        for trigger in ('"on": [pull_request]', "'on':\n  pull_request: {}"):
+            with self.subTest(trigger=trigger), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                policy = fixture(root, REQUIRED)
+                duplicate = root / ".github/workflows/duplicate.yml"
+                duplicate.write_text(
+                    f"{trigger}\njobs:\n  second:\n    name: Compile All Targets\n"
+                    "    runs-on: ubuntu-latest\n    steps:\n      - run: 'true'\n",
+                    encoding="utf-8",
+                )
+                commit_all(root, "quoted trigger duplicate")
+                result = contract.validate(root, policy)
+                self.assertIn(
+                    "duplicate_emitted_context",
+                    {finding["code"] for finding in result["findings"]},
+                )
+
+    def test_unresolved_trigger_refuses_a_registered_context_emitter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = fixture(root, REQUIRED)
+            duplicate = root / ".github/workflows/duplicate.yml"
+            duplicate.write_text(
+                '"on": {pull_request: {}}\njobs:\n  second:\n'
+                "    name: Compile All Targets\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: 'true'\n",
+                encoding="utf-8",
+            )
+            commit_all(root, "unresolved trigger duplicate")
+            result = contract.validate(root, policy)
+            self.assertIn(
+                "unresolved_producer_events",
+                {finding["code"] for finding in result["findings"]},
+            )
+
+    def test_disjoint_event_producers_are_registered_without_collision(self) -> None:
+        base_workflow = WORKFLOW.replace(
+            "on:\n  pull_request:\n  merge_group: {}",
+            "on:\n  pull_request:",
+        )
+        second_workflow = WORKFLOW.replace(
+            "on:\n  pull_request:\n  merge_group: {}",
+            "on:\n  merge_group: {}",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = fixture(
+                root,
+                REQUIRED.replace(
+                    '["pull_request", "merge_group"]',
+                    '["pull_request"]',
+                )
+                + REQUIRED.replace(
+                    'workflow = ".github/workflows/ci.yml"',
+                    'workflow = ".github/workflows/queue.yml"',
+                ).replace(
+                    '["pull_request", "merge_group"]',
+                    '["merge_group"]',
+                ),
+                workflow=base_workflow,
+            )
+            (root / ".github/workflows/queue.yml").write_text(
+                second_workflow,
+                encoding="utf-8",
+            )
+            commit_all(root, "disjoint queue producer")
+            result = contract.validate(root, policy)
+        self.assertEqual("SUCCESS", result["status"], result["findings"])
+        self.assertEqual(2, result["mapped_jobs"])
+
+    def test_one_producer_may_emit_non_ledger_events_without_a_duplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = fixture(
+                root,
+                REQUIRED.replace('["pull_request", "merge_group"]', '["pull_request"]'),
+            )
+            result = contract.validate(root, policy)
+        self.assertEqual("SUCCESS", result["status"], result["findings"])
+
+    def test_two_registered_producers_cannot_share_an_unregistered_event(self) -> None:
+        base_workflow = WORKFLOW.replace(
+            "on:\n  pull_request:\n  merge_group: {}",
+            "on:\n  pull_request:\n  push: {}",
+        )
+        second_workflow = WORKFLOW.replace(
+            "on:\n  pull_request:\n  merge_group: {}",
+            "on:\n  merge_group:\n  push: {}",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = fixture(
+                root,
+                REQUIRED.replace(
+                    '["pull_request", "merge_group"]',
+                    '["pull_request"]',
+                )
+                + REQUIRED.replace(
+                    'workflow = ".github/workflows/ci.yml"',
+                    'workflow = ".github/workflows/queue.yml"',
+                ).replace(
+                    '["pull_request", "merge_group"]',
+                    '["merge_group"]',
+                ),
+                workflow=base_workflow,
+            )
+            (root / ".github/workflows/queue.yml").write_text(
+                second_workflow,
+                encoding="utf-8",
+            )
+            commit_all(root, "registered producers share an unregistered event")
+            result = contract.validate(root, policy)
+        self.assertEqual("BLOCKED", result["status"])
+        self.assertIn(
+            "duplicate_emitted_context",
+            {finding["code"] for finding in result["findings"]},
+        )
+
+    def test_cross_event_producer_must_be_registered(self) -> None:
+        base_workflow = WORKFLOW.replace(
+            "on:\n  pull_request:\n  merge_group: {}",
+            "on:\n  pull_request:",
+        )
+        second_workflow = WORKFLOW.replace(
+            "on:\n  pull_request:\n  merge_group: {}",
+            "on:\n  merge_group: {}",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = fixture(
+                root,
+                REQUIRED.replace('["pull_request", "merge_group"]', '["pull_request"]'),
+                workflow=base_workflow,
+            )
+            (root / ".github/workflows/queue.yml").write_text(
+                second_workflow,
+                encoding="utf-8",
+            )
+            commit_all(root, "unregistered queue producer")
+            result = contract.validate(root, policy)
+        self.assertEqual("BLOCKED", result["status"])
+        self.assertIn(
+            "unregistered_emitted_context",
+            {finding["code"] for finding in result["findings"]},
+        )
+
+    def test_same_event_duplicate_still_fails_with_two_policy_rows(self) -> None:
+        base_workflow = WORKFLOW.replace(
+            "on:\n  pull_request:\n  merge_group: {}",
+            "on:\n  pull_request:",
+        )
+        second_workflow = WORKFLOW.replace(
+            "on:\n  pull_request:\n  merge_group: {}",
+            "on:\n  merge_group: {}",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = fixture(
+                root,
+                REQUIRED.replace(
+                    '["pull_request", "merge_group"]',
+                    '["pull_request"]',
+                )
+                + REQUIRED.replace(
+                    'workflow = ".github/workflows/ci.yml"',
+                    'workflow = ".github/workflows/queue.yml"',
+                ).replace(
+                    '["pull_request", "merge_group"]',
+                    '["merge_group"]',
+                ),
+                workflow=base_workflow,
+            )
+            (root / ".github/workflows/queue.yml").write_text(
+                second_workflow.replace("on:\n  merge_group: {}", "on:\n  pull_request:\n  merge_group: {}"),
+                encoding="utf-8",
+            )
+            commit_all(root, "same-event duplicate producer")
+            result = contract.validate(root, policy)
+        self.assertEqual("BLOCKED", result["status"])
+        codes = {finding["code"] for finding in result["findings"]}
+        self.assertIn("duplicate_emitted_context", codes)
+
+    def test_duplicate_policy_registration_on_one_event_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = fixture(root, REQUIRED + REQUIRED)
+            result = contract.validate(root, policy)
+        self.assertEqual("BLOCKED", result["status"])
+        self.assertIn("duplicate_context", {finding["code"] for finding in result["findings"]})
 
     def test_external_producer_is_explicit_and_has_no_repository_job(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -888,6 +1070,41 @@ class ContractTests(unittest.TestCase):
             right["exact_source_sha256"],
         )
 
+    def test_same_name_event_registrations_have_order_independent_subjects(self) -> None:
+        base_policy = REQUIRED.replace('["pull_request", "merge_group"]', '["pull_request"]')
+        queue_policy = REQUIRED.replace(
+            'workflow = ".github/workflows/ci.yml"',
+            'workflow = ".github/workflows/queue.yml"',
+        ).replace('["pull_request", "merge_group"]', '["merge_group"]')
+        base_workflow = WORKFLOW.replace(
+            "on:\n  pull_request:\n  merge_group: {}",
+            "on:\n  pull_request:",
+        )
+        queue_workflow = WORKFLOW.replace(
+            "on:\n  pull_request:\n  merge_group: {}",
+            "on:\n  merge_group: {}",
+        )
+        with (
+            tempfile.TemporaryDirectory() as left_tmp,
+            tempfile.TemporaryDirectory() as right_tmp,
+        ):
+            roots = [Path(left_tmp), Path(right_tmp)]
+            policies = [base_policy + queue_policy, queue_policy + base_policy]
+            results = []
+            for root, policy_text in zip(roots, policies, strict=True):
+                policy = fixture(root, policy_text, workflow=base_workflow)
+                (root / ".github/workflows/queue.yml").write_text(
+                    queue_workflow,
+                    encoding="utf-8",
+                )
+                commit_all(root, "same-name event registrations")
+                results.append(contract.validate(root, policy))
+        left, right = results
+        self.assertEqual("SUCCESS", left["status"], left["findings"])
+        self.assertEqual("SUCCESS", right["status"], right["findings"])
+        self.assertEqual(left["semantic_subject"], right["semantic_subject"])
+        self.assertEqual(left["subject_sha256"], right["subject_sha256"])
+
     def test_binding_movement_changes_semantic_subject(self) -> None:
         bound = REQUIRED.replace(
             'enforcement = "github-ruleset"',
@@ -1087,10 +1304,16 @@ class QualificationCallerTests(unittest.TestCase):
         self.assertEqual(source['reusable_edges'],
                          [{'job': 'call', 'target': './.github/workflows/ci.yml'}])
 
+    def test_quoted_callback_is_an_unresolved_result_path(self):
+        source = "'on': workflow_run\njobs:\n  finalize:\n    steps: []"
+        code, result = self.run_catalog({'quoted.yml': source})
+        self.assertEqual(code, 1)
+        self.assertIn('qualification_unresolved_result_path',
+                      {row['code'] for row in result['findings']})
+
     def test_hidden_unselected_edges_refuse(self):
         for source in ('on: push\njobs: {call: {uses: ./.github/workflows/ci.yml}}',
                        'on: {workflow_run: {workflows: [CI], types: [completed]}}\njobs:\n  finalize:\n    steps: []',
-                       "'on': workflow_run\njobs:\n  finalize:\n    steps: []",
                        'on: push\njobs:\n  call: *alias',
                        'on: push\njobs:\n  call:\n    &key uses: ./.github/workflows/ci.yml',
                        self.caller() + '  call:\n    steps: []\n'):
@@ -1135,6 +1358,26 @@ class QualificationCallerTests(unittest.TestCase):
         self.assertEqual(rows['.github/workflows/metadata.yml']['role'], 'unresolved-not-selected')
         self.assertEqual(rows['.github/workflows/ci.yml']['role'], 'selected-qualification')
         self.assertEqual(result['qualification_status'], 'NOT_PROVEN')
+
+
+def load_tests(loader, standard_tests, pattern):
+    """Keep #16469 registration falsifiers on the existing contract job.
+
+    `.github/workflows/gate-enforcement-contract.yml` names this module
+    explicitly. Discovering the sibling file here avoids editing that
+    workflow while dependabot and other PRs are touching it.
+    """
+    del pattern
+    sibling = Path(__file__).with_name("test_detect_required_check_registration.py")
+    spec = importlib.util.spec_from_file_location(
+        "test_detect_required_check_registration", sibling
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"unable to load {sibling}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    standard_tests.addTests(loader.loadTestsFromModule(module))
+    return standard_tests
 
 
 if __name__ == "__main__":
