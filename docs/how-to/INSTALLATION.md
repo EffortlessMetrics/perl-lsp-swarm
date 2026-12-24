@@ -47,7 +47,7 @@ accept the two most common settings as fixed-slot positionals —
 `VERSION=<version> INSTALL_DIR=<install-dir> bash install.sh`. Explicit
 environment variables win the matching slot and do not shift a later
 positional. A third positional fails closed. Remaining flags
-(`--print-target`, `--with-claude`, `--help`) are unchanged.
+(`--print-target`, `--with-claude`, `--uninstall`, `--help`) are unchanged.
 
 From a clone, the wrapper executes the sibling `scripts/install.sh` directly:
 
@@ -174,6 +174,31 @@ In source mode, `VERSION=latest` (the default) selects crates.io's latest
 `perllsp` without querying GitHub Releases. The installer verifies the staged
 binary's version before promotion and reports that registry version on completion.
 An explicit `VERSION=vX.Y.Z` still requires that exact registry version.
+
+### Uninstall
+
+From a clone at the version of the installer you used, run it again with
+`--uninstall`. Set `INSTALL_DIR` if you installed somewhere other than the
+default:
+
+```bash
+INSTALL_DIR="$HOME/.local/bin" bash install.sh --uninstall
+```
+
+This needs `python3`, both when installing and when uninstalling. It removes the
+`perllsp` and `perl-dap` links and every release recorded in
+`INSTALL_DIR/.perl-lsp`, including the one kept for rollback. Restart any editor
+that is still running the server afterwards.
+
+It checks everything first. If a recorded file has changed, or there is no
+install record, it removes nothing, says why, and exits with status 2. Installs
+made before this option existed have no record; run the installer once more to
+create it. Files the installer did not record are left in place and listed.
+
+It does not edit your shell startup file or editor settings, and it does not
+touch copies installed by Cargo, Homebrew, VS Code, or another tool. The Windows
+`install.ps1` script has no uninstall option yet
+([#11531](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/11531)).
 
 ## macOS and Linux manual archive
 

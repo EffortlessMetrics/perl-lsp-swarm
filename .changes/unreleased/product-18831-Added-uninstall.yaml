@@ -1,0 +1,14 @@
+project: product
+component: Packaging and distribution
+kind: Added
+body: >-
+  `install.sh --uninstall` removes a macOS or Linux install made by the
+  installer script. It checks everything against the install record before
+  removing anything, refuses if a recorded file changed or no record exists, and
+  leaves files it did not install in place. Requires `python3`; installs made
+  before this option need the installer run once more first (#8372).
+time: 2026-12-24T23:50:00Z
+custom:
+  PR: 18831
+  Slug: posix-installer-uninstall
+  Breaking: "no"

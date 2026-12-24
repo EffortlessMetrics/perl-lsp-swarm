@@ -146,6 +146,8 @@ if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
     bootstrap_fail "canonical installer SHA-256 mismatch"
 fi
 
+# No digest check here: the installer verified above pins the helper's SHA-256
+# and refuses to run it on a mismatch.
 HELPER_HTTP_STATUS="$(
     curl \
         --proto '=https' \

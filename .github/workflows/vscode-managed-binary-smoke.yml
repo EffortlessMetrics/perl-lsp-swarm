@@ -2,13 +2,6 @@ name: VS Code Managed Binary Smoke
 
 on:
   workflow_dispatch: {}
-  pull_request:
-    branches: [main, master]
-    paths:
-      - 'vscode-extension/**'
-      - 'scripts/tests/windows-owned-suspend.ps1'
-      - 'scripts/tests/test-windows-owned-suspend.ps1'
-      - '.github/workflows/vscode-managed-binary-smoke.yml'
   schedule:
     - cron: '0 13 * * 1'
 
@@ -40,7 +33,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Perl
-        uses: shogo82148/actions-setup-perl@ac3202722f5744e62a8fa3af3e1aaaebb08861f3  # v1.44.0
+        uses: shogo82148/actions-setup-perl@8b574cdc2dffdae49f803204a4f2b716a2fa1db7  # v1.44.2
         with:
           perl-version: '5.40'
 
@@ -138,7 +131,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Perl
-        uses: shogo82148/actions-setup-perl@ac3202722f5744e62a8fa3af3e1aaaebb08861f3  # v1.44.0
+        uses: shogo82148/actions-setup-perl@8b574cdc2dffdae49f803204a4f2b716a2fa1db7  # v1.44.2
         with:
           perl-version: '5.40'
 

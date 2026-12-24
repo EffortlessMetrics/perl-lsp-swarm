@@ -226,18 +226,52 @@ Freeze the exact ledger bytes/digest used by the publication packet.
 The projection starts from the complete tree of `S`. Every intended difference
 must be declared in the release's projection manifest before the join.
 
-The swarm currently provides `cargo xtask sync-divergence scaffold` and
-`cargo xtask sync-divergence check` for reconciliation. It does not currently
-provide a `publication-sync` projection subcommand or a swarm-owned producer for
-`P`.
+The swarm provides `cargo xtask sync-divergence scaffold` and
+`cargo xtask sync-divergence check` for reconciliation, and
+`cargo xtask publication-sync project` as the deterministic producer for `P`:
 
-This runbook therefore treats projection generation as a hard prerequisite, not
-as an operation that this checkout can perform. Before a release transaction,
-identify a separately reviewed producer whose output is bound to `R`, `S`, the
-reconciliation evidence, and the manifest. If no accepted producer is
-available, stop here. Do not infer one from a command name, invoke an
-unimplemented `cargo xtask` path, or replace the missing producer with a manual
-exclusion checklist.
+```bash
+cargo xtask publication-sync project \
+  --base "$R" \
+  --source "$S" \
+  --manifest <reviewed-input-manifest.json> \
+  --ledger <blocker-free-publication-ledger.json> \
+  --message-file <reviewed-message-file> \
+  --out-dir <packet-output-dir> \
+  --author-name <fixed-author-name> \
+  --author-email <fixed-author-email> \
+  --timestamp <fixed-unix-seconds>
+```
+
+The `--ledger` file may be the Phase 3 `sync-divergence` ledger itself
+(`docs/swarm/source-syncs/<release>-reconciliation.json`, numeric
+`schema_version: 2`): the producer accepts that native shape only when its
+`source` equals the resolved `S`, its `target` equals the resolved `R`,
+its `boundary` resolves, its `population_digest` is a bare sha256 digest,
+`blockers` is empty, and every entry mirrors the ledger-internal rules of
+`sync-divergence check` (unique full commit ids, one of the five terminal
+dispositions, declared `changed_paths`, non-empty evidence, disposition
+prerequisites such as a reachable `source_commit`, and no
+`release_lineage_only` claim over product, test, or control paths). The
+producer does not recompute the target-unique population; that verdict
+belongs to `sync-divergence check`, and the packet binds the exact ledger
+bytes by `reconciliation_digest`. It also accepts the separate external
+contract shape (`schema_version: v0.18_reconciliation.v1`, matching
+`release`, non-empty `decisions` all `resolved`, `blockers: []`) for
+publication-side ledgers. Either way, a stale or substituted ledger
+changes the packet digest, and repinning `R` or `S` invalidates a native
+ledger outright.
+
+The producer starts from the complete tree of `S`, applies only the
+manifest-owned translations/exclusions, builds `J0` and `J` under one fixed
+commit identity, generates twice, and fails closed on any difference between
+the runs, any unlisted `S`→`P` difference, a blocked ledger, a non-`pass`
+invariant, or an unsafe path. It fails closed on stale/mismatched content
+only when the optional `source_sha256`/`expected_sha256` bindings are present;
+`R` is otherwise only resolved and required to differ from `S`. Its
+output is bound to `R`, `S`, the reconciliation evidence, and the manifest.
+If the producer or its review is unavailable, stop here. Do not replace the
+missing producer with a manual exclusion checklist.
 
 The final manifest must cover, where applicable:
 

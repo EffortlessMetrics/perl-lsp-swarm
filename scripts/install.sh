@@ -42,41 +42,52 @@ WITH_CLAUDE=0
 UNINSTALL=0
 CLAUDE_SETUP_RESULT="not_requested"
 
+# The uninstall helper is a separate file, so its bytes are pinned here. A remote
+# bootstrap verifies only this script's digest; the pin extends that identity to
+# the helper. Update it whenever scripts/standalone_uninstall.py changes.
+STANDALONE_UNINSTALL_SHA256="e87e87b6dc949cfc4d6af6477b7cb4b5dc22ff147156fc6bbabb401ea2aff70b"
+
+# Prints the helper path only when its bytes match the pin.
 standalone_uninstall_helper() {
-    printf '%s\n' "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/standalone_uninstall.py"
+    local _helper _tool _actual
+    _helper="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/standalone_uninstall.py"
+    if [ ! -f "$_helper" ]; then
+        warn "standalone uninstall helper is missing: $_helper"
+        return 1
+    fi
+    _tool="$(select_sha256_tool)" || return 1
+    _actual="$(calculate_sha256 "$_tool" "$_helper")" || return 1
+    if [ "$_actual" != "$STANDALONE_UNINSTALL_SHA256" ]; then
+        warn "standalone uninstall helper does not match this installer: $_helper"
+        return 1
+    fi
+    printf '%s\n' "$_helper"
 }
 
+# Recording never fails an install that already succeeded. Without a current
+# record, uninstall refuses instead of guessing.
 record_owned_state_manifest() {
-    local _helper _py
-    _helper="$(standalone_uninstall_helper)"
-    if [ ! -f "$_helper" ]; then
-        warn "owned-state manifest helper missing; uninstall will require manual resolution"
+    local _helper _out
+    if ! _helper="$(standalone_uninstall_helper)"; then
+        warn "install record not written; --uninstall will refuse until the installer is rerun"
         return 0
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        warn "python3 unavailable; owned-state manifest not recorded (uninstall may refuse legacy state)"
+        warn "python3 not found, so the install record was not written; --uninstall needs python3 and will refuse until the installer is rerun with it"
         return 0
     fi
-    if ! _py="$(python3 "$_helper" record --install-dir "$INSTALL_DIR" 2>&1)"; then
-        warn "owned-state manifest recording failed: $_py"
+    if ! _out="$(python3 -I "$_helper" record --install-dir="$INSTALL_DIR" 2>&1)"; then
+        warn "install record not written; --uninstall will refuse until the installer is rerun: $_out"
         return 0
     fi
-    info "$_py"
+    info "$_out"
 }
 
 run_standalone_uninstall() {
-    local _helper _status=0 _out
-    _helper="$(standalone_uninstall_helper)"
-    if [ ! -f "$_helper" ]; then
-        err "standalone uninstall helper missing: $_helper"
-    fi
-    need_cmd python3
-    _out="$(python3 "$_helper" uninstall --install-dir "$INSTALL_DIR" 2>&1)" || _status=$?
-    if [ "$_status" -ne 0 ]; then
-        say "$_out" >&2
-        exit "$_status"
-    fi
-    info "$_out"
+    local _helper
+    _helper="$(standalone_uninstall_helper)" || err "cannot uninstall without a verified helper; nothing was removed"
+    command -v python3 >/dev/null 2>&1 || err "python3 is required for --uninstall; nothing was removed"
+    python3 -I "$_helper" uninstall --install-dir="$INSTALL_DIR"
 }
 
 # Termux (Android/bionic) is detected from TERMUX_VERSION or the Termux usr/bin
@@ -229,8 +240,9 @@ Positionals (optional):
 
 Options:
   --print-target                         Print selected release target and exit.
-  --uninstall                            Remove only installer-owned standalone state
-                                         recorded for this INSTALL_DIR route.
+  --uninstall                            Remove what this installer put in
+                                         INSTALL_DIR and leave everything else.
+                                         Requires python3.
   --with-claude                          After installing/verifying perllsp, run
                                          `perllsp setup claude` through the exact
                                          installed binary.
@@ -1266,8 +1278,8 @@ verify_source_install_identity() {
 # INSTALL_MODE=source. In the standalone remote bootstrap (the root install.sh
 # runs this file without its scripts/ siblings) the library cannot be sourced,
 # so an inline floor check refuses the same confusing pre-1.85 failures instead
-# of silently skipping the guard; from 1.85 up to the workspace rust-version,
-# cargo's own rust-version enforcement reports the requirement cleanly.
+# of silently skipping the guard. The 1.85 boundary retains the edition-2024
+# diagnostic; 1.85 through 1.99 are also refused below the 1.100 source floor.
 # The guard must run before resolve_version() because the GitHub release query
 # is network work that would otherwise mask the toolchain refusal from a user
 # who has a stale cargo and no internet (#15030).
@@ -1283,7 +1295,9 @@ run_cargo_toolchain_guard() {
         _guard_minor="${_guard_version#*.}"
         _guard_minor="${_guard_minor%%.*}"
         if [ -z "$_guard_major" ] || [ "$_guard_major" -lt 1 ] || { [ "$_guard_major" -eq 1 ] && [ "$_guard_minor" -lt 85 ]; }; then
-            err "cargo-toolchain-guard: REFUSED: cargo ${_guard_version:-unknown} predates edition-2024 support (needs >= 1.85; this workspace pins rustc 1.95). A stale cargo reports this as 'feature edition2024 is required' -- a toolchain problem, not a manifest problem. Install a current toolchain (https://rustup.rs)."
+            err "cargo-toolchain-guard: REFUSED: cargo ${_guard_version:-unknown} predates edition-2024 support (needs >= 1.85; this workspace pins rustc 1.100). A stale cargo reports this as 'feature edition2024 is required' -- a toolchain problem, not a manifest problem. Install a current toolchain (https://rustup.rs)."
+        elif [ "$_guard_major" -eq 1 ] && [ "$_guard_minor" -lt 100 ]; then
+            err "cargo-toolchain-guard: REFUSED: cargo ${_guard_version:-unknown} predates this workspace's source-build requirement (needs >= 1.100). Install a current toolchain (https://rustup.rs)."
         fi
     fi
     unset _guard_lib _guard_version _guard_major _guard_minor
@@ -1816,7 +1830,15 @@ configure_claude() {
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 main() {
-    if [ "$PRINT_TARGET" != "1" ] && [ "$UNINSTALL" != "1" ]; then
+    if [ "$UNINSTALL" = "1" ]; then
+        if [ "$WITH_CLAUDE" = "1" ] || [ "$PRINT_TARGET" = "1" ]; then
+            err "--uninstall cannot be combined with --with-claude or --print-target"
+        fi
+        run_standalone_uninstall
+        return
+    fi
+
+    if [ "$PRINT_TARGET" != "1" ]; then
         say ""
         say "Perl LSP installer"
         say "=================="
@@ -1824,14 +1846,6 @@ main() {
     fi
 
     detect_platform
-
-    if [ "$UNINSTALL" = "1" ]; then
-        if [ "$WITH_CLAUDE" = "1" ]; then
-            err "--uninstall cannot be combined with --with-claude"
-        fi
-        run_standalone_uninstall
-        exit 0
-    fi
 
     if [ "$PRINT_TARGET" = "1" ]; then
         if [ "$INSTALL_MODE" = "release" ]; then

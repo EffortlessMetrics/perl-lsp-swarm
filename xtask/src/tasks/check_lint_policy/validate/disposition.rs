@@ -11,7 +11,7 @@ use toml::Value;
 /// `[[deferred_due]]` rows also carry `level = "deny"`, so a row demoted out of
 /// active enforcement still satisfies a level pin. Pinning the status as well is
 /// what makes a promotion non-reversible without an explicit policy change.
-const REQUIRED_DISPOSITIONS: &[(&str, Option<&str>, Option<&str>)] = &[
+pub(super) const REQUIRED_DISPOSITIONS: &[(&str, Option<&str>, Option<&str>)] = &[
     ("rust::const_item_interior_mutations", None, None),
     ("rust::function_casts_as_integer", None, None),
     ("clippy::same_length_and_capacity", None, None),
@@ -24,12 +24,22 @@ const REQUIRED_DISPOSITIONS: &[(&str, Option<&str>, Option<&str>)] = &[
     // pin: nothing in the source tree has to change for the lint to stop being
     // enforced. Both level and status are pinned for that reason.
     ("clippy::decimal_bitwise_operands", Some("deny"), Some("active")),
+    // #14441 also promoted these lints on a zero-finding denominator. Pin both
+    // levels and statuses so a coordinated Cargo.toml/ledger rollback fails closed.
+    ("clippy::path_buf_push_overwrite", Some("deny"), Some("active")),
+    ("clippy::join_absolute_paths", Some("deny"), Some("active")),
     // The lock-guard invariant is split across two tools with non-overlapping
     // coverage (#14444), so both rows are pinned. Pinning only one would let a
     // rollback silently uncover either the standard-library guards or the
     // `parking_lot` guards while the surviving row still looks like coverage.
     ("rust::let_underscore_lock", Some("deny"), Some("active")),
     ("clippy::let_underscore_lock", Some("deny"), Some("active")),
+    // Async discipline rail (#2323): lock-across-await and nested-Future returns must
+    // stay enforced at deny; mutex_atomic was promoted on a zero-finding denominator.
+    ("clippy::await_holding_lock", Some("deny"), Some("active")),
+    ("clippy::await_holding_refcell_ref", Some("deny"), Some("active")),
+    ("clippy::async_yields_async", Some("deny"), Some("active")),
+    ("clippy::mutex_atomic", Some("deny"), Some("active")),
 ];
 
 pub(crate) fn validate_workspace_lints(cargo: &Value, ledger: &LintLedger) -> Result<()> {

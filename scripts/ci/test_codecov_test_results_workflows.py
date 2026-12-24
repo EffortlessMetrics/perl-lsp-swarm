@@ -9,14 +9,14 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-ACTION = "codecov/codecov-action@0b35c9ecc4f0529d0eb674914510c22f85b196b4"
+ACTION = "codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5"
 TOKEN = "${{ secrets.CODECOV_TOKEN }}"
 CONTRACT_WORKFLOW = ROOT / ".github/workflows/workflow-contracts-advisory.yml"
 
 EXPECTED = {
     "Upload PR-fast test results to Codecov": {
         "file": ".github/workflows/ci.yml",
-        "if": "always() && env.CODECOV_TOKEN != ''",
+        "if": "always() && hashFiles('target/receipts/receipt.json') != '' && env.CODECOV_TOKEN != ''",
         "files": "target/test-results/pr-fast-junit.xml",
         "token": TOKEN,
         "env_token": TOKEN,
@@ -174,11 +174,17 @@ class CodecovTestResultsWorkflowTests(unittest.TestCase):
 
     def test_advisory_workflow_invokes_this_contract(self) -> None:
         text = CONTRACT_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn('      - "scripts/ci/test_codecov_test_results_workflows.py"', text)
+        self.assertIn("  workflow_dispatch: {}", text)
+        self.assertNotIn("  pull_request:", text)
+        self.assertNotIn("  push:", text)
         self.assertIn("python3 -m unittest scripts.ci.test_codecov_test_results_workflows", text)
 
     def test_rejects_old_or_wrong_action(self) -> None:
         self.mutate("Upload PR-fast test results to Codecov", "uses", "codecov/test-results-action@old")
+        self.assert_rejected()
+
+    def test_rejects_wrong_immutable_action(self) -> None:
+        self.mutate("Upload PR-fast test results to Codecov", "uses", "codecov/codecov-action@" + "0" * 40)
         self.assert_rejected()
 
     def test_rejects_missing_report_type(self) -> None:

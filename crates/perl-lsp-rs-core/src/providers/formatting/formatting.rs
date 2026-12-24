@@ -15,15 +15,17 @@ use crate::providers::formatting::range_admission::{
 pub use crate::providers::formatting_types::{
     FormatPosition, FormatRange, FormatTextEdit, FormattedDocument, FormattingOptions,
 };
+#[cfg(feature = "native-formatting")]
+use crate::tooling::perltidy::NativeFormatter;
 use crate::tooling::perltidy::native::{
     FormatChangeSummary, FormatContext, FormatDisposition, FormatEngine, FormatEvidenceState,
-    FormatIdentity, FormatLineEndingDisposition, FormatOutcome, FormatReasonCode,
-    FormatRequestTarget, FormatSafetyEvidence, NativePipelineCounters, TypedFormatResult,
-    inferred_line_ending,
+    FormatExecutionStrategy, FormatIdentity, FormatLineEndingDisposition, FormatOutcome,
+    FormatReasonCode, FormatRequestTarget, FormatSafetyEvidence, NativePipelineCounters,
+    TypedFormatResult, inferred_line_ending,
 };
 use crate::tooling::perltidy::{
     BracePlacement, ElsePlacement, FinalNewline, FormatConfig, FormatterMode, KeywordSpacing,
-    NativeFormatter, TextPosition, TextRange, TrailingComma,
+    TextPosition, TextRange, TrailingComma,
 };
 use perl_subprocess_runtime::SubprocessRuntime;
 use serde::{Deserialize, Serialize};
@@ -194,9 +196,17 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
         counters: Option<&mut NativePipelineCounters>,
     ) -> Result<FormattingDecision, FormattingError> {
         match self.mode {
+            #[cfg(feature = "native-formatting")]
             FormatterMode::Native => {
                 self.native_document_decision(content, options, context, counters)
             }
+            #[cfg(not(feature = "native-formatting"))]
+            FormatterMode::Native => self.external_document_decision(
+                content,
+                options,
+                context,
+                FormatRequestTarget::Document,
+            ),
             FormatterMode::ExternalLegacy => self.external_document_decision(
                 content,
                 options,
@@ -208,6 +218,7 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
                 self.mode,
                 FormatEngine::Disabled,
                 FormatRequestTarget::Document,
+                FormatExecutionStrategy::Disabled,
                 context,
                 FormatReasonCode::FormatterDisabled,
                 "enable formatting or select a supported formatter mode",
@@ -276,6 +287,7 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
                     self.mode,
                     FormatEngine::Unknown,
                     target,
+                    FormatExecutionStrategy::NotStarted,
                     context,
                     FormatReasonCode::UnsafeRange,
                     error.next_action(),
@@ -284,9 +296,25 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
         };
 
         match self.mode {
+            #[cfg(feature = "native-formatting")]
             FormatterMode::Native => {
                 self.native_range_decision(content, &geometry, admitted, options, context, counters)
             }
+            #[cfg(not(feature = "native-formatting"))]
+            FormatterMode::Native if is_whole_document_range(content, range) => {
+                self.external_document_decision(content, options, context, target)
+            }
+            #[cfg(not(feature = "native-formatting"))]
+            FormatterMode::Native => Ok(refused_decision(
+                content,
+                self.mode,
+                FormatEngine::Unknown,
+                target,
+                FormatExecutionStrategy::ExternalPartialUnsupported,
+                context,
+                FormatReasonCode::UnsafeRange,
+                "external Perl::Tidy compatibility currently supports whole-document formatting only",
+            )),
             FormatterMode::ExternalLegacy if is_whole_document_range(content, range) => {
                 self.external_document_decision(content, options, context, target)
             }
@@ -295,6 +323,7 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
                 self.mode,
                 FormatEngine::Unknown,
                 target,
+                FormatExecutionStrategy::ExternalPartialUnsupported,
                 context,
                 FormatReasonCode::UnsafeRange,
                 "external Perl::Tidy compatibility currently supports whole-document formatting only",
@@ -304,6 +333,7 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
                 self.mode,
                 FormatEngine::Disabled,
                 target,
+                FormatExecutionStrategy::Disabled,
                 context,
                 FormatReasonCode::FormatterDisabled,
                 "enable formatting or select a supported formatter mode",
@@ -311,6 +341,7 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
         }
     }
 
+    #[cfg(feature = "native-formatting")]
     fn native_document_decision(
         &self,
         content: &str,
@@ -329,6 +360,7 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
         project_native_document(content, options, typed)
     }
 
+    #[cfg(feature = "native-formatting")]
     fn native_range_decision(
         &self,
         content: &str,
@@ -386,6 +418,7 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
             requested_mode: self.mode,
             actual_engine: FormatEngine::ExternalLegacy,
             target,
+            execution: FormatExecutionStrategy::ExternalWholeDocument,
             context,
             disposition,
             reason,
@@ -757,6 +790,7 @@ struct ProviderOutcomeInput<'a> {
     requested_mode: FormatterMode,
     actual_engine: FormatEngine,
     target: FormatRequestTarget,
+    execution: FormatExecutionStrategy,
     context: &'a FormatContext,
     disposition: FormatDisposition,
     reason: FormatReasonCode,
@@ -778,6 +812,7 @@ fn provider_outcome(input: ProviderOutcomeInput<'_>) -> FormatOutcome {
             config_fingerprint: input.config_fingerprint,
         },
         target: input.target,
+        execution: input.execution,
         change: change_summary(input.source, input.formatted, input.edits),
         safety: input.safety,
         next_action: input.next_action,
@@ -789,6 +824,7 @@ fn refused_decision(
     requested_mode: FormatterMode,
     actual_engine: FormatEngine,
     target: FormatRequestTarget,
+    execution: FormatExecutionStrategy,
     context: &FormatContext,
     reason: FormatReasonCode,
     next_action: &str,
@@ -800,6 +836,7 @@ fn refused_decision(
         requested_mode,
         actual_engine,
         target,
+        execution,
         context,
         disposition: FormatDisposition::Refused,
         reason,
@@ -1175,6 +1212,7 @@ mod decision_projection_tests {
                 config_fingerprint: String::new(),
             },
             target: FormatRequestTarget::Document,
+            execution: FormatExecutionStrategy::NativeDocument,
             // An intermediate formatter result that the final projection must
             // replace rather than inherit.
             change: FormatChangeSummary {

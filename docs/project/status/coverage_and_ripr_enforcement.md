@@ -1,18 +1,25 @@
 # Coverage and RIPR Enforcement
 
+> **Queue cutover (#19326).** The [target policy](../../../.ci/policies/required-checks.toml)
+> names `Perl LSP CI Result` for compiler-free admission and native merge
+> group qualification. Older context lists below describe the previous
+> configuration. Read the live rules before relying on the replacement.
+> Full RIPR is a weekly campaign under #16126. A green merge does not
+> certify a clean analysis.
+
+
 > Human-owned. Update when the proof-lane policy or transition exceptions
 > change. Do not use this page to claim final enforcement before the gates are
 > blocking in CI.
 
 ## Current Blocking Proof Floor
 
-The proof lane is in transition from measurement to enforcement:
+The effective ruleset and classic protection govern the transition.
+After cutover, `Perl LSP CI Result` is the required native producer. It
+checks admission on the PR and qualifies the actual group. A weekly full
+repository scan intentionally defers detection of some static RIPR gaps.
+Inspect the [campaign report](../../ci/ripr.md) separately.
 
-- Main ruleset `16664791` (binding administrators) requires the current
-  proof-floor contexts: `ripr+ New Gap Gate` and `Perl LSP Rust Small Result`
-- `Perl LSP Rust Small Result` must pass before merge
-- `ripr+ New Gap Gate` blocks new RIPR gaps and stale or missing RIPR proof
-  receipts
 - `Codecov / Patch 95` and `codecov/patch` are advisory coverage contexts.
   They run only on nightly/manual coverage lanes, not on PR or merge-queue
   validation.
@@ -23,10 +30,10 @@ The proof lane is in transition from measurement to enforcement:
 - generated quality-gate receipts are freshness-checked for patch, new-RIPR,
   and final modes; the final mode remains a future enforcement flip until
   burn-down closes
-- CI uploads required RIPR proof artifacts and appends quality-gate Markdown summaries
+- Manual diagnostics upload RIPR proof artifacts and append quality-gate Markdown summaries
   to the GitHub job summary; coverage proof artifacts are advisory.
 
-This is the current merge contract. A PR with pending, failed, missing, skipped
+A PR with pending, failed, missing, skipped
 unexpectedly, or stale required proof contexts is not merge-ready. Advisory
 coverage contexts do not block merge-ready status.
 

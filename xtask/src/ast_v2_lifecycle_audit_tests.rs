@@ -1210,8 +1210,7 @@ fn excluded_directories_hide_no_reference_to_the_audited_package() -> Result<()>
 }
 
 /// Build a minimal tree with the shape `derive_reference_files` requires, so
-/// symlink behaviour can be proven without mutating the real repository.
-#[cfg(unix)]
+/// edits and symlinks can be checked in isolation.
 fn synthetic_root() -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -1222,6 +1221,53 @@ fn synthetic_root() -> Result<tempfile::TempDir> {
     std::fs::write(root.join("policy/empty.toml"), "\n")?;
     std::fs::write(root.join("xtask/src/lib.rs"), "// nothing\n")?;
     Ok(dir)
+}
+
+#[test]
+fn the_scan_keeps_whole_tokens_and_core_reexports_outside_rust() -> Result<()> {
+    // TOML has no Rust parser fallback. Every text-only alternative must
+    // reach the original whole-word or re-export check on its own.
+    for token in REFERENCE_TOKENS
+        .into_iter()
+        .chain(["perl_parser_core::DiagnosticId", "perl_parser_core::{Other, MissingKind}"])
+    {
+        let text = format!("# π {token}\n");
+        if !mentions_audited_package(&text)
+            || !reaches_audited_package(&text, "policy/example.toml")
+        {
+            bail!("the scan lost a text-only reference to {token}");
+        }
+    }
+    for text in ["ast_v2_internal", "perl-ast-v2-extra", "perl_parser_core::DiagnosticIdRegistry"] {
+        if reaches_audited_package(text, "policy/example.toml") {
+            bail!("a substring became a whole reference in {text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scanning_again_observes_equal_length_edits_and_removals() -> Result<()> {
+    let dir = synthetic_root()?;
+    let root = dir.path();
+    let path = "crates/probe/src/lib.rs";
+    let probe = root.join(path);
+    for (source, expected) in [
+        ("use ast_v1::Node;", false),
+        ("use ast_v2::Node;", true),
+        ("use ast_v1::Node;", false),
+        ("use perl_ast :: {v2, Node};", true),
+    ] {
+        std::fs::write(&probe, source)?;
+        if derive_reference_files(root)?.contains(path) != expected {
+            bail!("incorrect consumer membership after writing {source}");
+        }
+    }
+    std::fs::remove_file(probe)?;
+    if !derive_reference_files(root)?.is_empty() {
+        bail!("a removed consumer survived the next scan");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1277,7 +1323,9 @@ fn the_prose_report_summary_cannot_drift_from_the_inventory() -> Result<()> {
     //
     // The wake text no longer restates counts at all; a duplicate that cannot
     // drift is better than one that is checked. The report's table is a genuine
-    // human summary and stays, so it is pinned here instead.
+    // human summary and stays, so it is pinned here instead. The #8845
+    // successor row in the same file still restates the gating role mix and is
+    // pinned the same way — that sentence is what #8845 reads to size migration.
     let value = real_value()?;
     let report = std::fs::read_to_string(
         repo_root_for_tests()?.join(".spec/8843-ast-v2-lifecycle-audit/decision.md"),
@@ -1305,6 +1353,26 @@ fn the_prose_report_summary_cannot_drift_from_the_inventory() -> Result<()> {
              the manifest holds {expected} `{key}` entries"
         );
     }
+
+    let consumers = value["consumers"]
+        .as_array()
+        .ok_or_else(|| color_eyre::eyre::eyre!("`consumers` is not an array"))?;
+    let gating_count = |role: &str| -> usize {
+        consumers.iter().filter(|row| row["role"].as_str() == Some(role)).count()
+    };
+    let expected_gating_sentence = format!(
+        "The migration set is this manifest's gating rows: {} production, {} re-export, {} \
+         package-dependency, {} test-fixture.",
+        gating_count("production_implementation"),
+        gating_count("public_reexport"),
+        gating_count("package_dependency"),
+        gating_count("test_fixture"),
+    );
+    assert!(
+        report.contains(&expected_gating_sentence),
+        "the #8845 successor row in decision.md has drifted from the manifest's gating role \
+         mix.\n  expected substring: {expected_gating_sentence}"
+    );
 
     // And the wake text must not reintroduce a hardcoded count.
     for wake in value["successor_wake_conditions"]

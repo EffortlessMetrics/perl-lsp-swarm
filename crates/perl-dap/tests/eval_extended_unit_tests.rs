@@ -143,9 +143,18 @@ fn safe_array_functions() -> Result<(), Box<dyn std::error::Error>> {
 fn safe_hash_functions() -> Result<(), Box<dyn std::error::Error>> {
     ok("keys(%hash)")?;
     ok("values(%hash)")?;
-    ok("each(%hash)")?;
     ok("exists($hash{key})")?;
     ok("scalar(keys(%hash))")?;
+    // `each` carries hidden iterator state across calls, so the safe-evaluation
+    // surface denies it as a mutating operation (#18436).
+    match err("each(%hash)") {
+        ValidationError::DangerousOperation(name) => {
+            assert_eq!(name, "each", "each(%hash) must be denied by name");
+        }
+        other => {
+            return Err(format!("each(%hash) must be denied, got {other:?}").into());
+        }
+    }
     Ok(())
 }
 
