@@ -485,3 +485,25 @@ My::Mod::twice(2);
     session.assert_ends()?;
     session.disconnect()
 }
+
+/// Setting a breakpoint before the program starts hides the startup stop from
+/// the client. Pause must still know that it has happened.
+#[cfg(unix)]
+#[test]
+fn a_program_with_a_breakpoint_can_be_paused_before_its_first_stop() -> TestResult {
+    let main = "\
+open my $ready, '>', 'ready';
+my $x = 0;
+while (1) { $x++; select undef, undef, undef, 0.01 }
+$x = 0;
+";
+    let Some(mut session) = Session::new(&[("main.pl", main)])? else { return Ok(()) };
+    session.launch()?;
+    session.set("main.pl", &[4])?;
+    session.run()?;
+    session.await_ready()?;
+    session.resume("pause")?;
+    let (reason, _, line) = session.stop()?;
+    assert_eq!((reason.as_str(), line), ("pause", 3));
+    session.disconnect()
+}

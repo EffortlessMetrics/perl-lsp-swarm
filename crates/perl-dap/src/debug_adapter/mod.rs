@@ -851,6 +851,14 @@ impl DebugAdapter {
                 if session.reader_stop_epoch == prior_stop_epoch {
                     session.state = prior_state;
                 }
+                // An answer means that the startup stop is behind us. The reader
+                // did not count it if it came while the state was masked, and
+                // Pause would then be refused until the first breakpoint.
+                if session.reader_stop_epoch == 0
+                    && matches!(terminal, operation_broker::BrokerTerminal::Completed(_))
+                {
+                    session.reader_stop_epoch = 1;
+                }
             }
         }
         Ok(terminal)
