@@ -4,8 +4,19 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { writeFakeTool } from './fakeToolFixture';
 
-const mockLanguageClientStart = jest.fn(() => new Promise<void>(() => undefined));
-const mockLanguageClientStop = jest.fn(async () => undefined);
+// Keep startup pending through the assertions. Stopping the mock lets the
+// lifecycle release its real startup deadline during teardown (#17955).
+let settleStart: (() => void) | undefined;
+const mockLanguageClientStart = jest.fn(
+  () =>
+    new Promise<void>((resolve) => {
+      settleStart = resolve;
+    }),
+);
+const mockLanguageClientStop = jest.fn(async () => {
+  settleStart?.();
+  settleStart = undefined;
+});
 const mockLanguageClientDispose = jest.fn(async () => undefined);
 const mockLanguageClientSetTrace = jest.fn(async () => undefined);
 const mockLanguageClientOnDidChangeState = jest.fn(() => ({ dispose: jest.fn() }));
@@ -139,6 +150,8 @@ describe('extension activation startup scheduling (#3159)', () => {
     await waitUntil(() => mockLanguageClientStart.mock.calls.length > 0, 5_000);
 
     expect(mockLanguageClientStart).toHaveBeenCalledTimes(1);
+    expect(mockLanguageClientStop).not.toHaveBeenCalled();
+    expect(settleStart).toBeDefined();
 
     await deactivate();
     expect(mockLanguageClientStop).toHaveBeenCalledTimes(1);
