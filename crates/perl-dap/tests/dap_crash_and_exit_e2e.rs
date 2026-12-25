@@ -144,7 +144,9 @@ impl Program {
             let rows = body["variables"].as_array().ok_or("no variables")?;
             let row = rows.iter().find(|row| row["name"] == name).ok_or("no such local")?;
             reference = row["variablesReference"].clone();
-            assert_ne!(reference, 0, "{row} cannot be opened");
+            if reference == 0 {
+                return Err(format!("{row} cannot be opened").into());
+            }
         }
         let body = self.request("variables", json!({ "variablesReference": reference }))?;
         let describe = |variable: &Value| {
@@ -206,9 +208,9 @@ f(10, 'a, b', [1]);
         assert_eq!(program.events()?, [reason]);
         let locals = program.locals()?;
         // Not the bare address, which reads as a number.
-        let object = locals.iter().find(|local| local.starts_with("$object="));
         if reason == "exception" {
-            assert!(object.is_some_and(|o| o.contains("Foo=HASH(0x")), "{locals:?}");
+            assert!(locals.iter().any(|local| local == "$object=Foo = HASH(...)"), "{locals:?}");
+            assert!(program.children(Some("$object")).is_err(), "it would open to nothing");
         }
         let list = program.children(Some("@list"))?;
         assert_eq!(list[..2], ["[0]=10", "[1]=\"a, b\""], "{reason}");
