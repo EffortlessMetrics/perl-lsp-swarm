@@ -125,6 +125,7 @@ flip the one constant.
 - The output reader in `debug_adapter/process.rs` is the sole consumer of the debugger control stream.
 - A launch labels everything perl5db prints (`debug_adapter/process/program_output.rs`), so debugger text and program output are told apart by origin, never by what a line looks like. Program stdout has its own reader; stops and program end wait for it.
 - The same start-up defines `DB::dap_breakpoints`, which holds the wanted breakpoints inside the debugger and sets them when Perl loads a file (`debug_adapter/breakpoints/engine.rs`). Its reports are the only source of `verified: true` in such a launch. A launch with the user's own `PERL5DB` has no such start-up: there `debug_adapter/breakpoints/line.rs` sends `b LINE` and probes the line, for the main program only, because a bare `b LINE` applies to whichever file the debugger is in.
+- The debugger reads its commands from a private copy of the pipe. The program's own STDIN is empty (`debug_adapter/process/program_input.rs`), so neither it nor a child can take a command.
 - Only the launched process is debugged. The same prelude takes the debugger out of a forked child, so the child never reads debugger commands, never stops, and exits as it would without a debugger.
 - Reader-thread work must not block waiting on output that the same reader must produce.
 - Other threads use framed debugger commands and bounded capture helpers for synchronous queries.

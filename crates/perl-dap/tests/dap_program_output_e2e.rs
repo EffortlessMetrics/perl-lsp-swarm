@@ -435,6 +435,71 @@ fn a_slow_client_holds_the_program_and_loses_nothing() -> Result<()> {
     Ok(())
 }
 
+/// What the program prints on STDOUT without a debugger and without input.
+fn plain_stdout(source: &str) -> Result<String> {
+    let directory = TempDir::new()?;
+    let program = directory.path().join("plain.pl");
+    fs::write(&program, source)?;
+    let output = Command::new("perl").arg(&program).stdin(Stdio::null()).output()?;
+    Ok(String::from_utf8(output.stdout)?.replace("\r\n", "\n"))
+}
+
+/// The program's STDIN once carried the debugger's commands, so a read took a
+/// command or waited forever (#19931).
+#[test]
+fn a_program_that_reads_its_input_gets_end_of_file() -> Result<()> {
+    if skip_without_perl("a_program_that_reads_its_input_gets_end_of_file") {
+        return Ok(());
+    }
+    const READ: &str = "print defined(<STDIN>) ? 'line' : 'end of file', \"\\n\";\n";
+    let child =
+        format!("my $p = fork; if (!$p) {{ {READ} exit 3 }}\nwaitpid $p, 0; print $? >> 8;\n");
+    // (program, is told that it has no input)
+    let programs = [
+        (READ, true),
+        ("my @lines = <>; print scalar(@lines), \"\\n\";\n", true),
+        ("@ARGV = ($0); print scalar(() = <>), \"\\n\"; print <STDIN>;\n", true),
+        ("print sysread(STDIN, my $b, 9), eof(STDIN) ? 'end' : 'more', \"\\n\";\n", true),
+        ("print -t STDIN ? 'terminal' : 'no terminal', \"\\n\";\n", false),
+        (&child, true),
+        ("system $^X, '-e', 'exit(defined(readline STDIN) ? 1 : 2)'; print $? >> 8;\n", true),
+        ("print \"no input\\n\";\n", false),
+    ];
+    for (source, is_told) in programs {
+        let mut client = Client::start(source)?;
+        client.run(&[])?;
+        client.wait_event("terminated").context(source.to_string())?;
+        assert_eq!(client.text("stdout"), plain_stdout(source)?, "{source}");
+        assert_eq!(client.text("stderr"), "", "{source}");
+        let notices = client.text("console").matches("gets end of file").count();
+        assert_eq!(notices, usize::from(is_told), "{source}");
+    }
+    Ok(())
+}
+
+/// Reading input must leave the debugger's commands alone.
+#[test]
+fn the_debugger_still_answers_after_the_program_reads_its_input() -> Result<()> {
+    if skip_without_perl("the_debugger_still_answers_after_the_program_reads_its_input") {
+        return Ok(());
+    }
+    let mut client = Client::start(
+        "my $n = 0;\nmy @lines = <STDIN>;\n$n = 1 + @lines;\nclose STDIN;\n$n++;\nprint \"n $n\\n\";\n",
+    )?;
+    client.run(&[1, 6])?;
+    let mut lines = Vec::new();
+    for command in ["next", "next", "continue", "continue"] {
+        let thread = client.wait_event("stopped")?["threadId"].clone();
+        let stack = client.request("stackTrace", json!({ "threadId": thread }))?;
+        lines.push(stack["stackFrames"][0]["line"].as_u64());
+        client.request(command, json!({ "threadId": thread }))?;
+    }
+    client.wait_event("terminated")?;
+    assert_eq!(lines, [Some(1), Some(2), Some(3), Some(6)]);
+    assert_eq!(client.text("stdout"), "n 2\n");
+    Ok(())
+}
+
 /// A forked child inherits the debugger. It must run and exit as it would
 /// without one, while the parent stays the program being debugged.
 mod forked_children {
@@ -446,15 +511,6 @@ mod forked_children {
         client.run(&[])?;
         client.wait_event("terminated")?;
         Ok((client.text("stdout"), client.text("stderr")))
-    }
-
-    /// What the program prints on STDOUT without a debugger.
-    fn plain_stdout(source: &str) -> Result<String> {
-        let directory = TempDir::new()?;
-        let program = directory.path().join("plain.pl");
-        fs::write(&program, source)?;
-        let output = Command::new("perl").arg(&program).stdin(Stdio::null()).output()?;
-        Ok(String::from_utf8(output.stdout)?.replace("\r\n", "\n"))
     }
 
     #[test]

@@ -29,6 +29,7 @@ use super::tcp_attach_forwarder::{TCP_ATTACH_EVENT_CAPACITY, spawn_tcp_attach_ev
 pub(super) mod exception_stops;
 mod perl_info;
 mod perl_spawn;
+mod program_input;
 mod program_output;
 
 use super::variable_cache::VariableCache;
@@ -38,6 +39,7 @@ use exception_stops::{
 };
 use perl_info::detect_perl_info;
 use perl_spawn::{format_perl_spawn_error, is_valid_perl_interpreter};
+use program_input::{NO_INPUT_NOTICE, uses_standard_input};
 use program_output::{
     LabelledStderr, OutputForwarder, OutputLabel, StderrRecord, StdoutProgress, forward_stdout,
 };
@@ -1264,9 +1266,13 @@ impl DebugAdapter {
             let path = Path::new(program);
             if path.is_absolute() { path.to_path_buf() } else { debuggee_cwd.join(path) }
         };
-        let launch_source_digest = std::fs::read(&launch_source_path)
-            .map(|bytes| perl_source_identity::ContentDigest::of_bytes(&bytes).to_string())
+        let launch_source = std::fs::read(&launch_source_path)
             .map_err(|error| format!("Cannot snapshot launched source identity: {error}"))?;
+        let launch_source_digest =
+            perl_source_identity::ContentDigest::of_bytes(&launch_source).to_string();
+        // Only our own debugger start-up replaces the program's STDIN.
+        let lacks_input =
+            output_label.is_some() && uses_standard_input(&launch_source, !args.is_empty());
 
         // Allocate the execution-context id BEFORE spawning: a launch that
         // cannot mint a fresh id must fail without side effects.
@@ -1333,6 +1339,12 @@ impl DebugAdapter {
                 }
                 self.operation_broker.open_session();
                 self.engine_breakpoints.reset(output_label.is_some());
+                if lacks_input {
+                    self.send_event(
+                        "output",
+                        Some(json!({ "category": "console", "output": NO_INPUT_NOTICE })),
+                    );
+                }
                 self.admit_terminal_lifecycle();
 
                 // Apply any function breakpoints configured before launch.

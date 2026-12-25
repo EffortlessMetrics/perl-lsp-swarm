@@ -119,6 +119,15 @@ const PRELUDE: &str = r#"BEGIN {
         die $@ unless $loaded;
     }
 
+    # perl5db now reads its commands through a handle of its own. Give the
+    # program an empty STDIN in place of the one that carries them, so neither
+    # it nor a child can take a command or wait for input that never comes.
+    {
+        local $!;
+        open(STDIN, '<', $^O eq 'MSWin32' ? 'NUL' : '/dev/null')
+            or die "perl-dap: cannot open an empty STDIN: $!";
+    }
+
     # Whether the adapter wants a stop at a `die` (0) or a `warn` (1). Only the
     # running program stops: not a BEGIN block, and not a forked child, which
     # shares the debugger's input.
