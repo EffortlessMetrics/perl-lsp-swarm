@@ -496,6 +496,36 @@ function configureCrashRecoverySmoke(userDataDir: string): void {
   fs.writeFileSync(path.join(settingsDir, 'settings.json'), JSON.stringify(settings, null, 2));
 }
 
+/**
+ * Profile settings for one installed capability journey (#17126). Only what is
+ * needed to select the packaged server is fixed; every other setting keeps the
+ * default users get unless the journey's registry entry overrides it.
+ */
+export function configureInstalledJourney(userDataDir: string): void {
+  if (!envValue('PERL_LSP_INSTALLED_JOURNEY')) {
+    return;
+  }
+  const overrides = JSON.parse(envValue('PERL_LSP_INSTALLED_JOURNEY_SETTINGS') || '{}') as Record<
+    string,
+    unknown
+  >;
+  const settingsDir = path.join(userDataDir, 'User');
+  fs.mkdirSync(settingsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(settingsDir, 'settings.json'),
+    JSON.stringify(
+      {
+        'perl-lsp.autoDownload': false,
+        'perl-lsp.serverPath': '',
+        'update.showReleaseNotes': false,
+        ...overrides,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
 // The first host is expected to die only because Reload Window terminated
 // it. A rejected reload command also leaves the stage and dispatched
 // markers behind, so those two alone cannot classify the interruption: the
@@ -596,6 +626,7 @@ async function main(): Promise<void> {
     configureCurrentSourceSmoke(userDataDir, extensionsDir, workspaceTrustMode);
     configureActivationFailureSmoke(userDataDir);
     configureCrashRecoverySmoke(userDataDir);
+    configureInstalledJourney(userDataDir);
     await installExtension(
       vscodeExecutablePath,
       installTarget,
@@ -617,7 +648,8 @@ async function main(): Promise<void> {
     };
     if (
       process.env.PERL_LSP_TEST_EXPLORER_SMOKE !== '1' &&
-      process.env.PERL_LSP_UPDATE_CLOSURE_SMOKE !== '1'
+      process.env.PERL_LSP_UPDATE_CLOSURE_SMOKE !== '1' &&
+      !envValue('PERL_LSP_INSTALLED_JOURNEY')
     ) {
       extensionTestsEnv.PERL_LSP_EXTENSION_TEST_SKIP_STARTUP = '1';
     } else {

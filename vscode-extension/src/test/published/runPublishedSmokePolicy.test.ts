@@ -10,12 +10,13 @@ import {
   assertCandidateBoundInstallSource,
   assertCandidateBoundPlatform,
   configureCurrentSourceSmoke,
+  configureInstalledJourney,
   hasCompleteCandidateIdentity,
   isDeterministicPublishedInstallFailure,
   isExpectedReloadInterruption,
   retryPublishedInstall,
 } from './runPublishedSmoke';
-import { assertSmokeSelector, run as runPublishedSuite } from './suite';
+import { assertSmokeSelector, installedJourneyPath, run as runPublishedSuite } from './suite';
 
 interface PublishedChildObservation {
   ownedDirectories: string[];
@@ -478,6 +479,48 @@ void test('current-source installed smoke selects the staged bundled server', ()
   } finally {
     if (previous === undefined) delete process.env.PERL_LSP_FIRST_HOUR_SERVER_PATH;
     else process.env.PERL_LSP_FIRST_HOUR_SERVER_PATH = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+void test('installed journey selector accepts only a journey file name', () => {
+  assert.equal(installedJourneyPath({}), undefined);
+  assert.match(
+    installedJourneyPath({ PERL_LSP_INSTALLED_JOURNEY: 'fileLifecycleJourney' }) ?? '',
+    /[/\\]fileLifecycleJourney\.test\.js$/,
+  );
+  for (const name of ['../suite/index', 'file-lifecycle', 'journeySupport', 'Journey/../x']) {
+    assert.throws(
+      () => installedJourneyPath({ PERL_LSP_INSTALLED_JOURNEY: name }),
+      /must be a journey file name/,
+    );
+  }
+});
+
+void test('installed journey profile selects the packaged server and applies overrides', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-installed-journey-'));
+  const names = ['PERL_LSP_INSTALLED_JOURNEY', 'PERL_LSP_INSTALLED_JOURNEY_SETTINGS'];
+  const previous = names.map((name) => process.env[name]);
+  const settingsPath = path.join(directory, 'User', 'settings.json');
+  try {
+    for (const name of names) delete process.env[name];
+    configureInstalledJourney(directory);
+    assert.equal(fs.existsSync(settingsPath), false);
+    process.env.PERL_LSP_INSTALLED_JOURNEY = 'fileLifecycleJourney';
+    process.env.PERL_LSP_INSTALLED_JOURNEY_SETTINGS = '{"perl-lsp.critic.enabled":true}';
+    configureInstalledJourney(directory);
+    assert.deepEqual(JSON.parse(fs.readFileSync(settingsPath, 'utf8')), {
+      'perl-lsp.autoDownload': false,
+      'perl-lsp.serverPath': '',
+      'update.showReleaseNotes': false,
+      'perl-lsp.critic.enabled': true,
+    });
+  } finally {
+    for (const [index, name] of names.entries()) {
+      const value = previous[index];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
