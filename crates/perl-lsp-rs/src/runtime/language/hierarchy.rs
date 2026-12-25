@@ -16,11 +16,14 @@ fn to_json_array<T: serde::Serialize>(values: &[T]) -> Value {
 use crate::runtime::readiness::IndexReadinessPolicy;
 #[cfg(feature = "workspace")]
 use crate::runtime::routing::{IndexAccessMode, route_index_access};
+use crate::type_hierarchy::{TypeHierarchyCancelled, TypeHierarchyItem, TypeHierarchySymbolKind};
 #[cfg(feature = "workspace")]
 use crate::workspace_index::{
     Location as IndexLocation, SymKind, SymbolKey, SymbolKind, WorkspaceSymbol,
 };
-use perl_position_tracking::{WirePosition, WireRange};
+use perl_parser::ast::{Node, NodeKind, SourceLocation};
+use perl_position_tracking::{LineStartsCache, WirePosition, WireRange};
+use std::cell::OnceCell;
 use std::sync::OnceLock;
 
 static SUB_REGEX: OnceLock<Result<regex::Regex, regex::Error>> = OnceLock::new();
@@ -95,6 +98,40 @@ fn workspace_symbol_to_item(
         detail: None,
         package_name: symbol.container_name.clone(),
         qualified_name,
+    }
+}
+
+/// One parsed document, detached from the documents lock.
+struct TypeDocument {
+    uri: String,
+    text: std::sync::Arc<str>,
+    ast: std::sync::Arc<Node>,
+}
+
+impl TypeDocument {
+    /// This document's URI with the declaration and name ranges of `name`.
+    fn declaration(&self, name: &str) -> Option<(String, WireRange, WireRange)> {
+        let (range, selection) = find_type_node(&self.ast, name)?;
+        let lines = LineStartsCache::new(&self.text);
+        let wire = |span: SourceLocation| {
+            let (line, character) = lines.offset_to_position(&self.text, span.start);
+            let (end_line, end) = lines.offset_to_position(&self.text, span.end);
+            WireRange::new(WirePosition::new(line, character), WirePosition::new(end_line, end))
+        };
+        Some((self.uri.clone(), wire(range), wire(selection)))
+    }
+}
+
+/// Spans of the first declaration of `name` and of the name within it.
+fn find_type_node(node: &Node, name: &str) -> Option<(SourceLocation, SourceLocation)> {
+    match &node.kind {
+        NodeKind::Package { name: found, name_span, .. } if found == name => {
+            Some((node.location, *name_span))
+        }
+        NodeKind::Class { name: found, name_span, .. } if found == name => {
+            Some((node.location, name_span.unwrap_or(node.location)))
+        }
+        _ => node.children().into_iter().find_map(|child| find_type_node(child, name)),
     }
 }
 
@@ -387,100 +424,17 @@ impl LspServer {
         params: Option<Value>,
         request_id: Option<&Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        if let Some(params) = params
-            && let Some(item) = params.get("item")
-        {
-            let uri = item["data"]["uri"].as_str().unwrap_or("");
-            let name = item["data"]["name"].as_str().unwrap_or("");
-
-            let documents = self.documents_guard();
-            if let Some(doc) = documents.get(uri) {
-                let parsed = doc.current_parsed();
-                if let Some(ast) = parsed.as_ref().and_then(|p| p.ast()) {
-                    // Create type hierarchy provider
-                    let provider = TypeHierarchyProvider::new();
-                    let typed_id = request_id.and_then(JsonRpcId::from_value);
-                    let is_cancelled = || typed_id.as_ref().is_some_and(|id| self.is_cancelled(id));
-
-                    // Extract range from request item (LSP uses camelCase)
-                    let type_item = crate::type_hierarchy::TypeHierarchyItem {
-                        name: name.to_string(),
-                        kind: crate::type_hierarchy::TypeHierarchySymbolKind::Class,
-                        uri: uri.to_string(),
-                        range: WireRange::new(
-                            WirePosition::new(
-                                item["range"]["start"]["line"].as_u64().unwrap_or(0) as u32,
-                                item["range"]["start"]["character"].as_u64().unwrap_or(0) as u32,
-                            ),
-                            WirePosition::new(
-                                item["range"]["end"]["line"].as_u64().unwrap_or(0) as u32,
-                                item["range"]["end"]["character"].as_u64().unwrap_or(0) as u32,
-                            ),
-                        ),
-                        selection_range: WireRange::new(
-                            WirePosition::new(
-                                item["selectionRange"]["start"]["line"].as_u64().unwrap_or(0)
-                                    as u32,
-                                item["selectionRange"]["start"]["character"].as_u64().unwrap_or(0)
-                                    as u32,
-                            ),
-                            WirePosition::new(
-                                item["selectionRange"]["end"]["line"].as_u64().unwrap_or(0) as u32,
-                                item["selectionRange"]["end"]["character"].as_u64().unwrap_or(0)
-                                    as u32,
-                            ),
-                        ),
-                        detail: item["detail"].as_str().map(String::from),
-                        data: item.get("data").cloned(),
-                    };
-
-                    // Find supertypes
-                    let supertypes = provider
-                        .find_supertypes_with_cancellation(ast, &type_item, &is_cancelled)
-                        .map_err(|_| crate::protocol::request_cancelled_error())?;
-
-                    let lsp_items: Vec<Value> = supertypes
-                        .iter()
-                        .map(|item| {
-                            json!({
-                                "name": item.name,
-                                "kind": item.kind as u32,
-                                "uri": uri,
-                                "range": {
-                                    "start": {
-                                        "line": item.range.start.line,
-                                        "character": item.range.start.character,
-                                    },
-                                    "end": {
-                                        "line": item.range.end.line,
-                                        "character": item.range.end.character,
-                                    },
-                                },
-                                "selectionRange": {
-                                    "start": {
-                                        "line": item.selection_range.start.line,
-                                        "character": item.selection_range.start.character,
-                                    },
-                                    "end": {
-                                        "line": item.selection_range.end.line,
-                                        "character": item.selection_range.end.character,
-                                    },
-                                },
-                                "detail": item.detail,
-                                "data": {
-                                    "uri": uri,
-                                    "name": item.name,
-                                },
-                            })
-                        })
-                        .collect();
-
-                    return Ok(Some(to_json_array(&lsp_items)));
-                }
-            }
-        }
-
-        Ok(Some(json!([])))
+        self.related_types(params, request_id, |provider, documents, home, item, is_cancelled| {
+            // Only the item's own document says what the type inherits from.
+            documents
+                .iter()
+                .find(|document| document.uri == home)
+                .map(|document| {
+                    provider.find_supertypes_with_cancellation(&document.ast, item, is_cancelled)
+                })
+                .unwrap_or_else(|| Ok(Vec::new()))
+                .map(|items| items.into_iter().map(|item| (item, home.to_string())).collect())
+        })
     }
 
     /// Handle typeHierarchy/subtypes request
@@ -489,100 +443,253 @@ impl LspServer {
         params: Option<Value>,
         request_id: Option<&Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        if let Some(params) = params
-            && let Some(item) = params.get("item")
-        {
-            let uri = item["data"]["uri"].as_str().unwrap_or("");
-            let name = item["data"]["name"].as_str().unwrap_or("");
-
-            let documents = self.documents_guard();
-            if let Some(doc) = documents.get(uri) {
-                let parsed = doc.current_parsed();
-                if let Some(ast) = parsed.as_ref().and_then(|p| p.ast()) {
-                    // Create type hierarchy provider
-                    let provider = TypeHierarchyProvider::new();
-                    let typed_id = request_id.and_then(JsonRpcId::from_value);
-                    let is_cancelled = || typed_id.as_ref().is_some_and(|id| self.is_cancelled(id));
-
-                    // Extract range from request item (LSP uses camelCase)
-                    let type_item = crate::type_hierarchy::TypeHierarchyItem {
-                        name: name.to_string(),
-                        kind: crate::type_hierarchy::TypeHierarchySymbolKind::Class,
-                        uri: uri.to_string(),
-                        range: WireRange::new(
-                            WirePosition::new(
-                                item["range"]["start"]["line"].as_u64().unwrap_or(0) as u32,
-                                item["range"]["start"]["character"].as_u64().unwrap_or(0) as u32,
-                            ),
-                            WirePosition::new(
-                                item["range"]["end"]["line"].as_u64().unwrap_or(0) as u32,
-                                item["range"]["end"]["character"].as_u64().unwrap_or(0) as u32,
-                            ),
-                        ),
-                        selection_range: WireRange::new(
-                            WirePosition::new(
-                                item["selectionRange"]["start"]["line"].as_u64().unwrap_or(0)
-                                    as u32,
-                                item["selectionRange"]["start"]["character"].as_u64().unwrap_or(0)
-                                    as u32,
-                            ),
-                            WirePosition::new(
-                                item["selectionRange"]["end"]["line"].as_u64().unwrap_or(0) as u32,
-                                item["selectionRange"]["end"]["character"].as_u64().unwrap_or(0)
-                                    as u32,
-                            ),
-                        ),
-                        detail: item["detail"].as_str().map(String::from),
-                        data: item.get("data").cloned(),
-                    };
-
-                    // Find subtypes
-                    let subtypes = provider
-                        .find_subtypes_with_cancellation(ast, &type_item, &is_cancelled)
-                        .map_err(|_| crate::protocol::request_cancelled_error())?;
-
-                    let lsp_items: Vec<Value> = subtypes
-                        .iter()
-                        .map(|item| {
-                            json!({
-                                "name": item.name,
-                                "kind": item.kind as u32,
-                                "uri": uri,
-                                "range": {
-                                    "start": {
-                                        "line": item.range.start.line,
-                                        "character": item.range.start.character,
-                                    },
-                                    "end": {
-                                        "line": item.range.end.line,
-                                        "character": item.range.end.character,
-                                    },
-                                },
-                                "selectionRange": {
-                                    "start": {
-                                        "line": item.selection_range.start.line,
-                                        "character": item.selection_range.start.character,
-                                    },
-                                    "end": {
-                                        "line": item.selection_range.end.line,
-                                        "character": item.selection_range.end.character,
-                                    },
-                                },
-                                "detail": item.detail,
-                                "data": {
-                                    "uri": uri,
-                                    "name": item.name,
-                                },
-                            })
-                        })
-                        .collect();
-
-                    return Ok(Some(to_json_array(&lsp_items)));
+        self.related_types(params, request_id, |provider, documents, _, item, is_cancelled| {
+            // A subclass names its parent, so the evidence is in the subclass's
+            // document, which need not be the one that declares the parent.
+            let mut found: Vec<(TypeHierarchyItem, String)> = Vec::new();
+            for document in documents {
+                for child in
+                    provider.find_subtypes_with_cancellation(&document.ast, item, is_cancelled)?
+                {
+                    // Every script has its own `main`; other names are one type.
+                    if child.name == "main"
+                        || !found.iter().any(|(known, _)| known.name == child.name)
+                    {
+                        found.push((child, document.uri.clone()));
+                    }
                 }
+            }
+            Ok(found)
+        })
+    }
+
+    /// Run one type hierarchy expansion and place each result at its package
+    /// declaration.
+    ///
+    /// `query` returns each related type with the document that names it.
+    fn related_types(
+        &self,
+        params: Option<Value>,
+        request_id: Option<&Value>,
+        query: impl Fn(
+            &TypeHierarchyProvider,
+            &[TypeDocument],
+            &str,
+            &TypeHierarchyItem,
+            &dyn Fn() -> bool,
+        ) -> Result<Vec<(TypeHierarchyItem, String)>, TypeHierarchyCancelled>,
+    ) -> Result<Option<Value>, JsonRpcError> {
+        let Some(item) = params.as_ref().and_then(|params| params.get("item")) else {
+            return Ok(Some(json!([])));
+        };
+        let raw_uri = item["data"]["uri"].as_str().unwrap_or("");
+        let home =
+            self.open_document_key(raw_uri).unwrap_or_else(|| self.normalize_uri_key(raw_uri));
+        let range = |field: &str| {
+            serde_json::from_value::<WireRange>(item[field].clone()).unwrap_or_default()
+        };
+        let requested = TypeHierarchyItem {
+            name: item["data"]["name"].as_str().unwrap_or("").to_string(),
+            kind: TypeHierarchySymbolKind::Class,
+            uri: item["uri"].as_str().unwrap_or(raw_uri).to_string(),
+            range: range("range"),
+            selection_range: range("selectionRange"),
+            detail: item["detail"].as_str().map(String::from),
+            data: item.get("data").cloned(),
+        };
+        let typed_id = request_id.and_then(JsonRpcId::from_value);
+        let is_cancelled = || typed_id.as_ref().is_some_and(|id| self.is_cancelled(id));
+
+        // Asked at most once, and only when an open document has no answer.
+        let index_ready = OnceCell::new();
+        let mut documents = self.type_documents(&home);
+        if documents.first().is_none_or(|document| document.uri != home)
+            && let Some(document) = self.closed_type_document(&home, &index_ready)
+        {
+            documents.insert(0, document);
+        }
+        let related =
+            query(&TypeHierarchyProvider::new(), &documents, &home, &requested, &is_cancelled)
+                .map_err(|_| crate::protocol::request_cancelled_error())?;
+
+        let mut items = Vec::with_capacity(related.len());
+        for (related, named_in) in related {
+            if is_cancelled() {
+                return Err(crate::protocol::request_cancelled_error());
+            }
+            let declaration =
+                self.type_declaration(&related.name, &named_in, &documents, &index_ready);
+            let (uri, range, selection_range, data_uri, detail) = match declaration {
+                Some((uri, range, selection)) => {
+                    (uri.clone(), range, selection, uri, related.detail)
+                }
+                // `main` needs no declaration: it starts where its file does.
+                None if related.name == "main" => (
+                    named_in.clone(),
+                    WireRange::default(),
+                    WireRange::default(),
+                    named_in,
+                    related.detail,
+                ),
+                // The protocol requires a location. The type that led here is
+                // a true one; the top of an unrelated file is not.
+                None => {
+                    let reason = if self.open_parse_pending() {
+                        "open files still being read"
+                    } else if index_ready.get() == Some(&false) {
+                        "workspace files not searched"
+                    } else {
+                        "declaration not found"
+                    };
+                    (
+                        requested.uri.clone(),
+                        requested.range,
+                        requested.selection_range,
+                        named_in,
+                        related.detail.map(|detail| format!("{detail} ({reason})")),
+                    )
+                }
+            };
+            items.push(json!({
+                "name": related.name,
+                "kind": related.kind as u32,
+                "uri": uri,
+                "range": range,
+                "selectionRange": selection_range,
+                "detail": detail,
+                "data": { "uri": data_uri, "name": related.name },
+            }));
+        }
+        Ok(Some(to_json_array(&items)))
+    }
+
+    /// Open documents with a current parse, `home` first and the rest by URI.
+    fn type_documents(&self, home: &str) -> Vec<TypeDocument> {
+        let mut documents: Vec<TypeDocument> = self
+            .documents_guard()
+            .iter()
+            .filter_map(|(uri, document)| {
+                Some(TypeDocument {
+                    uri: uri.clone(),
+                    text: document.text_for_user_answers()?.into(),
+                    ast: document.current_parsed()?.ast()?.clone(),
+                })
+            })
+            .collect();
+        documents.sort_by(|a, b| (a.uri != home, &a.uri).cmp(&(b.uri != home, &b.uri)));
+        documents
+    }
+
+    /// The key `uri` is open under, whichever equivalent spelling the client used.
+    fn open_document_key(&self, uri: &str) -> Option<String> {
+        let documents = self.documents_guard();
+        if let Some(key) =
+            Self::uri_key_variants(uri).into_iter().find(|key| documents.contains_key(key))
+        {
+            return Some(key);
+        }
+        // The variants lead to the usual spelling, not back from it, so a file
+        // opened as `a%40b` is only found by comparing paths.
+        let same_file = |uri: &str| {
+            let path = crate::runtime::source_path_from_uri(uri)?;
+            Some(self.normalize_uri_key(url::Url::from_file_path(path).ok()?.as_str()))
+        };
+        let wanted = same_file(uri)?;
+        documents.keys().find(|key| same_file(key).as_ref() == Some(&wanted)).cloned()
+    }
+
+    /// Whether an open document has no parse of its current text yet.
+    fn open_parse_pending(&self) -> bool {
+        self.documents_guard().values().any(|document| document.current_parsed().is_none())
+    }
+
+    /// Whether closed workspace files can be consulted, after a brief wait.
+    #[cfg(feature = "workspace")]
+    fn type_index_ready(&self) -> bool {
+        let _ = self.check_index_readiness(IndexReadinessPolicy::WaitBriefly);
+        matches!(route_index_access(self.coordinator()), IndexAccessMode::Full(_))
+    }
+
+    /// The indexed text of a closed workspace file, parsed.
+    ///
+    /// An open document never comes from here: the index may lag behind it.
+    #[cfg(feature = "workspace")]
+    fn closed_type_document(
+        &self,
+        uri: &str,
+        index_ready: &OnceCell<bool>,
+    ) -> Option<TypeDocument> {
+        if self.open_document_key(uri).is_some()
+            || !*index_ready.get_or_init(|| self.type_index_ready())
+        {
+            return None;
+        }
+        let store = self.coordinator()?.index().document_store();
+        let text = Self::uri_key_variants(uri).iter().find_map(|key| store.get_text(key))?;
+        let ast = perl_parser::Parser::new(&text).parse().ok()?;
+        Some(TypeDocument { uri: uri.to_string(), text: text.into(), ast: ast.into() })
+    }
+
+    #[cfg(not(feature = "workspace"))]
+    fn closed_type_document(&self, _: &str, _: &OnceCell<bool>) -> Option<TypeDocument> {
+        None
+    }
+
+    /// Where `name` is declared: the document that names it, then the module
+    /// file Perl would load for it, then other open documents, then closed
+    /// workspace files.
+    fn type_declaration(
+        &self,
+        name: &str,
+        named_in: &str,
+        documents: &[TypeDocument],
+        index_ready: &OnceCell<bool>,
+    ) -> Option<(String, WireRange, WireRange)> {
+        let (own, others): (Vec<_>, Vec<_>) =
+            documents.iter().partition(|document| document.uri == named_in);
+        // A `package main` in one file does not declare another file's `main`.
+        let others = others.into_iter().filter(|_| name != "main");
+        if let Some(found) = own.iter().find_map(|document| document.declaration(name)) {
+            return Some(found);
+        }
+
+        // Another file may reopen or mock the package; its module file wins.
+        if name != "main" {
+            let text = own.first().map(|document| &*document.text);
+            let module = self.resolve_module_to_path_with_doc(name, text, Some(named_in));
+            if let Some(found) = module.and_then(|uri| match self.open_document_key(&uri) {
+                Some(key) => {
+                    documents.iter().find(|document| document.uri == key)?.declaration(name)
+                }
+                None => self.closed_type_document(&uri, index_ready)?.declaration(name),
+            }) {
+                return Some(found);
             }
         }
 
-        Ok(Some(json!([])))
+        if let Some(found) = others.into_iter().find_map(|document| document.declaration(name)) {
+            return Some(found);
+        }
+
+        #[cfg(feature = "workspace")]
+        if name != "main" && *index_ready.get_or_init(|| self.type_index_ready()) {
+            let index = self.coordinator()?.index();
+            return index
+                .find_definitions(name)
+                .into_iter()
+                .filter(|location| {
+                    index.file_symbols(&location.uri).iter().any(|symbol| {
+                        symbol.name == name
+                            && matches!(symbol.kind, SymbolKind::Package | SymbolKind::Class)
+                    })
+                })
+                .find_map(|location| {
+                    self.closed_type_document(&location.uri, index_ready)?.declaration(name)
+                });
+        }
+        #[cfg(not(feature = "workspace"))]
+        let _ = index_ready;
+        None
     }
 
     /// Handle prepare call hierarchy request

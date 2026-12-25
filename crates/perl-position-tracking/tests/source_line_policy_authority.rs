@@ -61,10 +61,10 @@ fn bounds(record: LineRecord) -> (usize, usize, usize) {
 
 /// Row index reported for the final byte of `source` by each legacy surface.
 ///
-/// `PositionMapper` is included because it is the most production-reachable of
-/// these: LSP providers map through `byte_to_lsp_pos`, which resolves rows with
+/// `PositionMapper` is included because it was the most production-reachable of
+/// these: LSP providers used to map through `byte_to_lsp_pos`, which resolves rows with
 /// `Rope::byte_to_line` (`mapper.rs`). Classifying it in the ADR without gating
-/// it here would leave a real provider-facing surface unpinned. It is also the
+/// it here would leave a public surface unpinned. It is also the
 /// only surface still diverging from the ruling after the #4973 constructor
 /// convergence.
 fn legacy_last_rows(source: &str) -> LegacyRows {
@@ -235,8 +235,8 @@ fn legacy_bare_cr_divergence_is_pinned() {
 
 /// PINNED DIVERGENCE (#8687): after the #4973 constructor convergence, only
 /// `PositionMapper` still inherits Ropey's Unicode line model. This is the seam
-/// that can shift a row for a `U+2028` inside an ordinary Perl string, because
-/// LSP providers map through it.
+/// that can shift a row for a `U+2028` inside an ordinary Perl string for any
+/// caller of this public type; no LSP provider maps through it any more.
 #[test]
 fn legacy_ropey_only_separator_divergence_is_pinned() {
     for (name, separator) in ROPEY_ONLY_SEPARATORS {

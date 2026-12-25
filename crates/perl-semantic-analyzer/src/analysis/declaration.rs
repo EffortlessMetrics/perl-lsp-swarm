@@ -154,7 +154,7 @@ impl<'a> DeclarationProvider<'a> {
             // If the AST has more than the root node, an empty map is suspicious.
             // (Root has no parent, so a truly trivial AST may legitimately produce 0.)
             debug_assert!(
-                !parent_map.is_empty(),
+                !parent_map.is_empty() || self.ast.children().is_empty(),
                 "DeclarationProvider: empty ParentMap (did you forget to rebuild after AST refresh?)"
             );
 

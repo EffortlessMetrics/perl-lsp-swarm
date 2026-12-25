@@ -2,9 +2,8 @@
 
 use std::collections::HashMap;
 
-use perl_parser::PositionMapper;
 use perl_parser::ast::{Node, NodeKind, SourceLocation};
-use perl_position_tracking::{WirePosition, WireRange};
+use perl_position_tracking::{LineStartsCache, WirePosition, WireRange};
 use serde_json::{Value, json};
 
 mod inference;
@@ -43,7 +42,7 @@ pub struct CallHierarchyItem {
 pub struct CallHierarchyProvider {
     source: String,
     uri: String,
-    position_mapper: PositionMapper,
+    line_starts: LineStartsCache,
 }
 
 /// Extract the filename from a URI (e.g. `"file:///path/to/foo.pl"` → `"foo.pl"`).
@@ -119,8 +118,8 @@ impl CallHierarchyProvider {
     pub fn new(source: String, uri: String) -> Self {
         // Validate that URI is well-formed (basic security check)
         let uri = if uri.is_empty() { "file:///unknown".to_string() } else { uri };
-        let position_mapper = PositionMapper::new(&source);
-        Self { source, uri, position_mapper }
+        let line_starts = LineStartsCache::new(&source);
+        Self { source, uri, line_starts }
     }
 
     /// Prepare call hierarchy - find items at a given position
@@ -663,16 +662,15 @@ impl CallHierarchyProvider {
         Range { start, end }
     }
 
-    /// Convert byte offset to line/character position using PositionMapper for UTF-16 compliance
+    /// Convert byte offset to line/character position over LF-delimited rows in UTF-16 units
     fn offset_to_position(&self, offset: usize) -> Position {
-        let pos = self.position_mapper.byte_to_lsp_pos(offset);
-        Position { line: pos.line, character: pos.character }
+        let (line, character) = self.line_starts.offset_to_position(&self.source, offset);
+        Position { line, character }
     }
 
-    /// Convert line/character position to byte offset using PositionMapper for UTF-16 compliance
+    /// Convert line/character position to byte offset over LF-delimited rows
     fn position_to_offset(&self, line: u32, character: u32) -> usize {
-        let pos = WirePosition { line, character };
-        self.position_mapper.lsp_pos_to_byte(pos).unwrap_or(self.source.len())
+        self.line_starts.position_to_offset(&self.source, line, character)
     }
 
     /// Compute selection range from an optional name_span, falling back to full range
