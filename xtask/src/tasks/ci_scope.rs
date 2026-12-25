@@ -1322,7 +1322,8 @@ mod tests {
             "crates/perl-dap/src/lib.rs".to_string(),
             "crates/perl-dap/src/debug_adapter/protocol.rs".to_string(),
             "crates/perl-dap/src/security/mod.rs".to_string(),
-            // Only the OS runtime and the crate's test module are Windows seams.
+            // Only the cmd.exe batch-wrapper seam (os_runtime and the crate's
+            // tests module) is selected; other files in the crate are not.
             "crates/perl-subprocess-runtime/src/lib.rs".to_string(),
             "crates/perl-subprocess-runtime/README.md".to_string(),
         ];
