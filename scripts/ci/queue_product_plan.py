@@ -220,7 +220,7 @@ OUTSIDE_DEFAULT = {
     **{
         ("perl-workspace", n): "memory-profiling" for n in ("memory_leak_regression", "memory_profiling_test")
     },
-    **{(UX, n): "ux-tests-full" for n in UX_DEEP},
+    **{(UX, n): "ux-tests-full" for n in UX_DEEP - {"ux_cold_references_first_ask"}},
     # #18946 adds it. Needs a perllsp built with expose_lsp_test_api, named by
     # PERL_LSP_BIN, so it runs by hand only.
     (UX, "ux_cold_references_first_ask"): "cold-index-proof",
