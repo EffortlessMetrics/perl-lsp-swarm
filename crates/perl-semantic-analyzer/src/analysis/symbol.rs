@@ -350,8 +350,8 @@ impl SymbolTable {
     ///
     /// Falls back to the global scope (`0`) when no scope's range contains
     /// `offset` -- e.g. top-level, package-scope code before any block or
-    /// subroutine opens. Navigation and completion use this to analyze which
-    /// declarations are visible at the cursor.
+    /// subroutine opens. Diagnostics use this to analyze a use site
+    /// from its enclosing scope outward.
     pub fn scope_at_offset(&self, offset: usize) -> ScopeId {
         self.scopes
             .values()

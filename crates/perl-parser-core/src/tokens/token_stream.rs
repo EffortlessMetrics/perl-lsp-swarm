@@ -300,8 +300,8 @@ impl<'a> TokenStream<'a> {
 
     /// Report which backing this stream consumes from.
     ///
-    /// The parser and incremental layer use this to tell whether contextual
-    /// operations can be applied live.
+    /// Only a live backing can reclassify tokens; a buffered one makes the parser
+    /// fall back when it requests a classification-level contextual operation.
     #[must_use]
     pub fn backing(&self) -> TokenStreamBacking {
         match &self.inner {
