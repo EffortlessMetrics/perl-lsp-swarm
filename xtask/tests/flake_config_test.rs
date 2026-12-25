@@ -180,9 +180,12 @@ fn test_flake_nix_parses_without_error() {
         flake_content.contains("rustPlatform = pkgs.makeRustPlatform {"),
         "flake.nix should bind the shared rustPlatform used by packages and dev shells"
     );
+    // Compare the whole expression, so `pkgs.rustPlatform` (which contains the
+    // local name) cannot satisfy the pin. Only spacing around `=` is free.
     let defines_perllsp_package = flake_content.lines().any(|line| {
-        let line = line.trim();
-        line.starts_with("perllsp =") && line.contains("rustPlatform.buildRustPackage")
+        line.split_once('=').is_some_and(|(name, value)| {
+            name.trim() == "perllsp" && value.trim() == "rustPlatform.buildRustPackage {"
+        })
     });
     assert!(defines_perllsp_package, "flake.nix should define perl-lsp package");
 }

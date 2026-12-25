@@ -378,9 +378,11 @@ class Worker:
         self.guard.chmod(0o500)
         # Cargo supplies its own absolute executable to env!("CARGO"). Bind
         # that compile-time fallback as well as runtime CARGO and PATH.
+        # Ubuntu's sh is dash, which drops inherited names that are not shell
+        # identifiers, such as Cargo's CARGO_BIN_EXE_perl-dap. Bash keeps them.
         self.wrapper = self.output / "rustc-wrapper"
         self.wrapper.write_text(
-            "#!/bin/sh\nfor arg do\n"
+            "#!/bin/bash -p\nfor arg do\n"
             '  if [ "$arg" = --test ]; then export CARGO='
             + shlex.quote(str(self.guard))
             + '; break; fi\ndone\nexec "$@"\n'
