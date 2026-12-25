@@ -506,43 +506,123 @@ impl LexicalBindingIndex {
     }
 }
 
-/// The cursor's `my`/`state` binding in the request document (#18368).
+/// The textual reach of the cursor's `my`/`state` binding (#18368).
 ///
 /// Every fallback tier below the P8 slice matches variables by sigil and
-/// spelling, so an unrelated `my $x` in another file, or a different `my $x`
-/// in another scope of the same file, joins the answer. A file-local lexical
-/// cannot be referenced from another file, and within its own file only the
-/// occurrences that resolve to the same canonical HIR binding name it.
+/// spelling, so an unrelated `my $x` in another file, or a same-named `my $x`
+/// in another sub of the same file, joins the answer. A file-local lexical
+/// cannot be named from another file, and in its own file it can only be
+/// named between its declaration and the end of the scope that owns it.
+///
+/// The extent is deliberately an over-approximation: HIR records a
+/// condition or C-style `for (my $i ...)` declaration in the enclosing scope,
+/// and inner same-named shadows (#18175) are not subtracted. So the filter can
+/// keep a location that is not a true reference, but it never drops one that
+/// is, whether or not the location has its own lexical fact.
 #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
 struct FileLocalLexicalScope {
     uri_key: String,
-    /// The request document generation the binding was resolved against, so
+    /// The request document generation the extent was resolved against, so
     /// result positions convert against the same text.
     doc: crate::state::DocumentState,
-    index: LexicalBindingIndex,
-    binding: perl_parser_core::hir::HirBindingId,
+    /// Byte offset of the declaration token.
+    start: usize,
+    /// End byte offset of the declaration token.
+    declaration_end: usize,
+    /// End byte offset of the scope that owns the binding.
+    end: usize,
+    /// Whether the request asked for the declaration itself.
+    include_declaration: bool,
 }
 
 #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
 impl FileLocalLexicalScope {
+    /// Resolve the lexical binding named at `offset` in `source`.
+    ///
+    /// The cursor resolves through the HIR reference or declaration token it
+    /// sits on. A position HIR does not record as either (for example an
+    /// interpolated or `++` use) falls back to the latest same-named `my` or
+    /// `state` whose scope contains the cursor and that is visible there.
+    /// Anything else, including `our` and `local`, is not a file-local scope.
+    fn resolve(
+        source: &str,
+        offset: usize,
+        sigil: char,
+        name: &str,
+    ) -> Option<(usize, usize, usize)> {
+        use perl_parser_core::Parser;
+        use perl_parser_core::hir::{ScopeKind, StorageClass, lower_ast};
+
+        let mut parser = Parser::new(source);
+        let output = parser.parse_with_recovery();
+        let hir = lower_ast(&output.ast);
+        let graph = &hir.scope_graph;
+        let sigil = sigil.to_string();
+        let contains = |start: usize, end: usize| offset >= start && offset < end;
+        let same_name = |binding_sigil: &str, binding_name: &str| {
+            binding_sigil == sigil && binding_name == name
+        };
+
+        let binding = graph
+            .references
+            .iter()
+            .find(|reference| {
+                same_name(&reference.sigil, &reference.name)
+                    && contains(reference.range.start, reference.range.end)
+            })
+            .and_then(|reference| reference.resolved_binding)
+            .and_then(|id| graph.bindings.iter().find(|binding| binding.id == id))
+            .or_else(|| {
+                graph.bindings.iter().find(|binding| {
+                    same_name(&binding.sigil, &binding.name)
+                        && contains(binding.range.start, binding.range.end)
+                })
+            })
+            .or_else(|| {
+                graph
+                    .bindings
+                    .iter()
+                    .filter(|binding| {
+                        same_name(&binding.sigil, &binding.name)
+                            && binding.visible_from <= offset
+                            && graph
+                                .scopes
+                                .iter()
+                                .find(|scope| scope.id == binding.scope_id)
+                                .is_some_and(|scope| contains(scope.range.start, scope.range.end))
+                    })
+                    .max_by_key(|binding| binding.visible_from)
+            })?;
+        if !matches!(binding.storage, StorageClass::LexicalMy | StorageClass::LexicalState) {
+            return None;
+        }
+        // A statement-form `package Foo;` frame spans only its own statement
+        // while its bindings stay visible to the end of the enclosing scope,
+        // so extend through package frames to the nearest real scope.
+        let mut scope = graph.scopes.iter().find(|scope| scope.id == binding.scope_id)?;
+        while scope.kind == ScopeKind::Package {
+            let Some(parent) = scope.parent else { break };
+            scope = graph.scopes.iter().find(|candidate| candidate.id == parent)?;
+        }
+        Some((binding.range.start, binding.range.end, scope.range.end))
+    }
+
     /// Whether a reference location may name the cursor's lexical.
     ///
-    /// Locations in other files never do. A same-file location that resolves to
-    /// a different binding does not either. A same-file location with no
-    /// lexical fact at all (for example, an interpolated use the fact
-    /// extractor does not anchor) is kept, so the filter never drops a use it
-    /// cannot prove foreign.
+    /// Locations in other files never do; same-file locations do only inside
+    /// the binding's extent. With `includeDeclaration:false`, a location on
+    /// the declaration token itself is not a reference either. A location
+    /// whose position cannot be read is kept.
     fn admits(&self, location_uri: &str, start_byte: Option<usize>) -> bool {
         if perl_uri::uri_key(location_uri) != self.uri_key {
             return false;
         }
-        let Some(start_byte) = start_byte else {
-            return true;
-        };
-        match self.index.binding_at(start_byte) {
-            Some(binding) => binding == self.binding,
-            None => true,
-        }
+        start_byte.is_none_or(|start_byte| {
+            let on_declaration = start_byte >= self.start && start_byte < self.declaration_end;
+            start_byte >= self.start
+                && start_byte < self.end
+                && (self.include_declaration || !on_declaration)
+        })
     }
 }
 
@@ -967,9 +1047,20 @@ impl LspServer {
             &doc.text,
         )?;
         let sigil = symbol_key.sigil?;
-        let index = LexicalBindingIndex::build(&doc.text, sigil, symbol_key.name.as_ref());
-        let binding = index.binding_at(offset)?;
-        Some(FileLocalLexicalScope { uri_key: perl_uri::uri_key(uri), doc, index, binding })
+        let (start, declaration_end, end) =
+            FileLocalLexicalScope::resolve(&doc.text, offset, sigil, symbol_key.name.as_ref())?;
+        let include_declaration = params
+            .get("context")
+            .and_then(|context| context["includeDeclaration"].as_bool())
+            .unwrap_or(true);
+        Some(FileLocalLexicalScope {
+            uri_key: perl_uri::uri_key(uri),
+            doc,
+            start,
+            declaration_end,
+            end,
+            include_declaration,
+        })
     }
 
     #[allow(clippy::type_complexity)]
@@ -5615,6 +5706,96 @@ mod tests {
         assert!(
             second.iter().all(|(_, line, _)| *line == 5 || *line == 6),
             "second's $data must not include first's $data: {second:?}"
+        );
+        Ok(())
+    }
+
+    /// #18368: uses that carry no lexical fact of their own (`++`, `.=`,
+    /// interpolation, call arguments, `@{...}`) still stay with their own sub,
+    /// and a cursor on such a use still resolves its binding.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn references_on_file_local_lexical_scope_unanchored_uses_by_sub() -> Result<(), Box<dyn Error>>
+    {
+        let server = crate::runtime::LspServer::default();
+        let uri = "file:///F:/refs18368/unanchored.pl";
+        let other_uri = "file:///F:/refs18368/lib/Other.pm";
+        let text = concat!(
+            "sub first {\n",                             // 0
+            "    my ($self, $c) = @_;\n",                // 1
+            "    $c++;\n",                               // 2
+            "    print \"got $c\\n\";\n",                // 3
+            "}\n",                                       // 4
+            "sub second {\n",                            // 5
+            "    my ($self, $c) = @_;\n",                // 6
+            "    $c .= 'x';\n",                          // 7
+            "    print \"$c\";\n",                       // 8
+            "    return $self->run($c, @{$c->args});\n", // 9
+            "}\n",
+        );
+        let other = "package Other;\nmy $c = 1;\n$c++;\n1;\n";
+        for (uri, text) in [(uri, text), (other_uri, other)] {
+            server.test_apply_did_open(uri, text, 1)?;
+            server.test_index_file_in_building_state(uri, text).map_err(std::io::Error::other)?;
+        }
+        server.test_simulate_indexing_complete();
+
+        let from_decl = lexical_reference_points(&server, uri, 1, 15, true)?;
+        assert!(
+            from_decl.iter().all(|(file, line, _)| file == "unanchored.pl" && *line <= 4),
+            "first's $c must not include second's or Other.pm's $c: {from_decl:?}"
+        );
+        assert!(
+            from_decl.contains(&("unanchored.pl".to_owned(), 2, 4)),
+            "first's `$c++` must stay: {from_decl:?}"
+        );
+        let from_use = lexical_reference_points(&server, uri, 2, 5, true)?;
+        assert!(
+            from_use.iter().all(|(file, line, _)| file == "unanchored.pl" && *line <= 4),
+            "a cursor on `$c++` must resolve to first's $c, not leak: {from_use:?}"
+        );
+        let second = lexical_reference_points(&server, uri, 6, 15, true)?;
+        assert!(
+            second.iter().all(|(file, line, _)| file == "unanchored.pl" && (5..=10).contains(line)),
+            "second's $c must stay inside second: {second:?}"
+        );
+        assert!(
+            second.iter().filter(|(_, line, _)| *line == 9).count() >= 2,
+            "both $c uses on the return line must stay: {second:?}"
+        );
+        Ok(())
+    }
+
+    /// #18368: HIR records a condition or C-style `for` declaration in the
+    /// enclosing scope. The filter must still keep a later use of the outer
+    /// variable, which Perl resolves to the outer binding.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn references_on_file_local_lexical_keep_uses_after_condition_declarations()
+    -> Result<(), Box<dyn Error>> {
+        let server = crate::runtime::LspServer::default();
+        let uri = "file:///F:/refs18368/conditions.pl";
+        let text = concat!(
+            "my $i = 10;\n",                       // 0
+            "for (my $i = 0; $i < 3; $i++) { }\n", // 1
+            "print $i;\n",                         // 2
+            "my $x = 1;\n",                        // 3
+            "if (my $x = shift) { print $x; }\n",  // 4
+            "print $x;\n",                         // 5
+        );
+        server.test_apply_did_open(uri, text, 1)?;
+        server.test_index_file_in_building_state(uri, text).map_err(std::io::Error::other)?;
+        server.test_simulate_indexing_complete();
+
+        let outer_i = lexical_reference_points(&server, uri, 0, 4, true)?;
+        assert!(
+            outer_i.contains(&("conditions.pl".to_owned(), 2, 6)),
+            "the outer $i's use after the C-style for must stay: {outer_i:?}"
+        );
+        let outer_x = lexical_reference_points(&server, uri, 3, 4, true)?;
+        assert!(
+            outer_x.contains(&("conditions.pl".to_owned(), 5, 6)),
+            "the outer $x's use after the if must stay: {outer_x:?}"
         );
         Ok(())
     }
