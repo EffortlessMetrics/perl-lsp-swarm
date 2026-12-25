@@ -1456,7 +1456,7 @@ mod tests {
     /// #19942: without a resolvable `Dancer2` module (this server has no
     /// workspace root, so nothing resolves), the outline still lists every
     /// route from source, once each, with the route label and a detail that
-    /// says the module is not confirmed. Before the fix only `$x` was listed.
+    /// says it comes from source. Before the fix only `$x` was listed.
     #[test]
     fn dancer2_routes_stay_in_the_outline_when_the_module_is_not_confirmed()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1490,8 +1490,8 @@ mod tests {
             roots
                 .iter()
                 .filter(|s| s["name"].as_str().is_some_and(|n| n.ends_with("[Dancer2 route]")))
-                .all(|s| s["detail"].as_str().is_some_and(|d| d.contains("not confirmed"))),
-            "source-only routes say the module is not confirmed: {result}"
+                .all(|s| s["detail"].as_str().is_some_and(|d| d == "Dancer2 route (from source)")),
+            "source-only routes say they come from source: {result}"
         );
         Ok(())
     }

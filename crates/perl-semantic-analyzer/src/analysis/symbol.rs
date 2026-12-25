@@ -532,10 +532,10 @@ fn canonical_dancer2_route_admission(node: &Node) -> HashSet<(String, u32)> {
 /// exclude.
 ///
 /// The retirement is decided from source alone, but the canonical facts that
-/// replace those symbols need a resolved, versioned `Dancer2` module. A
-/// consumer that cannot confirm the module uses this set to keep showing the
-/// routes from source, so what the outline lists never depends on whether
-/// Dancer2 is installed (#19942).
+/// replace those symbols need an exact activation from a resolved module
+/// whose version is read and accepted. A consumer without one uses this set
+/// to keep showing the routes from source, so what the outline lists never
+/// depends on the installed Dancer2 (#19942).
 #[must_use]
 pub fn source_admitted_dancer2_route_declarations(
     node: &Node,
