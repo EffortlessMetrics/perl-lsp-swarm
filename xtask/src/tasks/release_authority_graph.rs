@@ -794,10 +794,10 @@ fn classify_job(
 
     if let Some(uses) = get(job, "uses").and_then(Value::as_str) {
         // Reusable workflow call.
-        if let Some(Value::String(s)) = get(job, "secrets") {
-            if s == "inherit" {
-                grants.insert("secrets: inherit".to_string());
-            }
+        if let Some(Value::String(s)) = get(job, "secrets")
+            && s == "inherit"
+        {
+            grants.insert("secrets: inherit".to_string());
         }
         if let Some(local) = uses.strip_prefix("./") {
             if scope.depth >= MAX_CALL_DEPTH {
