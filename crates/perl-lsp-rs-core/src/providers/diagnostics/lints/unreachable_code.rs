@@ -250,7 +250,14 @@ fn summarize_node(node: &Node, diagnostics: &mut Vec<Diagnostic>) -> FlowSummary
             // A labeled bare block is still a one-shot loop, so `last LABEL`
             // targets the block itself rather than the enclosing loop.
             if matches!(&statement.kind, NodeKind::Block { .. }) {
-                summary.without_loop_transfers(Some(label.as_str()))
+                let mut summary = summary.without_loop_transfers(Some(label.as_str()));
+                // Test::More's `skip` and `todo_skip` leave these blocks with
+                // `last SKIP` / `last TODO` from inside the called function, so
+                // the end of the block says nothing about what follows (#19944).
+                if matches!(label.as_str(), "SKIP" | "TODO") {
+                    summary.can_fall_through = true;
+                }
+                summary
             } else {
                 summary
             }
@@ -370,7 +377,9 @@ fn summarize_statement_list(stmts: &[Node], diagnostics: &mut Vec<Diagnostic>) -
                     pending_goto_labels.retain(|target| target != consumed);
                 }
             } else {
-                emit_unreachable(stmt, diagnostics);
+                if !is_compile_time_declaration(stmt) {
+                    emit_unreachable(stmt, diagnostics);
+                }
                 // Nested callables and blocks still deserve their own local
                 // analysis even when the containing statement is unreachable.
                 let _ = summarize_node(stmt, diagnostics);
@@ -571,6 +580,21 @@ fn summarize_goto(target: &Node, form: &GotoTargetForm) -> FlowSummary {
             FlowSummary::transfer(ControlTransfer::DynamicGoto)
         }
         _ => FlowSummary::transfer(ControlTransfer::DynamicGoto),
+    }
+}
+
+/// Whether Perl handles `node` while compiling, so that it takes effect even
+/// when control never gets there: `exit main(); sub main { ... }` (#19944).
+fn is_compile_time_declaration(node: &Node) -> bool {
+    match &node.kind {
+        NodeKind::Subroutine { name, .. } => name.is_some(),
+        NodeKind::Method { .. } | NodeKind::Package { block: None, .. } => true,
+        NodeKind::Package { block: Some(block), .. } => is_compile_time_declaration(block),
+        NodeKind::Use { .. } | NodeKind::No { .. } => true,
+        NodeKind::Block { statements } => {
+            !statements.is_empty() && statements.iter().all(is_compile_time_declaration)
+        }
+        _ => false,
     }
 }
 
@@ -789,6 +813,31 @@ mod tests {
             r#"sub f { if ($x) { return 1; } elsif ($y) { die "y"; } else { exit 2; } print "dead"; }"#,
         );
         assert_eq!(count_pl406(&diags), 1, "all complete branches transfer: {diags:?}");
+    }
+
+    #[test]
+    fn code_after_a_skip_or_todo_block_is_reachable() {
+        for source in [
+            r#"SKIP: { skip "why", 2 if $x; die "no"; } ok(1);"#,
+            r#"TODO: { todo_skip "why", 1; die "no"; } ok(1);"#,
+        ] {
+            let diags = unreachable_diags(source);
+            assert!(!has_pl406(&diags), "{source}: {diags:?}");
+        }
+        let diags = unreachable_diags(r#"SKIP: { die "no"; ok(1); } ok(2);"#);
+        assert_eq!(count_pl406(&diags), 1, "only the rest of the block: {diags:?}");
+        let diags = unreachable_diags(r#"OTHER: { die "no"; } ok(1);"#);
+        assert_eq!(count_pl406(&diags), 1, "other labels keep the rule: {diags:?}");
+    }
+
+    #[test]
+    fn compile_time_declarations_after_exit_are_not_unreachable() {
+        let diags = unreachable_diags(
+            "exit main(); use strict; sub main { return 0 } { package P; sub new { 1 } }",
+        );
+        assert!(!has_pl406(&diags), "declarations take effect anyway: {diags:?}");
+        let diags = unreachable_diags("exit 0; sub f { return 1 } print 1; my $f = sub { 1 };");
+        assert_eq!(count_pl406(&diags), 2, "statements stay reported: {diags:?}");
     }
 
     #[test]
