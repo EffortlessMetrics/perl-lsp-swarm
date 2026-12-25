@@ -223,27 +223,34 @@ fn test_block_package_restores_outer_context() -> Result<(), Box<dyn std::error:
 }
 
 /// `local $Other::Pkg::x` inside `package A` names `Other::Pkg`'s global; the
-/// indexed symbol must not carry the qualified spelling under container `A`
-/// (which clients render as `A::$Other::Pkg::x`, #19816).
+/// indexed symbol must not carry container `A` (which clients render as
+/// `A::$Other::Pkg::x`) or the qualified name `A::Other::Pkg::x` (#19816).
 #[test]
-fn test_local_qualified_variable_belongs_to_named_package() -> Result<(), Box<dyn std::error::Error>>
-{
+fn test_local_qualified_variable_is_not_contained_by_enclosing_package()
+-> Result<(), Box<dyn std::error::Error>> {
     let code = "package CPAN::Shell;\nsub go { local $CPAN::Distrostatus::failed_at; 1 }\n1;\n";
     let index = index_with_code("file:///lib/CPAN/Shell.pm", code)?;
 
-    let variables: Vec<_> = index
+    let failed_at: Vec<_> = index
         .file_symbols("file:///lib/CPAN/Shell.pm")
         .into_iter()
         .filter(|symbol| matches!(symbol.kind, SymbolKind::Variable(_)))
+        .filter(|symbol| symbol.name.ends_with("failed_at"))
         .collect();
-    assert!(
-        variables.iter().all(|symbol| !symbol.name.contains("::")),
-        "a variable symbol name must not keep its package qualifier: {variables:?}"
-    );
-    let failed_at: Vec<_> =
-        variables.iter().filter(|symbol| symbol.name.ends_with("failed_at")).collect();
-    assert_eq!(failed_at.len(), 1, "expected one failed_at variable: {variables:?}");
-    assert_eq!(failed_at[0].container_name.as_deref(), Some("CPAN::Distrostatus"));
+    assert_eq!(failed_at.len(), 1, "expected one failed_at variable: {failed_at:?}");
+    assert_eq!(failed_at[0].name, "$CPAN::Distrostatus::failed_at");
+    assert_eq!(failed_at[0].container_name, None);
     assert_eq!(failed_at[0].qualified_name.as_deref(), Some("CPAN::Distrostatus::failed_at"));
+
+    // An unqualified `our` keeps its enclosing package.
+    let index = index_with_code("file:///lib/A.pm", "package A;\nour $count = 0;\n1;\n")?;
+    let count: Vec<_> = index
+        .file_symbols("file:///lib/A.pm")
+        .into_iter()
+        .filter(|symbol| symbol.name == "$count")
+        .collect();
+    assert_eq!(count.len(), 1);
+    assert_eq!(count[0].container_name.as_deref(), Some("A"));
+    assert_eq!(count[0].qualified_name.as_deref(), Some("A::count"));
     Ok(())
 }

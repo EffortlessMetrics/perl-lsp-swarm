@@ -558,19 +558,6 @@ fn variable_decl_from_node(
         NodeKind::Variable { sigil, name } => {
             let kind = sigil_to_symbol_kind(sigil);
             let anchor_span = Some((var_node.location.start, var_node.location.end));
-            // An explicitly package-qualified variable (`local $Other::Pkg::x`)
-            // belongs to the package it names, not the enclosing one (#19816).
-            if let Some((package, bare)) = split_qualified_variable_name(name) {
-                return Some(SymbolDecl {
-                    kind,
-                    name: bare.to_owned(),
-                    qualified_name: format!("{package}::{bare}"),
-                    full_span: (decl_node.location.start, decl_node.location.end),
-                    anchor_span,
-                    container: Some(package.to_owned()),
-                    declarator: Some(declarator.to_owned()),
-                });
-            }
             let container = ctx.current_package.clone();
             Some(SymbolDecl {
                 kind,
@@ -587,18 +574,6 @@ fn variable_decl_from_node(
         }
         _ => None,
     }
-}
-
-/// Split a package-qualified variable name (`Foo::Bar::x`, `::x`) into its
-/// package and bare name. `::x` names `main`. Returns `None` for an
-/// unqualified name or one with an empty bare part.
-fn split_qualified_variable_name(name: &str) -> Option<(&str, &str)> {
-    let (package, bare) = name.rsplit_once("::")?;
-    if bare.is_empty() {
-        return None;
-    }
-    let package = package.strip_prefix("::").unwrap_or(package);
-    Some((if package.is_empty() { "main" } else { package }, bare))
 }
 
 /// Map a Perl sigil string to the appropriate [`SymbolKind`].
