@@ -36,6 +36,8 @@ pub mod import_extractor;
 /// Lightweight workspace symbol index.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod index;
+#[cfg(not(target_arch = "wasm32"))]
+mod lexical_declaration;
 /// Registry-backed Mojo::Base activation-site extraction (#9681).
 pub mod mojo_base_activation;
 /// Mojo::Base `has` attribute-declaration extraction (#9682).

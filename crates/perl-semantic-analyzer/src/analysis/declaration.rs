@@ -3,6 +3,7 @@
 //! Provides go-to-declaration functionality for finding where symbols are declared.
 //! Supports LocationLink for enhanced client experience.
 
+use super::lexical_declaration::find_lexical_declaration;
 use crate::ast::{GotoTargetForm, Node, NodeKind};
 use crate::symbol::is_universal_method;
 use crate::workspace_index::{SymKind, SymbolKey};
@@ -324,12 +325,20 @@ impl<'a> DeclarationProvider<'a> {
             return None;
         }
 
+        if let Some(found) = find_lexical_declaration(&self.ast, &self.content, offset) {
+            return Some(vec![LocationLink {
+                origin_selection_range: found.usage,
+                target_uri: self.document_uri.clone(),
+                target_range: found.declaration,
+                target_selection_range: found.variable,
+            }]);
+        }
+
         // Find the node at the cursor position
         let node = self.find_node_at_offset(&self.ast, offset)?;
 
         // Check what kind of node we're on
         match &node.kind {
-            NodeKind::Variable { name, .. } => self.find_variable_declaration(node, name),
             NodeKind::FunctionCall { name, .. } | NodeKind::AmperCall { name, .. } => {
                 self.find_subroutine_declaration(node, name)
             }
@@ -442,126 +451,6 @@ impl<'a> DeclarationProvider<'a> {
             declaration,
             self.get_subroutine_name_range(declaration),
         )])
-    }
-
-    /// Find variable declaration using scope-aware lookup
-    fn find_variable_declaration(&self, usage: &Node, var_name: &str) -> Option<Vec<LocationLink>> {
-        // Walk upwards through scopes to find the nearest declaration
-        // SAFETY: `usage` is a shared reference into the `Arc<Node>` AST tree held by
-        // `DeclarationProvider<'a>`. The raw pointer is used only as a HashMap key for O(1)
-        // parent lookup and is never dereferenced directly; lookups go through `build_node_lookup_map`
-        // which re-derives safe `&Node` references from the same Arc tree.
-        let mut current_ptr: *const Node = usage as *const _;
-
-        // Build temporary parent map if not provided (for testing)
-        let temp_parent_map;
-        let parent_map = if let Some(pm) = self.parent_map {
-            pm
-        } else {
-            temp_parent_map = {
-                let mut map = FxHashMap::default();
-                Self::build_parent_map(&self.ast, &mut map, None);
-                map
-            };
-            &temp_parent_map
-        };
-        let node_lookup = self.build_node_lookup_map();
-
-        while let Some(&parent_ptr) = parent_map.get(&current_ptr) {
-            let Some(parent) = node_lookup.get(&parent_ptr).copied() else {
-                break;
-            };
-
-            if matches!(parent.kind, NodeKind::Subroutine { .. } | NodeKind::Method { .. })
-                && let Some(links) =
-                    self.find_signature_parameter_declaration(parent, usage, var_name)
-            {
-                return Some(links);
-            }
-
-            // Check siblings before this node in the current scope
-            for child in self.get_children(parent) {
-                // Stop when we reach or pass the usage node
-                if child.location.start >= usage.location.start {
-                    break;
-                }
-
-                // Check if this is a variable declaration matching our name
-                if let NodeKind::VariableDeclaration { variable, .. } = &child.kind
-                    && let NodeKind::Variable { name, .. } = &variable.kind
-                    && name == var_name
-                {
-                    return Some(vec![LocationLink {
-                        origin_selection_range: (usage.location.start, usage.location.end),
-                        target_uri: self.document_uri.clone(),
-                        target_range: (child.location.start, child.location.end),
-                        target_selection_range: (variable.location.start, variable.location.end),
-                    }]);
-                }
-
-                // Also check variable list declarations
-                if let NodeKind::VariableListDeclaration { variables, .. } = &child.kind {
-                    for var in variables {
-                        if let NodeKind::Variable { name, .. } = &var.kind
-                            && name == var_name
-                        {
-                            return Some(vec![LocationLink {
-                                origin_selection_range: (usage.location.start, usage.location.end),
-                                target_uri: self.document_uri.clone(),
-                                target_range: (child.location.start, child.location.end),
-                                target_selection_range: (var.location.start, var.location.end),
-                            }]);
-                        }
-                    }
-                }
-            }
-
-            current_ptr = parent_ptr;
-        }
-
-        None
-    }
-
-    fn find_signature_parameter_declaration(
-        &self,
-        declaration_site: &Node,
-        usage: &Node,
-        var_name: &str,
-    ) -> Option<Vec<LocationLink>> {
-        let signature = match &declaration_site.kind {
-            NodeKind::Subroutine { signature, .. } | NodeKind::Method { signature, .. } => {
-                signature.as_deref()?
-            }
-            _ => return None,
-        };
-
-        let NodeKind::Signature { parameters } = &signature.kind else {
-            return None;
-        };
-
-        for parameter in parameters {
-            let variable = match &parameter.kind {
-                NodeKind::MandatoryParameter { variable }
-                | NodeKind::OptionalParameter { variable, .. }
-                | NodeKind::SlurpyParameter { variable }
-                | NodeKind::NamedParameter { variable, .. } => variable.as_ref(),
-                _ => continue,
-            };
-
-            let NodeKind::Variable { name, .. } = &variable.kind else {
-                continue;
-            };
-
-            if name == var_name {
-                return Some(vec![self.create_location_link(
-                    usage,
-                    parameter,
-                    (variable.location.start, variable.location.end),
-                )]);
-            }
-        }
-
-        None
     }
 
     /// Find subroutine declaration
