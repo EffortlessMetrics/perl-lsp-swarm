@@ -635,6 +635,254 @@ class Attribution(unittest.TestCase):
         self.write(self.docs)
         return self.api.report(evidence=self.root)
 
+    def previous_attempts(self):
+        """Old admitted head, paid failure, cancelled edit and refreshed admission."""
+        prior, rejected = "1" * 40, "2" * 40
+        self.docs["subject"]["members"][0]["head_repository_id"] = 7
+        self.bind(self.docs)
+        # The reviewed head and its queue entry come after these four rows.
+        self.pr.update(created_at=at(20), run_started_at=at(20), head_branch="topic")
+        self.api.add(self.pr)
+        self.group["display_title"] = f"Qualification @ {G}"
+        old = dict(
+            run(3, end=3, head=prior),
+            head_branch="topic", display_title=f"Admission PR 9 @ {prior}",
+        )
+        failed = dict(
+            run(4, start=6, end=12, head=rejected, event="merge_group", outcome="failure"),
+            head_branch=self.group["head_branch"], display_title=f"Qualification @ {rejected}",
+        )
+        edit = dict(old, id=5, created_at=at(14), run_started_at=at(14), updated_at=at(16),
+                    conclusion="cancelled")
+        title = dict(self.pr, id=6, created_at=at(17), run_started_at=at(17), updated_at=at(19),
+                     conclusion="failure")
+        for row in (old, failed, edit, title):
+            self.api.runs.append(row)
+            self.api.add(row)
+        for row in self.api.runs:
+            row.update(workflow_id=77, head_repository={"id": 7})
+        self.api.data["pulls/9"]["head"].update(repo={"id": 7}, ref="topic")
+        self.api.data["pulls/9"]["base"]["sha"] = B
+        self.api.data[f"compare/{prior}...{H}?per_page=1"] = {
+            "base_commit": {"sha": prior}, "ahead_by": 1, "behind_by": 0,
+            "total_commits": 1, "commits": [{"sha": H}],
+            "merge_base_commit": {"sha": prior}, "status": "ahead",
+        }
+        self.api.data[f"git/commits/{rejected}"] = {
+            "sha": rejected, "parents": [{"sha": B}], "tree": {"sha": "3" * 40},
+        }
+        self.api.data[f"contents/{attribution.WORKFLOW}?ref={rejected}"] = {"sha": POLICY}
+        docs = copy.deepcopy(self.docs)
+        docs["subject"].update(head=rejected, tree="3" * 40)
+        docs["subject"]["members"][0].update(
+            head=prior, commit=rejected, queue_entry="refused", enqueued_at=at(4),
+            admission={"run": 3, "attempt": 1, "job": 30001}, head_repository_id=7,
+        )
+        docs["plan"]["run_id"] = "4"
+        self.changed_paths(rejected, docs["plan"]["paths"])
+        docs["qualification"]["results"][-1]["status"] = "failed"
+        self.bind(docs)
+        folder = self.write(docs)
+        (folder / "result.json").unlink()
+        return old, failed, edit, title, folder
+
+    def test_charge_prior_native_work_once_without_qualifying_a_failed_group(self):
+        self.previous_attempts()
+        report = self.measure()
+        self.assertEqual(report["runner_seconds"], 1218)
+        self.assertEqual(report["observed_failed_runner_seconds"], 10)
+        self.assertEqual(report["qualification_attempts_with_receipts"], 1)
+        self.assertEqual(report["verified_change_numbers"], [9])
+        self.assertEqual(len(report["merge_group_costs"]), 2)
+        self.assertEqual(report["qualification_distributions"][0]["count"], 1)
+        self.assertEqual(report["qualification_budget_misses"], [
+            {"attempt": 1, "run_id": 2, "runner_seconds": 1200},
+        ])
+        self.assertIsNone(report["all_in_cost_per_landing"])
+        self.assertEqual(report["decision"], "REPAIR_REQUIRED")
+        self.assertEqual(report["unmatched"], [])
+        self.assertEqual(report["status"], "COMPLETE")
+        self.assertEqual(report["window_runner_seconds_per_verified_change"], 1218)
+        attempts = {r["run_id"]: r for r in report["attempts"]}
+        self.assertEqual(attempts[4]["qualification"], "REJECTED")
+        self.assertNotIn("members", attempts[4])
+        self.assertNotIn("main_commits", attempts[4])
+        for rid in (3, 4, 5, 6):
+            self.assertEqual(attempts[rid]["charged_to_pr"], 9)
+            self.assertEqual(attempts[rid]["attribution"],
+                             "rejected_singleton" if rid == 4 else "superseded_admission")
+
+    def test_no_allocation_with_stale_or_missing_failed_receipts(self):
+        *_, folder = self.previous_attempts()
+        for name in ("current", "subject", "plan", "admission", "qualification"):
+            path = folder / f"{name}.json"
+            data = path.read_bytes()
+            path.unlink()
+            self.unallocated(4)
+            path.write_bytes(data)
+        self.assertEqual(self.measure()["unmatched"], [])
+        (folder / "result.json").write_text("{}")
+        self.unallocated(4)
+        (folder / "result.json").unlink()
+        for stem, field, replacement in (
+            ("subject", "tree", G), ("plan", "run_id", "6"), ("plan", "policy", H),
+            ("qualification", "plan_sha256", "1" * 64), ("admission", "phase", "other"),
+        ):
+            with self.subTest(stem=stem, field=field):
+                path = folder / f"{stem}.json"
+                raw = path.read_bytes()
+                path.write_text(json.dumps(dict(json.loads(raw), **{field: replacement})))
+                self.unallocated(4)
+                path.write_bytes(raw)
+
+    def unallocated(self, number):
+        report = self.measure()
+        self.assertEqual(report["status"], "PARTIAL")
+        self.assertIsNone(report["window_runner_seconds_per_verified_change"])
+        self.assertIn(number, [item["run_id"] for item in report["unmatched"]])
+        self.assertFalse(any(r.get("charged_to_pr") for r in report["attempts"] if r["run_id"] == number))
+
+    def test_cost_needs_unique_registered_jobs_heads_and_chronology(self):
+        old, rejected, edit, title, _ = self.previous_attempts()
+        self.assertEqual(self.measure()["unmatched"], [])
+        for obj, field, value, number in (
+            (title, "workflow_id", 78, 6), (self.group, "workflow_id", 78, 6),
+            (old, "head_repository", {"id": 8}, 3),
+            (old, "display_title", "Admission PR 8 @ " + old["head_sha"], 3),
+            (edit, "head_branch", "other", 5), (title, "created_at", at(20), 6),
+            (rejected, "display_title", "Qualification @ " + G, 4),
+            (rejected, "head_branch", "gh-readonly-queue/main/pr-8-" + B, 4),
+            (self.api.data["actions/runs/4/attempts/1/jobs"][0], "name", "Other", 4),
+            (self.api.data[f"git/commits/{rejected['head_sha']}"], "parents", [{"sha": H}], 4),
+            (self.api.data[f"git/commits/{rejected['head_sha']}"], "tree", {"sha": TREE}, 4),
+            (self.api.data[f"compare/{old['head_sha']}...{H}?per_page=1"], "status", "diverged", 3),
+            (self.api.data["pulls/9"], "merged", False, 3),
+        ):
+            with self.subTest(field=field, value=value), patch.dict(obj, {field: value}):
+                self.unallocated(number)
+        del self.api.data[f"compare/{old['head_sha']}...{H}?per_page=1"]
+        self.unallocated(3)
+        self.unallocated(4)
+
+    def test_registration_only_disagreement_preserves_authoritative_qualification(self):
+        self.previous_attempts()
+        self.write(self.docs)
+        for row in (self.group, self.pr):
+            observed = dict(row)
+            del observed["workflow_id"]
+            collector = actuals.Collection(REPO, at(0), at(100), at(5000), self.api, 250)
+            collector.admit(observed, EPOCH, EPOCH + 100)
+            report = collector.report(self.root)
+            self.assertEqual(report["verified_change_numbers"], [9])
+            self.assertEqual(report["qualification_attempts_with_receipts"], 1)
+            self.assertEqual(report["runner_seconds"], 1218)
+            self.assertEqual(len(report["unmatched"]), 4)
+            self.assertIsNone(report["window_runner_seconds_per_verified_change"])
+
+    def test_contradictory_pr_identity_cannot_charge_a_predecessor(self):
+        old, _, _, _, _ = self.previous_attempts()
+        origin = {"id": 7}
+        pull = dict(number=9, head=dict(repo=origin, sha=old["head_sha"], ref="topic"),
+                    base=dict(repo=origin, ref="main", sha=B))
+        old["pull_requests"] = [pull]
+        self.assertEqual(self.measure()["unmatched"], [])
+        for obj, field, value in (
+            (pull, "number", 8), (pull["head"], "sha", H), (pull["base"], "ref", "release"),
+            (pull["head"], "ref", "foreign"), (pull["head"], "repo", {"id": 8}),
+            (pull["base"], "repo", {"id": 8}), (old, "pull_requests", [pull, pull]),
+            (old, "pull_requests", [None]), (old, "head_repository", {"id": True}),
+        ):
+            with self.subTest(field=field, value=value), patch.dict(obj, {field: value}):
+                self.unallocated(3)
+                self.unallocated(4)
+        self.docs["subject"]["members"][0]["head_repository_id"] = 8
+        self.bind(self.docs)
+        self.unallocated(6)
+
+    def test_self_consistent_rewrites_cannot_invent_a_refusal(self):
+        *_, folder = self.previous_attempts()
+        initial = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
+        self.assertEqual(self.measure()["unmatched"], [])
+        for case in ("fake-phase", "configuration", "invalid-title", "same-entry", "wrong-job",
+                     "same-tip", "earlier-failure", "success", "other-repository"):
+            with self.subTest(case=case):
+                docs = copy.deepcopy(initial)
+                plan, subject = docs["plan"], docs["subject"]
+                member = subject["members"][0]
+                steps = docs["qualification"]["results"]
+                if case == "invalid-title":
+                    member["title_kind"] = "placeholder"
+                elif case == "same-entry":
+                    member["queue_entry"] = "entry"
+                elif case == "wrong-job":
+                    member["admission"]["job"] = 10001
+                elif case == "same-tip":
+                    subject["head"] = G
+                elif case == "earlier-failure":
+                    steps[0]["status"] = "failed"
+                elif case == "success":
+                    steps[-1]["status"] = "passed"
+                elif case == "other-repository":
+                    plan["repo"] = "elsewhere/project"
+                else:
+                    plan["obligations"][-1] = steps[-1]["id"] = case
+                plan["subject"] = docs["current"] = subject
+                digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+                for phase in ("admission", "qualification"):
+                    docs[phase]["plan_sha256"] = digest
+                for name, doc in docs.items():
+                    (folder / (name + ".json")).write_text(json.dumps(doc))
+                self.unallocated(4)
+
+    def test_retried_attempts_cannot_supply_a_cost_link(self):
+        old, _, _, _, _ = self.previous_attempts()
+        retry = dict(old, run_attempt=2, updated_at=at(5), run_started_at=at(4))
+        self.api.runs[self.api.runs.index(old)] = retry
+        self.api.add(retry)
+        report = self.measure()
+        self.assertEqual(report["observed_retry_runner_seconds"], 1)
+        self.assertEqual(report["runner_seconds"], 1219)
+        self.assertEqual([(r["run_id"], r["attempt"]) for r in report["unmatched"]],
+                         [(3, 1), (3, 2), (4, 1)])
+        self.assertIsNone(report["window_runner_seconds_per_verified_change"])
+
+    def test_two_failed_groups_cannot_claim_the_same_earlier_admission(self):
+        _, rejected, _, _, folder = self.previous_attempts()
+        other = dict(rejected, id=7)
+        self.api.runs.append(other)
+        self.api.add(other)
+        docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
+        docs["plan"]["run_id"] = "7"
+        docs["result"] = {}
+        self.bind(docs)
+        (self.write(docs) / "result.json").unlink()
+        self.unallocated(4)
+        self.unallocated(7)
+
+    def test_pull_branch_and_compare_cannot_contradict_the_cost_link(self):
+        old, *_ = self.previous_attempts()
+        api = self.api.data
+        head = api["pulls/9"]["head"]
+        history = api[f"compare/{old['head_sha']}...{H}?per_page=1"]
+        self.assertEqual(self.measure()["unmatched"], [])
+        for obj, key, value in (
+            (head, "repo", {"id": 8}), (head, "ref", "other"),
+            (api["pulls/9"]["base"], "sha", G),
+            (history, "base_commit", {"sha": H}), (history, "ahead_by", 0),
+            (history, "behind_by", 1), (history, "total_commits", 2),
+            (history, "commits", [{"sha": B}]), (history, "commits", []),
+            (history, "ahead_by", True), (history, "behind_by", False),
+        ):
+            with self.subTest(key=key, value=value), patch.dict(obj, {key: value}):
+                self.unallocated(3)
+                self.unallocated(4)
+                report = self.measure()
+                self.assertEqual(report["qualification_attempts_with_receipts"], 1)
+                self.assertEqual(report["verified_change_numbers"], [9])
+        # One item per page. A longer comparison's first entry is not its tip.
+        history.update(ahead_by=2, total_commits=2, commits=[{"sha": "4" * 40}])
+        self.assertEqual(self.measure()["unmatched"], [])
+
     def test_conflicting_run_pages_void_only_the_disputed_member_or_group(self):
         self.write(self.docs)
         for i in range(3, 1002):
