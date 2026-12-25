@@ -246,14 +246,43 @@ DEEP_STACK = {
             "perl-workspace-core",
         )
     ),
-    ("perl-parser", "test", "facade_pattern_edge_cases"),
-    ("perl-parser-core", "test", "fix_when_modifier_in_given_1356"),
-    ("perl-parser-core", "test", "guard_bypass_regression"),
-    ("perl-parser-core", "test", "hash_list_resources"),
-    ("perl-parser-core", "test", "parse_stop_cause_tests"),
-    ("perl-parser-core", "test", "retained_regex_session_tests"),
-    ("tree-sitter-perl-rs", "test", "behavior_spec_tests"),
-    ("tree-sitter-perl-rs", "test", "parse_failure_taxonomy"),
+    *(
+        (package, "test", name)
+        for package, names in {
+            "perl-lsp-perltidy": ("native_formatter_parse_gate_tests",),
+            "perl-parser": (
+                "corpus_gap_tests",
+                "corpus_nodekind_coverage_test",
+                "extreme_input_edge_cases",
+                "facade_pattern_edge_cases",
+                "hang_risk_deep_nesting_tests",
+                "lsp_protocol_robustness_tests",
+                "parser_boundary_validation_tests",
+                "parser_depth_limit_test",
+                "parser_hardening_tests",
+                "parser_memory_pressure_tests",
+                "parser_panic_free_invariant",
+                "parser_performance_boundary_tests",
+                "parser_resource_exhaustion_tests",
+                "performance_stress_edge_cases",
+                "prop_invariants",
+                "red_tdd_panic_on_user_input",
+            ),
+            "perl-parser-comparison": ("corpus_differential",),
+            "perl-parser-core": (
+                "fix_when_modifier_in_given_1356",
+                "guard_bypass_regression",
+                "hash_list_resources",
+                "parse_stop_cause_tests",
+                "retained_regex_session_tests",
+            ),
+            "perl-ripr-facts": ("limitation_honesty",),
+            "perl-semantic-analyzer": ("callable_semantic_summary",),
+            "perl-tree-sitter-compat": ("adapter",),
+            "tree-sitter-perl-rs": ("behavior_spec_tests", "parse_failure_taxonomy"),
+        }.items()
+        for name in names
+    ),
 }
 
 
