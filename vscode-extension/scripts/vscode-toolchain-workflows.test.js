@@ -97,6 +97,7 @@ void test('manual Linux smoke builds and identifies DAP alongside the dispatched
     /cargo build -p perllsp --bin perllsp -p perl-dap --bin perl-dap --release --locked/,
   );
   assert.match(source, /PERL_LSP_DAP_SHA256=\$\(sha256sum .*\/release\/perl-dap/);
+  assert.match(source, /^ {10}PERL_LSP_PACKAGED_DAP_BREAKPOINT: '1'$/m);
 });
 
 void test('Linux first-hour byte leaf uses one standalone stable leg and retains its receipts', () => {

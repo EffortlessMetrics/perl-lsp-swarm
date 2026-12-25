@@ -309,36 +309,82 @@ def _require_run(run_texts: list[str], token: str, message: str) -> None:
     )
 
 
-def _require_candidate_exports_inside_windows_guard(run: Any) -> None:
-    lines = _executable_lines(run)
-    guard = 'if [ "$PLATFORM" = "windows" ]; then'
-    start = [index for index, line in enumerate(lines) if line.strip() == guard]
+CANDIDATE_EXPORTS = {
+    "PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=": (
+        "printf 'PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=1\\n' >> \"$GITHUB_ENV\""
+    ),
+    "PERL_LSP_PACKAGED_DAP_BREAKPOINT=": (
+        "printf 'PERL_LSP_PACKAGED_DAP_BREAKPOINT=1\\n' >> \"$GITHUB_ENV\""
+    ),
+    "PERL_LSP_CANDIDATE_ID=": (
+        "printf 'PERL_LSP_CANDIDATE_ID=rolling-%s-%s-%s\\n' "
+        "\"$SOURCE_SHA\" \"$GITHUB_RUN_ID\" \"$ROW_ID\" >> \"$GITHUB_ENV\""
+    ),
+    "PERL_LSP_ARTIFACT_SET_ID=": (
+        "printf 'PERL_LSP_ARTIFACT_SET_ID=rolling-%s-%s\\n' "
+        "\"$SOURCE_SHA\" \"$ROW_ID\" >> \"$GITHUB_ENV\""
+    ),
+}
+
+
+FIRST_HOUR_CONDITION = (
+    "${{ !cancelled() && runner.os == 'Linux' && steps.linux_smoke.outcome != 'skipped' }}"
+)
+FIRST_HOUR_COMMAND = """
+env
+-u PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST
+-u PERL_LSP_PACKAGED_DAP_BREAKPOINT
+-u PERL_LSP_CANDIDATE_ID
+-u PERL_LSP_ARTIFACT_SET_ID
+-u PERL_LSP_CURRENT_SOURCE_SHA
+PERL_LSP_SMOKE_RECEIPTS_DIR="$GITHUB_WORKSPACE/$ROW_ROOT/first-hour"
+PERL_LSP_SMOKE_SOURCE_LABEL="rolling-installed-first-hour-$ROW_ID"
+xvfb-run -a npm run test:published:local
+"""
+CANDIDATE_EXPORT_MUTATIONS = {
+    "if_guarded_candidate_export": (
+        '          if [ "$RUNNER_OS" = "Windows" ]; then\n'
+        "            EXPORT\n          fi\n"
+    ),
+    "one_line_if_candidate_export": (
+        '          if [ "$RUNNER_OS" = "Windows" ]; then EXPORT; fi\n'
+    ),
+    "and_guarded_candidate_export": '          [ "$RUNNER_OS" = "Windows" ] && EXPORT\n',
+    "case_guarded_candidate_export": (
+        '          case "$RUNNER_OS" in\n            Windows)\n'
+        "              EXPORT\n              ;;\n          esac\n"
+    ),
+    "duplicate_candidate_export": "          EXPORT\n          EXPORT\n",
+    "overridden_candidate_export": (
+        "          EXPORT\n"
+        "          printf 'PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=0\\n' >> \"$GITHUB_ENV\"\n"
+    ),
+}
+
+
+def _require_candidate_exports_on_every_row(step: dict[str, Any]) -> None:
     _require(
-        len(start) == 1,
-        "candidate construction exports must have one exact Windows platform guard",
+        "if" not in step,
+        "the shared smoke configuration step must run on every platform row",
     )
-    guard_start = start[0]
-    guard_end = next(
-        (index for index in range(guard_start + 1, len(lines)) if lines[index].strip() == "fi"),
-        None,
-    )
-    _require(
-        guard_end is not None,
-        "candidate construction Windows platform guard must be closed",
-    )
-    if guard_end is None:
-        return
-    exports = (
-        "PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=1",
-        "PERL_LSP_CANDIDATE_ID=",
-        "PERL_LSP_ARTIFACT_SET_ID=",
-    )
-    for export in exports:
-        occurrences = [index for index, line in enumerate(lines) if export in line]
+    depth = 0
+    # Exact whole lines rule out inline guards such as ``test && printf``.
+    placements: dict[str, list[tuple[int, str]]] = {name: [] for name in CANDIDATE_EXPORTS}
+    for line in _executable_lines(step.get("run")):
+        stripped = line.strip()
+        word = stripped.split(maxsplit=1)[0] if stripped else ""
+        if word.rstrip(";") in {"fi", "esac", "done"}:
+            depth -= 1
+        for name, found in placements.items():
+            if name in line:
+                found.append((depth, stripped))
+        if word in {"if", "case", "for", "while", "until"}:
+            depth += 1
+    for name, found in placements.items():
         _require(
-            occurrences
-            and all(guard_start < index < guard_end for index in occurrences),
-            f"candidate construction export {export} must remain inside the Windows guard",
+            found == [(0, CANDIDATE_EXPORTS[name])],
+            f"candidate construction export {name} must appear once, exactly and "
+            "unconditionally, so every platform row runs the packaged journey",
         )
 
 
@@ -459,10 +505,24 @@ def validate(document: dict[str, Any]) -> None:
         "rolling_installed_observation.py package",
         "workflow must create the release-shaped product-unit artifact",
     )
-    _require_run(
-        row_runs,
-        "npm run test:published:local",
-        "workflow must execute the existing packaged VSIX journey",
+    for name in (
+        "Run exact packaged VSIX journey under Xvfb",
+        "Run exact packaged VSIX journey on Windows",
+    ):
+        _require(
+            "npm run test:published:local"
+            in str(_step_named(row, "installed-row", name).get("run")),
+            f"{name} must execute the existing packaged VSIX journey",
+        )
+    first_hour = _step_named(
+        row, "installed-row", "Run installed first-hour leaf under Xvfb"
+    )
+    _require(
+        first_hour.get("if") == FIRST_HOUR_CONDITION
+        and "continue-on-error" not in first_hour
+        and str(first_hour.get("run")).split() == FIRST_HOUR_COMMAND.split(),
+        "Linux rows must keep the installed first-hour leaf, without candidate "
+        "identity, outside the row receipt root, and failing the job on failure",
     )
     _require_run(
         row_runs,
@@ -484,17 +544,7 @@ def validate(document: dict[str, Any]) -> None:
         "both packaged journeys must receive the exact built debugger path "
         "from the shared configuration step",
     )
-    configure_runs = "\n".join(configure_lines)
-    for export in (
-        "PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=1",
-        "PERL_LSP_CANDIDATE_ID=",
-        "PERL_LSP_ARTIFACT_SET_ID=",
-    ):
-        _require(
-            export in configure_runs,
-            f"packaged journey must export {export} for candidate construction",
-        )
-    _require_candidate_exports_inside_windows_guard(configure.get("run"))
+    _require_candidate_exports_on_every_row(configure)
     assemble = _step_named(
         row, "installed-row", "Assemble exact row without cross-surface inference"
     )
@@ -651,34 +701,35 @@ def expect_failure(text: str, mutation: str) -> None:
             "REMOVED_CANDIDATE_CONSTRUCTION=1",
             mutation,
         )
-    elif mutation == "lift_candidate_exports":
-        guard = '          if [ "$PLATFORM" = "windows" ]; then\n'
-        start = text.find(guard)
-        if start < 0:
-            raise WorkflowError(f"negative-control setup {mutation} found no Windows guard")
-        end = text.find("          fi\n", start)
-        if end < 0:
-            raise WorkflowError(f"negative-control setup {mutation} found no guard terminator")
-        end += len("          fi\n")
-        block = text[start:end]
-        exports = [line for line in block.splitlines() if "printf 'PERL_LSP_" in line]
-        if len(exports) != 4:
-            raise WorkflowError(
-                f"negative-control setup {mutation} expected four candidate exports, found {len(exports)}"
-            )
-        retained = [line for line in block.splitlines() if line not in exports]
-        mutated = text[:start] + "\n".join(exports + retained) + "\n" + text[end:]
-    elif mutation == "duplicate_candidate_exports_outside_guard":
-        guard = '          if [ "$PLATFORM" = "windows" ]; then\n'
-        start = text.find(guard)
-        if start < 0:
-            raise WorkflowError(f"negative-control setup {mutation} found no Windows guard")
-        exports = [
-            "          printf 'PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=1\\n' >> \"$GITHUB_ENV\"",
-            "          printf 'PERL_LSP_CANDIDATE_ID=outside\\n' >> \"$GITHUB_ENV\"",
-            "          printf 'PERL_LSP_ARTIFACT_SET_ID=outside\\n' >> \"$GITHUB_ENV\"",
-        ]
-        mutated = text[:start] + "\n".join(exports) + "\n" + text[start:]
+    elif mutation == "drop_breakpoint_requirement":
+        mutated = replace_once(
+            text,
+            "PERL_LSP_PACKAGED_DAP_BREAKPOINT=1",
+            "REMOVED_DAP_BREAKPOINT=1",
+            mutation,
+        )
+    elif mutation in CANDIDATE_EXPORT_MUTATIONS:
+        export = CANDIDATE_EXPORTS["PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST="]
+        mutated = replace_once(
+            text,
+            f"          {export}\n",
+            CANDIDATE_EXPORT_MUTATIONS[mutation].replace("EXPORT", export),
+            mutation,
+        )
+    elif mutation == "first_hour_reuses_row_receipts":
+        mutated = replace_once(
+            text, '$ROW_ROOT/first-hour"', '$ROW_ROOT/vscode"', mutation
+        )
+    elif mutation == "first_hour_failure_ignored":
+        marker = "        id: linux_first_hour\n"
+        mutated = replace_once(
+            text, marker, marker + "        continue-on-error: true\n", mutation
+        )
+    elif mutation == "windows_only_configuration":
+        header = "      - name: Configure exact smoke subject and host selector\n"
+        mutated = replace_once(
+            text, header, header + "        if: runner.os == 'Windows'\n", mutation
+        )
     elif mutation == "drop_candidate_cli_identity":
         mutated = replace_once(
             text,
@@ -754,8 +805,11 @@ def main() -> int:
             "omit_debugger_export",
             "wrong_debugger_source",
             "drop_candidate_construction",
-            "lift_candidate_exports",
-            "duplicate_candidate_exports_outside_guard",
+            "drop_breakpoint_requirement",
+            *CANDIDATE_EXPORT_MUTATIONS,
+            "windows_only_configuration",
+            "first_hour_reuses_row_receipts",
+            "first_hour_failure_ignored",
             "drop_candidate_cli_identity",
             "drop_artifact_cli_identity",
             "needs_contract_drift",

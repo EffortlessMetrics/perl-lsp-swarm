@@ -9,6 +9,7 @@ import pathlib
 import tempfile
 import unittest
 import zipfile
+from typing import Any, Callable
 
 MODULE_PATH = pathlib.Path(__file__).with_name("rolling_installed_observation.py")
 SPEC = importlib.util.spec_from_file_location("rolling_installed_observation", MODULE_PATH)
@@ -44,7 +45,7 @@ def smoke_receipt(
     default_stages: dict[str, object] = {
         "package_creation": {"status": "pass"},
         "package_inventory": {"status": "pass", "behavior_safe": True},
-        "behavioral_smoke": {"status": "pass"},
+        "behavioral_smoke": {"status": "pass", "candidate_bound": True},
         "activation_failure_journey": {
             "status": "pass",
             "post_host_exit_processes": [],
@@ -168,14 +169,14 @@ class ObservationTest(unittest.TestCase):
         artifact_set_id: str | None = DEFAULT_ARTIFACT_SET_ID,
         verified_candidate_id: str | None = DEFAULT_CANDIDATE_ID,
         verified_artifact_set_id: str | None = DEFAULT_ARTIFACT_SET_ID,
+        edit_journey: Callable[[dict[str, Any]], object] | None = None,
     ) -> dict[str, object]:
         receipts = self.root / f"receipts-{row_id}"
         if receipt is not None:
             write_json(receipts / "current-source-orchestration.json", receipt)
             behavioral = receipt.get("stages", {}).get("behavioral_smoke", {})
             if (
-                platform == "windows"
-                and isinstance(behavioral, dict)
+                isinstance(behavioral, dict)
                 and behavioral.get("candidate_bound") is True
                 and write_verified_child
             ):
@@ -184,7 +185,11 @@ class ObservationTest(unittest.TestCase):
                     "repository_sha": SHA,
                     "vscode_version": "1.125.0",
                     "server_identity": {
-                        "path": "C:/extension/bin/win32-x64/perllsp.exe",
+                        "path": (
+                            "C:/extension/bin/win32-x64/perllsp.exe"
+                            if platform == "windows"
+                            else "/extension/bin/linux-x64/perllsp"
+                        ),
                         "source": "packaged_vsix_bundle",
                         "startup_source": "bundled",
                     },
@@ -210,14 +215,27 @@ class ObservationTest(unittest.TestCase):
                     "artifact_hashes": {
                         "vsix_sha256": VSIX_SHA,
                         "bundled_server_sha256": MODULE.sha256(self.server),
+                        "dap_sha256": MODULE.sha256(self.dap),
+                    },
+                    "dap_startup": {
+                        "candidate_id": verified_candidate_id,
+                        "frozen_product_sha": SHA,
+                        "artifact_set_id": verified_artifact_set_id,
+                        "initialize_then_launch": True,
+                        "correlated_disconnect": True,
+                        "owned_process_cleanup": "pass",
+                        "exit": {"code": 0},
+                        "breakpoint": {"breakpoint_id": 1, "thread_id": 1, "line": 8},
                     },
                 }
+                if edit_journey is not None:
+                    edit_journey(source_receipt)
                 source_receipt_path = (
-                    receipts / "local-current-source" / "windows" / "packaged_bundle_journey_receipt.json"
+                    receipts / "local-current-source" / platform / "packaged_bundle_journey_receipt.json"
                 )
                 write_json(source_receipt_path, source_receipt)
                 write_json(
-                    receipts / "local-current-source" / "windows" / "verified_child_receipt.json",
+                    receipts / "local-current-source" / platform / "verified_child_receipt.json",
                     {
                         "schema_version": "verified_child_receipt.v1",
                         "receipt_schema_version": "installed_acceptance.v1",
@@ -264,7 +282,7 @@ class ObservationTest(unittest.TestCase):
                 str(receipts),
                 *(
                     ["--candidate-id", candidate_id, "--artifact-set-id", artifact_set_id]
-                    if platform == "windows" and candidate_id is not None and artifact_set_id is not None
+                    if candidate_id is not None and artifact_set_id is not None
                     else []
                 ),
                 "--smoke-outcome",
@@ -284,9 +302,58 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(row["cells"]["host_version_exactness"], "pass")
         self.assertEqual(row["cells"]["native_critic_installed"], "not_proven")
         self.assertEqual(row["cells"]["full_document_utf16_installed"], "not_proven")
-        self.assertEqual(row["cells"]["dap_preview_installed"], "not_proven")
+        self.assertEqual(row["cells"]["dap_preview_installed"], "pass")
         self.assertEqual(row["status"], "not_proven")
         self.assertEqual(row["zero_budget_counts"]["wrong_binary_or_artifact"], 0)
+
+    def test_incomplete_debugger_session_is_not_proven(self) -> None:
+        def session(**changes: object) -> Callable[[dict[str, Any]], object]:
+            return lambda journey: journey["dap_startup"].update(changes)
+
+        cases: dict[str, Callable[[dict[str, Any]], object]] = {
+            "no session": lambda journey: journey.pop("dap_startup"),
+            "other debugger bytes": lambda journey: journey["artifact_hashes"].update(
+                dap_sha256="d" * 64
+            ),
+            "no debugger hash": lambda journey: journey["artifact_hashes"].pop("dap_sha256"),
+            "other candidate": session(candidate_id="other"),
+            "other source": session(frozen_product_sha=OTHER_SHA),
+            "other artifact set": session(artifact_set_id="other"),
+            "no breakpoint": lambda journey: journey["dap_startup"].pop("breakpoint"),
+            "boolean ids": session(
+                breakpoint={"breakpoint_id": True, "thread_id": True, "line": True}
+            ),
+            "never launched": session(initialize_then_launch=False),
+            "no disconnect": session(correlated_disconnect=False),
+            "left running": session(owned_process_cleanup="failed"),
+            "bad exit": session(exit={"code": 1}),
+            "killed": session(exit={"code": 0, "signal": "SIGKILL"}),
+        }
+        for label, edit in cases.items():
+            with self.subTest(label):
+                row = self.build_row(
+                    receipt=smoke_receipt(self.server), edit_journey=edit
+                )
+                self.assertEqual(row["cells"]["packaged_provider_edit_journey"], "pass")
+                self.assertEqual(row["cells"]["dap_preview_installed"], "not_proven")
+                self.assertTrue(
+                    any("installed debugger session" in item for item in row["findings"])
+                )
+
+    def test_failed_journey_cannot_reuse_debugger_evidence(self) -> None:
+        receipt = smoke_receipt(
+            self.server,
+            stages={"behavioral_smoke": {"status": "failed", "candidate_bound": True}},
+        )
+        receipt["overall"] = "failed"
+        row = self.build_row(receipt=receipt, smoke_outcome="failure")
+        self.assertEqual(row["cells"]["packaged_provider_edit_journey"], "product_defect")
+        self.assertEqual(row["cells"]["dap_preview_installed"], "not_proven")
+
+    def test_linux_pass_without_verified_child_is_not_proven(self) -> None:
+        row = self.build_row(receipt=smoke_receipt(self.server), write_verified_child=False)
+        self.assertEqual(row["cells"]["packaged_provider_edit_journey"], "not_proven")
+        self.assertEqual(row["cells"]["dap_preview_installed"], "not_proven")
 
     def test_stable_selector_does_not_claim_concrete_host_version(self) -> None:
         row = self.build_row(
