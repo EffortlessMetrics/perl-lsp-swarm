@@ -92,6 +92,7 @@ thread_local! {
     static REBUILD_SEARCH_INDEX_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
+use crate::semantic::bare_imports::{BareCallQuery, BareImportFacts, extract_bare_import_facts};
 use crate::semantic::facts::PRODUCER_SCHEMA_VERSION;
 use crate::semantic::imports::ImportExportIndex;
 pub use crate::semantic::invalidation::ShardReplaceResult;
@@ -1390,6 +1391,7 @@ struct PreparedFile {
     inherited: Option<(u64, ReferenceInputs)>,
     package_edges: Vec<PackageEdge>,
     module_export_sets: Vec<perl_semantic_facts::ExportSet>,
+    bare_import_facts: BareImportFacts,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -2503,6 +2505,7 @@ impl WorkspaceIndex {
             inherited: revision.map(|rev| (rev, inputs)),
             package_edges,
             module_export_sets: hir.stash_graph.export_sets(),
+            bare_import_facts: extract_bare_import_facts(&hir, &ast, text),
         })
     }
 
@@ -2608,7 +2611,13 @@ impl WorkspaceIndex {
         }
 
         let doc_version = (generation as i32).max(1);
-        let PreparedFile { bundle, inherited, package_edges, module_export_sets } = match prepared {
+        let PreparedFile {
+            bundle,
+            inherited,
+            package_edges,
+            module_export_sets,
+            bare_import_facts,
+        } = match prepared {
             Some(candidate) => candidate.file?,
             None => self.prepare_file(&uri_str, &text, generation, content_hash)?,
         };
@@ -2825,6 +2834,7 @@ impl WorkspaceIndex {
                         ie_idx.add_module_exports(&uri_str, &module_name, export_set);
                     }
                 }
+                ie_idx.add_bare_import_facts(&uri_str, file_id, bare_import_facts);
             }
 
             // Refresh the HIR-derived inheritance graph while the winning
@@ -3378,11 +3388,8 @@ impl WorkspaceIndex {
             let package = &symbol_name[..idx];
             let bare_name = &symbol_name[idx + 2..];
             if let Some(refs) = global_refs.get(bare_name) {
-                for sym_ref in refs {
+                for sym_ref in self.bare_references_to(refs, package, bare_name) {
                     if exclude_coderef && sym_ref.kind == ReferenceKind::Coderef {
-                        continue;
-                    }
-                    if !self.bare_reference_matches_package(sym_ref, package) {
                         continue;
                     }
                     let key = (
@@ -3504,10 +3511,10 @@ impl WorkspaceIndex {
             let package = &symbol_name[..idx];
             let bare_name = &symbol_name[idx + 2..];
             if let Some(refs) = global_refs.get(bare_name) {
-                for r in refs
-                    .iter()
+                for r in self
+                    .bare_references_to(refs, package, bare_name)
+                    .into_iter()
                     .filter(|r| r.kind != ReferenceKind::Definition)
-                    .filter(|r| self.bare_reference_matches_package(r, package))
                 {
                     seen.insert((
                         r.uri.as_str(),
@@ -3540,6 +3547,57 @@ impl WorkspaceIndex {
 
     fn is_qualified_variant_of(candidate: &str, bare_symbol: &str) -> bool {
         candidate.rsplit_once("::").is_some_and(|(_, candidate_bare)| candidate_bare == bare_symbol)
+    }
+
+    /// Select the references recorded under `bare_name` that can mean
+    /// `package::bare_name`.
+    ///
+    /// A bare function call belongs to the package it is written in, unless
+    /// that package imports the name from `package` (#19907). Calls from any
+    /// other package stay out, because they name a different function (#6110).
+    fn bare_references_to<'a>(
+        &self,
+        refs: &'a [SymbolReference],
+        package: &str,
+        bare_name: &str,
+    ) -> Vec<&'a SymbolReference> {
+        let is_foreign_function = |reference: &SymbolReference| {
+            matches!(reference.kind, ReferenceKind::Usage | ReferenceKind::Coderef)
+                && reference.package.as_deref() != Some(package)
+        };
+        if !refs.iter().any(is_foreign_function) {
+            return refs
+                .iter()
+                .filter(|reference| self.bare_reference_matches_package(reference, package))
+                .collect();
+        }
+
+        let declaring: HashSet<(&str, &str)> = refs
+            .iter()
+            .filter(|reference| reference.kind == ReferenceKind::Definition)
+            .filter_map(|reference| Some((reference.uri.as_str(), reference.package.as_deref()?)))
+            .collect();
+        let import_index = self.semantic_import_export_index.read();
+        let query = BareCallQuery {
+            index: &import_index,
+            target: package,
+            name: bare_name,
+            declares: &|uri, package| declaring.contains(&(uri, package)),
+        };
+        // Callers repeat, so decide each (file, package) pair once.
+        let mut decided: HashMap<(&str, &str), bool> = HashMap::new();
+
+        refs.iter()
+            .filter(|reference| {
+                self.bare_reference_matches_package(reference, package)
+                    || (is_foreign_function(reference)
+                        && reference.package.as_deref().is_some_and(|caller| {
+                            *decided
+                                .entry((reference.uri.as_str(), caller))
+                                .or_insert_with(|| query.reached_from(&reference.uri, caller))
+                        }))
+            })
+            .collect()
     }
 
     fn bare_reference_matches_package(&self, sym_ref: &SymbolReference, package: &str) -> bool {

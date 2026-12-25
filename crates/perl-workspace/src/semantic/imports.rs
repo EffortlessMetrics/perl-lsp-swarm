@@ -13,6 +13,7 @@
 //! then [`ImportExportIndex::add_file_imports`] /
 //! [`ImportExportIndex::add_module_exports`] to insert fresh ones.
 
+use crate::semantic::bare_imports::{BareImportFacts, ExportGaps, ImportSite};
 use perl_semantic_facts::{ExportSet, FileId, ImportSpec, UseLibFact};
 use std::collections::HashMap;
 
@@ -46,6 +47,12 @@ pub struct ImportExportIndex {
     /// Reverse mapping from file URI to `FileId` for use-lib entries,
     /// enabling [`remove_file_use_lib`](Self::remove_file_use_lib) by URI.
     use_lib_uri_to_id: HashMap<String, FileId>,
+
+    /// File → import statements by start offset, with the importing package.
+    import_sites_by_file: HashMap<FileId, HashMap<u32, ImportSite>>,
+
+    /// Module name → the parts of its export interface that are not known.
+    export_gaps_by_module: HashMap<String, ExportGaps>,
 }
 
 impl ImportExportIndex {
@@ -79,6 +86,7 @@ impl ImportExportIndex {
             None => return,
         };
         self.imports_by_file.remove(&file_id);
+        self.import_sites_by_file.remove(&file_id);
     }
 
     /// Look up all import specs for a given file.
@@ -139,6 +147,7 @@ impl ImportExportIndex {
 
         for module in &modules_to_remove {
             self.exports_by_module.remove(module);
+            self.export_gaps_by_module.remove(module);
             self.module_to_source_uri.remove(module);
         }
     }
@@ -146,6 +155,50 @@ impl ImportExportIndex {
     /// Look up the export set for a given module name.
     pub fn get_exports_for_module(&self, module_name: &str) -> Option<&ExportSet> {
         self.exports_by_module.get(module_name)
+    }
+
+    // ── Bare-call attribution ──
+
+    /// Index the facts that attribute bare calls to imported functions.
+    ///
+    /// They share the lifetime of the file's imports and exports: the two
+    /// `remove_*` methods for those also remove these.
+    pub(crate) fn add_bare_import_facts(
+        &mut self,
+        source_uri: &str,
+        file_id: FileId,
+        facts: BareImportFacts,
+    ) {
+        self.import_sites_by_file.insert(file_id, facts.sites);
+        for (module, gaps) in facts.gaps {
+            self.module_to_source_uri.insert(module.clone(), source_uri.to_string());
+            self.export_gaps_by_module.insert(module, gaps);
+        }
+    }
+
+    /// Import specs of a file, each with its statement's site when known.
+    pub(crate) fn imports_with_sites(
+        &self,
+        source_uri: &str,
+    ) -> impl Iterator<Item = (&ImportSpec, Option<&ImportSite>)> {
+        let file_id = self.file_uri_to_id.get(source_uri);
+        let sites = file_id.and_then(|id| self.import_sites_by_file.get(id));
+        file_id.map(|id| self.get_imports_for_file(*id)).unwrap_or_default().iter().map(
+            move |spec| {
+                let site = spec.span_start_byte.and_then(|start| sites?.get(&start));
+                (spec, site)
+            },
+        )
+    }
+
+    /// The parts of a module's export interface that are not known.
+    pub(crate) fn export_gaps_for_module(&self, module_name: &str) -> ExportGaps {
+        self.export_gaps_by_module.get(module_name).copied().unwrap_or_default()
+    }
+
+    /// The file that declares a module's exports.
+    pub(crate) fn source_uri_for_module(&self, module_name: &str) -> Option<&str> {
+        self.module_to_source_uri.get(module_name).map(String::as_str)
     }
 
     // ── Diagnostic / count methods ──
