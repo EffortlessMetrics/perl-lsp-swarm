@@ -166,6 +166,7 @@
 //! - Diagnostic tags (Deprecated, Unnecessary) for IDE rendering
 
 pub mod common_mistakes;
+mod constructor_shape;
 pub mod deprecated;
 /// Duplicate hash key detection (PL408)
 pub mod duplicate_hash_keys;

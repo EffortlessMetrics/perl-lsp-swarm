@@ -793,14 +793,10 @@ impl DiagnosticsProvider {
             // Undefined method calls (PL306, issue #18771). The class must be
             // fully described by this file; the workspace index can only veto a
             // warning, because it does not know whether its method list for a
-            // class is complete (#19908). Receiver inference shares completion's
-            // exact-fact gate through the deferred type pass, materialized
-            // lazily and only when a receiver-fact fallback is reached (#19051
-            // review).
+            // class is complete (#19908).
             check_undefined_methods(
                 ast,
                 source,
-                &|| Some(analysis.type_environment()),
                 &|class, method| {
                     method_may_exist_elsewhere(semantic_queries, file_id, class, method)
                 },
@@ -878,7 +874,8 @@ pub fn parse_errors_suppress_semantic_analysis(errors: &[ParseError]) -> bool {
 
 /// Whether the workspace gives any reason to believe `method` exists on
 /// `class` although the open file proves otherwise: a callable of that name
-/// anywhere, or another file that declares the same package.
+/// anywhere, an `AUTOLOAD` for the class, or another file that declares the same
+/// package.
 fn method_may_exist_elsewhere<Q: SemanticQueries>(
     semantic_queries: &Q,
     file_id: FileId,
@@ -896,7 +893,14 @@ fn method_may_exist_elsewhere<Q: SemanticQueries>(
                 | EntityKind::Field
         )
     });
-    callable || {
+    let autoload = format!("{class}::AUTOLOAD");
+    let autoloads = ["AUTOLOAD", autoload.as_str()].into_iter().any(|name| {
+        semantic_queries
+            .definitions(name, &context)
+            .iter()
+            .any(|candidate| candidate.canonical_name == autoload)
+    });
+    callable || autoloads || {
         let declaring_sources: std::collections::HashSet<_> = semantic_queries
             .definitions(class, &context)
             .iter()

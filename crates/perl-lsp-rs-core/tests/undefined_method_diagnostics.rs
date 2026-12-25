@@ -48,6 +48,8 @@ fn certain_mistake_on_plain_class_is_reported() {
         "our @ISA = ();",
         "*alias = \\&find_sku;",
         "eval { find_sku() };",
+        "print 'VISA DISABLED';",
+        "use constant { LIMIT => 3, 'NAMES' => [map { $_ } 1, 2], };",
         "package Base; sub base { } package Inventory; our @ISA = ('Base');",
         "package Base; sub base { } package Inventory; use parent -norequire, 'Base';",
     ] {
@@ -91,6 +93,20 @@ fn class_that_could_gain_the_method_is_silent() {
         "sub AUTOLOAD { }",
         "sub Inventory::AUTOLOAD { }",
         "sub UNIVERSAL::find_skku { }",
+        "for ($code) { eval }",
+        "evalbytes $code;",
+        "$text =~ s/x/$code/ee;",
+        "my $stash = \\%{'Inventory::'}; $stash->{$name} = sub { };",
+        "$::{'Inventory::'}{$name} = sub { };",
+        "use constant { map { $_ => 1 } @names };",
+        "use constant { %names };",
+        "use constant \\%names;",
+        "require constant; constant->import($name, 1);",
+        "use UNIVERSAL::moniker;",
+        "push @UNIVERSAL::ISA, 'Helper';",
+        "@UNIVERSAL::ISA = ('Helper');",
+        "*Inventory::ISA = ['Helper'];",
+        "*ISA = \\@Helper::ISA;",
         "require XSLoader; XSLoader::load('Inventory');",
         "bootstrap Inventory;",
         // The class is another file's; this one only reopens it.
@@ -142,10 +158,88 @@ fn receiver_that_may_hold_another_class_is_silent() {
     }
 }
 
-/// Without its constructor here, a class may be one that a loaded module
-/// defines and this file only adds to.
+/// `Shop->new` may return anything unless the constructor visibly blesses into
+/// its own class.
+#[test]
+fn constructor_that_may_return_another_class_is_silent() {
+    let file = |package: &str| {
+        format!("use IO::File;\n{package}\npackage main;\nmy $shop = Shop->new;\n$shop->missing;\n")
+    };
+    for constructor in [
+        "package Shop; sub new { return IO::File->new('x') }",
+        "package Shop; sub new { my ($class) = @_; my $fh = IO::File->new; return $fh }",
+        "package Shop; sub new { my ($class, $type) = @_; bless {}, $type || $class }",
+        "package Shop; sub new { my ($class, $type) = @_; $class = $type if $type; bless {}, $class }",
+        "package Shop; sub new { my $class = shift; $class .= '::Big'; bless {}, $class }",
+        "package Shop; sub new { bless {}, 'Other' }",
+        "package Shop; our $one; sub new { $one }",
+        "package Shop; sub new { my $class = shift; return $_[0] if $_[0]; bless {}, $class }",
+        "package Shop; sub new { my $self = bless {}, shift; $self = $_[0]; $self }",
+        "package Shop; *new = sub { bless {}, shift };",
+        "package Shop; sub new { bless {}, shift } sub grow { my $self = shift; bless $self, 'Big' }",
+        "package Base; sub new { $_[1] } package Shop; our @ISA = ('Base');",
+        "package Base; sub new { $_[1] } package Shop; our @ISA = ('Base'); \
+         sub new { my $class = shift; return $class->SUPER::new(@_) }",
+    ] {
+        assert_silent(&file(constructor));
+    }
+    for constructor in [
+        "package Shop; sub new { bless {}, shift }",
+        "package Shop; sub new { return bless {}, __PACKAGE__ }",
+        "package Shop; sub new { my ($class, %args) = @_; return bless { %args }, $class; }",
+        "package Shop; sub new { my $proto = shift; my $class = ref($proto) || $proto; \
+         my $self = {}; bless($self, $class); $self->init; return $self; } sub init { }",
+        "package Base; sub new { my $class = shift; my $self = {}; bless $self, $class; $self } \
+         package Shop; use parent -norequire, 'Base'; \
+         sub new { my $class = shift; my $self = $class->SUPER::new(@_); return $self }",
+    ] {
+        let source = file(constructor);
+        assert_eq!(pl306(&source).len(), 1, "Shop->new is certain:\n{source}");
+    }
+}
+
+/// Another variable of the same name is a different receiver.
+#[test]
+fn same_name_in_another_binding_is_silent() {
+    for code in [
+        "sub f($o) { $o->missing }",
+        "my $f = sub ($o) { $o->missing };",
+        "try { f() } catch ($o) { $o->missing }",
+        "for my ($k, $o) (%h) { $o->missing }",
+        "sub g { state $o = other(); $o->missing }",
+        "while (my $o = shift @list) { $o->missing }",
+        "if (my $o = shift @list) { $o->missing }",
+        "{ open(my $o, '<', 'x'); $o->missing; }",
+        "{ local $o = other(); $o->missing; }",
+        // The same variable, changed out of sight.
+        "$_ = other() for $o; $o->missing;",
+        "my $r = \\$o; $$r = other(); $o->missing;",
+        "sub set { $main::o = other() } set(); $o->missing;",
+        // The caller handles the failure.
+        "eval { $o->missing; 1 } or warn $@;",
+        "my $name = 'miss' . 'ing'; if ($o->can($name)) { $o->missing }",
+    ] {
+        assert_silent(&format!(
+            "use v5.36;\npackage Shop {{ sub new {{ bless {{}}, shift }} }}\n\
+             my $o = Shop->new;\n{code}\n"
+        ));
+    }
+    let inner = "package Shop { sub new { bless {}, shift } }\n\
+                 if (my $o = Shop->new) { $o->missing }\n$o->missing;\n";
+    assert_eq!(pl306(inner).len(), 1, "only the inner scalar is a Shop:\n{inner}");
+}
+
+#[test]
+fn chained_constructor_call_is_reported() {
+    let source = "package Shop { sub new { bless {}, shift } }\nShop->new->missing;\n";
+    assert_eq!(pl306(source).len(), 1, "Shop->new is a Shop: {:?}", pl306(source));
+}
+
+/// Without its constructor here, a class may be one that another file defines
+/// and this file only adds to.
 #[test]
 fn class_that_may_only_be_reopened_is_silent() {
+    assert_silent("package Shop;\nsub part { Shop->original }\n1;\n");
     assert_silent(
         "use Some::Module;\npackage Some::Class;\nsub extra { }\nSome::Class->original;\n",
     );
@@ -170,6 +264,15 @@ fn class_handed_to_unknown_code_is_silent() {
         "Some::Module->apply_to_package('Mine');",
         "Some::Module->apply_to_object($x);",
         "extend_object($x);",
+        "extend_objects([$x]);",
+        "my %all = (one => $x); extend_objects(\\%all);",
+        "for my $class (qw(Mine)) { monkey_patch $class, $name => sub { }; }",
+        "my $class = 'Mine'; monkey_patch $class, $name => sub { };",
+        "install_sub({ into => 'Mine', as => $name, code => sub { } });",
+        "use Some::Extension 'Mine';",
+        "Some::Module->import('Mine');",
+        "generate missing => 1;",
+        "fun missing($c) { 1 }",
     ] {
         assert_silent(&file(call));
     }
@@ -364,7 +467,7 @@ sub demo {
 #[test]
 fn in_file_parent_unknown_method_emits_pl306() {
     let source = r#"package Parent;
-sub inherited { }
+sub new { bless {}, shift }
 
 package Child;
 use parent -norequire, 'Parent';
@@ -476,7 +579,7 @@ sub demo {
 #[test]
 fn lexical_sub_is_not_a_package_method() {
     let source = r#"package P;
-sub bar { }
+sub new { bless {}, shift }
 my sub foo { }
 P->foo();
 "#;
