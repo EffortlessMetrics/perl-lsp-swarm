@@ -69,12 +69,7 @@ printf $out "%s", $value;
 
     assert_eq!(
         roles,
-        vec![
-            ("filehandle:", 2),
-            ("format:", 3),
-            ("filehandle:", 4),
-            ("format:", 4),
-        ],
+        vec![("filehandle:", 2), ("format:", 3), ("filehandle:", 4), ("format:", 4),],
         "ordinary and flattened print calls must not receive guessed roles"
     );
     Ok(())
