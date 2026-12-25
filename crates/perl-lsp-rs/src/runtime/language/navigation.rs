@@ -270,17 +270,17 @@ use crate::runtime::readiness::IndexReadinessPolicy;
 use crate::runtime::routing::{IndexAccessMode, route_index_access};
 
 mod core_modules;
-// The route recognizer uses only parser facts. Its unit tests do not require
-// the workspace provider. The actual lookup still needs that feature.
 #[cfg(feature = "workspace")]
 mod loaded_module;
+// The route recognizer uses only parser facts. Its unit tests do not require
+// the workspace provider. The actual lookup still needs that feature.
 #[cfg(any(test, feature = "workspace"))]
 mod mojolicious_routes;
-#[cfg(feature = "workspace")]
-use loaded_module::LoadedModuleSelector;
 mod xs_bootstrap;
 
 use self::core_modules::is_core_perl_module;
+#[cfg(feature = "workspace")]
+use self::loaded_module::LoadedModuleSelector;
 use self::xs_bootstrap::{extract_xs_bootstrap_target, xs_bootstrap_location};
 
 // Ungated with `fqn_component_at_cursor`, which is reached from the rename and
