@@ -30,10 +30,25 @@ fn main() -> std::process::ExitCode {
     if std::io::stdout().write_all(result.formatted.as_bytes()).is_err() {
         return std::process::ExitCode::from(1);
     }
-    match typed.outcome.disposition {
-        FormatDisposition::Applied | FormatDisposition::NoChange => std::process::ExitCode::SUCCESS,
-        FormatDisposition::Refused | FormatDisposition::FailedOrNotProven => {
-            std::process::ExitCode::from(2)
-        }
+    std::process::ExitCode::from(exit_status(typed.outcome.disposition))
+}
+
+fn exit_status(disposition: FormatDisposition) -> u8 {
+    match disposition {
+        FormatDisposition::Applied | FormatDisposition::NoChange => 0,
+        FormatDisposition::Refused | FormatDisposition::FailedOrNotProven => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FormatDisposition, exit_status};
+
+    #[test]
+    fn unformatted_source_never_exits_as_success() {
+        assert_eq!(exit_status(FormatDisposition::Applied), 0);
+        assert_eq!(exit_status(FormatDisposition::NoChange), 0);
+        assert_eq!(exit_status(FormatDisposition::Refused), 2);
+        assert_eq!(exit_status(FormatDisposition::FailedOrNotProven), 2);
     }
 }
