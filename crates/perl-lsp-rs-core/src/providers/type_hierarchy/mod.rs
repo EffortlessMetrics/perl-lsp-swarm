@@ -27,9 +27,8 @@
 //! # }
 //! ```
 
-use perl_parser_core::PositionMapper;
 use perl_parser_core::ast::{Node, NodeKind};
-use perl_position_tracking::{WirePosition, WireRange};
+use perl_position_tracking::{LineIndex, WirePosition, WireRange};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -450,7 +449,7 @@ impl TypeHierarchyProvider {
         if is_cancelled() {
             return Err(TypeHierarchyCancelled);
         }
-        let position_mapper = PositionMapper::new(code);
+        let line_index = LineIndex::new(code.to_string());
         // Find the node at the position
         let target_node =
             match self.find_node_at_offset_with_cancellation(ast, offset, is_cancelled)? {
@@ -468,7 +467,7 @@ impl TypeHierarchyProvider {
                 let item = self.create_type_item(
                     name,
                     target_node,
-                    &position_mapper,
+                    &line_index,
                     TypeHierarchySymbolKind::Class,
                 );
                 Ok(Some(vec![item]))
@@ -477,7 +476,7 @@ impl TypeHierarchyProvider {
                 let item = self.create_type_item(
                     name,
                     target_node,
-                    &position_mapper,
+                    &line_index,
                     TypeHierarchySymbolKind::Class,
                 );
                 Ok(Some(vec![item]))
@@ -489,8 +488,8 @@ impl TypeHierarchyProvider {
                         name: name.clone(),
                         kind: TypeHierarchySymbolKind::Class,
                         uri: "file:///current".to_string(),
-                        range: self.node_to_range(target_node, &position_mapper),
-                        selection_range: self.node_to_range(target_node, &position_mapper),
+                        range: self.node_to_range(target_node, &line_index),
+                        selection_range: self.node_to_range(target_node, &line_index),
                         detail: Some("Perl Package".to_string()),
                         data: None,
                     };
@@ -838,15 +837,15 @@ impl TypeHierarchyProvider {
         &self,
         name: &str,
         node: &Node,
-        position_mapper: &PositionMapper,
+        line_index: &LineIndex,
         kind: TypeHierarchySymbolKind,
     ) -> TypeHierarchyItem {
         TypeHierarchyItem {
             name: name.to_string(),
             kind,
             uri: "file:///current".to_string(),
-            range: self.node_to_range(node, position_mapper),
-            selection_range: self.node_to_range(node, position_mapper),
+            range: self.node_to_range(node, line_index),
+            selection_range: self.node_to_range(node, line_index),
             detail: Some(format!(
                 "Perl {}",
                 match kind {
@@ -859,20 +858,19 @@ impl TypeHierarchyProvider {
         }
     }
 
-    /// Convert node to LSP range using PositionMapper for UTF-16 compliance
-    fn node_to_range(&self, node: &Node, position_mapper: &PositionMapper) -> WireRange {
-        let start_pos = self.offset_to_position(node.location.start, position_mapper);
-        let end_pos = self.offset_to_position(node.location.end, position_mapper);
+    /// Convert node to LSP range over LF-delimited rows in UTF-16 units
+    fn node_to_range(&self, node: &Node, line_index: &LineIndex) -> WireRange {
+        let start_pos = self.offset_to_position(node.location.start, line_index);
+        let end_pos = self.offset_to_position(node.location.end, line_index);
         WireRange {
             start: WirePosition { line: start_pos.0, character: start_pos.1 },
             end: WirePosition { line: end_pos.0, character: end_pos.1 },
         }
     }
 
-    /// Convert byte offset to line/character position using PositionMapper for UTF-16 compliance
-    fn offset_to_position(&self, offset: usize, position_mapper: &PositionMapper) -> (u32, u32) {
-        let pos = position_mapper.byte_to_lsp_pos(offset);
-        (pos.line, pos.character)
+    /// Convert byte offset to line/character position over LF-delimited rows in UTF-16 units
+    fn offset_to_position(&self, offset: usize, line_index: &LineIndex) -> (u32, u32) {
+        line_index.offset_to_position(offset)
     }
 }
 
