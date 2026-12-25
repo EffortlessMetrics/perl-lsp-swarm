@@ -1070,6 +1070,9 @@ pub fn build_parse_error_hint(error: &ParseError, base_message: &str) -> Option<
         ParseError::NestingTooDeep { .. } => Some(
             "Reduce nesting depth by extracting inner logic into named subroutines".to_string(),
         ),
+        ParseError::TreeDepthExceeded { .. } => {
+            Some("Split the expression into several statements".to_string())
+        }
         ParseError::Cancelled => None,
         // Recovered errors: the parser inserted a synthetic node and continued.
         // No user-facing suggestion is needed — the partial AST is still usable.

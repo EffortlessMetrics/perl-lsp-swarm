@@ -525,7 +525,7 @@ fn expression_recursion_exhaustion_keeps_recursion_cause() {
 /// so the two guard families remain distinct after the origin is preserved.
 #[test]
 fn structural_block_nesting_keeps_nesting_cause() {
-    let depth = 600; // beyond MAX_BLOCK_NESTING_DEPTH (512)
+    let depth = 600; // beyond MAX_BLOCK_NESTING_DEPTH (192)
     let source = format!("{}{}", "{".repeat(depth), "}".repeat(depth));
     let mut parser = Parser::new(&source);
     let output = parser.parse_with_recovery();

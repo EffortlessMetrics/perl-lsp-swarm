@@ -145,6 +145,13 @@ fn parse_error_base_message(error: &crate::error::ParseError) -> String {
     }
 }
 
+/// LSP severity for a parse error published without a tree. Shares its policy
+/// with the tree-backed and pull routes, so one error has one severity.
+fn parse_error_lsp_severity(error: &crate::error::ParseError) -> u32 {
+    use perl_lsp_rs_core::providers::diagnostics::{DiagnosticSeverity, parse_error_severity};
+    if parse_error_severity(error) == DiagnosticSeverity::Error { 1 } else { 2 }
+}
+
 fn resolved_parse_diagnostic_offset(error: &crate::error::ParseError, text: &str) -> usize {
     match error.resolved_diagnostic_anchor(text) {
         perl_parser::error::ResolvedParseDiagnosticAnchor::Exact(offset) => offset,
@@ -899,7 +906,7 @@ impl LspServer {
                         character,
                         end_line,
                         end_character,
-                        if e.blocks_clean_parse() { 1 } else { 2 },
+                        parse_error_lsp_severity(e),
                         DiagnosticCode::ParseError.as_str(),
                         "perl-lsp",
                         json!(message),
@@ -1088,7 +1095,7 @@ impl LspServer {
                         character,
                         end_line,
                         end_character,
-                        if e.blocks_clean_parse() { 1 } else { 2 },
+                        parse_error_lsp_severity(e),
                         DiagnosticCode::ParseError.as_str(),
                         "perl-lsp",
                         // Preserve the negotiated String | MarkupContent union
@@ -1328,7 +1335,7 @@ impl LspServer {
                         character,
                         end_line,
                         end_character,
-                        if e.blocks_clean_parse() { 1 } else { 2 },
+                        parse_error_lsp_severity(e),
                         DiagnosticCode::ParseError.as_str(),
                         "perl-lsp",
                         json!(message),
@@ -1915,8 +1922,12 @@ impl LspServer {
             // other two transports (#17332). No resultId is minted: an ID
             // computed under the reduced subject must not be reusable as
             // `unchanged` under the full subject.
+            //
+            // A document without a tree has nothing else to report in any mode.
+            // Omitting it would hide why it was not analyzed (#18537).
             if self.runtime_tuning.diagnostic_mode
                 == perl_lsp_rs_core::runtime::tuning::DiagnosticMode::SyntaxOnly
+                || parsed.ast().is_none()
             {
                 if generation.load(std::sync::atomic::Ordering::SeqCst) != *gen_at_snapshot {
                     continue;

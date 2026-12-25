@@ -614,7 +614,7 @@ impl<'a> Parser<'a> {
         } else {
             // Parse the return value at assignment precedence so we do not
             // accidentally consume a surrounding comma list or ternary colon.
-            Some(Box::new(self.parse_assignment()?))
+            Some(Box::new(self.with_recursion_guard(|s| s.parse_assignment())?))
         };
 
         let end = value.as_ref().map(|v| v.location.end).unwrap_or(return_end);

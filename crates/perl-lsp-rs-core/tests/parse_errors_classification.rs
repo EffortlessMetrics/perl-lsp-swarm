@@ -176,6 +176,13 @@ fn severity_nesting_too_deep_is_error() {
     assert_eq!(parse_error_severity(&err), DiagnosticSeverity::Error);
 }
 
+/// The source can be valid Perl, so the editor must not call it an error.
+#[test]
+fn severity_tree_depth_exceeded_is_warning() {
+    let err = ParseError::TreeDepthExceeded { depth: 1100, max_depth: 1024, location: 8 };
+    assert_eq!(parse_error_severity(&err), DiagnosticSeverity::Warning);
+}
+
 #[test]
 fn severity_recovered_is_error() {
     let err = ParseError::Recovered {

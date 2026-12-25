@@ -279,6 +279,31 @@ impl Drop for IndexingGuard {
     }
 }
 
+/// Leave the index degraded, and tell the client, when its thread cannot start.
+///
+/// Dropping the unspawned scan has already released the slot and may have
+/// started a queued rescan. That scan then owns the state, so it is left alone.
+#[cfg(feature = "workspace")]
+fn report_indexing_start_failure(
+    error: &std::io::Error,
+    coordinator: &IndexCoordinator,
+    indexing_in_progress: &AtomicBool,
+    indexing_transition_lock: &Mutex<()>,
+    outbound: &outbound::OutboundSender,
+) {
+    tracing::error!(%error, "Could not start the workspace indexing thread");
+    {
+        let _transition = indexing_transition_lock.lock();
+        if indexing_in_progress.load(Ordering::Acquire) {
+            return;
+        }
+        coordinator.transition_to_degraded(DegradationReason::IoError {
+            message: format!("could not start the workspace indexing thread: {error}"),
+        });
+    }
+    send_index_ready_notification(outbound, &coordinator.state());
+}
+
 /// Sendable projection of the server's open-document map for the indexing
 /// thread (#14186).
 ///
@@ -3089,7 +3114,12 @@ impl LspServer {
         #[cfg(any(test, feature = "expose_lsp_test_api"))]
         let readiness_observer_id = resources.readiness_observer_id;
 
-        std::thread::spawn(move || {
+        let failure_coordinator = Arc::clone(&coordinator);
+        let failure_in_progress = Arc::clone(&resources.indexing_in_progress);
+        let failure_transition_lock = Arc::clone(&indexing_transition_lock);
+        let failure_outbound = outbound.clone();
+
+        let index_workspace = move || {
             // Declare first so exit is observed after the indexing/cancellation
             // guards have completed their cleanup, including early returns.
             #[cfg(test)]
@@ -3639,7 +3669,20 @@ impl LspServer {
                     send_index_ready_notification(&outbound, &coordinator.state());
                 }
             }
-        });
+        };
+        let spawned = std::thread::Builder::new()
+            .name("workspace-indexer".to_string())
+            .stack_size(super::ANALYSIS_STACK_BYTES)
+            .spawn(index_workspace);
+        if let Err(error) = spawned {
+            report_indexing_start_failure(
+                &error,
+                &failure_coordinator,
+                &failure_in_progress,
+                &failure_transition_lock,
+                &failure_outbound,
+            );
+        }
     }
 }
 
@@ -6076,6 +6119,38 @@ mod tests {
         let coordinator = server.coordinator().ok_or("missing workspace coordinator")?;
         assert_eq!(coordinator.index().file_count(), 1);
         Ok(())
+    }
+
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn an_indexing_thread_that_cannot_start_leaves_the_index_degraded() {
+        let (server, output) = server_with_output_capture();
+        let coordinator = IndexCoordinator::new();
+        let transition_lock = Mutex::new(());
+        let error = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        let report = |in_progress: bool| {
+            super::report_indexing_start_failure(
+                &error,
+                &coordinator,
+                &std::sync::atomic::AtomicBool::new(in_progress),
+                &transition_lock,
+                &server.outbound,
+            );
+        };
+
+        // A queued rescan that already runs owns the state.
+        report(true);
+        assert!(matches!(coordinator.state(), IndexState::Building { .. }));
+
+        report(false);
+        assert!(matches!(
+            coordinator.state(),
+            IndexState::Degraded { reason: DegradationReason::IoError { .. }, .. }
+        ));
+        // Dropping the server joins its writer, so the notification is flushed.
+        drop(server);
+        let written = String::from_utf8_lossy(&output.buffer.lock()).into_owned();
+        assert_eq!(written.matches("perl-lsp/index-ready").count(), 1, "{written}");
     }
 
     #[cfg(feature = "workspace")]

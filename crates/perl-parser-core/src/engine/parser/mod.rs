@@ -76,6 +76,8 @@ mod operation;
 use operation::{NestedCoreUsage, ParserOperationContext};
 pub use operation::{ParserConfigIdentity, ParserOperationId};
 
+mod tree_depth;
+
 /// Upper bound on retained test-only decision events, so a large source cannot
 /// grow the trace without bound.
 #[cfg(test)]
@@ -193,7 +195,10 @@ pub struct Parser<'a> {
 // for the precedence parsing chain). 128 * 30 = ~3840 frames which
 // is safe. Real Perl code rarely exceeds 20-30 nesting levels.
 pub(crate) const MAX_RECURSION_DEPTH: usize = 128;
-pub(crate) const MAX_BLOCK_NESTING_DEPTH: usize = 512;
+// Each nested block costs about 3.5 KiB of native stack in a release build, so
+// this many need about 0.7 MiB: inside the 1 MiB main thread Windows gives the
+// command-line tools and the 2 MiB default of a Rust thread (#18537).
+pub(crate) const MAX_BLOCK_NESTING_DEPTH: usize = 192;
 
 impl<'a> Parser<'a> {
     /// Create a new parser for the provided Perl source.
@@ -503,7 +508,9 @@ impl<'a> Parser<'a> {
         if self.operation.is_pre_cancelled() {
             return Err(ParseError::Cancelled);
         }
-        self.parse_program()
+        let ast = self.parse_program()?;
+        tree_depth::check(&ast)?;
+        Ok(ast)
     }
 
     fn begin_operation(&mut self) {

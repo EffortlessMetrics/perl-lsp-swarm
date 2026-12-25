@@ -4,7 +4,7 @@
 //! instead of crashing with a stack overflow. The parser enforces two distinct
 //! guards (perl-parser-core/src/engine/parser/mod.rs:195-196): a recursion
 //! budget of 128 levels (`ParseError::RecursionDepthExhausted`) and a
-//! structural block-nesting limit of 512 levels (`ParseError::NestingTooDeep`).
+//! structural block-nesting limit of 192 levels (`ParseError::NestingTooDeep`).
 //! Depth-limit assertions match through `ParseError::is_recursion_limit()` so
 //! they stay correct whichever guard fires (#15432 P1).
 
@@ -17,9 +17,9 @@ fn parser_depth_limit_nested_blocks() {
     // Create nested blocks beyond the limit.
     //
     // Nested blocks charge only the structural guard
-    // (`MAX_BLOCK_NESTING_DEPTH = 512`, perl-parser-core/src/engine/parser/mod.rs:196);
+    // (`MAX_BLOCK_NESTING_DEPTH = 192`, perl-parser-core/src/engine/parser/mod.rs);
     // a statement that starts with `{` skips the recursion guard entirely, so
-    // 200 levels parse cleanly. The structural guard fires at depth 513.
+    // 150 levels parse cleanly. The structural guard fires at depth 193.
     let depth = 600;
     let mut code = String::new();
 

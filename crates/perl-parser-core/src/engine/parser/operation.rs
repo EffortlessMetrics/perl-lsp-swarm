@@ -43,6 +43,9 @@ pub struct ParserConfigIdentity {
     budget: ParseBudget,
     max_recursion_depth: usize,
     max_block_nesting_depth: usize,
+    /// Recursion depth already spent by the operation that started this one.
+    /// Zero except for a nested parse, which shares its parent's stack.
+    inherited_depth: usize,
 }
 
 impl ParserConfigIdentity {
@@ -57,6 +60,7 @@ impl ParserConfigIdentity {
             budget: ParseBudget::default(),
             max_recursion_depth: super::MAX_RECURSION_DEPTH,
             max_block_nesting_depth: super::MAX_BLOCK_NESTING_DEPTH,
+            inherited_depth: 0,
         }
     }
 
@@ -204,7 +208,11 @@ impl ParserOperationContext {
     /// depth once. Does not increment when the next depth would exceed the
     /// production recursion limit.
     pub(crate) fn enter_recursion(&mut self) -> ParseResult<()> {
-        let next = self.tracker.current_depth.saturating_add(1);
+        let next = self
+            .config
+            .inherited_depth
+            .saturating_add(self.tracker.current_depth)
+            .saturating_add(1);
         if next > self.config.max_recursion_depth {
             return Err(ParseError::RecursionDepthExhausted {
                 depth: next,
@@ -314,6 +322,17 @@ impl ParserOperationContext {
             .max_errors
             .saturating_sub(self.tracker.core_usage(ParseCoreDimension::DiagnosticsEmitted));
         budget
+    }
+
+    /// Configuration for a nested parse whose tree this operation adopts.
+    ///
+    /// The nested parser runs on this one's stack, so it continues from the
+    /// current recursion depth as well as from the remaining core allowance.
+    pub(crate) fn nested_config(&self) -> ParserConfigIdentity {
+        ParserConfigIdentity {
+            inherited_depth: self.config.inherited_depth.saturating_add(self.tracker.current_depth),
+            ..self.config.with_budget(self.remaining_core_budget())
+        }
     }
 
     /// Charge the outer operation for tokens an inner sub-parse consumed and

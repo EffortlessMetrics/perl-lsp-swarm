@@ -580,8 +580,7 @@ impl<'a> Parser<'a> {
             // allowance, so recursive fused dereferences cannot each spend a
             // fresh full budget, and its nodes, tokens and diagnostics are then
             // adopted into this operation's accounting (#8786).
-            let nested_config =
-                self.config_identity().with_budget(self.operation.remaining_core_budget());
+            let nested_config = self.operation.nested_config();
             let (operand, diagnostics, adopted_nodes, adopted_tokens) =
                 match parse_inline_expression(inner_text, token.start() + 2, nested_config) {
                     Ok(parts) => parts,
@@ -784,10 +783,16 @@ impl<'a> Parser<'a> {
             // The nested parse runs under this operation's remaining core
             // allowance and its nodes and tokens are adopted here, so a
             // computed body cannot spend a fresh full budget (#8786).
-            // Diagnostics stay dropped, uncharged, exactly as before #15731.
-            let nested_config =
-                self.config_identity().with_budget(self.operation.remaining_core_budget());
-            let (body, usage) = fused_typeglob_body(&name, token.start(), nested_config);
+            // Diagnostics stay dropped, uncharged, exactly as before #15731,
+            // except a depth refusal: dropping that would accept a file whose
+            // body was never analyzed (#18537).
+            let nested_config = self.operation.nested_config();
+            let (body, usage) = match fused_typeglob_body(&name, token.start(), nested_config) {
+                Ok(parts) => parts,
+                Err((refusal, usage)) => {
+                    return Err(self.operation.adopt_nested_failure(refusal, usage));
+                }
+            };
             self.operation.authorize_adopted_nodes(usage.nodes)?;
             self.operation.authorize_adopted_tokens(usage.tokens)?;
             self.charge_node(
@@ -1992,19 +1997,31 @@ impl NestedParseFailure {
 /// node/token usage is returned for adoption, so the body cannot spend a
 /// fresh full budget (#8786). Advisory diagnostics from the inner parse are
 /// deliberately dropped, uncharged: the assignment path never surfaced them
-/// before #15731.
+/// before #15731. The one exception is a depth refusal, returned as an error.
 fn fused_typeglob_body(
     name: &str,
     token_start: usize,
     nested_config: ParserConfigIdentity,
-) -> (Option<Box<Node>>, NestedCoreUsage) {
+) -> Result<(Option<Box<Node>>, NestedCoreUsage), (ParseError, NestedCoreUsage)> {
     let inner = match name.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
         Some(inner) => inner,
-        None => return (None, NestedCoreUsage::default()),
+        None => return Ok((None, NestedCoreUsage::default())),
     };
     match parse_inline_expression(inner, token_start.saturating_add(2), nested_config) {
-        Ok((body, _, nodes, tokens)) => (Some(Box::new(body)), NestedCoreUsage { tokens, nodes }),
-        Err(failure) => (None, failure.usage),
+        Ok((body, diagnostics, nodes, tokens)) => {
+            let usage = NestedCoreUsage { tokens, nodes };
+            match diagnostics.into_iter().find(ParseError::is_recursion_limit) {
+                Some(refusal) => Err((refusal, usage)),
+                None => Ok((Some(Box::new(body)), usage)),
+            }
+        }
+        Err(failure) => {
+            let NestedParseFailure { error, diagnostics, usage } = failure;
+            match std::iter::once(error).chain(diagnostics).find(ParseError::is_recursion_limit) {
+                Some(refusal) => Err((refusal, usage)),
+                None => Ok((None, usage)),
+            }
+        }
     }
 }
 
@@ -2184,6 +2201,13 @@ fn offset_parse_error(error: ParseError, offset: usize) -> ParseError {
             ParseError::HeredocBudgetExhausted {
                 limit,
                 usage,
+                location: location.saturating_add(offset),
+            }
+        }
+        ParseError::TreeDepthExceeded { depth, max_depth, location } => {
+            ParseError::TreeDepthExceeded {
+                depth,
+                max_depth,
                 location: location.saturating_add(offset),
             }
         }
