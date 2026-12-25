@@ -36,7 +36,11 @@ function harness() {
   });
   return {
     probes,
-    observer: new MultiRootDefinitionObservation(probes, () => generation),
+    observer: new MultiRootDefinitionObservation(
+      probes,
+      () => generation,
+      async () => {},
+    ),
     restart: (count = 1) => {
       generation += count;
     },
@@ -180,6 +184,21 @@ describe('two-root installed definition observation', () => {
     });
   });
 
+  test('a correct later answer is recorded for diagnosis but never becomes the verdict', async () => {
+    const h = harness();
+    h.probes[0]!.request.mockResolvedValueOnce([]);
+    await expect(h.observer.collect('before_restart')).rejects.toThrow(
+      /^workspace-a before_restart: .*observed=\[\]; later=\[\{/,
+    );
+    expect(h.observer.receipt()).toMatchObject({
+      status: 'failed',
+      observations: [
+        { status: 'failed', observed: [], later_observed: [{ uri: h.probes[0]!.expected.uri }] },
+      ],
+    });
+    await expect(h.observer.collect('before_restart')).rejects.toThrow('cannot be reused');
+  });
+
   test('rejects a changed target after restart instead of reusing the first response', async () => {
     const h = harness();
     await h.observer.collect('before_restart');
@@ -188,7 +207,8 @@ describe('two-root installed definition observation', () => {
       { uri: h.probes[0]!.expected.uri, range: h.probes[0]!.expected.declaration_range },
     ]);
     await expect(h.observer.collect('after_restart')).rejects.toThrow('caller root');
-    expect(h.probes[1]!.request).toHaveBeenCalledTimes(2);
+    // One per phase, plus the diagnostic request after the wrong answer.
+    expect(h.probes[1]!.request).toHaveBeenCalledTimes(3);
     expect(h.observer.receipt().status).toBe('failed');
   });
 

@@ -45,6 +45,8 @@ interface DefinitionObservation {
   context?: DefinitionContext;
   observed?: unknown;
   response_generation?: number;
+  /** Diagnosis only: the answer to a second request after a wrong first one. */
+  later_observed?: unknown;
   status: 'not_proven' | 'pass' | 'failed';
   error?: string;
 }
@@ -126,6 +128,8 @@ export class MultiRootDefinitionObservation {
   public constructor(
     private readonly probes: readonly DefinitionProbe[],
     private readonly generation: () => number,
+    private readonly pause: () => PromiseLike<void> = () =>
+      new Promise((resolve) => setTimeout(resolve, 2_000)),
   ) {
     assert.deepEqual(
       probes.map((probe) => probe.owner),
@@ -147,6 +151,15 @@ export class MultiRootDefinitionObservation {
       limitation:
         'Fresh provider commands are bound to readiness generations; readiness can be satisfied by a full index and does not prove per-URI parser replay.',
     };
+  }
+
+  private async laterAnswer(probe: DefinitionProbe): Promise<unknown> {
+    try {
+      await this.pause();
+      return await probe.request();
+    } catch (error: unknown) {
+      return { error: error instanceof Error ? error.message : String(error) };
+    }
   }
 
   public async collect(phase: Phase): Promise<void> {
@@ -209,12 +222,22 @@ export class MultiRootDefinitionObservation {
             { ...probe.context, caller_open: true },
             'caller or configuration changed during the definition request',
           );
-          requireExactDefinition(observation.observed, probe.expected);
+          try {
+            requireExactDefinition(observation.observed, probe.expected);
+          } catch (error: unknown) {
+            // Tells a late answer from a wrong one. The first answer stays the verdict.
+            observation.later_observed = await this.laterAnswer(probe);
+            throw error;
+          }
           observation.status = 'pass';
         } catch (error: unknown) {
           observation.status = 'failed';
-          observation.error = error instanceof Error ? error.message : String(error);
-          throw error;
+          const message = error instanceof Error ? error.message : String(error);
+          observation.error = message;
+          throw new Error(
+            `${probe.owner} ${phase}: ${message}; observed=${JSON.stringify(observation.observed)}; later=${JSON.stringify(observation.later_observed)}`,
+            { cause: error },
+          );
         }
       }
       if (phase === 'after_restart') this.status = 'pass';
