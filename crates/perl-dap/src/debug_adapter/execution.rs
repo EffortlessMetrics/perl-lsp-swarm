@@ -3,7 +3,8 @@
 use super::{
     AstBreakpointValidator, BreakpointValidator, CancelArguments, ContinueResponseBody, DapMessage,
     DebugAdapter, DebugState, GotoArguments, GotoTarget, GotoTargetsArguments,
-    GotoTargetsResponseBody, ResumeMode, Value, Write, catalog_has_feature, json, lock_or_recover,
+    GotoTargetsResponseBody, Instant, ResumeMode, Value, Write, catalog_has_feature, json,
+    lock_or_recover,
 };
 impl DebugAdapter {
     /// Synthetic execution-context id exposed for TCP-attach sessions, which
@@ -160,6 +161,7 @@ impl DebugAdapter {
             let _ = stdin.flush();
             session.state = DebugState::Running;
             session.last_resume_mode = ResumeMode::Continue;
+            *lock_or_recover(&self.resumed_at, "debug_adapter.resumed_at") = Some(Instant::now());
             session.variable_cache.clear();
             session.stack_frames.clear();
             thread_id = session.thread_id;
@@ -228,6 +230,7 @@ impl DebugAdapter {
             let _ = stdin.flush();
             session.state = DebugState::Running;
             session.last_resume_mode = ResumeMode::Next;
+            *lock_or_recover(&self.resumed_at, "debug_adapter.resumed_at") = Some(Instant::now());
             session.variable_cache.clear();
             session.stack_frames.clear();
             let t_id = session.thread_id;
@@ -309,6 +312,7 @@ impl DebugAdapter {
             let _ = stdin.flush();
             session.state = DebugState::Running;
             session.last_resume_mode = ResumeMode::StepIn;
+            *lock_or_recover(&self.resumed_at, "debug_adapter.resumed_at") = Some(Instant::now());
             session.variable_cache.clear();
             session.stack_frames.clear();
             let t_id = session.thread_id;
@@ -368,6 +372,7 @@ impl DebugAdapter {
             let _ = stdin.flush();
             session.state = DebugState::Running;
             session.last_resume_mode = ResumeMode::StepOut;
+            *lock_or_recover(&self.resumed_at, "debug_adapter.resumed_at") = Some(Instant::now());
             session.variable_cache.clear();
             session.stack_frames.clear();
             let t_id = session.thread_id;
@@ -496,7 +501,11 @@ impl DebugAdapter {
                         // this, a stop outside a breakpoint is skipped while
                         // the program runs to its first breakpoint (#19878).
                         if sent && session.state == DebugState::Running {
+                            let repeated = session.last_resume_mode == ResumeMode::Pause;
                             session.last_resume_mode = ResumeMode::Pause;
+                            if !repeated {
+                                self.repeat_interrupt_lost_to_resume(session.process.id());
+                            }
                         }
                         (sent, "Failed to pause debugger")
                     }

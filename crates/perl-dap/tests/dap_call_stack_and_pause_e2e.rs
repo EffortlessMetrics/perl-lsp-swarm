@@ -250,3 +250,32 @@ while (1) {
     }
     session.finish()
 }
+
+/// perl5db drops an interrupt that arrives before it has read the resume
+/// command. A successful Pause must still stop the program, both at startup and
+/// right after Continue.
+#[cfg(unix)]
+#[test]
+fn pause_right_after_a_resume_is_not_lost() -> TestResult {
+    let source = "my $n = 0;\nwhile (1) {\n    $n++;\n    select undef, undef, undef, 0.002;\n}\n";
+    for _ in 0..10 {
+        let Some(mut session) = Session::launch(source, None)? else { return Ok(()) };
+        let deadline = Instant::now() + timeout();
+        while let Err(refused) = session.control("pause") {
+            assert!(refused.to_string().contains("still starting"), "{refused}");
+            assert!(Instant::now() < deadline, "Pause was refused for too long");
+        }
+        assert_eq!(session.stop_reason()?, "pause");
+        for _ in 0..5 {
+            // Editors read the stack at every stop. It also waits for the
+            // prompt of this stop, which could otherwise arrive after Continue
+            // and be reported as a step (a separate defect, #19893).
+            assert!(!session.stack()?.is_empty());
+            session.control("continue")?;
+            session.control("pause")?;
+            assert_eq!(session.stop_reason()?, "pause");
+        }
+        session.finish()?;
+    }
+    Ok(())
+}

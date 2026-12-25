@@ -1707,6 +1707,7 @@ impl DebugAdapter {
         let exception_break_on_die = self.exception_break_on_die.clone();
         let exception_break_on_warn = self.exception_break_on_warn.clone();
         let last_exception_message = self.last_exception_message.clone();
+        let resumed_at = self.resumed_at.clone();
         let tcp_session = self.tcp_session.clone();
         let attached_pid = self.attached_pid.clone();
         let termination_state = self.termination_state.clone();
@@ -2474,7 +2475,12 @@ impl DebugAdapter {
                                             should_auto_continue = true;
                                             if native_context_has_source {
                                                 // The startup stop is behind us, so an
-                                                // interrupt can be honoured from here on.
+                                                // interrupt can be honoured from here on. The
+                                                // queued `c` is only read after this line.
+                                                *lock_or_recover(
+                                                    &resumed_at,
+                                                    "debug_adapter.resumed_at",
+                                                ) = Some(Instant::now());
                                                 s.reader_stop_epoch =
                                                     s.reader_stop_epoch.saturating_add(1);
                                             }
@@ -3744,6 +3750,8 @@ impl DebugAdapter {
                 session.initial_stop_pending = false;
                 session.state = DebugState::Running;
                 session.last_resume_mode = ResumeMode::RunToBreakpoint;
+                *lock_or_recover(&self.resumed_at, "debug_adapter.resumed_at") =
+                    Some(Instant::now());
                 let _ = stdin.write_all(b"c\n");
                 let _ = stdin.flush();
             }
@@ -3917,6 +3925,49 @@ impl DebugAdapter {
             tracing::warn!("send_interrupt_signal is unavailable on this test platform");
             false
         }
+    }
+
+    /// Repeat a Pause interrupt that perl5db may have dropped (#19878).
+    ///
+    /// perl5db clears its interrupt flag when it reads a command, so an
+    /// interrupt that overtakes a resume command still in its input is lost
+    /// although the signal was delivered. Nothing reports that the command was
+    /// read, so shortly after a resume the interrupt is sent again until the
+    /// program stops. At any other time one interrupt is enough, and more could
+    /// disturb a program that handles `INT` itself.
+    ///
+    /// The session lock is held for each check and signal. The adapter sends no
+    /// command until the reader has recorded the stop under the same lock, so
+    /// a repeated interrupt cannot cut one short.
+    #[cfg(unix)]
+    pub(super) fn repeat_interrupt_lost_to_resume(&self, pid: u32) {
+        const RESUME_WINDOW: Duration = Duration::from_secs(1);
+        const REPEAT_AFTER_MS: [u64; 4] = [50, 100, 200, 400];
+
+        let just_resumed = lock_or_recover(&self.resumed_at, "debug_adapter.resumed_at")
+            .is_some_and(|at| at.elapsed() < RESUME_WINDOW);
+        if !just_resumed {
+            return;
+        }
+        let session = self.session.clone();
+        thread::spawn(move || {
+            for delay in REPEAT_AFTER_MS {
+                thread::sleep(Duration::from_millis(delay));
+                let guard = lock_or_recover(&session, "debug_adapter.repeat_interrupt");
+                let still_running = guard.as_ref().is_some_and(|session| {
+                    session.process.id() == pid
+                        && session.state == DebugState::Running
+                        && session.last_resume_mode == ResumeMode::Pause
+                });
+                if !still_running {
+                    return;
+                }
+                let target = Pid::from_raw(Self::u32_to_i32_saturating(pid));
+                if signal::kill(target, Signal::SIGINT).is_err() {
+                    return;
+                }
+            }
+        });
     }
 
     /// Handle restart request

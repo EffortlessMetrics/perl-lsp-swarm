@@ -190,6 +190,10 @@ pub struct DebugAdapter {
     data_breakpoints: Arc<Mutex<Vec<DataBreakpointRecord>>>,
     /// Last exception message captured by the output reader (for exceptionInfo)
     last_exception_message: Arc<Mutex<Option<String>>>,
+    /// When the program was last resumed. perl5db drops an interrupt that
+    /// arrives before it has read the resume command, so a Pause this soon
+    /// after a resume has to be checked and repeated (#19878).
+    resumed_at: Arc<Mutex<Option<Instant>>>,
     /// Stored launch arguments for restart support
     last_launch_args: Arc<Mutex<Option<Value>>>,
     /// Source identity captured at successful launch for breakpoint revision
@@ -337,6 +341,7 @@ impl DebugAdapter {
             debugger_query_count: Arc::new(AtomicU64::new(0)),
             data_breakpoints: Arc::new(Mutex::new(Vec::new())),
             last_exception_message: Arc::new(Mutex::new(None)),
+            resumed_at: Arc::new(Mutex::new(None)),
             last_launch_args: Arc::new(Mutex::new(None)),
             launch_source_identity: Arc::new(Mutex::new(None)),
             goto_targets: Arc::new(Mutex::new(HashMap::new())),
