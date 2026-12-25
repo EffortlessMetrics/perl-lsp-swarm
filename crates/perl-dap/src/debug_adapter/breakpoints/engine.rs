@@ -124,7 +124,7 @@ fn breakpoints_command(source: &str, breakpoints: &BreakpointStore) -> String {
     );
     #[cfg(not(windows))]
     let source_for_perl = source;
-    let path = encode_hex(&source_for_perl);
+    let path = encode_hex(source_for_perl);
     let wanted: String = breakpoints
         .get_breakpoints(source)
         .iter()
