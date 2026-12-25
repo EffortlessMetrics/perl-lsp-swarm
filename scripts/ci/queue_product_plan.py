@@ -692,6 +692,28 @@ def plan(ws, scope, portfolio, covered=frozenset()):
             ],
         )
 
+    if "perl-parser" in owners:
+        # Live-site half of collapsible_if_occupancy (#12732). The suite scans
+        # for allow attributes, so every remaining site reaches this denial.
+        add(
+            "lint:collapsible-if",
+            "lint",
+            [
+                "clippy",
+                "--locked",
+                "--all-targets",
+                "--no-deps",
+                "-p",
+                "perl-parser",
+                "--features",
+                "incremental",
+                "--",
+                *(arg for group in ("warnings", "clippy::all", "clippy::restriction") for arg in ("-A", group)),
+                "-D",
+                "clippy::collapsible_if",
+            ],
+        )
+
     products = sorted(row["package"] for row in rows if row["kind"] == "product")
     for (pkg, features), members in sorted(selected.items()):
         # The same Rust registry source is also an auto-discovered integration

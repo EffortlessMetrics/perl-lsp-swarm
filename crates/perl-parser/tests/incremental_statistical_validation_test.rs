@@ -12,6 +12,14 @@ use perl_parser::incremental_v2::IncrementalParserV2;
 use std::collections::HashMap;
 use std::time::Instant;
 
+/// Scale a wall-clock limit for the build under test. The limits here were set
+/// for the repository's opt-level 1 profile; the merge queue exports opt-level 0,
+/// which runs the parser several times slower.
+fn time_limit(limit: u128) -> u128 {
+    let unoptimized = std::env::var("CARGO_PROFILE_TEST_OPT_LEVEL").is_ok_and(|level| level == "0");
+    if unoptimized { limit * 5 } else { limit }
+}
+
 /// Statistical analysis framework for performance validation
 struct StatisticalAnalyzer {
     samples: Vec<u128>,
@@ -282,7 +290,7 @@ fn test_statistical_validation_simple_edits() -> Result<(), Box<dyn std::error::
     validation.print_report();
 
     // Assert key requirements
-    assert!(stats.mean < 1000.0, "Simple edits should average <1ms");
+    assert!(stats.mean < time_limit(1000) as f64, "Simple edits should average <1ms");
     assert!(stats.coefficient_of_variation < 1.5, "Simple edits should be reasonably consistent");
     assert!(
         validation.passed || validation.violations.len() <= 1,
@@ -358,7 +366,7 @@ fn test_statistical_validation_complex_documents() -> Result<(), Box<dyn std::er
     validation.print_report();
 
     // Complex documents have more relaxed requirements
-    assert!(stats.mean < 5000.0, "Complex edits should average <5ms");
+    assert!(stats.mean < time_limit(5000) as f64, "Complex edits should average <5ms");
     assert!(
         stats.coefficient_of_variation < 2.0,
         "Complex edits should have reasonable consistency"
@@ -581,7 +589,7 @@ fn test_sustained_load_performance() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // Individual sustained load operations should remain fast
-        assert!(parse_time.as_millis() < 20, "Sustained load iteration {} too slow", i);
+        assert!(parse_time.as_millis() < time_limit(20), "Sustained load iteration {} too slow", i);
         assert!(result.success, "Sustained load iteration {} should succeed", i);
     }
 
@@ -603,7 +611,10 @@ fn test_sustained_load_performance() -> Result<(), Box<dyn std::error::Error>> {
     println!("    Efficiency consistency: {:.3}", efficiency_std_dev / avg_efficiency);
 
     // Sustained load should maintain performance characteristics
-    assert!(load_stats.mean < 2000.0, "Sustained load should maintain <2ms average");
+    assert!(
+        load_stats.mean < time_limit(2000) as f64,
+        "Sustained load should maintain <2ms average"
+    );
     assert!(
         load_stats.coefficient_of_variation < 2.0,
         "Sustained load should be reasonably consistent"
