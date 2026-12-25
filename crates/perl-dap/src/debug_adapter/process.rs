@@ -8,7 +8,7 @@ use super::{
     RestartArguments, ResumeMode, Source, StackFrame, Stdio, TcpAttachConfig, TcpAttachSession,
     TerminateArguments, TerminationState, Value, Write, ansi_escape_re, catalog_has_feature,
     context_re, debug_session_terminate_wait_ms, die_suffix_re, error_re, exception_re, json,
-    lock_or_recover, module_path_to_name, security, stack_frame_re, thread, warning_re,
+    lock_or_recover, module_path_to_name, prompt_re, security, stack_frame_re, thread, warning_re,
 };
 #[cfg(unix)]
 use nix::sys::signal::{self, Signal};
@@ -180,19 +180,6 @@ fn perl5db_prompt_len(text: &str) -> Option<usize> {
     Some(index + closes)
 }
 
-/// Strip only complete leading debugger prompts. Stored-breakpoint replay and
-/// silent breakpoint commands can put different numbers of prompts on one
-/// record. Never search past ordinary text for another prompt or marker.
-fn debugger_prompt_suffix(text: &str) -> Option<&str> {
-    let mut rest = text.trim_ascii();
-    let first = perl5db_prompt_len(rest)?;
-    rest = rest[first..].trim_ascii_start();
-    while let Some(len) = perl5db_prompt_len(rest) {
-        rest = rest[len..].trim_ascii_start();
-    }
-    Some(rest)
-}
-
 fn is_strict_prompt_candidate(bytes: &[u8]) -> bool {
     // Prompt records are tiny; bounding this inspection keeps a long source
     // line from repeatedly decoding and scanning its full prefix.
@@ -207,6 +194,10 @@ fn is_strict_prompt_candidate(bytes: &[u8]) -> bool {
         .unwrap_or_else(|| candidate.to_string());
     let prompt = without_ansi.trim();
     perl5db_prompt_len(prompt).is_some_and(|len| len == prompt.len())
+}
+
+fn has_prompt_prefix(text: &str) -> bool {
+    perl5db_prompt_len(text).is_some()
 }
 
 /// Wall-clock budget for one perl5db capability probe. A cold interpreter
@@ -1707,14 +1698,6 @@ impl DebugAdapter {
 
     /// Start thread to read debugger output with enhanced error recovery
     pub(super) fn start_output_reader(&self, debuggee_cwd: PathBuf) {
-        self.start_output_reader_with(debuggee_cwd, std::convert::identity);
-    }
-
-    fn start_output_reader_with(
-        &self,
-        debuggee_cwd: PathBuf,
-        wrap: impl FnOnce(Box<dyn Read + Send>) -> Box<dyn Read + Send> + Send + 'static,
-    ) {
         let session = self.session.clone();
         let seq = self.seq.clone();
         let sender = self.event_sender.clone();
@@ -1790,7 +1773,7 @@ impl DebugAdapter {
                 return;
             };
 
-            let mut reader = BufReader::new(wrap(control_stream));
+            let mut reader = BufReader::new(control_stream);
             let mut line = String::new();
 
             let mut current_file = String::new();
@@ -1878,6 +1861,14 @@ impl DebugAdapter {
                         } else {
                             text.clone()
                         };
+                        let prompt_has_native_context =
+                            native_context_pending_prompt && has_prompt_prefix(&sanitized_text);
+                        if prompt_has_native_context {
+                            // Consume the per-stop authority before logpoint and
+                            // drain early-continue paths. A coalesced prompt plus
+                            // DAPLPV payload is still the prompt for this stop.
+                            native_context_pending_prompt = false;
+                        }
                         // The logpoint protocol carries payload bytes, so it reads the
                         // delimiter-stripped line rather than the whitespace-trimmed
                         // one every other consumer below uses.
@@ -1886,27 +1877,6 @@ impl DebugAdapter {
                         } else {
                             framed_text.to_string()
                         };
-                        let prompt_suffix = debugger_prompt_suffix(&capture_text);
-                        let trimmed = capture_text.trim_ascii();
-                        let single_prompt = prompt_suffix == Some("")
-                            && perl5db_prompt_len(trimmed) == Some(trimmed.len());
-                        let native_prefix = native_context_pending_prompt
-                            && !suppress_prompt_after_frame
-                            && prompt_suffix.is_some()
-                            && framed_reader_marker.is_none()
-                            && logpoint_drain.is_none()
-                            && pending_logpoint.is_none();
-                        let record_body = prompt_suffix.unwrap_or(trimmed);
-                        // perl5db may echo its numbered source listing alongside the
-                        // prompt for this exact native location. Other free text is
-                        // telemetry and must not spend the pending entry prompt.
-                        let native_listing = native_prefix
-                            && record_body.split_once("==>\t").is_some_and(|(number, _)| {
-                                number.starts_with(|c: char| matches!(c, '1'..='9'))
-                                    && number.parse::<i32>() == Ok(native_context_line)
-                            });
-                        let mut prompt_has_native_context =
-                            native_prefix && (record_body.is_empty() || native_listing);
                         let normalized_text = DebugAdapter::normalize_debugger_output_line(&text);
                         let analysis_text = if normalized_text.is_empty() {
                             sanitized_text.trim().to_string()
@@ -2014,27 +1984,18 @@ impl DebugAdapter {
                         // arrive after the waiter has timed out; neither may rewrite the
                         // live stop cache.  The prompt immediately following a completed
                         // frame is part of that control exchange as well.
-                        // Framed captures also support a quoted marker. The joined
-                        // native stop requires the bare marker Perl actually printed.
-                        let marker = record_body
-                            .strip_prefix('"')
-                            .and_then(|tail| tail.strip_suffix('"'))
-                            .unwrap_or(record_body);
-                        let mut joined_entry_prompt = false;
-                        if let Some(end) =
-                            operation_broker.take_reader_frame(marker, broker_session_generation)
+                        if let Some(end) = operation_broker
+                            .take_reader_frame(&analysis_text, broker_session_generation)
                         {
-                            joined_entry_prompt = native_prefix && prompt_suffix == Some(marker);
-                            prompt_has_native_context = joined_entry_prompt;
                             framed_reader_marker = Some((end, super::RECENT_OUTPUT_MAX_LINES));
                             suppress_prompt_after_frame = false;
-                            // The exact begin marker still opens the drain. Only the leading
-                            // native prompt may complete the pending entry suspension below.
-                            if !joined_entry_prompt {
-                                continue;
-                            }
-                        } else if let Some((end, remaining)) = framed_reader_marker.as_mut() {
-                            if marker == end.as_str() {
+                            continue;
+                        }
+                        if let Some((end, remaining)) = framed_reader_marker.as_mut() {
+                            if super::operation_broker::OperationBroker::line_contains_full_marker(
+                                &analysis_text,
+                                end,
+                            ) {
                                 framed_reader_marker = None;
                                 suppress_prompt_after_frame = true;
                             } else if *remaining == 0 {
@@ -2067,17 +2028,13 @@ impl DebugAdapter {
                             }
                             continue;
                         }
-                        // The prompt after END belongs to the query even if Continue
-                        // has already resumed the session. A nonempty record can
-                        // carry the next real stop location after that same prompt.
                         if std::mem::take(&mut suppress_prompt_after_frame)
-                            && prompt_suffix == Some("")
+                            && prompt_re().is_some_and(|re| re.is_match(&analysis_text))
+                            && lock_or_recover(&session, "debug_adapter.frame_prompt")
+                                .as_ref()
+                                .is_some_and(|session| matches!(session.state, DebugState::Stopped))
                         {
                             continue;
-                        }
-
-                        if prompt_has_native_context {
-                            native_context_pending_prompt = false;
                         }
 
                         // perl5db prints this fixed line when the debuggee
@@ -2113,7 +2070,7 @@ impl DebugAdapter {
 
                         // Try main context pattern
                         if let Some(re) = context_re()
-                            && let Some(caps) = re.captures(record_body)
+                            && let Some(caps) = re.captures(&analysis_text)
                         {
                             native_context_updated = true;
                             if let Some(func) = caps.name("func") {
@@ -2554,7 +2511,9 @@ impl DebugAdapter {
                         }
 
                         // Detect debugger prompt (stopped state) with enhanced pattern matching
-                        if single_prompt || prompt_has_native_context {
+                        if prompt_re().is_some_and(|re| re.is_match(&sanitized_text))
+                            || prompt_has_native_context
+                        {
                             _debugger_ready = true;
                             let mut stop_reason = "step".to_string();
                             let mut should_emit_stopped = false;
@@ -2566,9 +2525,6 @@ impl DebugAdapter {
                                     continue;
                                 };
                                 if let Some(ref mut s) = *guard {
-                                    if joined_entry_prompt && !s.entry_stop_pending {
-                                        continue;
-                                    }
                                     let was_running = matches!(s.state, DebugState::Running);
                                     let (prompt_file, prompt_func, prompt_line) = if s
                                         .entry_stop_pending
@@ -4140,18 +4096,15 @@ fn deliver_reserved_terminated_event(
     }
 }
 
-#[cfg(all(test, unix))]
-mod entry_prompt_frame_tests;
-
 #[cfg(test)]
 mod tests {
     use super::super::patterns::DEBUGGER_QUERY_WAIT_MS;
     use super::super::sync_utils::EventDrainLatch;
     use super::super::sync_utils::EventSender;
     use super::{
-        BufReader, DebugAdapter, DebugState, current_stopped_frame_id, debugger_prompt_suffix,
-        detect_perl_info, emit_terminated_event, format_perl_spawn_error, has_probe_success_marker,
-        is_strict_prompt_candidate, is_valid_perl_interpreter, lock_or_recover,
+        BufReader, DebugAdapter, DebugState, current_stopped_frame_id, detect_perl_info,
+        emit_terminated_event, format_perl_spawn_error, has_probe_success_marker,
+        has_prompt_prefix, is_strict_prompt_candidate, is_valid_perl_interpreter, lock_or_recover,
         read_debugger_record, reserve_terminated_event, terminated_delivery_is_current,
     };
     use super::{DapMessage, Duration, Instant, PathBuf, Stdio, Value, json, thread};
@@ -4776,22 +4729,7 @@ mod tests {
             return Err("failed to acknowledge fixture breakpoint installation".into());
         }
 
-        // Keep the child alive until the stopped frame has been inspected.
-        // A timer cannot order the test consumer against terminal cleanup.
-        let script = r#"
-printf 'main::(%s:1):\timplicit\nDB<1>\nIMPLICIT_DONE\n' "$1" >&2
-IFS= read -r release || exit 1
-if [ -n "$release" ]; then
-    printf 'UNEXPECTED_COMMAND:%s\n' "$release" >&2
-    exit 1
-fi
-printf 'main::(%s:5):\tactual\nDB<2>\nACTUAL_DONE\n' "$1" >&2
-IFS= read -r inspected || exit 1
-if [ "$inspected" != 'FRAME_INSPECTED' ]; then
-    printf 'UNEXPECTED_COMMAND:%s\n' "$inspected" >&2
-    exit 1
-fi
-"#;
+        let script = "printf 'main::(%s:1):\\timplicit\\nDB<1>\\nIMPLICIT_DONE\\n' \"$1\" >&2; read -r release; if [ -n \"$release\" ]; then printf 'UNEXPECTED_COMMAND:%s\\n' \"$release\" >&2; exit 1; fi; printf 'main::(%s:5):\\tactual\\nDB<2>\\nACTUAL_DONE\\n' \"$1\" >&2";
         let child = Command::new("sh")
             .args(["-c", script, "dap-run-to-breakpoint-fixture", &source_path])
             .stdin(Stdio::piped())
@@ -4872,32 +4810,38 @@ fi
                     if reason != Some("breakpoint") {
                         return Err(format!("expected breakpoint stop, got {reason:?}"));
                     }
-                    // The reader installs the frame before sending `stopped`.
-                    // The second fixture barrier prevents EOF cleanup from
-                    // removing that session before this assertion and release.
-                    let mut guard = lock_or_recover(&adapter.session, "test.session");
-                    let session = guard
-                        .as_mut()
-                        .ok_or("session was reaped before the breakpoint frame was read")?;
+                    // The fixture exits after ACTUAL_DONE. Under shard load the
+                    // reader may reap it between the stopped event and this read;
+                    // distinguish that from a session whose frames were never
+                    // published instead of collapsing both into one diagnosis.
+                    let deadline = Instant::now() + Duration::from_secs(5);
                     let frame =
-                        session.stack_frames.first().ok_or("breakpoint frame never published")?;
+                        loop {
+                            {
+                                let guard = lock_or_recover(&adapter.session, "test.session");
+                                match guard.as_ref() {
+                                    None => return Err(
+                                        "session was reaped before the breakpoint frame was read"
+                                            .into(),
+                                    ),
+                                    Some(session) => {
+                                        if let Some(frame) = session.stack_frames.first() {
+                                            break frame.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            if Instant::now() >= deadline {
+                                return Err("breakpoint frame never published".into());
+                            }
+                            thread::sleep(Duration::from_millis(2));
+                        };
                     if frame.source.path != source_path || frame.line != 5 {
                         return Err(format!(
                             "breakpoint frame mismatch: path={}, line={}",
                             frame.source.path, frame.line
                         ));
                     }
-                    let stdin = session
-                        .process
-                        .stdin
-                        .as_mut()
-                        .ok_or("RunToBreakpoint fixture stdin missing after inspection")?;
-                    stdin
-                        .write_all(b"FRAME_INSPECTED\n")
-                        .map_err(|error| format!("failed to acknowledge inspection: {error}"))?;
-                    stdin.flush().map_err(|error| {
-                        format!("failed to flush inspection acknowledgement: {error}")
-                    })?;
                 }
                 Ok((DapMessage::Event { event, .. }, _)) if event == "terminated" => {
                     saw_terminated = true;
@@ -5257,32 +5201,6 @@ fi
     }
 
     #[test]
-    fn entry_prompt_requires_adjacent_prompts_and_the_exact_registered_begin() {
-        let begin = "DAP_BEGIN_7";
-        for record in [
-            "DB<1> DAP_BEGIN_7",
-            "  DB<1>   DB<2> DAP_BEGIN_7",
-            "DB<1> DB<2> DB<3> DAP_BEGIN_7",
-            "[4] DB<<1>>   [4] DB<<2>> DAP_BEGIN_7",
-        ] {
-            assert_eq!(debugger_prompt_suffix(record), Some(begin), "{record}");
-        }
-        let many = format!("{} {begin}", " DB<13>".repeat(256));
-        assert_eq!(debugger_prompt_suffix(&many), Some(begin));
-        assert_eq!(DebugAdapter::normalize_debugger_output_line(&many), begin);
-        for other in [
-            "DAP_BEGIN_7",
-            "DB<<1> DAP_BEGIN_7",
-            "DB<1> ordinary DB<2> DAP_BEGIN_7",
-            "DB<1> DB<2> response: DAP_BEGIN_7",
-            "DB<1> DB<2> DAP_BEGIN_7 suffix",
-            "DB<1> DB<2> DAP_BEGIN_8",
-        ] {
-            assert_ne!(debugger_prompt_suffix(other), Some(begin), "{other}");
-        }
-    }
-
-    #[test]
     fn debugger_record_reader_preserves_prompt_shaped_output() -> Result<(), String> {
         use std::io::Cursor;
 
@@ -5305,13 +5223,13 @@ fi
 
     #[test]
     fn prompt_prefix_authority_covers_coalesced_logpoint_payloads() -> Result<(), String> {
-        if debugger_prompt_suffix("  DB<4> DAPLPV:x\t42").is_none() {
+        if !has_prompt_prefix("  DB<4> DAPLPV:x\t42") {
             return Err("coalesced prompt prefix was not recognized".into());
         }
-        if debugger_prompt_suffix("debuggee text DB<4> DAPLPV:x\t42").is_some() {
+        if has_prompt_prefix("debuggee text DB<4> DAPLPV:x\t42") {
             return Err("embedded prompt token was treated as a prefix".into());
         }
-        if debugger_prompt_suffix("DB<incomplete").is_some() {
+        if has_prompt_prefix("DB<incomplete") {
             return Err("incomplete prompt prefix was accepted".into());
         }
         Ok(())
@@ -5323,13 +5241,13 @@ fi
         // can enable it), and nested debugger levels render `DB<<N>>` — the
         // shared grammar must admit both or the reader stalls on the
         // suspension prompt (#15220 review).
-        if debugger_prompt_suffix("[3] DB<4> DAPLPV:x\t42").is_none() {
+        if !has_prompt_prefix("[3] DB<4> DAPLPV:x\t42") {
             return Err("threaded prompt prefix was not recognized".into());
         }
-        if debugger_prompt_suffix("[12]DB<1>").is_none() {
+        if !has_prompt_prefix("[12]DB<1>") {
             return Err("threaded prompt without separator was not recognized".into());
         }
-        if debugger_prompt_suffix("DB<<2>> DAPLPV:x").is_none() {
+        if !has_prompt_prefix("DB<<2>> DAPLPV:x") {
             return Err("nested prompt prefix was not recognized".into());
         }
         if !is_strict_prompt_candidate(b"  [3] DB<4>") {
@@ -5343,13 +5261,13 @@ fi
         if is_strict_prompt_candidate(b"DB<<2>") {
             return Err("unbalanced nested prompt candidate was accepted".into());
         }
-        if debugger_prompt_suffix("[tid] DB<4>").is_some() {
+        if has_prompt_prefix("[tid] DB<4>") {
             return Err("non-numeric thread id was accepted".into());
         }
-        if debugger_prompt_suffix("[3] DB<d>").is_some() {
+        if has_prompt_prefix("[3] DB<d>") {
             return Err("non-numeric command number was accepted".into());
         }
-        if debugger_prompt_suffix("DB<<2> DAPLPV:x").is_some() {
+        if has_prompt_prefix("DB<<2> DAPLPV:x") {
             return Err("unbalanced nested prompt prefix was accepted".into());
         }
         Ok(())
