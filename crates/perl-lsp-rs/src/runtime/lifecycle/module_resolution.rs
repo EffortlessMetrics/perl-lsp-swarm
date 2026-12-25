@@ -121,8 +121,110 @@ fn canonical_module_cache_name(module_name: &str) -> String {
     perl_module::module_path_to_name(&relative_path)
 }
 
+/// Spell a module found outside the caller's folder under whichever other
+/// workspace folder holds it, as the client opened that folder (#19930).
+///
+/// Only an absolute include root leads out of the caller's folder. The first one
+/// that has the module is the same with every folder in view, so asking again
+/// names the same file and changes its spelling only.
+fn spelled_under_any_folder(
+    module_name: &str,
+    uri: String,
+    own_folder_uri: &str,
+    workspace_folder_uris: &[String],
+    effective_roots: &[perl_module::IncRoot],
+    timeout: Duration,
+) -> String {
+    let path = crate::runtime::source_path_from_uri(&uri);
+    let own_folder = crate::runtime::source_path_from_uri(own_folder_uri);
+    let in_own_folder =
+        path.zip(own_folder).is_some_and(|(path, own_folder)| path.starts_with(own_folder));
+    if in_own_folder || workspace_folder_uris.iter().all(|folder| folder == own_folder_uri) {
+        return uri;
+    }
+    let absolute_roots: Vec<_> =
+        effective_roots.iter().filter(|root| root.path.is_absolute()).cloned().collect();
+    match resolve_module_uri_with_effective_inc(
+        module_name,
+        &[],
+        workspace_folder_uris,
+        &absolute_roots,
+        timeout,
+    ) {
+        ModuleUriResolution::Resolved(spelled) => spelled,
+        ModuleUriResolution::NotFound | ModuleUriResolution::TimedOut => uri,
+    }
+}
+
+/// Resolve `module_name` as Perl would for a document in `own_folder_uri`,
+/// then widen to the rest of the editor session (#19838).
+///
+/// Perl walks one `@INC`: relative roots belong to the caller's own folder, and
+/// an open editor tab changes nothing. Only when that finds no file do open
+/// documents (such as an unsaved new module) and the other workspace folders
+/// get a say.
+fn resolve_module_uri_for_folder(
+    module_name: &str,
+    own_folder_uri: &str,
+    open_document_uris: &[String],
+    workspace_folder_uris: &[String],
+    effective_roots: &[perl_module::IncRoot],
+    timeout: Duration,
+) -> ModuleUriResolution {
+    let has_open_match = open_documents_can_satisfy_module(module_name, open_document_uris);
+    let own_folder = [own_folder_uri.to_string()];
+    let own = resolve_module_uri_with_effective_inc(
+        module_name,
+        &[],
+        &own_folder,
+        effective_roots,
+        timeout,
+    );
+    match own {
+        ModuleUriResolution::Resolved(uri) => {
+            let uri = spelled_under_any_folder(
+                module_name,
+                uri,
+                own_folder_uri,
+                workspace_folder_uris,
+                effective_roots,
+                timeout,
+            );
+            // Keep the client's spelling when it already has this file open, also
+            // when the project was opened through a symlink. Only documents named
+            // like the module touch the filesystem.
+            let real_path = |uri: &str| {
+                let path = crate::runtime::source_path_from_uri(uri)?;
+                Some(std::fs::canonicalize(&path).unwrap_or(path))
+            };
+            let relative_path = perl_module::module_name_to_path(module_name);
+            let resolved_path = has_open_match.then(|| real_path(&uri)).flatten();
+            let open = open_document_uris.iter().find(|open| {
+                open_document_uri_matches_module_relative_path(open, &relative_path)
+                    && resolved_path.is_some()
+                    && real_path(open) == resolved_path
+            });
+            return ModuleUriResolution::Resolved(open.cloned().unwrap_or(uri));
+        }
+        // Matching an open document needs no filesystem budget.
+        ModuleUriResolution::TimedOut if !has_open_match => return ModuleUriResolution::TimedOut,
+        ModuleUriResolution::TimedOut | ModuleUriResolution::NotFound => {}
+    }
+    if !has_open_match && workspace_folder_uris.iter().all(|folder| folder == own_folder_uri) {
+        return ModuleUriResolution::NotFound;
+    }
+    resolve_module_uri_with_effective_inc(
+        module_name,
+        open_document_uris,
+        workspace_folder_uris,
+        effective_roots,
+        timeout,
+    )
+}
+
 fn resolve_module_uri_with_negative_cache_proof(
     module_name: &str,
+    own_folder_uri: &str,
     open_document_uris: &[String],
     workspace_folder_uris: &[String],
     effective_roots: &[perl_module::IncRoot],
@@ -137,8 +239,9 @@ fn resolve_module_uri_with_negative_cache_proof(
             return result;
         }
     }
-    resolve_module_uri_with_effective_inc(
+    resolve_module_uri_for_folder(
         module_name,
+        own_folder_uri,
         open_document_uris,
         workspace_folder_uris,
         effective_roots,
@@ -265,18 +368,24 @@ impl ModuleAmbiguityObservation {
             let _ = entered.send(());
             let _ = resume.recv();
         }
-        let report = collect_module_uri_candidates_with_effective_inc(
+        let mut report = collect_module_uri_candidates_with_effective_inc(
             &self.module_name,
             &self.open_document_uris,
             &self.workspace_folder_uris,
             &self.effective_roots,
             self.timeout,
         );
-        if report.timed_out
-            || report.candidates.first().is_none_or(|first| first.uri != self.selected)
-        {
+        // The selection follows the caller's folder first, so it need not lead
+        // this session-wide report. It must still be one of the candidates.
+        if report.timed_out {
             return;
         }
+        let Some(selected) =
+            report.candidates.iter().position(|candidate| candidate.uri == self.selected)
+        else {
+            return;
+        };
+        report.candidates[..=selected].rotate_right(1);
         let distinct = distinct_report_uris(&report);
         if distinct.len() < 2 {
             return;
@@ -960,6 +1069,10 @@ impl LspServer {
         };
         let timeout = Duration::from_millis(context.resolution_timeout_ms);
         let inc_fingerprint = context.negative_cache_fingerprint();
+        let own_folder_uri = context.folder_uri.clone().unwrap_or_else(|| {
+            url::Url::from_directory_path(&context.root)
+                .map_or_else(|()| context.root.to_string_lossy().into_owned(), String::from)
+        });
 
         let open_document_uris: Vec<String> = {
             let documents = self.documents.lock();
@@ -981,6 +1094,7 @@ impl LspServer {
             // block inside filesystem metadata beyond the configured timeout.
             let selected = match resolve_module_uri_with_negative_cache_proof(
                 module_name,
+                &own_folder_uri,
                 &open_document_uris,
                 &workspace_folder_uris,
                 &context.effective_roots,
@@ -1027,6 +1141,7 @@ impl LspServer {
 
         match resolve_module_uri_with_negative_cache_proof(
             module_name,
+            &own_folder_uri,
             &open_document_uris,
             &workspace_folder_uris,
             &context.effective_roots,
@@ -1075,9 +1190,9 @@ mod tests {
         std::fs::write(&module_file, "package Delayed; 1;\n")?;
         let workspace_uri =
             url::Url::from_file_path(&workspace).map_err(|_| "failed to create workspace URI")?;
-        // A Windows temp root may use an 8.3 alias. Disk resolution
-        // returns the canonical path, even when the workspace uses the alias.
-        let expected_uri = perl_uri::fs_path_to_uri(module_file.canonicalize()?)?;
+        // The temp root may be a Windows 8.3 alias or sit behind a symlink.
+        // The answer keeps the workspace's spelling either way (#19930).
+        let expected_uri = perl_uri::fs_path_to_uri(&module_file)?;
         let server = Arc::new(LspServer::new());
         *server.workspace_folders.lock() =
             vec![WorkspaceFolderState::new(workspace_uri.to_string()).with_path(workspace.clone())];
@@ -2878,6 +2993,7 @@ use Overlay::OpenDoc;
         reset_resolve_uri_proof_calls();
         let _ = resolve_module_uri_with_negative_cache_proof(
             "Example::Module",
+            "",
             &[],
             &[],
             &[],
@@ -3116,9 +3232,9 @@ use Overlay::OpenDoc;
             "files": [{ "uri": module_uri }]
         })))?;
 
-        // The notification carries the original client spelling. Only the
-        // expected disk result uses the canonical path of the created file.
-        let expected_uri = perl_uri::fs_path_to_uri(module_path.canonicalize()?)?;
+        // The disk result keeps the workspace's spelling, also when the temp
+        // root is a Windows 8.3 alias or sits behind a symlink (#19930).
+        let expected_uri = perl_uri::fs_path_to_uri(&module_path)?;
         let resolved = server.resolve_module_to_path("Foo::Bar");
         assert_eq!(
             resolved.as_deref(),
@@ -3164,6 +3280,111 @@ use Overlay::OpenDoc;
             assert!(results.borrow().is_empty(), "both injected outcomes must be consumed");
         });
 
+        Ok(())
+    }
+
+    /// A trusted absolute root (`PERL5LIB`) can lead into another workspace
+    /// folder. The answer uses the path that folder was opened with (#19930).
+    #[cfg(unix)]
+    #[test]
+    fn absolute_root_into_another_linked_folder_keeps_the_opened_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        std::fs::create_dir_all(base.join("own"))?;
+        std::fs::create_dir_all(base.join("real/lib/Foo"))?;
+        std::fs::write(base.join("real/lib/Foo/Util.pm"), "package Foo::Util;\n1;\n")?;
+        std::os::unix::fs::symlink(base.join("real"), base.join("linked"))?;
+        let own = perl_uri::fs_path_to_uri(base.join("own"))?;
+        let linked = perl_uri::fs_path_to_uri(base.join("linked"))?;
+        let root = perl_module::IncRoot {
+            kind: perl_module::IncRootKind::Perl5LibEnv,
+            path: base.join("real/lib"),
+            precedence: 0,
+            source: "test".to_string(),
+        };
+        let expected = perl_uri::fs_path_to_uri(base.join("linked/lib/Foo/Util.pm"))?;
+        assert_eq!(
+            resolve_module_uri_for_folder(
+                "Foo::Util",
+                &own,
+                &[],
+                &[own.clone(), linked],
+                &[root],
+                Duration::from_secs(5),
+            ),
+            ModuleUriResolution::Resolved(expected)
+        );
+        Ok(())
+    }
+
+    /// An open document needs no filesystem budget, so it still answers when the
+    /// search of the caller's folder runs out of time (#19838).
+    #[test]
+    fn an_open_module_answers_after_the_folder_search_times_out()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let own = perl_uri::fs_path_to_uri(temp.path())?;
+        let open = perl_uri::fs_path_to_uri(temp.path().join("lib/Fresh.pm"))?;
+        let roots = [perl_module::IncRoot {
+            kind: perl_module::IncRootKind::WorkspaceRelative,
+            path: "lib".into(),
+            precedence: 0,
+            source: "test".to_string(),
+        }];
+        let resolve = |open_documents: &[String]| {
+            resolve_module_uri_for_folder(
+                "Fresh",
+                &own,
+                open_documents,
+                std::slice::from_ref(&own),
+                &roots,
+                Duration::ZERO,
+            )
+        };
+        assert_eq!(resolve(&[]), ModuleUriResolution::TimedOut);
+        assert_eq!(
+            resolve(std::slice::from_ref(&open)),
+            ModuleUriResolution::Resolved(open.clone())
+        );
+        Ok(())
+    }
+
+    /// The caller's own copy wins over the same module on an absolute root, and
+    /// looking up its spelling does not switch to the other file (#19838).
+    #[test]
+    fn own_copy_wins_over_the_same_module_on_an_absolute_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        for copy in ["own/lib", "other/lib"] {
+            std::fs::create_dir_all(base.join(copy))?;
+            std::fs::write(base.join(copy).join("Util.pm"), "package Util;\n1;\n")?;
+        }
+        let own = perl_uri::fs_path_to_uri(base.join("own"))?;
+        let other = perl_uri::fs_path_to_uri(base.join("other"))?;
+        let root = |kind, path, precedence| perl_module::IncRoot {
+            kind,
+            path,
+            precedence,
+            source: "test".to_string(),
+        };
+        let roots = [
+            root(perl_module::IncRootKind::WorkspaceRelative, "lib".into(), 0),
+            root(perl_module::IncRootKind::Perl5LibEnv, base.join("other/lib"), 1),
+        ];
+        let expected = perl_uri::fs_path_to_uri(base.join("own/lib/Util.pm"))?;
+        assert_eq!(
+            resolve_module_uri_for_folder(
+                "Util",
+                &own,
+                &[],
+                &[other, own.clone()],
+                &roots,
+                Duration::from_secs(5),
+            ),
+            ModuleUriResolution::Resolved(expected)
+        );
         Ok(())
     }
 }

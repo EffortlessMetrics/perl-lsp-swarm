@@ -2161,11 +2161,29 @@ impl LspServer {
             };
             let mut uris = Vec::new();
             for base in bases {
-                let resolved = base.canonicalize().unwrap_or(base);
-                if let Ok(url) = url::Url::from_file_path(&resolved)
-                    && !uris.contains(&url.to_string())
-                {
-                    uris.push(url.to_string());
+                // A client that opened its folder through a symlink keys its
+                // documents by that spelling (#19930), so try the path as
+                // given, then as spelled under each root, then resolved. A
+                // `..` can only be followed on disk, never in the spelling.
+                let climbs = base.components().any(|part| part == std::path::Component::ParentDir);
+                let resolved = base.canonicalize().ok();
+                let mut paths = Vec::new();
+                if !climbs || resolved.is_none() {
+                    paths.push(base);
+                }
+                if let Some(resolved) = resolved {
+                    paths.extend(workspace_roots.iter().filter_map(|root| {
+                        let inside = resolved.strip_prefix(root.canonicalize().ok()?).ok()?;
+                        Some(root.join(inside))
+                    }));
+                    paths.push(resolved);
+                }
+                for path in paths {
+                    if let Ok(url) = url::Url::from_file_path(&path)
+                        && !uris.contains(&url.to_string())
+                    {
+                        uris.push(url.to_string());
+                    }
                 }
             }
             uris
