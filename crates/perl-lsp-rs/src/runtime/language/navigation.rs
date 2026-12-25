@@ -1143,6 +1143,32 @@ pub(super) fn workspace_document_text(
     })
 }
 
+/// Parent classes and composed roles that the file at `uri` declares for
+/// `package_name`.
+///
+/// Roles are included so that `with 'Role'` methods resolve alongside
+/// `extends`/`use parent` methods. The caller's breadth-first search handles
+/// diamond and circular inheritance, and only approximates C3 order (#3482).
+#[cfg(feature = "workspace")]
+fn declared_parents_and_roles(
+    workspace_index: &crate::workspace_index::WorkspaceIndex,
+    uri: &str,
+    package_name: &str,
+) -> Vec<String> {
+    let Some(text) = workspace_document_text(workspace_index, uri) else {
+        return Vec::new();
+    };
+    let Ok(ast) = Parser::new(&text).parse() else {
+        return Vec::new();
+    };
+    crate::semantic::SemanticAnalyzer::analyze_with_source(&ast, &text)
+        .class_models
+        .into_iter()
+        .find(|model| model.name == package_name)
+        .map(|model| model.parents.iter().chain(model.roles.iter()).cloned().collect())
+        .unwrap_or_default()
+}
+
 #[cfg(feature = "workspace")]
 fn inherited_method_definition_location(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
@@ -1159,42 +1185,24 @@ fn inherited_method_definition_location(
             let related_packages = related_package_cache
                 .entry(package_name.to_string())
                 .or_insert_with(|| {
-                    let mut package_locations = workspace_index.find_definitions(package_name);
-                    if let Some(loaded) = loaded {
-                        package_locations = loaded.promote(package_name, package_locations);
-                    }
-                    let Some(package_location) = package_locations.into_iter().next() else {
-                        return Vec::new();
-                    };
-                    let Some(text) =
-                        workspace_document_text(workspace_index, &package_location.uri)
-                    else {
-                        return Vec::new();
-                    };
-
-                    let mut parser = Parser::new(&text);
-                    let Ok(ast) = parser.parse() else {
-                        return Vec::new();
-                    };
-
-                    crate::semantic::SemanticAnalyzer::analyze_with_source(&ast, &text)
-                        .class_models
-                        .into_iter()
-                        .find(|model| model.name == package_name)
-                        .map(|model| {
-                            // Include both parent classes and composed roles in the BFS
-                            // so that `with 'Role'` methods are resolved alongside
-                            // `extends`/`use parent` methods.
-                            // NOTE: BFS visited-set (above) handles diamond and circular inheritance.
-                            // NOTE: C3 MRO ordering is a pre-existing approximation; BFS does not
-                            // honour strict C3 order. Filed as follow-up (see issue #3482).
-                            model
-                                .parents
+                    let package_locations = workspace_index.find_definitions(package_name);
+                    let sources = match loaded {
+                        Some(loaded) => {
+                            let uris: Vec<&str> = package_locations
                                 .iter()
-                                .chain(model.roles.iter())
-                                .cloned()
-                                .collect::<Vec<_>>()
+                                .map(|location| location.uri.as_str())
+                                .collect();
+                            loaded.parent_sources(package_name, &uris)
+                        }
+                        None => vec![0],
+                    };
+                    sources
+                        .into_iter()
+                        .filter_map(|index| package_locations.get(index))
+                        .map(|location| {
+                            declared_parents_and_roles(workspace_index, &location.uri, package_name)
                         })
+                        .find(|related| !related.is_empty())
                         .unwrap_or_default()
                 })
                 .clone();
@@ -1252,7 +1260,8 @@ fn find_symbol_key_definition_locations(
         if let Some(loaded) = loaded {
             let uris: Vec<&str> = direct.iter().map(|location| location.uri.as_str()).collect();
             if let Some(index) = loaded.select(&symbol_key.pkg, &uris) {
-                direct = vec![direct.swap_remove(index)];
+                let loaded_uri = direct[index].uri.clone();
+                direct.retain(|location| location.uri == loaded_uri);
             }
         }
         if !direct.is_empty() {

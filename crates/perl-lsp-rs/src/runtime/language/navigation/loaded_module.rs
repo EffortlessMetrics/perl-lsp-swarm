@@ -46,18 +46,49 @@ impl<'a> LoadedModuleSelector<'a> {
         if candidate_uris.iter().all(|uri| uri == first) {
             return None;
         }
+        self.in_calling_file(candidate_uris)
+            .or_else(|| self.in_module_file(package, candidate_uris))
+    }
+
+    /// Indexes of the declarations of `package` that can contribute its parent
+    /// classes, most specific first.
+    ///
+    /// Unlike a sub, `@ISA` does not belong to one file: a script that reopens
+    /// a package it loaded keeps the parents set by the module. The calling
+    /// file is therefore followed by the module file, or by index order when
+    /// the include roots do not decide.
+    pub(super) fn parent_sources(&self, package: &str, candidate_uris: &[&str]) -> Vec<usize> {
+        let calling_file = self.in_calling_file(candidate_uris);
+        let single_file = candidate_uris.iter().all(|uri| Some(uri) == candidate_uris.first());
+        let module_file =
+            if single_file { None } else { self.in_module_file(package, candidate_uris) }.or_else(
+                || {
+                    let calling_uri = calling_file.and_then(|index| candidate_uris.get(index));
+                    candidate_uris.iter().position(|uri| Some(uri) != calling_uri)
+                },
+            );
+        calling_file
+            .into_iter()
+            .chain(module_file.filter(|index| Some(*index) != calling_file))
+            .collect()
+    }
+
+    fn in_calling_file(&self, candidate_uris: &[&str]) -> Option<usize> {
         let caller = source_path_from_uri(self.inc_context.doc_uri());
-        let candidates: Vec<Option<PathBuf>> =
-            candidate_uris.iter().map(|uri| source_path_from_uri(uri)).collect();
-        if let Some(own) = candidate_uris.iter().zip(&candidates).position(|(uri, path)| {
-            *uri == self.inc_context.doc_uri() || (path.is_some() && *path == caller)
-        }) {
-            return Some(own);
-        }
+        candidate_uris.iter().position(|uri| {
+            *uri == self.inc_context.doc_uri()
+                || (caller.is_some() && source_path_from_uri(uri) == caller)
+        })
+    }
+
+    /// The candidate in the first existing module file along the include roots.
+    fn in_module_file(&self, package: &str, candidate_uris: &[&str]) -> Option<usize> {
         if !perl_module::is_lookup_safe_module_name(package) {
             return None;
         }
 
+        let candidates: Vec<Option<PathBuf>> =
+            candidate_uris.iter().map(|uri| source_path_from_uri(uri)).collect();
         let context = self.inc_context.get()?;
         let relative_path = perl_module::module_name_to_path(package);
         let budget = Duration::from_millis(context.resolution_timeout_ms);

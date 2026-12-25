@@ -5,7 +5,7 @@ body: >-
   When two files in a workspace define the same package, go-to-definition on a
   call now opens the copy Perl would load through the calling file's include
   paths (`use lib`, configured include paths, `PERL5LIB`) instead of whichever
-  copy was indexed first. This covers `Foo::Util::marker()`,
+  copy the index listed first. This covers `Foo::Util::marker()`,
   `Foo::Util->marker`, imported functions and inherited methods. When the loaded
   copy does not define the sub, or no include path reaches the package, the
   previous answer is kept.

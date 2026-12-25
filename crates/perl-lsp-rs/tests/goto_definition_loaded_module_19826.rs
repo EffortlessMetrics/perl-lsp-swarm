@@ -1,6 +1,6 @@
 //! Regression tests for #19826: when several indexed files define the same
 //! package, go-to-definition on a call opens the copy Perl would load through
-//! the caller's effective include roots, not whichever copy was indexed first.
+//! the caller's effective include roots, not whichever copy the index lists first.
 //!
 //! Every fixture puts `sub marker` on a different line in each copy, and every
 //! ordering case runs in both directions, so an implementation that ignores the
@@ -258,6 +258,31 @@ fn an_open_shadowed_copy_does_not_win() -> TestResult {
 fn a_definition_in_the_calling_file_wins() -> TestResult {
     let caller = "package Foo::Util;\nsub marker { 1 }\npackage main;\nFoo::Util::marker();\n";
     assert_eq!(two_copies(&["lib"], caller, "marker")?, target("ws/smoke.pl", 1));
+    Ok(())
+}
+
+/// Reopening a loaded package in the script adds to it. The parents its module
+/// file declared still apply, on the include path or off it.
+#[test]
+fn reopening_a_parent_package_keeps_its_inherited_methods() -> TestResult {
+    let caller = "use Kid;\n{ package Mid; sub extra { 1 } }\nKid->marker();\n";
+    for include_path in ["lib", "elsewhere"] {
+        let mut session = Session::start(
+            &["ws"],
+            &[
+                ("ws/.perl-lsp.toml", &config(&[include_path])),
+                ("ws/lib/Base.pm", &module("Base", 2)),
+                ("ws/lib/Mid.pm", "package Mid;\nuse parent 'Base';\n1;\n"),
+                ("ws/lib/Kid.pm", "package Kid;\nuse parent 'Mid';\n1;\n"),
+            ],
+            &["ws/lib/Base.pm"],
+        )?;
+        assert_eq!(
+            session.definition("ws/script.pl", caller, "marker")?,
+            target("ws/lib/Base.pm", 2),
+            "{include_path}"
+        );
+    }
     Ok(())
 }
 
