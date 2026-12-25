@@ -1,0 +1,9 @@
+project: product
+component: Language intelligence
+kind: Fixed
+body: "Completion offers more of the names you can use: functions, methods and packages from other files no longer disappear right after each keystroke, `$config{...}` and `$items[...]` complete from `%config` and `@items`, variables declared inside `elsif` blocks are offered, functions stay available after a `{ package Foo; ... }` block, and typing `$` lists your own variables before Perl's punctuation variables."
+time: 2026-12-25T08:00:00Z
+custom:
+  PR: "0"
+  Slug: completion-names-in-scope
+  Breaking: "no"

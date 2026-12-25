@@ -222,7 +222,15 @@ outcome_owner = "#10230"
 # fabricated `lexical_complete` method list only in the pending-parse window over
 # a predecessor snapshot. None of these is a candidate append, route, or
 # finalizer change; the same 41 files, 60 producers and 18 classes remain current.
-source_digest = "sha256:604e9a47f0085b70be8c6bda9f39fd949fcfc1da5a11604a35024c1119fedcf3"
+# Re-anchor 2026-12-25 (#5016, #19921): one new producer row,
+# `variables::add_element_completions` (`$name` for an element of a visible
+# `@name` or `%name`), which appends to the channel of its only caller,
+# `add_variable_completions`. The runtime entry file also waits, bounded, for the
+# triggering edit's index commit before it chooses the index access mode, marks
+# the list incomplete when the index stays withheld, and special variables now
+# rank after the document's own. 41 files, 61 producers and 18 classes; no route
+# or finalizer change.
+source_digest = "sha256:09105b018817e154419e5644f86254a81583a0501815b92cbc3bcac2050dee46"
 
 [[delegations]]
 module = "dancer2"
@@ -887,6 +895,23 @@ reached_by = ["handle_completion", "handle_completion_cancellable"]
 migration_owner = "#11002"
 limitations = "Identity is the label today, so a same-named binding in another scope, package, or document instance can merge with this one. Nothing here proves visibility."
 note = "Every visible variable for a general context."
+
+[[producers]]
+id = "perl_lsp_rs_core::providers::completion::completion::variables::add_element_completions"
+package = "perl-lsp-rs-core"
+candidate_class = "local_symbol"
+tier = "core_provider"
+identity = "legacy_label_compatibility"
+insertion_plan = "legacy_compatibility"
+evidence = "current_document_generation"
+rank = "compatibility_with_exit"
+source_completeness = "legacy_unreported"
+finalizer_route = "compatibility_adapter_before_shared_finalizer"
+reach_evidence = "provider_seam"
+reached_by = ["handle_completion", "handle_completion_cancellable"]
+migration_owner = "#11002"
+limitations = "Offers the same visible containers as add_variable_completions, plus four predefined ones. Identity is the label, so an element shares it with a scalar of the same name; the scalar is kept unless a subscript already follows the cursor."
+note = "`$name` for one element of a visible `@name` or `%name`."
 
 [[producers]]
 id = "perl_lsp_rs_core::providers::completion::completion::variables::add_special_variables"
