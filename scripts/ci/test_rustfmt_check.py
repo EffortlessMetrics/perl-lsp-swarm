@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr
@@ -391,6 +392,43 @@ raise SystemExit(64)
 
     def read_receipt(self, path: Path | None = None) -> dict[str, object]:
         return json.loads((path or self.receipt).read_text(encoding="utf-8"))
+
+    def test_parallel_formatters_keep_order_and_all_failures(self) -> None:
+        # Make the first command wait for the second. Completion order cannot
+        # determine either the order of the receipt or its failure category.
+        self._initialize_git_repository()
+        second = threading.Event()
+        execute = rustfmt_check.Runner.run
+
+        def controlled(runner, command, **kwargs):
+            if command[1] != "fmt":
+                return execute(runner, command, **kwargs)
+            if command[3] == "xtask/Cargo.toml":
+                second.set()
+                return rustfmt_check.ProcessResult(
+                    tuple(command), 2, None, False, "", "formatter crashed", False, False
+                )
+            self.assertEqual(command[3], "pkg-a/Cargo.toml")
+            self.assertTrue(second.wait(10), "other formatter never started")
+            return rustfmt_check.ProcessResult(
+                tuple(command), 1, None, False, "Diff in pkg-a/src/lib.rs:1:\n-old\n+new", "", False, False
+            )
+
+        args = rustfmt_check.parse_args([
+            "--root", str(self.root), "--cargo", str(self.cargo), "--rustfmt", str(self.rustfmt),
+            "--formatter-only", "--receipt", str(self.receipt),
+        ])
+        with (
+            mock.patch.dict(os.environ, FAKE_METADATA=str(self.metadata), FAKE_ROOT=str(self.root)),
+            mock.patch.object(os, "sched_getaffinity", return_value={0, 1}, create=True),
+            mock.patch.object(rustfmt_check.Runner, "run", controlled),
+        ):
+            receipt, code = rustfmt_check.execute(args)
+        self.assertEqual(code, 2)
+        self.assertEqual(receipt["result"], "instrument_failure")
+        self.assertEqual([r["manifest"] for r in receipt["runs"]], ["pkg-a/Cargo.toml", "xtask/Cargo.toml"])
+        self.assertEqual([r["manifest"] for r in receipt["instrument_failures"]], ["xtask/Cargo.toml"])
+        self.assertEqual([r["path"] for r in receipt["findings"]], ["pkg-a/src/lib.rs"])
 
     def test_clean_workspace_passes_and_records_integration_target(self) -> None:
         result = self.run_check()
