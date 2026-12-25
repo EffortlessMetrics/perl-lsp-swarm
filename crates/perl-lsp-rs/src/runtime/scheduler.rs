@@ -809,19 +809,21 @@ impl Scheduler {
                     }
                 }
             } else if ingress_closed {
-                while in_flight.join_next().await.is_some() {}
-                // A warm-up requeues before its task finishes, so after the join
-                // its request is already in the requeue channel.
-                while warming.join_next().await.is_some() {}
-                while let Ok(queued) = requeue_rx.try_recv() {
-                    track_and_enqueue(&mut pending, &mut latest_seq, queued);
-                }
-                if pending.is_empty()
-                    && requeue_rx.is_empty()
-                    && in_flight.is_empty()
-                    && warming.is_empty()
-                {
-                    return;
+                // Shutdown with nothing pending: wait for in-flight work or a
+                // warm-up to finish, and keep receiving requeues meanwhile. A
+                // warm-up requeues before its task finishes, so joining warm-ups
+                // without receiving would deadlock once more holds than the
+                // requeue channel's capacity are waiting to send. The dispatcher
+                // keeps its own `requeue_tx`, so `recv` cannot return `None`, and
+                // the exit check above returns once all three are empty.
+                tokio::select! {
+                    _ = in_flight.join_next(), if !in_flight.is_empty() => {}
+                    _ = warming.join_next(), if !warming.is_empty() => {}
+                    requeued = requeue_rx.recv() => {
+                        if let Some(queued) = requeued {
+                            track_and_enqueue(&mut pending, &mut latest_seq, queued);
+                        }
+                    }
                 }
             } else {
                 // Heap is empty — block until ingress or warm-up requeue delivers work.
@@ -1280,14 +1282,20 @@ impl Scheduler {
                         // thread: set it for exactly this request and clear it
                         // after, so no later request on the thread skips its wait.
                         // A drop guard also clears it if the handler panics.
+                        #[cfg(feature = "workspace")]
                         struct ClearWarmupFlag;
+                        #[cfg(feature = "workspace")]
                         impl Drop for ClearWarmupFlag {
                             fn drop(&mut self) {
                                 set_references_warmup_already_waited(false);
                             }
                         }
+                        #[cfg(feature = "workspace")]
                         set_references_warmup_already_waited(references_warmup_precompleted);
+                        #[cfg(feature = "workspace")]
                         let _clear = ClearWarmupFlag;
+                        #[cfg(not(feature = "workspace"))]
+                        let _ = references_warmup_precompleted;
                         handler_server.handle_request(queued.request)
                     }
                 },
@@ -2549,8 +2557,11 @@ mod tests {
     /// closes is drained by shutdown and answered exactly once.
     #[cfg(feature = "workspace")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // Serializes the process-global readiness wait observer (#15016).
+    #[allow(clippy::await_holding_lock)]
     async fn references_warmup_honors_cancel_and_is_drained_on_shutdown()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::runtime::readiness::readiness_wait_path_test_lock();
         let (server, output, writes) = server_with_signalled_output();
         initialize_scheduler_test_server(&server)?;
         let uri = "file:///refs-warmup-shutdown.pl";
@@ -2604,6 +2615,84 @@ mod tests {
         let bytes = String::from_utf8_lossy(&output.lock()).into_owned();
         if bytes.matches("\"id\":42").count() != 1 {
             return Err(format!("held references must be answered exactly once: {bytes}").into());
+        }
+        Ok(())
+    }
+
+    /// More warm-up holds than the requeue channel holds must not deadlock
+    /// shutdown: the dispatcher keeps receiving requeues while it waits for
+    /// warm-ups, and every held request is answered once.
+    #[cfg(feature = "workspace")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // Serializes the process-global readiness wait observer (#15016).
+    #[allow(clippy::await_holding_lock)]
+    async fn references_warmup_shutdown_drains_more_holds_than_requeue_capacity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::runtime::readiness::readiness_wait_path_test_lock();
+        let (server, output, _writes) = server_with_signalled_output();
+        initialize_scheduler_test_server(&server)?;
+        let uri = "file:///refs-warmup-many.pl";
+        let text = "sub probe { 1 }\nprobe();\n";
+        server.test_apply_did_open(uri, text, 1)?;
+        server.test_index_file_in_building_state(uri, text)?;
+        server.test_simulate_indexing_start();
+        output.lock().clear();
+
+        let holds = QUEUE_CAPACITY + 16;
+        let scheduler = Scheduler::new(Arc::clone(&server));
+        for n in 0..holds {
+            let id = 1000 + i64::try_from(n)?;
+            scheduler
+                .send_read(JsonRpcRequest {
+                    _jsonrpc: "2.0".to_string(),
+                    id: Some(JsonRpcId::Integer(id)),
+                    method: "textDocument/references".to_string(),
+                    params: Some(serde_json::json!({
+                        "textDocument": { "uri": uri },
+                        // Distinct positions, so position dedupe keeps every hold.
+                        "position": { "line": n, "character": 0 },
+                        "context": { "includeDeclaration": true }
+                    })),
+                })
+                .await
+                .map_err(|()| "send_read")?;
+        }
+
+        let release_server = Arc::clone(&server);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            release_server.test_simulate_indexing_complete();
+        });
+        let drained =
+            tokio::time::timeout(std::time::Duration::from_secs(20), scheduler.shutdown()).await;
+        release.join().map_err(|_| "release thread panicked")?;
+        if drained.is_err() {
+            return Err(format!("shutdown deadlocked with {holds} warm-up holds").into());
+        }
+
+        // Responses go through the outbound writer; give it time to flush.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let bytes = loop {
+            let bytes = String::from_utf8_lossy(&output.lock()).into_owned();
+            let all_present = (0..holds).all(|n| bytes.contains(&format!("\"id\":{}", 1000 + n)));
+            if all_present || std::time::Instant::now() >= deadline {
+                break bytes;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        // The outbound queue holds OUTBOUND_CAPACITY responses; a burst past
+        // it while the writer lags is refused as a delivery failure (the
+        // existing backpressure teardown), not silently dropped. So a missing
+        // answer is acceptable only together with that recorded failure.
+        for n in 0..holds {
+            let id = 1000 + n;
+            let count = bytes.matches(&format!("\"id\":{id}")).count();
+            if count > 1 {
+                return Err(format!("request {id} answered {count} times after shutdown").into());
+            }
+            if count == 0 && !server.response_delivery_failed() {
+                return Err(format!("request {id} unanswered with no delivery failure").into());
+            }
         }
         Ok(())
     }
