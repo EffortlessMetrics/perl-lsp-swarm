@@ -17,6 +17,24 @@ fn chain(terms: usize) -> String {
     format!("my $v = 2;\nmy $x = {};\n", vec!["$v"; terms].join(" . "))
 }
 
+fn wait_for_symbol(client: &mut RealProcessClient, name: &str) -> Result<()> {
+    let deadline = Instant::now() + TIMEOUT;
+    for attempt in 0.. {
+        let response = client.request(
+            json!(format!("{name}-{attempt}")),
+            "workspace/symbol",
+            json!({"query": name}),
+            TIMEOUT,
+        )?;
+        if response["result"].as_array().is_some_and(|symbols| !symbols.is_empty()) {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "{name} was never indexed: {response}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
 #[test]
 fn deep_workspace_files_do_not_kill_the_server() -> Result<()> {
     let mut client = RealProcessClient::spawn_exact()?;
@@ -52,20 +70,20 @@ fn deep_workspace_files_do_not_kill_the_server() -> Result<()> {
     client.notify("initialized", json!({}))?;
 
     // Indexing reached and survived the whole workspace.
-    let deadline = Instant::now() + TIMEOUT;
-    for attempt in 0.. {
-        let response = client.request(
-            json!(format!("symbol-{attempt}")),
-            "workspace/symbol",
-            json!({"query": "healthy_marker"}),
-            TIMEOUT,
-        )?;
-        if response["result"].as_array().is_some_and(|symbols| !symbols.is_empty()) {
-            break;
-        }
-        ensure!(Instant::now() < deadline, "the healthy file was never indexed: {response}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_symbol(&mut client, "healthy_marker")?;
+
+    // So did the watcher, which indexes changed files on a thread of its own.
+    let watched = format!("{analyzed}sub watched_marker {{ return 1 }}\n");
+    std::fs::write(root.join("watched.pl"), watched)?;
+    std::fs::write(root.join("huge.pl"), chain(40_000))?;
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [
+            {"uri": uri("huge.pl")?, "type": 2},
+            {"uri": uri("watched.pl")?, "type": 1}
+        ]}),
+    )?;
+    wait_for_symbol(&mut client, "watched_marker")?;
 
     for (name, source) in [("analyzed.pl", analyzed), ("too_long.pl", too_long)] {
         let uri = uri(name)?;
