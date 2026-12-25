@@ -481,3 +481,33 @@ fn elements_in_strings_count_as_uses_of_their_container() {
         .collect();
     assert_eq!(unused, ["%h"]);
 }
+
+#[test]
+fn elements_that_are_called_read_their_container() {
+    accepts(&[
+        "my %opt = (m => 'main'); print $opt{m}->can('x');",
+        "my %opt = (m => 'main'); my $can = 'can'; print 1 if $opt{m}->$can('x');",
+        "my %h = (a => sub { 1 }); my $k = 'a'; print $h{$k}->(1);",
+        "my @s = (sub { 1 }); print $s[0]->(1);",
+        "my $c = 'main'; $c->${\\ (1 ? 'can' : 'isa')}('x'); my $m = $c->${\\ 'can'}('y');",
+        "sub f { my %args = @_; return $args{package} || $args{class}->name } print 1;",
+    ]);
+    rejects(&[
+        ("my $opt = {}; print $opt{m}->can('x');", "$opt"),
+        ("my $h = {}; print $h{k}->(1);", "$h"),
+    ]);
+}
+
+#[test]
+fn declarations_that_a_call_or_list_assignment_fills_in_are_set() {
+    for code in [
+        "sub fill { ${$_[0]} = 1 } fill(\\my $out); print $out;",
+        "sub push_to { push @{$_[0]}, 1 } push_to(\\my @lines); print $lines[0];",
+        "sub set { $_[0] = $_[1] } set my $x => 5; print $x;",
+        "my $a1; ($a1, my $b1) = (1, 2); print $a1, $b1;",
+        "my $z; ($z, my @r) = (1, 2); print $z, $r[0];",
+    ] {
+        assert_eq!(uninitialized(code), Vec::<String>::new(), "{code}");
+    }
+    assert_eq!(uninitialized("my $r = \\my $x; my $y; print $y;"), ["$y"]);
+}
