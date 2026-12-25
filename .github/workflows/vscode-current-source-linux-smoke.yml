@@ -123,6 +123,8 @@ jobs:
           # The local runner keeps this installed Test Explorer leg separate
           # from first-hour smoke while reusing the same staged VSIX/server.
           PERL_LSP_TEST_EXPLORER_JOURNEY: '1'
+          # #17126: names from vscode-extension/scripts/installed-journeys.js.
+          PERL_LSP_INSTALLED_JOURNEYS: unicode-crlf-editing,file-lifecycle
         run: xvfb-run -a npm run test:published:local
 
       - name: Run installed first-hour byte leaf under Xvfb

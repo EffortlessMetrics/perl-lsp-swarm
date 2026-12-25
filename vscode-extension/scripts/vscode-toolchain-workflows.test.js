@@ -147,6 +147,7 @@ void test('current-source Linux smoke enables the candidate-bound Test Explorer 
     nextStepIndex === -1 ? source.length : smokeIndex + 1 + nextStepIndex,
   );
   assert.match(smokeStep, /PERL_LSP_TEST_EXPLORER_JOURNEY: '1'/);
+  assert.match(smokeStep, /PERL_LSP_INSTALLED_JOURNEYS: unicode-crlf-editing,file-lifecycle/);
   assert.match(smokeStep, /PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST: '1'/);
   assert.match(
     smokeStep,

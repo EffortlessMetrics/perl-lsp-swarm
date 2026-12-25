@@ -12,6 +12,24 @@ export function assertSmokeSelector(environment: NodeJS.ProcessEnv = process.env
   }
 }
 
+/**
+ * Resolve the installed capability journey (#17126) named by the runner. The
+ * registry of journeys lives in `scripts/installed-journeys.js`; this side only
+ * refuses a value that is not a plain journey file name.
+ */
+export function installedJourneyPath(
+  environment: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const name = environment.PERL_LSP_INSTALLED_JOURNEY;
+  if (!name) return undefined;
+  if (!/^[A-Za-z0-9]+Journey$/.test(name)) {
+    throw new Error(
+      `PERL_LSP_INSTALLED_JOURNEY must be a journey file name, got ${JSON.stringify(name)}`,
+    );
+  }
+  return path.resolve(__dirname, `../${name}.test.js`);
+}
+
 export async function run(): Promise<void> {
   assertSmokeSelector();
   const mocha = new Mocha({
@@ -56,6 +74,7 @@ export async function run(): Promise<void> {
   }
   const testExplorerSmoke = process.env.PERL_LSP_TEST_EXPLORER_SMOKE === '1';
   const updateClosureSmoke = process.env.PERL_LSP_UPDATE_CLOSURE_SMOKE === '1';
+  const installedJourney = installedJourneyPath();
   const selectedSmokeCount = [
     currentSourceSmoke,
     packagedBundleSmoke,
@@ -64,25 +83,28 @@ export async function run(): Promise<void> {
     crashRecoverySmoke,
     testExplorerSmoke,
     updateClosureSmoke,
+    installedJourney,
   ].filter(Boolean).length;
-  if ((testExplorerSmoke || updateClosureSmoke) && selectedSmokeCount > 1) {
+  if ((testExplorerSmoke || updateClosureSmoke || installedJourney) && selectedSmokeCount > 1) {
     throw new Error('Published smoke selectors are mutually exclusive.');
   }
-  const smokeTestPaths = updateClosureSmoke
-    ? [path.resolve(__dirname, '../updateClosureJourney.test.js')]
-    : crashRecoverySmoke
-      ? [path.resolve(__dirname, '../crashRecoveryJourney.test.js')]
-      : activationFailureSmoke
-        ? [path.resolve(__dirname, '../activationFailureJourney.test.js')]
-        : packagedBundleSmoke
-          ? [path.resolve(__dirname, '../packagedBundleJourney.test.js')]
-          : healthCheckFailureSmoke
-            ? [path.resolve(__dirname, '../healthCheckFailureJourney.test.js')]
-            : testExplorerSmoke
-              ? [path.resolve(__dirname, '../testExplorerJourney.test.js')]
-              : currentSourceSmoke
-                ? [path.resolve(__dirname, '../../integration/firstHourReceipt.test.js')]
-                : [path.resolve(__dirname, '../managedBinaryPublishedSmoke.test.js')];
+  const smokeTestPaths = installedJourney
+    ? [installedJourney]
+    : updateClosureSmoke
+      ? [path.resolve(__dirname, '../updateClosureJourney.test.js')]
+      : crashRecoverySmoke
+        ? [path.resolve(__dirname, '../crashRecoveryJourney.test.js')]
+        : activationFailureSmoke
+          ? [path.resolve(__dirname, '../activationFailureJourney.test.js')]
+          : packagedBundleSmoke
+            ? [path.resolve(__dirname, '../packagedBundleJourney.test.js')]
+            : healthCheckFailureSmoke
+              ? [path.resolve(__dirname, '../healthCheckFailureJourney.test.js')]
+              : testExplorerSmoke
+                ? [path.resolve(__dirname, '../testExplorerJourney.test.js')]
+                : currentSourceSmoke
+                  ? [path.resolve(__dirname, '../../integration/firstHourReceipt.test.js')]
+                  : [path.resolve(__dirname, '../managedBinaryPublishedSmoke.test.js')];
   for (const smokeTestPath of smokeTestPaths) {
     mocha.addFile(smokeTestPath);
   }
