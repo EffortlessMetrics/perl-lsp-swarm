@@ -1302,7 +1302,8 @@ impl LspServer {
         cap: usize,
     ) -> Vec<perl_workspace::workspace_index::WorkspaceSymbol> {
         use perl_lsp_rs_core::providers::dancer2::{
-            DANCER2_HOOK_LABEL, DANCER2_ROUTE_LABEL, dancer2_workspace_entities,
+            DANCER2_HOOK_LABEL, DANCER2_ROUTE_LABEL, dancer2_source_route_workspace_entities,
+            dancer2_workspace_entities,
         };
         use perl_parser_core::position::{Position, Range as ByteRange};
         use perl_symbol::SymbolKind;
@@ -1327,10 +1328,16 @@ impl LspServer {
             let Some(ast) = snapshot.ast() else { continue };
             let context =
                 self.dancer2_request_context(&doc_uri, &text, snapshot.content_hash(), ast);
-            if !context.activations.has_exact() {
-                continue;
-            }
-            for entity in dancer2_workspace_entities(&context.facts) {
+            // Without an exact activation the extractor has still retired the
+            // plain route symbols, so search the routes from source instead of
+            // skipping the document (#19942).
+            let from_source = !context.activations.has_exact();
+            let entities = if from_source {
+                dancer2_source_route_workspace_entities(ast)
+            } else {
+                dancer2_workspace_entities(&context.facts)
+            };
+            for entity in entities {
                 if !entity.bare_name.to_ascii_lowercase().contains(&lower_query) {
                     continue;
                 }
@@ -1364,8 +1371,12 @@ impl LspServer {
                     ),
                     qualified_name: Some(entity.canonical_name.clone()),
                     documentation: Some(
-                        "Canonical Dancer2 framework projection anchored to the source declaration; virtual entry, no generated body"
-                            .to_string(),
+                        if from_source {
+                            "Dancer2 route read from source; virtual entry, no generated body"
+                        } else {
+                            "Canonical Dancer2 framework projection anchored to the source declaration; virtual entry, no generated body"
+                        }
+                        .to_string(),
                     ),
                     container_name: Some(package),
                     has_body: false,
@@ -7887,6 +7898,51 @@ mod tests {
         let folder_state = folders.first().ok_or("workspace folder should exist")?;
         assert_eq!(folder_state.effective_workspace_config.include_paths, vec!["lib", "local"]);
         assert_eq!(folder_state.effective_workspace_config.resolution_timeout_ms, 123);
+        Ok(())
+    }
+
+    /// #19942: with no resolvable `Dancer2` module, route search by name
+    /// still finds an open app's routes from source, once each, and a file
+    /// without `use Dancer2` contributes none.
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn workspace_symbol_finds_unconfirmed_dancer2_routes_from_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::default();
+        server.test_apply_did_open(
+            "file:///workspace/unconfirmed_routes_app.pl",
+            "use Dancer2;\nget '/orders' => sub { 1 };\nget 'order_show', '/orders/:id' => sub { 2 };\n",
+            1,
+        )?;
+        server.test_apply_did_open(
+            "file:///workspace/plain_orders.pl",
+            "sub get { 1 }\nget '/orders_plain' => sub { 1 };\n",
+            1,
+        )?;
+        let names = |query: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+            let result = server.handle_workspace_symbols_v2(Some(json!({ "query": query })))?;
+            Ok(result
+                .and_then(|value| value.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|symbol| symbol.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect())
+        };
+        let orders = names("orders")?;
+        assert_eq!(
+            orders.iter().filter(|n| n.as_str() == "/orders [Dancer2 route]").count(),
+            1,
+            "route found once by its pattern: {orders:?}"
+        );
+        assert!(
+            !orders.iter().any(|n| n.contains("orders_plain") && n.contains("[Dancer2 route]")),
+            "no Dancer2 entry without use Dancer2: {orders:?}"
+        );
+        let named = names("order_show")?;
+        assert!(
+            named.iter().any(|n| n == "order_show [Dancer2 route]"),
+            "route found by its name: {named:?}"
+        );
         Ok(())
     }
 
