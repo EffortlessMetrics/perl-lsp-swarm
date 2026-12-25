@@ -4,6 +4,6 @@ kind: Fixed
 body: "After you save, close and reopen a file, other files see your new edits again, for example in Go to Definition and Find References."
 time: 2026-12-25T08:20:00Z
 custom:
-  PR: "0"
+  PR: "19961"
   Slug: edits-after-reopen
   Breaking: "no"
