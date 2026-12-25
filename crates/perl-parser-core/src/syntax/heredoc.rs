@@ -190,7 +190,9 @@ where
         let (lead_ws, rest) = split_leading_ws(line);
         let rest_no_cr = strip_trailing_cr(rest);
 
-        if rest_no_cr == hd.label.as_bytes() {
+        // A quoted label may itself begin with whitespace (`<<"    EOT"`), and
+        // then the whole line has to match it.
+        if rest_no_cr == hd.label.as_bytes() || strip_trailing_cr(line) == hd.label.as_bytes() {
             if hd.allow_indent {
                 baseline_indent.clear();
                 baseline_indent.extend_from_slice(&line[..lead_ws]);

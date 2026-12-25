@@ -820,6 +820,10 @@ fn named_callee(name: &str) -> PirCallee {
         Some((package, bare)) if !package.is_empty() && !bare.is_empty() => {
             PirCallee::Named { name: bare.to_string(), package: Some(package.to_string()) }
         }
+        // `::foo` is absolute; an empty package half would be an artifact.
+        Some(("", bare)) if !bare.is_empty() => {
+            PirCallee::Named { name: bare.to_string(), package: None }
+        }
         _ => PirCallee::Named { name: name.to_string(), package: None },
     }
 }

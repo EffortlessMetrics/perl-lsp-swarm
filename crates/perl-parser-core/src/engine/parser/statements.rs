@@ -899,7 +899,6 @@ impl<'a> Parser<'a> {
                     | TokenKind::FatArrow
                     | TokenKind::Dot
                     | TokenKind::Range
-                    | TokenKind::DoubleColon
                     | TokenKind::Question
                     | TokenKind::Colon
                     | TokenKind::Comma

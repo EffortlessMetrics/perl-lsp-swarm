@@ -68,6 +68,8 @@ impl<'a> Parser<'a> {
             return false;
         }
 
+        let src_bytes = self.src_bytes;
+
         // Known builtins that commonly use indirect object syntax
         let indirect_builtins = [
             "print", "printf", "say", "open", "close", "pipe", "sysopen", "sysread", "syswrite",
@@ -144,7 +146,13 @@ impl<'a> Parser<'a> {
                         TokenKind::String       // print $fh "x"
                         | TokenKind::LeftParen    // print $fh ($x)
                     ) || (matches!(third.kind(), TokenKind::Number | TokenKind::HeredocStart)
+                        // `$1` arrives as `$` and `1`, which is one variable, not a handle
+                        // and a number: print $1 . "x"
+                        && next_text.len() > 1
                         && matches!(name, "print" | "printf" | "say")) // print $fh 1 / <<'END'
+                      || (next_text.len() > 1
+                        && matches!(name, "print" | "printf" | "say")
+                        && Self::only_starts_output_argument(src_bytes, next_end, third))
                       || third_text.starts_with('$')    // print $fh $x
                       || third_text.starts_with('@')    // print $fh @array
                       || third_text.starts_with('%'); // print $fh %hash
@@ -253,6 +261,8 @@ impl<'a> Parser<'a> {
             return false;
         }
 
+        let handle_end = filehandle.end();
+        let source = self.src_bytes;
         let Some(argument) = self.tokens.peek_second().ok() else {
             return false;
         };
@@ -268,13 +278,42 @@ impl<'a> Parser<'a> {
             return false;
         }
 
-        argument.kind() == TokenKind::String
+        Self::only_starts_output_argument(source, handle_end, argument)
+            || argument.kind() == TokenKind::String
             || argument.kind() == TokenKind::LeftParen
             || argument.kind() == TokenKind::Number
             || argument.kind() == TokenKind::HeredocStart
             || argument.text.starts_with('$')
             || argument.text.starts_with('@')
             || argument.text.starts_with('%')
+    }
+
+    /// Whether the token after `print $fh` can only begin the output list.
+    ///
+    /// Two adjacent terms are never valid Perl, so a word, quote, reference, or
+    /// heredoc right after the variable proves that the variable is the handle:
+    /// `print $fh join(',', @items)`, `print $fh qq{done}`. Words that Perl
+    /// reads as infix operators stay with the variable: `print $x eq $y`. A token
+    /// on the next line keeps the missing-semicolon reading of `print $x`.
+    fn only_starts_output_argument(source: &[u8], handle_end: usize, token: &Token) -> bool {
+        if source.get(handle_end..token.start()).is_none_or(|gap| gap.contains(&b'\n')) {
+            return false;
+        }
+        match token.kind() {
+            TokenKind::QuoteSingle
+            | TokenKind::QuoteDouble
+            | TokenKind::QuoteWords
+            | TokenKind::QuoteCommand
+            | TokenKind::Regex
+            | TokenKind::Backslash => true,
+            TokenKind::Identifier => {
+                let text = token.text.as_ref();
+                text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && !Self::is_identifier_string_comparison(text)
+                    && !matches!(text, "x" | "isa")
+            }
+            _ => Self::is_heredoc_spelling(source, token),
+        }
     }
 
     /// Statement-start unknown lowercase bareword followed by sigiled arguments.
@@ -524,6 +563,11 @@ impl<'a> Parser<'a> {
             ));
         if self.peek_kind() == Some(TokenKind::FatArrow) || comma_after_double_sigil_object {
             self.advance_token()?; // consume , or =>
+        }
+
+        // `print $fh <<EOM` inside parentheses arrives with `<<` read as a shift.
+        if matches!(method.as_str(), "print" | "printf" | "say") {
+            self.reclassify_heredoc_argument();
         }
 
         // Continue parsing arguments until we hit a statement terminator
