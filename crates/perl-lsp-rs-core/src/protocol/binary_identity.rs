@@ -1174,6 +1174,34 @@ mod tests {
         }
     }
 
+    /// What a shipped server and the current extension actually exchange: an
+    /// executable cannot embed its own digest, and the client sends none. A
+    /// managed install is then not proven, never a repair-worthy mismatch.
+    #[test]
+    fn managed_release_install_without_digests_is_not_proven_rather_than_mismatched() {
+        let mut state = state();
+        state.server.artifact.role = ArtifactRole::Archive;
+        state.server.artifact.digest = None;
+        state.dap = None;
+        let mut request = request();
+        request.expected_extension.package_sha256 = None;
+        request.expected_extension.server_sha256 = None;
+        request.expected_extension.dap_sha256 = None;
+        let response = state.respond(request);
+        assert_eq!(
+            (response.compatibility, response.reasons),
+            (
+                BinaryCompatibilityState::NotProven,
+                vec![
+                    BinaryCompatibilityReason::ExtensionPackageDigestNotProven,
+                    BinaryCompatibilityReason::ArtifactRoleNotProven,
+                    BinaryCompatibilityReason::ArtifactDigestNotProven,
+                    BinaryCompatibilityReason::DapIdentityAbsent,
+                ],
+            )
+        );
+    }
+
     /// The archive allowance covers only the two install channels that unpack
     /// release archives, in that direction.
     #[test]
