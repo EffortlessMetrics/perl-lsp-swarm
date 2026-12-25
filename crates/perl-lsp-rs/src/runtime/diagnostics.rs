@@ -3823,7 +3823,7 @@ mod tests {
         assert!(line.contains("broken-root"), "must name the folder to edit: {line}");
         assert!(!line.contains("clean-root"), "must not blame the clean folder: {line}");
         assert!(
-            line.contains("none of this file's [critic]"),
+            line.contains("no [critic] or critic-related"),
             "a critic rejection must say the whole critic section was dropped: {line}"
         );
         Ok(())

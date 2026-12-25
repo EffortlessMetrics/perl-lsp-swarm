@@ -3124,9 +3124,9 @@ impl RejectedSettingValue {
     #[must_use]
     pub fn render(&self) -> String {
         let fallback = if self.setting.starts_with("critic.") {
-            "critic settings apply together, so none of this file's [critic] or \
-             critic-related [diagnostics] settings were applied; the defaults or \
-             your editor settings are used instead"
+            "critic settings apply together, so no [critic] or critic-related \
+             [diagnostics] setting from the project's .perl-lsp.toml files was \
+             applied; the defaults or your editor settings are used instead"
         } else {
             "the default or your editor setting is used instead"
         };
@@ -5245,7 +5245,7 @@ profile = "recommended"
         assert!(rendered.contains("turbo"), "{rendered}");
         // A critic rejection drops the whole critic transaction, so the text
         // must not suggest only this one value was skipped.
-        assert!(rendered.contains("none of this file's [critic]"), "{rendered}");
+        assert!(rendered.contains("no [critic] or critic-related"), "{rendered}");
         assert!(!rendered.contains("previous value"), "{rendered}");
 
         let formatting = RejectedSettingValue::new("formatting.engine", "perltide").render();
