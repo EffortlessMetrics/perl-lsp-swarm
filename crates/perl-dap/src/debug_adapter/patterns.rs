@@ -77,13 +77,19 @@ pub(super) fn context_re() -> Option<&'static Regex> {
             //   Func::Name(/path/to/file.pl:42):
             //   main::(/path/to/file.pl:42):
             //   main::(C:\Windows\path\file.pl:42):
+            //   main::__ANON__[/path/to/file.pl:44](/path/to/file.pl:42):
+            //   main::CODE(0x55db9ddf9ac0)(/path/to/file.pl:42):
+            //
+            // perl5db identifies an anonymous sub by its definition site or
+            // its address. Neither is part of the function name or the file,
+            // and a breakpoint only matches when the file is read exactly.
             //
             // File paths may contain spaces, parentheses, and `:` (including a
             // Windows drive prefix). A lazy capture expands to the final
             // `:<line>` delimiter required by the end anchor, preserving those
             // characters even when a filename contains an earlier `:digits)`
             // sequence and retaining the legacy optional `)` fallback.
-            Regex::new(r"^(?:(?P<func>[A-Za-z_][\w:]*?)(?:::)?(?:\((?P<file>.+?):(?P<line>\d+)\):?|__ANON__)|main::(?:\()?(?P<file2>.+?)(?:\))?:(?P<line2>\d+):?)(?:\t.*)?$")
+            Regex::new(r"^(?:(?P<func>[A-Za-z_][\w:]*?)(?:::)?(?:\[.+?:\d+\]|\(0x[0-9a-f]+\))?(?:\((?P<file>.+?):(?P<line>\d+)\):?|__ANON__)|main::(?:\()?(?P<file2>.+?)(?:\))?:(?P<line2>\d+):?)(?:\t.*)?$")
         })
         .as_ref()
         .ok()

@@ -3603,6 +3603,45 @@ print "result: $final\n";
         Ok(())
     }
 
+    /// #19878: before perl5db's startup stop has been read, the queued `c`
+    /// would swallow the interrupt, so Pause must say so instead of succeeding.
+    #[cfg(unix)]
+    #[test]
+    fn test_pause_during_startup_is_refused_until_the_startup_stop_is_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let adapter = DebugAdapter::new();
+        adapter.seed_running_session_for_test();
+        let set = |mode: ResumeMode, epoch: u64| -> Result<(), Box<dyn std::error::Error>> {
+            let mut guard = lock_or_recover(&adapter.session, "test.pause_startup");
+            let session = guard.as_mut().ok_or("test session was not seeded")?;
+            session.last_resume_mode = mode;
+            session.reader_stop_epoch = epoch;
+            Ok(())
+        };
+        let mode = || {
+            lock_or_recover(&adapter.session, "test.pause_startup")
+                .as_ref()
+                .map(|session| session.last_resume_mode.clone())
+        };
+
+        set(ResumeMode::RunToBreakpoint, 0)?;
+        let refused = adapter.handle_pause(1, 1, Some(json!({"threadId": 1})));
+        let DapMessage::Response { success: false, message: Some(message), .. } = refused else {
+            return Err(format!("startup pause was not refused: {refused:?}").into());
+        };
+        assert!(message.contains("still starting"), "{message}");
+        assert_eq!(mode(), Some(ResumeMode::RunToBreakpoint));
+
+        set(ResumeMode::RunToBreakpoint, 1)?;
+        let accepted = adapter.handle_pause(2, 2, Some(json!({"threadId": 1})));
+        assert!(
+            matches!(accepted, DapMessage::Response { success: true, .. }),
+            "pause after the startup stop must be delivered: {accepted:?}"
+        );
+        assert_eq!(mode(), Some(ResumeMode::Pause));
+        Ok(())
+    }
+
     #[test]
     fn test_rejected_goto_preserves_session_state() -> Result<(), Box<dyn std::error::Error>> {
         // #9064: goto is fail-closed while unadvertised. A rejected goto must

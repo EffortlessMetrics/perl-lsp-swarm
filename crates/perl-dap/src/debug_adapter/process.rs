@@ -2316,7 +2316,9 @@ impl DebugAdapter {
 
                                         let breakpoint_outcome = if matches!(
                                             resume_mode,
-                                            ResumeMode::Continue | ResumeMode::RunToBreakpoint
+                                            ResumeMode::Continue
+                                                | ResumeMode::RunToBreakpoint
+                                                | ResumeMode::Pause
                                         ) && !current_file.is_empty()
                                             && current_line > 0
                                         {
@@ -2434,6 +2436,13 @@ impl DebugAdapter {
                                                 s.state = DebugState::Stopped;
                                                 s.reader_stop_epoch =
                                                     s.reader_stop_epoch.saturating_add(1);
+                                            } else if resume_mode == ResumeMode::Pause {
+                                                // The interrupt wins over a breakpoint
+                                                // that would only have logged.
+                                                stop_reason = "pause".to_string();
+                                                s.state = DebugState::Stopped;
+                                                s.reader_stop_epoch =
+                                                    s.reader_stop_epoch.saturating_add(1);
                                             } else {
                                                 if let Some(stdin) = s.process.stdin.as_mut() {
                                                     let _ = stdin.write_all(b"c\n");
@@ -2458,6 +2467,23 @@ impl DebugAdapter {
                                             s.state = DebugState::Running;
                                             // Keep RunToBreakpoint until we actually hit one.
                                             should_auto_continue = true;
+                                            if native_context_has_source {
+                                                // The startup stop is behind us, so an
+                                                // interrupt can be honoured from here on.
+                                                s.reader_stop_epoch =
+                                                    s.reader_stop_epoch.saturating_add(1);
+                                            }
+                                        } else if !native_context_has_source {
+                                            // A program warning (`TEXT at FILE line N.`) looks
+                                            // like a location, but only perl5db's own context
+                                            // line means that the program has stopped.
+                                            s.state = DebugState::Running;
+                                            should_auto_continue = true;
+                                        } else if resume_mode == ResumeMode::Pause {
+                                            stop_reason = "pause".to_string();
+                                            s.state = DebugState::Stopped;
+                                            s.reader_stop_epoch =
+                                                s.reader_stop_epoch.saturating_add(1);
                                         } else {
                                             s.state = DebugState::Stopped;
                                             s.reader_stop_epoch =
@@ -2655,13 +2681,17 @@ impl DebugAdapter {
                                         }
                                     }
                                     if was_running
-                                        && matches!(s.last_resume_mode, ResumeMode::RunToBreakpoint)
+                                        && matches!(
+                                            s.last_resume_mode,
+                                            ResumeMode::RunToBreakpoint | ResumeMode::Pause
+                                        )
                                         && !s.entry_stop_pending
                                     {
                                         // RunToBreakpoint is already driving the debugger with
                                         // the original `c`.  Its implicit context is followed by
                                         // a prompt before the requested breakpoint; that prompt
-                                        // is not a new step stop and must not queue another
+                                        // is not a new step stop (nor a requested pause, whose
+                                        // own context line precedes its prompt) and must not queue another
                                         // resume command.  A real breakpoint context transitions
                                         // the session to Stopped in the context branch, so this
                                         // guard only covers the implicit prompt. A pending
