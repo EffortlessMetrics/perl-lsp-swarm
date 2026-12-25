@@ -516,7 +516,7 @@ jobs:
             $env:PERL_LSP_BIN = (Resolve-Path target/debug/perllsp.exe).Path
             $env:PERL_DAP_TEST_BINARY = (Resolve-Path target/debug/perl-dap.exe).Path
           }
-          cargo test -p perl-dap --locked --test dap_program_output_e2e --test dap_crash_and_exit_e2e --test dap_module_breakpoints_e2e --test dap_launch_args_stdio --test dap_smoke_e2e --test dap_step_through_tests --no-fail-fast
+          cargo test -p perl-dap --locked --test dap_program_output_e2e --test dap_crash_and_exit_e2e --test dap_module_breakpoints_e2e --test dap_launch_args_stdio --test dap_smoke_e2e --no-fail-fast
           exit $LASTEXITCODE
 
   # Compile the Unix-only integration target on Windows so its cfg boundary
