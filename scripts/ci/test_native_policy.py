@@ -308,6 +308,199 @@ class Transfer(unittest.TestCase):
                 queue.provision_tools(packet)
 
 
+class SourceCommitLedger(unittest.TestCase):
+    """Exercise the installed group route through a real checker failure (#19862)."""
+
+    gate = "gate:source_commit_api_check"
+    checker = "scripts/ci/check_source_commit_api.py"
+    ledger = ".spec/11301-source-commit-api-and-caller-ledger/caller-ledger.toml"
+
+    def assert_event_checkout(self, workflow):
+        queue.producer(workflow)
+        source = workflow["jobs"]["result"]["steps"][0]
+        self.assertTrue(source["uses"].startswith("actions/checkout@"))
+        # Additional checkout inputs can redirect the SHA to another repository
+        # or a subdirectory, or omit the base needed for the full inventory.
+        self.assertEqual(
+            {
+                "ref": "${{ github.sha }}",
+                "fetch-depth": "${{ github.event_name == 'pull_request' && 2 || 0 }}",
+                "persist-credentials": False,
+            },
+            source["with"],
+            "checkout must bind the event",
+        )
+
+    def test_native_producer_checks_out_the_requested_merge_group(self):
+        workflow = yaml.safe_load(Path(queue.WORKFLOW).read_bytes())
+        self.assert_event_checkout(workflow)
+        candidate = copy.deepcopy(workflow)
+        del candidate.get("on", candidate.get(True))["merge_group"]
+        self.assertNotEqual(candidate, workflow)
+        with self.assertRaisesRegex(ValueError, "wrong producer events"):
+            self.assert_event_checkout(candidate)
+        for key, value in (
+            ("ref", "${{ github.event.pull_request.head.sha }}"),
+            ("repository", "other/repo"),
+            ("path", "side"),
+            ("fetch-depth", 1),
+            ("persist-credentials", True),
+        ):
+            with self.subTest(key=key):
+                candidate = copy.deepcopy(workflow)
+                candidate["jobs"]["result"]["steps"][0]["with"][key] = value
+                self.assertNotEqual(candidate, workflow)
+                with self.assertRaisesRegex(AssertionError, "checkout must bind the event"):
+                    self.assert_event_checkout(candidate)
+
+    def test_each_governing_path_independently_selects_the_checker(self):
+        for path in ("tests/caller.rs", self.ledger, self.checker, p.POLICY):
+            with self.subTest(path=path):
+                self.assertEqual(1, p.reviewed_checks([path], "HEAD").count(self.gate))
+        self.assertNotIn(self.gate, p.reviewed_checks(["README.md"], "HEAD"))
+
+    def assert_checker(self, packet, *, valid):
+        # Only execute this member of the real plan. Observe the actual process,
+        # including its exit behavior, without replaying unrelated group work.
+        self.assertEqual(1, packet["obligations"].count(self.gate), "missing or repeated ledger gate")
+        selected = dict(packet, obligations=[*queue.ADMISSION, self.gate])
+        run = subprocess.run
+        observed = []
+
+        def trace(command, **options):
+            self.assertEqual(
+                ("bash", "-euo", "pipefail", "-c", "python3 " + self.checker), command, "ledger command"
+            )
+            self.assertEqual(30, options["timeout"])
+            self.assertIs(options.get("check"), True)
+            observed.append(command)
+            result = run(command, **options, capture_output=True, text=True)
+            self.assertIn("source-commit-api ledger valid: 1 caller files", result.stdout)
+            return result
+
+        with patch.object(subprocess, "run", side_effect=trace):
+            if valid:
+                queue.perform("qualification", selected, Path.cwd())
+            else:
+                with self.assertRaises(
+                    subprocess.CalledProcessError, msg="swallowed checker failure"
+                ) as error:
+                    queue.perform("qualification", selected, Path.cwd())
+                self.assertIn("unledgered caller identity: rogue.rs", error.exception.stderr)
+        self.assertEqual(1, len(observed))
+        (row,) = queue.read(Path("qualification.json"))["results"]
+        self.assertEqual((self.gate, "passed" if valid else "failed"), (row["id"], row["status"]))
+
+    def test_combined_tree_inventory_dispatch_and_failure(self):
+        sources = {path: Path(path).read_bytes() for path in (self.checker, p.POLICY, queue.WORKFLOW)}
+        with tempfile.TemporaryDirectory() as root, contextlib.chdir(root), patch.dict(os.environ):
+            for key in (
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_COMMON_DIR",
+                "GIT_PREFIX",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            ):
+                os.environ.pop(key, None)
+            queue.git("init", "-q")
+            for file, data in sources.items():
+                Path(file).parent.mkdir(parents=True, exist_ok=True)
+                Path(file).write_bytes(data)
+            Path(self.ledger).parent.mkdir(parents=True)
+            Path(self.ledger).write_text(
+                'canonical_initial_api = "index_initial_file"\n'
+                'canonical_initial_if_absent_api = "index_initial_file_if_absent"\n'
+                'canonical_initial_batch_api = "index_initial_files_batch"\n'
+                'canonical_live_api = "index_live_file"\n'
+                'canonical_guarded_live_api = "index_live_file_with_guard"\n'
+                'compatibility_apis = ["index_file"]\ncompatibility_baseline = 0\ncaller_paths = ["caller.rs"]\n'
+                '[[owner]]\nprefix = "caller.rs"\nowner = "fixture"\nrole = "producer"\n'
+                'successor = "fixture"\nremoval_condition = "retire fixture"\n'
+            )
+
+            def commit(*paths):
+                queue.git("add", "--", *paths)
+                queue.git(
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "user.name=Test",
+                    "commit",
+                    "-qm",
+                    "fixture",
+                )
+                return queue.git("rev-parse", "HEAD").decode().strip()
+
+            base = commit(*sources, self.ledger)
+            Path("caller.rs").write_text("fn f() { db.index_live_file(); }\n")
+            first = commit("caller.rs")
+            Path("notes.md").write_text("second member\n")
+            head = commit("notes.md")
+            subject = dict(
+                base=base,
+                head=head,
+                tree=queue.git("rev-parse", "HEAD^{tree}").decode().strip(),
+                phase="qualification",
+                queue_eligible=True,
+                members=[{"head": first}, {"head": head}],
+            )
+            os.environ.update(
+                GITHUB_EVENT_NAME="merge_group",
+                GITHUB_SHA=head,
+                GITHUB_RUN_ATTEMPT="1",
+                GITHUB_REPOSITORY="local/fixture",
+                GITHUB_RUN_ID="1",
+            )
+            packet = queue.plan(subject)
+            self.assertEqual(["caller.rs", "notes.md"], packet["paths"])
+            self.assert_checker(packet, valid=True)
+            with self.assertRaisesRegex(ValueError, "wrong event commit"):
+                queue.plan(dict(subject, head=first))
+            with patch.dict(os.environ, GITHUB_SHA=first), self.assertRaisesRegex(
+                ValueError, "wrong checkout"
+            ):
+                queue.plan(dict(subject, head=first))
+            with self.assertRaisesRegex(ValueError, "wrong tree"):
+                queue.plan(dict(subject, tree=queue.git("rev-parse", "HEAD~1^{tree}").decode().strip()))
+
+            omitted = [name for name in packet["obligations"] if name != self.gate]
+            self.assertNotEqual(packet["obligations"], omitted)
+            with self.assertRaisesRegex(AssertionError, "missing or repeated ledger gate"):
+                self.assert_checker(dict(packet, obligations=omitted), valid=True)
+            policy = Path(p.POLICY)
+            changed = sources[p.POLICY].replace(
+                b"command: python3 scripts/ci/check_source_commit_api.py\n",
+                b"command: python3 scripts/ci/wrong.py\n",
+            )
+            self.assertNotEqual(changed, sources[p.POLICY])
+            policy.write_bytes(changed)
+            with self.assertRaisesRegex(AssertionError, "ledger command"):
+                self.assert_checker(packet, valid=True)
+            policy.write_bytes(sources[p.POLICY])
+
+            Path("rogue.rs").write_text("fn g() { db.index_live_file(); }\n")
+            os.environ["GITHUB_SHA"] = commit("rogue.rs")
+            subject.update(
+                head=os.environ["GITHUB_SHA"], tree=queue.git("rev-parse", "HEAD^{tree}").decode().strip()
+            )
+            subject["members"] = [*subject["members"], {"head": subject["head"]}]
+            failed = queue.plan(subject)
+            self.assertEqual(["caller.rs", "notes.md", "rogue.rs"], failed["paths"])
+            self.assert_checker(failed, valid=False)
+            run = p.run
+
+            def suppress_failure(*command, **options):
+                with contextlib.suppress(subprocess.CalledProcessError):
+                    run(*command, **options)
+
+            with patch.object(p, "run", suppress_failure), self.assertRaisesRegex(
+                AssertionError, "swallowed checker failure"
+            ):
+                self.assert_checker(failed, valid=False)
+
+
 class Producer(unittest.TestCase):
     def test_unconditional_producer_cannot_hide_bad_outcomes(self):
         source = yaml.safe_load(Path(queue.WORKFLOW).read_bytes())
