@@ -96,7 +96,9 @@ fn referent<'a>(
     // In `$$x[0]` or `@$x{a}`, the subscript belongs to what `$x` points to.
     let dereferenced =
         source.get(..start).is_some_and(|before| before.ends_with(['$', '@', '%', '&']));
-    let sigil = match source.get(end..)?.chars().next() {
+    // Perl allows blanks before a subscript: `$x [0]` is an element of `@x`.
+    let after = source.get(end..)?.trim_start_matches([' ', '\t']);
+    let sigil = match after.chars().next() {
         Some('[') if !dereferenced => '@',
         Some('{') if !dereferenced => '%',
         _ => sigil,
@@ -286,6 +288,9 @@ mod tests {
         for source in [
             "my $x; my «@x»; my %x; print $<>x[0];",
             "my $x; my @x; my «%x»; print $<>x{a};",
+            "my $x; my «@x»; my %x; print $<>x [0];",
+            "my $x; my @x; my «%x»; print $<>x {a};",
+            "my $x; my @x; my «%x»; my @l = @<>x {'a', 'b'};",
             "my «$x»; my @x; my %x; print $<>x->[0];",
             "my «$x»; my @x; my %x; print $$<>x[0];",
             "my «$x»; my @x; my %x; print @$<>x;",

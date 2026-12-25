@@ -2860,14 +2860,26 @@ impl LspServer {
                                     current_package,
                                     import_source.as_deref(),
                                 );
-                                if let Some(lsp_location) = self.live_exact_definition_location(
-                                    uri,
-                                    &semantic_symbol,
-                                    offset,
-                                    workspace_symbol_key.kind
-                                        == crate::workspace_index::SymKind::Sub
-                                        && workspace_symbol_key.sigil.is_none(),
-                                ) {
+                                // The fact query matches by name with no scope, so
+                                // for an unqualified variable a single candidate is
+                                // only the one `my $x` the facts recorded, not the
+                                // binding in scope: signature parameters and
+                                // `my (...)` lists are absent from it, and their
+                                // uses would jump to another sub's `my $x`. The
+                                // scope-aware declaration provider below answers
+                                // those.
+                                let unqualified_variable = workspace_symbol_key.sigil.is_some()
+                                    && !symbol_key.name.contains("::");
+                                if !unqualified_variable
+                                    && let Some(lsp_location) = self.live_exact_definition_location(
+                                        uri,
+                                        &semantic_symbol,
+                                        offset,
+                                        workspace_symbol_key.kind
+                                            == crate::workspace_index::SymKind::Sub
+                                            && workspace_symbol_key.sigil.is_none(),
+                                    )
+                                {
                                     return Ok(Some(json!([lsp_location])));
                                 }
                             } else if let Some(argument_key) =
