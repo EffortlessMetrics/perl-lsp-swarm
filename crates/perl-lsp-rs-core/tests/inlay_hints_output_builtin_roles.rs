@@ -160,6 +160,9 @@ fn values_parsed_as_indirect_objects_do_not_become_filehandles() -> TestResult {
         r#"print $a % $b;"#,
         r#"print INT_MAX;"#,
         r#"sub banner { "x" } print banner "y";"#,
+        r#"print INT_MAX x 3;"#,
+        r#"print O_RDWR ne $v;"#,
+        r#"use constant ('PI', 3); print PI x 3;"#,
     ] {
         let ast = ast_for(source)?;
         let hints = parameter_hints(&ast, &offset_position, None);
@@ -177,6 +180,8 @@ fn bareword_and_standard_handles_keep_their_role() -> TestResult {
         (r#"print STDOUT;"#, "STDOUT"),
         (r#"print FH $line;"#, "FH"),
         (r#"my $fh = $out; print $fh "x";"#, "$fh"),
+        (r#"print STDERR -$x, "\n";"#, "STDERR"),
+        (r#"print OUT "x";"#, "OUT"),
     ] {
         let ast = ast_for(source)?;
         let hints = parameter_hints(&ast, &offset_position, None);
@@ -210,5 +215,14 @@ fn parenthesized_printf_list_gets_no_format_role() -> TestResult {
     let actual = labels(&hints);
     assert!(actual.contains(&"filehandle:"), "{hints:#?}");
     assert!(!actual.contains(&"format:"), "the format is inside the list: {hints:#?}");
+    Ok(())
+}
+
+#[test]
+fn block_handle_keeps_its_role_before_a_hash_dereference() -> TestResult {
+    let source = r#"print {$fh} %{$h};"#;
+    let ast = ast_for(source)?;
+    let hints = parameter_hints(&ast, &offset_position, None);
+    assert_eq!(positions_for_label(&hints, "filehandle:"), vec![(0, 6)], "{hints:#?}");
     Ok(())
 }

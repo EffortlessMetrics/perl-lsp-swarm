@@ -130,7 +130,12 @@ pub fn parameter_hints_with_resolver(
             declared_barewords.insert(name.clone());
         }
         NodeKind::Use { module, args, .. } if module == "constant" => {
-            declared_barewords.extend(args.iter().filter(|arg| is_identifier(arg)).cloned());
+            declared_barewords.extend(
+                args.iter()
+                    .map(|arg| arg.trim_matches(|c| c == '\'' || c == '"'))
+                    .filter(|arg| is_identifier(arg))
+                    .map(str::to_string),
+            );
         }
         _ => {}
     });
@@ -226,22 +231,35 @@ fn output_builtin(name: &str) -> Option<OutputBuiltin> {
 /// expression split at `*`, `+`, `-` or `%` (`print $a % $b;`). Admit the
 /// object as a handle only when nothing in the file says otherwise.
 fn object_is_proven_handle(object: &Node, args: &[Node], declared: &HashSet<String>) -> bool {
-    if let Some(first) = args.first()
-        && let NodeKind::Unary { op, .. } = &first.kind
-        && matches!(op.as_str(), "*" | "+" | "-" | "%" | "%{}" | "&")
-    {
+    match &object.kind {
+        // `print {$fh} ...` and the standard handles are handles whatever follows.
+        NodeKind::Block { .. } => return true,
+        NodeKind::Identifier { name } if matches!(name.as_str(), "STDOUT" | "STDERR" | "STDIN") => {
+            return true;
+        }
+        _ => {}
+    }
+    if args.first().is_some_and(starts_with_split_operator) {
         return false;
     }
     match &object.kind {
-        NodeKind::Identifier { name } => {
-            if matches!(name.as_str(), "STDOUT" | "STDERR" | "STDIN") {
-                return true;
-            }
-            // A bare word with no list may be a constant from another
-            // module (`print INT_MAX;`); a word declared here is not a handle.
-            !args.is_empty() && !declared.contains(name)
-        }
+        // A bare word with no list may be a constant from another module
+        // (`print INT_MAX;`); a word declared here is not a handle.
+        NodeKind::Identifier { name } => !args.is_empty() && !declared.contains(name),
         _ => true,
+    }
+}
+
+/// A list that starts with what was really the right half of a binary
+/// expression: `print PI * 2;`, `print $a % $b;`, `print INT_MAX x 3;`.
+fn starts_with_split_operator(first: &Node) -> bool {
+    match &first.kind {
+        NodeKind::Unary { op, .. } => matches!(op.as_str(), "*" | "+" | "-" | "%" | "%{}" | "&"),
+        NodeKind::Identifier { name } | NodeKind::FunctionCall { name, .. } => matches!(
+            name.as_str(),
+            "x" | "eq" | "ne" | "lt" | "gt" | "le" | "ge" | "cmp" | "and" | "or" | "xor"
+        ),
+        _ => false,
     }
 }
 
