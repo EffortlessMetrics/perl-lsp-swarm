@@ -1952,23 +1952,13 @@ impl LspServer {
             "textDocument/definition",
             None,
         )?;
-        // The receipt below waits for the first project scan, so that a definition
-        // in another file isn't missed. One settled by the open file needs no wait.
+        // The receipt waits for the first project scan, so that a definition in
+        // another file isn't missed. One settled by the open file needs no wait.
         #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-        if self.index_wait_pending() && !self.cursor_names_another_package(params.as_ref()) {
-            let result = self.handle_definition_inner(params.clone())?;
-            if self.definition_is_settled_by_open_file(params.as_ref(), result.as_ref()) {
-                self.record_navigation_provider_decision_trace(
-                    trace_context.as_ref(),
-                    result.as_ref(),
-                    None,
-                );
-                return Ok(result);
-            }
-        }
-        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-        let semantic_shadow_receipt =
-            params.as_ref().and_then(|params| self.definition_semantic_shadow_receipt(params));
+        let semantic_shadow_receipt = params
+            .as_ref()
+            .filter(|params| !self.open_file_settles_definition(params))
+            .and_then(|params| self.definition_semantic_shadow_receipt(params));
         #[cfg(not(all(feature = "workspace", not(target_arch = "wasm32"))))]
         let semantic_shadow_receipt = None;
         let result = self.handle_definition_inner(params)?;
@@ -3423,6 +3413,16 @@ impl LspServer {
                 }
             })))
         }
+    }
+
+    /// Whether a scan is running and the open file already has the definition.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn open_file_settles_definition(&self, params: &Value) -> bool {
+        self.index_wait_pending()
+            && !self.cursor_names_another_package(Some(params))
+            && self.handle_definition_inner(Some(params.clone())).is_ok_and(|result| {
+                self.definition_is_settled_by_open_file(Some(params), result.as_ref())
+            })
     }
 
     /// Whether a definition answer comes from the open file and can't change once
