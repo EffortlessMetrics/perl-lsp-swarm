@@ -40,7 +40,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Serialize a slice of typed values to a JSON array (#4995).
-#[cfg(feature = "legacy-runner")]
 fn to_json_array<T: serde::Serialize>(values: &[T]) -> Value {
     serde_json::to_value(values).unwrap_or(Value::Array(Vec::new()))
 }
@@ -1976,22 +1975,17 @@ impl LspServer {
     }
 
     /// Handle test discovery request
-    ///
-    /// Slim build: the same empty result as the full build's no-AST fallback.
-    #[cfg(not(feature = "legacy-runner"))]
-    pub(crate) fn handle_test_discovery(
-        &self,
-        _params: Option<Value>,
-    ) -> Result<Option<Value>, JsonRpcError> {
-        Ok(Some(json!([])))
-    }
-
-    /// Handle test discovery request
-    #[cfg(feature = "legacy-runner")]
     pub(crate) fn handle_test_discovery(
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
+        #[cfg(not(feature = "legacy-runner"))]
+        {
+            let _ = params;
+            // Slim build: same empty result as the no-AST fallback below.
+            return Ok(Some(json!([])));
+        }
+        #[cfg(feature = "legacy-runner")]
         if let Some(params) = params {
             let uri = req_uri(&params)?;
 
@@ -2167,11 +2161,29 @@ impl LspServer {
             };
             let mut uris = Vec::new();
             for base in bases {
-                let resolved = base.canonicalize().unwrap_or(base);
-                if let Ok(url) = url::Url::from_file_path(&resolved)
-                    && !uris.contains(&url.to_string())
-                {
-                    uris.push(url.to_string());
+                // A client that opened its folder through a symlink keys its
+                // documents by that spelling (#19930), so try the path as
+                // given, then as spelled under each root, then resolved. A
+                // `..` can only be followed on disk, never in the spelling.
+                let climbs = base.components().any(|part| part == std::path::Component::ParentDir);
+                let resolved = base.canonicalize().ok();
+                let mut paths = Vec::new();
+                if !climbs || resolved.is_none() {
+                    paths.push(base);
+                }
+                if let Some(resolved) = resolved {
+                    paths.extend(workspace_roots.iter().filter_map(|root| {
+                        let inside = resolved.strip_prefix(root.canonicalize().ok()?).ok()?;
+                        Some(root.join(inside))
+                    }));
+                    paths.push(resolved);
+                }
+                for path in paths {
+                    if let Ok(url) = url::Url::from_file_path(&path)
+                        && !uris.contains(&url.to_string())
+                    {
+                        uris.push(url.to_string());
+                    }
                 }
             }
             uris

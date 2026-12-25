@@ -228,17 +228,7 @@ impl DebugAdapter {
         {
             if let Some(stdin) = session.process.stdin.as_mut() {
                 // Frame debugger output so evaluate parsing only considers this request's output.
-                // perl5db's dumper writes a string holding a newline literally
-                // across several lines, and the framed reader keeps lines only,
-                // so the value arrived cut to its last fragment (#19900). For
-                // this one `x`, the dumper's `"` mode writes every control
-                // character as an escape, keeping each element on one line;
-                // the previous mode is restored right after.
-                let commands = vec![
-                    Self::EVALUATE_DUMP_TICK_SET.to_string(),
-                    format!("x {numeric_prefix}{expression}"),
-                    Self::EVALUATE_DUMP_TICK_RESTORE.to_string(),
-                ];
+                let commands = vec![format!("x {numeric_prefix}{expression}")];
                 let query = match frame_binding {
                     Some((generation, session_generation))
                         if session.state == DebugState::Stopped
@@ -475,32 +465,6 @@ impl DebugAdapter {
             message: None,
         }
     }
-
-    /// Debugger line that switches perl5db's dumper (`dumpvar.pl`) to its
-    /// double-quote mode for the next `x`, remembering the user's settings.
-    /// `unctrl` is forced to `quote` as well: with `o quote='` it is `unctrl`,
-    /// which writes a newline as the text `^J` that cannot be told apart.
-    ///
-    /// It also takes out the program's `$SIG{__DIE__}` handler: an expression
-    /// that fails is no failure of the program, whose handler might print or
-    /// exit.
-    pub(super) const EVALUATE_DUMP_TICK_SET: &'static str = concat!(
-        "$DB::dap_saved_tick = $dumpvar::tick; $DB::dap_saved_unctrl = $dumpvar::unctrl; ",
-        "$dumpvar::tick = '\"'; $dumpvar::unctrl = 'quote'; ",
-        "$DB::dap_saved_die = $SIG{__DIE__}; $SIG{__DIE__} = 'DEFAULT'"
-    );
-    /// Debugger line that restores the dumper settings saved by
-    /// [`Self::EVALUATE_DUMP_TICK_SET`] (the dumper's defaults if none). A
-    /// setting the evaluated expression itself changed is kept.
-    pub(super) const EVALUATE_DUMP_TICK_RESTORE: &'static str = concat!(
-        "$dumpvar::tick = defined $DB::dap_saved_tick ? $DB::dap_saved_tick : 'auto' ",
-        "if defined $dumpvar::tick && $dumpvar::tick eq '\"'; ",
-        "$dumpvar::unctrl = defined $DB::dap_saved_unctrl ? $DB::dap_saved_unctrl : 'quote' ",
-        "if defined $dumpvar::unctrl && $dumpvar::unctrl eq 'quote'; ",
-        "if (defined $SIG{__DIE__} && !ref $SIG{__DIE__} && $SIG{__DIE__} eq 'DEFAULT') { ",
-        "if (defined $DB::dap_saved_die) { $SIG{__DIE__} = $DB::dap_saved_die } ",
-        "else { delete $SIG{__DIE__} } }"
-    );
 
     /// Handle setExpression request
     ///

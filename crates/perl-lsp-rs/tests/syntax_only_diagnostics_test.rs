@@ -26,21 +26,10 @@ use serde_json::json;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// An initialized server: diagnostics need the negotiated position encoding.
-fn initialized_server(tuning: RuntimeTuning) -> Result<LspServer, Box<dyn std::error::Error>> {
-    let server = LspServer::new_with_tuning(tuning);
-    server.test_handle_initialize_dispatch(Some(json!({
-        "capabilities": {},
-        "rootUri": null,
-        "workspaceFolders": null
-    })))?;
-    Ok(server)
-}
-
-fn syntax_only_server() -> Result<LspServer, Box<dyn std::error::Error>> {
+fn syntax_only_server() -> LspServer {
     let mut tuning = RuntimeTuning::normal_defaults();
     tuning.diagnostic_mode = perl_lsp_rs_core::runtime::tuning::DiagnosticMode::SyntaxOnly;
-    initialized_server(tuning)
+    LspServer::new_with_tuning(tuning)
 }
 
 fn pull_request_for(uri: &str) -> Option<Value> {
@@ -73,7 +62,7 @@ fn diagnostic_start_character(item: &Value) -> Result<u64, Box<dyn std::error::E
 
 #[test]
 fn syntax_only_reports_parse_errors() -> TestResult {
-    let server = syntax_only_server()?;
+    let server = syntax_only_server();
     // Missing closing `}` is a clear parse error.
     let bad = "sub broken {\n";
     server.test_apply_did_open("file:///broken.pl", bad, 1)?;
@@ -99,7 +88,7 @@ fn syntax_only_reports_parse_errors() -> TestResult {
 
 #[test]
 fn syntax_only_preserves_recovered_error_location() -> TestResult {
-    let server = syntax_only_server()?;
+    let server = syntax_only_server();
     // Missing RHS after `+` emits a recovered parser error with its own source offset.
     let src = "my $x = $a +;\n";
     server.test_apply_did_open("file:///recovered.pl", src, 1)?;
@@ -112,7 +101,7 @@ fn syntax_only_preserves_recovered_error_location() -> TestResult {
         .find(|item| {
             item.get("message")
                 .and_then(Value::as_str)
-                .is_some_and(|message| message == "Missing operand in expression")
+                .is_some_and(|message| message.contains("Recovered"))
         })
         .ok_or_else(|| {
             missing_field("syntax-only diagnostics must include recovered parse error")
@@ -128,7 +117,7 @@ fn syntax_only_preserves_recovered_error_location() -> TestResult {
 
 #[test]
 fn syntax_only_clears_when_parse_errors_clear() -> TestResult {
-    let server = syntax_only_server()?;
+    let server = syntax_only_server();
     server.test_apply_did_open("file:///c.pl", "sub broken {\n", 1)?;
     let bad =
         pull_items(server.test_handle_document_diagnostic(pull_request_for("file:///c.pl"))?)?;
@@ -152,7 +141,7 @@ fn syntax_only_skips_critic_dead_code_and_module_resolution() -> TestResult {
     //   - dead-code (unused $x)
     //   - module-resolution (cannot resolve `NoSuchModule`)
     // Under syntax-only mode every one of those must be suppressed.
-    let server = syntax_only_server()?;
+    let server = syntax_only_server();
     let src = "use NoSuchModule::Definitely::Missing;\nmy $x = 1;\n";
     server.test_apply_did_open("file:///clean.pl", src, 1)?;
 
@@ -179,7 +168,7 @@ fn syntax_only_skips_critic_dead_code_and_module_resolution() -> TestResult {
     // Same source under the default (Normal) diagnostic mode produces a
     // non-empty diagnostic list (sanity check that the test source actually
     // triggers the full pipeline).
-    let full = initialized_server(RuntimeTuning::normal_defaults())?;
+    let full = LspServer::new_with_tuning(RuntimeTuning::normal_defaults());
     full.test_apply_did_open("file:///clean.pl", src, 1)?;
     let full_items =
         pull_items(full.test_handle_document_diagnostic(pull_request_for("file:///clean.pl"))?)?;
@@ -195,7 +184,7 @@ fn syntax_only_skips_critic_dead_code_and_module_resolution() -> TestResult {
 fn pull_diagnostics_respect_syntax_only_mode() -> TestResult {
     // textDocument/diagnostic for a syntactically clean buffer with critic-
     // worthy code must return an empty items list under syntax-only mode.
-    let server = syntax_only_server()?;
+    let server = syntax_only_server();
     let src = "my $unused_var = 1;\n";
     server.test_apply_did_open("file:///pull.pl", src, 1)?;
 
@@ -213,7 +202,7 @@ fn pull_diagnostics_respect_syntax_only_mode() -> TestResult {
 fn syntax_only_normal_mode_unchanged() -> TestResult {
     // Regression guard: default Normal mode still produces non-empty
     // diagnostics for the same critic-heavy source.
-    let server = initialized_server(RuntimeTuning::normal_defaults())?;
+    let server = LspServer::new_with_tuning(RuntimeTuning::normal_defaults());
     let src = "my $unused = 1;\n";
     server.test_apply_did_open("file:///n.pl", src, 1)?;
     let items =

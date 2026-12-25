@@ -550,33 +550,6 @@ impl VariableParser {
                     Some('\\') => result.push('\\'),
                     Some('"') => result.push('"'),
                     Some('\'') => result.push('\''),
-                    // `\x{HH}`: the scope commands write other control bytes
-                    // this way, so a NUL is a NUL, not the text `\x{00}`.
-                    Some('x') if chars.peek() == Some(&'{') => {
-                        let rest: String = chars.clone().skip(1).take(9).collect();
-                        let decoded = rest.split_once('}').and_then(|(hex, _)| {
-                            if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                                return None;
-                            }
-                            u32::from_str_radix(hex, 16)
-                                .ok()
-                                .and_then(char::from_u32)
-                                .map(|c| (c, hex.len()))
-                        });
-                        match decoded {
-                            Some((c, hex_len)) => {
-                                result.push(c);
-                                // Skip `{`, the hex digits and `}`.
-                                for _ in 0..hex_len + 2 {
-                                    chars.next();
-                                }
-                            }
-                            None => {
-                                result.push('\\');
-                                result.push('x');
-                            }
-                        }
-                    }
                     Some(other) => {
                         result.push('\\');
                         result.push(other);
@@ -669,27 +642,6 @@ mod tests {
 
         let result = parser.parse_value("\"line1\\nline2\"", 0);
         assert!(matches!(result, Ok(PerlValue::Scalar(s)) if s.contains('\n')));
-    }
-
-    #[test]
-    fn scope_row_hex_escapes_decode() {
-        let parser = VariableParser::new();
-        for (text, expected) in [
-            (r"'a\x{00}b'", "a\0b"),
-            (r"'\x{1b}\x{7f}'", "\u{1b}\u{7f}"),
-            // An escaped backslash before `x{` is a backslash, then text.
-            (r"'\\x{00}'", "\\x{00}"),
-            // Not a complete escape: kept as text.
-            (r"'\x{zz}'", "\\x{zz}"),
-            (r"'\x{00'", "\\x{00"),
-            (r"'\x{}'", "\\x{}"),
-        ] {
-            assert_eq!(
-                parser.parse_value(text, 0).ok(),
-                Some(PerlValue::Scalar(expected.into())),
-                "{text}"
-            );
-        }
     }
 
     // Unexpanded reference notation is preserved verbatim as a scalar so the

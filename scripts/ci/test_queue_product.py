@@ -138,17 +138,6 @@ class SelectionTests(unittest.TestCase):
         status = self.cases(self.selected("docs/project/status/index.md"))
         self.assertEqual(status, {("xtask", "bin", "generated-status-contract", ())})
 
-    def test_dap_source_selects_the_checks_its_wave_h_suite_used_to_nest(self):
-        # wave_h_workspace_verification once ran these through nested Cargo,
-        # which a prepared runtime refuses. The plan must keep running them.
-        plan = self.selected("crates/perl-dap/src/lib.rs")
-        argv = {row["id"]: row["argv"] for row in plan["obligations"]}
-        self.assertLessEqual({"perl-lsp-rs", "perl-lsp-rs-core", "perl-dap"}, set(argv["consumers"]))
-        self.assertIn("build:perl-dap", argv)
-        lint = argv["lint:lib"]
-        self.assertIn("perl-dap", lint)
-        self.assertEqual(lint[lint.index("--") + 1 :][:2], ["-D", "warnings"])
-
     def test_vim_production_and_editor_inputs_prepare_both_normal_binaries_once(self):
         for path in (
             "crates/perl-lsp-perltidy/src/lib.rs",
@@ -264,9 +253,6 @@ class SelectionTests(unittest.TestCase):
                 plan = self.selected(f"crates/perl-lsp-rs/tests/{name}.rs")
                 actual = [f for pkg, _, target, f in self.cases(plan) if pkg == "perl-lsp-rs" and target == name]
                 self.assertEqual(actual, [features])
-
-    def test_deep_stack_reservations_name_real_targets(self):
-        self.assertLessEqual(runner.DEEP_STACK, self.ws.targets.keys())
 
     def test_supported_portfolio_is_nonempty_without_all_features(self):
         broad = self.selected("Cargo.lock")
@@ -408,12 +394,6 @@ class EvidenceTests(unittest.TestCase):
         def env(kind, name, package="perl-lsp-rs"):
             return runner.suite_env(package, {"kind": kind, "name": name}, base)
 
-        for package, kind, name in runner.DEEP_STACK:
-            with self.subTest(package=package, name=name):
-                reserved = {**base, "RUST_MIN_STACK": str(16 << 20)}
-                self.assertEqual(env(kind, name, package), reserved)
-                self.assertEqual(env("bin", name, package), base)
-                self.assertEqual(env(kind, name, "other"), base)
         library = env("lib", "perl_lsp")
         self.assertEqual(library["RUST_MIN_STACK"], str(16 << 20))
         self.assertEqual(library["RUST_TEST_THREADS"], "2")

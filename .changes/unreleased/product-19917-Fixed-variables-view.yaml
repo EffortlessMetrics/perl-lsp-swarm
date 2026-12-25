@@ -1,9 +1,0 @@
-project: product
-component: Editor behavior
-kind: Fixed
-body: "Viewing variables in the debugger no longer clears the program's error reason `$!`, and references and objects show their type instead of a bare number."
-time: 2026-12-25T07:15:00Z
-custom:
-  PR: "19917"
-  Slug: variables-view-errno-and-references
-  Breaking: "no"

@@ -7,7 +7,7 @@
 use super::BreakpointError;
 use perl_parser::Parser;
 use perl_parser::ast::{Node, NodeKind};
-use perl_position_tracking::LineRecordTable;
+use ropey::Rope;
 
 /// Reason why a breakpoint was rejected or adjusted
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,11 +110,8 @@ struct ByteRange {
 pub struct AstBreakpointValidator {
     /// The parsed AST
     ast: Node,
-    /// Canonical LF-only source rows for the exact parsed text (#10524).
-    ///
-    /// Perl and `perl5db` number lines by LF only, so VT, FF, bare CR, NEL,
-    /// LS, and PS are row content here, never row breaks.
-    lines: LineRecordTable,
+    /// Rope for efficient line/byte position mapping
+    rope: Rope,
     /// Original source code
     source: String,
     /// Byte ranges of POD sections (=head1 ... =cut)
@@ -134,20 +131,9 @@ impl AstBreakpointValidator {
     pub fn new(source: &str) -> Result<Self, BreakpointError> {
         let mut parser = Parser::new(source);
         let ast = parser.parse().map_err(|e| BreakpointError::ParseError(format!("{:?}", e)))?;
-        let lines: LineRecordTable =
-            source.parse().map_err(|e| BreakpointError::ParseError(format!("{e}")))?;
-        Ok(Self::from_parts(ast, lines, source))
-    }
-
-    /// Assemble a validator from its AST and source rows for the same text.
-    fn from_parts(ast: Node, lines: LineRecordTable, source: &str) -> Self {
-        let pod_regions = Self::pod_regions_in(source, &lines);
-        Self { ast, lines, source: source.to_string(), pod_regions }
-    }
-
-    /// The source rows every breakpoint line is resolved against.
-    pub(crate) fn line_table(&self) -> &LineRecordTable {
-        &self.lines
+        let rope = Rope::from_str(source);
+        let pod_regions = Self::find_pod_regions(source);
+        Ok(Self { ast, rope, source: source.to_string(), pod_regions })
     }
 
     /// Scan source text for POD documentation regions.
@@ -155,31 +141,35 @@ impl AstBreakpointValidator {
     /// POD begins with a line matching `=<directive>` (e.g. `=head1`, `=pod`, `=over`)
     /// at column 0 (or after a newline) and ends with `=cut` on its own line.
     /// If no `=cut` is found the POD extends to EOF.
-    #[cfg(test)]
     fn find_pod_regions(source: &str) -> Vec<ByteRange> {
-        match source.parse::<LineRecordTable>() {
-            Ok(lines) => Self::pod_regions_in(source, &lines),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    /// POD regions found by walking the same LF-only rows as breakpoints.
-    fn pod_regions_in(source: &str, lines: &LineRecordTable) -> Vec<ByteRange> {
         let mut regions = Vec::new();
         let mut pod_start: Option<usize> = None;
+        let mut offset = 0;
 
-        for record in lines.records() {
-            let line = record.content_str(source).unwrap_or_default();
+        // Track whether each segment is followed by a newline. split('\n')
+        // drops the delimiter, so the last segment of a file that doesn't end
+        // with a newline has no trailing '\n' to account for (#2394).
+        let lines: Vec<&str> = source.split('\n').collect();
+        let last_idx = lines.len().saturating_sub(1);
+
+        for (i, line) in lines.iter().enumerate() {
             let trimmed = line.trim_end_matches('\r');
             if pod_start.is_some() {
                 // We are inside a POD section -- look for =cut
-                if trimmed == "=cut"
-                    && let Some(start) = pod_start.take()
-                {
-                    regions.push(ByteRange { start, end: record.content_end_byte() });
+                if trimmed == "=cut" {
+                    let end = offset + line.len();
+                    if let Some(start) = pod_start.take() {
+                        regions.push(ByteRange { start, end });
+                    }
                 }
             } else if Self::is_pod_directive(trimmed) {
-                pod_start = Some(record.start_byte());
+                pod_start = Some(offset);
+            }
+            // +1 for the '\n' delimiter, except the last segment when the
+            // source does not end with '\n'.
+            offset += line.len();
+            if i < last_idx || source.ends_with('\n') {
+                offset += 1;
             }
         }
 
@@ -211,9 +201,19 @@ impl AstBreakpointValidator {
 
     /// Get the line range (start byte, end byte) for a given 1-based line number
     fn line_byte_range(&self, line: i64) -> Option<(usize, usize)> {
-        let line_idx = usize::try_from((line - 1).max(0)).ok()?;
-        let record = self.lines.record(line_idx)?;
-        Some((record.start_byte(), record.separator_end_byte()))
+        let line_idx = (line - 1).max(0) as usize;
+        if line_idx >= self.rope.len_lines() {
+            return None;
+        }
+
+        let line_start = self.rope.line_to_byte(line_idx);
+        let line_end = if line_idx + 1 < self.rope.len_lines() {
+            self.rope.line_to_byte(line_idx + 1)
+        } else {
+            self.rope.len_bytes()
+        };
+
+        Some((line_start, line_end))
     }
 
     /// Check if a line contains only comments or whitespace
@@ -784,112 +784,5 @@ mod tests {
     #[test]
     fn test_find_pod_regions_empty_source() {
         assert!(AstBreakpointValidator::find_pod_regions("").is_empty());
-    }
-}
-
-/// #10524: breakpoint rows follow the canonical LF-only source geometry.
-///
-/// Perl itself (and `perl5db`, which binds `b LINE`) numbers source lines by
-/// LF only. VT, FF, bare CR, NEL, LS, and PS are ordinary content, so a row
-/// that holds one of them must not shift every later breakpoint line.
-#[cfg(test)]
-mod lf_source_line_tests {
-    use super::*;
-    use perl_tdd_support::must;
-
-    /// Separators Ropey treats as line breaks but Perl does not.
-    const NON_LF_BREAKS: &[(&str, &str)] = &[
-        ("form feed", "\u{000C}"),
-        ("vertical tab", "\u{000B}"),
-        ("bare CR", "\r"),
-        ("NEL", "\u{0085}"),
-        ("line separator", "\u{2028}"),
-        ("paragraph separator", "\u{2029}"),
-    ];
-
-    #[test]
-    fn non_lf_separator_on_its_own_row_does_not_shift_later_breakpoints() {
-        for (name, sep) in NON_LF_BREAKS {
-            // The separator sits inside a comment row, so Ropey would split that
-            // row in two while Perl keeps one row.
-            let source = format!("my $a = 1;\n# a{sep}# b\nmy $b = 2;\nprint $b;\n");
-            let validator = must(AstBreakpointValidator::new(&source));
-            // Perl line 3 is `my $b = 2;` and line 4 is `print $b;`.
-            assert!(validator.validate(3).verified, "{name}: line 3 is code");
-            assert!(validator.validate(4).verified, "{name}: line 4 is code");
-            // Line 2 is one comment row containing the separator.
-            assert!(!validator.validate(2).verified, "{name}: line 2 is not code");
-            // The empty terminal row after the final LF exists (unlike
-            // `str::lines()`), and nothing lies past it.
-            assert_eq!(
-                validator.validate(5).reason,
-                Some(ValidationReason::BlankLine),
-                "{name}: line 5 is the empty row after the final LF"
-            );
-            // Five LF rows: four lines plus the empty row after the final LF.
-            assert_eq!(
-                validator.validate(6).reason,
-                Some(ValidationReason::LineOutOfRange),
-                "{name}: no extra rows are invented"
-            );
-        }
-    }
-
-    #[test]
-    fn non_lf_separator_inside_a_code_row_keeps_the_row_whole() {
-        for (name, sep) in NON_LF_BREAKS {
-            // A comment containing the separator, then code on the same LF row
-            // would be wrong Perl; instead put code before the separator.
-            let source = format!("my $a = 1;{sep}# tail\nprint $a;\n");
-            let validator = must(AstBreakpointValidator::new(&source));
-            assert!(validator.validate(1).verified, "{name}: line 1 starts with code");
-            assert!(validator.validate(2).verified, "{name}: line 2 is code");
-            assert_eq!(
-                validator.validate(4).reason,
-                Some(ValidationReason::LineOutOfRange),
-                "{name}: the separator does not add a row"
-            );
-        }
-    }
-
-    #[test]
-    fn pod_after_a_form_feed_row_still_rejects_by_lf_row() {
-        let source = "my $a = 1;\n\u{000C}\n=pod\n\ntext\n\n=cut\n\nprint $a;\n";
-        let validator = must(AstBreakpointValidator::new(source));
-        assert_eq!(validator.validate(5).reason, Some(ValidationReason::PodLine));
-        assert!(validator.validate(9).verified, "line 9 is `print $a;`");
-    }
-
-    /// Owner control: the validator resolves rows only through the table it
-    /// was given. A deliberately wrong table that splits the form-feed byte
-    /// into its own row (the Ropey geometry) must move the verdicts with it,
-    /// so a second private line scanner cannot hide behind matching output.
-    #[test]
-    fn rows_come_from_the_supplied_line_table() {
-        use perl_position_tracking::{LineRecord, SeparatorKind};
-
-        let source = "my $a = 1;\n\u{000C}my $b = 2;\n";
-        let canonical: LineRecordTable = must(source.parse());
-        assert_eq!(canonical.line_count(), 3);
-
-        // Byte 11 is the form feed; pretend it ends a row.
-        let wrong = must(LineRecordTable::try_from_records(
-            source.len(),
-            vec![
-                must(LineRecord::new(0, 10, 11, SeparatorKind::Lf)),
-                must(LineRecord::new(11, 11, 12, SeparatorKind::Lf)),
-                must(LineRecord::new(12, 22, 23, SeparatorKind::Lf)),
-                must(LineRecord::new(23, 23, 23, SeparatorKind::None)),
-            ],
-        ));
-
-        let ast = must(Parser::new(source).parse());
-        let real = AstBreakpointValidator::from_parts(ast.clone(), canonical, source);
-        let fake = AstBreakpointValidator::from_parts(ast, wrong, source);
-
-        assert!(real.validate(2).verified, "canonical: line 2 holds `my $b`");
-        assert!(!fake.validate(2).verified, "wrong table: line 2 is only the form feed");
-        assert!(fake.validate(3).verified, "wrong table: `my $b` moved to line 3");
-        assert_eq!(real.validate(4).reason, Some(ValidationReason::LineOutOfRange));
     }
 }

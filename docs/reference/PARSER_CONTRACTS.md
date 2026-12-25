@@ -600,8 +600,8 @@ back to positional source scans otherwise.
 
 | Consumer | Boundary | Call site | Detection method | Column-0 enforced? | EOF fallback? |
 |---|---|---|---|---|---|
-| DAP breakpoint validator | POD | `crates/perl-dap/src/breakpoint/validator.rs` (`pod_regions_in`, over the `LineRecordTable` rows) + `is_pod_directive` | LF-only row scan; opens on any `=<letter>`, closes on a line equal to `=cut` | **yes** (strict) | yes |
-| DAP breakpoint validator | heredoc body | `crates/perl-dap/src/breakpoint/validator.rs` (`is_inside_heredoc_interior_node`) | reads `Heredoc.body_span` AST metadata | n/a | n/a |
+| DAP breakpoint validator | POD | `crates/perl-dap/src/breakpoint/validator.rs:144` (`find_pod_regions`) + `:175` (`is_pod_directive`) | line scan; opens on any `=<letter>`, closes on a line equal to `=cut` | **yes** (strict) | yes (`:166`) |
+| DAP breakpoint validator | heredoc body | `crates/perl-dap/src/breakpoint/validator.rs:263` (`is_inside_heredoc_interior_node`) | reads `Heredoc.body_span` AST metadata | n/a | n/a |
 | Native formatter | POD | `crates/perl-lsp-perltidy/src/native.rs:1655` (`literal_preserve_region`) + `:1817` (`is_pod_start`) | line scan; `trim_start()` then a **closed set** of standard directives | **no** (lenient) | implicit (scans every line) |
 | Native formatter | data section | `crates/perl-lsp-perltidy/src/native.rs:1661` | exact `__DATA__`/`__END__` match after `trim_start().trim_end()` | **no** (lenient) | n/a |
 | Native formatter | heredoc / regex / subst / qw | `crates/perl-lsp-perltidy/src/native.rs:1754` (`token_literal_preserve_region_overlapping`) | token byte-span overlap (`token.start < range_end && token.end > range_start`) | n/a | n/a |

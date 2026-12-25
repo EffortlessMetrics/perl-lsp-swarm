@@ -68,7 +68,17 @@ fn test_dap_initialize() {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
             );
-            assert_eq!(body.get("supportsConditionalBreakpoints"), Some(&json!(true)), "#8988");
+            // #9578: the optional breakpoint capability rows fail closed from
+            // the single breakpoint authority — the catalog rows stay
+            // advertised but cannot widen the wire. `unwrap_or(true)` so a
+            // missing key fails this assertion instead of passing vacuously.
+            assert!(
+                !body
+                    .get("supportsConditionalBreakpoints")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                "supportsConditionalBreakpoints must be false (#9578)"
+            );
             // #9573: hover is advertised false until a pure selected-frame
             // inspection path exists. `unwrap_or(true)` so a missing key fails
             // this assertion instead of passing vacuously.

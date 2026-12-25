@@ -1,9 +1,0 @@
-project: product
-component: Editor behavior
-kind: Added
-body: "Breakpoints can now stop at a given hit, such as `3`, `>= 3` or `%3`."
-time: 2026-12-25T06:00:00Z
-custom:
-  PR: "19906"
-  Slug: hit-count-breakpoints
-  Breaking: "no"

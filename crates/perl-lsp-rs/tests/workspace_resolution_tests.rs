@@ -504,3 +504,92 @@ fn system_inc_opt_in_only() {
 
     // This ensures network filesystem blocking is avoided by default
 }
+
+/// A project folder opened through a symlink gets answers under the path the
+/// client opened, never the resolved one (#19930).
+#[cfg(unix)]
+#[test]
+fn project_opened_through_a_symlink_keeps_the_opened_path() -> Result<(), Box<dyn std::error::Error>>
+{
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let real = base.join("project");
+    std::fs::create_dir_all(real.join("lib/Linked"))?;
+    std::fs::create_dir_all(real.join("extra/Linked"))?;
+    std::fs::create_dir_all(real.join("bin"))?;
+    std::fs::write(real.join("lib/Linked/Mod.pm"), "package Linked::Mod;\nsub run { 1 }\n1;\n")?;
+    std::fs::write(real.join("extra/Linked/Extra.pm"), "package Linked::Extra;\n1;\n")?;
+    let script =
+        "use FindBin;\nuse lib \"$FindBin::Bin/../extra\";\nuse Linked::Mod;\nuse Linked::Extra;\n";
+    std::fs::write(real.join("bin/app.pl"), script)?;
+    let opened = base.join("opened");
+    std::os::unix::fs::symlink(&real, &opened)?;
+    let uri = |path: &str| {
+        url::Url::from_file_path(opened.join(path))
+            .map(|url| url.to_string())
+            .map_err(|()| format!("not an absolute path: {path}"))
+    };
+
+    let (server, _buffer) = create_test_server();
+    let root_uri = uri("")?.trim_end_matches('/').to_string();
+    send_request(
+        &server,
+        "initialize",
+        Some(JsonRpcId::Integer(1)),
+        json!({
+            "workspaceFolders": [{ "uri": root_uri, "name": "opened" }],
+            "capabilities": {}
+        }),
+    )
+    .ok_or("initialize must answer")?;
+    send_request(&server, "initialized", None, json!({}));
+
+    // The unsaved text has a finding that the text on disk doesn't.
+    let unsaved = format!("{script}open FH, '<', 'input.txt';\nprint <FH>;\n");
+    send_request(
+        &server,
+        "textDocument/didOpen",
+        None,
+        json!({ "textDocument": {
+            "uri": uri("bin/app.pl")?, "languageId": "perl", "version": 1, "text": unsaved
+        }}),
+    );
+
+    for (line, module) in [(2, "lib/Linked/Mod.pm"), (3, "extra/Linked/Extra.pm")] {
+        let answer = send_request(
+            &server,
+            "textDocument/definition",
+            Some(JsonRpcId::Integer(10 + line)),
+            json!({
+                "textDocument": { "uri": uri("bin/app.pl")? },
+                "position": { "line": line, "character": 8 }
+            }),
+        )
+        .ok_or("definition must answer")?;
+        let targets: Vec<&str> = answer
+            .as_array()
+            .ok_or("definition must be a list")?
+            .iter()
+            .filter_map(|target| target["targetUri"].as_str().or(target["uri"].as_str()))
+            .collect();
+        assert_eq!(targets, [uri(module)?], "definition of {module}");
+    }
+
+    // The same open file, named relative to the project or by its real path.
+    for target in ["bin/app.pl".to_string(), real.join("bin/app.pl").display().to_string()] {
+        let answer = send_request(
+            &server,
+            "workspace/executeCommand",
+            Some(JsonRpcId::Integer(20)),
+            json!({ "command": "perl.runCritic", "arguments": [target] }),
+        )
+        .ok_or("runCritic must answer")?;
+        assert!(
+            answer["violations"].as_array().is_some_and(|found| found
+                .iter()
+                .any(|v| v["policy"] == "native.io.bareword_filehandle")),
+            "runCritic on {target} must check the unsaved text: {answer}"
+        );
+    }
+    Ok(())
+}

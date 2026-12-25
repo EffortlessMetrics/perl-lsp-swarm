@@ -3,21 +3,38 @@
 //! with an uncaught `die`, and that the program runs to termination without
 //! stopping when the filter is not enabled.
 //!
+//! `dap.exceptions.die` was implemented (`exception_break_on_die` mutex flag
+//! toggled by `handle_set_exception_breakpoints`, reader checks `exception_re`)
+//! but had `maturity = "not_proven"` in `features.toml` because no E2E fixture
+//! drove a real `perl -d` session through the feature path. These tests close
+//! that gap.
+//!
 //! The behaviours under proof:
 //!
-//! 1. **Default (no filter)**: the program terminates and no `stopped` event is
-//!    emitted. Termination is a required witness: a session that hangs instead
-//!    of terminating fails the test.
+//! 1. **Default (no filter)** — the die propagates, the program terminates, and
+//!    no `stopped` event is emitted.  Proves the feature is strictly opt-in and
+//!    cannot change default debugging behaviour.  Termination is a required
+//!    witness: a session that hangs instead of terminating fails the test.
 //!
-//! 2. **Die filter enabled**: `stopped(reason="exception")` is emitted at the
-//!    line where `die` was called, and the program goes on dying only after the
-//!    client continues.
+//! 2. **Die filter enabled** — a `stopped(reason="exception")` event is emitted
+//!    before `terminated`, and the adapter's cached stack frame points to the
+//!    source line where `die` was called.  Proves the complete E2E path from
+//!    protocol filter to output reader detection to stopped event.
 //!
-//! 3. **Lookalike output (negative row, #9081)**: the same text shape printed
+//! 3. **Lookalike output (negative row, #9081)** — the same text shape printed
 //!    to stderr without `die` semantics must NOT produce an exception stop.
 //!
-//! `dap_crash_and_exit_e2e.rs` covers the call stack, the variables, caught
-//! exceptions, `warn` and exit codes.
+//! Claim boundary: stock `perl -d` has no stop-on-die primitive — an uncaught
+//! `die` terminates the process, and the reader attributes the exception from
+//! the bare ` at FILE line N.` line that perl5db's `__DIE__` handler prints
+//! (a `print` of identical text never fires the handler; an `eval`-caught die
+//! propagates silently). The `stopped(reason="exception")` is therefore an
+//! output-attributed stop at process end, not a resumable pre-mortem
+//! suspension; the full inspectable-suspension contract remains with #9081,
+//! which keeps `dap.exceptions.die` at `not_proven`. `warn` fires perl5db's
+//! sibling `__WARN__` handler with an indistinguishable suffix line — that
+//! warn/die stream ambiguity is part of the residual #9081 warn-filter claim,
+//! not something these tests assert away.
 
 // Tests skip when `perl` is unavailable; the skip must be visible in CI logs.
 #![allow(clippy::print_stderr)]
@@ -41,8 +58,12 @@ const DIE_LINE: u64 = 5;
 /// Perl script that calls `die` on line 5.
 ///
 /// The die message is deliberately token-free (`"boom"`): it contains none of
-/// the trigger words (`died`/`panic`/`uncaught exception`) in the reader's
-/// `exception_re`, so detection cannot depend on the text.
+/// the trigger words (`died`/`panic`/`uncaught exception`) baked into the
+/// reader's `exception_re`. Detection must instead attribute the uncaught die
+/// from the signal real `perl -d` produces — the bare ` at FILE line N.` line
+/// printed by perl5db's `__DIE__` handler — so the fixture cannot collude
+/// with the implementation's own trigger words. A detection path that only
+/// fires on those words fails these tests.
 ///
 /// Line 4 (`my $x = 42;`) is the first executable line, where `perl -d`
 /// always pauses implicitly.  `configurationDone` sends `c` from that point,
@@ -152,7 +173,10 @@ fn test_die_without_exception_filter_runs_to_termination() -> TestResult {
 /// the adapter's cached stack frame must point to the source file and the line
 /// where `die` was called.
 ///
-/// The program must still be waiting there: it ends only once told to continue.
+/// This closes the not-proven gap for `dap.exceptions.die`: the protocol path
+/// (`setExceptionBreakpoints` → `exception_break_on_die` flag) is wired to the
+/// output reader's `exception_re` detection, and the stopped event reaches the
+/// client.
 #[test]
 fn test_die_with_exception_filter_stops_and_provides_frame() -> TestResult {
     if !perl_available() {
@@ -183,6 +207,9 @@ fn test_die_with_exception_filter_stops_and_provides_frame() -> TestResult {
         stopped.reason
     );
 
+    // The adapter caches the stack frame from the die location in the reader
+    // thread.  A `stackTrace` request must return it even though the Perl
+    // process may already have exited by the time the test runs.
     let (_, source_path, frame_line) = session.stack_trace(stopped.thread_id)?;
 
     // Source path must reference the script we launched.
@@ -201,8 +228,9 @@ fn test_die_with_exception_filter_stops_and_provides_frame() -> TestResult {
          got line {frame_line}"
     );
 
-    // The uncaught die ends the program once it continues.
-    session.continue_exec(stopped.thread_id)?;
+    // The exception stop must be followed by real program termination: the
+    // uncaught die ends the debuggee, and the adapter must observe it. A
+    // timeout here means the stop was emitted but the run never completed.
     session.drain_until_event("terminated")?;
 
     // Clean up: disconnect tears the session down (terminated already seen).
@@ -248,8 +276,8 @@ fn test_die_via_filter_options_also_stops() -> TestResult {
         stopped.reason
     );
 
-    // Same termination witness as the `filters` path.
-    session.continue_exec(stopped.thread_id)?;
+    // Same termination witness as the `filters` path: the stop must be
+    // followed by observed program end.
     session.drain_until_event("terminated")?;
 
     session.disconnect()?;
@@ -263,7 +291,9 @@ fn test_die_via_filter_options_also_stops() -> TestResult {
 ///
 /// The lookalike line matches `error_re` (`boom at <script> line N.`), so a
 /// detection path keyed on output text alone would raise a spurious
-/// `stopped(reason="exception")`. This run must reach `terminated` with no `stopped` event.
+/// `stopped(reason="exception")`. Real attribution requires the perl5db
+/// `__DIE__`-handler suffix line that only a genuine uncaught die produces,
+/// so this run must reach `terminated` with no `stopped` event.
 #[test]
 fn test_die_filter_ignores_lookalike_stderr_output() -> TestResult {
     if !perl_available() {
@@ -291,7 +321,7 @@ fn test_die_filter_ignores_lookalike_stderr_output() -> TestResult {
     assert!(
         !outcome.saw_stopped,
         "lookalike stderr output must NOT produce a `stopped` event — only a real \
-         uncaught die may stop"
+         uncaught die (perl5db-handler-attributed) may stop"
     );
     assert!(
         outcome.saw_terminated,

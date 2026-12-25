@@ -131,8 +131,6 @@ use crate::features::{
     type_hierarchy::TypeHierarchyProvider,
 };
 
-#[cfg(feature = "legacy-runner")]
-use crate::protocol::document_not_found_error;
 use crate::{
     // Import fallback implementations
     fallback::text::extract_text_based_code_lenses,
@@ -140,7 +138,7 @@ use crate::{
     // Note: JsonRpcError, JsonRpcRequest, JsonRpcResponse are pub use'd above
     protocol::{
         CONTENT_MODIFIED, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, REQUEST_CANCELLED,
-        cancelled_response_with_method, enhanced_error,
+        cancelled_response_with_method, document_not_found_error, enhanced_error,
     },
     state::{
         ClientCapabilities, DocumentState, ServerConfig, WorkspaceConfig,
@@ -2737,11 +2735,9 @@ model = "gpt-4"
             );
         }
         server.refresh_ai_backend();
-        assert_eq!(
+        assert!(
             server.ai_backend().is_some(),
-            cfg!(feature = "ai-provider"),
-            "accepted trusted activation with usable transport must still construct, \
-             except in a slim build, which has no provider to construct",
+            "accepted trusted activation with usable transport must still construct",
         );
         Ok(())
     }

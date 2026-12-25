@@ -89,13 +89,32 @@ say "Done";
                 .ok_or("Expected breakpoints array")?;
             assert_eq!(breakpoints.len(), 3);
 
-            // Every entry is stored, however complex its condition. Whether it
-            // is set is for the debugger to say once a program runs.
-            for breakpoint in breakpoints {
-                assert_eq!(breakpoint.get("verified").and_then(Value::as_bool), Some(false));
-                assert!(breakpoint.get("id").is_some(), "{breakpoint}");
-                assert!(breakpoint.get("line").is_some(), "{breakpoint}");
-            }
+            // #9578: conditional support is floored, so the two entries
+            // carrying `condition` — no matter how complex the expression —
+            // are refused per item with the conditional floor refusal instead
+            // of being stored, while the plain entry keeps its store identity.
+            assert_eq!(breakpoints[0].get("verified").and_then(Value::as_bool), Some(false));
+            let rejected_message = breakpoints[0]
+                .get("message")
+                .and_then(Value::as_str)
+                .ok_or("rejected entry must carry a message")?;
+            assert!(
+                rejected_message.contains("supportsConditionalBreakpoints"),
+                "expected the #9578 conditional floor refusal, got {rejected_message:?}"
+            );
+            // The plain entry keeps its store identity (its `verified` status
+            // still depends on AST validation of the line, as before).
+            assert!(breakpoints[1].get("id").is_some(), "stored plain entry keeps its id");
+            assert!(breakpoints[1].get("line").is_some());
+            assert_eq!(breakpoints[2].get("verified").and_then(Value::as_bool), Some(false));
+            let rejected_message_late = breakpoints[2]
+                .get("message")
+                .and_then(Value::as_str)
+                .ok_or("third rejected entry must carry a message")?;
+            assert!(
+                rejected_message_late.contains("supportsConditionalBreakpoints"),
+                "expected the #9578 conditional floor refusal on the third entry, got                  {rejected_message_late:?}"
+            );
         }
         _ => return Err("Expected successful setBreakpoints response".into()),
     }

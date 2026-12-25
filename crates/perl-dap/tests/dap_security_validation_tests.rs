@@ -45,9 +45,6 @@ fn test_path_validation_safe_relative_paths() -> TestResult {
 #[test]
 fn test_path_validation_parent_traversal_attempts() -> TestResult {
     let workspace = temp_workspace()?;
-    // macOS temporary directories sit behind a link (/var), which would turn
-    // this into the symlink case.
-    let workspace_root = workspace.path().canonicalize()?;
 
     // Malicious paths with parent directory references
     let malicious_paths =
@@ -55,13 +52,13 @@ fn test_path_validation_parent_traversal_attempts() -> TestResult {
 
     for path_str in malicious_paths {
         let path = PathBuf::from(path_str);
-        let result = validate_path(&path, &workspace_root);
+        let result = validate_path(&path, workspace.path());
 
         assert!(
             result.is_err(),
             "Parent traversal path '{}' should be rejected (workspace: {}), result: {:?}",
             path_str,
-            workspace_root.display(),
+            workspace.path().display(),
             result
         );
 
@@ -69,9 +66,6 @@ fn test_path_validation_parent_traversal_attempts() -> TestResult {
             Err(
                 SecurityError::PathTraversalAttempt(_) | SecurityError::PathOutsideWorkspace(_),
             ) => {}
-            // On macOS /etc is itself a link, so leaving through it is reported
-            // as a symlink escape.
-            Err(SecurityError::SymlinkOutsideWorkspace(_)) if cfg!(target_os = "macos") => {}
             Err(error) => {
                 return Err(format!(
                     "Expected PathTraversalAttempt or PathOutsideWorkspace error for '{path_str}', got: {error:?}"
