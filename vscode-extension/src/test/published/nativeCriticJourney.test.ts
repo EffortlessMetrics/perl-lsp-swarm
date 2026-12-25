@@ -23,8 +23,8 @@ import { scanServerProcessIdentities, withTimeout, type ReceiptValue } from './j
  * diagnostics, in Run Critic and in quick fixes, and none of it changes when Perl::Critic is
  * installed. This is a bounded part of the full installed critic closeout in #6992.
  *
- * The retired-settings test needs #19817. The unopened-file test needs `perl.runCritic` to give
- * unopened files the same rule names as open ones (#6969), which #19213 does not do yet.
+ * The retired-settings test needs #19817. The unopened-file test needs #19845, which is stacked on
+ * #19213.
  */
 
 const SOURCE = [
