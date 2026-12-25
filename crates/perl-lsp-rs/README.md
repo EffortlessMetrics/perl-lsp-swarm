@@ -1,7 +1,8 @@
 # perl-lsp-rs
 
 Use this crate when you need the internal implementation library behind the
-public `perllsp` Cargo entry.
+public `perllsp` Cargo entry. To install or configure the language server, start
+with the product documentation at [`perllsp`](https://docs.rs/perllsp).
 
 ## When to use this crate
 

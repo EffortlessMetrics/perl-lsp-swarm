@@ -8,6 +8,7 @@ development_repository = "EffortlessMetrics/perl-lsp-swarm"
 [server]
 primary_executable = "perllsp"
 cargo_package = "perllsp"
+documentation_url = "https://docs.rs/perllsp"
 package_manifest = "crates/perllsp/Cargo.toml"
 implementation_crate = "perl-lsp-rs"
 implementation_manifest = "crates/perl-lsp-rs/Cargo.toml"

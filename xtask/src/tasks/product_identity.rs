@@ -9,6 +9,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+#[path = "product_identity_docs.rs"]
+mod docs;
+
 const CONTRACT_PATH: &str = "policy/product-identity.toml";
 const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
@@ -43,6 +46,7 @@ struct ProductIdentity {
 struct ServerIdentity {
     primary_executable: String,
     cargo_package: String,
+    documentation_url: String,
     package_manifest: PathBuf,
     implementation_crate: String,
     implementation_manifest: PathBuf,
@@ -225,6 +229,18 @@ fn validate_contract(
         &contract.server.package_manifest,
         &contract.server.implementation_manifest,
         &contract.server.implementation_crate,
+    )?;
+
+    docs::validate(
+        repo_root,
+        &docs::DocumentationIdentity {
+            documentation_url: &contract.server.documentation_url,
+            cargo_package: &contract.server.cargo_package,
+            package_manifest: &contract.server.package_manifest,
+            implementation_manifest: &contract.server.implementation_manifest,
+            public_repository_url: &public_repository_url,
+        },
+        &primary_manifest,
     )?;
 
     if contract.debug_adapter.maturity != "preview" {
