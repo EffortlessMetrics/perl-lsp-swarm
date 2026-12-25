@@ -1,5 +1,11 @@
 # Staged workflow composition for explicit qualification
 
+> **Historical rehearsal.** The [native event perimeter](queue-event-perimeter.md)
+> and [activation checklist](merge-queue-activation.md) supersede this proposal.
+> Keep the old patches and owner evidence for comparison. Do not apply those
+> patches or install their publishers during the native cutover.
+
+
 This branch composes #18066's adapter, #18069's admission/publication source at
 `a2a0ab9a9c2ab16f0672eee3269efd7a09560683`, #18063's source perimeter, and
 the two generated-PR dispatch repairs. It imports the bounded H/S bridge dependency

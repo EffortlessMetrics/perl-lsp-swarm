@@ -88,11 +88,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up Rust
-        uses: ./.github/actions/setup-rust
-        with:
-          cache: true
-          cache-key-suffix: main-history-event
+      - name: Build the standalone history observer
+        run: |
+          /usr/bin/python3 -I scripts/ci/queue_tool_build.py \
+            --bin main-history-event --work "$RUNNER_TEMP/history-tool"
 
       - name: Classify the delivered push event
         id: classify
@@ -131,7 +130,7 @@ jobs:
           # The verdict is recorded rather than raised here so the receipt is
           # always uploaded, including — especially — when the detector is red.
           set +e
-          cargo run --locked -p xtask --bin main-history-event -- "${arguments[@]}"
+          "$RUNNER_TEMP/history-tool/target/debug/main-history-event" "${arguments[@]}"
           status=$?
           set -e
           echo "status=${status}" >> "${GITHUB_OUTPUT}"

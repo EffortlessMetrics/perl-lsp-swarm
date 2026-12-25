@@ -18,8 +18,8 @@ use super::model::{
     Registration, RegistrationState,
 };
 
-const FEATURES_TOML: &str = "features.toml";
-const GATE_POLICY_YAML: &str = ".ci/gate-policy.yaml";
+pub(super) const FEATURES_TOML: &str = "features.toml";
+pub(super) const GATE_POLICY_YAML: &str = ".ci/gate-policy.yaml";
 const FUZZ_TARGETS_DIR: &str = "fuzz/fuzz_targets";
 const FUZZ_CARGO_TOML: &str = "fuzz/Cargo.toml";
 
@@ -928,6 +928,21 @@ fn code_only(text: &str) -> Result<String, ActivationError> {
     Ok(code)
 }
 
+const FEATURE_ASSIGNMENT: &str = "feature=\"";
+
+/// A cheap necessary condition, never a classification. Masking replaces
+/// non-code with spaces, so it cannot introduce a missing literal `cfg`.
+/// Joining attribute lines and squeezing can remove whitespace even inside
+/// the search token. Check the suffix at every quote with that same rule.
+/// Comments, strings and all possible matches still go to the full scanner.
+fn may_gate_feature(text: &str) -> bool {
+    text.contains("cfg")
+        && text.split_inclusive('"').any(|part| {
+            let mut suffix = non_whitespace(part).rev();
+            FEATURE_ASSIGNMENT.chars().rev().all(|ch| suffix.next() == Some(ch))
+        })
+}
+
 /// Every feature name this file gates on.
 ///
 /// Only forms that actually gate compilation count: an outer or inner
@@ -945,6 +960,10 @@ fn code_only(text: &str) -> Result<String, ActivationError> {
 /// test API.
 fn gated_features(text: &str) -> Result<BTreeSet<String>, ActivationError> {
     let mut found = BTreeSet::new();
+
+    if !may_gate_feature(text) {
+        return Ok(found);
+    }
 
     // `code` has comment and literal bodies blanked (same length, same line
     // breaks), so a `cfg!(` or `#[cfg(` that appears only inside a comment
@@ -1005,13 +1024,17 @@ fn gated_features(text: &str) -> Result<BTreeSet<String>, ActivationError> {
     Ok(found)
 }
 
+fn non_whitespace(value: &str) -> impl DoubleEndedIterator<Item = char> {
+    value.chars().filter(|character| !character.is_whitespace())
+}
+
 fn squeeze(value: &str) -> String {
-    value.chars().filter(|character| !character.is_whitespace()).collect()
+    non_whitespace(value).collect()
 }
 
 /// Pull every `feature="NAME"` out of already-whitespace-squeezed text.
 fn extract_feature_names(squeezed: &str, out: &mut BTreeSet<String>) {
-    for rest in squeezed.split("feature=\"").skip(1) {
+    for rest in squeezed.split(FEATURE_ASSIGNMENT).skip(1) {
         if let Some(name) = rest.split('"').next()
             && !name.is_empty()
         {
@@ -2439,6 +2462,43 @@ mod tests {
         let expected = BTreeSet::from(["simd".to_string()]);
         if actual != expected {
             return Err(format!("expected {expected:?}, got {actual:?}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gate_prefilter_respects_squeezed_assignments_and_literal_cfg() -> Result<(), String> {
+        for source in [
+            "let feature = \"demo\";",
+            "#[cfg(test)]",
+            "#[cfg(unix)]\nlet feature = enabled;",
+            "cfg!(featureish = \"demo\")",
+        ] {
+            if may_gate_feature(source) {
+                return Err(format!("unnecessary scan for {source:?}"));
+            }
+        }
+        for open in ["#[cfg(", "#![cfg(", "#[cfg_attr(", "#![cfg_attr(", "cfg!("] {
+            for gap in ["", " ", "\t", "\r\n", "\u{2003}"] {
+                let key = ["f", "e", "a", "t", "u", "r", "e", "=", ""].join(gap);
+                let source = format!("// ─ λ\n{open}{key}\"demo\")]");
+                let names = gated_features(&source).map_err(|e| e.to_string())?;
+                if names != BTreeSet::from(["demo".to_owned()]) {
+                    return Err(format!("lost gate in {source:?}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plausible_assignments_in_comments_and_strings_still_require_code() -> Result<(), String> {
+        let source = r##"/* #[cfg(feature = "comment")] */
+let data = r#"cfg!(feature = "string")"#;
+let live = cfg!(feature = "live");"##;
+        let names = gated_features(source).map_err(|e| e.to_string())?;
+        if names != BTreeSet::from(["live".to_owned()]) {
+            return Err(format!("unexpected gates {names:?}"));
         }
         Ok(())
     }

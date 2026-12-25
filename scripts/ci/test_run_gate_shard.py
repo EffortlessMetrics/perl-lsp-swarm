@@ -342,69 +342,171 @@ def workflow_job_block(workflow_text: str, job: str) -> str:
         offset = next_nl + 1
 
 
-def source_commit_api_combined_tree_wiring_errors(workflow_text: str) -> list[str]:
-    """Return structural gaps that would let ledger drift land un-rechecked."""
+def source_commit_api_rollback_errors(workflow_text: str) -> list[str]:
+    """The manual diagnostic and dormant rollback job must stay usable (#19862)."""
     errors: list[str] = []
-    on_start = workflow_text.find("\non:\n")
-    if on_start < 0:
-        return ["workflow has no on: block"]
-    on_end = workflow_text.find("\nconcurrency:\n", on_start)
-    on_block = workflow_text[on_start : on_end if on_end > 0 else on_start + 800]
-    if "merge_group:" not in on_block:
-        errors.append("workflow on: is missing merge_group")
-    if not re.search(r"push:\s*\n\s*branches:\s*\[\s*main,\s*master\s*\]", on_block):
-        errors.append("workflow on: is missing push to main/master")
+    # The legacy runner supports installations without PyYAML. Match the entire
+    # trigger block, including the immutable dispatch inputs, not a substring.
+    lines = [
+        line.rstrip()
+        for line in workflow_text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    events = []
+    active = False
+    for line in lines:
+        if not line.startswith(" "):
+            active = bool(re.match(r"^['\"]?on['\"]?\s*:", line))
+        if active and not line.startswith("        description:"):
+            events.append(line)
+    if events != [
+        "on:",
+        "  workflow_dispatch:",
+        "    inputs:",
+        "      base_sha:",
+        "        required: true",
+        "        type: string",
+        "      head_sha:",
+        "        required: true",
+        "        type: string",
+    ]:
+        errors.append("legacy CI must require a manual base and head only")
     try:
         job = workflow_job_block(workflow_text, COMBINED_TREE_JOB)
+        shards = workflow_job_block(workflow_text, "merge-gate-shards")
     except ValueError:
-        return errors + [f"job {COMBINED_TREE_JOB} is missing"]
-    if_match = re.search(r"^    if: >-\n(?P<body>(?:      .+\n)+)", job, re.M)
-    if_body = if_match.group("body") if if_match else ""
-    if "github.event_name == 'merge_group'" not in if_body:
-        errors.append("combined-tree job if: is missing merge_group")
-    if "github.event_name == 'push'" not in if_body:
-        errors.append("combined-tree job if: is missing push")
-    if "refs/heads/main" not in if_body or "refs/heads/master" not in if_body:
-        errors.append("combined-tree job if: is missing push to main/master")
-    if "github.event_name == 'pull_request'" in if_body:
-        errors.append("combined-tree job must not be pull_request-gated")
-    if "continue-on-error: true" in job:
-        errors.append("combined-tree job must not continue-on-error")
-    if COMBINED_TREE_COMMAND not in job:
-        errors.append(f"combined-tree job must run {COMBINED_TREE_COMMAND}")
-    if "ledger count drifted" in job:
-        errors.append("combined-tree annotation must not label every failure as count drift")
-    if "::error title=source_commit_api_check::source-commit API ledger check failed" not in job:
-        errors.append("combined-tree annotation must be generic and point at checker output")
-    if "see checker output for the failure" not in job:
-        errors.append("combined-tree annotation must send readers to the checker output")
-    checkout_refs = [
+        return errors + ["missing rollback or manual shard job"]
+
+    guard = (
+        "    if: >-\n"
+        "      github.event_name == 'merge_group' ||\n"
+        "      (github.event_name == 'push' && "
+        "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))\n"
+        "    steps:"
+    )
+    if guard not in job:
+        errors.append("rollback guard must cover merge groups and protected pushes")
+    if "continue-on-error:" in job or job.count("if:") != 1:
+        errors.append("rollback steps must be unconditional and blocking")
+    ref = "${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}"
+    if (
+        not re.search(r"(?m)^        uses: actions/checkout@[a-f0-9]{40}\b", job)
+        or re.findall(r"(?m)^          ref: (.*)$", job) != [ref]
+        or re.findall(r"(?m)^          TREE_SHA: (.*)$", job) != [ref]
+        or re.findall(r"(?m)^          EVENT_NAME: (.*)$", job) != ["${{ github.event_name }}"]
+        or re.search(r"(?m)^          (repository|path):", job)
+    ):
+        errors.append("rollback must check out and diagnose the evaluated tree")
+
+    # A command fragment can survive a commented exit, an early success or
+    # a status overwrite. Check the actual run block, including the exit path.
+    script = [
         line.strip()
-        for line in job.splitlines()
-        if line.strip().startswith("ref: ")
+        for line in job.partition("        run: |\n")[2].splitlines()
+        if line.startswith("          ") and line.strip()
     ]
-    if not checkout_refs:
-        errors.append("combined-tree job has no checkout ref")
-    else:
-        checkout_ref = checkout_refs[0]
-        if "github.event.merge_group.head_sha" not in checkout_ref:
-            errors.append("combined-tree checkout must name merge_group.head_sha")
-        if "github.sha" not in checkout_ref:
-            errors.append("combined-tree checkout must name github.sha for push")
-        if "github.event.pull_request.head.sha" in checkout_ref:
-            errors.append("combined-tree job must not check out the PR head")
-    shards_start = workflow_text.find("  merge-gate-shards:\n")
-    if shards_start < 0:
-        errors.append("merge-gate-shards job is missing")
-        return errors
-    shards_end = workflow_text.find("    permissions:\n", shards_start)
-    shards_matrix = workflow_text[shards_start:shards_end]
-    if "source_commit_api_check" not in shards_matrix:
-        errors.append("merge-gate-shards matrix dropped source_commit_api_check")
-    shards_header = workflow_text[shards_start : shards_start + 1200]
-    shards_if = re.search(r"^    if: (?P<body>.+)$", shards_header, re.M)
-    if shards_if and "github.event_name == 'pull_request'" in shards_if.group("body"):
-        errors.append("merge-gate-shards if: must not be pull_request-only")
+    expected = [
+        "set +e",
+        COMBINED_TREE_COMMAND,
+        "status=$?",
+        "set -e",
+        'if [ "$status" -ne 0 ]; then',
+        'echo "::error title=source_commit_api_check::source-commit API ledger check failed '
+        'on the ${EVENT_NAME} tree (${TREE_SHA}); see checker output for the failure."',
+        'exit "$status"',
+        "fi",
+    ]
+    if script[:3] != expected[:3]:
+        errors.append("rollback must run the checker and capture its status")
+    elif script[3:5] != expected[3:5] or script[6:] != expected[6:]:
+        errors.append("rollback must propagate the checker status")
+    elif script[5] != expected[5]:
+        errors.append("rollback diagnostic must point to the actual checker output")
+
+    meta = re.search(r"(?m)^          - name: meta\n            gates: (.+)$", shards)
+    if not meta or meta.group(1).split().count("source_commit_api_check") != 1:
+        errors.append("manual meta shard must include the checker exactly once")
+    checkout = shards.partition("    steps:\n")[2].partition("      - name:")[0]
+    if (
+        not re.search(r"(?m)^      - uses: actions/checkout@[a-f0-9]{40}\b", checkout)
+        or re.findall(r"(?m)^          ref: (.*)$", checkout) != ["${{ github.sha }}"]
+        or re.search(
+            r"(?m)^        (if|continue-on-error):|^          (repository|path):", checkout
+        )
+    ):
+        errors.append("manual shard must check out the dispatch SHA")
+    expected_guard = (
+        "needs.draft-pr-check.outputs.run_ci == 'true' && "
+        "needs.preflight-latest-check.outputs.is_latest == 'true'"
+    )
+    if re.findall(r"(?m)^    if: (.*)$", shards) != [expected_guard] or re.search(
+        r"(?m)^    continue-on-error:", shards
+    ):
+        errors.append("manual shard must retain its dispatch guard and blocking status")
+    try:
+        step = extract_gate_shard_runner_step(shards)
+    except ValueError:
+        return errors + ["missing manual runner step"]
+    header, _, body = step.partition("        run: |\n")
+    if re.search(r"(?m)^        (if|continue-on-error):", header) or re.findall(
+        r"(?m)^        shell: (.*)$", header
+    ) != ["bash"]:
+        errors.append("manual runner must always block on failure")
+    if re.findall(r"(?m)^          SHARD_GATES: (.*)$", header) != [
+        "${{ matrix.gates }}"
+    ] or re.findall(r"(?m)^          SHARD_NAME: (.*)$", header) != ["${{ matrix.name }}"]:
+        errors.append("manual runner must use the declared matrix")
+    # This is one reviewed Bash program. Match complete commands, including the
+    # prelude that sets the subject and can otherwise reassign the matrix gates.
+    # Fold only the workflow's indented continuations. Keep quoted text intact.
+    # Bash ignores a backslash inside a comment. Preserve that newline so it
+    # cannot absorb the next executable command during normalization.
+    program = re.sub(r"(?m)^ *#.*$", "", body)
+    commands = [
+        line.lstrip()
+        for line in re.sub(r" \\\n +", " ", program).splitlines()
+        if line.strip()
+    ]
+    dispatch = [
+        "set +e",
+        "(",
+        "while true; do",
+        "sleep 30",
+        '''printf 'ci-gate shard %s still running at %s\\n' "$SHARD_NAME" '''
+        '''"$(date -u +'%Y-%m-%dT%H:%M:%SZ')"''',
+        "done",
+        ") &",
+        "heartbeat_pid=$!",
+        """trap 'kill "$heartbeat_pid" 2>/dev/null || true' EXIT""",
+        '''subject_sha="$(git rev-parse 'HEAD^{commit}')"''',
+        "rm -rf target/receipts/shards target/receipts/shard-summaries "
+        "target/receipts/logs target/receipts/artifacts target/receipts/gate-failure-digest.md "
+        "target/policy/non-rust-inventory.md target/policy/non-rust-inventory.json "
+        '|| { echo "::error::cannot clear cache-restored target/receipts surfaces (#12085); '
+        'refusing to run the shard over possibly stale logs/artifacts"; exit 1; }',
+        "mkdir -p target/receipts/shards target/receipts/shard-summaries",
+        "timeout --signal=TERM --kill-after=30s 1800s python3 scripts/ci/run_gate_shard.py "
+        "--xtask target/debug/xtask --gate-policy .ci/gate-policy.yaml "
+        "--receipt-dir target/receipts/shards "
+        '--summary "target/receipts/shard-summaries/${SHARD_NAME}.json" '
+        '--subject-sha "$subject_sha" --clean-restored-receipts $SHARD_GATES',
+    ]
+    if commands[: len(dispatch)] != dispatch:
+        errors.append("manual runner must dispatch the matrix gates")
+    elif commands[len(dispatch) :] != [
+        "status=$?",
+        'case "$status" in',
+        "124)",
+        'echo "::error::Shard hit the 30m inner watchdog; completed receipts '
+        'and the partial shard summary remain available"',
+        ";;",
+        "137|143)",
+        'echo "::error::Shard was cancelled by the runner or process group (exit $status)"',
+        ";;",
+        "esac",
+        'exit "$status"',
+    ]:
+        errors.append("manual runner must propagate checker failure")
     return errors
 
 
@@ -881,56 +983,182 @@ class GateShardTests(unittest.TestCase):
         runner_invocation = runner_step[invocation_start:invocation_end]
         self.assertIn("--gate-policy .ci/gate-policy.yaml", runner_invocation)
 
-    def test_source_commit_api_check_is_wired_for_merge_group_and_push(self) -> None:
+    def test_source_commit_api_manual_diagnostic_and_rollback(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual([], source_commit_api_combined_tree_wiring_errors(workflow))
+        self.assertEqual([], source_commit_api_rollback_errors(workflow))
 
-    def test_source_commit_api_combined_tree_wiring_rejects_pr_only_and_head_checkout(
-        self,
-    ) -> None:
+    def test_source_commit_api_rejects_automatic_legacy_runs_and_broken_rollback(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual([], source_commit_api_combined_tree_wiring_errors(workflow))
-        mutants = {
-            "drop-merge-group-trigger": workflow.replace("  merge_group: {}\n", "", 1),
-            "drop-merge-group-if": workflow.replace(
-                "github.event_name == 'merge_group' ||\n", "", 1
+        self.assertEqual([], source_commit_api_rollback_errors(workflow))
+        for trigger in ("pull_request", "merge_group", "push"):
+            with self.subTest(trigger=trigger):
+                mutant = workflow.replace(
+                    "on:\n  workflow_dispatch:", f"on:\n  {trigger}: {{}}\n  workflow_dispatch:", 1
+                )
+                self.assertNotEqual(workflow, mutant)
+                self.assertEqual(
+                    ["legacy CI must require a manual base and head only"],
+                    source_commit_api_rollback_errors(mutant),
+                )
+
+        # Mutate only the intended job. Identical snippets occur in unrelated jobs.
+        rollback = workflow_job_block(workflow, COMBINED_TREE_JOB)
+        shards = workflow_job_block(workflow, "merge-gate-shards")
+        runner = extract_gate_shard_runner_step(shards)
+        for job, old, new, reason in (
+            (rollback, "github.event_name == 'merge_group' ||", "false ||", "rollback guard"),
+            (rollback, "github.event_name == 'push'", "false", "rollback guard"),
+            (rollback, "refs/heads/master", "refs/heads/staging", "rollback guard"),
+            (
+                rollback,
+                "uses: actions/checkout@",
+                "uses: actions/cache@",
+                "rollback must check out",
             ),
-            "drop-push-if": workflow.replace(
-                "(github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))",
-                "false",
-                1,
+            (rollback, "TREE_SHA:", "# TREE_SHA:", "rollback must check out"),
+            (rollback, "EVENT_NAME:", "# EVENT_NAME:", "rollback must check out"),
+            (
+                rollback,
+                "EVENT_NAME: ${{ github.event_name }}",
+                "EVENT_NAME: main",
+                "rollback must check out",
             ),
-            "wrong-command": workflow.replace(
-                COMBINED_TREE_COMMAND, "python3 scripts/ci/missing.py", 1
+            (rollback, COMBINED_TREE_COMMAND, "true", "rollback must run"),
+            (rollback, "set +e", "exit 0\n          set +e", "rollback must run"),
+            (rollback, 'exit "$status"', '# exit "$status"', "rollback must propagate"),
+            (rollback, "status=$?", "status=$?\n          status=0", "rollback must propagate"),
+            (
+                rollback,
+                "github.event.merge_group.head_sha",
+                "github.event.pull_request.head.sha",
+                "rollback must check out",
             ),
-            "pr-head-checkout": workflow.replace(
-                "ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}",
+            (
+                rollback,
+                "    timeout-minutes:",
+                "    continue-on-error: true\n    timeout-minutes:",
+                "rollback steps",
+            ),
+            (rollback, 'exit "$status"', "exit 0", "rollback must propagate"),
+            (
+                rollback,
+                "source-commit API ledger check failed",
+                "ledger count drifted",
+                "rollback diagnostic",
+            ),
+            (
+                runner,
+                "        shell: bash",
+                "        if: false\n        shell: bash",
+                "manual runner must always",
+            ),
+            (
+                runner,
+                "        shell: bash",
+                "        continue-on-error: true\n        shell: bash",
+                "manual runner must always",
+            ),
+            (runner, "${{ matrix.gates }}", "fmt", "manual runner must use"),
+            (runner, "shell: bash", "shell: python", "manual runner must always"),
+            (
+                runner,
+                "python3 scripts/ci/run_gate_shard.py",
+                "echo python3 scripts/ci/run_gate_shard.py",
+                "manual runner must dispatch",
+            ),
+            (
+                runner,
+                "timeout --signal=TERM",
+                "exit 0\n          timeout --signal=TERM",
+                "manual runner must dispatch",
+            ),
+            (runner, "$SHARD_GATES", "fmt", "manual runner must dispatch"),
+            (
+                runner,
+                "$SHARD_GATES",
+                "$SHARD_GATES; : $SHARD_GATES",
+                "manual runner must dispatch",
+            ),
+            (
+                runner,
+                '--subject-sha "$subject_sha"',
+                '--subject-sha "wrong"',
+                "manual runner must dispatch",
+            ),
+            (
+                runner,
+                "timeout --signal=TERM",
+                "SHARD_GATES=fmt\n          timeout --signal=TERM",
+                "manual runner must dispatch",
+            ),
+            (
+                runner,
+                'summary remain available"',
+                'summary remain available"; exit 0',
+                "manual runner must propagate",
+            ),
+            (
+                runner,
+                '(exit $status)"',
+                '(exit $status)"; status=0',
+                "manual runner must propagate",
+            ),
+            (runner, "137|143)", "*) exec true ;; 137|143)", "manual runner must propagate"),
+            (
+                runner,
+                'case "$status" in',
+                '# note \\\n          exit 0\n          case "$status" in',
+                "manual runner must propagate",
+            ),
+            (runner, 'exit "$status"', "exit 0", "manual runner must propagate"),
+            (shards, "source_commit_api_check ", "", "manual meta shard"),
+            (
+                shards,
+                "uses: actions/checkout@",
+                "uses: actions/cache@",
+                "manual shard must check out",
+            ),
+            (shards, "    if: needs.", "    if: false && needs.", "manual shard must retain"),
+            (
+                shards,
+                "    strategy:",
+                "    continue-on-error: true\n    strategy:",
+                "manual shard must retain",
+            ),
+            (
+                shards,
+                "ref: ${{ github.sha }}",
                 "ref: ${{ github.event.pull_request.head.sha }}",
-                1,
+                "manual shard must check out",
             ),
-            "continue-on-error": workflow.replace(
-                f"  {COMBINED_TREE_JOB}:\n",
-                f"  {COMBINED_TREE_JOB}:\n    continue-on-error: true\n",
-                1,
+            (
+                shards,
+                "    if: needs.",
+                "    if: github.event_name == 'pull_request' && needs.",
+                "manual shard must retain",
             ),
-            "drop-matrix-gate": workflow.replace("source_commit_api_check ", "", 1),
-            "count-drift-annotation": workflow.replace(
-                "source-commit API ledger check failed on the ${EVENT_NAME} tree (${TREE_SHA}); see checker output for the failure.",
-                "ledger count drifted on the ${EVENT_NAME} tree (${TREE_SHA}). The checker names the ledger file, compatibility_baseline value, and per-file counts.",
-                1,
-            ),
-        }
-        for name, mutant in mutants.items():
-            with self.subTest(mutant=name):
-                self.assertNotEqual(
-                    mutant,
-                    workflow,
-                    "mutant must change the workflow",
+        ):
+            with self.subTest(job=job.splitlines()[0], change=old):
+                mutant = workflow.replace(job, job.replace(old, new, 1), 1)
+                self.assertNotEqual(workflow, mutant)
+                errors = source_commit_api_rollback_errors(mutant)
+                self.assertEqual(1, len(errors), errors)
+                self.assertTrue(errors[0].startswith(reason), errors)
+
+    def test_source_commit_api_counts_guarded_calls_as_canonical(self) -> None:
+        ledger = ledger_checker.tomllib.loads(ledger_checker.LEDGER.read_text(encoding="utf-8"))
+        canonical, compatibility, calls = ledger_checker.declared_apis(ledger)
+        for name in ("index_initial_file_if_absent", "index_live_file_with_guard"):
+            with self.subTest(method=name):
+                methods = calls.findall(
+                    f"index.{name}(url,text);"
+                    f"index.{name}_extra(url,text);"
+                    "index.index_file(url,text);"
                 )
-                self.assertTrue(
-                    source_commit_api_combined_tree_wiring_errors(mutant),
-                    "mutant must fail the combined-tree wiring contract",
-                )
+                self.assertEqual(methods, [name, "index_file"])
+                self.assertIn(name, canonical)
+                self.assertNotIn(name, compatibility)
+                self.assertIn("index_file", compatibility)
 
     def test_compatibility_baseline_mismatch_names_ledger_file_and_per_file_counts(
         self,

@@ -6,9 +6,36 @@
 //! while the server is still processing an earlier version.
 
 use serde_json::json;
+use std::time::Instant;
 
 mod common;
 use common::{initialize_lsp, send_notification, send_request, start_lsp_server};
+
+// A read admitted during a burst can legitimately be cancelled as stale.
+// Wait once for the final generation, without serializing the edits.
+fn await_generation(
+    server: &common::LspServer,
+    uri: &str,
+    expected: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + common::adaptive_timeout();
+    let mut last = None;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let Some(ready) = common::read_notification_for_uri(
+            server,
+            "perl-lsp/active-document-ready",
+            uri,
+            remaining,
+        ) else {
+            break;
+        };
+        last = ready.pointer("/params/generation").and_then(serde_json::Value::as_u64);
+        if last == Some(expected) {
+            return Ok(());
+        }
+    }
+    Err(format!("expected {uri} ready at generation {expected}, last observed {last:?}").into())
+}
 
 /// Send rapid sequential didChange notifications and verify the server
 /// resolves to the latest version without errors.
@@ -37,7 +64,7 @@ fn test_rapid_did_change_resolves_to_latest() -> Result<(), Box<dyn std::error::
     );
 
     // Send rapid sequential didChange notifications (versions 2-6)
-    // Each replaces the full document content with a different value.
+    // Each replacement has a unique variable, visible in the hover result.
     // The generation counter should ensure only the final version persists.
     for version in 2..=6 {
         send_notification(
@@ -51,15 +78,15 @@ fn test_rapid_did_change_resolves_to_latest() -> Result<(), Box<dyn std::error::
                         "version": version
                     },
                     "contentChanges": [
-                        { "text": format!("my $value = {};\n", version) }
+                        { "text": format!("my $value_{version} = {version};\nprint $value_{version};\n") }
                     ]
                 }
             }),
         );
     }
 
-    // Request hover on the document — the server must respond without error,
-    // proving that the rapid changes did not corrupt internal state.
+    await_generation(&server, uri, 6)?;
+    // Hover on the use site, which has a different binding in every edit.
     let response = send_request(
         &server,
         json!({
@@ -68,16 +95,21 @@ fn test_rapid_did_change_resolves_to_latest() -> Result<(), Box<dyn std::error::
             "method": "textDocument/hover",
             "params": {
                 "textDocument": { "uri": uri },
-                "position": { "line": 0, "character": 4 }
+                "position": { "line": 1, "character": 7 }
             }
         }),
     );
 
-    // The hover may return null (no hover info for a simple variable) or a
-    // valid hover result — either is acceptable. What matters is no error.
     assert!(
         response.get("error").is_none(),
         "Hover after rapid changes should not produce an error: {response:?}"
+    );
+
+    let hover = common::test_utils::semantic::hover_content(&response)
+        .ok_or_else(|| format!("expected a variable hover, got {response:?}"))?;
+    assert!(
+        hover.contains("Scalar Variable") && hover.contains("$value_6"),
+        "expected the final binding, got {hover:?}"
     );
 
     Ok(())
@@ -139,6 +171,7 @@ fn test_incremental_edits_no_state_corruption() -> Result<(), Box<dyn std::error
         }),
     );
 
+    await_generation(&server, uri, 3)?;
     // Request document symbols to verify the server sees the renamed sub
     let response = send_request(
         &server,
@@ -157,17 +190,18 @@ fn test_incremental_edits_no_state_corruption() -> Result<(), Box<dyn std::error
         "documentSymbol after full-document edits should not error: {response:?}"
     );
 
-    // If we got symbols back, verify the sub name reflects the latest edit
-    if let Some(result) = response.get("result")
-        && let Some(symbols) = result.as_array()
-        && let Some(first) = symbols.first()
-    {
-        let name = first.get("name").and_then(|n| n.as_str()).unwrap_or("");
-        assert_eq!(
-            name, "greet",
-            "Symbol name should reflect the latest full-document edit, got: {name}"
-        );
-    }
+    let symbols = response["result"]
+        .as_array()
+        .ok_or_else(|| format!("expected a symbol list, got {response:?}"))?;
+    assert_eq!(
+        symbols.first().and_then(|symbol| symbol["name"].as_str()),
+        Some("greet"),
+        "expected the renamed subroutine in {symbols:?}"
+    );
+    assert!(
+        !symbols.iter().any(|symbol| symbol["name"] == "hello"),
+        "stale subroutine survived the rename: {symbols:?}"
+    );
 
     Ok(())
 }

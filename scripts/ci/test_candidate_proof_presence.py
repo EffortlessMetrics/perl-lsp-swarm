@@ -265,17 +265,34 @@ class MainExitCodeTests(unittest.TestCase):
             self.assertEqual(code, 2)
 
 
+RUST_PROOFS = (
+    "ux_regression_gate_workflow_policy",
+    "perl_version_matrix_cache_contract",
+    "ci_nightly_cache_contract",
+    "public_api_pr_gating_workflow",
+    "corpus_windows_reparse_cache_contract",
+)
+EXPECTED_PROOFS = (
+    *((name, f"xtask/tests/{name}.rs") for name in RUST_PROOFS),
+    ("public_api_label_stub", "scripts/tests/test-public-api-label.sh"),
+    ("public_api_ratchet", "scripts/tests/test-public-api-ratchet.sh"),
+    ("agent_nextest_recipe", "scripts/tests/test_just_agent_nextest.py"),
+)
+
+
+def proofs(workflow: str) -> list[tuple[str, str]]:
+    return re.findall(r"(?m)^[ \t]*--proof[ \t]+([A-Za-z0-9_]+)=(\S+)", workflow)
+
+
 class RepositoryContractTests(unittest.TestCase):
     """Bind the guard to the real workflow so the two cannot drift apart."""
 
     def setUp(self) -> None:
         self.workflow = (REPO_ROOT / WORKFLOW_PATH).read_text(encoding="utf-8")
-        self.proofs = re.findall(
-            r"--proof\s+([A-Za-z0-9_]+)=(\S+)", self.workflow
-        )
+        self.proofs = proofs(self.workflow)
 
     def test_workflow_declares_proofs(self) -> None:
-        self.assertGreaterEqual(len(self.proofs), 7, self.proofs)
+        self.assertCountEqual(self.proofs, EXPECTED_PROOFS)
 
     def test_the_guard_comes_from_the_effective_workflow_revision(self) -> None:
         """The stale heads this repair targets carry no copy of the guard.
@@ -373,14 +390,19 @@ class RepositoryContractTests(unittest.TestCase):
                         presence.DECLARED_BUT_MISSING,
                     )
 
-    def test_every_proof_path_is_watched_on_pull_request_and_push(self) -> None:
-        for _identifier, path in self.proofs:
-            with self.subTest(path=path):
-                self.assertGreaterEqual(
-                    self.workflow.count(f"- '{path}'"),
-                    2,
-                    f"{path} must be watched on pull_request and push",
-                )
+    def test_workflow_policy_remains_manual_only(self) -> None:
+        # Native selection is exercised for every declaration in
+        # test_native_public_api. This manual fallback also runs without PyYAML.
+        events = []
+        active = False
+        for line in self.workflow.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if not line.startswith(" "):
+                active = bool(re.match(r"""^['"]?on['"]?\s*:""", line))
+            if active:
+                events.append(line.rstrip())
+        self.assertEqual(events, ["on:", "  workflow_dispatch:"])
 
 
 if __name__ == "__main__":

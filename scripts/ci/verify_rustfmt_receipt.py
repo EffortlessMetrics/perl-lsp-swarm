@@ -82,6 +82,49 @@ def metadata_path(root: Path, value: object, label: str) -> str:
     return relative.as_posix()
 
 
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise VerificationError("duplicate field in formatter receipt")
+    return fields
+
+
+def verify_command(record: object, command: list[str], label: str, **fields: str) -> None:
+    expected = {
+        "command": command,
+        "exit_code": 0,
+        "signal": None,
+        "spawn_error": None,
+        "timed_out": False,
+        "stdout_truncated": False,
+        "stderr_truncated": False,
+        **fields,
+    }
+    # Ordinary Python equality conflates JSON false, 0 and 0.0.
+    if canonical_json(record) != canonical_json(expected):
+        raise VerificationError(f"{label} must record the expected command and a complete successful process")
+
+
+def verify_probes(args: argparse.Namespace, records: object) -> None:
+    identity = [
+        ["git", "rev-parse", "HEAD^{commit}"],
+        ["git", "rev-parse", "HEAD^{tree}"],
+        ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+    ]
+    versions = [[str(args.rustfmt), "--version"], [str(args.cargo), "--version"]]
+    if not getattr(args, "formatter_only", False):
+        versions.append([str(args.rustc), "-Vv"])
+    metadata = [
+        str(args.cargo), "metadata", "--no-deps", "--locked", "--format-version", "1",
+        "--manifest-path", "Cargo.toml",
+    ]
+    commands = [*identity, *versions, metadata, *identity]
+    if not isinstance(records, list) or len(records) != len(commands):
+        raise VerificationError("formatter probes must cover the selected tools and both checkout observations")
+    for index, command in enumerate(commands):
+        verify_command(records[index], command, f"formatter probe {index + 1}")
+
+
 def derive_cargo_inventory(cargo: Path, root: Path) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     output = run(
         [str(cargo), "metadata", "--no-deps", "--locked", "--format-version", "1"],
@@ -183,7 +226,7 @@ def verify(args: argparse.Namespace) -> None:
     if receipt_path.stat().st_size > 16 * 1024 * 1024:
         raise VerificationError("receipt exceeds 16 MiB verification bound")
     try:
-        receipt: object = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt: object = json.loads(receipt_path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise VerificationError(f"receipt parse failed: {error}") from error
     if not isinstance(receipt, dict):
@@ -232,18 +275,24 @@ def verify(args: argparse.Namespace) -> None:
 
     cargo_version = run([str(args.cargo), "--version"], root)
     rustfmt_version = run([str(args.rustfmt), "--version"], root)
-    rustc_version = run([str(args.rustc), "-Vv"], root)
     if inputs.get("cargo_version") != cargo_version or inputs.get("rustfmt_version") != rustfmt_version:
         raise VerificationError("selected tool version mismatch")
-    if inputs.get("rustc_version_verbose") != rustc_version:
-        raise VerificationError("selected rustc version mismatch")
-    release = next((line.removeprefix("release: ") for line in rustc_version.splitlines() if line.startswith("release: ")), None)
     try:
         pinned_channel = tomllib.loads((root / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     except (OSError, UnicodeError, tomllib.TOMLDecodeError, KeyError, TypeError) as error:
         raise VerificationError(f"repository toolchain pin is invalid: {error}") from error
-    if pinned_channel != PINNED_RUST_RELEASE or release != pinned_channel:
-        raise VerificationError("selected Rust toolchain is not pinned release 1.100.0")
+    if pinned_channel != PINNED_RUST_RELEASE:
+        raise VerificationError("repository toolchain is not pinned release 1.100.0")
+    if getattr(args, "formatter_only", False):
+        if inputs.get("tool_mode") != "formatter-only" or "rustc_version_verbose" in inputs:
+            raise VerificationError("expected a compiler-free formatter receipt")
+    else:
+        rustc_version = run([str(args.rustc), "-Vv"], root)
+        if inputs.get("rustc_version_verbose") != rustc_version or "tool_mode" in inputs:
+            raise VerificationError("selected rustc version mismatch")
+        release = next((line.removeprefix("release: ") for line in rustc_version.splitlines() if line.startswith("release: ")), None)
+        if release != pinned_channel:
+            raise VerificationError("selected Rust toolchain is not pinned release 1.100.0")
 
     workspace = receipt.get("workspace", {})
     if not isinstance(workspace, dict):
@@ -255,7 +304,8 @@ def verify(args: argparse.Namespace) -> None:
         raise VerificationError("workspace manifests, targets, and runs must be nonempty")
     if not all(isinstance(row, dict) for rows in (manifests, targets, runs) for row in rows):
         raise VerificationError("workspace manifests, targets, and runs must contain objects")
-    if workspace.get("manifest_count") != len(manifests) or workspace.get("target_count") != len(targets):
+    counts = [workspace.get("manifest_count"), workspace.get("target_count")]
+    if canonical_json(counts) != canonical_json([len(manifests), len(targets)]):
         raise VerificationError("workspace counts are incoherent")
     manifest_names = [
         require_nonempty_string(row, "manifest", "workspace manifest identity")
@@ -264,14 +314,6 @@ def verify(args: argparse.Namespace) -> None:
     manifest_packages = [
         require_nonempty_string(row, "package", "workspace manifest package")
         for row in manifests
-    ]
-    run_names = [
-        require_nonempty_string(row, "manifest", "formatter run manifest identity")
-        for row in runs
-    ]
-    run_packages = [
-        require_nonempty_string(row, "package", "formatter run package")
-        for row in runs
     ]
     manifest_identities = set(zip(manifest_packages, manifest_names, strict=True))
     if len(set(manifest_names)) != len(manifests) or len(set(manifest_packages)) != len(manifests):
@@ -300,12 +342,18 @@ def verify(args: argparse.Namespace) -> None:
         raise VerificationError("receipt workspace manifests do not match current cargo metadata")
     if targets != authoritative_targets:
         raise VerificationError("receipt workspace targets do not match current cargo metadata")
-    if (
-        run_names != manifest_names
-        or run_packages != manifest_packages
-        or any(row.get("status") != "pass" for row in runs)
-    ):
+    verify_probes(args, receipt.get("commands"))
+    if len(runs) != len(manifests):
         raise VerificationError("each manifest must have exactly one successful run")
+    for row, manifest, package in zip(runs, manifest_names, manifest_packages, strict=True):
+        verify_command(
+            row,
+            [str(args.cargo), "fmt", "--manifest-path", manifest, "--", "--check"],
+            f"formatter run for {manifest}",
+            manifest=manifest,
+            package=package,
+            status="pass",
+        )
     if receipt.get("findings") != [] or receipt.get("instrument_failures") != []:
         raise VerificationError("passing receipt contains findings or instrument failures")
     if receipt.get("findings_truncated") is not False:
@@ -320,7 +368,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--candidate-tree-sha", required=True)
     parser.add_argument("--producer", type=Path, required=True)
     parser.add_argument("--rustfmt", type=Path, required=True)
-    parser.add_argument("--rustc", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--rustc", type=Path)
+    mode.add_argument("--formatter-only", action="store_true")
     parser.add_argument("--cargo", type=Path, required=True)
     return parser.parse_args(argv)
 
