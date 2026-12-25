@@ -1,166 +1,79 @@
-name: Windows package install test
+name: Windows package evidence test
 
-# By hand only. Installs the public v0.17.0 Windows ZIP through this
-# repository's Scoop, Chocolatey and Cargo Binstall definitions, runs the
-# programs, and uninstalls them. Read-only: publishes nothing.
+# By hand only. Runs release.yml's own packaging and evidence steps on native
+# Windows with placeholder executables. Read-only: publishes nothing.
 on:
-  workflow_dispatch:
-    inputs:
-      fixed_sha:
-        description: Commit whose package definitions must work (#19923)
-        default: 000dffc4adc868982067ade39a2ffe8600294c3b
-        type: string
-      before_sha:
-        description: Commit whose definitions are expected to fail
-        default: 37463ae79dead60f7b9b8e0d9ddd25b45292ffe6
-        type: string
+  workflow_dispatch: {}
 
 permissions:
   contents: read
 
-env:
-  VERSION: 0.17.0
-  ZIP: perllsp-0.17.0-x86_64-pc-windows-msvc.zip
-  ZIP_SHA: 679cd43780d36cb2a980a42804905d24d2c76b0a3e2deaa3cd344daece87f7dd
-
 jobs:
-  install:
-    name: ${{ matrix.tool }} (${{ matrix.side }})
-    runs-on: windows-2025
-    timeout-minutes: 20
+  evidence:
+    name: ${{ matrix.os }} (${{ matrix.side }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        tool: [scoop, chocolatey, binstall]
+        os: [windows-2025, windows-11-arm]
         side: [fixed, before]
     defaults:
       run:
-        shell: pwsh
+        shell: bash
+    env:
+      TARGET: ${{ matrix.os == 'windows-11-arm' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
+      VERSION: 0.18.0-rc.1
+      USE_CROSS: 'false'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ matrix.side == 'fixed' && inputs.fixed_sha || inputs.before_sha }}
-
-      - name: Describe the machine and render the definitions
+          ref: ${{ matrix.side == 'fixed' && '000dffc4adc868982067ade39a2ffe8600294c3b' || '37463ae79dead60f7b9b8e0d9ddd25b45292ffe6' }}
+      - name: Extract the two release steps and make inputs
         run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          "arch=$env:PROCESSOR_ARCHITECTURE pwsh=$($PSVersionTable.PSVersion)"
-          "commit=$(git rev-parse HEAD)"
-          foreach ($name in 'perllsp', 'perl-dap') {
-            if (Get-Command $name -ErrorAction SilentlyContinue) { throw "$name is already on PATH" }
-          }
-          Invoke-WebRequest "https://github.com/EffortlessMetrics/perl-lsp/releases/download/v$env:VERSION/$env:ZIP" -OutFile "$env:RUNNER_TEMP\$env:ZIP"
-          $sha = (Get-FileHash "$env:RUNNER_TEMP\$env:ZIP").Hash.ToLowerInvariant()
-          if ($sha -ne $env:ZIP_SHA) { throw "unexpected ZIP $sha" }
-          Expand-Archive "$env:RUNNER_TEMP\$env:ZIP" "$env:RUNNER_TEMP\expected"
-          ./distribution/windows/update-manifests.ps1 -Version $env:VERSION -ReleaseSha256 $sha `
-            -ScoopManifestPath distribution/scoop/perl-lsp.json `
-            -ChocolateyNuspecPath distribution/chocolatey/perl-lsp.nuspec `
-            -ChocolateyInstallPath distribution/chocolatey/tools/chocolateyinstall.ps1
-
-      - name: Write the shared check
+          set -euo pipefail
+          uname -a; python --version; 7z | head -2; git rev-parse HEAD
+          mkdir "$RUNNER_TEMP/w"
+          python - "$RUNNER_TEMP/w" <<'PY'
+          import os, pathlib, shutil, sys, textwrap
+          sys.path.insert(0, "scripts")
+          import test_release_package_evidence as t
+          root = pathlib.Path(sys.argv[1])
+          target = os.environ["TARGET"]
+          t.VERSION = os.environ["VERSION"]
+          receipt, package, archive = t.fixture(root, target)
+          archive.unlink(); shutil.rmtree(package)
+          identity = root / "target/release-identity"
+          identity.mkdir(parents=True, exist_ok=True)
+          shutil.copy(receipt, identity / "release-build-receipt.json")
+          for name in ("README.md", "LICENSE-APACHE", "LICENSE-MIT"):
+              shutil.copy(name, root / name)
+          shutil.copytree("scripts", root / "scripts")
+          workflow = pathlib.Path(".github/workflows/release.yml").read_text(encoding="utf-8")
+          for step, out in (("Package binaries", "package.sh"),
+                            ("Bind post-strip package members to validated build evidence", "evidence.sh")):
+              part = workflow.split(f"      - name: {step}\n", 1)[1].split("\n      - name:", 1)[0]
+              (root / out).write_text(textwrap.dedent(part.split("        run: |\n", 1)[1]), encoding="utf-8", newline="\n")
+          (root / "source").write_text(t.SOURCE)
+          PY
+          find "$RUNNER_TEMP/w/target" -type f
+      - name: Package binaries (release.yml's own step)
         run: |
-          @'
-          # Each installed program must be the archive's own bytes and must run.
-          function Test-Installed([string]$Tool, [string]$ProgramRoot, [string]$ShimRoot, [string[]]$Names) {
-            foreach ($name in $Names) {
-              $want = (Get-ChildItem "$env:RUNNER_TEMP\expected" -Recurse -Filter "$name.exe").FullName
-              $hash = (Get-FileHash $want).Hash
-              $real = Get-ChildItem $ProgramRoot -Recurse -Filter "$name.exe" -ErrorAction SilentlyContinue |
-                Where-Object { (Get-FileHash $_.FullName).Hash -eq $hash } | Select-Object -First 1
-              if (-not $real) { throw "$Tool did not install the archive's $name.exe under $ProgramRoot" }
-              $command = Join-Path $ShimRoot "$name.exe"
-              if (-not (Test-Path $command)) { throw "$Tool made no command $command" }
-              $output = & $command --version 2>&1 | Out-String
-              "$command --version (exit $LASTEXITCODE): $output"
-              if ($LASTEXITCODE -ne 0 -or $output -notmatch [regex]::Escape($env:VERSION)) { throw "$command did not report $env:VERSION" }
-            }
-          }
-          function Test-Removed([string]$ShimRoot, [string[]]$Names) {
-            foreach ($name in $Names) {
-              if (Test-Path (Join-Path $ShimRoot "$name.exe")) { throw "$name.exe is still in $ShimRoot" }
-            }
-            'Uninstall removed every command.'
-          }
-          '@ | Set-Content "$env:RUNNER_TEMP\check.ps1"
-
-      - name: Scoop
-        id: scoop
-        if: matrix.tool == 'scoop'
+          set -euo pipefail
+          cd "$RUNNER_TEMP/w"
+          bash package.sh
+          7z l "perllsp-$VERSION-$TARGET.zip"
+      - name: Bind evidence (release.yml's own step)
+        id: bind
         continue-on-error: ${{ matrix.side == 'before' }}
         run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          . "$env:RUNNER_TEMP\check.ps1"
-          Invoke-RestMethod https://get.scoop.sh -OutFile "$env:RUNNER_TEMP\scoop.ps1"
-          & "$env:RUNNER_TEMP\scoop.ps1" -RunAsAdmin
-          $shims = "$HOME\scoop\shims"
-          $env:PATH = "$shims;$env:PATH"
-          $manifest = (Resolve-Path distribution/scoop/perl-lsp.json).Path
-
-          # A wrong hash must install nothing.
-          New-Item -ItemType Directory "$env:RUNNER_TEMP\bad" | Out-Null
-          $bad = "$env:RUNNER_TEMP\bad\perl-lsp.json"
-          (Get-Content $manifest -Raw).Replace($env:ZIP_SHA, '0' * 64) | Set-Content $bad
-          $refusal = scoop install $bad *>&1 | Out-String
-          $refusal
-          if ($refusal -notmatch 'Hash check failed' -or (Test-Path "$shims\perllsp.exe")) { throw 'Scoop accepted a wrong hash' }
-          scoop uninstall perl-lsp *>&1 | Out-String
-          scoop cache rm '*' *>&1 | Out-String
-
-          scoop install $manifest *>&1 | Out-String
-          Test-Installed Scoop "$HOME\scoop\apps\perl-lsp" $shims perllsp, perl-dap
-          scoop uninstall perl-lsp *>&1 | Out-String
-          Test-Removed $shims perllsp, perl-dap
-
-      - name: Chocolatey
-        id: chocolatey
-        if: matrix.tool == 'chocolatey'
-        continue-on-error: ${{ matrix.side == 'before' }}
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          . "$env:RUNNER_TEMP\check.ps1"
-          choco --version
-          $feed = "$env:RUNNER_TEMP\feed"; New-Item -ItemType Directory $feed | Out-Null
-          Push-Location distribution/chocolatey
-          choco pack perl-lsp.nuspec --output-directory $feed
-          $packed = $LASTEXITCODE
-          Pop-Location
-          if ($packed -ne 0) { throw 'choco pack failed' }
-          choco install perl-lsp --version $env:VERSION --source $feed --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { throw "choco install failed with exit $LASTEXITCODE" }
-          Test-Installed Chocolatey "$env:ChocolateyInstall\lib\perl-lsp" "$env:ChocolateyInstall\bin" perllsp, perl-dap
-          choco uninstall perl-lsp --yes
-          if ($LASTEXITCODE -ne 0) { throw "choco uninstall failed with exit $LASTEXITCODE" }
-          Test-Removed "$env:ChocolateyInstall\bin" perllsp, perl-dap
-
-      - name: Cargo Binstall
-        id: binstall
-        if: matrix.tool == 'binstall'
-        continue-on-error: ${{ matrix.side == 'before' }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          . "$env:RUNNER_TEMP\check.ps1"
-          $tool = "$env:RUNNER_TEMP\binstall"
-          Invoke-WebRequest https://github.com/cargo-bins/cargo-binstall/releases/download/v1.29.0/cargo-binstall-x86_64-pc-windows-msvc.zip -OutFile "$tool.zip"
-          $sha = (Get-FileHash "$tool.zip").Hash
-          if ($sha -ne '31ac80fa69a258bf7b763693af63273f2b5beb8b836427649f75b5d4a6b30a95') { throw "unexpected cargo-binstall $sha" }
-          Expand-Archive "$tool.zip" $tool
-          $env:CARGO_HOME = "$env:RUNNER_TEMP\cargo-home"
-          $root = "$env:RUNNER_TEMP\root"
-          & "$tool\cargo-binstall.exe" --no-confirm --manifest-path crates/perllsp --strategies crate-meta-data --targets x86_64-pc-windows-msvc --root $root perllsp
-          if ($LASTEXITCODE -ne 0) { throw "cargo binstall failed with exit $LASTEXITCODE" }
-          Test-Installed 'Cargo Binstall' "$root\bin" "$root\bin" perllsp
-          cargo uninstall --root $root perllsp
-          if ($LASTEXITCODE -ne 0) { throw "cargo uninstall failed with exit $LASTEXITCODE" }
-          Test-Removed "$root\bin" perllsp
-
-      - name: The old definitions must have failed
+          set -euo pipefail
+          cd "$RUNNER_TEMP/w"
+          SOURCE_SHA="$(cat source)" bash evidence.sh
+          cat target/release-identity/release-package-evidence.json
+      - name: The old evidence step must have refused
         if: matrix.side == 'before'
         env:
-          OUTCOME: ${{ steps.scoop.outcome == 'failure' || steps.chocolatey.outcome == 'failure' || steps.binstall.outcome == 'failure' }}
-        run: |
-          if ($env:OUTCOME -ne 'true') { throw 'the old definitions worked, so this test proves nothing' }
-          'The old definitions failed. Read the step above for the reason.'
+          OUTCOME: ${{ steps.bind.outcome }}
+        run: '[ "$OUTCOME" = failure ]'
