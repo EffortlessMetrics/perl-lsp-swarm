@@ -15,7 +15,10 @@ const path = require('path');
  */
 
 /** @type {Record<string, InstalledJourney>} */
-const INSTALLED_JOURNEYS = {};
+const INSTALLED_JOURNEYS = {
+  'unicode-crlf-editing': { suite: 'unicodeCrlfEditingJourney' },
+  'file-lifecycle': { suite: 'fileLifecycleJourney' },
+};
 
 const SHA256 = /^[0-9a-f]{64}$/i;
 

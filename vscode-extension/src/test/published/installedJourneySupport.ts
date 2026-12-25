@@ -25,6 +25,18 @@ export function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Open a file the way a user does. `workspace.openTextDocument` would keep its
+ * text open for minutes after the tab closes, so closing it would not be seen.
+ */
+export async function openInEditor(file: string): Promise<vscode.TextDocument> {
+  const uri = vscode.Uri.file(file);
+  await vscode.commands.executeCommand('vscode.open', uri);
+  const document = vscode.window.activeTextEditor?.document;
+  assert.ok(document && document.uri.fsPath === uri.fsPath, `${file} did not open`);
+  return document;
+}
+
 /** Activate the installed extension on `document` and require its bundled server to be running. */
 export async function startInstalledExtension(
   document: vscode.TextDocument,
