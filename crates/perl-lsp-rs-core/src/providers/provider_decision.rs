@@ -628,6 +628,9 @@ pub fn format_provider_request_outcome(
                 .push(format!("{label} found no result, but the workspace index is not complete."));
             lines.push("A match may still exist in files that are not indexed.".to_string());
             lines.push(format!("Index state: {index_reason}."));
+        } else if search_stopped_early(receipt) {
+            lines.push(format!("{label} found no result, but the search stopped early."));
+            lines.push("A match may still exist in files that were not searched.".to_string());
         } else {
             lines.push(format!("{label} found no result."));
             lines.extend(request_reason_line(reason));
@@ -652,6 +655,9 @@ pub fn format_provider_request_outcome(
             lines.push(format!(
                 "The workspace index is not complete ({index_reason}), so there may be more."
             ));
+        }
+        if search_stopped_early(receipt) {
+            lines.push("The search stopped early, so there may be more.".to_string());
         }
     } else {
         lines.push(match decision {
@@ -704,6 +710,34 @@ fn incomplete_index_reason(receipt: &Value) -> Option<&str> {
     })
 }
 
+/// Whether a budget, deadline, or cancellation cut the search short.
+fn search_stopped_early(receipt: &Value) -> bool {
+    ["budget_exhausted", "deadline_exhausted"]
+        .iter()
+        .any(|key| receipt.get(*key).and_then(Value::as_bool) == Some(true))
+        || matches!(
+            receipt.get("fallback_completeness").and_then(Value::as_str),
+            Some("partial" | "cancelled")
+        )
+}
+
+/// Whether the receipt's proof covers only some of the returned results.
+fn proof_is_partial(receipt: &Value) -> bool {
+    let number = |value: &Value, key: &str| value.get(key).and_then(Value::as_u64);
+    if number(receipt, "fallback_candidate_count").is_some_and(|unproven| unproven > 0) {
+        return true;
+    }
+    // Semantic tokens prove individual tokens, one trace per token class.
+    let proven = match receipt.get("acted_class_traces").and_then(Value::as_array) {
+        Some(traces) => {
+            Some(traces.iter().filter_map(|t| number(t, "live_token_match_count")).sum())
+        }
+        None => number(receipt, "live_token_match_count"),
+    };
+    let returned = recorded_result_count(receipt);
+    proven.zip(returned).is_some_and(|(proven, returned): (u64, u64)| proven < returned)
+}
+
 /// Whether the receipt records fresh, complete, source-backed proof for an answer.
 fn answer_is_proven(receipt: &Value, decision: &str, reason: &str) -> bool {
     let text = |key: &str| receipt.get(key).and_then(Value::as_str);
@@ -714,6 +748,8 @@ fn answer_is_proven(receipt: &Value, decision: &str, reason: &str) -> bool {
         && text("freshness") == Some("fresh")
         && !matches!(reason, "fallback_policy" | "generated_no_source" | "dynamic_boundary")
         && incomplete_index_reason(receipt).is_none()
+        && !search_stopped_early(receipt)
+        && !proof_is_partial(receipt)
 }
 
 fn answer_evidence_sentence(receipt: &Value, decision: &str, reason: &str) -> &'static str {
@@ -729,6 +765,9 @@ fn answer_evidence_sentence(receipt: &Value, decision: &str, reason: &str) -> &'
             return "Part of the answer came from a text search, so it may miss uses or include unrelated text.";
         }
         _ => {}
+    }
+    if text("confidence") == Some("high") && proof_is_partial(receipt) {
+        return "Only part of the answer is backed by current source facts.";
     }
     if decision == "fallback" || text("fact_source") == Some("fallback") {
         "The answer came from a fallback search, so it may be incomplete."
@@ -746,7 +785,13 @@ fn request_reason_line(reason: &str) -> Option<String> {
         | "no_result"
         | "missing_fact"
         | "live_provider_result"
+        | "open_document_fallback"
         | "source_backed_high_confidence" => None,
+        "blocked_context" => {
+            Some("This position is inside a comment, string, or generated name.".to_string())
+        }
+        "no_rename_target" => Some("No symbol that can be renamed was found here.".to_string()),
+        "no_safe_edit" => Some("No safe edit was found for this symbol.".to_string()),
         "unsupported_rename_target" => Some("This symbol cannot be renamed.".to_string()),
         "workspace_index_not_ready" => Some(
             "The workspace index is not complete, so a safe edit is not possible yet.".to_string(),
@@ -1333,6 +1378,81 @@ mod tests {
         assert!(empty("unknown").contains("a match may exist"), "{}", empty("unknown"));
         assert!(empty("stale").contains("a match may exist"), "{}", empty("stale"));
         assert!(!empty("fresh").contains("a match may exist"), "{}", empty("fresh"));
+    }
+
+    #[test]
+    fn request_outcome_claims_proof_only_when_every_result_has_it() {
+        let outcome = |provider, extra: Value| {
+            let mut receipt = serde_json::json!({
+                "decision": "acted", "reason": "source_backed_high_confidence",
+                "fact_source": "compiler_fact", "source_backed": true,
+                "confidence": "high", "freshness": "fresh", "live_provider_result_count": 3
+            });
+            if let (Some(receipt), Some(extra)) = (receipt.as_object_mut(), extra.as_object()) {
+                receipt.extend(extra.clone());
+            }
+            request_outcome(provider, receipt)
+        };
+        let class = |count: u64| serde_json::json!({"live_token_match_count": count});
+        for (provider, extra, whole) in [
+            (
+                ProviderDecisionProvider::SemanticTokens,
+                serde_json::json!({"live_token_match_count": 1}),
+                false,
+            ),
+            (
+                ProviderDecisionProvider::SemanticTokens,
+                serde_json::json!({
+                    "live_token_match_count": 1, "acted_class_traces": [class(1), class(1)]
+                }),
+                false,
+            ),
+            (
+                ProviderDecisionProvider::SemanticTokens,
+                serde_json::json!({
+                    "live_token_match_count": 1, "acted_class_traces": [class(1), class(2)]
+                }),
+                true,
+            ),
+            (
+                ProviderDecisionProvider::Completion,
+                serde_json::json!({"fallback_candidate_count": 2}),
+                false,
+            ),
+            (
+                ProviderDecisionProvider::Completion,
+                serde_json::json!({"fallback_candidate_count": 0}),
+                true,
+            ),
+        ] {
+            let message = outcome(provider, extra);
+            assert_eq!(message.contains("Confidence: high."), whole, "{message}");
+            assert_eq!(message.contains("Only part of the answer"), !whole, "{message}");
+        }
+    }
+
+    #[test]
+    fn request_outcome_says_when_a_search_stopped_early() {
+        let references = |count: u64, extra: &str, value: Value| {
+            let mut receipt = serde_json::json!({
+                "decision": "fallback", "reason": "no_result", "result_count": count,
+                "index_state": "full", "freshness": "fresh"
+            });
+            receipt[extra] = value;
+            request_outcome(ProviderDecisionProvider::References, receipt)
+        };
+        for (key, value) in [
+            ("budget_exhausted", serde_json::json!(true)),
+            ("deadline_exhausted", serde_json::json!(true)),
+            ("fallback_completeness", serde_json::json!("partial")),
+        ] {
+            let empty = references(0, key, value.clone());
+            assert!(empty.contains("but the search stopped early"), "{key}: {empty}");
+            let some = references(2, key, value);
+            assert!(some.contains("so there may be more"), "{key}: {some}");
+        }
+        let complete = references(0, "fallback_completeness", serde_json::json!("complete"));
+        assert!(!complete.contains("stopped early"), "{complete}");
     }
 
     #[test]

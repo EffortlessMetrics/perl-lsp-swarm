@@ -1798,7 +1798,7 @@ impl LspServer {
     /// An idle index with no workspace folder is single-file mode: no scan is
     /// coming, so an empty answer there is not premature.
     #[cfg(feature = "workspace")]
-    fn workspace_index_incomplete_reason(&self) -> Option<&'static str> {
+    pub(in crate::runtime) fn workspace_index_incomplete_reason(&self) -> Option<&'static str> {
         use crate::runtime::routing::{IndexAccessMode, route_index_access};
         use perl_workspace::workspace_index::{IndexPhase, IndexState};
 

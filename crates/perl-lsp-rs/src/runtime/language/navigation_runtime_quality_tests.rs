@@ -431,6 +431,94 @@ fn rename_explanation_reports_an_invalid_new_name() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+/// A rename that was refused or found nothing must explain itself, not repeat
+/// the edits of the rename before it.
+#[test]
+fn rename_explanation_never_repeats_the_previous_rename() -> Result<(), Box<dyn std::error::Error>>
+{
+    let server = create_server();
+    let uri = "file:///workspace/refusals.pl";
+    let text = "use strict;\nuse Real::Nav;\n# a comment\nmy $value = 1;\nprint $value;\nprint missing_helper(1);\n";
+    open_document(&server, uri, text)?;
+    let params = |needle: &str| -> Result<Value, Box<dyn std::error::Error>> {
+        let (line, character) = position_of(text, needle)?;
+        Ok(json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": character + 1},
+            "newName": "renamed"
+        }))
+    };
+    let rename_value = || -> Result<(), Box<dyn std::error::Error>> {
+        server.test_handle_rename(Some(params("$value")?))?;
+        let renamed = explained_message(&server, "rename")?;
+        assert!(renamed.starts_with("Rename answered with 2 edits."), "{renamed}");
+        Ok(())
+    };
+
+    for (needle, expected) in [
+        ("Real::Nav", "This symbol cannot be renamed."),
+        ("comment", "inside a comment, string, or generated name"),
+        ("= 1", "No symbol that can be renamed was found here."),
+    ] {
+        rename_value()?;
+        assert_eq!(server.handle_prepare_rename(Some(params(needle)?))?, Some(Value::Null));
+        let refused = explained_message(&server, "rename")?;
+        assert!(refused.starts_with("Rename made no edits.\n"), "{needle}: {refused}");
+        assert!(refused.contains(expected), "{needle}: {refused}");
+    }
+
+    rename_value()?;
+    assert_eq!(server.test_handle_rename(Some(params("missing_helper")?))?, Some(Value::Null));
+    let nothing = explained_message(&server, "rename")?;
+    assert!(nothing.starts_with("Rename made no edits.\n"), "{nothing}");
+
+    rename_value()?;
+    assert!(server.test_handle_rename(Some(json!({"textDocument": {"uri": uri}}))).is_err());
+    let failed = explained_message(&server, "rename")?;
+    assert!(failed.starts_with("Rename failed"), "{failed}");
+    Ok(())
+}
+
+/// Searching for a symbol before its file is indexed is not "nothing found".
+#[test]
+fn workspace_symbols_explanation_separates_indexing_from_empty()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = create_server();
+    open_navigation_workspace(&server)?;
+    let search = |query: &str| -> Result<String, Box<dyn std::error::Error>> {
+        server.test_handle_workspace_symbols(Some(json!({"query": query})))?;
+        explained_message(&server, "workspace_symbols")
+    };
+
+    server.indexing_in_progress.store(true, std::sync::atomic::Ordering::Release);
+    let not_ready = search("zz_not_indexed_yet")?;
+    server.indexing_in_progress.store(false, std::sync::atomic::Ordering::Release);
+    assert!(not_ready.contains("workspace index is not complete"), "{not_ready}");
+    assert!(not_ready.contains("freshness: unknown"), "{not_ready}");
+
+    let empty = search("zz_not_indexed_yet")?;
+    assert!(empty.starts_with("Workspace symbols found no result.\n"), "{empty}");
+    assert!(empty.contains("freshness: fresh"), "{empty}");
+    assert!(!empty.contains("open document fallback"), "{empty}");
+    Ok(())
+}
+
+/// One proven token does not prove every token in the file.
+#[test]
+fn semantic_tokens_explanation_does_not_claim_proof_for_every_token()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = create_server();
+    open_navigation_workspace(&server)?;
+    server.test_handle_semantic_tokens(Some(json!({"textDocument": {"uri": MODULE_URI}})))?;
+    let message = explained_message(&server, "semantic_tokens")?;
+    assert!(
+        message.contains("Only part of the answer is backed by current source facts."),
+        "{message}"
+    );
+    assert!(message.contains("Confidence: not established."), "{message}");
+    Ok(())
+}
+
 #[test]
 fn definition_provider_does_not_persist_shadow_receipt_for_fqn_prefix()
 -> Result<(), Box<dyn std::error::Error>> {

@@ -608,6 +608,56 @@ impl LspServer {
         );
     }
 
+    /// Refuse `prepareRename` and record why, so an explanation asked for
+    /// afterwards gives this refusal instead of the previous rename's outcome.
+    fn prepare_rename_refused(&self, uri: &str, reason: &'static str) -> Option<Value> {
+        self.record_provider_decision_trace(
+            "rename",
+            &json!({
+                "provider": "rename",
+                "provider_action": "textDocument/prepareRename",
+                "decision": "fallback",
+                "reason": reason,
+                "uri": uri,
+                "live_provider_edit_count": 0,
+                "fallback_state": "no_edit",
+                "claim_boundary": "records a rename refused before a new name was requested"
+            }),
+        );
+        Some(Value::Null)
+    }
+
+    /// Record a rename whose path left no trace of its own.
+    fn record_untraced_rename_outcome(
+        &self,
+        uri: Option<&str>,
+        result: &Result<Option<Value>, JsonRpcError>,
+    ) {
+        if self.provider_decision_traces.lock().contains_key("rename") {
+            return;
+        }
+        match result {
+            Ok(None | Some(Value::Null)) => {
+                self.record_rename_provider_decision_trace(uri, None, "no_safe_edit", 0, "no_edit");
+            }
+            Ok(Some(_)) => {}
+            Err(error) => self.record_provider_decision_trace(
+                "rename",
+                &json!({
+                    "provider": "rename",
+                    "provider_action": "textDocument/rename",
+                    "decision": "fallback",
+                    "reason": "provider_error",
+                    "uri": uri,
+                    "live_provider_edit_count": 0,
+                    "fallback_state": "provider_error",
+                    "provider_error": { "code": error.code, "message": error.message },
+                    "claim_boundary": "records a failed rename request; no edit was returned"
+                }),
+            ),
+        }
+    }
+
     /// Record a rename refused for its new name, so an explanation asked for
     /// afterwards gives that reason instead of the previous rename's outcome.
     fn record_invalid_rename_target_trace(&self, uri: &str, error: &JsonRpcError) {
@@ -1336,12 +1386,12 @@ impl LspServer {
             {
                 let offset = self.pos16_to_offset(doc, line, character);
                 if Self::rename_blocked_at(doc, offset) {
-                    return Ok(Some(json!(null)));
+                    return Ok(self.prepare_rename_refused(uri, "blocked_context"));
                 }
                 // `rename` cannot edit a package/module name, so do not present a
                 // rename box the user's Enter will not act on (#9827).
                 if Self::rename_must_refuse_at(doc, offset) {
-                    return Ok(Some(json!(null)));
+                    return Ok(self.prepare_rename_refused(uri, "unsupported_rename_target"));
                 }
 
                 // Get the token at the current position
@@ -1359,7 +1409,7 @@ impl LspServer {
                     let is_sigiled =
                         token.starts_with('$') || token.starts_with('@') || token.starts_with('%');
                     if !is_sigiled && is_rename_keyword(&token) {
-                        return Ok(Some(json!(null)));
+                        return Ok(self.prepare_rename_refused(uri, "unsupported_rename_target"));
                     }
                     let prefers_default_behavior =
                         self.client_capabilities.lock().prepare_support_default_behavior == 1;
@@ -1388,10 +1438,10 @@ impl LspServer {
                     })));
                 }
             }
-        }
 
-        // Return null if rename is not possible at this position
-        Ok(Some(json!(null)))
+            // Return null if rename is not possible at this position
+            Ok(self.prepare_rename_refused(uri, "no_rename_target"))
+        }
     }
 
     /// Cancellation-aware wrapper for `textDocument/rename`.
@@ -1442,7 +1492,17 @@ impl LspServer {
             return Err(crate::protocol::method_not_advertised());
         }
 
-        self.handle_rename_workspace_inner(params, true)
+        // Drop the previous rename's trace first: some paths below return without
+        // recording one, and an explanation must not describe an older request.
+        self.provider_decision_traces.lock().remove("rename");
+        let uri = params
+            .as_ref()
+            .and_then(|params| params.pointer("/textDocument/uri"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let result = self.handle_rename_workspace_inner(params, true);
+        self.record_untraced_rename_outcome(uri.as_deref(), &result);
+        result
     }
 
     pub(crate) fn handle_rename_workspace_for_receipt_noise(
