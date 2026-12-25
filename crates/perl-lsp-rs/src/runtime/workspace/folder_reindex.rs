@@ -69,15 +69,17 @@ impl LspServer {
         let index = coordinator.index();
 
         // Clients merge a delete and a create of the same folder into one
-        // change, so files indexed below it may be gone.
+        // change, so files indexed below it may be gone. So is a script that
+        // a folder of the same name replaced.
         let gone: Vec<String> = index
             .document_store()
             .all_documents()
             .into_iter()
             .filter(|document| {
                 uri_to_fs_path(&document.uri).is_some_and(|path| {
-                    path.ancestors().any(|ancestor| folders.contains_key(ancestor))
-                        && self.is_gone(&path)
+                    folders.contains_key(&path)
+                        || path.ancestors().any(|ancestor| folders.contains_key(ancestor))
+                            && self.is_gone(&path)
                 })
             })
             .map(|document| document.uri)

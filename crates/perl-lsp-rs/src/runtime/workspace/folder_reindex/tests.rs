@@ -294,3 +294,19 @@ fn a_folder_the_queue_refuses_is_found_by_a_background_scan() -> TestResult {
         project.finds("one") == ["one/One.pm"] && project.finds("two") == ["two/Two.pm"]
     })
 }
+
+#[test]
+fn a_folder_that_replaces_a_script_of_the_same_name_drops_the_script() -> TestResult {
+    let project = Project::new(&[("app.pl", "app")])?;
+    std::fs::write(project.path("tool"), "#!/usr/bin/perl\nsub oldtool { 1 }\n1;\n")?;
+    project.watched(&[("tool", CREATED)])?;
+    project.wait_for("the script", |project| project.finds("oldtool") == ["tool"])?;
+
+    std::fs::remove_file(project.path("tool"))?;
+    project.write("tool/New.pm", "newtool")?;
+    project.watched(&[("tool", CHANGED)])?;
+    project.settle()?;
+    assert_eq!(project.finds("newtool"), ["tool/New.pm"]);
+    assert_eq!(project.finds("oldtool"), NONE);
+    Ok(())
+}

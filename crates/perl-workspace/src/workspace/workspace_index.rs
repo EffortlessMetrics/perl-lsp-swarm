@@ -12801,13 +12801,13 @@ sub other_sub {
     }
 
     #[test]
-    fn removing_files_together_equals_removing_them_one_by_one() {
+    fn removing_files_equals_never_having_indexed_them() {
         // Every file shares names with the others, so a removal that takes too
         // much or too little shows in what is left.
         let build =
-            || {
+            |names: &[&str]| {
                 let index = WorkspaceIndex::new();
-                for name in ["A", "B", "C", "D"] {
+                for name in names {
                     let source = format!(
                         "package {name};\nuse parent 'Base';\nuse Exporter 'import';\n\
                      our @EXPORT_OK = qw(shared);\nsub shared {{ only_{name}() }}\n\
@@ -12821,9 +12821,10 @@ sub other_sub {
                 index
             };
         let uris = ["file:///lib/A.pm", "file:///lib/B.pm", "file:///lib/B.pm", "file:///no.pm"];
-        let together = build();
+        let all = ["A", "B", "C", "D"];
+        let together = build(&all);
         together.remove_files(&uris);
-        let one_by_one = build();
+        let one_by_one = build(&all);
         for uri in uris {
             one_by_one.remove_file(uri);
         }
@@ -12871,6 +12872,7 @@ sub other_sub {
         };
         let left = summary(&together);
         assert_eq!(left, summary(&one_by_one));
+        assert_eq!(left, summary(&build(&["C", "D"])));
         assert!(left[0].starts_with("2 files"), "{}", left[0]);
         assert!(!left.concat().contains("lib/B.pm"), "{left:?}");
         assert!(left.concat().contains("lib/D.pm"), "{left:?}");
