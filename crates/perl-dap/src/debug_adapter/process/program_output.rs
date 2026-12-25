@@ -123,7 +123,10 @@ const PRELUDE: &str = r#"BEGIN {
     my $process = $$;
     my $wanted  = sub {
         return if !$filters || $$ != $process || !defined $^S || (${^GLOBAL_PHASE} || 'RUN') !~ /^(?:RUN|END)$/;
-        local $!;
+
+        # Seeking makes this the last-read handle, which `$.` and the text of
+        # the program's next warning depend on.
+        local ($!, $.);
         sysseek($filters, $_[0], 0) && sysread($filters, my $flag, 1) or return;
         return $flag eq '1';
     };

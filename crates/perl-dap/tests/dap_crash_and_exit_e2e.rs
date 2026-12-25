@@ -221,6 +221,32 @@ fn a_warning_leaves_the_programs_error_variables_alone() -> TestResult {
     Ok(())
 }
 
+/// `$.` belongs to the handle read last, which its warnings name too.
+#[test]
+fn a_warning_leaves_the_programs_input_line_number_alone() -> TestResult {
+    let source = "\
+open my $f, '<', $0; <$f>; <$f>;
+warn 'one';
+print STDERR \"[$.]\\n\";
+warn 'two';
+print STDERR \"[$.]\\n\";
+";
+    for filters in [&[][..], &["die"], &["warn"]] {
+        let Some(mut program) = Program::run(source, filters, &[])? else { return Ok(()) };
+        let (mut output, mut events) = program.next_events()?;
+        while events == ["exception"] {
+            program.control("continue")?;
+            let (more, next) = program.next_events()?;
+            output.push_str(&more);
+            events = next;
+        }
+        let at = |line| format!("at {} line {line}, <$f> line 2.\n", program.path);
+        let expected = format!("one {}[2]\ntwo {}[2]\n", at(2), at(4));
+        assert_eq!(output, expected, "{filters:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_die_the_program_catches_does_not_stop() -> TestResult {
     let source = "\
