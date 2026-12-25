@@ -344,6 +344,181 @@ fn navigation_provider_decision_replays_definition_and_references_traces()
     Ok(())
 }
 
+fn explained_message(
+    server: &LspServer,
+    provider: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(explain_provider_decision(server, provider)?
+        .get("user_message")
+        .and_then(Value::as_str)
+        .ok_or("missing user_message")?
+        .to_string())
+}
+
+/// One question asked during and after indexing, and one that has an answer,
+/// must not read the same (#17126, #14446).
+#[test]
+fn definition_explanation_separates_indexing_empty_exact_and_failed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = create_server();
+    open_navigation_workspace(&server)?;
+    let missing_uri = "file:///workspace/missing.pl";
+    open_document(&server, missing_uri, "use strict;\nprint missing_helper(1);\n")?;
+    let missing = json!({
+        "textDocument": {"uri": missing_uri},
+        "position": {"line": 1, "character": 8}
+    });
+    let (line, character) = position_of(MAIN, "target()")?;
+    let present = json!({
+        "textDocument": {"uri": MAIN_URI},
+        "position": {"line": line, "character": character}
+    });
+
+    let set_indexing = |value| {
+        server.indexing_in_progress.store(value, std::sync::atomic::Ordering::Release);
+    };
+    set_indexing(true);
+    let during = server.test_handle_definition(Some(missing.clone()))?;
+    set_indexing(false);
+    assert_eq!(location_count(during.as_ref()), 0);
+    let not_ready = explained_message(&server, "goto_definition")?;
+    assert!(not_ready.contains("workspace index is not complete"), "{not_ready}");
+    assert!(not_ready.contains("freshness: unknown"), "{not_ready}");
+
+    let after = server.test_handle_definition(Some(missing.clone()))?;
+    assert_eq!(location_count(after.as_ref()), 0);
+    let empty = explained_message(&server, "goto_definition")?;
+    assert!(empty.starts_with("Goto definition found no result.\n"), "{empty}");
+    assert!(empty.contains("freshness: fresh"), "{empty}");
+
+    let found = server.test_handle_definition(Some(present))?;
+    assert_eq!(location_count(found.as_ref()), 1);
+    let answered = explained_message(&server, "goto_definition")?;
+    assert!(answered.starts_with("Goto definition answered with 1 result.\n"), "{answered}");
+
+    let mut outdated = missing;
+    outdated["textDocument"]["version"] = json!(0);
+    assert!(server.test_handle_definition(Some(outdated)).is_err());
+    let failed = explained_message(&server, "goto_definition")?;
+    assert!(failed.starts_with("Goto definition failed"), "{failed}");
+
+    for message in [&not_ready, &empty, &answered, &failed] {
+        assert!(!message.contains("high"), "no state here proved high confidence: {message}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rename_explanation_reports_an_invalid_new_name() -> Result<(), Box<dyn std::error::Error>> {
+    let server = create_server();
+    open_navigation_workspace(&server)?;
+    let (line, character) = position_of(MAIN, "$first")?;
+    let rename = |new_name: &str| {
+        server.test_handle_rename(Some(json!({
+            "textDocument": {"uri": MAIN_URI},
+            "position": {"line": line, "character": character + 1},
+            "newName": new_name
+        })))
+    };
+    rename("renamed")?;
+    let renamed = explained_message(&server, "rename")?;
+    assert!(renamed.starts_with("Rename answered with "), "{renamed}");
+
+    assert!(rename("1 bad").is_err());
+    let refused = explained_message(&server, "rename")?;
+    assert!(refused.contains("The new name is not valid."), "{refused}");
+    assert!(refused.contains("Invalid identifier: 1 bad"), "{refused}");
+    Ok(())
+}
+
+/// A rename that was refused or found nothing must explain itself, not repeat
+/// the edits of the rename before it.
+#[test]
+fn rename_explanation_never_repeats_the_previous_rename() -> Result<(), Box<dyn std::error::Error>>
+{
+    let server = create_server();
+    let uri = "file:///workspace/refusals.pl";
+    let text = "use strict;\nuse Real::Nav;\n# a comment\nmy $value = 1;\nprint $value;\nprint missing_helper(1);\n";
+    open_document(&server, uri, text)?;
+    let params = |needle: &str| -> Result<Value, Box<dyn std::error::Error>> {
+        let (line, character) = position_of(text, needle)?;
+        Ok(json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": character + 1},
+            "newName": "renamed"
+        }))
+    };
+    let rename_value = || -> Result<(), Box<dyn std::error::Error>> {
+        server.test_handle_rename(Some(params("$value")?))?;
+        let renamed = explained_message(&server, "rename")?;
+        assert!(renamed.starts_with("Rename answered with 2 edits."), "{renamed}");
+        Ok(())
+    };
+
+    for (needle, expected) in [
+        ("Real::Nav", "This symbol cannot be renamed."),
+        ("comment", "inside a comment, string, or generated name"),
+        ("= 1", "No symbol that can be renamed was found here."),
+    ] {
+        rename_value()?;
+        assert_eq!(server.handle_prepare_rename(Some(params(needle)?))?, Some(Value::Null));
+        let refused = explained_message(&server, "rename")?;
+        assert!(refused.starts_with("Rename made no edits.\n"), "{needle}: {refused}");
+        assert!(refused.contains(expected), "{needle}: {refused}");
+    }
+
+    rename_value()?;
+    assert_eq!(server.test_handle_rename(Some(params("missing_helper")?))?, Some(Value::Null));
+    let nothing = explained_message(&server, "rename")?;
+    assert!(nothing.starts_with("Rename made no edits.\n"), "{nothing}");
+
+    rename_value()?;
+    assert!(server.test_handle_rename(Some(json!({"textDocument": {"uri": uri}}))).is_err());
+    let failed = explained_message(&server, "rename")?;
+    assert!(failed.starts_with("Rename failed"), "{failed}");
+    Ok(())
+}
+
+/// Searching for a symbol before its file is indexed is not "nothing found".
+#[test]
+fn workspace_symbols_explanation_separates_indexing_from_empty()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = create_server();
+    open_navigation_workspace(&server)?;
+    let search = |query: &str| -> Result<String, Box<dyn std::error::Error>> {
+        server.test_handle_workspace_symbols(Some(json!({"query": query})))?;
+        explained_message(&server, "workspace_symbols")
+    };
+
+    server.indexing_in_progress.store(true, std::sync::atomic::Ordering::Release);
+    let not_ready = search("zz_not_indexed_yet")?;
+    server.indexing_in_progress.store(false, std::sync::atomic::Ordering::Release);
+    assert!(not_ready.contains("workspace index is not complete"), "{not_ready}");
+    assert!(not_ready.contains("freshness: unknown"), "{not_ready}");
+
+    let empty = search("zz_not_indexed_yet")?;
+    assert!(empty.starts_with("Workspace symbols found no result.\n"), "{empty}");
+    assert!(empty.contains("freshness: fresh"), "{empty}");
+    assert!(!empty.contains("open document fallback"), "{empty}");
+    Ok(())
+}
+
+/// One proven token does not prove every token in the file.
+#[test]
+fn semantic_tokens_explanation_does_not_claim_proof_for_every_token()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = create_server();
+    open_navigation_workspace(&server)?;
+    server.test_handle_semantic_tokens(Some(json!({"textDocument": {"uri": MODULE_URI}})))?;
+    let message = explained_message(&server, "semantic_tokens")?;
+    assert!(
+        message.contains("Only part of the answer is backed by current source facts."),
+        "{message}"
+    );
+    assert!(message.contains("Confidence: not established."), "{message}");
+    Ok(())
+}
+
 #[test]
 fn definition_provider_does_not_persist_shadow_receipt_for_fqn_prefix()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -716,5 +891,25 @@ fn references_runtime_quality_receipt_missing_params_rejects_nominal_compiler_ke
         runtime_receipt.get("source_backed_receipt").is_some_and(Value::is_null),
         "unavailable references proof must still name the source-backed receipt key: {runtime_receipt}"
     );
+    Ok(())
+}
+
+/// Completion items without compiler facts are not partly proven.
+#[test]
+fn completion_explanation_claims_no_proof_when_none_was_recorded()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = create_server();
+    let uri = "file:///workspace/complete.pl";
+    open_document(&server, uri, "use strict;\npri\n")?;
+    server.test_handle_completion(Some(json!({
+        "textDocument": {"uri": uri},
+        "position": {"line": 1, "character": 3}
+    })))?;
+    let explanation = explain_provider_decision(&server, "completion")?;
+    assert_eq!(explanation["request_receipt"]["compiler_fact_item_count"], 0, "{explanation}");
+    let message = explained_message(&server, "completion")?;
+    assert!(message.starts_with("Completion answered with "), "{message}");
+    assert!(message.contains("No proof was recorded that this answer is exact."), "{message}");
+    assert!(message.contains("Confidence: not established."), "{message}");
     Ok(())
 }

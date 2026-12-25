@@ -94,11 +94,11 @@ describe('provider decision popup and evidence boundary', () => {
     ],
     [
       'fallback',
-      'Attached request freshness: stale.\nRequest detail: The available fact was stale and could not authorize this request.',
+      'Hover used fallback.\nAttached request freshness: stale.\nRequest detail: The available fact was stale and could not authorize this request.',
     ],
     [
       'blocked',
-      'Attached request freshness: fresh.\nRequest detail: Safe delete refused. No edits were applied.',
+      'Safe delete blocked.\nAttached request freshness: fresh.\nRequest detail: Safe delete refused. No edits were applied.',
     ],
   ])(
     '%s keeps the server explanation in the popup and raw evidence in output',
