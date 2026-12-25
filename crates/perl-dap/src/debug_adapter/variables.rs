@@ -10,6 +10,10 @@ use crate::value_format::ValueFormatPolicy;
 #[cfg(test)]
 use perl_tdd_support::must_some;
 
+/// Most rows one Package or Globals query emits; matches the 256-row cap in
+/// `parse_assignments`, and keeps the frame far below the reader's line limit.
+const PACKAGE_SCOPE_MAX_ROWS: usize = 256;
+
 impl DebugAdapter {
     /// Handle variables request
     pub fn handle_variables(
@@ -501,7 +505,7 @@ impl DebugAdapter {
                 "}} $o }}",
             ),
             frame = 0,
-            value = Self::scope_value_row_perl(),
+            value = Self::scope_value_row_perl(false),
         )
     }
 
@@ -513,7 +517,11 @@ impl DebugAdapter {
     /// through `B` (no `FETCH`, no overloading), clip and encode scalar text
     /// under the #7358 snapshot budget, and emit exactly one line per
     /// variable. Aggregates render as `ARRAY(0x0)` / `HASH(0x0)` markers.
-    fn scope_value_row_perl() -> String {
+    ///
+    /// `ref_text` renders a reference as its `overload::StrVal` text
+    /// (`My::Obj=HASH(0x...)`), keeping type and class; otherwise as the
+    /// referent address in decimal, the pre-#9590 Locals display.
+    fn scope_value_row_perl(ref_text: bool) -> String {
         let budget = crate::variables::lexical_snapshot::SnapshotBudget::defaults();
         format!(
             concat!(
@@ -530,12 +538,15 @@ impl DebugAdapter {
                 // address also matches the pre-#9590 IV display exactly.
                 "      my $qr=eval{{$s->RV->object_2svref}}; ",
                 "      my $sv=defined $qr?overload::StrVal($qr):''; ",
-                "      if ($sv=~/0x([0-9a-fA-F]+)/) {{ no warnings 'portable'; $v=hex($1) }} ",
+                "      if ($sv=~/0x([0-9a-fA-F]+)/) {{ if ({ref_text}) {{ $v=$sv }} else {{ no warnings 'portable'; $v=hex($1) }} }} ",
                 "      else {{ $v='REF' }} ",
                 "    }} ",
                 "    elsif ($f & B::SVf_POK()) {{ $v=eval{{$s->PV}}//'undef' }} ",
-                "    elsif ($f & B::SVf_IOK()) {{ $v=eval{{$s->IV}}//'undef' }} ",
-                "    elsif ($f & B::SVf_NOK()) {{ $v=eval{{$s->NV}}//'undef' }} ",
+                // `B::IV`/`B::NV` call SvIV/SvNV, which run get-magic and so
+                // FETCH a tied scalar; the raw IVX/NVX slots never do. A tied
+                // scalar therefore shows its last cached value.
+                "    elsif ($f & B::SVf_IOK()) {{ $v=eval{{$s->IVX}}//'undef' }} ",
+                "    elsif ($f & B::SVf_NOK()) {{ $v=eval{{$s->NVX}}//'undef' }} ",
                 "    else {{ $v='undef' }} ",
                 "  }} ",
                 // A flagged string is clipped in characters before it is
@@ -572,12 +583,17 @@ impl DebugAdapter {
                 // Past the total budget only long text is replaced: numbers,
                 // references, `undef` and aggregate markers (all short) keep
                 // their real value instead of turning into a `...` string.
+                // One row per line: a newline inside a value would cut the row
+                // and could forge a later `$name = ...` row, so control bytes
+                // leave as `\x{0a}`-style escapes.
+                "  $v=~s/([\\x00-\\x1f\\x7f])/sprintf('\\\\x{{%02x}}',ord($1))/ge if defined $v; ",
                 "  if (length($v)>{max_kept} && length($o)+length($v)>{max_total}) {{ $v='...' }} ",
                 "  $o.=\"$pv = $v\\n\" ",
             ),
             max_chars = budget.max_scalar_bytes / 4,
             max_total = budget.max_total_bytes,
             max_kept = 64,
+            ref_text = u8::from(ref_text),
         )
     }
 
@@ -608,6 +624,8 @@ impl DebugAdapter {
     ///
     /// Returns `None` when `package` is not a plain Perl package name, so a
     /// frame label can never inject code into the debugger eval.
+    /// At most [`PACKAGE_SCOPE_MAX_ROWS`] rows are emitted, in name order, the
+    /// same cap the scope parser applies.
     pub(super) fn build_package_scope_cmd(package: &str) -> Option<String> {
         let valid = !package.is_empty()
             && package.split("::").all(|part| {
@@ -619,9 +637,14 @@ impl DebugAdapter {
         Some(format!(
             concat!(
                 "p eval {{ require B; require overload; ",
-                "my $st=\\%{{\"{package}::\"}}; my $o=''; ",
+                "my $st=\\%{{\"{package}::\"}}; my $o=''; my $rows=0; ",
                 "for my $k (sort keys %$st) {{ ",
-                "  next if $k=~/::\\z/; ",
+                "  last if $rows>={max_rows}; ",
+                // `_<file` globs hold perl5db's per-file source and breakpoint
+                // tables, one set per loaded file or eval: thousands of rows
+                // that `dumpvar` hides too and that could pass the reader's
+                // per-frame line limit.
+                "  next if $k=~/::\\z/ || $k=~/^_</; ",
                 "  my $g=\\$st->{{$k}}; next unless ref($g) eq 'GLOB'; ",
                 "  my $gv=B::svref_2object($g); my $nm=$k; ",
                 "  $nm=~s/^([\\x00-\\x1f])/'^'.chr(ord($1)+64)/e; ",
@@ -631,13 +654,14 @@ impl DebugAdapter {
                 "  for my $sl (['$',eval{{$gv->SV}}],['@',eval{{$gv->AV}}],['%',eval{{$gv->HV}}]) {{ ",
                 "    my ($sg,$s)=@$sl; next unless defined $s && ref($s) ne 'B::SPECIAL'; ",
                 "    next if $sg eq '$' && !((eval{{$s->FLAGS}}//0) & (B::SVf_POK()|B::SVf_IOK()|B::SVf_NOK()|B::SVf_ROK())); ",
-                "    my $pv=$sg.$nm; ",
+                "    my $pv=$sg.$nm; $rows++; ",
                 "{value}",
                 "  }} ",
                 "}} $o }}",
             ),
             package = package,
-            value = Self::scope_value_row_perl(),
+            max_rows = PACKAGE_SCOPE_MAX_ROWS,
+            value = Self::scope_value_row_perl(true),
         ))
     }
 
@@ -1243,6 +1267,11 @@ mod hazard_invariant_tests {
             our $num = 42; our $huge = 'x' x 10_000_000; our $latin = "caf\xe9";
             our %th; tie %th, 'Spy'; our @ta; tie @ta, 'Spy';
             our $undef_scalar; sub only_a_sub { 1 }
+            our $ts; tie $ts, 'Spy'; $ts = 1;
+            our $obj = bless {}, 'My::Obj'; our $href = {}; our $cref = sub { 1 };
+            our $multi = "first\n\$pkg = SPOOFED";
+            { no strict 'refs'; ${"Probe::_<fake.pl"} = 'src'; @{"Probe::_<fake.pl"} = (1);
+              ${"Probe::zz$_"} = $_ for 1 .. 600; }
             package Probe::Inner; our $hidden = 1;
             package main;
             my $out = eval $ENV{PKG_CMD}; die $@ if $@;
@@ -1256,7 +1285,12 @@ mod hazard_invariant_tests {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let stdout = String::from_utf8(output.stdout)?;
         let (hits, dump) = stdout.split_once('\n').ok_or("missing hit line")?;
-        assert_eq!(hits, "", "a read-only package dump must call no tie method");
+        // The script's own `$ts = 1` calls STORE once; the dump must add nothing.
+        assert_eq!(hits, "STORE=1", "a read-only package dump must call no tie method");
+        assert!(
+            dump.lines().any(|l| l == "$ts = 1"),
+            "a tied scalar shows its cached value: {dump}"
+        );
         for line in [
             "$pkg = hello",
             "@plist = ARRAY(0x0)",
@@ -1270,6 +1304,17 @@ mod hazard_invariant_tests {
         }
         assert!(!dump.lines().any(|l| l.trim() == "(" || l.trim() == ")"), "{dump}");
         assert!(!dump.contains("hidden"), "nested stashes are not listed: {dump}");
+        assert!(!dump.contains("_<"), "perl5db per-file globs are not listed: {dump}");
+        assert_eq!(dump.lines().count(), 256, "rows are capped in name order");
+        assert!(dump.lines().any(|l| l.starts_with("$obj = My::Obj=HASH(0x")), "{dump}");
+        assert!(dump.lines().any(|l| l.starts_with("$href = HASH(0x")), "{dump}");
+        assert!(dump.lines().any(|l| l.starts_with("$cref = CODE(0x")), "{dump}");
+        assert!(dump.lines().any(|l| l == "$multi = first\\x{0a}$pkg = SPOOFED"), "{dump}");
+        assert_eq!(
+            dump.lines().filter(|l| l.starts_with("$pkg = ")).count(),
+            1,
+            "a newline in a value must not forge a row: {dump}"
+        );
         assert!(!dump.contains("$undef_scalar"), "unset scalar slots are skipped: {dump}");
         assert!(!dump.contains("only_a_sub"), "code-only globs have no rows: {dump}");
         let budget = crate::variables::lexical_snapshot::SnapshotBudget::defaults();
@@ -1609,6 +1654,8 @@ mod hazard_invariant_tests {
             my %tied_hash; tie %tied_hash, 'Spy';
             my @tied_array; tie @tied_array, 'Spy';
             my $tied_scalar; tie $tied_scalar, 'Spy';
+            # Stored once, so its IV slot is set: reading it must still not FETCH.
+            my $tied_num; tie $tied_num, 'Spy'; $tied_num = 7;
             my @cycle; push @cycle, \@cycle;
             my @nested = map { [ map { { k => $_ } } 1 .. 100 ] } 1 .. 1024;
             my $huge = 'x' x 10_000_000;
@@ -1644,7 +1691,7 @@ mod hazard_invariant_tests {
         // session on a bad record, so the whole dump must decode.
         let stdout = String::from_utf8(output.stdout)?;
         let (hits, dump) = stdout.split_once('\n').ok_or("missing hit line")?;
-        assert_eq!(hits, "", "a read-only locals dump must call no tie method");
+        assert_eq!(hits, "STORE=1", "a read-only locals dump must call no tie method");
 
         let budget = crate::variables::lexical_snapshot::SnapshotBudget::defaults();
         assert!(
