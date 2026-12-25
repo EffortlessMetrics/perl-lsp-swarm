@@ -747,10 +747,11 @@ doctor:
     expected_hook="$hook_root/hooks/pre-push"
     if [ -f "$hook_path" ] && [ -x "$hook_path" ]; then
         if [ -f "$expected_hook" ]; then
-            # Capture each reader's status; process substitution can hide a
-            # failed read behind a successful comparison of empty output.
-            if ! installed_hook=$(awk '{ sub(/\r$/, ""); lines[NR]=$0 } END { last=NR; while (last > 0 && lines[last] == "") last--; for (i = 1; i <= last; i++) print lines[i] }' "$hook_path") || \
-               ! source_hook=$(awk '{ sub(/\r$/, ""); lines[NR]=$0 } END { last=NR; while (last > 0 && lines[last] == "") last--; for (i = 1; i <= last; i++) print lines[i] }' "$expected_hook"); then
+            # Compare digests of the normalized bytes. pipefail reports a failed
+            # reader, which process substitution would hide, and a shell
+            # variable holding the text itself would silently drop NUL bytes.
+            if ! installed_hook=$(awk '{ sub(/\r$/, ""); lines[NR]=$0 } END { last=NR; while (last > 0 && lines[last] == "") last--; for (i = 1; i <= last; i++) print lines[i] }' "$hook_path" | git hash-object --stdin) || \
+               ! source_hook=$(awk '{ sub(/\r$/, ""); lines[NR]=$0 } END { last=NR; while (last > 0 && lines[last] == "") last--; for (i = 1; i <= last; i++) print lines[i] }' "$expected_hook" | git hash-object --stdin); then
                 echo "❌ could not read pre-push hook or source authority"
                 echo "   No repair performed; resolve the read error and rerun just doctor."
                 exit 1

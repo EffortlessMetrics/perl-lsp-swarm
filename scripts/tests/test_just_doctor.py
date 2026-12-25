@@ -199,6 +199,18 @@ class JustDoctorTests(unittest.TestCase):
         self.assertIn(str(effective), result.stdout)
         self.assertNotIn("all checks passed", result.stdout)
 
+    def test_hook_comparison_keeps_nul_bytes(self):
+        self.git("config", "core.hooksPath", ".githooks")
+        authority = self.write_hook(self.repo / "hooks/pre-push")
+        effective = self.write_hook(self.repo / ".githooks/pre-push")
+        effective.write_bytes(authority.read_bytes().replace(b"exit 0", b"ex\0it 0"))
+        result = self.observe_hooks(authority, effective)
+        self.assertIn("pre-push hook installed but stale", result.stdout)
+        # Line endings and trailing blank lines remain insignificant.
+        effective.write_bytes(authority.read_bytes().replace(b"\n", b"\r\n") + b"\n\n")
+        result = self.observe_hooks(authority, effective)
+        self.assertIn("pre-push hook installed and current", result.stdout)
+
     def test_failed_hook_reads_cannot_report_current(self):
         self.git("config", "core.hooksPath", ".githooks")
         authority = self.write_hook(self.repo / "hooks/pre-push")
