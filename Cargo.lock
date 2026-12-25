@@ -1591,7 +1591,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "perl-ast"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "perl-ast-v2",
  "perl-position-tracking",
@@ -1602,14 +1602,14 @@ dependencies = [
 
 [[package]]
 name = "perl-ast-v2"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "perl-position-tracking",
 ]
 
 [[package]]
 name = "perl-ci-hygiene"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "perl-core-harness"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "chrono",
  "color-eyre",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "perl-core-harness-types"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "clap",
  "jsonschema",
@@ -1652,7 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "perl-core-test-runner"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "perl-core-harness-types",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "perl-corpus"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "perl-dap"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "perl-diagnostics"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "perl-test-must",
  "serde",
@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "perl-evidence-envelope"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "perl-source-identity",
  "serde",
@@ -1738,7 +1738,7 @@ dependencies = [
 
 [[package]]
 name = "perl-incremental-parsing"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "criterion",
  "lsp-types",
@@ -1751,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "perl-lexer"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "criterion",
  "memchr",
@@ -1771,14 +1771,14 @@ dependencies = [
 
 [[package]]
 name = "perl-line-index"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "perl-lsp-perltidy"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "criterion",
  "perl-parser-core",
@@ -1792,7 +1792,7 @@ dependencies = [
 
 [[package]]
 name = "perl-lsp-rs"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1847,7 +1847,7 @@ dependencies = [
 
 [[package]]
 name = "perl-lsp-rs-core"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "perl-lsp-ux-tests"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "perl-module"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "perl-parser-core",
  "perl-semantic-facts",
@@ -1929,7 +1929,7 @@ dependencies = [
 
 [[package]]
 name = "perl-operation-trace"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "perl-parser"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "perl-parser-bench"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "perl-parser",
  "walkdir",
@@ -1981,7 +1981,7 @@ dependencies = [
 
 [[package]]
 name = "perl-parser-comparison"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "perl-ast",
  "perl-parser-core",
@@ -1996,7 +1996,7 @@ dependencies = [
 
 [[package]]
 name = "perl-parser-core"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "perl-ast",
  "perl-ast-v2",
@@ -2018,7 +2018,7 @@ dependencies = [
 
 [[package]]
 name = "perl-parser-pest"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "pest",
  "pest_derive",
@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "perl-pod"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "perl-test-must",
  "tempfile",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "perl-position-tracking"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "lsp-types",
  "perl-test-generators",
@@ -2056,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "perl-pragma"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "criterion",
  "perl-ast",
@@ -2066,7 +2066,7 @@ dependencies = [
 
 [[package]]
 name = "perl-regex"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "perl-test-must",
  "proptest",
@@ -2077,7 +2077,7 @@ dependencies = [
 
 [[package]]
 name = "perl-release-readiness"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "perl-ripr-facts"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "criterion",
  "jsonschema",
@@ -2102,7 +2102,7 @@ dependencies = [
 
 [[package]]
 name = "perl-semantic-analyzer"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "perl-module",
  "perl-parser-core",
@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "perl-semantic-facts"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "perl-test-must",
  "proptest",
@@ -2131,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "perl-source-identity"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2140,14 +2140,14 @@ dependencies = [
 
 [[package]]
 name = "perl-subprocess-runtime"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "perl-test-must",
 ]
 
 [[package]]
 name = "perl-symbol"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -2162,7 +2162,7 @@ dependencies = [
 
 [[package]]
 name = "perl-tdd-support"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "lsp-types",
@@ -2180,22 +2180,22 @@ dependencies = [
 
 [[package]]
 name = "perl-test-facts"
-version = "0.17.0"
+version = "0.18.0"
 
 [[package]]
 name = "perl-test-generators"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "perl-test-must"
-version = "0.17.0"
+version = "0.18.0"
 
 [[package]]
 name = "perl-token"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "criterion",
  "perl-lexer",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "perl-uri"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "percent-encoding",
  "perl-test-must",
@@ -2229,7 +2229,7 @@ dependencies = [
 
 [[package]]
 name = "perl-workspace"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "perllsp"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "perl-lsp-rs",
@@ -3514,7 +3514,7 @@ checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
 
 [[package]]
 name = "tree-sitter-perl-c"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "cc",
  "insta",
@@ -3524,7 +3524,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-perl-rs"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "insta",
  "perl-ast",
@@ -4098,7 +4098,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "assert_cmd",

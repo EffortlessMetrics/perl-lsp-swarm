@@ -69,6 +69,9 @@ fn test_path_validation_parent_traversal_attempts() -> TestResult {
             Err(
                 SecurityError::PathTraversalAttempt(_) | SecurityError::PathOutsideWorkspace(_),
             ) => {}
+            // On macOS /etc is itself a link, so leaving through it is reported
+            // as a symlink escape.
+            Err(SecurityError::SymlinkOutsideWorkspace(_)) if cfg!(target_os = "macos") => {}
             Err(error) => {
                 return Err(format!(
                     "Expected PathTraversalAttempt or PathOutsideWorkspace error for '{path_str}', got: {error:?}"

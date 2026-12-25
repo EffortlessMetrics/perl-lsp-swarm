@@ -401,9 +401,11 @@ mod tests {
     #[test]
     fn rejects_parent_directory_escape() -> TestResult {
         let temp_dir = tempfile::tempdir()?;
-        let workspace = temp_dir.path();
+        // macOS temporary directories sit behind a link (/var), which would turn
+        // this into the symlink case.
+        let workspace = temp_dir.path().canonicalize()?;
 
-        let result = validate_workspace_path(&PathBuf::from("../../../etc/passwd"), workspace);
+        let result = validate_workspace_path(&PathBuf::from("../../../etc/passwd"), &workspace);
         assert!(result.is_err());
 
         match result {

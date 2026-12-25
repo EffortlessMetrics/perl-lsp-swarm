@@ -163,6 +163,8 @@ jobs:
           mkdir -p "$SERVE/$pkg" "$RUNNER_TEMP/shim"
           cp target/release/perllsp target/release/perl-dap "$SERVE/$pkg/"
           strip "$SERVE/$pkg/perllsp" "$SERVE/$pkg/perl-dap"
+          cp README.md LICENSE-APACHE LICENSE-MIT "$SERVE/$pkg/"
+          (cd "$SERVE/$pkg" && shasum -a 256 -- * > "$RUNNER_TEMP/members" && mv "$RUNNER_TEMP/members" SHA256SUMS.txt)
           (cd "$SERVE" && tar czf "$pkg.tar.gz" "$pkg" && shasum -a 256 "$pkg.tar.gz" > SHA256SUMS)
           # Stands in for the download only: serves the files by name.
           cat > "$RUNNER_TEMP/shim/curl" <<'SHIM'
