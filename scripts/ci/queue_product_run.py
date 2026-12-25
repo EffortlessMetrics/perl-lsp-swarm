@@ -231,65 +231,8 @@ def verify_test_path(relative, pkg, name):
         raise ValueError(f"wrong prepared executable for {pkg}:{name}")
 
 
-# Deep-nesting fixtures in these harnesses overflow the default libtest thread
-# stack in the unoptimized worker build (#9159, #19799). Name each exactly.
-DEEP_STACK = {
-    *(
-        (package, "lib", package.replace("-", "_"))
-        for package in (
-            "perl-lsp-rs-core",
-            "perl-parser",
-            "perl-parser-core",
-            "perl-ripr-facts",
-            "perl-tree-sitter-compat",
-            "perl-workspace",
-            "perl-workspace-core",
-        )
-    ),
-    *(
-        (package, "test", name)
-        for package, names in {
-            "perl-lsp-perltidy": ("native_formatter_parse_gate_tests",),
-            "perl-parser": (
-                "corpus_gap_tests",
-                "corpus_nodekind_coverage_test",
-                "extreme_input_edge_cases",
-                "facade_pattern_edge_cases",
-                "hang_risk_deep_nesting_tests",
-                "lsp_protocol_robustness_tests",
-                "parser_boundary_validation_tests",
-                "parser_depth_limit_test",
-                "parser_hardening_tests",
-                "parser_memory_pressure_tests",
-                "parser_panic_free_invariant",
-                "parser_performance_boundary_tests",
-                "parser_resource_exhaustion_tests",
-                "performance_stress_edge_cases",
-                "prop_invariants",
-                "red_tdd_panic_on_user_input",
-            ),
-            "perl-parser-comparison": ("corpus_differential",),
-            "perl-parser-core": (
-                "fix_when_modifier_in_given_1356",
-                "guard_bypass_regression",
-                "hash_list_resources",
-                "parse_stop_cause_tests",
-                "retained_regex_session_tests",
-            ),
-            "perl-ripr-facts": ("limitation_honesty",),
-            "perl-semantic-analyzer": ("callable_semantic_summary",),
-            "perl-tree-sitter-compat": ("adapter",),
-            "tree-sitter-perl-rs": ("behavior_spec_tests", "parse_failure_taxonomy"),
-        }.items()
-        for name in names
-    ),
-}
-
-
 def suite_env(pkg, suite, env):
     """Apply per-harness limits without changing the shared product environment."""
-    if (pkg, suite["kind"], suite["name"]) in DEEP_STACK:
-        return dict(env, RUST_MIN_STACK=str(16 << 20))
     if pkg != "perl-lsp-rs":
         return env
     smoke = suite["kind"] == "test" and suite["name"] in SMOKE_CASES
@@ -435,11 +378,9 @@ class Worker:
         self.guard.chmod(0o500)
         # Cargo supplies its own absolute executable to env!("CARGO"). Bind
         # that compile-time fallback as well as runtime CARGO and PATH.
-        # Ubuntu's sh is dash, which drops inherited names that are not shell
-        # identifiers, such as Cargo's CARGO_BIN_EXE_perl-dap. Bash keeps them.
         self.wrapper = self.output / "rustc-wrapper"
         self.wrapper.write_text(
-            "#!/bin/bash -p\nfor arg do\n"
+            "#!/bin/sh\nfor arg do\n"
             '  if [ "$arg" = --test ]; then export CARGO='
             + shlex.quote(str(self.guard))
             + '; break; fi\ndone\nexec "$@"\n'

@@ -480,26 +480,8 @@ impl DebugAdapter {
                 }
                 #[cfg(unix)]
                 {
-                    // Until the reader has seen perl5db's startup stop, the
-                    // queued `c` would discard the interrupt, and an earlier
-                    // one could kill an interpreter that has no handler yet.
-                    let starting = session.state == DebugState::Running
-                        && session.reader_stop_epoch == 0
-                        && (session.initial_stop_pending
-                            || session.entry_stop_pending
-                            || session.last_resume_mode == ResumeMode::RunToBreakpoint);
-                    if starting {
-                        (false, "The program is still starting; pause again in a moment")
-                    } else {
-                        let sent = self.send_interrupt_signal(session.process.id());
-                        // Tell the reader what the next stop means. Without
-                        // this, a stop outside a breakpoint is skipped while
-                        // the program runs to its first breakpoint (#19878).
-                        if sent && session.state == DebugState::Running {
-                            session.last_resume_mode = ResumeMode::Pause;
-                        }
-                        (sent, "Failed to pause debugger")
-                    }
+                    let pid = session.process.id();
+                    (self.send_interrupt_signal(pid), "Failed to pause debugger")
                 }
                 #[cfg(not(any(unix, windows)))]
                 {

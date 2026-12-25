@@ -23,18 +23,10 @@
 //! mapped class plus evidence counters. Base inputs prove each mutant flips.
 //! The classifier is bash-only, so non-unix runs report SKIP (CI enforces).
 //!
-//! Mutants: 12 attempted. 4 kill by flipping the mapped decision or class.
-//! 5 are pins that must keep blocking exactly as declared: unnamed seams, and
-//! four whose base case or own shape earned a pass before #18412
-//! (`mutant-stale-base`, `mutant-mixed-scope`, `mutant-incomplete-static`,
-//! `dropped-over-credit`). 3 are dropped-cannot-fail with
-//! written reasons in their `case.toml` (`suppressed-only`,
-//! `dropped-nonprod-hiding`, `mutant-missing-comments`), kept as deliberate-pass
-//! contract pins and counted as true negatives.
-//!
-//! Contract: the raw diff-scoped receipt alone owns the counted basis. Guidance
-//! is advisory (#19383), and neither unjoined static guidance nor an empty
-//! guidance scope clears a positive raw count (#18412).
+//! Mutants: 12 attempted. 9 kill (8 decision flips + 1 NOT_PROVEN reporting
+//! pin), 3 dropped-cannot-fail with written reasons in their `case.toml`
+//! (`suppressed-only`, `dropped-over-credit`, `dropped-nonprod-hiding`) — kept
+//! as deliberate-pass contract pins, counted as true negatives.
 //!
 //! NOT_PROVEN boundaries: live git/network drift (hermetic repo by design),
 //! real OOM log shapes (synthetic lane logs), upstream producer correctness
