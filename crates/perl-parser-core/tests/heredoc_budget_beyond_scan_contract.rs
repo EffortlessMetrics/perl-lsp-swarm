@@ -7,7 +7,7 @@
 use perl_ast::NodeKind;
 use perl_parser_core::error::ParseBudget;
 use perl_parser_core::{ParseError, ParseOutput, ParseStopCause, Parser, ParserConfigIdentity};
-use perl_tdd_support::must;
+use perl_tdd_support::{must, must_some};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -156,14 +156,29 @@ fn cancellation_during_heredoc_scan_stops_before_attachment() {
     let full_charge =
         parse_with_budget(&source, ParseBudget::unlimited()).budget_usage.heredoc_scan_bytes;
     assert!(full_charge > 0, "fixture must charge scan bytes");
-    let flag = Arc::new(AtomicBool::new(false));
-    let flag_for_parse = Arc::clone(&flag);
-    let parse_handle = thread::spawn(move || {
-        let mut parser = cancellation_parser(&source, flag_for_parse);
-        parser.parse_with_recovery()
-    });
-    request_cooperative_cancellation(&flag, &parse_handle);
-    let output = must(parse_handle.join());
+    // How long the parser takes to reach the scan depends on the build and the
+    // machine. Cancel later and later until a cancellation lands inside it.
+    let mut output = None;
+    let mut delay = Duration::from_millis(1);
+    while delay < Duration::from_secs(10) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_for_parse = Arc::clone(&flag);
+        let source = source.clone();
+        let parse_handle = thread::spawn(move || {
+            let mut parser = cancellation_parser(&source, flag_for_parse);
+            parser.parse_with_recovery()
+        });
+        thread::sleep(delay);
+        flag.store(true, Ordering::Release);
+        let attempt = must(parse_handle.join());
+        let before_scan = attempt.budget_usage.heredoc_scan_bytes == 0;
+        output = Some(attempt);
+        if !before_scan {
+            break;
+        }
+        delay = delay * 3 / 2;
+    }
+    let output = must_some(output);
 
     assert_eq!(output.stop_cause(), Some(ParseStopCause::Cancelled));
     assert!(
