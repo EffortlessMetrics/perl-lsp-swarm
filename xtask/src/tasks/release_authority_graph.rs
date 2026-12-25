@@ -394,21 +394,24 @@ fn evaluate_condition(
     inputs: &BTreeMap<String, Val>,
     event_inputs: &BTreeMap<String, Val>,
 ) -> Result<(Option<bool>, bool)> {
-    let text = match raw {
+    let raw_text = match raw {
         None => return Ok((Some(true), false)),
         Some(Value::Bool(b)) => return Ok((Some(*b), false)),
-        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::String(s)) => s.as_str(),
         Some(other) => bail!("unsupported condition value {other:?}"),
     };
-    let inner = text
-        .strip_prefix("${{")
-        .and_then(|rest| rest.strip_suffix("}}"))
-        .map(str::trim)
-        .unwrap_or(&text)
-        .to_string();
-    if inner.contains("${{") {
-        return Ok((None, false));
-    }
+    let inner = if raw_text.contains("${{") {
+        // GitHub evaluates exactly one `${{ ... }}` spanning the whole value.
+        // Anything else, even a trailing newline from a block scalar, makes
+        // the value a non-empty string, which is always true. Report it as
+        // a status function too, so a skipped dependency cannot hide it.
+        match raw_text.strip_prefix("${{").and_then(|rest| rest.strip_suffix("}}")) {
+            Some(body) if !body.contains("${{") && !body.contains("}}") => body.trim().to_string(),
+            _ => return Ok((Some(true), true)),
+        }
+    } else {
+        raw_text.trim().to_string()
+    };
     let mut eval =
         Eval { toks: tokenize(&inner)?, pos: 0, inputs, event_inputs, status_function: false };
     let value = eval.or()?;
@@ -457,22 +460,42 @@ fn strings(value: &Value, out: &mut Vec<String>) {
 /// Non-default secrets referenced in `text`; `dynamic` is set for an index
 /// expression the graph cannot name.
 fn secret_refs(text: &str, out: &mut BTreeSet<String>, dynamic: &mut bool) {
+    // Secrets resolve only inside `${{ ... }}`; context names are
+    // case-insensitive. Any use other than `secrets.NAME`, such as
+    // `secrets[...]`, `secrets.*` or the bare context in `toJSON(secrets)`,
+    // can reach every secret and is undecidable.
     let mut rest = text;
-    while let Some(at) = rest.find("secrets") {
-        let before = rest[..at].chars().next_back();
-        let tail = &rest[at + "secrets".len()..];
-        rest = tail;
-        if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
-            continue;
-        }
-        if let Some(name) = tail.strip_prefix('.') {
-            let name: String =
-                name.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-            if !name.is_empty() && !name.eq_ignore_ascii_case("GITHUB_TOKEN") {
+    while let Some(open) = rest.find("${{") {
+        let body_start = &rest[open + 3..];
+        let end = body_start.find("}}").unwrap_or(body_start.len());
+        let body = &body_start[..end];
+        rest = &body_start[end..];
+        let lower = body.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(found) = lower[from..].find("secrets") {
+            let at = from + found;
+            from = at + "secrets".len();
+            let before = lower[..at].chars().next_back();
+            let after = lower[from..].chars().next();
+            let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+            if before.is_some_and(|c| word(c) || c == '.') || after.is_some_and(word) {
+                continue;
+            }
+            let tail = body[from..].trim_start();
+            let name: String = tail
+                .strip_prefix('.')
+                .map(|t| {
+                    t.trim_start()
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect()
+                })
+                .unwrap_or_default();
+            if name.is_empty() {
+                *dynamic = true;
+            } else if !name.eq_ignore_ascii_case("GITHUB_TOKEN") {
                 out.insert(name);
             }
-        } else if tail.starts_with('[') {
-            *dynamic = true;
         }
     }
 }
@@ -491,8 +514,10 @@ fn mutation_commands(script: &str) -> Vec<String> {
     MUTATION_COMMANDS
         .iter()
         .filter(|command| {
-            normalized.contains(*command)
-                && !(**command == "cargo publish" && normalized.contains("cargo publish --dry-run"))
+            normalized.match_indices(*command).any(|(at, _)| {
+                **command != "cargo publish"
+                    || !normalized[at + command.len()..].starts_with(" --dry-run")
+            })
         })
         .map(|command| format!("run: {command}"))
         .collect()
@@ -513,6 +538,8 @@ struct Scope {
     inherited_permissions: Option<Value>,
     /// Reachability imposed by the caller job of a reusable workflow.
     caller_reach: Reach,
+    /// Workflow-level `env:`, which every job of the file receives.
+    workflow_env: Option<Value>,
     depth: usize,
 }
 
@@ -578,19 +605,31 @@ fn typed(kind: &str, text: &str) -> Val {
     }
 }
 
-fn permission_grants(permissions: &Value, grants: &mut BTreeSet<String>) {
+/// Record write grants; returns false for a permissions value the graph
+/// cannot read (anything but a mapping, `read-all` or `write-all`).
+fn permission_grants(permissions: &Value, grants: &mut BTreeSet<String>) -> bool {
     match permissions {
         Value::String(s) if s == "write-all" => {
             grants.insert("permissions: write-all".to_string());
+            true
         }
+        Value::String(s) if s == "read-all" => true,
         Value::Mapping(map) => {
             for (scope, level) in map {
-                if level.as_str() == Some("write") {
-                    grants.insert(format!("permissions.{}: write", scope.as_str().unwrap_or("?")));
+                match level.as_str() {
+                    Some("write") => {
+                        grants.insert(format!(
+                            "permissions.{}: write",
+                            scope.as_str().unwrap_or("?")
+                        ));
+                    }
+                    Some("read" | "none") => {}
+                    _ => return false,
                 }
             }
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -684,7 +723,11 @@ fn classify_job(
     let permissions =
         get(job, "permissions").cloned().or_else(|| scope.inherited_permissions.clone());
     match &permissions {
-        Some(p) => permission_grants(p, &mut grants),
+        Some(p) => {
+            if !permission_grants(p, &mut grants) {
+                undecidable.push(format!("unreadable permissions value {p:?}"));
+            }
+        }
         None => undecidable
             .push("no permissions block: the default token is repository-configured".to_string()),
     }
@@ -703,8 +746,16 @@ fn classify_job(
         strings(value, &mut texts);
         texts.iter().for_each(|t| secret_refs(t, &mut secrets, &mut dynamic_secret));
     };
-    if let Some(env) = get(job, "env") {
+    // Every job key but `steps` (scanned per reachable step below) can carry
+    // a secret: env, container and services credentials, with, outputs and
+    // so on. Workflow-level env reaches every job.
+    if let Some(env) = &scope.workflow_env {
         scan(env);
+    }
+    for (key, value) in job {
+        if key.as_str() != Some("steps") {
+            scan(value);
+        }
     }
 
     if let Some(uses) = get(job, "uses").and_then(Value::as_str) {
@@ -713,11 +764,6 @@ fn classify_job(
             if s == "inherit" {
                 grants.insert("secrets: inherit".to_string());
             }
-        } else if let Some(secrets_map) = get(job, "secrets") {
-            scan(secrets_map);
-        }
-        if let Some(with) = get(job, "with") {
-            scan(with);
         }
         if let Some(local) = uses.strip_prefix("./") {
             if scope.depth >= MAX_CALL_DEPTH {
@@ -746,6 +792,7 @@ fn classify_job(
                 inputs,
                 event_inputs: BTreeMap::new(),
                 inherited_permissions: get(&called, "permissions").cloned().or(permissions.clone()),
+                workflow_env: get(&called, "env").cloned(),
                 caller_reach: job_reach,
                 depth: scope.depth + 1,
             };
@@ -819,16 +866,18 @@ pub fn build(root: &Path, workflow: &str, bound: &BTreeMap<String, String>) -> R
     let Some(declared) = declared_inputs(&document, "workflow_dispatch") else {
         bail!("{workflow} has no workflow_dispatch trigger to bind");
     };
-    if let Some(Value::Mapping(on)) = triggers(&document) {
-        let others: Vec<String> = on
-            .keys()
-            .filter_map(Value::as_str)
-            .filter(|k| *k != "workflow_dispatch")
-            .map(str::to_string)
-            .collect();
-        if !others.is_empty() {
-            bail!("{workflow} has other triggers {others:?}; their inputs cannot be bound");
+    let trigger_names: Vec<String> = match triggers(&document) {
+        Some(Value::Mapping(on)) => on.keys().map(|k| scalar_text(k).unwrap_or_default()).collect(),
+        Some(Value::Sequence(on)) => {
+            on.iter().map(|k| scalar_text(k).unwrap_or_default()).collect()
         }
+        Some(other) => vec![scalar_text(other).unwrap_or_default()],
+        None => Vec::new(),
+    };
+    let others: Vec<String> =
+        trigger_names.into_iter().filter(|k| k != "workflow_dispatch").collect();
+    if !others.is_empty() {
+        bail!("{workflow} has other triggers {others:?}; their inputs cannot be bound");
     }
     let known: BTreeSet<&str> = declared.iter().map(|(n, _, _)| n.as_str()).collect();
     if let Some(unknown) = bound.keys().find(|k| !known.contains(k.as_str())) {
@@ -851,6 +900,7 @@ pub fn build(root: &Path, workflow: &str, bound: &BTreeMap<String, String>) -> R
         inputs,
         event_inputs,
         inherited_permissions: get(&document, "permissions").cloned(),
+        workflow_env: get(&document, "env").cloned(),
         caller_reach: Reach::Reachable,
         depth: 0,
     };
@@ -1201,6 +1251,140 @@ jobs:
         let fixture = Fixture::new(&[("release.yml", GATED)])?;
         assert!(fixture.graph(&[("no_pubish", "true")]).is_err(), "typo must not bind");
         assert!(fixture.graph(&[("no_publish", "yes")]).is_err(), "boolean must be exact");
+        Ok(())
+    }
+
+    const HEADER: &str = "name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      no_publish:
+        type: boolean
+        default: true
+permissions:
+  contents: read
+";
+
+    fn rehearsal(body: &str) -> Result<Report> {
+        let fixture = Fixture::new(&[("release.yml", &format!("{HEADER}{body}"))])?;
+        fixture.graph(&[("no_publish", "true")])
+    }
+
+    /// Each body hides publication authority in a form the graph must see.
+    /// Any of them coming back green is a false green.
+    #[test]
+    fn hidden_authority_is_never_green() -> Result<()> {
+        let cases: &[(&str, &str)] = &[
+            (
+                "workflow-level env secret",
+                "env:\n  NPM_TOKEN: ${{ secrets.NPM_TOKEN }}\njobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: ./finish.sh}]\n",
+            ),
+            (
+                "container credentials",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    container:\n      image: ghcr.io/o/i\n      credentials: {username: u, password: '${{ secrets.GHCR }}'}\n    steps: [{run: ./finish.sh}]\n",
+            ),
+            (
+                "service env secret",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    services:\n      s: {image: redis, env: {T: '${{ secrets.T }}'}}\n    steps: [{run: ./finish.sh}]\n",
+            ),
+            (
+                "upper-case secrets context",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: ./finish.sh, env: {T: '${{ SECRETS.NPM_TOKEN }}'}}]\n",
+            ),
+            (
+                "whole secrets context",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: ./finish.sh, env: {ALL: '${{ toJSON(secrets) }}'}}]\n",
+            ),
+            (
+                "secrets wildcard",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: ./finish.sh, env: {ALL: \"${{ join(secrets.*, ',') }}\"}}]\n",
+            ),
+            (
+                "block-scalar if is a non-empty string",
+                "jobs:\n  p:\n    if: |\n      ${{ inputs.no_publish == false }}\n    runs-on: ubuntu-latest\n    permissions: {contents: write}\n    steps: [{run: gh release create v1}]\n",
+            ),
+            (
+                "mixed if keeps its status function",
+                "jobs:\n  a:\n    if: ${{ false }}\n    runs-on: ubuntu-latest\n    steps: [{run: 'true'}]\n  p:\n    needs: a\n    if: ${{ always() }} && ${{ true }}\n    runs-on: ubuntu-latest\n    permissions: {contents: write}\n    steps: [{run: gh release create v1}]\n",
+            ),
+            (
+                "write-all",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    permissions: write-all\n    steps: [{run: ./finish.sh}]\n",
+            ),
+            (
+                "unreadable permissions",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    permissions:\n    steps: [{run: ./finish.sh}]\n",
+            ),
+            (
+                "publisher environment",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    environment: crates-io\n    steps: [{run: ./finish.sh}]\n",
+            ),
+            (
+                "dynamic secret index",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: ./finish.sh, env: {T: \"${{ secrets[format('{0}', 'NPM')] }}\"}}]\n",
+            ),
+            (
+                "dry run then real publish",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: cargo publish --dry-run && cargo publish}]\n",
+            ),
+            (
+                "always() overrides a skipped need",
+                "jobs:\n  a:\n    if: ${{ inputs.no_publish == false }}\n    runs-on: ubuntu-latest\n    steps: [{run: 'true'}]\n  p:\n    needs: a\n    if: ${{ always() }}\n    runs-on: ubuntu-latest\n    permissions: {contents: write}\n    steps: [{run: gh release create v1}]\n",
+            ),
+            (
+                "remote reusable workflow",
+                "jobs:\n  p:\n    uses: other/repo/.github/workflows/publish.yml@v1\n",
+            ),
+        ];
+        for (name, body) in cases {
+            let report = rehearsal(body)?;
+            assert_eq!(report.verdict, Verdict::NotGreen, "{name}: {report:#?}");
+        }
+        Ok(())
+    }
+
+    /// Controls: the same shapes, gated or skipped correctly, stay green, so
+    /// the cases above fail for the hidden authority and not the shape.
+    #[test]
+    fn gated_or_skipped_authority_stays_green() -> Result<()> {
+        let cases: &[(&str, &str)] = &[
+            (
+                "skipped need without a status function",
+                "jobs:\n  a:\n    if: ${{ inputs.no_publish == false }}\n    runs-on: ubuntu-latest\n    steps: [{run: 'true'}]\n  p:\n    needs: a\n    runs-on: ubuntu-latest\n    permissions: {contents: write}\n    steps: [{run: gh release create v1}]\n",
+            ),
+            (
+                "skipped step holds the secret",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./finish.sh\n      - if: ${{ inputs.no_publish == false }}\n        run: ./publish.sh\n        env: {T: '${{ secrets.NPM_TOKEN }}'}\n",
+            ),
+            (
+                "exact whole-value if",
+                "jobs:\n  p:\n    if: ${{ inputs.no_publish == false }}\n    runs-on: ubuntu-latest\n    permissions: {contents: write}\n    steps: [{run: gh release create v1}]\n",
+            ),
+            (
+                "dry run only",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: cargo publish --dry-run}]\n",
+            ),
+            (
+                "read-all and GITHUB_TOKEN",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    permissions: read-all\n    steps: [{run: ./finish.sh, env: {T: '${{ secrets.GITHUB_TOKEN }}'}}]\n",
+            ),
+        ];
+        for (name, body) in cases {
+            let report = rehearsal(body)?;
+            assert_eq!(report.verdict, Verdict::NoReachablePublicAuthority, "{name}: {report:#?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn other_triggers_in_any_form_are_refused() -> Result<()> {
+        for on in ["on: [push, workflow_dispatch]\n", "on:\n  push:\n  workflow_dispatch:\n"] {
+            let body = format!(
+                "name: R\n{on}permissions: {{}}\njobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{{run: 'true'}}]\n"
+            );
+            let fixture = Fixture::new(&[("release.yml", &body)])?;
+            assert!(fixture.graph(&[]).is_err(), "{on}");
+        }
         Ok(())
     }
 
