@@ -600,15 +600,14 @@ fn has_private_version(crate_dir: &Path) -> bool {
     let Ok(raw) = fs::read_to_string(crate_dir.join("Cargo.toml")) else {
         return false;
     };
-    let package: Vec<&str> = raw
-        .lines()
-        .map(str::trim)
-        .skip_while(|line| *line != "[package]")
-        .skip(1)
-        .take_while(|line| !line.starts_with('['))
-        .collect();
-    package.iter().any(|line| BARE_VERSION_RE.is_match(line))
-        && package.iter().any(|line| line.split_whitespace().collect::<String>() == "publish=false")
+    let Ok(manifest) = toml::from_str::<toml::Table>(&raw) else {
+        return false;
+    };
+    let Some(package) = manifest.get("package") else {
+        return false;
+    };
+    package.get("version").is_some_and(toml::Value::is_str)
+        && package.get("publish").and_then(toml::Value::as_bool) == Some(false)
 }
 
 fn collect_crate_cargo_toml_sites(repo_root: &Path, sites: &mut Vec<VersionSite>) -> Result<()> {
@@ -1355,12 +1354,14 @@ perl-token = { path = "../perl-token", version = "0.42.0" }
     #[test]
     fn bump_leaves_an_unpublished_crate_with_its_own_version_alone() -> Result<()> {
         let repo_root = unique_temp_repo_dir("bump-private-version")?;
-        for (name, publish) in [("perl-private", "publish = false\n"), ("perl-public", "")] {
+        for (name, publish) in
+            [("perl-private", "publish = false # internal\n"), ("perl-public", "")]
+        {
             let dir = repo_root.join("crates").join(name);
             fs::create_dir_all(&dir)?;
             fs::write(
                 dir.join("Cargo.toml"),
-                format!("[package]\nname = \"{name}\"\nversion = \"0.13.3\"\n{publish}"),
+                format!("[package] # {name}\nname = \"{name}\"\nversion = \"0.13.3\"\n{publish}"),
             )?;
         }
         fs::write(

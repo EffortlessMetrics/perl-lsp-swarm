@@ -129,7 +129,7 @@ fall under the new version heading.
   there, so it deletes their history.
 - The heading reads `- Unreleased` on purpose. Replace it with the publication
   date only when `RELEASE_HISTORY.md` records one; `cargo xtask
-  sync-release-docs` refuses a dated heading while the ledger says `pending`.
+  sync-release-docs` refuses a dated heading unless the ledger has the same date.
 - `changie batch` does not include a fragment that has no `project:`, and gives
   no warning. Compare the number of fragments with the number of lines.
 - `oxfmt --check` covers `vscode-extension/CHANGELOG.md`, and that file ships in
