@@ -1328,7 +1328,8 @@ mod hazard_invariant_tests {
             .env("PKG_CMD", body)
             .output()?;
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let stdout = String::from_utf8(output.stdout)?;
+        // Perl on Windows writes CR LF; values never hold a raw CR (it is escaped).
+        let stdout = String::from_utf8(output.stdout)?.replace("\r\n", "\n");
         let (hits, dump) = stdout.split_once('\n').ok_or("missing hit line")?;
         // The script's own `$ts = 1` calls STORE once; the dump must add nothing.
         assert_eq!(hits, "STORE=2", "a read-only package dump must call no tie method");
@@ -1417,7 +1418,8 @@ mod hazard_invariant_tests {
                 .env("DB_PKG", db_package)
                 .output()?;
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            Ok(String::from_utf8(out.stdout)?)
+            // Perl on Windows writes CR LF; values never hold a raw CR (it is escaped).
+            Ok(String::from_utf8(out.stdout)?.replace("\r\n", "\n"))
         };
         let foo = run(DebugAdapter::build_current_package_scope_cmd(), "Foo")?;
         assert!(foo.lines().any(|l| l == "$c = 5"), "{foo}");
@@ -1791,7 +1793,8 @@ mod hazard_invariant_tests {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         // The adapter's debugger record reader is strict UTF-8 and ends the
         // session on a bad record, so the whole dump must decode.
-        let stdout = String::from_utf8(output.stdout)?;
+        // Perl on Windows writes CR LF; values never hold a raw CR (it is escaped).
+        let stdout = String::from_utf8(output.stdout)?.replace("\r\n", "\n");
         let (hits, dump) = stdout.split_once('\n').ok_or("missing hit line")?;
         assert_eq!(hits, "STORE=1", "a read-only locals dump must call no tie method");
 
