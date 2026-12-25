@@ -91,8 +91,10 @@ suite('Installed Unicode and CRLF editing', function () {
             [target(declaration, symbol), target(use, symbol)].sort(),
           ],
         ];
-        for (const [request, ask, expected] of requests) {
-          const first = await ask();
+        // Ask everything before waiting for anything, so each answer is a first one.
+        const firsts = await Promise.all(requests.map(([, ask]) => ask()));
+        for (const [index, [request, ask, expected]] of requests.entries()) {
+          const first = firsts[index] ?? [];
           if (!isDeepStrictEqual(first, expected)) {
             notAtOnce.push(
               `${phase}: first ${request} was ${JSON.stringify(first)}, expected ${JSON.stringify(expected)}`,
@@ -153,6 +155,11 @@ suite('Installed Unicode and CRLF editing', function () {
       });
       const orphan = await definitionTargets(uri, inside(6, '$count'));
       assert.ok(!orphan.includes(stale), `the removed declaration was still returned: ${stale}`);
+      await eventually(
+        'undeclared variable definition',
+        () => definitionTargets(uri, inside(6, '$count')),
+        [],
+      );
       observations.push({ phase: 'declaration renamed', definition: orphan, rejected: stale });
       const undeclared = document.lineAt(6).text.lastIndexOf('$count');
       await eventually(
