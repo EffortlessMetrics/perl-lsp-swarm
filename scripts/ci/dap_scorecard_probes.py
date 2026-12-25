@@ -13,6 +13,35 @@ from typing import Any, Mapping
 from dap_scorecard_model import DEFAULT_TIMEOUT_SECONDS, ScorecardError, metric_failure
 from dap_scorecard_transport import DapProcess, InvocationCounter, frame_message
 
+SESSION_METRICS = ("variables", "evaluate", "deep_pagination", "memory")
+
+
+class SessionProbeError(ScorecardError):
+    """A session that did not complete, with what it had observed by then."""
+
+    def __init__(
+        self,
+        phase: str,
+        cause: BaseException,
+        observed: Mapping[str, Mapping[str, str]],
+    ) -> None:
+        super().__init__(f"exact-binary stdio session failed during {phase}: {cause}")
+        self.phase = phase
+        self.observed = {name: dict(metric) for name, metric in observed.items()}
+
+    def metric_failures(self) -> tuple[dict[str, str], ...]:
+        """Fail every session metric without discarding its own observation."""
+        return tuple(
+            metric_failure(f"{self}; {name} {self._observation(name)}")
+            for name in SESSION_METRICS
+        )
+
+    def _observation(self, name: str) -> str:
+        metric = self.observed.get(name)
+        if metric is None:
+            return "was not observed"
+        return f"had observed {metric['status']}: {metric['detail']}"
+
 
 def _launch_arguments(script: Path, *, stop_on_entry: bool) -> dict[str, Any]:
     return {
@@ -216,6 +245,12 @@ def _validate_unexpanded_lexical_big(row: Mapping[str, Any]) -> str:
     return value
 
 
+class _SessionProgress:
+    """The phase a session reached and the metrics it has decided so far."""
+
+    def __init__(self) -> None:
+        self.phase = "setup"
+        self.observed: dict[str, dict[str, str]] = {}
 
 
 def probe_session_metrics(
@@ -224,6 +259,26 @@ def probe_session_metrics(
     invocations: InvocationCounter,
     trusted_root: Path | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
+    progress = _SessionProgress()
+    try:
+        _run_session(binary, timeout_seconds, invocations, progress)
+    except ScorecardError as exc:
+        raise SessionProbeError(progress.phase, exc, progress.observed) from exc
+    observed = progress.observed
+    return (
+        observed["variables"],
+        observed["evaluate"],
+        observed["deep_pagination"],
+        observed["memory"],
+    )
+
+
+def _run_session(
+    binary: Path,
+    timeout_seconds: float,
+    invocations: InvocationCounter,
+    progress: _SessionProgress,
+) -> None:
     script_text = """use strict;
 use warnings;
 my $x = 41;
@@ -248,12 +303,14 @@ print \"marker=$marker\\n\";
             )
             if len(rows) != 1 or not _require_object(rows[0], "breakpoint").get("verified"):
                 raise ScorecardError(f"scorecard breakpoint was not verified: {rows!r}")
+            progress.phase = "running to the breakpoint"
             dap.request("configurationDone")
             stopped = _require_object(dap.wait_event("stopped"), "stopped body")
             thread_id = stopped.get("threadId")
             if isinstance(thread_id, bool) or not isinstance(thread_id, int):
                 raise ScorecardError("stopped event omitted an integer threadId")
 
+            progress.phase = "stack and scopes"
             stack = _require_object(
                 dap.request("stackTrace", {"threadId": thread_id, "startFrame": 0, "levels": 1}),
                 "stackTrace body",
@@ -271,16 +328,34 @@ print \"marker=$marker\\n\";
                 ),
                 "scopes.scopes",
             )
+            progress.phase = "variables"
             scope_variables, scope_errors = _query_scope_variables(dap, scopes)
+            locals_scope_count = sum(scope.get("name") == "Locals" for scope in scopes)
+            lexical_x = [
+                row for row in scope_variables.get("Locals", []) if row.get("name") == "$x"
+            ]
             all_variables = [row for rows in scope_variables.values() for row in rows]
             names = [str(row.get("name", "")) for row in all_variables]
             expected = {
-                "$x": any(_fixture_name_matches(name, "$", "x") for name in names),
                 "@big": any(_fixture_name_matches(name, "@", "big") for name in names),
                 "%meta": any(_fixture_name_matches(name, "%", "meta") for name in names),
             }
             missing = [name for name, present in expected.items() if not present]
-            if missing:
+            if locals_scope_count != 1:
+                variables_metric = metric_failure(
+                    f"stdio variables expected exactly one Locals scope, got {locals_scope_count}"
+                )
+            elif len(lexical_x) != 1:
+                variables_metric = metric_failure(
+                    f"stdio variables expected exactly one Locals $x row, got {len(lexical_x)}; "
+                    f"samples={_variable_samples(scope_variables)}; scope_errors={scope_errors!r}"
+                )
+            elif lexical_x[0].get("value") != "41":
+                variables_metric = metric_failure(
+                    "stdio Locals $x value must be string '41', "
+                    f"got {lexical_x[0].get('value')!r}"
+                )
+            elif missing:
                 variables_metric = metric_failure(
                     "stdio variable scopes did not expose fixture package variables "
                     f"{missing!r}; samples={_variable_samples(scope_variables)}; "
@@ -295,10 +370,12 @@ print \"marker=$marker\\n\";
                 variables_metric = {
                     "status": "PASS",
                     "detail": (
-                        "stdio Package/Globals/Locals scopes exposed $x, @big, and %meta "
+                        "stdio Locals $x has value '41'; Package/Globals/Locals scopes "
+                        "exposed @big and %meta "
                         f"across {len(all_variables)} named variables"
                     ),
                 }
+            progress.observed["variables"] = variables_metric
 
             deep_setup_error: str | None = None
             value_before = ""
@@ -309,6 +386,7 @@ print \"marker=$marker\\n\";
             except ScorecardError as exc:
                 deep_setup_error = str(exc)
 
+            progress.phase = "evaluate"
             try:
                 evaluate = _require_object(
                     dap.request(
@@ -322,10 +400,10 @@ print \"marker=$marker\\n\";
                     ),
                     "evaluate body",
                 )
-                result = str(evaluate.get("result", ""))
-                if "42" not in result:
+                result = evaluate.get("result")
+                if result != "42":
                     raise ScorecardError(
-                        f"stdio evaluate result did not contain 42: {result!r}"
+                        f"stdio evaluate($x + 1) must return string '42', got {result!r}"
                     )
                 evaluate_metric = {
                     "status": "PASS",
@@ -333,7 +411,9 @@ print \"marker=$marker\\n\";
                 }
             except ScorecardError as exc:
                 evaluate_metric = metric_failure(str(exc))
+            progress.observed["evaluate"] = evaluate_metric
 
+            progress.phase = "deep pagination"
             if deep_setup_error is not None:
                 deep_metric = metric_failure(deep_setup_error)
             else:
@@ -359,7 +439,9 @@ print \"marker=$marker\\n\";
                     }
                 except ScorecardError as exc:
                     deep_metric = metric_failure(str(exc))
+            progress.observed["deep_pagination"] = deep_metric
 
+            progress.phase = "memory"
             try:
                 memory_metric = {
                     "status": "MEASURED",
@@ -367,8 +449,9 @@ print \"marker=$marker\\n\";
                 }
             except ScorecardError as exc:
                 memory_metric = metric_failure(str(exc))
+            progress.observed["memory"] = memory_metric
 
             # A probe is not successful until the disconnect response, terminated
             # event, stdin closure, and clean adapter exit are all observed.
+            progress.phase = "teardown"
             dap.disconnect()
-            return variables_metric, evaluate_metric, deep_metric, memory_metric
