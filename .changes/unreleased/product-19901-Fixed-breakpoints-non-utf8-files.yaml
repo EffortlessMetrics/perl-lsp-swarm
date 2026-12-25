@@ -4,6 +4,6 @@ kind: Fixed
 body: "Breakpoints now work in Perl files that are not UTF-8, such as older Latin-1 modules."
 time: 2026-12-25T06:00:00Z
 custom:
-  PR: "TBD"
+  PR: "19917"
   Slug: breakpoints-non-utf8-files
   Breaking: "no"
