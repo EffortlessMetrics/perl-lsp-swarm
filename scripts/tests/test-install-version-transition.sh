@@ -415,14 +415,15 @@ expect_previous "a half-replaced pair does not replace the version to go back to
 # The same, for two builds of one version, and with the next install failing too.
 restore_saved
 printf '\n' >> "$store/current/perllsp"
+mixed="$(selections)"
 export PERL_LSP_INSTALL_FAULT=before_commit
 install_version "$OLD"
 unset PERL_LSP_INSTALL_FAULT
 expect_previous "a failed install over a mixed pair keeps the version to go back to" "$OLD"
-if [ "$(readlink "$store/previous")" = "$(readlink "$TMP/saved/.perl-lsp/previous")" ]; then
+if [ "$STATUS" -ne 0 ] && [ "$(selections)" = "$mixed" ]; then
     pass "a failed install over a mixed pair changes no selection"
 else
-    fail_case "a failed install over a mixed pair changes no selection" "$(readlink "$store/previous")"
+    fail_case "a failed install over a mixed pair changes no selection" "status=$STATUS $(selections)"
 fi
 
 restore_saved

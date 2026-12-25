@@ -1469,7 +1469,7 @@ repair_product_member_mode() {
 
 publish_immutable_candidate() {
     local _src="$1" _disposition="$2" _allow_fault="${3:-1}"
-    local _store _server_src _server_hash _dap_src _dap_hash="-" _id _dest _attempt _manifest _record
+    local _store _server_src _server_hash _dap_src _dap_hash="-" _id _dest _attempt _manifest _record _retired=""
     _store="$(product_store_dir)"
     _server_src="${_src}/${BIN_NAME}"
     _server_hash="$(hash_product_member "$_server_src")" || return
@@ -1524,9 +1524,24 @@ Move it away and run the installer again. The installed version was not changed.
         err "could not write a complete copy to ${_store}; is the disk full, or mounted noexec? The installed version was not changed."
     fi
     # A directory still at this name holds other bytes than the name promises.
-    # Replace it: refusing would block this version on this machine for good.
-    rm -rf -- "$_dest"
-    mv "$_attempt" "$_dest" || err "could not move the new copy into place: $_dest"
+    # Replace it: refusing would block this version on this machine for good. It
+    # may be the version in use, so put it back if the new copy cannot take over.
+    if [ -e "$_dest" ] || [ -L "$_dest" ]; then
+        _retired="$(mktemp -d "${_store}/attempts/old.XXXXXX")" || return
+        if ! mv "$_dest" "$_retired/unit"; then
+            rm -rf -- "$_attempt" "$_retired"
+            err "could not move the damaged copy aside: $_dest"
+        fi
+    fi
+    if ! mv "$_attempt" "$_dest"; then
+        if [ -n "$_retired" ] && mv "$_retired/unit" "$_dest"; then
+            rm -rf -- "$_attempt" "$_retired"
+        fi
+        err "could not move the new copy into place: $_dest"
+    fi
+    if [ -n "$_retired" ]; then
+        rm -rf -- "$_retired"
+    fi
     printf '%s\n' "$_id"
 }
 

@@ -590,6 +590,32 @@ else
     fail_case "rollback repairs a non-executable saved server before selecting it" "$LAST_OUTPUT"
 fi
 
+# Repairing the version in use replaces its directory. If the new copy cannot
+# take over, the damaged one must come back: its server still works.
+setup_root
+stage_executable_pair "$EXTRACT_DIR" "perllsp 1" "perl-dap 1"
+run_promote release
+store="$INSTALL_DIR/.perl-lsp"
+rm "$store/current/$DAP_BIN_NAME"
+mv() {
+    case "$1" in */attempts/att.*) return 1 ;; esac
+    command mv "$@"
+}
+run_promote release
+unset -f mv
+if [ "$LAST_STATUS" -ne 0 ] && [ "$("$(path_server)" 2>&1)" = "perllsp 1" ] \
+    && [ -z "$(ls "$store/attempts")" ]; then
+    pass "a failed repair of the version in use keeps its server"
+else
+    fail_case "a failed repair of the version in use keeps its server" "status=$LAST_STATUS left=$(ls "$store/attempts") output=$LAST_OUTPUT"
+fi
+run_promote release
+if [ "$LAST_STATUS" -eq 0 ] && assert_executable_pair "perllsp 1" "perl-dap 1" && [ -z "$(ls "$store/attempts")" ]; then
+    pass "the next install repairs the version in use and leaves nothing behind"
+else
+    fail_case "the next install repairs the version in use and leaves nothing behind" "status=$LAST_STATUS left=$(ls "$store/attempts") output=$LAST_OUTPUT"
+fi
+
 setup_root
 stage_executable_pair "$EXTRACT_DIR" "perllsp 3" "perl-dap 3"
 run_promote release
