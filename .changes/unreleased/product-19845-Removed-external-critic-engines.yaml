@@ -9,6 +9,6 @@ body: >-
   native critic with your other settings (#9068).
 time: 2026-12-25T01:00:00Z
 custom:
-  PR: "PRNUM"
+  PR: "19845"
   Slug: external-critic-engines
   Breaking: "yes"
