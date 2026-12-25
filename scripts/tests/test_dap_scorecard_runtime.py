@@ -61,6 +61,8 @@ class DapScorecardSessionTests(unittest.TestCase):
         extra_scopes: list[tuple[str, list[dict]]] | None = None,
         raw_scopes: list[dict] | None = None,
         disconnect_error: Exception | None = None,
+        stop: dict | None = None,
+        frame: dict | None = None,
     ) -> tuple:
         # Replace only transport: the fixture, request routing, and all metric
         # decisions still come from the real probe_session_metrics function.
@@ -73,8 +75,12 @@ class DapScorecardSessionTests(unittest.TestCase):
         variables = {index: rows for index, (_name, rows) in enumerate(entries, 1)}
         evaluate_body = {"result": "42"} if evaluate_body is None else evaluate_body
 
+        program = ""
+
         def request(command: str, arguments: dict | None = None) -> dict:
+            nonlocal program
             if command == "launch":
+                program = arguments["program"]
                 source = Path(arguments["program"]).read_text(encoding="utf-8")
                 self.assertIn("my $x = 41;", source)
                 self.assertIn("my $marker = $x + 1;", source)
@@ -87,7 +93,8 @@ class DapScorecardSessionTests(unittest.TestCase):
                 return {}
             if command == "stackTrace":
                 self.assertEqual(arguments, {"threadId": 7, "startFrame": 0, "levels": 1})
-                return {"stackFrames": [{"id": 23}]}
+                top = {"id": 23, "line": 6, "source": {"path": program}}
+                return {"stackFrames": [{**top, **(frame or {})}]}
             if command == "scopes":
                 self.assertEqual(arguments, {"frameId": 23})
                 return {"scopes": scopes}
@@ -106,7 +113,9 @@ class DapScorecardSessionTests(unittest.TestCase):
             dap = process.return_value.__enter__.return_value
             process.return_value.__exit__.return_value = False
             dap.request.side_effect = request
-            dap.wait_event.return_value = {"threadId": 7}
+            dap.wait_event.return_value = {
+                "threadId": 7, "reason": "breakpoint", **(stop or {})
+            }
             dap.rss_kb.return_value = 2048
             dap.disconnect.side_effect = disconnect_error
             metrics = PROBES.probe_session_metrics(
@@ -297,6 +306,54 @@ class DapScorecardSessionTests(unittest.TestCase):
         self.assertIn("'999'", details[1])
         self.assertIn("broken pipe", details[1])
 
+    def test_session_rejects_a_stop_that_is_not_the_breakpoint(self) -> None:
+        for reason in ("exception", "step", "entry", "pause", "", None):
+            with (
+                self.subTest(reason=reason),
+                self.assertRaisesRegex(MODULE.ScorecardError, "reason 'breakpoint'"),
+            ):
+                self._session_metrics(stop={"reason": reason})
+
+    def test_session_rejects_a_top_frame_away_from_the_breakpoint(self) -> None:
+        for line in (5, 7, 999, "6", True, None):
+            with (
+                self.subTest(line=line),
+                self.assertRaisesRegex(MODULE.ScorecardError, "top frame at line 6"),
+            ):
+                self._session_metrics(frame={"line": line})
+        for source in ({"path": "/wrong/file.pl"}, {"path": None}, {}, None):
+            with (
+                self.subTest(source=source),
+                self.assertRaisesRegex(MODULE.ScorecardError, "got source path"),
+            ):
+                self._session_metrics(frame={"source": source})
+
+    def test_session_rejects_a_fabricated_hash_value(self) -> None:
+        for value in ("999", "(", "", 999, None, '"ARRAY(0x0)"'):
+            with self.subTest(value=value):
+                scopes = self._scope_rows()
+                scopes["Locals"][2]["value"] = value
+                metrics, _dap = self._session_metrics(scopes)
+                self._assert_metrics(metrics, "FAIL", "PASS")
+                self.assertIn("opaque HASH marker", metrics[0]["detail"])
+
+    def test_attach_requires_the_peer_stop_on_the_advertised_thread(self) -> None:
+        stop, threads = {"reason": "breakpoint", "threadId": 1}, [{"id": 1}]
+        PROBES._require_attach_stop(stop, threads)
+        for change, advertised in (
+            ({"reason": "entry"}, threads),
+            ({"reason": None}, threads),
+            ({"threadId": 7}, threads),
+            ({"threadId": None}, threads),
+            ({}, []),
+            ({}, [{"id": 1}, {"id": 2}]),
+        ):
+            with (
+                self.subTest(change=change, advertised=advertised),
+                self.assertRaisesRegex(MODULE.ScorecardError, "^attach "),
+            ):
+                PROBES._require_attach_stop({**stop, **change}, advertised)
+
     def test_early_failure_names_its_phase_and_the_unreached_metrics(self) -> None:
         def fail(command: str, _arguments: dict | None = None) -> dict:
             if command == "stackTrace":
@@ -307,7 +364,7 @@ class DapScorecardSessionTests(unittest.TestCase):
             dap = process.return_value.__enter__.return_value
             process.return_value.__exit__.return_value = False
             dap.request.side_effect = fail
-            dap.wait_event.return_value = {"threadId": 7}
+            dap.wait_event.return_value = {"threadId": 7, "reason": "breakpoint"}
             with self.assertRaises(PROBES.SessionProbeError) as caught:
                 PROBES.probe_session_metrics(
                     Path("unused-perl-dap"), 1.0, TRANSPORT.InvocationCounter()

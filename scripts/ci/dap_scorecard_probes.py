@@ -13,6 +13,9 @@ from typing import Any, Mapping
 from dap_scorecard_model import DEFAULT_TIMEOUT_SECONDS, ScorecardError, metric_failure
 from dap_scorecard_transport import DapProcess, InvocationCounter, frame_message
 
+# The stop the fake TCP debugger publishes.
+ATTACH_STOP = {"reason": "breakpoint", "threadId": 7, "allThreadsStopped": True}
+SESSION_BREAKPOINT_LINE = 6
 SESSION_METRICS = ("variables", "evaluate", "deep_pagination", "memory")
 
 
@@ -85,11 +88,7 @@ def _serve_attach(listener: socket.socket, errors: queue.Queue[BaseException]) -
                         "type": "event",
                         "seq": 1,
                         "event": "stopped",
-                        "body": {
-                            "reason": "breakpoint",
-                            "threadId": 7,
-                            "allThreadsStopped": True,
-                        },
+                        "body": ATTACH_STOP,
                     }
                 )
             )
@@ -125,8 +124,10 @@ def probe_attach(
         dap.initialize()
         started = time.monotonic()
         dap.request("attach", {"host": "127.0.0.1", "port": port, "timeout": 2000})
-        dap.wait_event("stopped")
+        stopped = dap.wait_event("stopped")
         elapsed_ms = int((time.monotonic() - started) * 1000)
+        threads = _require_object(dap.request("threads"), "threads body").get("threads")
+        _require_attach_stop(stopped, _require_array(threads, "threads.threads"))
         dap.disconnect()
 
     server.join(timeout=timeout_seconds)
@@ -153,6 +154,56 @@ def _require_array(value: Any, context: str) -> list[Any]:
 def _positive_int(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value
+    return None
+
+
+def _require_attach_stop(body: Mapping[str, Any], threads: list[Any]) -> None:
+    """Require the peer's stop, on the one thread the adapter advertises.
+
+    The adapter replaces the peer's thread id with its own on every
+    thread-scoped message (#8294), so the ids to compare are its own two.
+    """
+    if body.get("reason") != ATTACH_STOP["reason"]:
+        raise ScorecardError(
+            f"attach delivered stop reason {body.get('reason')!r}, "
+            f"but the debugger sent {ATTACH_STOP['reason']!r}"
+        )
+    advertised = [_require_object(thread, "thread").get("id") for thread in threads]
+    if len(advertised) != 1 or body.get("threadId") != advertised[0]:
+        raise ScorecardError(
+            f"attach stopped thread {body.get('threadId')!r}, "
+            f"but the adapter advertises threads {advertised!r}"
+        )
+
+
+def _require_breakpoint_stop(body: Mapping[str, Any]) -> None:
+    if body.get("reason") != "breakpoint":
+        raise ScorecardError(
+            f"expected a stop with reason 'breakpoint', got {body.get('reason')!r}"
+        )
+
+
+def _require_fixture_frame(frame: Mapping[str, Any], script: Path) -> None:
+    """Require the top frame to be the requested breakpoint in the fixture."""
+    line = frame.get("line")
+    if isinstance(line, bool) or line != SESSION_BREAKPOINT_LINE:
+        raise ScorecardError(
+            f"expected the top frame at line {SESSION_BREAKPOINT_LINE}, got {line!r}"
+        )
+    source = frame.get("source")
+    path = source.get("path") if isinstance(source, dict) else None
+    if not isinstance(path, str) or Path(path).resolve() != script.resolve():
+        raise ScorecardError(f"expected the top frame in {script}, got source path {path!r}")
+
+
+def _opaque_hash_error(rows: list[Mapping[str, Any]]) -> str | None:
+    """Reject any `%meta` row whose value the adapter could not have observed."""
+    for row in rows:
+        if not _fixture_name_matches(str(row.get("name", "")), "%", "meta"):
+            continue
+        value = row.get("value")
+        if not isinstance(value, str) or not value.strip('"').startswith("HASH("):
+            return f"stdio %meta must render as an opaque HASH marker, got {value!r}"
     return None
 
 
@@ -295,7 +346,7 @@ print \"marker=$marker\\n\";
             dap.request("launch", _launch_arguments(script, stop_on_entry=False))
             breakpoints = dap.request(
                 "setBreakpoints",
-                {"source": {"path": str(script)}, "breakpoints": [{"line": 6}]},
+                {"source": {"path": str(script)}, "breakpoints": [{"line": SESSION_BREAKPOINT_LINE}]},
             )
             rows = _require_array(
                 _require_object(breakpoints, "setBreakpoints body").get("breakpoints"),
@@ -306,6 +357,7 @@ print \"marker=$marker\\n\";
             progress.phase = "running to the breakpoint"
             dap.request("configurationDone")
             stopped = _require_object(dap.wait_event("stopped"), "stopped body")
+            _require_breakpoint_stop(stopped)
             thread_id = stopped.get("threadId")
             if isinstance(thread_id, bool) or not isinstance(thread_id, int):
                 raise ScorecardError("stopped event omitted an integer threadId")
@@ -318,7 +370,9 @@ print \"marker=$marker\\n\";
             frames = _require_array(stack.get("stackFrames"), "stackTrace.stackFrames")
             if not frames:
                 raise ScorecardError("stackTrace returned no frames")
-            frame_id = _require_object(frames[0], "top stack frame").get("id")
+            top_frame = _require_object(frames[0], "top stack frame")
+            _require_fixture_frame(top_frame, script)
+            frame_id = top_frame.get("id")
             if isinstance(frame_id, bool) or not isinstance(frame_id, int):
                 raise ScorecardError("top stack frame omitted an integer id")
 
@@ -361,6 +415,8 @@ print \"marker=$marker\\n\";
                     f"{missing!r}; samples={_variable_samples(scope_variables)}; "
                     f"scope_errors={scope_errors!r}"
                 )
+            elif (hash_error := _opaque_hash_error(all_variables)) is not None:
+                variables_metric = metric_failure(hash_error)
             elif any(not name for name in names):
                 variables_metric = metric_failure(
                     "stdio variable scopes contained unnamed rows; "
