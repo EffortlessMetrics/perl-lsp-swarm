@@ -38,6 +38,9 @@ use super::super::walker::walk_node;
 /// If no `Package` or Perl 5.38+ `Class` node is found at the top level, emits a
 /// warning at position `(0, 0)`.
 ///
+/// The statement form `class NAME;` does not produce a `Class` node yet
+/// (#10864), so a file that declares its class that way is still flagged.
+///
 /// Only the `Program` node's direct children are examined. Package declarations
 /// inside `eval` blocks or other nested constructs are not counted — they do not
 /// establish the file's package namespace in the same way.
@@ -243,6 +246,16 @@ mod tests {
         assert!(
             diags.iter().all(|d| d.code.as_deref() != Some("PL200")),
             "pm file with class declaration should not be flagged as PL200: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn pm_file_with_versioned_derived_class_not_flagged() {
+        let source = "use v5.38;\nclass My::Pt 1.23 :isa(My::Base) { field $x; }\n";
+        let diags = missing_pkg_diags(source, Some(Path::new("My/Pt.pm")));
+        assert!(
+            diags.iter().all(|d| d.code.as_deref() != Some("PL200")),
+            "a versioned, derived class should not be flagged as PL200: {diags:?}"
         );
     }
 
