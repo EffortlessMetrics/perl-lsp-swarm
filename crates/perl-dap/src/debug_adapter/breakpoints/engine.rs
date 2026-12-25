@@ -40,12 +40,15 @@ pub(in crate::debug_adapter) struct EngineBreakpointSync {
     available: Arc<AtomicBool>,
     /// Sources changed while the program was running.
     unsent: Arc<Mutex<BTreeSet<String>>>,
+    /// The changes sent at the latest stop did not fit in one batch.
+    more_at_stop: Arc<AtomicBool>,
 }
 
 impl EngineBreakpointSync {
     pub(in crate::debug_adapter) fn reset(&self, available: bool) {
         self.available.store(available, Ordering::Release);
         lock_or_recover(&self.unsent, "engine_breakpoints.unsent").clear();
+        self.more_at_stop.store(false, Ordering::Release);
     }
 
     /// Take unsent sources until their commands fill `bytes`, but at least one.
@@ -73,6 +76,8 @@ impl EngineBreakpointSync {
         breakpoints: &BreakpointStore,
     ) {
         self.send(session, self.take_batch(breakpoints, BATCH_BYTES).commands);
+        let more = !lock_or_recover(&self.unsent, "engine_breakpoints.unsent").is_empty();
+        self.more_at_stop.store(more, Ordering::Release);
     }
 
     /// The debugger has carried out one command, so there is room for another.
@@ -253,6 +258,14 @@ impl DebugAdapter {
                     return;
                 }
             }
+        }
+    }
+
+    /// Before the program resumes, send what the reader has not sent yet since
+    /// the program stopped.
+    pub(in crate::debug_adapter) fn finish_engine_breakpoints(&self) {
+        if self.engine_breakpoints.more_at_stop.swap(false, Ordering::AcqRel) {
+            self.sync_engine_breakpoints([]);
         }
     }
 

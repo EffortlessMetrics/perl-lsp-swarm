@@ -443,22 +443,28 @@ fn a_stop_requested_by_the_program_is_reported() -> TestResult {
 }
 
 /// More commands and more reports than the debugger's pipes hold. Neither side
-/// may wait for the other to read.
+/// may wait for the other to read, and all changes must be in place when the
+/// client continues at once.
 #[test]
 fn many_changes_while_the_program_runs_do_not_block_its_next_stop() -> TestResult {
     const LINES: usize = 1200;
-    let main = "\
+    let others: Vec<String> =
+        (0..400).map(|n| format!("other/{}/M{n}.pm", "long_name/".repeat(5))).collect();
+    let last = others.iter().max().ok_or("no files")?;
+    let main = format!(
+        "\
 use lib 'lib';
 use Big;
 open my $ready, '>', 'ready';
-until (-e 'go') { select undef, undef, undef, 0.02 }
+until (-e 'go') {{ select undef, undef, undef, 0.02 }}
 $DB::single = 1;
 my $x = 1;
-";
+require './{last}';
+My::Mod::twice(2);
+"
+    );
     let big = format!("package Big;\nsub run {{\n{}}}\n1;\n", "    $x++;\n".repeat(LINES));
-    let others: Vec<String> =
-        (0..400).map(|n| format!("other/{}/M{n}.pm", "long_name/".repeat(5))).collect();
-    let mut files = vec![("main.pl", main), ("lib/Big.pm", big.as_str())];
+    let mut files = vec![("main.pl", main.as_str()), ("lib/Big.pm", big.as_str())];
     files.extend(others.iter().map(|name| (name.as_str(), MODULE)));
     let Some(mut session) = Session::new(&files)? else { return Ok(()) };
     session.launch()?;
@@ -470,21 +476,11 @@ my $x = 1;
         session.set(name, &[5])?;
     }
     fs::write(session.root.join("go"), "")?;
-    assert_eq!(session.stop()?.2, 6);
-    while session.changes.len() < LINES {
-        let (message, _) = session.events.recv_timeout(Duration::from_secs(30))?;
-        if let DapMessage::Event { event, body, .. } = message
-            && event == "breakpoint"
-        {
-            session.changes.extend(body);
-        }
-    }
+    assert_eq!(session.next_state()?.0, "stopped");
+    session.resume("continue")?;
+    session.assert_breakpoint_stop(last, 5)?;
+    assert_eq!(session.changes.len(), LINES + 1);
     assert!(session.changes.iter().all(|change| change["breakpoint"]["verified"] == true));
-
-    // The last source has been sent too.
-    let last = others.iter().max().ok_or("no files")?;
-    let answer = session.set(last, &[5])?.remove(0);
-    assert!(answer["message"].as_str().is_some_and(|text| text.contains("not loaded")), "{answer}");
     session.resume("continue")?;
     session.assert_ends()?;
     session.disconnect()
