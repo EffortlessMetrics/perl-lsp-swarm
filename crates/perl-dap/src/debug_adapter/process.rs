@@ -2034,7 +2034,13 @@ impl DebugAdapter {
                                 continue;
                             }
                         } else if let Some((end, remaining)) = framed_reader_marker.as_mut() {
-                            if marker == end.as_str() {
+                            // A forked debuggee shares this stream and can leave a partial
+                            // line before the marker. Missing END would drain every later
+                            // stop, so accept it anywhere on the record as a whole word.
+                            if super::operation_broker::OperationBroker::line_contains_full_marker(
+                                &analysis_text,
+                                end,
+                            ) {
                                 framed_reader_marker = None;
                                 suppress_prompt_after_frame = true;
                             } else if *remaining == 0 {

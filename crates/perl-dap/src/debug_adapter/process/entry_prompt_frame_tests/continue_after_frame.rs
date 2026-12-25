@@ -15,6 +15,7 @@ enum Output {
     ImmediateLocation,
     PreviousLineListing,
     PromptOnlyBootstrap,
+    PartialLineBeforeEnd,
 }
 
 const PROMPT: &str = " [0] DB<0>";
@@ -85,10 +86,14 @@ fn run(output: Output) -> TestResult {
     } else {
         prefix.push_str(&format!("{PROMPT} {PROMPT} {begin}\n"));
     }
-    prefix.push_str(&format!("{PROMPT} DAP_BP:31\n{PROMPT} {end}\n"));
+    // A forked debuggee can leave an unfinished line on the shared stream.
+    let partial = if output == Output::PartialLineBeforeEnd { "." } else { "" };
+    prefix.push_str(&format!("{PROMPT} DAP_BP:31\n{PROMPT} {partial}{end}\n"));
     let location = format!("main::({path}:5):");
     let prelude = match output {
-        Output::Newline | Output::PromptOnlyBootstrap => format!("{PROMPT}\n"),
+        Output::Newline | Output::PromptOnlyBootstrap | Output::PartialLineBeforeEnd => {
+            format!("{PROMPT}\n")
+        }
         Output::Value => format!("{PROMPT} value\n"),
         Output::JoinedLocation | Output::JoinedLocationSplit => format!("{PROMPT} "),
         Output::ImmediateLocation => String::new(),
@@ -244,4 +249,8 @@ fn output_reader_continue_query_prompt_old_line_listing() -> TestResult {
 #[test]
 fn output_reader_continue_query_prompt_preserves_bootstrap() -> TestResult {
     run(Output::PromptOnlyBootstrap)
+}
+#[test]
+fn output_reader_continue_query_partial_line_before_end() -> TestResult {
+    run(Output::PartialLineBeforeEnd)
 }
