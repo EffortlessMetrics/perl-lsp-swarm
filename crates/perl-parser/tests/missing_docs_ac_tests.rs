@@ -5,6 +5,11 @@
 //!
 //! Tests are designed to fail until proper documentation implementation is complete.
 //!
+//! AC11 (`cargo doc` succeeds without missing-docs warnings) is not a case here,
+//! because the merge queue refuses nested Cargo in prepared tests. The queue checks
+//! it directly: the `docs_build` gate builds the docs, and `lint:lib` denies the
+//! crate's `missing_docs` warnings.
+//!
 //! Run with: cargo test -p perl-parser --features doc-coverage --test missing_docs_ac_tests
 #![cfg(feature = "doc-coverage")]
 
@@ -12,7 +17,6 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use std::collections::HashMap;
 use std::fs;
-use std::process::Command;
 
 /// Helper functions for documentation validation and analysis
 mod doc_validation_helpers {
@@ -74,8 +78,7 @@ mod doc_validation_helpers {
         // Analyze public items
         for (line_num, line) in lines.iter().enumerate() {
             if is_public_item_declaration(line) {
-                let has_doc_comment =
-                    line_num > 0 && lines[line_num - 1].trim_start().starts_with("///");
+                let has_doc_comment = !doc_block_above(&lines, line_num).is_empty();
 
                 if !has_doc_comment {
                     analysis.public_items_without_docs.push(format!(
@@ -124,6 +127,26 @@ mod doc_validation_helpers {
         analysis
     }
 
+    /// Returns the outer doc-comment lines attached to the item at `item_line`, top to bottom.
+    ///
+    /// Attributes such as `#[derive(..)]` or `#[must_use]` may sit between an item and
+    /// its docs, so single-line attributes are skipped. The block stops at the first
+    /// other line, which keeps a neighbouring item's docs from being credited here.
+    pub fn doc_block_above<'a>(lines: &[&'a str], item_line: usize) -> Vec<&'a str> {
+        let mut block: Vec<&'a str> = lines[..item_line]
+            .iter()
+            .rev()
+            .copied()
+            .skip_while(|line| {
+                let trimmed = line.trim();
+                trimmed.starts_with("#[") && trimmed.ends_with(']')
+            })
+            .take_while(|line| line.trim_start().starts_with("///"))
+            .collect();
+        block.reverse();
+        block
+    }
+
     /// Checks if a line declares a public item (struct, enum, function, trait, type, const, mod, use)
     fn is_public_item_declaration(line: &str) -> bool {
         let trimmed = line.trim_start();
@@ -164,7 +187,7 @@ mod doc_validation_helpers {
             "analysis/semantic.rs",
             "tokens/token_stream.rs",
             "refactor/import_optimizer.rs",
-            "analysis/scope_analyzer.rs",
+            "analysis/scope_analyzer/mod.rs",
             "performance.rs",
         ];
 
@@ -216,48 +239,6 @@ mod doc_validation_helpers {
 
         if !has_enabled_missing_docs {
             return Err("missing_docs warning is not enabled in lib.rs".to_string());
-        }
-
-        Ok(())
-    }
-
-    /// Runs cargo doc and validates output for warnings (performance-optimized)
-    pub fn validate_cargo_doc_generation(package_dir: &str) -> Result<(), String> {
-        // Skip locally unless explicitly enabled
-        if std::env::var("CI").ok().as_deref() != Some("true")
-            && std::env::var("DOCS_ENFORCE").ok().as_deref() != Some("1")
-        {
-            eprintln!("Skipping cargo doc generation outside CI (set DOCS_ENFORCE=1 to run).");
-            return Ok(());
-        }
-        // Performance optimization: Use more efficient cargo doc validation
-        // Strategy: Enable missing_docs warnings specifically for doc generation
-        let output = Command::new("cargo")
-            .args(["doc", "--no-deps", "--package", "perl-parser"])
-            .env("RUSTFLAGS", "-W missing_docs") // Force warnings for doc validation
-            .current_dir(package_dir)
-            .output()
-            .map_err(|e| format!("Failed to execute cargo doc: {}", e))?;
-
-        let stderr_content = String::from_utf8_lossy(&output.stderr);
-        let stdout_content = String::from_utf8_lossy(&output.stdout);
-
-        if !output.status.success() {
-            return Err(format!(
-                "cargo doc failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
-                stdout_content, stderr_content
-            ));
-        }
-
-        // Optimized warning detection: only check for actual missing docs, not all warnings
-        let has_missing_docs_warnings = stderr_content.contains("missing documentation")
-            || stdout_content.contains("missing documentation");
-
-        if has_missing_docs_warnings {
-            return Err(format!(
-                "cargo doc generated missing documentation warnings:\nSTDERR:\n{}",
-                stderr_content
-            ));
         }
 
         Ok(())
@@ -602,18 +583,25 @@ mod missing_docs_tests {
                 path: root.join("crates/perl-semantic-analyzer/src"),
             },
             SourceRoot { name: "perl-workspace", path: root.join("crates/perl-workspace/src") },
-            SourceRoot { name: "perl-refactoring", path: root.join("crates/perl-refactoring/src") },
             SourceRoot {
                 name: "perl-incremental-parsing",
                 path: root.join("crates/perl-incremental-parsing/src"),
             },
             SourceRoot { name: "perl-tdd-support", path: root.join("crates/perl-tdd-support/src") },
-            SourceRoot { name: "perl-lsp-tooling", path: root.join("crates/perl-lsp-tooling/src") },
             SourceRoot {
-                name: "perl-lsp-providers",
-                path: root.join("crates/perl-lsp-providers/src"),
+                name: "perl-lsp-rs-core",
+                path: root.join("crates/perl-lsp-rs-core/src/providers"),
             },
+            SourceRoot { name: "perl-lsp-rs", path: root.join("crates/perl-lsp-rs/src") },
         ]
+    }
+
+    #[test]
+    fn test_source_roots_exist() {
+        // A moved crate must fail here instead of silently shrinking the quality scan.
+        let missing: Vec<_> =
+            source_roots().into_iter().filter(|root| !root.path.is_dir()).map(|r| r.path).collect();
+        assert!(missing.is_empty(), "Documentation source roots do not exist: {missing:?}");
     }
 
     fn find_source_files(rel_path: &str, roots: &[SourceRoot]) -> Vec<SourceFile> {
@@ -758,9 +746,9 @@ mod missing_docs_tests {
         // crate-local tests under `perl-workspace`.
         let function_critical_modules = [
             "engine/parser/mod.rs",
-            "ide/lsp_compat/completion.rs",
-            "ide/lsp_compat/diagnostics.rs",
-            "ide/lsp_compat/formatting.rs",
+            "completion/completion.rs",
+            "diagnostics/diagnostics.rs",
+            "formatting/formatting.rs",
             "refactor/import_optimizer.rs",
         ];
 
@@ -816,8 +804,7 @@ mod missing_docs_tests {
 
         for (line_num, line) in lines.iter().enumerate() {
             if is_public_function_declaration(line) {
-                let has_documentation =
-                    line_num > 0 && lines[line_num - 1].trim_start().starts_with("///");
+                let has_documentation = !doc_block_above(&lines, line_num).is_empty();
 
                 if !has_documentation {
                     missing_docs.push(format!("{}:{}: {}", module, line_num + 1, line.trim()));
@@ -844,9 +831,7 @@ mod missing_docs_tests {
         function_line: &str,
         all_lines: &[&str],
     ) -> Option<String> {
-        let doc_range_start = line_num.saturating_sub(20);
-        let doc_range = &all_lines[doc_range_start..line_num];
-        let doc_text = extract_doc_text(doc_range);
+        let doc_text = extract_doc_text(&doc_block_above(all_lines, line_num));
 
         let missing_sections = identify_missing_doc_sections(&doc_text, function_line);
 
@@ -948,7 +933,7 @@ mod missing_docs_tests {
             "analysis/semantic.rs",
             "tokens/token_stream.rs",
             "refactor/import_optimizer.rs",
-            "analysis/scope_analyzer.rs",
+            "analysis/scope_analyzer/mod.rs",
             "performance.rs",
         ];
 
@@ -1075,17 +1060,17 @@ mod missing_docs_tests {
             "engine/ast.rs",
             "engine/error/mod.rs",
             "tokens/token_stream.rs",
-            "ide/lsp_compat/code_actions.rs",
-            "ide/lsp_compat/completion.rs",
-            "ide/lsp_compat/diagnostics.rs",
-            "ide/lsp_compat/semantic_tokens.rs",
-            "ide/lsp_compat/references.rs",
-            "ide/lsp_compat/rename.rs",
+            "code_actions/code_actions.rs",
+            "completion/completion.rs",
+            "diagnostics/diagnostics.rs",
+            "semantic_tokens/semantic_tokens.rs",
+            "navigation/references.rs",
+            "rename/mod.rs",
             "workspace/workspace_index.rs",
-            "ide/lsp_compat/workspace_symbols.rs",
+            "workspace_symbols/mod.rs",
             "analysis/symbol.rs",
             "refactor/import_optimizer.rs",
-            "analysis/scope_analyzer.rs",
+            "analysis/scope_analyzer/mod.rs",
             "tdd/test_generator.rs",
         ];
 
@@ -1218,15 +1203,15 @@ mod missing_docs_tests {
         // AC:AC6 - Verify complex APIs include usage examples
         let roots = source_roots();
         let complex_api_modules = [
-            "ide/lsp_compat/completion.rs",
-            "ide/lsp_compat/diagnostics.rs",
-            "ide/lsp_compat/code_actions.rs",
-            "ide/lsp_compat/semantic_tokens.rs",
+            "completion/completion.rs",
+            "diagnostics/diagnostics.rs",
+            "code_actions/code_actions.rs",
+            "semantic_tokens/semantic_tokens.rs",
             "workspace/workspace_index.rs",
             "engine/parser/mod.rs",
             "refactor/import_optimizer.rs",
             "tdd/test_generator.rs",
-            "analysis/scope_analyzer.rs",
+            "analysis/scope_analyzer/mod.rs",
         ];
 
         let (modules_without_examples, missing_modules) =
@@ -1297,7 +1282,7 @@ mod missing_docs_tests {
         let roots = source_roots();
         let critical_modules = [
             "engine/parser/mod.rs",
-            "ide/lsp_compat/completion.rs",
+            "completion/completion.rs",
             "workspace/workspace_index.rs",
             "refactor/import_optimizer.rs",
             "tdd/test_generator.rs",
@@ -1370,11 +1355,8 @@ mod missing_docs_tests {
     fn test_error_types_documentation() {
         // AC:AC8 - Verify error types are documented with parsing and analysis workflow context
         let roots = source_roots();
-        let error_files = [
-            "engine/error/mod.rs",
-            "ide/lsp_compat/lsp_errors.rs",
-            "ide/lsp_compat/diagnostics.rs",
-        ];
+        let error_files =
+            ["engine/error/mod.rs", "lsp_compat/lsp_errors.rs", "diagnostics/diagnostics.rs"];
 
         let (undocumented_errors, missing_workflow_context, missing_modules) =
             analyze_error_documentation(&error_files, &roots);
@@ -1425,8 +1407,7 @@ mod missing_docs_tests {
 
         for (line_num, line) in lines.iter().enumerate() {
             if is_error_type_declaration(line) {
-                let has_documentation =
-                    line_num > 0 && lines[line_num - 1].trim_start().starts_with("///");
+                let has_documentation = !doc_block_above(&lines, line_num).is_empty();
 
                 if !has_documentation {
                     undocumented.push(format!("{}:{}: {}", file_name, line_num + 1, line.trim()));
@@ -1501,12 +1482,12 @@ mod missing_docs_tests {
         // AC:AC9 - Verify related functions include cross-references using Rust documentation linking
         let roots = source_roots();
         let cross_ref_modules = [
-            "ide/lsp_compat/completion.rs",
+            "completion/completion.rs",
             "workspace/workspace_index.rs",
             "analysis/symbol.rs",
-            "ide/lsp_compat/semantic_tokens.rs",
-            "ide/lsp_compat/diagnostics.rs",
-            "ide/lsp_compat/code_actions.rs",
+            "semantic_tokens/semantic_tokens.rs",
+            "diagnostics/diagnostics.rs",
+            "code_actions/code_actions.rs",
         ];
 
         let (modules_without_cross_refs, missing_modules) =
@@ -1584,11 +1565,8 @@ mod missing_docs_tests {
         // AC:AC10 - Verify documentation follows Rust best practices with consistent style
         let roots = source_roots();
         // Keep style checks scoped to parser-facing documentation.
-        let sample_modules = [
-            "engine/parser/mod.rs",
-            "ide/lsp_compat/completion.rs",
-            "ide/lsp_compat/diagnostics.rs",
-        ];
+        let sample_modules =
+            ["engine/parser/mod.rs", "completion/completion.rs", "diagnostics/diagnostics.rs"];
 
         let (style_violations, missing_modules) =
             find_documentation_style_violations(&sample_modules, &roots);
@@ -1646,31 +1624,6 @@ mod missing_docs_tests {
         error_msg.push_str("  - Consistent formatting and style\n");
 
         unreachable!("{}", error_msg);
-    }
-
-    #[test]
-    fn test_cargo_doc_generation_success() {
-        // AC:AC11 - Verify cargo doc generates complete documentation without warnings
-        // Performance optimization: Use efficient validation approach for LSP tests
-        if std::env::var("PERL_LSP_PERFORMANCE_TEST").is_ok() {
-            // Fast path: Skip expensive cargo doc during LSP integration tests
-            eprintln!("Skipping cargo doc validation for LSP performance test");
-            return;
-        }
-
-        let package_dir = concat!(env!("CARGO_MANIFEST_DIR"));
-
-        match validate_cargo_doc_generation(package_dir) {
-            Ok(()) => {
-                // Test passes - cargo doc generation succeeded without warnings
-            }
-            Err(error_msg) => {
-                unreachable!(
-                    "AC11 NOT IMPLEMENTED: cargo doc generation failed or has warnings:\n{}",
-                    error_msg
-                );
-            }
-        }
     }
 
     #[test]
@@ -1743,10 +1696,10 @@ mod missing_docs_tests {
         let core_modules = [
             "engine/parser/mod.rs",
             "engine/ast.rs",
-            "ide/lsp_compat/completion.rs",
-            "ide/lsp_compat/diagnostics.rs",
+            "completion/completion.rs",
+            "diagnostics/diagnostics.rs",
             "workspace/workspace_index.rs",
-            "ide/lsp_compat/semantic_tokens.rs",
+            "semantic_tokens/semantic_tokens.rs",
             "refactor/import_optimizer.rs",
         ];
 
@@ -1822,6 +1775,24 @@ mod missing_docs_tests {
     // ============================================================================
     // Enhanced Edge Case Testing
     // ============================================================================
+
+    #[test]
+    fn test_edge_case_doc_block_attribution() {
+        // Attributes between docs and item do not hide the docs.
+        let documented = ["/// Documented.", "#[derive(Debug)]", "#[must_use]", "pub fn a() {}"];
+        assert_eq!(doc_block_above(&documented, 3), ["/// Documented."]);
+
+        // An attribute alone is not documentation.
+        let undocumented = ["let x = 1;", "#[derive(Debug)]", "pub struct A;"];
+        assert!(doc_block_above(&undocumented, 2).is_empty());
+        let analysis = analyze_file_documentation("a.rs", &undocumented.join("\n"));
+        assert_eq!(analysis.public_items_without_docs, ["a.rs:3: pub struct A;"]);
+
+        // A neighbour's docs are not credited to the next item.
+        let neighbour = ["/// # Returns", "pub fn a() {}", "/// Short.", "pub fn b() {}"];
+        assert_eq!(doc_block_above(&neighbour, 3), ["/// Short."]);
+        assert!(doc_block_above(&["pub fn first() {}"], 0).is_empty());
+    }
 
     #[test]
     fn test_edge_case_malformed_doctests() {
@@ -2343,17 +2314,17 @@ pub fn bad_refs() {}
     fn test_lsp_provider_documentation_critical_paths() {
         // Test critical LSP provider modules with enhanced validation
         let lsp_critical_modules = [
-            "ide/lsp_compat/completion.rs",
-            "ide/lsp_compat/diagnostics.rs",
-            "ide/lsp_compat/references.rs",
-            "ide/lsp_compat/rename.rs",
-            "ide/lsp_compat/code_actions.rs",
-            "ide/lsp_compat/semantic_tokens.rs",
-            "ide/lsp_compat/workspace_symbols.rs",
-            "ide/lsp_compat/formatting.rs",
-            "ide/lsp_compat/inlay_hints.rs",
-            "ide/call_hierarchy_provider.rs",
-            "ide/lsp_compat/type_hierarchy.rs",
+            "completion/completion.rs",
+            "diagnostics/diagnostics.rs",
+            "navigation/references.rs",
+            "rename/mod.rs",
+            "code_actions/code_actions.rs",
+            "semantic_tokens/semantic_tokens.rs",
+            "workspace_symbols/mod.rs",
+            "formatting/formatting.rs",
+            "inlay_hints/impl_inlay_hints.rs",
+            "call_hierarchy_provider/mod.rs",
+            "type_hierarchy/mod.rs",
         ];
 
         let roots = source_roots();
