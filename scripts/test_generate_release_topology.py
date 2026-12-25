@@ -37,6 +37,13 @@ def release_selection_fixture(workflow):
 
 
 class ReleaseTopologyTests(unittest.TestCase):
+    @staticmethod
+    def metadata_for_transition(frozen_root, prepared_metadata):
+        """Return each checkout's own crate version and path, as cargo metadata does."""
+        frozen_metadata = deepcopy(MODULE.cargo_metadata(frozen_root))
+        frozen_metadata["packages"][0]["manifest_path"] = str(frozen_root / "fixture/Cargo.toml")
+        return lambda path: frozen_metadata if path == frozen_root else prepared_metadata
+
     @contextmanager
     def valid_manifest_fixture(self, schema_version=1):
         release = "0.18.0"
@@ -213,14 +220,60 @@ class ReleaseTopologyTests(unittest.TestCase):
             def head(path):
                 return frozen_sha if Path(path).resolve() == frozen_root.resolve() else prepared_sha
             args = (root, release, frozen_sha, prepared_sha, frozen, frozen_digest, authority, frozen_root)
-            with patch.object(MODULE, "cargo_metadata", return_value=metadata), patch.object(MODULE, "git_head", side_effect=head):
+            with patch.object(
+                MODULE, "cargo_metadata", side_effect=self.metadata_for_transition(frozen_root, metadata)
+            ), patch.object(MODULE, "git_head", side_effect=head):
                 result = MODULE.build_manifest(*args, schema_version=4, vsix_mapping=mapping)
                 MODULE.validate_manifest(result, root, frozen_sha, prepared_sha, frozen, frozen_digest, authority, frozen_root, vsix_mapping=mapping)
                 self.assertEqual(result, MODULE.build_manifest(*args, schema_version=4, vsix_mapping=mapping))
                 wrong_candidate = deepcopy(result); wrong_candidate["vsix"]["candidate_id"] = "another-candidate"
                 with self.assertRaisesRegex(MODULE.TopologyError, "exact explicit VSIX mapping"):
                     MODULE.validate_manifest(wrong_candidate, root, frozen_sha, prepared_sha, frozen, frozen_digest, authority, frozen_root, vsix_mapping=mapping)
+                for marker in (1, 1.0):
+                    with self.subTest(preRelease=marker), self.assertRaisesRegex(
+                        MODULE.TopologyError, "preRelease=true"
+                    ):
+                        MODULE.validate_manifest(
+                            result, root, frozen_sha, prepared_sha, frozen, frozen_digest,
+                            authority, frozen_root, vsix_mapping={**mapping, "preRelease": marker},
+                        )
                 self.assertEqual(result["vsix"]["asset_name"], "perl-lsp-rs-0.19.7-0.18.0-rc.7.vsix")
+                for drift in (
+                    "frozen version", "prepared version", "matched bundles", "frozen VSIX",
+                    "frozen VSIX version", "frozen archive", "frozen crate",
+                ):
+                    before, after = deepcopy(frozen), deepcopy(result)
+                    if drift == "matched bundles":
+                        for manifest in (before, after):
+                            vsix = manifest["vsix"]
+                            vsix["bundled_targets"] = vsix["managed_targets"].copy()
+                        error = "bundled_targets"
+                    elif drift == "frozen VSIX":
+                        before["vsix"]["asset_name"] = "stale.vsix"
+                        error = "VSIX asset name"
+                    elif drift == "frozen VSIX version":
+                        before["vsix"]["version"] = "0.17.9"
+                        error = "VSIX version"
+                    elif drift == "frozen archive":
+                        before["binary_targets"][0]["archive_name"] = "stale.tar.gz"
+                        error = "binary_targets"
+                    elif drift == "frozen crate":
+                        before["published_crates"][0]["version"] = "0.17.9"
+                        error = "published_crates"
+                    else:
+                        subject = before if drift == "frozen version" else after
+                        subject["workspace_version"] = "0.17.9"
+                        error = "workspace_version"
+                    # Refresh the authority digest so byte equality alone cannot reject it.
+                    changed = root.parent / "changed-authority.json"
+                    changed.write_text(json.dumps(before), encoding="utf-8")
+                    with self.subTest(drift=drift), self.assertRaisesRegex(
+                        MODULE.TopologyError, error
+                    ):
+                        MODULE.validate_manifest(
+                            after, root, frozen_sha, prepared_sha, before,
+                            MODULE.sha256(changed), changed, frozen_root, vsix_mapping=mapping,
+                        )
                 for mutate in (
                     lambda x: x["candidate"].update(release="0.18.0-rc.8"),
                     lambda x: x["extension"].update(version="0.19.8"),
@@ -835,7 +888,8 @@ class ReleaseTopologyTests(unittest.TestCase):
                 return frozen_sha if Path(path).resolve() == frozen_root.resolve() else prepared_sha
 
             with patch.object(
-                MODULE, "cargo_metadata", return_value=prepared_metadata
+                MODULE, "cargo_metadata",
+                side_effect=self.metadata_for_transition(frozen_root, prepared_metadata),
             ), patch.object(MODULE, "git_head", side_effect=fake_head):
                 prepared = MODULE.build_manifest(
                     root,
@@ -938,6 +992,77 @@ class ReleaseTopologyTests(unittest.TestCase):
                         frozen_root,
                         root,
                     )
+
+    def test_prepared_source_preserves_nested_value_types(self):
+        for relative, original, replacement in (
+            ("vscode-extension/package.json", '"default": true', '"default": 1'),
+            ("Cargo.toml", "flags = [0]", "flags = [false]"),
+            ("fixture/Cargo.toml", "flags = [1]", "flags = [1.0]"),
+        ):
+            with self.subTest(path=relative), self.valid_manifest_fixture() as (root, frozen, _):
+                path = root / relative
+                if relative.endswith(".json"):
+                    package = json.loads(path.read_text(encoding="utf-8"))
+                    package["contributes"] = {
+                        "configuration": [
+                            {"properties": {"perl-lsp.autoDownload": {"default": True}}}
+                        ]
+                    }
+                    text = json.dumps(package)
+                else:
+                    table = "workspace" if relative == "Cargo.toml" else "package"
+                    text = path.read_text(encoding="utf-8") + f"\n[{table}.metadata]\n{original}\n"
+                path.write_text(text, encoding="utf-8")
+                frozen["sources"][relative]["sha256"] = MODULE.sha256(path)
+                frozen_root = root.parent / "frozen"
+                copytree(root, frozen_root)
+                prepared = deepcopy(frozen)
+                prepared["prepared_swarm_sha"] = "b" * 40
+                # Formatting alone may change in these version-bearing files.
+                path.write_text("\n" + text, encoding="utf-8")
+                prepared["sources"][relative]["sha256"] = MODULE.sha256(path)
+                MODULE.validate_source_transition(frozen, prepared, frozen_root, root)
+                path.write_text(text.replace(original, replacement, 1), encoding="utf-8")
+                prepared["sources"][relative]["sha256"] = MODULE.sha256(path)
+                with self.assertRaisesRegex(MODULE.TopologyError, "outside version metadata"):
+                    MODULE.validate_source_transition(frozen, prepared, frozen_root, root)
+
+    def test_prepared_package_compares_json_number_values(self):
+        with self.valid_manifest_fixture() as (root, frozen, _):
+            relative = "vscode-extension/package.json"
+            path = root / relative
+            package = json.loads(path.read_text(encoding="utf-8"))
+            package["contributes"] = {"configuration": [{"default": 3}]}
+            text = json.dumps(package)
+            path.write_text(text, encoding="utf-8")
+            frozen["sources"][relative]["sha256"] = MODULE.sha256(path)
+            frozen_root = root.parent / "frozen"
+            copytree(root, frozen_root)
+            prepared = deepcopy(frozen)
+            prepared["prepared_swarm_sha"] = "b" * 40
+            for number in ("3.0", "3e0", "3.0000000000000001"):
+                with self.subTest(number=number):
+                    path.write_text(
+                        text.replace('"default": 3', f'"default": {number}'), encoding="utf-8"
+                    )
+                    prepared["sources"][relative]["sha256"] = MODULE.sha256(path)
+                    if number == "3.0000000000000001":
+                        with self.assertRaisesRegex(MODULE.TopologyError, "outside version metadata"):
+                            MODULE.validate_source_transition(frozen, prepared, frozen_root, root)
+                    else:
+                        MODULE.validate_source_transition(frozen, prepared, frozen_root, root)
+
+    def test_rejects_ambiguous_extension_package_in_frozen_checkout(self):
+        with self.valid_manifest_fixture() as (root, frozen, frozen_sha):
+            relative = "vscode-extension/package.json"
+            path = root / relative
+            data = path.read_text(encoding="utf-8").rstrip()
+            for extra in ('{"default": 1, "default": true}', '{"default": NaN}'):
+                with self.subTest(extra=extra):
+                    path.write_text(data[:-1] + ', "contributes": ' + extra + '}', encoding="utf-8")
+                    frozen["sources"][relative]["sha256"] = MODULE.sha256(path)
+                    with self.assertRaisesRegex(MODULE.TopologyError, "vscode-extension/package.json"):
+                        MODULE.validate_manifest(frozen, root, frozen_sha)
 
     def test_prepared_projection_rejects_unrelated_version_file_edits(self):
         with self.valid_manifest_fixture() as (root, frozen, frozen_sha):
@@ -2255,6 +2380,15 @@ class ReleaseTopologyTests(unittest.TestCase):
                     set(),
                 )
 
+    def test_check_requires_release_to_match_current_workspace(self):
+        with self.valid_manifest_fixture(schema_version=3) as (root, manifest, frozen_sha):
+            path = root / "Cargo.toml"
+            text = path.read_text(encoding="utf-8").replace("0.18.0", "0.17.9", 1)
+            path.write_text(text, encoding="utf-8")
+            manifest["sources"]["Cargo.toml"]["sha256"] = MODULE.sha256(path)
+            with self.assertRaisesRegex(MODULE.TopologyError, "workspace version 0.17.9"):
+                MODULE.validate_manifest(manifest, root, frozen_sha)
+
     def test_manifest_mutations_fail_closed(self):
         with self.valid_manifest_fixture() as (root, manifest, frozen_sha):
             MODULE.validate_manifest(manifest, root, frozen_sha)
@@ -2296,6 +2430,14 @@ class ReleaseTopologyTests(unittest.TestCase):
             )
             mutations["managed target mapping"] = managed_target
 
+            bundled_target = deepcopy(manifest)
+            bundled_target["vsix"]["bundled_targets"].append("x86_64-unknown-linux-gnu")
+            mutations["bundled target"] = bundled_target
+
+            workspace_version = deepcopy(manifest)
+            workspace_version["workspace_version"] = "0.17.9"
+            mutations["workspace version"] = workspace_version
+
             vsix_version = deepcopy(manifest)
             vsix_version["vsix"]["version"] = "0.18.1"
             mutations["VSIX version"] = vsix_version
@@ -2315,6 +2457,8 @@ class ReleaseTopologyTests(unittest.TestCase):
                 "extra target": "binary_targets",
                 "archive member": "binary_targets",
                 "managed target mapping": "VSIX managed targets",
+                "bundled target": "bundled_targets",
+                "workspace version": "workspace_version",
                 "VSIX version": "VSIX version",
                 "source hash": "source hash is stale",
                 "missing source": "source hash set",
