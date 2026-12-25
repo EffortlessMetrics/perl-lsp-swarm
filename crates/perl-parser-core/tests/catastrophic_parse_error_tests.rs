@@ -120,9 +120,20 @@ fn suggestion_for_unclosed_delimiter() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[test]
-fn suggestion_none_for_generic_errors() -> Result<(), Box<dyn std::error::Error>> {
-    assert!(CatastrophicParseError::UnexpectedEof.suggestion().is_none());
-    assert!(CatastrophicParseError::RecursionLimit.suggestion().is_none());
+fn suggestion_uses_the_shared_hint_table() -> Result<(), Box<dyn std::error::Error>> {
+    // #16610: these two had a hint in the editor but none from `suggestion()`.
+    assert!(
+        CatastrophicParseError::UnexpectedEof
+            .suggestion()
+            .is_some_and(|hint| hint.contains("unclosed delimiters"))
+    );
+    assert!(
+        CatastrophicParseError::RecursionLimit
+            .suggestion()
+            .is_some_and(|hint| hint.contains("too deeply nested"))
+    );
+    // A deliberate cancellation has nothing for the user to fix.
+    assert!(CatastrophicParseError::Cancelled.suggestion().is_none());
     Ok(())
 }
 
