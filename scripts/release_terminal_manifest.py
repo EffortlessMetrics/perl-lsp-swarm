@@ -559,15 +559,21 @@ def write_outputs(candidate: Path, source_sha: str, tag: str) -> tuple[Path, Pat
     return output, inventory
 
 
-def check_outputs(candidate: Path, source_sha: str, tag: str) -> tuple[Path, Path]:
+def checked_inventory(candidate: Path, source_sha: str, tag: str) -> bytes:
     manifest = build_manifest(candidate, source_sha, tag)
     output = candidate / "dist" / "release-terminal-manifest.json"
     inventory = candidate / "attestation-subjects.sha256"
     if output.read_bytes() != canonical(manifest):
         raise ManifestError("terminal manifest is missing, stale, or non-canonical")
-    if inventory.read_bytes() != expected_inventory(candidate, manifest):
+    plan = inventory.read_bytes()
+    if plan != expected_inventory(candidate, manifest):
         raise ManifestError("attestation subject inventory is missing, stale, or contains drift")
-    return output, inventory
+    return plan
+
+
+def check_outputs(candidate: Path, source_sha: str, tag: str) -> tuple[Path, Path]:
+    checked_inventory(candidate, source_sha, tag)
+    return candidate / "dist" / "release-terminal-manifest.json", candidate / "attestation-subjects.sha256"
 
 
 def main() -> int:
