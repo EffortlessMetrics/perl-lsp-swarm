@@ -581,6 +581,11 @@ impl ExecuteCommandProvider {
         let success = result.status.success();
         let exit_code = result.status.code();
         let report = parse_tap(&stdout);
+        let skip_all = report.plan.as_ref().and_then(|plan| plan.skip_all.clone()).or_else(|| {
+            (command == "prove" && report.summary.total == 0)
+                .then(|| prove_skip_reason(&stdout))
+                .flatten()
+        });
 
         let failures: Vec<Value> = report
             .failures()
@@ -611,7 +616,7 @@ impl ExecuteCommandProvider {
             "exitCode": exit_code,
             "tap": {
                 "planned": report.plan.as_ref().map(|plan| plan.count),
-                "skipAll": report.plan.as_ref().and_then(|plan| plan.skip_all.clone()),
+                "skipAll": skip_all,
                 "total": report.summary.total,
                 "passed": report.summary.passed,
                 "failed": report.summary.failed,
@@ -1823,6 +1828,15 @@ fn workspace_root_hash(workspace_roots: &[PathBuf]) -> Option<String> {
 
 fn provider_support_tier_link(_provider: ProviderDecisionProvider) -> &'static str {
     "docs/project/status/SUPPORT_TIERS.md#claim-rows"
+}
+
+/// The reason in prove's `file.t .. skipped: reason` line, which replaces the
+/// `1..0 # SKIP` plan that the test itself printed.
+fn prove_skip_reason(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .find_map(|line| line.split_once(".. skipped: "))
+        .map(|(_, reason)| reason.trim().to_string())
 }
 
 /// The form of `path` that `prove` cannot read as an option or as standard input.

@@ -117,6 +117,10 @@ export function describeTestCommandResult(result: unknown): TestCommandSummary |
       };
     }
 
+    if (reply.success && total === 0) {
+      return { ok: true, message: 'The Perl test file ran no tests.' };
+    }
+
     const focus = record(reply.subtestFocus);
     if (focus.found === true && typeof reply.requestedSubtest === 'string') {
       const name = `Subtest "${reply.requestedSubtest}"`;
@@ -154,7 +158,8 @@ export function describeTestCommandResult(result: unknown): TestCommandSummary |
       return { ok: false, message: 'The Perl test reported no results.' };
     }
     if (bad.length === 0) {
-      return { ok: true, message: 'The Perl test file passed.' };
+      // Not "passed": a file that ran no assertions gives the same reply.
+      return { ok: true, message: 'The Perl test file finished without failures.' };
     }
     const reason = firstLine(bad[0]?.message);
     return {

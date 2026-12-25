@@ -146,6 +146,11 @@ describe('describeTestCommandResult', () => {
       { ok: true, message: 'The Perl test file was skipped: needs a database' },
     ],
     [
+      'a file that ran nothing',
+      { success: true, tap: { total: 0, skipAll: null } },
+      { ok: true, message: 'The Perl test file ran no tests.' },
+    ],
+    [
       'failed assertions',
       {
         success: false,
@@ -158,7 +163,7 @@ describe('describeTestCommandResult', () => {
     [
       'a passing file from perl.runTestFile',
       { status: 'success', results: [{ status: 'passed' }, { status: 'skipped' }] },
-      { ok: true, message: 'The Perl test file passed.' },
+      { ok: true, message: 'The Perl test file finished without failures.' },
     ],
     [
       'a failing file from perl.runTestFile, whose status is still success',

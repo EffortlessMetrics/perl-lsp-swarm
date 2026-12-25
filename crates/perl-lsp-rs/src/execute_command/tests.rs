@@ -1947,6 +1947,31 @@ fn test_prove_runs_the_requested_file() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
+fn test_prove_reports_a_skipped_file_as_skipped() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempdir()?;
+    let provider = provider_with_execute_perl(vec![temp_dir.path().to_path_buf()]);
+    if !provider.command_exists("prove") {
+        return Ok(());
+    }
+    let run = |name: &str, body: &str| -> Result<Value, Box<dyn std::error::Error>> {
+        let file = temp_dir.path().join(name);
+        fs::write(&file, body)?;
+        Ok(provider.run_test_command("prove", &file)?)
+    };
+
+    let skipped = run("skip.t", "use Test::More skip_all => 'needs a database';\n")?;
+    assert_eq!(skipped["success"], true, "{skipped}");
+    assert_eq!(skipped["tap"]["total"], 0, "{skipped}");
+    assert_eq!(skipped["tap"]["skipAll"], "needs a database", "{skipped}");
+
+    // A test may print the same words itself.
+    let ran = run("ran.t", "print qq(1..1\\n# x .. skipped: no\\nok 1\\n);\n")?;
+    assert_eq!(ran["success"], true, "{ran}");
+    assert!(ran["tap"]["skipAll"].is_null(), "{ran}");
+    Ok(())
+}
+
+#[test]
 fn test_stopped_test_run_is_a_result_not_a_reason_to_run_again()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempdir()?;
