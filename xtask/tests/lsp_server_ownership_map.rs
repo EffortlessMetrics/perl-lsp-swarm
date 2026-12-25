@@ -598,6 +598,15 @@ const OWNERSHIP: &[OwnershipRow] = &[
         "#7394"
     ),
     row!(
+        "live_index_prepared_gate",
+        RuntimeServices,
+        "Arc<std::sync::Mutex>",
+        "test gate release / server drop",
+        "deferred live-index edit race proof gate",
+        true,
+        "#19717"
+    ),
+    row!(
         "indexing_commit_gate",
         RuntimeServices,
         "Arc<std::sync::Mutex>",
