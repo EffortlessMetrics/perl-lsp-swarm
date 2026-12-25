@@ -128,8 +128,8 @@ fn breakpoints_command(source: &str, breakpoints: &BreakpointStore) -> String {
         |share| format!(r"\\{share}"),
     );
     #[cfg(not(windows))]
-    let source_for_perl = source;
-    let path = encode_hex(source_for_perl);
+    let source_for_perl = source.to_string();
+    let path = encode_hex(&source_for_perl);
     let wanted: String = breakpoints
         .get_breakpoints(source)
         .iter()
