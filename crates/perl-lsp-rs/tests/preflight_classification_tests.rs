@@ -26,6 +26,11 @@ use support::lsp_harness::LspHarness;
 /// harness's load-scaled default. These cases check the error code, not speed.
 const OVERSIZED_RESPONSE_WAIT: Duration = Duration::from_secs(10);
 
+/// Wait for the refusal of a payload past the text-sync ceiling, about 2 MB.
+/// An unoptimized server takes 3 to 5 seconds per payload on a busy machine.
+/// These cases check that the refusal is reported, not how fast.
+const OVERSIZED_SYNC_WAIT: Duration = Duration::from_secs(30);
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn error_code(response: &Value) -> Option<i64> {
@@ -37,7 +42,7 @@ fn wait_for_message_containing(
     method: &str,
     fragment: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + OVERSIZED_SYNC_WAIT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -69,7 +74,7 @@ fn refused_first_did_open_notifies_the_client() -> TestResult {
             }
         }),
     );
-    let notice = harness.wait_for_notification("window/showMessage", Duration::from_secs(5))?;
+    let notice = harness.wait_for_notification("window/showMessage", OVERSIZED_SYNC_WAIT)?;
     let message = notice["message"].as_str().ok_or("missing refusal message")?;
     assert_eq!(notice["type"], 2, "refusal must be a visible warning: {notice}");
     assert!(message.contains(uri), "refusal must identify the unopened document: {notice}");
@@ -124,7 +129,7 @@ fn refused_first_did_open_notifies_the_client() -> TestResult {
     // notification, and no document identity can safely be inferred.
     harness
         .notify("textDocument/didOpen", json!({"textDocument": {"text": "x".repeat(ceiling + 1)}}));
-    let unknown = harness.wait_for_notification("window/showMessage", Duration::from_secs(5))?;
+    let unknown = harness.wait_for_notification("window/showMessage", OVERSIZED_SYNC_WAIT)?;
     assert!(
         unknown["message"].as_str().is_some_and(|message| message.contains("could be identified")),
         "missing-URI refusal must still be visible: {unknown}"
@@ -150,7 +155,7 @@ fn refused_first_did_open_notifies_the_client() -> TestResult {
         "textDocument/didOpen",
         json!({"textDocument": {"uri": long_uri, "languageId": "perl", "version": 1, "text": "x"}}),
     );
-    let bounded = harness.wait_for_notification("window/showMessage", Duration::from_secs(5))?;
+    let bounded = harness.wait_for_notification("window/showMessage", OVERSIZED_SYNC_WAIT)?;
     let bounded_message = bounded["message"].as_str().ok_or("missing bounded refusal message")?;
     assert!(bounded_message.len() < 1_024, "URI refusal echoed too much data");
     assert!(!bounded_message.contains('\n'), "URI refusal contained a control character");
