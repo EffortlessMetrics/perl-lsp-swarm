@@ -659,6 +659,8 @@ pub(super) struct AnalysisContext<'a> {
     /// - different generation → package switched since last declaration → silently accepted
     ///   as a re-import; the entry is updated to the new generation.
     pub(super) our_decl_generations: RefCell<HashMap<String, u64>>,
+    /// Package variables declared by `use`, as sigil and qualified name.
+    pub(super) imported_variables: RefCell<HashSet<String>>,
 }
 
 impl<'a> AnalysisContext<'a> {
@@ -676,6 +678,7 @@ impl<'a> AnalysisContext<'a> {
             current_package: RefCell::new("main".to_string()),
             package_change_generation: Cell::new(0),
             our_decl_generations: RefCell::new(HashMap::new()),
+            imported_variables: RefCell::new(HashSet::new()),
         }
     }
 
@@ -827,7 +830,7 @@ impl ScopeAnalyzer {
     }
 
     /// The qualified name of the declared package variable that `name` refers
-    /// to: the current package's, or one that an enclosing `our` aliases.
+    /// to: the one that an enclosing `our` aliases, or the current package's.
     fn declared_package_variable(
         &self,
         scope: &Rc<Scope>,
@@ -835,10 +838,6 @@ impl ScopeAnalyzer {
         name: &str,
         context: &AnalysisContext<'_>,
     ) -> Option<String> {
-        let qualified = self.package_variable_name(name, context)?;
-        if scope.has_variable_parts(sigil, &qualified) {
-            return Some(qualified);
-        }
         let key = (sigil_to_index(sigil), name.to_string());
         let mut current = Some(scope);
         while let Some(scope) = current {
@@ -847,7 +846,8 @@ impl ScopeAnalyzer {
             }
             current = scope.parent.as_ref();
         }
-        None
+        self.package_variable_name(name, context)
+            .filter(|qualified| scope.has_variable_parts(sigil, qualified))
     }
 
     pub(super) fn declare_variable_parts_in_context(

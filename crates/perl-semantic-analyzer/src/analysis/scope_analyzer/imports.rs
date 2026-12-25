@@ -6,6 +6,7 @@
 //! unknown rather than wrong.
 
 use super::split_variable_name;
+use super::uses::follows_keyword;
 use crate::ast::{Node, NodeKind};
 use perl_module::resolve_known_export_tag;
 use std::collections::{HashMap, HashSet};
@@ -376,6 +377,11 @@ impl VisibleSubs {
                     self.loads_modules_from.get_or_insert(node.location.end);
                 }
             }
+            NodeKind::Identifier { name }
+                if at.in_begin && follows_keyword(code, node, "import") =>
+            {
+                self.record_use(name, &[], false, at.package, node.location.end);
+            }
             NodeKind::MethodCall { object, method, args }
                 if at.in_begin && method == "import" && args.is_empty() =>
             {
@@ -439,7 +445,7 @@ impl VisibleSubs {
                 self.declare_package_sub(name, package, end);
             }
         }
-        let opaque = if args.is_empty() {
+        let opaque = if args.is_empty() || module == "Test::More" {
             defaults.is_none()
         } else {
             // `HashBase` derives `FOO` constants from the listed field names.

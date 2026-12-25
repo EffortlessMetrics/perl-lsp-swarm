@@ -318,11 +318,34 @@ fn filehandle_arg_positions(function: &str) -> &'static [usize] {
     }
 }
 
+/// The text inside the delimiters of a quoted literal, including `q{}`.
+fn quoted_text(literal: &str) -> &str {
+    let literal = literal.trim_start_matches('q').trim_start();
+    let mut chars = literal.chars();
+    chars.next();
+    chars.next_back();
+    chars.as_str()
+}
+
+/// Whether `node` directly follows the word `keyword`, outside a comment.
+///
+/// The parser splits `|| goto LABEL` and `import Some::Class` into two
+/// statements, so only the source shows what the word belongs to.
+pub(super) fn follows_keyword(code: &str, node: &Node, keyword: &str) -> bool {
+    let before = code.get(..node.location.start).unwrap_or_default();
+    let head = before.trim_end();
+    head.len() < before.len()
+        && head.strip_suffix(keyword).is_some_and(|rest| {
+            !rest.ends_with(|c: char| c.is_alphanumeric() || "_$@%&*>:".contains(c))
+                && !rest.rsplit('\n').next().is_some_and(|line| line.contains('#'))
+        })
+}
+
 /// Whether `arg` is the mode of an `open` that duplicates the bareword handle
 /// after it, as in `open(my $copy, ">&", STDERR)`. Perl allows only these two.
 fn is_duplicating_mode(arg: &Node) -> bool {
     matches!(&arg.kind, NodeKind::String { value, .. }
-        if matches!(value.trim_matches(['\'', '"']), ">&" | ">&="))
+        if matches!(quoted_text(value).trim_end(), ">&" | ">&="))
 }
 
 /// Whether strict subs allows a bareword at this position whatever it names:
@@ -342,17 +365,7 @@ fn is_legal_bareword_position(
         return true;
     }
 
-    // The parser splits `|| goto LABEL` and `import Some::Class` into two
-    // statements, so only the source shows what the word belongs to.
-    let before = code.get(..node.location.start).unwrap_or_default();
-    let head = before.trim_end();
-    if head.len() < before.len()
-        && ["goto", "import"].iter().any(|keyword| {
-            head.strip_suffix(keyword).is_some_and(|rest| {
-                !rest.ends_with(|c: char| c.is_alphanumeric() || "_$@%&*>:".contains(c))
-            })
-        })
-    {
+    if follows_keyword(code, node, "goto") || follows_keyword(code, node, "import") {
         return true;
     }
 
@@ -396,6 +409,17 @@ fn is_legal_bareword_position(
             }
             NodeKind::FunctionCall { name: function, args } => {
                 let index = args.iter().position(|arg| std::ptr::eq(arg, current));
+                // `chdir(FH) || die` names a handle, but `chdir(WORD || 1)` does not.
+                if function == "chdir"
+                    && code
+                        .get(..node.location.start)
+                        .is_some_and(|text| text.trim_end().ends_with('('))
+                    && !code
+                        .get(node.location.end..)
+                        .is_some_and(|text| text.trim_start().starts_with(')'))
+                {
+                    return false;
+                }
                 let index = match list_index {
                     Some(inner) if index == Some(0) => Some(inner),
                     _ => {

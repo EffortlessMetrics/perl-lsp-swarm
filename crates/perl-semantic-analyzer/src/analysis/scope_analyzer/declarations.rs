@@ -124,7 +124,7 @@ pub(super) fn handle_variable_declaration<'a>(
     }
 
     match issue_kind_opt {
-        Some(IssueKind::VariableRedeclaration) if is_our => {
+        Some(IssueKind::VariableRedeclaration) if declarator == "our" => {
             // `our` re-declares a package global. Whether this is an error depends on
             // the package context:
             //   - Same package visit (no `package X` statement in between) → error.
@@ -172,6 +172,11 @@ pub(super) fn handle_variable_declaration<'a>(
                 });
             }
         }
+        // `local` gives an existing variable a temporary value.
+        Some(IssueKind::VariableRedeclaration) if declarator == "local" => {}
+        // `our $x` after `use vars '$x'` or an import names the same variable.
+        Some(IssueKind::VariableShadowing)
+            if is_our && is_imported(analyzer, sigil, var_name_part, context) => {}
         Some(issue_kind) => {
             let line = context.get_line(variable.location.start);
             // Optimization: Only allocate full name string when we actually have an issue to report
@@ -204,6 +209,18 @@ pub(super) fn handle_variable_declaration<'a>(
         }
     }
     false
+}
+
+/// Whether a `use` statement declared this variable of the current package.
+fn is_imported(
+    analyzer: &ScopeAnalyzer,
+    sigil: &str,
+    name: &str,
+    context: &AnalysisContext<'_>,
+) -> bool {
+    analyzer.package_variable_name(name, context).is_some_and(|qualified| {
+        context.imported_variables.borrow().contains(&format!("{sigil}{qualified}"))
+    })
 }
 
 /// Handle `NodeKind::VariableListDeclaration`.
@@ -255,7 +272,7 @@ pub(super) fn handle_variable_list_declaration<'a>(
         }
 
         match issue_kind_opt {
-            Some(IssueKind::VariableRedeclaration) if is_our => {
+            Some(IssueKind::VariableRedeclaration) if declarator == "our" => {
                 // Apply the same package-context check as handle_variable_declaration.
                 let emit_error = if let Some(qname) = &our_qualified {
                     let current_gen = context.package_change_generation.get();
@@ -290,6 +307,11 @@ pub(super) fn handle_variable_list_declaration<'a>(
                     });
                 }
             }
+            // `local` gives an existing variable a temporary value.
+            Some(IssueKind::VariableRedeclaration) if declarator == "local" => {}
+            // `our $x` after `use vars '$x'` or an import names the same variable.
+            Some(IssueKind::VariableShadowing)
+                if is_our && is_imported(analyzer, sigil, var_name_part, context) => {}
             Some(issue_kind) => {
                 let line = context.get_line(variable.location.start);
                 // Optimization: Only allocate full name string when we actually have an issue to report
@@ -347,6 +369,9 @@ pub(super) fn handle_use(
         return;
     }
     for (sigil, name) in imported_variables(module, args) {
+        if let Some(qualified) = analyzer.package_variable_name(name, context) {
+            context.imported_variables.borrow_mut().insert(format!("{sigil}{qualified}"));
+        }
         // Package globals that are assumed to be initialized by the exporter.
         analyzer.declare_variable_parts_in_context(
             root,

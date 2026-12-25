@@ -94,6 +94,9 @@ fn bareword_filehandles_are_legal_in_handle_positions() {
         "open(OUT, '>x') or die; while (<STDIN>) { print OUT; }",
         "open(OUT, '>x') || die; while (<STDIN>) { print OUT; }",
         "print STDOUT;",
+        "open(my $f, q{>&}, STDERR); close $f;",
+        "open(my $f, '>& ', STDERR); close $f;",
+        "chdir(DIR) || die;",
         "eof(FH) > 0 and die;",
         "open(FH, '<', 'x') ? 1 : 0;",
         "print 1 if -t STDIN;",
@@ -105,6 +108,7 @@ fn bareword_filehandles_are_legal_in_handle_positions() {
         ("print {STDERR} 'hi';", "STDERR"),
         ("seek(1, 0, FOO);", "FOO"),
         ("open(my $f, '>', fiel); close $f;", "fiel"),
+        ("chdir(wrong ? 1 : 0);", "wrong"),
         ("open(my $f, '<&', STDIN); close $f;", "STDIN"),
         ("my $x = ref(FOO);", "FOO"),
     ]);
@@ -200,8 +204,14 @@ fn test_more_plan_is_not_an_import_list() {
     accepts(&[
         "use Test::More tests => 1; ok(1); done_testing;",
         "use Test::More; $TODO = 'later'; done_testing;",
+        "use Test::More tests => 1; TODO: { local our $TODO = 'x'; ok(0); }",
+        "use Test::More; sub f { our $TODO; return $TODO; } f(); done_testing;",
         "BEGIN { require Carp; Carp->import; } my $x = croak; print $x;",
+        "BEGIN { require Carp; import Carp; } my $x = croak; print $x;",
     ]);
+    let issues = analyze("use Test::More tests => 1; { local our $TODO = 'x'; ok(0); }");
+    assert!(issues.is_empty(), "`our $TODO` names the exported variable: {issues:?}");
+    rejects(&[("use Test::More tests => scalar(@ARGV) + 1; my $x = wrong; print $x;", "wrong")]);
     rejects(&[("use Test::More tests => 1; done_tseting;", "done_tseting")]);
 }
 
@@ -212,6 +222,18 @@ fn our_alias_outlives_a_package_statement() {
         "package P; our ($x, @y) = (1); package main; print $x, @y;",
     ]);
     rejects(&[("{ package P; our $x = 1; } print $x;", "$x")]);
+
+    // `$x` is `$B::x`, which has a value.
+    let issues = analyze("package A; our $x; package B; our $x = 1; package A; print $x;");
+    assert!(issues.is_empty(), "the latest `our` names the variable: {issues:?}");
+}
+
+#[test]
+fn local_is_not_a_redeclaration() {
+    accepts(&[
+        "our $x = 1; local $x = 2; local $x = 3; print $x;",
+        "our @a; local (@a) = (1); print @a;",
+    ]);
 }
 
 #[test]
@@ -220,7 +242,11 @@ fn goto_labels_and_indirect_import_are_not_barewords() {
         "my $h; close($h) || goto FAIL if $h; FAIL: print 1;",
         "require Getopt::Std; import Getopt::Std;",
     ]);
-    rejects(&[("my $x = $::import . wrong; print $x;", "wrong")]);
+    rejects(&[
+        ("my $x = $::import . wrong; print $x;", "wrong"),
+        ("my $x = 1; # where to goto\nwrong; print $x;", "wrong"),
+        ("my $x = 1; # TODO: fix import\nwrong if $x;", "wrong"),
+    ]);
 }
 
 #[test]
