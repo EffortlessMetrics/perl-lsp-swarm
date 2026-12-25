@@ -263,6 +263,9 @@ export function __resetManagedInstallSingleflightForTesting(): void {
   activeManagedInstall = undefined;
 }
 
+/** How long one failed or premature post-upgrade check holds back the next (#9098). */
+const EXTENSION_UPDATE_CHECK_RETRY_MS = 60 * 60 * 1000;
+
 /** Progress label for a first-run (or repair) managed download. */
 const DOWNLOAD_PROGRESS_TITLE = 'Downloading Perl Language Server';
 /**
@@ -2416,6 +2419,12 @@ export class BinaryDownloader {
         ? undefined
         : this.context.globalState.get<string | undefined>(extensionVersionKey, undefined);
 
+    // Someone who turned downloads off keeps the ordinary cadence.
+    const extensionVersionUnchecked =
+      extensionVersion !== undefined &&
+      extensionVersion !== checkedExtensionVersion &&
+      config.get<boolean>('autoDownload', true);
+
     const decision = decideManagedUpdateCheck({
       intent,
       channel: config.get<string>('channel', 'latest'),
@@ -2432,16 +2441,23 @@ export class BinaryDownloader {
       localBinaryPresent: fs.existsSync(binaryPath),
       scopedStateKey: scopedStateKey ?? '',
       lastCheckMs: scopedCheck > 0 ? scopedCheck : legacyCheck,
-      // Someone who turned downloads off keeps the ordinary cadence.
-      extensionVersionUnchecked:
-        extensionVersion !== undefined &&
-        extensionVersion !== checkedExtensionVersion &&
-        config.get<boolean>('autoDownload', true),
+      extensionVersionUnchecked,
       nowMs: Date.now(),
     });
 
     if (decision.kind !== 'run') {
       this.reportUpdateCheckRefusal(decision);
+      return;
+    }
+
+    if (
+      !force &&
+      extensionVersionUnchecked &&
+      !this.claimExtensionCheck(hostKey, extensionVersion)
+    ) {
+      this.outputChannel.appendLine(
+        `[update-check] The check for extension ${extensionVersion} already ran, here or in another window, less than an hour ago.`,
+      );
       return;
     }
 
@@ -2476,9 +2492,14 @@ export class BinaryDownloader {
       if (force) {
         await this.context.globalState.update(decision.stateKey, Date.now());
       }
-      // Recorded only now, so an extension upgraded while offline looks again
-      // at the next start instead of waiting out the interval.
-      if (extensionVersionKey !== null && extensionVersion !== undefined) {
+      // Recorded only once a matching server exists, so an extension upgraded
+      // while offline, or published before its server, looks again within hours
+      // instead of waiting out the interval.
+      if (
+        extensionVersionKey !== null &&
+        extensionVersion !== undefined &&
+        compareVersions(remoteVersion, extensionVersion) >= 0
+      ) {
         await this.context.globalState.update(extensionVersionKey, extensionVersion);
       }
 
@@ -2497,16 +2518,22 @@ export class BinaryDownloader {
       // check still owes the user an offer even when prompts are suppressed,
       // so the manual rule survives this fallback instead of collapsing
       // into a log-only suppression.
+      // "Don't ask again" may likewise have been chosen in another window.
+      const suppressedNow =
+        promptSuppressed ||
+        (scopedPromptKey !== null && this.context.globalState.get<boolean>(scopedPromptKey, false));
       const action =
         decision.action === 'auto_update'
           ? vscode.workspace.getConfiguration('perl-lsp').get<boolean>('autoUpdate', false)
             ? 'auto_update'
             : decision.reason === 'manual_forced'
               ? 'prompt'
-              : promptSuppressed
+              : suppressedNow
                 ? 'prompt_suppressed'
                 : 'prompt'
-          : decision.action;
+          : decision.action === 'prompt' && !force && suppressedNow
+            ? 'prompt_suppressed'
+            : decision.action;
 
       if (action === 'auto_update') {
         this.outputChannel.appendLine(`[update-check] Auto-updating to ${remoteVersion}`);
@@ -2568,6 +2595,33 @@ export class BinaryDownloader {
   private installedExtensionVersion(): string | undefined {
     const version: unknown = this.context.extension?.packageJSON?.version;
     return typeof version === 'string' && /^\d+\.\d+\.\d+/.test(version) ? version : undefined;
+  }
+
+  /**
+   * Take the one post-upgrade check for this extension version (#9098).
+   *
+   * Windows restored together all start at once and share `globalState` only
+   * after a delay, so an exclusively created file decides which one checks. Its
+   * age also spaces out retries. If the file cannot be written, the check runs.
+   */
+  private claimExtensionCheck(hostKey: string, extensionVersion: string): boolean {
+    const claim = path.join(this.context.globalStorageUri.fsPath, `extension-check-${hostKey}`);
+    try {
+      const age = Date.now() - fs.statSync(claim).mtimeMs;
+      const sameVersion = [extensionVersion, ''].includes(fs.readFileSync(claim, 'utf8'));
+      if (sameVersion && age >= 0 && age < EXTENSION_UPDATE_CHECK_RETRY_MS) {
+        return false;
+      }
+      fs.rmSync(claim, { force: true });
+    } catch {
+      // No claim yet.
+    }
+    try {
+      fs.writeFileSync(claim, extensionVersion, { flag: 'wx' });
+      return true;
+    } catch (error: unknown) {
+      return (error as NodeJS.ErrnoException).code !== 'EEXIST';
+    }
   }
 
   /**

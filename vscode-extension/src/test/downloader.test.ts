@@ -3326,7 +3326,67 @@ describe('checkForUpdateSilent', () => {
       expect(ensure).not.toHaveBeenCalled();
     });
 
-    test('looks again at the next start when the release list was unreachable', async () => {
+    /** Age the claim as if the last check ran over an hour ago. */
+    function passAnHour(): void {
+      const then = new Date(Date.now() - 61 * 60_000);
+      const claim = `extension-check-${HOST_COMPATIBILITY_KEY}`;
+      fs.utimesSync(path.join(ctx.globalStorageUri.fsPath, claim), then, then);
+    }
+
+    /** A window with its own state, as when windows have not synced yet. */
+    function newWindow(): TestDownloader {
+      const other = makeFullContext(ctx.globalStorageUri.fsPath);
+      Object.assign(other, { extension: { packageJSON: { version: '0.18.0' } } });
+      const opened = new BinaryDownloader(other, outputChannel) as unknown as TestDownloader;
+      jest.spyOn(opened, 'getLocalVersion').mockResolvedValue('0.17.0');
+      jest.spyOn(opened, 'getLatestRelease').mockResolvedValue({ tag_name: 'v0.18.0', assets: [] });
+      return opened;
+    }
+
+    test('several windows opening together ask once', async () => {
+      const windows = [downloader, newWindow(), newWindow()];
+      await Promise.all(windows.map((w) => w.checkForUpdateSilent(false, tmpBinary)));
+      expect(vscode.window.showInformationMessage).toHaveBeenCalledTimes(1);
+    });
+
+    test('several windows opening together update automatically once', async () => {
+      mockConfig({ ...settings, autoUpdate: true });
+      const windows = [downloader, newWindow(), newWindow()];
+      const installs = windows.map((w) => jest.spyOn(w, 'ensureBinary').mockResolvedValue(null));
+      await Promise.all(windows.map((w) => w.checkForUpdateSilent(false, tmpBinary)));
+      expect(installs.flatMap((install) => install.mock.calls)).toHaveLength(1);
+    });
+
+    test('a newer extension version does not wait for the previous claim', async () => {
+      await downloader.checkForUpdateSilent(false, tmpBinary);
+      Object.assign(ctx, { extension: { packageJSON: { version: '0.18.1' } } });
+      release.mockResolvedValue({ tag_name: 'v0.18.1', assets: [] });
+      await downloader.checkForUpdateSilent(false, tmpBinary);
+      expect(vscode.window.showInformationMessage).toHaveBeenCalledTimes(2);
+    });
+
+    test('honours "Don\'t ask again" chosen elsewhere during the check', async () => {
+      release.mockImplementation(async () => {
+        const key = managedUpdatePromptSuppressionStateKey(HOST_COMPATIBILITY_KEY)!;
+        ctx.globalState._store.set(key, true);
+        return { tag_name: 'v0.18.0', assets: [] };
+      });
+      await downloader.checkForUpdateSilent(false, tmpBinary);
+      expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
+    });
+
+    test('looks again an hour later when the server is published after the extension', async () => {
+      release.mockResolvedValueOnce({ tag_name: 'v0.17.0', assets: [] });
+      await downloader.checkForUpdateSilent(false, tmpBinary);
+      await downloader.checkForUpdateSilent(false, tmpBinary);
+      expect(release).toHaveBeenCalledTimes(1);
+
+      passAnHour();
+      await downloader.checkForUpdateSilent(false, tmpBinary);
+      expect(vscode.window.showInformationMessage).toHaveBeenCalledTimes(1);
+    });
+
+    test('looks again an hour later when the release list was unreachable', async () => {
       release.mockRejectedValueOnce(new Error('ENOTFOUND'));
 
       await downloader.checkForUpdateSilent(false, tmpBinary);
@@ -3335,6 +3395,10 @@ describe('checkForUpdateSilent', () => {
         '[update-check] Skipping: ENOTFOUND (perllsp 0.17.0 is still in use)',
       );
 
+      await downloader.checkForUpdateSilent(false, tmpBinary);
+      expect(release).toHaveBeenCalledTimes(1);
+
+      passAnHour();
       await downloader.checkForUpdateSilent(false, tmpBinary);
       expect(vscode.window.showInformationMessage).toHaveBeenCalledTimes(1);
     });
