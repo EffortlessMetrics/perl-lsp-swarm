@@ -329,6 +329,9 @@ fn empty_replacement_and_reopen_leave_no_earlier_answer() -> Result<()> {
     let references = request(&mut client, "textDocument/references", references)?;
     ensure!(references.is_null() || references == json!([]), "empty document: {references}");
 
+    let definition = request(&mut client, "textDocument/definition", at((0, 0)))?;
+    ensure!(definition.is_null() || definition == json!([]), "empty document: {definition}");
+
     let second = format!("# moved\n{}", program("\n", "\u{e9}"));
     replace(&mut client, 3, &second)?;
     assert_providers_agree(&mut client, &second)?;
