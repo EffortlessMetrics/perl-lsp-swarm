@@ -5,8 +5,15 @@ impl<'a> Parser<'a> {
         let start_token = self.consume_token()?;
         let start = start_token.start();
         let mut name = if start_token.kind() == TokenKind::DoubleColon {
-            // Handle absolute path like ::Foo::Bar
-            "::".to_string()
+            // Handle absolute path like ::Foo::Bar, or ::foo for main's foo.
+            // The name follows without a space; `:: foo` is not one word.
+            let mut absolute = "::".to_string();
+            if self.tokens.peek().is_ok_and(|next| {
+                next.start() == start_token.end() && Self::can_be_sub_name(next.kind())
+            }) {
+                absolute.push_str(&self.consume_token()?.text);
+            }
+            absolute
         } else {
             start_token.text.to_string()
         };

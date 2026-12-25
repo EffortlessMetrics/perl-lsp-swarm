@@ -254,7 +254,9 @@ struct PendingHeredoc {
 impl PendingHeredoc {
     fn matches_terminator(&self, line: &str) -> bool {
         if self.allow_indent {
-            line.trim_start_matches([' ', '\t']) == self.label.as_ref()
+            // The label itself may begin with whitespace: `<<~"  EOT"`.
+            line.strip_suffix(self.label.as_ref())
+                .is_some_and(|indent| indent.trim_start_matches([' ', '\t']).is_empty())
         } else {
             line == self.label.as_ref()
         }

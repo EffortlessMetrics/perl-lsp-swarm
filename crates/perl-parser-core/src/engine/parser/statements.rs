@@ -899,7 +899,6 @@ impl<'a> Parser<'a> {
                     | TokenKind::FatArrow
                     | TokenKind::Dot
                     | TokenKind::Range
-                    | TokenKind::DoubleColon
                     | TokenKind::Question
                     | TokenKind::Colon
                     | TokenKind::Comma
@@ -1642,12 +1641,12 @@ impl<'a> Parser<'a> {
                         | Some(TokenKind::Foreach)
                         | Some(TokenKind::RightBrace)
                         | Some(TokenKind::Eof)
-                        // Word operators bind below list operators, so they terminate a
-                        // zero-argument builtin call instead of starting its arguments.
+                        // Infix word operators bind below list operators, so they terminate
+                        // a zero-argument builtin call. `not` is a prefix operator and
+                        // starts an argument: `print not $x`.
                         | Some(TokenKind::WordOr)
                         | Some(TokenKind::WordAnd)
                         | Some(TokenKind::WordXor)
-                        | Some(TokenKind::WordNot)
                         | None => {
                             // No arguments - return as function call with empty args
                             let end = self.previous_position();
