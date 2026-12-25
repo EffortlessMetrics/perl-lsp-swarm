@@ -173,8 +173,16 @@ fn test_flake_nix_parses_without_error() {
         flake_content.contains("devShells.default"),
         "flake.nix should define devShells.default"
     );
+    // The package binding moved off `pkgs.rustPlatform` onto the flake-local
+    // `rustPlatform` from `pkgs.makeRustPlatform`, so pin both halves: the
+    // shared platform binding and a `perllsp =` package built with it.
     assert!(
-        flake_content.contains("perllsp = pkgs.rustPlatform.buildRustPackage"),
-        "flake.nix should define perl-lsp package"
+        flake_content.contains("rustPlatform = pkgs.makeRustPlatform {"),
+        "flake.nix should bind the shared rustPlatform used by packages and dev shells"
     );
+    let defines_perllsp_package = flake_content.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("perllsp =") && line.contains("rustPlatform.buildRustPackage")
+    });
+    assert!(defines_perllsp_package, "flake.nix should define perl-lsp package");
 }
