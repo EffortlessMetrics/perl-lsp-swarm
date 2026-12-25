@@ -3784,6 +3784,53 @@ fn open_save_source_generation_reopen_aba_rejects_prior_instance_work()
     Ok(())
 }
 
+/// The document store keeps the text of a closed file. Its version must not
+/// make the first edits after reopening look stale: other files would not see
+/// them until the new session had more edits than the old one.
+#[cfg(feature = "workspace")]
+#[test]
+fn edits_after_reopening_a_saved_file_reach_the_index() -> Result<(), Box<dyn std::error::Error>> {
+    use perl_tdd_support::must_some;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Reopened.pm");
+    let saved = "package Reopened;\nsub first_session { 1 }\n1;\n";
+    std::fs::write(&path, saved)?;
+    let uri = must_some(url::Url::from_file_path(&path).ok()).to_string();
+
+    let server = LspServer::new();
+    let open = || {
+        server.did_open(json!({
+            "textDocument": {"uri": uri, "languageId": "perl", "version": 1, "text": saved}
+        }))
+    };
+    let edit = |version: i32, text: &str| {
+        server.handle_did_change(Some(json!({
+            "textDocument": {"uri": uri, "version": version},
+            "contentChanges": [{"text": text}]
+        })))
+    };
+
+    open()?;
+    for version in 2..8 {
+        edit(version, &format!("package Reopened;\nsub draft_{version} {{ 1 }}\n1;\n"))?;
+    }
+    edit(8, saved)?;
+    server.handle_did_save(Some(json!({"textDocument": {"uri": uri}})))?;
+    server.handle_did_close(Some(json!({"textDocument": {"uri": uri}})))?;
+
+    open()?;
+    edit(2, "package Reopened;\nsub second_session { 1 }\n1;\n")?;
+
+    let symbols = must_some(server.coordinator()).index().file_symbols(&uri);
+    let names: Vec<&str> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+    assert!(
+        names.contains(&"second_session") && !names.contains(&"first_session"),
+        "the index must follow the edits made after reopening; got {names:?}"
+    );
+    Ok(())
+}
+
 /// Save-with-text through the real async gap: while the save's post-parse
 /// side effects are held at the deterministic worker barrier, nothing current
 /// may leak; on release, the live commit publishes the accepted generation.
