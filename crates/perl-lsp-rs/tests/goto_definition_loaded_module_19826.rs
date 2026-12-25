@@ -406,3 +406,25 @@ fn use_line_still_reaches_other_folders_and_unsaved_modules() -> TestResult {
     );
     Ok(())
 }
+
+/// #19838: in a project opened through a symlink, the `use` line returns to the
+/// tab the editor already has instead of opening the file under its real path.
+#[cfg(unix)]
+#[test]
+fn use_line_keeps_the_open_path_of_a_symlinked_project() -> TestResult {
+    let util = module("Foo::Util", 2);
+    let mut session = Session::start(
+        &["link"],
+        &[("real/.perl-lsp.toml", &config(&["lib"])), ("real/lib/Foo/Util.pm", &util)],
+        &[],
+    )?;
+    let link = session.workspace.dir.path().join("link");
+    std::os::unix::fs::symlink(session.workspace.dir.path().join("real"), link)?;
+    let open = session.workspace.uri("link/lib/Foo/Util.pm");
+    session.harness.open(&open, &util)?;
+    assert_eq!(
+        session.definition("link/one.pl", QUALIFIED, "use Foo::Util")?,
+        target("link/lib/Foo/Util.pm", 0)
+    );
+    Ok(())
+}

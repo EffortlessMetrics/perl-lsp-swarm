@@ -147,11 +147,20 @@ fn resolve_module_uri_for_folder(
     );
     match own {
         ModuleUriResolution::Resolved(uri) => {
-            // Keep the client's spelling when it already has this file open.
-            let path = crate::runtime::source_path_from_uri(&uri);
-            let open = open_document_uris
-                .iter()
-                .find(|open| path.is_some() && crate::runtime::source_path_from_uri(open) == path);
+            // Keep the client's spelling when it already has this file open, also
+            // when the project was opened through a symlink. Only documents named
+            // like the module touch the filesystem.
+            let real_path = |uri: &str| {
+                let path = crate::runtime::source_path_from_uri(uri)?;
+                Some(std::fs::canonicalize(&path).unwrap_or(path))
+            };
+            let relative_path = perl_module::module_name_to_path(module_name);
+            let resolved_path = has_open_match.then(|| real_path(&uri)).flatten();
+            let open = open_document_uris.iter().find(|open| {
+                open_document_uri_matches_module_relative_path(open, &relative_path)
+                    && resolved_path.is_some()
+                    && real_path(open) == resolved_path
+            });
             return ModuleUriResolution::Resolved(open.cloned().unwrap_or(uri));
         }
         // Matching an open document needs no filesystem budget.
