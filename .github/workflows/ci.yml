@@ -15,7 +15,7 @@ on:
         required: true
         type: string
       windows_all_tests:
-        description: With windows_crates, also run each crate's integration tests.
+        description: Also run the integration tests of the crates in windows_crates. Ignored when windows_crates is empty.
         required: false
         default: false
         type: boolean
@@ -406,6 +406,7 @@ jobs:
     # crates hit the time limit twice before it reported any result.
     strategy:
       fail-fast: false
+      max-parallel: 8
       matrix:
         crate: ${{ fromJSON(needs.platform-overrides.outputs.windows_test_crates) }}
     env:
@@ -469,9 +470,11 @@ jobs:
           set -euo pipefail
           # Git Bash puts its own MSYS perl first on PATH. That is not the perl
           # Windows users run, and it has no perl5db.pl for the debugger tests.
-          if [ -x /c/Strawberry/perl/bin/perl.exe ]; then
-            export PATH="/c/Strawberry/perl/bin:$PATH"
+          if [ ! -x /c/Strawberry/perl/bin/perl.exe ]; then
+            echo "::error::Strawberry Perl is missing from the runner; the Perl-backed tests would be skipped or misleading"
+            exit 1
           fi
+          export PATH="/c/Strawberry/perl/bin:$PATH"
           perl -v | sed -n 2p
           # Execute the public completion target before library smoke so a
           # separate library failure cannot suppress this Windows regression.
@@ -491,7 +494,7 @@ jobs:
       # PowerShell, so the tests see the PATH a Windows user has rather than
       # Git Bash's. Runs even when a library test failed.
       - name: Run every other test of the crate
-        if: ${{ !cancelled() && inputs.windows_all_tests }}
+        if: ${{ !cancelled() && inputs.windows_crates != '' && inputs.windows_all_tests }}
         shell: pwsh
         timeout-minutes: 45
         env:
