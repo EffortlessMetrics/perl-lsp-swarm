@@ -180,6 +180,8 @@ pub struct DebugAdapter {
     exception_break_on_die: Arc<Mutex<bool>>,
     /// Exception breakpoint policy: break on `warn`/carp/cluck output.
     exception_break_on_warn: Arc<Mutex<bool>>,
+    /// The same policy where the running program can read it (#9081).
+    exception_filters: Arc<Mutex<Option<process::exception_stops::ExceptionFilterFile>>>,
     /// Unique marker IDs used to frame debugger output per command.
     debugger_output_marker: Arc<AtomicU64>,
     /// Test-observable count of framed debugger query writes.
@@ -339,6 +341,7 @@ impl DebugAdapter {
             next_function_breakpoint_id: Arc::new(Mutex::new(1)),
             exception_break_on_die: Arc::new(Mutex::new(false)),
             exception_break_on_warn: Arc::new(Mutex::new(false)),
+            exception_filters: Arc::new(Mutex::new(None)),
             debugger_output_marker: Arc::new(AtomicU64::new(1)),
             debugger_query_count: Arc::new(AtomicU64::new(0)),
             data_breakpoints: Arc::new(Mutex::new(Vec::new())),
@@ -3522,6 +3525,10 @@ print "result: $final\n";
         let adapter = DebugAdapter::new();
         adapter.seed_session_for_test()?;
         adapter.inject_stack_frames_for_test(vec![make_test_frame(1), make_test_frame(2)]);
+        lock_or_recover(&adapter.session, "test.pause_windows")
+            .as_mut()
+            .ok_or("test session was not seeded")?
+            .state = DebugState::Running;
 
         let refused = adapter.handle_pause(1, 1, Some(json!({"threadId": 1})));
         let DapMessage::Response { success: false, message: Some(message), .. } = refused else {
@@ -3539,12 +3546,22 @@ print "result: $final\n";
         adapter.seed_session_for_test()?;
         adapter.inject_stack_frames_for_test(vec![make_test_frame(1), make_test_frame(2)]);
 
-        assert_eq!(adapter.stack_frames_snapshot_for_test().len(), 2);
+        // The stop is still current, so its frames are too (#19898).
         let _response = adapter.handle_pause(1, 1, Some(json!({"threadId": 1})));
+        assert_eq!(adapter.stack_frames_snapshot_for_test().len(), 2);
+
+        {
+            let mut guard = lock_or_recover(&adapter.session, "test.pause_clears");
+            let session = guard.as_mut().ok_or("test session was not seeded")?;
+            session.state = DebugState::Running;
+            session.last_resume_mode = ResumeMode::Continue;
+            session.reader_stop_epoch = 1;
+        }
+        let _response = adapter.handle_pause(2, 2, Some(json!({"threadId": 1})));
         assert_eq!(
             adapter.stack_frames_snapshot_for_test().len(),
             0,
-            "handle_pause must clear stack_frames after pause"
+            "pausing a running program must clear stack_frames"
         );
         Ok(())
     }

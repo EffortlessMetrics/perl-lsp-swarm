@@ -25,17 +25,20 @@ use std::sync::mpsc::sync_channel;
 use super::sync_utils::{EventDrainLatch, EventSender};
 use super::tcp_attach_forwarder::{TCP_ATTACH_EVENT_CAPACITY, spawn_tcp_attach_event_forwarder};
 
+pub(super) mod exception_stops;
 mod perl_info;
 mod perl_spawn;
 mod program_output;
 
 use super::variable_cache::VariableCache;
 use crate::reload::RuntimeModuleGenerationClock;
+use exception_stops::{
+    ExceptionFilterFile, FILTER_FILE_ENV, RaisedException, parse_exit_code, process_exit_code,
+};
 use perl_info::detect_perl_info;
 use perl_spawn::{format_perl_spawn_error, is_valid_perl_interpreter};
 use program_output::{
-    LabelledStderr, OutputForwarder, OutputLabel, RaisedException, StderrRecord, StdoutProgress,
-    forward_stdout,
+    LabelledStderr, OutputForwarder, OutputLabel, StderrRecord, StdoutProgress, forward_stdout,
 };
 
 fn emit_event_safe(
@@ -133,43 +136,6 @@ impl StderrReader {
             }
         }
     }
-}
-
-/// Stop a running session at an exception. Returns the thread to report, or
-/// `None` when the session is not running past its first stop.
-fn stop_for_exception(
-    session: &mut DebugSession,
-    function: &str,
-    file: &str,
-    line: i32,
-) -> Option<i32> {
-    let before_first_resume =
-        session.initial_stop_pending && matches!(session.last_resume_mode, ResumeMode::Unknown);
-    if !matches!(session.state, DebugState::Running)
-        || session.entry_stop_pending
-        || before_first_resume
-    {
-        return None;
-    }
-    let name = std::path::Path::new(file)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(file)
-        .to_string();
-    session.stack_frames = vec![StackFrame {
-        id: current_stopped_frame_id(session, true),
-        name: if function.is_empty() { "main".to_string() } else { function.to_string() },
-        source: Source { name: Some(name), path: file.to_string(), source_reference: None },
-        line,
-        column: 1,
-        end_line: None,
-        end_column: None,
-    }];
-    session.stack_frame_arguments.clear();
-    session.state = DebugState::Stopped;
-    session.reader_stop_epoch = session.reader_stop_epoch.saturating_add(1);
-    session.last_resume_mode = ResumeMode::Unknown;
-    Some(session.thread_id)
 }
 
 /// Return the complete prompt padding already buffered after a strict prompt.
@@ -1246,6 +1212,27 @@ impl DebugAdapter {
             cmd.env("PERL5DB", label.perl5db_env());
             Some(label)
         };
+        // Such a session has no handlers to read the filters either.
+        let exception_filters = output_label.as_ref().and_then(|_| {
+            ExceptionFilterFile::create(
+                *lock_or_recover(&self.exception_break_on_die, "launch.break_on_die"),
+                *lock_or_recover(&self.exception_break_on_warn, "launch.break_on_warn"),
+            )
+            .map_err(|error| {
+                // The rest of the debugger works without a temporary directory.
+                self.send_event(
+                    "output",
+                    Some(json!({
+                        "category": "console",
+                        "output": format!("Exception breakpoints will not stop: {error}\n")
+                    })),
+                );
+            })
+            .ok()
+        });
+        if let Some(filters) = exception_filters.as_ref() {
+            cmd.env(FILTER_FILE_ENV, filters.path());
+        }
 
         // Perl debugger stops on the first line by default
         let _ = stop_on_entry; // currently unused
@@ -1307,6 +1294,8 @@ impl DebugAdapter {
                     let cleanup = Self::terminate_child_process(&mut child);
                     return Err(self.reject_spawned_replacement_child(child, cleanup));
                 }
+                *lock_or_recover(&self.exception_filters, "launch.exception_filters") =
+                    exception_filters;
                 if let Ok(mut identity) = self.launch_source_identity.lock() {
                     *identity = Some((launch_source_path.clone(), launch_source_digest.clone()));
                 }
@@ -1959,6 +1948,10 @@ impl DebugAdapter {
             // The client may resume in between; that prompt is then old news, not
             // a second stop.
             let mut published_stop_awaits_prompt = false;
+            // The exception the next stop belongs to.
+            let mut raised_exception: Option<RaisedException> = None;
+            // The exit code the program reported from its last END block.
+            let mut exit_code: Option<i64> = None;
             // The debugger has prompted, so its implicit first stop is over.
             let mut startup_stop_over = false;
 
@@ -1977,7 +1970,23 @@ impl DebugAdapter {
                         // review).
                         operation_broker
                             .settle_all_if_current("debugger_eof", broker_session_generation);
+                        // The program did not reach perl5db's own end: a signal,
+                        // `exec`, or `POSIX::_exit` ended it.
+                        let exit_code = exit_code.or_else(|| {
+                            DebugAdapter::ended_process_exit_code(
+                                &session,
+                                &termination_state,
+                                session_generation,
+                            )
+                        });
                         if let Some(ref sender) = sender {
+                            emit_exited_event(
+                                sender,
+                                &seq,
+                                &termination_state,
+                                session_generation,
+                                exit_code,
+                            );
                             emit_terminated_event(
                                 sender,
                                 &seq,
@@ -2001,54 +2010,6 @@ impl DebugAdapter {
                             != broker_session_generation
                         {
                             break;
-                        }
-                        if labelled && let Some(raised) = RaisedException::parse(&line) {
-                            let wanted = if raised.is_die {
-                                &exception_break_on_die
-                            } else {
-                                &exception_break_on_warn
-                            };
-                            if !*lock_or_recover(wanted, "exception_filter") {
-                                continue;
-                            }
-                            *lock_or_recover(&last_exception_message, "last_exception_message") =
-                                Some(raised.message);
-                            // Later prompts report this location.
-                            current_file = raised.file;
-                            current_line = raised.line;
-                            let stopped_thread = {
-                                let mut guard = lock_or_recover(&session, "exception_stop.session");
-                                guard
-                                    .as_mut()
-                                    .filter(|_| {
-                                        operation_broker.current_session_generation()
-                                            == broker_session_generation
-                                    })
-                                    .and_then(|s| {
-                                        stop_for_exception(
-                                            s,
-                                            &current_func,
-                                            &current_file,
-                                            current_line,
-                                        )
-                                    })
-                            };
-                            if let (Some(thread_id), Some(sender)) =
-                                (stopped_thread, sender.as_ref())
-                                && !emit_event_safe(
-                                    sender,
-                                    &seq,
-                                    "stopped",
-                                    Some(json!({
-                                        "reason": "exception",
-                                        "threadId": thread_id,
-                                        "allThreadsStopped": true
-                                    })),
-                                )
-                            {
-                                break;
-                            }
-                            continue;
                         }
                         // Strip only the transport delimiters here. A logpoint value
                         // may legitimately end in spaces or tabs, and `trim_end()`
@@ -2230,6 +2191,19 @@ impl DebugAdapter {
                             native_context_pending_prompt = false;
                         }
 
+                        // Reports from the launch prelude. The stop or program
+                        // end they describe follows as ordinary debugger text.
+                        if labelled {
+                            if let Some(raised) = RaisedException::parse(record_body) {
+                                raised_exception = Some(raised);
+                                continue;
+                            }
+                            if let Some(code) = parse_exit_code(record_body) {
+                                exit_code = Some(code);
+                                continue;
+                            }
+                        }
+
                         // perl5db prints this fixed line when the debuggee
                         // program ends — on normal exit AND on an uncaught die —
                         // and then idles at a prompt instead of exiting, so
@@ -2240,6 +2214,13 @@ impl DebugAdapter {
                         // cleanup remains with disconnect/watchdog (#9081).
                         if analysis_text.starts_with("Debugged program terminated") {
                             if let Some(ref sender) = sender {
+                                emit_exited_event(
+                                    sender,
+                                    &seq,
+                                    &termination_state,
+                                    session_generation,
+                                    exit_code,
+                                );
                                 emit_terminated_event(
                                     sender,
                                     &seq,
@@ -2299,6 +2280,13 @@ impl DebugAdapter {
                         } else {
                             Vec::new()
                         };
+                        let raised =
+                            if native_context_has_source { raised_exception.take() } else { None };
+                        if let Some(raised) = raised.as_ref() {
+                            // perl5db names the handler that stopped the program.
+                            current_func.clone_from(&raised.function);
+                        }
+
                         if native_context_updated {
                             if native_context_has_source {
                                 native_context_file = current_file.clone();
@@ -2370,8 +2358,8 @@ impl DebugAdapter {
                         // suffix line; that warn/die ambiguity is inherent to the
                         // perl5db stream and stays with the residual #9081 warn
                         // claim. The suffix carries the authoritative die location,
-                        // so attribute file/line from it. Labelled sessions see the
-                        // program's errors as a `RaisedException` instead.
+                        // so attribute file/line from it. Labelled sessions stop
+                        // inside the handler instead (see `exception_stops`).
                         if !labelled
                             && !context_updated
                             && let Some(re) = die_suffix_re()
@@ -2388,10 +2376,10 @@ impl DebugAdapter {
                         }
 
                         if context_updated {
-                            let break_on_die =
-                                exception_break_on_die.lock().map(|guard| *guard).unwrap_or(false);
-                            let break_on_warn =
-                                exception_break_on_warn.lock().map(|guard| *guard).unwrap_or(false);
+                            let break_on_die = !labelled
+                                && exception_break_on_die.lock().is_ok_and(|guard| *guard);
+                            let break_on_warn = !labelled
+                                && exception_break_on_warn.lock().is_ok_and(|guard| *guard);
                             // Detection must not key on words inside the user's
                             // die message (`exception_re` trigger words are kept
                             // for compatibility); an ordinary uncaught `die` is
@@ -2401,10 +2389,18 @@ impl DebugAdapter {
                                 || matched_die_suffix;
                             let is_warning_line =
                                 warning_re().is_some_and(|re| re.is_match(&analysis_text));
-                            let exception_match = break_on_die && is_exception_line;
+                            let exception_match =
+                                raised.is_some() || break_on_die && is_exception_line;
                             let warning_match =
                                 break_on_warn && is_warning_line && !is_exception_line;
 
+                            // `exceptionInfo` describes the current stop only.
+                            if native_context_updated {
+                                *lock_or_recover(
+                                    &last_exception_message,
+                                    "debug_adapter.last_exception_message",
+                                ) = None;
+                            }
                             // Store exception message for exceptionInfo request.
                             // When the handler suffix line is the detection
                             // signal, its own text (`at FILE line N.`) is
@@ -2413,12 +2409,13 @@ impl DebugAdapter {
                             if (exception_match || warning_match)
                                 && let Ok(mut guard) = last_exception_message.lock()
                             {
-                                let message =
-                                    if matched_die_suffix && !last_error_message.is_empty() {
-                                        last_error_message.clone()
-                                    } else {
-                                        analysis_text.clone()
-                                    };
+                                let message = if let Some(raised) = raised {
+                                    raised.message
+                                } else if matched_die_suffix && !last_error_message.is_empty() {
+                                    last_error_message.clone()
+                                } else {
+                                    analysis_text.clone()
+                                };
                                 *guard = Some(message);
                             }
 
@@ -2519,12 +2516,14 @@ impl DebugAdapter {
                                         }
                                         let resume_mode = s.last_resume_mode.clone();
 
-                                        let breakpoint_outcome = if matches!(
-                                            resume_mode,
-                                            ResumeMode::Continue
-                                                | ResumeMode::RunToBreakpoint
-                                                | ResumeMode::Pause
-                                        ) && !current_file.is_empty()
+                                        let breakpoint_outcome = if !exception_match
+                                            && matches!(
+                                                resume_mode,
+                                                ResumeMode::Continue
+                                                    | ResumeMode::RunToBreakpoint
+                                                    | ResumeMode::Pause
+                                            )
+                                            && !current_file.is_empty()
                                             && current_line > 0
                                         {
                                             DebugAdapter::register_observed_engine_breakpoint_hit(
@@ -3392,6 +3391,7 @@ impl DebugAdapter {
 
     /// Clear active process session, TCP session, and PID-attach mode state.
     pub(super) fn clear_active_session_state(&self) -> bool {
+        *lock_or_recover(&self.exception_filters, "debug_adapter.exception_filters") = None;
         #[cfg(test)]
         if self.cleanup_failure_for_test.swap(false, Ordering::AcqRel) {
             let active_cleanup = Self::clear_active_session_state_with_terminator(
@@ -3543,6 +3543,26 @@ impl DebugAdapter {
         cleanup_succeeded
     }
 
+    /// The exit code of this session's process, whose output has ended.
+    fn ended_process_exit_code(
+        session: &Mutex<Option<DebugSession>>,
+        termination_state: &Mutex<TerminationState>,
+        expected_generation: u64,
+    ) -> Option<i64> {
+        let mut guard = lock_or_recover(session, "debug_adapter.ended_process");
+        if lock_or_recover(termination_state, "debug_adapter.termination_state").generation
+            != expected_generation
+        {
+            return None;
+        }
+        let process = &mut guard.as_mut()?.process;
+        // The pipe closes a moment before the process can be reaped.
+        if !Self::wait_for_child_exit(process, Duration::from_millis(500)) {
+            return None;
+        }
+        process.try_wait().ok().flatten().and_then(process_exit_code)
+    }
+
     fn clear_active_session_state_for_generation(
         session: &Arc<Mutex<Option<DebugSession>>>,
         tcp_session: &Arc<Mutex<Option<TcpAttachSession>>>,
@@ -3596,7 +3616,6 @@ impl DebugAdapter {
         ChildExitOutcome::StillRunning { polls, elapsed: start.elapsed() }
     }
 
-    #[allow(dead_code)] // exposed for the bounded-cleanup test cluster (#15740)
     pub(super) fn wait_for_child_exit(process: &mut Child, timeout: Duration) -> bool {
         matches!(Self::wait_for_child_exit_with_outcome(process, timeout), ChildExitOutcome::Exited)
     }
@@ -4180,6 +4199,25 @@ fn terminated_delivery_is_current(
     let Some(expected) = expected_generation else { return true };
     let state = lock_or_recover(termination_state, "debug_adapter.termination_state");
     state.generation == expected
+}
+
+/// Report the program's exit code, before `terminated`. Nothing is reported
+/// when the code is unknown or the session is already over for the client.
+fn emit_exited_event(
+    sender: &EventSender,
+    seq: &Mutex<i64>,
+    termination_state: &Mutex<TerminationState>,
+    expected_generation: u64,
+    exit_code: Option<i64>,
+) {
+    let Some(exit_code) = exit_code else { return };
+    let current = {
+        let state = lock_or_recover(termination_state, "debug_adapter.termination_state");
+        state.generation == expected_generation && !state.emitted
+    };
+    if current {
+        emit_event_safe(sender, seq, "exited", Some(json!({ "exitCode": exit_code })));
+    }
 }
 
 pub(super) fn emit_terminated_event(

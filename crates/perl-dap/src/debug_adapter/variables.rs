@@ -488,7 +488,9 @@ impl DebugAdapter {
         format!(
             concat!(
                 "p eval {{ require B; require overload; ",
-                "my $cv=$DB::sub?B::svref_2object(\\&{{$DB::sub}}):B::main_cv(); ",
+                // At an exception stop the launch prelude keeps the sub's name.
+                "my $in=($DB::sub//'') eq 'DB::DB'?$DB::dap_raised_in:$DB::sub; ",
+                "my $cv=$in?B::svref_2object(\\&{{$in}}):B::main_cv(); ",
                 "my $pl=$cv->PADLIST; ",
                 "my @nm=$pl->NAMES->ARRAY; ",
                 "my @va=$pl->ARRAY; ",

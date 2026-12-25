@@ -28,6 +28,15 @@ const PRELUDE: &str = r#"BEGIN {
     # from any perl the program starts.
     delete $ENV{PERL5DB};
 
+    # Both sides keep this file open, so its name can go. Windows refuses, and
+    # the adapter removes it at the end.
+    my $filter_path = delete $ENV{PERL_DAP_EXCEPTION_FILTERS};
+    my $filters;
+    if (defined $filter_path) {
+        open($filters, '<', $filter_path) or die "perl-dap: cannot open $filter_path: $!";
+        unlink $filter_path;
+    }
+
     # The adapter types the commands, so no interactive line editing.
     $rl = 0;
 
@@ -108,17 +117,15 @@ const PRELUDE: &str = r#"BEGIN {
         die $@ unless $loaded;
     }
 
-    # Name a warning or death to the adapter, which may have to stop there.
+    # Whether the adapter wants a stop at a `die` (0) or a `warn` (1). Only the
+    # running program stops: not a BEGIN block, and not a forked child, which
+    # shares the debugger's input.
     my $process = $$;
-    my $raised  = sub {
-        my ($kind, $text, $package, $file, $line) = @_;
-
-        # `croak` and `carp` name their caller in the text instead.
-        ($file, $line) = ($1, $2)
-            if $package =~ /^Carp\b/ && $text =~ / at (.+?) line (\d+)/;
-        my @fields = ($file, substr("$text", 0, 4096));
-        for (@fields) { utf8::downgrade($_, 1) or utf8::encode($_) }
-        sprintf "\x1eraised %s %d %s\n", $kind, $line, join ' ', map { unpack 'H*', $_ } @fields;
+    my $wanted  = sub {
+        return if !$filters || $$ != $process || !defined $^S || (${^GLOBAL_PHASE} || 'RUN') !~ /^(?:RUN|END)$/;
+        local $!;
+        sysseek($filters, $_[0], 0) && sysread($filters, my $flag, 1) or return;
+        return $flag eq '1';
     };
 
     # A report is one line, whatever separators the program has set.
@@ -127,30 +134,72 @@ const PRELUDE: &str = r#"BEGIN {
         print $OUT @_;
     };
 
+    # Name the exception to the adapter, just before the stop it belongs to.
+    my $report = sub {
+        my ($message, $sub) = @_;    # No sub in the main program.
+        local $@;
+        $message = eval { substr("$message", 0, 4096) };
+        $message = '' if !defined $message;
+        utf8::downgrade($message, 1) or utf8::encode($message);
+        $sub = '-' if !defined $sub || $sub !~ /\A\w[\w:']*\z/;
+        $tell->("\x1eraised $sub ", unpack('H*', $message), "\n");
+    };
+
     # These replace perl5db's handlers, which add a stack trace to the
-    # program's text. Only a bare `caller` is safe in package DB: with an
-    # argument it refills the @DB::args that perl5db is using.
+    # program's text. To stop, they leave with `goto`: the statement that
+    # raised the exception is then the caller of DB::DB, so the debugger shows
+    # that statement, its variables and its callers.
     $SIG{__WARN__} = sub {
+
+        # Raised while answering a query, so not the program's. In package DB
+        # only a bare `caller` is safe here: with an argument it refills the
+        # @DB::args that perl5db is using.
         my @from = caller;
-
-        # Raised while answering a query, so not the program's.
         return $tell->(@_) if $from[1] =~ /(?:perl5db|dumpvar)\.pl(?::\d+\])?\z/;
-        my $text = "$_[0]";
 
-        # Perl adds the place to an object only now, and would name this line.
+        # Leaving with `goto` makes DB::DB the current sub, so keep the real one
+        # for the adapter's Locals query.
+        $dap_raised_in = $sub;
+
+        # Turning an object into text can run the program's code, which a step
+        # must not enter. Perl adds the place to an object only now, and would
+        # name this line.
+        my $text = do { local $single = 0; "$_[0]" };
         $text .= " at $from[1] line $from[2].\n" if ref $_[0] && $text !~ /\n\z/;
         CORE::warn($text);
-        $tell->($raised->('warn', $text, @from)) if $$ == $process;
+        return if $level || !$wanted->(1);
+        $single = 0;
+        $report->($text, do { package DB::Caller; (caller 1)[3] });
+        @_      = ();
+        $single = 1;
+        goto &DB;
     };
-
-    # Perl prints the message after this handler, so report it at the end.
-    my $death;
+    my $last_death;
     $SIG{__DIE__} = sub {
-        $death = $raised->('die', $_[0], caller) if defined $^S && !$^S;
+
+        # $^S is true inside `eval`, which catches the exception. Perl runs an
+        # END block like that too, and raises its failure again at line 0.
+        return if $^S || !(caller)[2] || !$wanted->(0);
+
+        # `require` raises the exception of a failed file again, with more text.
+        return if defined $last_death && !ref $_[0] && index($_[0], $last_death) == 0;
+        $last_death = ref $_[0] ? undef : $_[0];
+
+        $dap_raised_in = $sub;
+
+        # Turning an exception object into text can run the program's code.
+        $single = 0;
+        $report->($_[0], do { package DB::Caller; (caller 1)[3] });
+        @_      = ();
+        $single = 1;
+        goto &DB;
     };
 
-    # Compiled after perl5db's END, so it runs before that one.
-    eval 'END { $tell->($death) if defined $death && $$ == $process }';
+    # Compiled after perl5db's END, so it runs just before that one. It runs
+    # after the program's own, which can still change the exit code.
+    eval q{END {
+        $tell->("\x1eexit ", ($^O eq 'MSWin32' ? $? : $? & 255), "\n") if $$ == $process;
+    }};
 
     my %reached = (
         '==' => sub { $_[0] == $_[1] },
@@ -418,6 +467,7 @@ const PRELUDE: &str = r#"BEGIN {
 "#;
 const LABEL_LEAD: u8 = 0x1e;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
+/// How long the stderr reader tolerates a stdout reader that makes no progress.
 const STDOUT_STALL_LIMIT: Duration = Duration::from_millis(500);
 
 /// The per-session label separating debugger text from program output.
@@ -777,36 +827,6 @@ pub(super) enum StderrRecord {
     End,
 }
 
-/// An uncaught `die` or a `warn` in the program, as the prelude reports it.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct RaisedException {
-    pub(super) is_die: bool,
-    pub(super) message: String,
-    pub(super) file: String,
-    pub(super) line: i32,
-}
-
-impl RaisedException {
-    pub(super) fn parse(debugger_line: &str) -> Option<Self> {
-        let (_, report) = debugger_line.split_once("\x1eraised ")?;
-        let mut fields = report.trim_end().split(' ');
-        let is_die = fields.next()? == "die";
-        let line = fields.next()?.parse().ok()?;
-        let file = decode_hex(fields.next()?)?;
-        let message = decode_hex(fields.next().unwrap_or_default())?.trim_end().to_string();
-        Some(Self { is_die, message, file, line })
-    }
-}
-
-fn decode_hex(text: &str) -> Option<String> {
-    let bytes = text
-        .as_bytes()
-        .chunks(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect::<Option<Vec<_>>>()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
 /// Reads a labelled stderr pipe: sends program text on, returns debugger text.
 pub(super) struct LabelledStderr {
     pipe: Box<dyn Read + Send>,
@@ -1025,19 +1045,6 @@ mod tests {
         progress.update(|state| state.mark = 5);
         assert!(matches!(waiter.join(), Ok(true)));
         assert!(start.elapsed() > STDOUT_STALL_LIMIT);
-    }
-
-    #[test]
-    fn a_report_survives_spaces_newlines_and_leftover_prompts() {
-        let parsed = RaisedException::parse("  DB<1> \x1eraised die 7 2f6120622e706c 610a620a\n");
-        let expected = RaisedException {
-            is_die: true,
-            message: "a\nb".to_string(),
-            file: "/a b.pl".to_string(),
-            line: 7,
-        };
-        assert_eq!(parsed, Some(expected));
-        assert_eq!(RaisedException::parse("raised die 7 61 61"), None);
     }
 
     /// Text outside a label is the program's, even where it looks like a prompt.

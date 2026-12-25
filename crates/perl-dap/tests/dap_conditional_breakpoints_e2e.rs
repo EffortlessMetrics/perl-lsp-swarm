@@ -300,6 +300,31 @@ fn a_failing_part_of_a_log_message_is_shown_in_the_message() -> TestResult {
     session.disconnect()
 }
 
+/// Stopping at `die` and `warn` is about the program, not about a condition.
+#[test]
+fn a_failing_condition_is_not_an_exception_of_the_program() -> TestResult {
+    let main = "my $x = 1;\nwarn 'mine';\n$x++;\n$x++;\ndie \"boom\\n\";\n";
+    let Some(mut session) = Session::launch(&[("main.pl", main)], json!({}))? else {
+        return Ok(());
+    };
+    session.set_verified(
+        "main.pl",
+        json!([
+            { "line": 3, "condition": "warn 'c'; die 'no'" },
+            { "line": 4, "condition": "eval { die 'caught' }; warn 'c'; $x == 2" },
+        ]),
+    )?;
+    session.request("setExceptionBreakpoints", json!({ "filters": ["die", "warn"] }))?;
+    session.run()?;
+    for (reason, line) in [("exception", 2), ("breakpoint", 4), ("exception", 5)] {
+        let stop = session.next_stop("$x")?.ok_or("the program ended")?;
+        assert_eq!((stop.0.as_str(), stop.1), (reason, line), "{:?}", session.console);
+        session.resume("continue")?;
+    }
+    assert_eq!(session.next_stop("$x")?, None);
+    session.disconnect()
+}
+
 /// Checking a breakpoint must not change what the program does, whatever the
 /// condition runs into. The program compares with a run without breakpoints.
 #[test]
