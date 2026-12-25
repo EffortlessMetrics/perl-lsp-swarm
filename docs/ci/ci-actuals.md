@@ -325,10 +325,12 @@ existing qualification verdict intact.
   check in order, with successes up to one failure and only
   `unattempted` rows after it. Attempted checks need timings. The reader
   verifies each successful check's selected reports against retained
-  bytes. The failed row has no report map. Each unattempted row
-  contains only its ID and status. A truncated list or
-  a passing result prevents allocation. The group remains `REJECTED` and
-  adds no qualifying sample or accepted change.
+  bytes. A completed product preview must identify the rejected tree and
+  attempt. A completed product run must pass verification against that
+  preview even if a later check failed. The failed row has no report map.
+  Each unattempted row contains only its ID and status. A truncated list
+  or a passing final result prevents allocation. The group remains
+  `REJECTED` and adds no qualifying sample or accepted change.
 
 Both annotations set `charged_to_pr` on the original row. The seconds were
 already included in the window total. Do not sum them a second time.

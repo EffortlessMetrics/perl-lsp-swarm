@@ -689,6 +689,9 @@ class Attribution(unittest.TestCase):
         product_plan = dict(
             schema="queue-product.v1",
             status="planned",
+            results=[],
+            expected_cases=0,
+            passed_cases=0,
             subject=dict(base=B, head=G, tree=TREE, run_id="2", run_attempt="1"),
             plan={
                 "changed_paths": list(plan["paths"]),
@@ -754,6 +757,7 @@ class Attribution(unittest.TestCase):
             "trusted-policy": ["non-rust", *(f"cp00-{m['number']}" for m in members)],
             "product": ["product-run"],
             "extension-tests": ["extension-tests"],
+            "public-api": ["api-filter"],
         }
         s = docs["subject"]
         docs.setdefault("formatter", {
@@ -804,7 +808,7 @@ class Attribution(unittest.TestCase):
         self.write(self.docs)
         return self.api.report(evidence=self.root)
 
-    def previous_attempts(self):
+    def previous_attempts(self, *, after_product=False):
         """Old admitted head, paid failure, cancelled edit and refreshed admission."""
         prior, rejected = "1" * 40, "2" * 40
         self.docs["subject"]["members"][0]["head_repository_id"] = 7
@@ -849,6 +853,16 @@ class Attribution(unittest.TestCase):
         )
         docs["plan"]["run_id"] = "4"
         self.changed_paths(rejected, docs["plan"]["paths"])
+        docs["product-plan"]["subject"].update(head=rejected, tree="3" * 40, run_id="4")
+        if after_product:
+            for packet in (docs, self.docs):
+                packet["plan"]["obligations"].append("public-api")
+                packet["qualification"]["results"].append(dict(id="public-api", status="passed", seconds=1))
+            self.docs["api-filter"] = {"expected": ["foo"], "passed": ["foo"]}
+            self.bind(self.docs)
+            docs["product-run"]["subject"] = dict(docs["product-plan"]["subject"])
+        else:
+            del docs["product-run"]
         docs["qualification"]["results"][-1].update(status="failed", seconds=1.25)
         self.bind(docs)
         folder = self.write(docs)
@@ -974,6 +988,56 @@ class Attribution(unittest.TestCase):
                 admission.write_text(json.dumps(dict(start, results=before)))
                 qualification.write_text(json.dumps(dict(end, results=after)))
                 self.unallocated(4)
+
+    def test_rejected_group_needs_its_own_preview_even_with_recomputed_digests(self):
+        *_, folder = self.previous_attempts()
+        docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
+        preview = docs["product-plan"]
+        self.assertEqual(self.measure()["unmatched"], [])
+        for field, value in (
+            ("subject", self.docs["product-plan"]["subject"]),
+            ("subject", dict(preview["subject"], run_attempt="2")),
+            ("subject", dict(preview["subject"], tree=TREE)),
+            ("status", "failed"),
+            ("schema", "unknown"),
+            ("plan", {"changed_paths": self.docs["plan"]["paths"]}),
+            ("plan", dict(preview["plan"], obligations=[])),
+            ("plan", dict(preview["plan"], obligations=[], runtime_packages=[])),
+            ("plan", dict(preview["plan"], obligations=preview["plan"]["obligations"] * 2)),
+            ("plan", dict(preview["plan"], obligations=[{"id": "invented"}])),
+            ("plan", dict(preview["plan"], obligations=[{"id": "invented", "kind": "other"}])),
+            ("plan", dict(preview["plan"], runtime_packages=["foreign"])),
+            ("results", [{"status": "passed"}]),
+            ("passed_cases", True),
+        ):
+            with self.subTest(field=field, value=value), patch.dict(preview, {field: value}):
+                self.rewrite_refusal(docs)
+                self.unallocated(4)
+
+    def test_product_must_be_verified_if_a_later_check_failed(self):
+        *_, folder = self.previous_attempts(after_product=True)
+        docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
+        self.assertEqual(self.measure()["unmatched"], [])
+        for field, value in (
+            ("status", "failed"),
+            ("subject", self.docs["product-run"]["subject"]),
+            ("results", []),
+            ("passed_cases", 0),
+        ):
+            with self.subTest(field=field), patch.dict(docs["product-run"], {field: value}):
+                self.rewrite_refusal(docs)
+                self.unallocated(4)
+
+    def test_malformed_refusal_preserves_spend_without_linking_it(self):
+        *_, folder = self.previous_attempts()
+        path = folder / "current.json"
+        current = json.loads(path.read_bytes())
+        current["members"][0]["admission"]["attempt"] = True
+        for case, data in (("boolean", json.dumps(current)), ("nested", "[" * 4000 + "]" * 4000)):
+            with self.subTest(case=case):
+                path.write_text(data)
+                self.unallocated(4)
+                self.assertEqual(self.measure()["runner_seconds"], 1218)
 
     def test_no_allocation_with_stale_or_missing_failed_receipts(self):
         *_, folder = self.previous_attempts()
@@ -1109,6 +1173,11 @@ class Attribution(unittest.TestCase):
                          [(3, 1), (3, 2), (4, 1)])
         self.assertIsNone(report["window_runner_seconds_per_verified_change"])
 
+    def rewrite_refusal(self, docs):
+        docs["result"] = {}
+        self.bind(docs)
+        (self.write(docs) / "result.json").unlink()
+
     def test_two_failed_groups_cannot_claim_the_same_earlier_admission(self):
         _, rejected, _, _, folder = self.previous_attempts()
         other = dict(rejected, id=7)
@@ -1116,9 +1185,8 @@ class Attribution(unittest.TestCase):
         self.api.add(other)
         docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
         docs["plan"]["run_id"] = "7"
-        docs["result"] = {}
-        self.bind(docs)
-        (self.write(docs) / "result.json").unlink()
+        docs["product-plan"]["subject"]["run_id"] = "7"
+        self.rewrite_refusal(docs)
         self.unallocated(4)
         self.unallocated(7)
 
