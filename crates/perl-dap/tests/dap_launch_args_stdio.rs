@@ -331,3 +331,26 @@ fn launch_args_real_refusal_recovery_step_variables_and_relaunch() -> Result<()>
     }
     session.finish()
 }
+
+#[cfg(windows)]
+#[test]
+fn zz_probe_plain_perl_argv() -> Result<()> {
+    let perl = common::resolve_launch_perl_path().map_err(|e| anyhow!(e))?.context("perl")?;
+    let root = tempfile::tempdir()?;
+    let program = root.path().join("argv.pl");
+    let receipt = root.path().join("argv.hex");
+    fs::write(&program, FIXTURE)?;
+    let status = Command::new(&perl)
+        .arg(&program)
+        .args(["雪", "é"])
+        .env("ARGV_RECEIPT", &receipt)
+        .status()?;
+    let acp = Command::new(&perl)
+        .args(["-MWin32", "-e", "print Win32::GetACP()"])
+        .output()?;
+    Err(anyhow!(
+        "PROBE plain perl {perl:?} {status} argv={} acp={}",
+        fs::read_to_string(&receipt)?,
+        String::from_utf8_lossy(&acp.stdout)
+    ))
+}

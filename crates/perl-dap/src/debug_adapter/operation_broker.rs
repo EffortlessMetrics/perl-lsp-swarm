@@ -298,10 +298,7 @@ impl OperationBroker {
         if generation != self.current_session_generation() {
             return None;
         }
-        let index = table
-            .reader_frames
-            .iter()
-            .position(|(_, begin, _)| Self::line_contains_full_marker(line, begin))?;
+        let index = table.reader_frames.iter().position(|(_, begin, _)| line == begin)?;
         table.reader_frames.drain(..=index).next_back().map(|(_, _, end)| end)
     }
 
@@ -837,7 +834,14 @@ mod tests {
         // A write error can happen after writing begin; do not surrender its
         // output to context parsing merely because its waiter has retired.
         broker.retire_after_write_failure(operation.id);
-        for ordinary in ["DAP_BEGIN_8", "xDAP_BEGIN_7", "DAP_BEGIN_7x", "DAP_END_7"] {
+        for ordinary in [
+            "DAP_BEGIN_8",
+            "xDAP_BEGIN_7",
+            "DAP_BEGIN_7x",
+            "echo DAP_BEGIN_7",
+            "DAP_BEGIN_7 tail",
+            "DAP_END_7",
+        ] {
             if broker.take_reader_frame(ordinary, generation).is_some() {
                 return Err(format!("unowned marker consumed: {ordinary}"));
             }
