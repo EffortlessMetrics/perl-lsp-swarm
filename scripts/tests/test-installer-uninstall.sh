@@ -317,6 +317,8 @@ elif command -v setpriv >/dev/null 2>&1; then
 else
     printf 'NOT PROVEN  unwritable release (running as root without setpriv)\n'
 fi
+# The next case deletes this tree, which an ordinary user could not do.
+chmod 755 "$PREVIOUS_DIR"
 
 # ── interrupted removal resumes ───────────────────────────────────────────────
 

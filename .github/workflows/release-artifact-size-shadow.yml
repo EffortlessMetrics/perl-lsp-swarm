@@ -17,7 +17,7 @@ on:
         type: string
 
 concurrency:
-  group: macos-tests-${{ github.ref }}
+  group: macos-tests-${{ github.ref }}-${{ inputs.suites }}-${{ inputs.test_filter }}
   cancel-in-progress: true
 
 permissions:
@@ -126,6 +126,8 @@ jobs:
           failed=
           for t in scripts/tests/test-install-{arg-surface,bootstrap-identity,path-contract,release-version,source-version-binding,target-selection}.sh \
                    scripts/tests/test-installer-*.sh; do
+            # Linux-only: it checks Termux and libc selection on this host.
+            case "$t" in *termux*) continue ;; esac
             echo "::group::$t"
             # A minimal PATH, as in Terminal on a Mac without Homebrew.
             if PATH="$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin" /bin/bash "$t"; then r=PASS; else r=FAIL; failed="$failed $t"; fi
@@ -141,7 +143,7 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin"
           hash -r
-          dir="$HOME/perl lsp test/bin"
+          dir="$HOME/pérl lsp 雪/bin"
           use() { "$dir/perllsp" --version; "$dir/perl-dap" --version; ls -la "$dir"; codesign -dv "$dir/perllsp" 2>&1 | grep -i signature; xattr "$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$dir/perllsp")"; }
           echo "--- download v0.17.0"
           VERSION=v0.17.0 INSTALL_DIR="$dir" /bin/bash install.sh; use

@@ -18,6 +18,12 @@
 #   Linux x86_64 (musl/gnu), Linux aarch64 (musl/gnu), macOS x86_64, macOS aarch64
 set -euo pipefail
 
+# Compare bytes, not collation order. In the UTF-8 locale of a macOS Terminal,
+# the system awk orders letters after `~` and bash 3.2 matches `A` against
+# `[a-f]`, so every release archive was refused as unsafe and an uppercase
+# checksum was accepted.
+export LC_ALL=C
+
 # Snapshot caller-supplied VERSION/INSTALL_DIR before defaults so positional
 # slots stay fixed: an environment value wins its matching slot and does not
 # shift a later positional (#16310). Empty and unset both count as absent.
@@ -1378,11 +1384,13 @@ maybe_inject_install_fault() {
         # Test-only: deliver TERM so the selector-window handlers run.
         # Use BASHPID in this shell. Do not capture it from a helper via $(),
         # which would be a different process. Bash 3.2 has no BASHPID; $$
-        # there is the parent harness, so ask a child for PPID instead.
+        # there is the parent harness, so ask a child for PPID instead. `exec`
+        # puts that child in place of the $() subshell, which would otherwise
+        # be the parent it reports.
         if [ -n "${BASHPID:-}" ]; then
             _pid="$BASHPID"
         else
-            _pid="$(sh -c 'echo $PPID')"
+            _pid="$(exec sh -c 'echo $PPID')"
         fi
         kill -s TERM "$_pid"
         return 0
