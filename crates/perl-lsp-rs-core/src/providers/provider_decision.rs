@@ -592,6 +592,170 @@ pub fn format_provider_decision_explanation(explanation: &ProviderDecisionExplan
     lines.join("\n")
 }
 
+/// Describe what one recorded request did, from its normalized receipt.
+///
+/// [`format_provider_decision_explanation`] describes a provider's default
+/// policy. This describes one request, and claims only what the receipt
+/// records: an empty, incomplete, fallback, refused, or failed request never
+/// reads as a confident answer.
+pub fn format_provider_request_outcome(
+    provider: ProviderDecisionProvider,
+    receipt: &Value,
+) -> String {
+    let label = provider_label(provider);
+    let text = |key: &str| receipt.get(key).and_then(Value::as_str);
+    let decision = text("decision").unwrap_or_default();
+    let reason = text("reason").unwrap_or_default();
+    let error = receipt.pointer("/provider_error/message").and_then(Value::as_str);
+    let count = recorded_result_count(receipt);
+    let index_reason = incomplete_index_reason(receipt);
+    let mut lines = Vec::new();
+    let mut answered = false;
+
+    if decision == "blocked" {
+        lines.push(format!("{label} blocked."));
+        lines.extend(request_reason_line(reason));
+        lines.extend(error.map(|message| format!("Details: {message}")));
+    } else if error.is_some() || reason == "provider_error" {
+        lines.push(format!("{label} failed, so this request has no answer."));
+        lines.extend(error.map(|message| format!("Details: {message}")));
+    } else if count == Some(0) || (count.is_none() && reason == "no_result") {
+        if provider == ProviderDecisionProvider::Rename {
+            lines.push(format!("{label} made no edits."));
+            lines.extend(request_reason_line(reason));
+        } else if let Some(index_reason) = index_reason {
+            lines
+                .push(format!("{label} found no result, but the workspace index is not complete."));
+            lines.push("A match may still exist in files that are not indexed.".to_string());
+            lines.push(format!("Index state: {index_reason}."));
+        } else {
+            lines.push(format!("{label} found no result."));
+            lines.extend(request_reason_line(reason));
+            if text("freshness") != Some("fresh") {
+                lines.push(
+                    "The search was not confirmed against current source, so a match may exist."
+                        .to_string(),
+                );
+            }
+        }
+    } else if let Some(count) = count {
+        answered = true;
+        let noun = match (provider, count) {
+            (ProviderDecisionProvider::Rename, 1) => "edit",
+            (ProviderDecisionProvider::Rename, _) => "edits",
+            (_, 1) => "result",
+            _ => "results",
+        };
+        lines.push(format!("{label} answered with {count} {noun}."));
+        lines.push(answer_evidence_sentence(receipt, decision, reason).to_string());
+        if let Some(index_reason) = index_reason {
+            lines.push(format!(
+                "The workspace index is not complete ({index_reason}), so there may be more."
+            ));
+        }
+    } else {
+        lines.push(match decision {
+            "acted" => format!("{label} answered."),
+            "shadowed" => format!("{label} stayed shadow-only."),
+            _ => format!("{label} used fallback."),
+        });
+        lines.extend(request_reason_line(reason));
+    }
+
+    if receipt.get("dynamic_boundary").and_then(Value::as_bool) == Some(true) {
+        lines.push(dynamic_boundary_sentence(true).to_string());
+    }
+    if answered {
+        let confidence = match text("confidence") {
+            Some("high") if !answer_is_proven(receipt, decision, reason) => "not established",
+            Some(confidence @ ("high" | "medium" | "low")) => confidence,
+            _ => "unknown",
+        };
+        lines.push(format!("Confidence: {confidence}."));
+    }
+    let freshness = match text("freshness") {
+        Some("fresh") => "fresh",
+        Some("stale") => "stale",
+        Some("not_applicable") => "not applicable",
+        _ => "unknown",
+    };
+    lines.push(format!("Attached request freshness: {freshness}."));
+    if let Some(detail) = text("user_message") {
+        lines.push(format!("Request detail: {detail}"));
+    }
+    lines.join("\n")
+}
+
+/// Number of results the request returned, under any provider's field name.
+fn recorded_result_count(receipt: &Value) -> Option<u64> {
+    ["result_count", "live_provider_result_count", "item_count", "live_provider_edit_count"]
+        .iter()
+        .find_map(|key| receipt.get(*key).and_then(Value::as_u64))
+}
+
+/// Why the workspace index did not cover the request, when the receipt says so.
+fn incomplete_index_reason(receipt: &Value) -> Option<&str> {
+    let text = |key: &str| receipt.get(key).and_then(Value::as_str);
+    let partial = text("index_state") == Some("partial")
+        || text("workspace_index_state") == Some("partial")
+        || matches!(text("reason"), Some("workspace_index_not_ready" | "partial_index"));
+    partial.then(|| {
+        text("index_reason").or_else(|| text("workspace_index_reason")).unwrap_or("incomplete")
+    })
+}
+
+/// Whether the receipt records fresh, complete, source-backed proof for an answer.
+fn answer_is_proven(receipt: &Value, decision: &str, reason: &str) -> bool {
+    let text = |key: &str| receipt.get(key).and_then(Value::as_str);
+    decision == "acted"
+        && receipt.get("source_backed").and_then(Value::as_bool) == Some(true)
+        && receipt.get("dynamic_boundary").and_then(Value::as_bool) != Some(true)
+        && text("confidence") == Some("high")
+        && text("freshness") == Some("fresh")
+        && !matches!(reason, "fallback_policy" | "generated_no_source" | "dynamic_boundary")
+        && incomplete_index_reason(receipt).is_none()
+}
+
+fn answer_evidence_sentence(receipt: &Value, decision: &str, reason: &str) -> &'static str {
+    let text = |key: &str| receipt.get(key).and_then(Value::as_str);
+    if answer_is_proven(receipt, decision, reason) {
+        return "The answer is backed by current source facts.";
+    }
+    match text("answering_tier") {
+        Some("open_document_text" | "workspace_text") => {
+            return "The answer came from a text search, so it may miss uses or include unrelated text.";
+        }
+        Some("workspace_mixed") => {
+            return "Part of the answer came from a text search, so it may miss uses or include unrelated text.";
+        }
+        _ => {}
+    }
+    if decision == "fallback" || text("fact_source") == Some("fallback") {
+        "The answer came from a fallback search, so it may be incomplete."
+    } else {
+        "No proof was recorded that this answer is exact."
+    }
+}
+
+/// Explain a machine reason code. Codes this version does not know stay
+/// readable instead of being dropped or guessed at.
+fn request_reason_line(reason: &str) -> Option<String> {
+    match reason {
+        ""
+        | "unknown"
+        | "no_result"
+        | "missing_fact"
+        | "live_provider_result"
+        | "source_backed_high_confidence" => None,
+        "unsupported_rename_target" => Some("This symbol cannot be renamed.".to_string()),
+        "workspace_index_not_ready" => Some(
+            "The workspace index is not complete, so a safe edit is not possible yet.".to_string(),
+        ),
+        "invalid_new_name" => Some("The new name is not valid.".to_string()),
+        _ => Some(format!("Reason: {}.", reason.replace('_', " "))),
+    }
+}
+
 fn provider_label(provider: ProviderDecisionProvider) -> &'static str {
     match provider {
         ProviderDecisionProvider::Completion => "Completion",
@@ -1018,6 +1182,181 @@ mod tests {
             ..safe
         };
         assert!(!generated.is_safe_to_act());
+    }
+
+    fn request_outcome(provider: ProviderDecisionProvider, receipt: Value) -> String {
+        format_provider_request_outcome(provider, &normalize_provider_decision_receipt(receipt))
+    }
+
+    #[test]
+    fn request_outcome_distinguishes_every_result_state() {
+        use ProviderDecisionProvider::{GotoDefinition, References, Rename};
+        let states = [
+            (
+                "exact",
+                request_outcome(
+                    References,
+                    serde_json::json!({
+                        "decision": "acted", "reason": "live_provider_result", "result_count": 2,
+                        "fact_source": "semantic_fact", "source_backed": true,
+                        "confidence": "high", "freshness": "fresh", "index_state": "full",
+                        "answering_tier": "semantic_source_backed"
+                    }),
+                ),
+                "backed by current source facts",
+            ),
+            (
+                "unproven",
+                request_outcome(
+                    GotoDefinition,
+                    serde_json::json!({
+                        "decision": "acted", "reason": "live_provider_result", "result_count": 1,
+                        "fact_source": "navigation_provider", "confidence": "low",
+                        "freshness": "fresh"
+                    }),
+                ),
+                "No proof was recorded",
+            ),
+            (
+                "empty",
+                request_outcome(
+                    GotoDefinition,
+                    serde_json::json!({
+                        "decision": "fallback", "reason": "no_result", "result_count": 0,
+                        "freshness": "fresh"
+                    }),
+                ),
+                "Goto definition found no result.",
+            ),
+            (
+                "not ready",
+                request_outcome(
+                    GotoDefinition,
+                    serde_json::json!({
+                        "decision": "fallback", "reason": "no_result", "result_count": 0,
+                        "index_state": "partial", "index_reason": "index building"
+                    }),
+                ),
+                "the workspace index is not complete",
+            ),
+            (
+                "text search",
+                request_outcome(
+                    References,
+                    serde_json::json!({
+                        "decision": "acted", "reason": "live_provider_result", "result_count": 1,
+                        "fact_source": "fallback", "confidence": "low", "freshness": "fresh",
+                        "answering_tier": "open_document_text", "index_state": "full"
+                    }),
+                ),
+                "came from a text search",
+            ),
+            (
+                "unsupported",
+                request_outcome(
+                    Rename,
+                    serde_json::json!({
+                        "decision": "fallback", "reason": "unsupported_rename_target",
+                        "live_provider_edit_count": 0
+                    }),
+                ),
+                "cannot be renamed",
+            ),
+            (
+                "refused",
+                request_outcome(
+                    Rename,
+                    serde_json::json!({
+                        "decision": "blocked", "reason": "invalid_new_name",
+                        "live_provider_edit_count": 0,
+                        "provider_error": {"message": "Invalid identifier: 1 bad"}
+                    }),
+                ),
+                "Invalid identifier: 1 bad",
+            ),
+            (
+                "failed",
+                request_outcome(
+                    GotoDefinition,
+                    serde_json::json!({
+                        "decision": "fallback", "reason": "provider_error",
+                        "provider_error": {"message": "Content modified"}
+                    }),
+                ),
+                "failed, so this request has no answer",
+            ),
+        ];
+
+        let mut seen = std::collections::BTreeSet::new();
+        for (state, message, expected) in &states {
+            assert!(message.contains(expected), "{state}: {message}");
+            assert_eq!(
+                message.contains("Confidence: high") || message.contains("source facts"),
+                *state == "exact",
+                "only a proven answer may claim proof: {state}: {message}"
+            );
+            assert!(seen.insert(message.as_str()), "{state} repeats another state: {message}");
+        }
+    }
+
+    #[test]
+    fn request_outcome_withholds_high_confidence_from_an_incomplete_index() {
+        let receipt = |index_state: &str, reason: &str| {
+            serde_json::json!({
+                "decision": "acted", "reason": reason, "item_count": 3,
+                "fact_source": "compiler_fact", "confidence": "high", "freshness": "fresh",
+                "workspace_index_state": index_state
+            })
+        };
+        let completion = |value| request_outcome(ProviderDecisionProvider::Completion, value);
+
+        let complete = completion(receipt("full", "source_backed_high_confidence"));
+        assert!(complete.contains("Confidence: high."), "{complete}");
+        let partial = completion(receipt("partial", "source_backed_high_confidence"));
+        assert!(partial.contains("Confidence: not established."), "{partial}");
+        assert!(partial.contains("there may be more"), "{partial}");
+        let fallback = completion(receipt("full", "fallback_policy"));
+        assert!(fallback.contains("Confidence: not established."), "{fallback}");
+    }
+
+    #[test]
+    fn request_outcome_does_not_treat_an_unconfirmed_empty_answer_as_final() {
+        let empty = |freshness: &str| {
+            request_outcome(
+                ProviderDecisionProvider::References,
+                serde_json::json!({
+                    "decision": "fallback", "reason": "no_result", "result_count": 0,
+                    "index_state": "none", "freshness": freshness
+                }),
+            )
+        };
+        assert!(empty("unknown").contains("a match may exist"), "{}", empty("unknown"));
+        assert!(empty("stale").contains("a match may exist"), "{}", empty("stale"));
+        assert!(!empty("fresh").contains("a match may exist"), "{}", empty("fresh"));
+    }
+
+    #[test]
+    fn request_outcome_says_why_a_rename_waits_for_the_index() {
+        let message = request_outcome(
+            ProviderDecisionProvider::Rename,
+            serde_json::json!({
+                "decision": "fallback", "reason": "workspace_index_not_ready",
+                "live_provider_edit_count": 0
+            }),
+        );
+        assert!(message.starts_with("Rename made no edits."), "{message}");
+        assert!(message.contains("a safe edit is not possible yet"), "{message}");
+    }
+
+    #[test]
+    fn request_outcome_keeps_unknown_reason_codes_readable() {
+        let message = request_outcome(
+            ProviderDecisionProvider::Rename,
+            serde_json::json!({"decision": "fallback", "reason": "some_future_code"}),
+        );
+        assert!(message.starts_with("Rename used fallback."), "{message}");
+        assert!(message.contains("Reason: some future code."), "{message}");
+        assert!(!message.contains("Confidence"), "{message}");
     }
 
     #[test]

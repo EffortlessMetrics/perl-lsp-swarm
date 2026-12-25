@@ -344,6 +344,93 @@ fn navigation_provider_decision_replays_definition_and_references_traces()
     Ok(())
 }
 
+fn explained_message(
+    server: &LspServer,
+    provider: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(explain_provider_decision(server, provider)?
+        .get("user_message")
+        .and_then(Value::as_str)
+        .ok_or("missing user_message")?
+        .to_string())
+}
+
+/// One question asked during and after indexing, and one that has an answer,
+/// must not read the same (#17126, #14446).
+#[test]
+fn definition_explanation_separates_indexing_empty_exact_and_failed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = create_server();
+    open_navigation_workspace(&server)?;
+    let missing_uri = "file:///workspace/missing.pl";
+    open_document(&server, missing_uri, "use strict;\nprint missing_helper(1);\n")?;
+    let missing = json!({
+        "textDocument": {"uri": missing_uri},
+        "position": {"line": 1, "character": 8}
+    });
+    let (line, character) = position_of(MAIN, "target()")?;
+    let present = json!({
+        "textDocument": {"uri": MAIN_URI},
+        "position": {"line": line, "character": character}
+    });
+
+    let set_indexing = |value| {
+        server.indexing_in_progress.store(value, std::sync::atomic::Ordering::Release);
+    };
+    set_indexing(true);
+    let during = server.test_handle_definition(Some(missing.clone()))?;
+    set_indexing(false);
+    assert_eq!(location_count(during.as_ref()), 0);
+    let not_ready = explained_message(&server, "goto_definition")?;
+    assert!(not_ready.contains("workspace index is not complete"), "{not_ready}");
+    assert!(not_ready.contains("freshness: unknown"), "{not_ready}");
+
+    let after = server.test_handle_definition(Some(missing.clone()))?;
+    assert_eq!(location_count(after.as_ref()), 0);
+    let empty = explained_message(&server, "goto_definition")?;
+    assert!(empty.starts_with("Goto definition found no result.\n"), "{empty}");
+    assert!(empty.contains("freshness: fresh"), "{empty}");
+
+    let found = server.test_handle_definition(Some(present))?;
+    assert_eq!(location_count(found.as_ref()), 1);
+    let answered = explained_message(&server, "goto_definition")?;
+    assert!(answered.starts_with("Goto definition answered with 1 result.\n"), "{answered}");
+
+    let mut outdated = missing;
+    outdated["textDocument"]["version"] = json!(0);
+    assert!(server.test_handle_definition(Some(outdated)).is_err());
+    let failed = explained_message(&server, "goto_definition")?;
+    assert!(failed.starts_with("Goto definition failed"), "{failed}");
+
+    for message in [&not_ready, &empty, &answered, &failed] {
+        assert!(!message.contains("high"), "no state here proved high confidence: {message}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rename_explanation_reports_an_invalid_new_name() -> Result<(), Box<dyn std::error::Error>> {
+    let server = create_server();
+    open_navigation_workspace(&server)?;
+    let (line, character) = position_of(MAIN, "$first")?;
+    let rename = |new_name: &str| {
+        server.test_handle_rename(Some(json!({
+            "textDocument": {"uri": MAIN_URI},
+            "position": {"line": line, "character": character + 1},
+            "newName": new_name
+        })))
+    };
+    rename("renamed")?;
+    let renamed = explained_message(&server, "rename")?;
+    assert!(renamed.starts_with("Rename answered with "), "{renamed}");
+
+    assert!(rename("1 bad").is_err());
+    let refused = explained_message(&server, "rename")?;
+    assert!(refused.contains("The new name is not valid."), "{refused}");
+    assert!(refused.contains("Invalid identifier: 1 bad"), "{refused}");
+    Ok(())
+}
+
 #[test]
 fn definition_provider_does_not_persist_shadow_receipt_for_fqn_prefix()
 -> Result<(), Box<dyn std::error::Error>> {

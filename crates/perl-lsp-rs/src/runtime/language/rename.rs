@@ -608,6 +608,25 @@ impl LspServer {
         );
     }
 
+    /// Record a rename refused for its new name, so an explanation asked for
+    /// afterwards gives that reason instead of the previous rename's outcome.
+    fn record_invalid_rename_target_trace(&self, uri: &str, error: &JsonRpcError) {
+        self.record_provider_decision_trace(
+            "rename",
+            &json!({
+                "provider": "rename",
+                "provider_action": "textDocument/rename",
+                "decision": "blocked",
+                "reason": "invalid_new_name",
+                "uri": uri,
+                "live_provider_edit_count": 0,
+                "fallback_state": "no_edit",
+                "provider_error": { "code": error.code, "message": error.message },
+                "claim_boundary": "records a rename refused before any edit was planned"
+            }),
+        );
+    }
+
     fn token_byte_span_in_line(line: &str, offset: usize) -> Option<(usize, usize)> {
         let is_ident_char = |ch: char| ch.is_alphanumeric() || ch == '_';
         let clamped_offset = offset.min(line.len());
@@ -1722,8 +1741,9 @@ impl LspServer {
                         self.get_token_at_position(&doc.text, offset)
                     })
                 };
-                let normalized_name =
-                    self.normalize_rename_target(current_symbol.as_deref(), new_name)?;
+                let normalized_name = self
+                    .normalize_rename_target(current_symbol.as_deref(), new_name)
+                    .inspect_err(|error| self.record_invalid_rename_target_trace(uri, error))?;
                 let normalized_bare = strip_perl_sigil(&normalized_name);
                 let workspace_symbol_key = symbol_key.as_ref().map(super::to_workspace_symbol_key);
                 if Self::package_scoped_rename_requires_ready_index(
@@ -2096,8 +2116,9 @@ impl LspServer {
                 if let Some(ast) = parsed.as_ref().and_then(|p| p.ast()) {
                     let offset = self.pos16_to_offset(doc, line as u32, ch as u32);
                     let current_symbol = self.get_token_at_position(&doc.text, offset);
-                    let normalized_name =
-                        self.normalize_rename_target(Some(current_symbol.as_str()), new_name)?;
+                    let normalized_name = self
+                        .normalize_rename_target(Some(current_symbol.as_str()), new_name)
+                        .inspect_err(|error| self.record_invalid_rename_target_trace(uri, error))?;
                     let current_symbol_bare = strip_perl_sigil(&current_symbol);
 
                     if let Some(edits) =

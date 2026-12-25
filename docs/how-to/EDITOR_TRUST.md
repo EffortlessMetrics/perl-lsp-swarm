@@ -51,6 +51,13 @@ In VS Code, open the command palette and search for these commands.
 The output-channel text is meant to be readable first. The copied receipt is
 meant for issues and support reports.
 
+**Explain Provider Decision** describes your most recent request for that
+provider. It says so when nothing was found, when the workspace index was not
+complete yet, when the answer came from a text search, and when the request
+failed or was refused. "Confidence: high" appears only when the answer is backed
+by current source facts. If no recent request was recorded, the command says
+that and shows the provider's general policy instead.
+
 ## Why Providers Fall Back
 
 Completion, hover, goto, references, workspace symbols, and semantic tokens use

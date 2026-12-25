@@ -636,8 +636,9 @@ fn provider_decision_freshness_wire(freshness: ProviderDecisionFreshness) -> &'s
 fn goto_definition_receipt_freshness(
     result_count: usize,
     workspace_index_stale: bool,
+    workspace_index_incomplete: bool,
 ) -> ProviderDecisionFreshness {
-    if result_count == 0 && workspace_index_stale {
+    if result_count == 0 && (workspace_index_stale || workspace_index_incomplete) {
         ProviderDecisionFreshness::Unknown
     } else {
         ProviderDecisionFreshness::Fresh
@@ -1709,6 +1710,7 @@ impl LspServer {
         context: Option<&NavigationDecisionTraceContext>,
         result: Option<&Value>,
         semantic_shadow_receipt: Option<Value>,
+        index_incomplete_reason: Option<&'static str>,
     ) {
         let Some(context) = context else {
             return;
@@ -1721,6 +1723,7 @@ impl LspServer {
         let freshness = provider_decision_freshness_wire(goto_definition_receipt_freshness(
             result_count,
             workspace_index_stale,
+            index_incomplete_reason.is_some(),
         ));
         let (decision, reason, fallback_state) = if result_count == 0 {
             ("fallback", "no_result", "no_result")
@@ -1753,7 +1756,65 @@ impl LspServer {
         {
             receipt_object.insert("semantic_shadow_receipt".to_string(), semantic_shadow_receipt);
         }
+        if let Some(reason) = index_incomplete_reason
+            && let Some(receipt_object) = receipt.as_object_mut()
+        {
+            receipt_object.insert("index_state".to_string(), json!("partial"));
+            receipt_object.insert("index_reason".to_string(), json!(reason));
+        }
         self.record_provider_decision_trace(context.provider, &receipt);
+    }
+
+    /// Record a navigation request that failed, so an explanation asked for
+    /// afterwards describes this request instead of the previous one.
+    fn record_navigation_provider_error_trace(
+        &self,
+        context: Option<&NavigationDecisionTraceContext>,
+        error: &JsonRpcError,
+    ) {
+        let Some(context) = context else {
+            return;
+        };
+        self.record_provider_decision_trace(
+            context.provider,
+            &json!({
+                "provider": context.provider,
+                "provider_action": context.provider_action,
+                "decision": "fallback",
+                "reason": "provider_error",
+                "uri": context.uri,
+                "line": context.line,
+                "character": context.character,
+                "fallback_state": "provider_error",
+                "provider_error": { "code": error.code, "message": error.message },
+                "claim_boundary": "records a failed navigation request; no result was returned"
+            }),
+        );
+    }
+
+    /// Why the workspace index cannot yet support a "nothing found" answer, or
+    /// `None` when it can.
+    ///
+    /// An idle index with no workspace folder is single-file mode: no scan is
+    /// coming, so an empty answer there is not premature.
+    #[cfg(feature = "workspace")]
+    fn workspace_index_incomplete_reason(&self) -> Option<&'static str> {
+        use crate::runtime::routing::{IndexAccessMode, route_index_access};
+        use perl_workspace::workspace_index::{IndexPhase, IndexState};
+
+        let coordinator = self.coordinator()?;
+        if self.indexing_in_progress.load(std::sync::atomic::Ordering::Acquire) {
+            return Some("index building");
+        }
+        if matches!(coordinator.state(), IndexState::Building { phase: IndexPhase::Idle, .. })
+            && self.workspace_folders.lock().is_empty()
+        {
+            return None;
+        }
+        match route_index_access(Some(coordinator)) {
+            IndexAccessMode::Partial(reason) => Some(reason),
+            IndexAccessMode::Full(_) | IndexAccessMode::None => None,
+        }
     }
 
     /// Handle textDocument/declaration request
@@ -1957,11 +2018,28 @@ impl LspServer {
             params.as_ref().and_then(|params| self.definition_semantic_shadow_receipt(params));
         #[cfg(not(all(feature = "workspace", not(target_arch = "wasm32"))))]
         let semantic_shadow_receipt = None;
-        let result = self.handle_definition_inner(params)?;
+        // Sampled on both sides of the search: an index that finishes while the
+        // request runs did not cover all of it, and neither did one that starts
+        // rebuilding midway.
+        #[cfg(feature = "workspace")]
+        let incomplete_before = self.workspace_index_incomplete_reason();
+        let result = match self.handle_definition_inner(params) {
+            Ok(result) => result,
+            Err(error) => {
+                self.record_navigation_provider_error_trace(trace_context.as_ref(), &error);
+                return Err(error);
+            }
+        };
+        #[cfg(feature = "workspace")]
+        let index_incomplete_reason =
+            incomplete_before.or_else(|| self.workspace_index_incomplete_reason());
+        #[cfg(not(feature = "workspace"))]
+        let index_incomplete_reason = None;
         self.record_navigation_provider_decision_trace(
             trace_context.as_ref(),
             result.as_ref(),
             semantic_shadow_receipt,
+            index_incomplete_reason,
         );
         Ok(result)
     }
@@ -5204,24 +5282,34 @@ mod tests {
     #[test]
     fn goto_definition_receipt_freshness_is_derived_from_result_and_index_staleness() {
         assert_eq!(
-            goto_definition_receipt_freshness(1, false),
+            goto_definition_receipt_freshness(1, false, false),
             ProviderDecisionFreshness::Fresh,
             "a location from live or freshness-gated facts is current"
         );
         assert_eq!(
-            goto_definition_receipt_freshness(1, true),
+            goto_definition_receipt_freshness(1, true, false),
             ProviderDecisionFreshness::Fresh,
             "a location under a stale index still came from live document facts"
         );
         assert_eq!(
-            goto_definition_receipt_freshness(0, false),
+            goto_definition_receipt_freshness(0, false, false),
             ProviderDecisionFreshness::Fresh,
             "an empty answer over current sources is a trustworthy negative"
         );
         assert_eq!(
-            goto_definition_receipt_freshness(0, true),
+            goto_definition_receipt_freshness(0, true, false),
             ProviderDecisionFreshness::Unknown,
             "an empty answer over a stale index must not claim freshness"
+        );
+        assert_eq!(
+            goto_definition_receipt_freshness(0, false, true),
+            ProviderDecisionFreshness::Unknown,
+            "an empty answer over an unfinished index must not claim freshness"
+        );
+        assert_eq!(
+            goto_definition_receipt_freshness(1, false, true),
+            ProviderDecisionFreshness::Fresh,
+            "a location found before the index finished still came from current facts"
         );
     }
 
@@ -5229,21 +5317,21 @@ mod tests {
     #[test]
     fn goto_definition_receipt_freshness_is_not_a_constant() {
         assert_ne!(
-            goto_definition_receipt_freshness(0, true),
-            goto_definition_receipt_freshness(0, false),
+            goto_definition_receipt_freshness(0, true, false),
+            goto_definition_receipt_freshness(0, false, false),
             "empty-answer freshness must vary with workspace-index staleness"
         );
         assert_ne!(
-            goto_definition_receipt_freshness(1, true),
-            goto_definition_receipt_freshness(0, true),
+            goto_definition_receipt_freshness(1, true, false),
+            goto_definition_receipt_freshness(0, true, false),
             "freshness must vary by whether a location was returned under one stale index"
         );
         assert_eq!(
-            provider_decision_freshness_wire(goto_definition_receipt_freshness(1, true)),
+            provider_decision_freshness_wire(goto_definition_receipt_freshness(1, true, false)),
             "fresh"
         );
         assert_eq!(
-            provider_decision_freshness_wire(goto_definition_receipt_freshness(0, true)),
+            provider_decision_freshness_wire(goto_definition_receipt_freshness(0, true, false)),
             "unknown"
         );
     }
@@ -5314,10 +5402,10 @@ mod tests {
         );
 
         let emitted = [
-            goto_definition_receipt_freshness(0, false),
-            goto_definition_receipt_freshness(0, true),
-            goto_definition_receipt_freshness(1, false),
-            goto_definition_receipt_freshness(1, true),
+            goto_definition_receipt_freshness(0, false, false),
+            goto_definition_receipt_freshness(0, true, false),
+            goto_definition_receipt_freshness(1, false, false),
+            goto_definition_receipt_freshness(1, true, false),
             type_definition_receipt_freshness("parser_syntax"),
             type_definition_receipt_freshness("dynamic_boundary"),
             type_definition_receipt_freshness("fallback"),
