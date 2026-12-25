@@ -6,6 +6,6 @@ body: >-
   sit inside a symlinked library folder.
 time: 2026-12-25T00:00:00Z
 custom:
-  PR: "REPLACE_WITH_PR"
+  PR: "19849"
   Slug: linked-library-ignores
   Breaking: "no"

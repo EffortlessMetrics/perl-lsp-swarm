@@ -5,6 +5,11 @@
 //!
 //! Tests are designed to fail until proper documentation implementation is complete.
 //!
+//! AC11 (`cargo doc` succeeds without missing-docs warnings) is not a case here,
+//! because the merge queue refuses nested Cargo in prepared tests. The queue checks
+//! it directly: the `docs_build` gate builds the docs, and `lint:lib` denies the
+//! crate's `missing_docs` warnings.
+//!
 //! Run with: cargo test -p perl-parser --features doc-coverage --test missing_docs_ac_tests
 #![cfg(feature = "doc-coverage")]
 
@@ -12,7 +17,6 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use std::collections::HashMap;
 use std::fs;
-use std::process::Command;
 
 /// Helper functions for documentation validation and analysis
 mod doc_validation_helpers {
@@ -235,48 +239,6 @@ mod doc_validation_helpers {
 
         if !has_enabled_missing_docs {
             return Err("missing_docs warning is not enabled in lib.rs".to_string());
-        }
-
-        Ok(())
-    }
-
-    /// Runs cargo doc and validates output for warnings (performance-optimized)
-    pub fn validate_cargo_doc_generation(package_dir: &str) -> Result<(), String> {
-        // Skip locally unless explicitly enabled
-        if std::env::var("CI").ok().as_deref() != Some("true")
-            && std::env::var("DOCS_ENFORCE").ok().as_deref() != Some("1")
-        {
-            eprintln!("Skipping cargo doc generation outside CI (set DOCS_ENFORCE=1 to run).");
-            return Ok(());
-        }
-        // Performance optimization: Use more efficient cargo doc validation
-        // Strategy: Enable missing_docs warnings specifically for doc generation
-        let output = Command::new("cargo")
-            .args(["doc", "--no-deps", "--package", "perl-parser"])
-            .env("RUSTFLAGS", "-W missing_docs") // Force warnings for doc validation
-            .current_dir(package_dir)
-            .output()
-            .map_err(|e| format!("Failed to execute cargo doc: {}", e))?;
-
-        let stderr_content = String::from_utf8_lossy(&output.stderr);
-        let stdout_content = String::from_utf8_lossy(&output.stdout);
-
-        if !output.status.success() {
-            return Err(format!(
-                "cargo doc failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
-                stdout_content, stderr_content
-            ));
-        }
-
-        // Optimized warning detection: only check for actual missing docs, not all warnings
-        let has_missing_docs_warnings = stderr_content.contains("missing documentation")
-            || stdout_content.contains("missing documentation");
-
-        if has_missing_docs_warnings {
-            return Err(format!(
-                "cargo doc generated missing documentation warnings:\nSTDERR:\n{}",
-                stderr_content
-            ));
         }
 
         Ok(())
@@ -1662,31 +1624,6 @@ mod missing_docs_tests {
         error_msg.push_str("  - Consistent formatting and style\n");
 
         unreachable!("{}", error_msg);
-    }
-
-    #[test]
-    fn test_cargo_doc_generation_success() {
-        // AC:AC11 - Verify cargo doc generates complete documentation without warnings
-        // Performance optimization: Use efficient validation approach for LSP tests
-        if std::env::var("PERL_LSP_PERFORMANCE_TEST").is_ok() {
-            // Fast path: Skip expensive cargo doc during LSP integration tests
-            eprintln!("Skipping cargo doc validation for LSP performance test");
-            return;
-        }
-
-        let package_dir = concat!(env!("CARGO_MANIFEST_DIR"));
-
-        match validate_cargo_doc_generation(package_dir) {
-            Ok(()) => {
-                // Test passes - cargo doc generation succeeded without warnings
-            }
-            Err(error_msg) => {
-                unreachable!(
-                    "AC11 NOT IMPLEMENTED: cargo doc generation failed or has warnings:\n{}",
-                    error_msg
-                );
-            }
-        }
     }
 
     #[test]
