@@ -8,8 +8,8 @@ use std::sync::Arc;
 use perl_parser_core::error::ParseError;
 use perl_parser_core::{Node, RegexAnalysisTable};
 use perl_semantic_facts::{
-    DefinitionCandidate, EntityFact, EntityId, FileId, OccurrenceFact, RenamePlan, SafeDeletePlan,
-    ScopeId, VisibleSymbol,
+    DefinitionCandidate, EntityFact, EntityId, EntityKind, FileId, OccurrenceFact, RenamePlan,
+    SafeDeletePlan, ScopeId, VisibleSymbol,
 };
 use perl_workspace::semantic::queries::{DynamicCallableEvidence, QueryContext, SemanticQueries};
 
@@ -790,11 +790,10 @@ impl DiagnosticsProvider {
             // Irrelevant wantarray() branches (PL411, issue #2993)
             check_irrelevant_wantarray_branches(ast, &mut diagnostics);
 
-            // Undefined method calls (PL306, issue #18771). The in-file class
-            // tables answer first; the workspace tier joins the same
-            // `method_candidates` MRO table hover/definition and completion
-            // use, gated by `known_package` so an unindexed package's empty
-            // result stays silent. Receiver inference shares completion's
+            // Undefined method calls (PL306, issue #18771). The class must be
+            // fully described by this file; the workspace index can only veto a
+            // warning, because it does not know whether its method list for a
+            // class is complete (#19908). Receiver inference shares completion's
             // exact-fact gate through the deferred type pass, materialized
             // lazily and only when a receiver-fact fallback is reached (#19051
             // review).
@@ -802,8 +801,9 @@ impl DiagnosticsProvider {
                 ast,
                 source,
                 &|| Some(analysis.type_environment()),
-                &|package| semantic_queries.known_package(package),
-                &|package, method| semantic_queries.method_candidates(package, method),
+                &|class, method| {
+                    method_may_exist_elsewhere(semantic_queries, file_id, class, method)
+                },
                 &mut diagnostics,
             );
 
@@ -874,6 +874,45 @@ pub(super) fn suppresses_semantic_analysis(error: &ParseError) -> bool {
 #[must_use]
 pub fn parse_errors_suppress_semantic_analysis(errors: &[ParseError]) -> bool {
     errors.iter().any(suppresses_semantic_analysis)
+}
+
+/// Whether the workspace gives any reason to believe `method` exists on
+/// `class` although the open file proves otherwise: a callable of that name
+/// anywhere, or another file that declares the same package.
+fn method_may_exist_elsewhere<Q: SemanticQueries>(
+    semantic_queries: &Q,
+    file_id: FileId,
+    class: &str,
+    method: &str,
+) -> bool {
+    let context = QueryContext::new(file_id, None, None);
+    let callable = semantic_queries.definitions(method, &context).iter().any(|candidate| {
+        matches!(
+            candidate.kind,
+            EntityKind::Subroutine
+                | EntityKind::Method
+                | EntityKind::GeneratedMember
+                | EntityKind::Constant
+                | EntityKind::Field
+        )
+    });
+    callable || {
+        let declaring_sources: std::collections::HashSet<_> = semantic_queries
+            .definitions(class, &context)
+            .iter()
+            .filter(|candidate| {
+                candidate.canonical_name == class
+                    && matches!(
+                        candidate.kind,
+                        EntityKind::Package | EntityKind::Class | EntityKind::Role
+                    )
+            })
+            .map(|candidate| {
+                semantic_queries.anchor_source_span(candidate.anchor_id).map(|span| span.source_uri)
+            })
+            .collect();
+        declaring_sources.len() > 1
+    }
 }
 
 fn suppress_unused_imports_for_missing_modules(diagnostics: &mut Vec<Diagnostic>) {

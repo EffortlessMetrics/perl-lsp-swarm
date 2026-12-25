@@ -20,6 +20,171 @@ fn pl306(source: &str) -> Vec<Diagnostic> {
     diagnostics_for(source).into_iter().filter(|d| d.code.as_deref() == Some("PL306")).collect()
 }
 
+#[track_caller]
+fn assert_silent(source: &str) {
+    let diags = pl306(source);
+    assert!(diags.is_empty(), "valid code must not emit PL306: {diags:?}\n{source}");
+}
+
+/// Two calls to the same absent method, on a class name and on a constructor
+/// result, in a file that otherwise contains `extra`.
+fn closed_class_with(extra: &str) -> String {
+    format!(
+        "package Inventory;\nuse strict; use warnings;\nuse Carp;\n\
+         sub new {{ bless {{}}, shift }}\nsub find_sku {{ }}\n{extra}\n\
+         package main;\nInventory->find_skku;\nmy $inv = Inventory->new;\n$inv->find_skku;\n"
+    )
+}
+
+/// The control for every `closed_class_with` case below: without the extra line
+/// the mistake is certain and both calls are reported.
+#[test]
+fn certain_mistake_on_plain_class_is_reported() {
+    for extra in [
+        "",
+        "use constant LIMIT => 3;",
+        "use List::Util qw(sum max);",
+        "use Data::Dumper; use POSIX_ISH ();\n".split(" use POSIX").next().unwrap_or(""),
+        "our @ISA = ();",
+        "*alias = \\&find_sku;",
+        "eval { find_sku() };",
+        "package Base; sub base { } package Inventory; our @ISA = ('Base');",
+        "package Base; sub base { } package Inventory; use parent -norequire, 'Base';",
+    ] {
+        let source = closed_class_with(extra);
+        assert_eq!(pl306(&source).len(), 2, "both calls are certain mistakes:\n{source}");
+    }
+}
+
+/// Everything here could give `Inventory` the method at run time (#19908).
+#[test]
+fn class_that_could_gain_the_method_is_silent() {
+    for extra in [
+        // Frameworks and modules that generate methods or set a parent.
+        "use Moo;",
+        "use Moose;",
+        "use Mojo::Base 'Base1';",
+        "use Mojo::Base -base;",
+        "use Test2::Util::HashBase qw(name);",
+        "use Class::Accessor 'antlers';",
+        "use Some::Unknown::Module;",
+        // Ancestry this file does not settle.
+        "use parent 'Elsewhere';",
+        "use base qw(Elsewhere);",
+        "use parent @parents;",
+        "our @ISA = ('Elsewhere');",
+        "our @ISA = @parents;",
+        "push @ISA, 'Elsewhere';",
+        "push @Inventory::ISA, $parent;",
+        "@{'Inventory::ISA'} = ('Elsewhere');",
+        // Methods defined at run time.
+        "*{'find_' . $name} = sub { };",
+        "for my $n (@names) { no strict 'refs'; *$n = sub { }; }",
+        "{ no strict 'refs'; *{\"Inventory::$_\"} = sub { } for @names; }",
+        "local *find_skku = sub { };",
+        "*Inventory::find_skku = sub { };",
+        "eval \"sub $name { }\";",
+        "do './more.pl';",
+        "require './more.pl';",
+        "require Inventory::More;",
+        "$Inventory::{find_skku} = sub { };",
+        "sub AUTOLOAD { }",
+        "sub Inventory::AUTOLOAD { }",
+        "sub UNIVERSAL::find_skku { }",
+        "require XSLoader; XSLoader::load('Inventory');",
+        "bootstrap Inventory;",
+        // The class is another file's; this one only reopens it.
+        "package main; use Inventory;",
+        // The name is defined on another class, imported, or checked first.
+        "package Special; our @ISA = ('Inventory'); sub find_skku { }",
+        "sub Inventory::find_skku { }",
+        "use List::Util qw(find_skku);",
+        "use constant find_skku => 1;",
+        "use constant { find_skku => 1 };",
+        "Inventory->can('find_skku') or exit;",
+    ] {
+        assert_silent(&closed_class_with(extra));
+    }
+}
+
+/// A bareword naming a visible sub is a function call, not a class (#19908).
+#[test]
+fn function_call_receiver_is_silent() {
+    assert_silent(
+        r#"package request;
+sub new { }
+package App;
+sub request { return $_[0]{request} }
+sub demo { request->data }
+"#,
+    );
+}
+
+/// The scalar's class is unknown once anything else may have set it.
+#[test]
+fn receiver_that_may_hold_another_class_is_silent() {
+    for body in [
+        "my $x = Old->new; if ($c) { $x = $other; } $x->missing;",
+        "my $x = Old->new; $x = $other if $c; $x->missing;",
+        "my $x = Old->new; while ($x) { $x->missing; $x = $x->{next}; }",
+        "my $x = Old->new; ($x) = @_; $x->missing;",
+        "my $x = Old->new; { my ($x) = @_; $x->missing; }",
+        "my $x = Old->new; { my $x; $x->missing; }",
+        "my $x = Old->new; for my $x (@list) { $x->missing; }",
+        "my $x = Old->new; for $x (@list) { $x->missing; }",
+        "my $x = Old->new; bless $x, $c; $x->missing;",
+        "my $x = Old->new; my $f = sub { my $x = shift; $x->missing; };",
+        "my $x = $c ? Old->new : $other; $x->missing;",
+    ] {
+        assert_silent(&format!(
+            "package Old;\nsub new {{ bless {{}}, shift }}\npackage Demo;\nsub demo {{\n{body}\n}}\n"
+        ));
+    }
+}
+
+/// Without its constructor here, a class may be one that a loaded module
+/// defines and this file only adds to.
+#[test]
+fn class_that_may_only_be_reopened_is_silent() {
+    assert_silent(
+        "use Some::Module;\npackage Some::Class;\nsub extra { }\nSome::Class->original;\n",
+    );
+    let own = "use Some::Module;\n{ package Mine; sub new { bless {}, shift } }\nMine->missing;\n";
+    assert_eq!(pl306(own).len(), 1, "Mine is fully visible: {:?}", pl306(own));
+}
+
+/// Unknown code that is handed the class or the object can extend it.
+#[test]
+fn class_handed_to_unknown_code_is_silent() {
+    let file = |call: &str| {
+        format!(
+            "use Some::Module;\n{{ package Mine; sub new {{ bless {{}}, shift }} }}\n\
+             my $x = Mine->new;\n{call}\n$x->missing;\n"
+        )
+    };
+    assert_eq!(pl306(&file("")).len(), 1, "the control must be reported");
+    for call in [
+        "monkey_patch 'Mine', $name => sub { };",
+        "monkey_patch(Mine => $name => sub { });",
+        "mock Mine => (add => [$name => sub { }]);",
+        "Some::Module->apply_to_package('Mine');",
+        "Some::Module->apply_to_object($x);",
+        "extend_object($x);",
+    ] {
+        assert_silent(&file(call));
+    }
+}
+
+#[test]
+fn package_statement_ends_with_its_block() {
+    let source = r#"{ package Inner; sub new { bless {}, shift } }
+sub helper { }
+Inner->missing;
+"#;
+    assert_eq!(pl306(source).len(), 1, "Inner is fully visible: {:?}", pl306(source));
+    assert_silent("{ package Inner; sub new { } }\n*missing = sub { };\nInner->missing;\n");
+}
+
 fn inventory_with_call(call: &str) -> String {
     format!(
         r#"package Inventory;
@@ -88,17 +253,22 @@ Inventory->find_sku('x');
     assert!(pl306(source).is_empty(), "Class->known must not warn");
 }
 
+/// `$self` may be an instance of a subclass this file never mentions, so a
+/// base class calling a method its subclasses define is valid (#19908).
 #[test]
-fn self_receiver_unknown_method_emits_pl306() {
+fn self_receiver_unknown_method_is_silent() {
     let source = r#"package Inventory;
 sub find_sku { }
 sub demo {
     my ($self) = @_;
-    $self->find_skku();
+    $self->hook_for_subclasses();
+}
+sub shifted {
+    my $self = shift;
+    $self->hook_for_subclasses();
 }
 "#;
-    let diags = pl306(source);
-    assert_eq!(diags.len(), 1, "$self->unknown in the defining package must emit PL306: {diags:?}");
+    assert_silent(source);
 }
 
 #[test]
@@ -197,11 +367,8 @@ fn in_file_parent_unknown_method_emits_pl306() {
 sub inherited { }
 
 package Child;
-use parent 'Parent';
-sub demo {
-    my ($self) = @_;
-    $self->missing_everywhere();
-}
+use parent -norequire, 'Parent';
+Child->missing_everywhere();
 "#;
     let diags = pl306(source);
     assert_eq!(
@@ -228,21 +395,18 @@ sub demo {
     );
 }
 
+/// Moo and its extensions generate methods this file does not show (#19908).
 #[test]
-fn moo_unknown_method_emits_pl306() {
-    let source = r#"package Item;
+fn moo_unknown_method_is_silent() {
+    assert_silent(
+        r#"package Item;
 use Moo;
-has 'sku' => (is => 'ro');
-sub demo {
-    my ($self) = @_;
-    $self->skku();
-}
-"#;
-    let diags = pl306(source);
-    assert_eq!(
-        diags.len(),
-        1,
-        "unknown method on a Moo class with no parents must warn: {diags:?}"
+has 'sku' => (is => 'ro', handles => 'Role');
+package main;
+my $item = Item->new;
+$item->generated();
+Item->meta;
+"#,
     );
 }
 
@@ -312,6 +476,7 @@ sub demo {
 #[test]
 fn lexical_sub_is_not_a_package_method() {
     let source = r#"package P;
+sub bar { }
 my sub foo { }
 P->foo();
 "#;
@@ -341,12 +506,11 @@ has 'sku' => (is => 'ro');
     );
 }
 
-// ── Workspace tier (#18771) ──
+// ── Workspace evidence (#18771, #19908) ──
 //
-// The in-file tables cannot answer for a class that lives in another file.
-// The workspace tier joins the same `method_candidates` MRO table
-// hover/definition use, gated by `known_package` so an unindexed package's
-// empty result stays silent (empty ≠ absent).
+// The index can only silence a warning. It lists the methods it recognized in
+// other files, not whether that list is complete, so a miss there is not a
+// mistake.
 
 use perl_semantic_facts::{
     AnchorId, Confidence, DefinitionCandidate, DefinitionRank, DefinitionRankReason, EntityFact,
@@ -377,8 +541,12 @@ impl SemanticQueries for WorkspaceStub {
         None
     }
 
-    fn definitions(&self, _symbol: &str, _context: &QueryContext) -> Vec<DefinitionCandidate> {
-        Vec::new()
+    fn definitions(&self, symbol: &str, _context: &QueryContext) -> Vec<DefinitionCandidate> {
+        self.provided
+            .iter()
+            .filter(|(_, method)| method == symbol)
+            .flat_map(|(package, method)| self.method_candidates(package, method))
+            .collect()
     }
 
     fn references(&self, _entity_id: EntityId) -> Vec<OccurrenceFact> {
@@ -451,20 +619,40 @@ impl SemanticQueries for WorkspaceStub {
     }
 }
 
-/// The receiver class lives in another (indexed) file: the workspace MRO
-/// table has no such method, so the typo warns even though this file never
-/// declares the class.
+/// The class lives in another file. The index not listing a method there is not
+/// proof: Moo accessors, role methods and `Mojo::Base` parents are all absent
+/// from it (#19908).
 #[test]
-fn workspace_known_class_typo_emits_pl306() {
-    let source = "use Inventory;\nInventory->find_skku('GIZMO-B');\n";
+fn workspace_known_class_absent_method_is_silent() {
+    let source = "use Inventory;\nInventory->find_skku('GIZMO-B');\nInventory->new;\n";
     let queries = WorkspaceStub {
         has_data: true,
         known_packages: vec!["Inventory".to_string()],
         provided: vec![("Inventory".into(), "find_sku".into())],
     };
+    assert!(workspace_pl306(source, &queries).is_empty());
+}
+
+/// The workspace can veto a warning the open file alone would give: another
+/// file reopens the class, or defines the method on some other class.
+#[test]
+fn workspace_evidence_silences_in_file_miss() {
+    let source = closed_class_with("");
+    let stub = |provided: Vec<(String, String)>| WorkspaceStub {
+        has_data: true,
+        known_packages: vec!["Inventory".to_string()],
+        provided,
+    };
+    let unrelated = stub(vec![("Inventory".into(), "find_sku".into())]);
+    assert_eq!(workspace_pl306(&source, &unrelated).len(), 2, "no evidence, so both are reported");
+    let elsewhere = stub(vec![("Plugin".into(), "find_skku".into())]);
+    assert!(workspace_pl306(&source, &elsewhere).is_empty(), "another class defines the name");
+}
+
+fn workspace_pl306(source: &str, queries: &WorkspaceStub) -> Vec<Diagnostic> {
     let output = Parser::new(source).parse_with_recovery();
     let ast = Arc::new(output.ast);
-    let diags: Vec<Diagnostic> = DiagnosticsProvider::new()
+    DiagnosticsProvider::new()
         .get_diagnostics_with_path_and_semantics(
             &ast,
             &output.diagnostics,
@@ -473,16 +661,11 @@ fn workspace_known_class_typo_emits_pl306() {
             &[],
             None,
             FileId(1),
-            &queries,
-        );
-    let pl306: Vec<&Diagnostic> =
-        diags.iter().filter(|d| d.code.as_deref() == Some("PL306")).collect();
-    assert_eq!(pl306.len(), 1, "indexed class + absent method must warn: {diags:?}");
-    assert!(
-        pl306[0].message.contains("find_skku") && pl306[0].message.contains("Inventory"),
-        "the warning must name the method and class: {}",
-        pl306[0].message
-    );
+            queries,
+        )
+        .into_iter()
+        .filter(|d| d.code.as_deref() == Some("PL306"))
+        .collect()
 }
 
 /// The workspace table provides the method: silent.
