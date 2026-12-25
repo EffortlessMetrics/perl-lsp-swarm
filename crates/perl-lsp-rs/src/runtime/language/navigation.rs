@@ -356,35 +356,6 @@ fn lsp_location_count(value: Option<&Value>) -> usize {
     }
 }
 
-/// Whether a definition answer comes from the requested file and can't change once
-/// the project scan is done.
-///
-/// An answer that spans the cursor's line and others is the surrounding sub or
-/// package: the last resort when nothing better is known, so the scan may still
-/// find the real definition.
-#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-fn definition_is_settled_by_requested_file(params: Option<&Value>, result: Option<&Value>) -> bool {
-    let (Some(uri), Some(line)) = (
-        params.and_then(|params| params.pointer("/textDocument/uri")),
-        params.and_then(|params| params.pointer("/position/line")).and_then(Value::as_u64),
-    ) else {
-        return false;
-    };
-    let line_of = |location: &Value, end: &str| location.pointer(end).and_then(Value::as_u64);
-    result.and_then(Value::as_array).is_some_and(|locations| {
-        !locations.is_empty()
-            && locations.iter().all(|location| {
-                let (Some(first), Some(last)) =
-                    (line_of(location, "/range/start/line"), line_of(location, "/range/end/line"))
-                else {
-                    return false;
-                };
-                let surrounds_cursor = first < last && (first..=last).contains(&line);
-                location.get("uri") == Some(uri) && !surrounds_cursor
-            })
-    })
-}
-
 /// Naive comment-only heuristic (#5066/#5408/#5411): `true` when a `#`
 /// appears earlier on the same line.
 ///
@@ -1986,7 +1957,7 @@ impl LspServer {
         #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
         if self.index_wait_pending() && !self.cursor_names_another_package(params.as_ref()) {
             let result = self.handle_definition_inner(params.clone())?;
-            if definition_is_settled_by_requested_file(params.as_ref(), result.as_ref()) {
+            if self.definition_is_settled_by_open_file(params.as_ref(), result.as_ref()) {
                 self.record_navigation_provider_decision_trace(
                     trace_context.as_ref(),
                     result.as_ref(),
@@ -3452,6 +3423,60 @@ impl LspServer {
                 }
             })))
         }
+    }
+
+    /// Whether a definition answer comes from the open file and can't change once
+    /// the project scan is done.
+    ///
+    /// Two kinds of answer can still change. One that spans the cursor is the
+    /// surrounding sub or package, the last resort when nothing better is known.
+    /// One in another package of the file only shares the name: the sub meant may
+    /// be imported or inherited from a file the scan hasn't reached.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn definition_is_settled_by_open_file(
+        &self,
+        params: Option<&Value>,
+        result: Option<&Value>,
+    ) -> bool {
+        let (Some((uri, (line, character))), Some(locations)) = (
+            params.and_then(|params| Some((req_uri(params).ok()?, req_position(params).ok()?))),
+            result.and_then(Value::as_array),
+        ) else {
+            return false;
+        };
+        let documents = self.documents_guard();
+        let Some(doc) = self.get_document(&documents, uri) else {
+            return false;
+        };
+        let Some(parsed) = doc.current_parsed() else {
+            return false;
+        };
+        let Some(ast) = parsed.ast() else {
+            return false;
+        };
+        let cursor = self.pos16_to_offset(doc, line, character);
+        let package = crate::declaration::current_package_at(ast, cursor);
+        let offset_of = |location: &Value, end: &str| {
+            let position = location.pointer(end)?;
+            let line = u32::try_from(position.get("line")?.as_u64()?).ok()?;
+            let character = u32::try_from(position.get("character")?.as_u64()?).ok()?;
+            Some(self.pos16_to_offset(doc, line, character))
+        };
+        !locations.is_empty()
+            && locations.iter().all(|location| {
+                let (Some(start), Some(end)) =
+                    (offset_of(location, "/range/start"), offset_of(location, "/range/end"))
+                else {
+                    return false;
+                };
+                // A cursor on the declared name itself is inside its answer too.
+                let is_a_name = doc.text.get(start..end).is_some_and(|text| {
+                    !text.contains(|c: char| c.is_whitespace() || matches!(c, '{' | '(' | ';'))
+                });
+                location.get("uri").and_then(Value::as_str) == Some(uri)
+                    && (is_a_name || !(start..=end).contains(&cursor))
+                    && crate::declaration::current_package_at(ast, start) == package
+            })
     }
 
     /// Whether the name under the cursor may belong to another package: a
