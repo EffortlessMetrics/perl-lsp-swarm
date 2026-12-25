@@ -203,6 +203,9 @@ pub(super) struct Scope {
     /// holds while the modifier is still being analyzed.
     pending_binding_history: RefCell<BindingHistoryMaps>,
     deferring_declarations: Cell<bool>,
+    /// Lexical aliases from `our`: the qualified global that `(sigil, name)`
+    /// means here, even after a later `package` statement.
+    our_aliases: RefCell<HashMap<(usize, String), String>>,
     parent: Option<Rc<Scope>>,
     /// Whether a regex match operation (`=~`, `m//`, `s///`) has been seen in this scope.
     has_regex_match: Cell<bool>,
@@ -217,6 +220,7 @@ impl Scope {
             pending_variables: RefCell::new(std::array::from_fn(|_| None)),
             pending_binding_history: RefCell::new(std::array::from_fn(|_| None)),
             deferring_declarations: Cell::new(false),
+            our_aliases: RefCell::new(HashMap::new()),
             parent: None,
             has_regex_match: Cell::new(false),
         }
@@ -230,6 +234,7 @@ impl Scope {
             pending_variables: RefCell::new(std::array::from_fn(|_| None)),
             pending_binding_history: RefCell::new(std::array::from_fn(|_| None)),
             deferring_declarations: Cell::new(false),
+            our_aliases: RefCell::new(HashMap::new()),
             parent: Some(parent),
             has_regex_match: Cell::new(false),
         }
@@ -805,6 +810,46 @@ impl ScopeAnalyzer {
         Some(format!("{}::{}", current_package.as_str(), name))
     }
 
+    /// Record that `our` makes `name` mean the current package's global in `scope`.
+    pub(super) fn alias_our_variable(
+        &self,
+        scope: &Rc<Scope>,
+        sigil: &str,
+        name: &str,
+        context: &AnalysisContext<'_>,
+    ) {
+        if let Some(qualified) = self.package_variable_name(name, context) {
+            scope
+                .our_aliases
+                .borrow_mut()
+                .insert((sigil_to_index(sigil), name.to_string()), qualified);
+        }
+    }
+
+    /// The qualified name of the declared package variable that `name` refers
+    /// to: the current package's, or one that an enclosing `our` aliases.
+    fn declared_package_variable(
+        &self,
+        scope: &Rc<Scope>,
+        sigil: &str,
+        name: &str,
+        context: &AnalysisContext<'_>,
+    ) -> Option<String> {
+        let qualified = self.package_variable_name(name, context)?;
+        if scope.has_variable_parts(sigil, &qualified) {
+            return Some(qualified);
+        }
+        let key = (sigil_to_index(sigil), name.to_string());
+        let mut current = Some(scope);
+        while let Some(scope) = current {
+            if let Some(alias) = scope.our_aliases.borrow().get(&key) {
+                return Some(alias.clone());
+            }
+            current = scope.parent.as_ref();
+        }
+        None
+    }
+
     pub(super) fn declare_variable_parts_in_context(
         &self,
         scope: &Rc<Scope>,
@@ -839,8 +884,7 @@ impl ScopeAnalyzer {
             return true;
         }
 
-        self.package_variable_name(name, context)
-            .is_some_and(|qualified_name| scope.has_variable_parts(sigil, &qualified_name))
+        self.declared_package_variable(scope, sigil, name, context).is_some()
     }
 
     pub(super) fn use_variable_parts_in_context(
@@ -855,9 +899,10 @@ impl ScopeAnalyzer {
             return (found, initialized);
         }
 
-        self.package_variable_name(name, context).map_or((false, false), |qualified_name| {
-            scope.use_variable_parts(sigil, &qualified_name)
-        })
+        self.declared_package_variable(scope, sigil, name, context)
+            .map_or((false, false), |qualified_name| {
+                scope.use_variable_parts(sigil, &qualified_name)
+            })
     }
 
     pub(super) fn initialize_variable_parts_in_context(
@@ -872,7 +917,7 @@ impl ScopeAnalyzer {
             return;
         }
 
-        if let Some(qualified_name) = self.package_variable_name(name, context) {
+        if let Some(qualified_name) = self.declared_package_variable(scope, sigil, name, context) {
             scope.initialize_variable_parts(sigil, &qualified_name);
         }
     }
@@ -888,7 +933,7 @@ impl ScopeAnalyzer {
             return true;
         }
 
-        self.package_variable_name(name, context).is_some_and(|qualified_name| {
+        self.declared_package_variable(scope, sigil, name, context).is_some_and(|qualified_name| {
             scope.initialize_and_use_variable_parts(sigil, &qualified_name)
         })
     }

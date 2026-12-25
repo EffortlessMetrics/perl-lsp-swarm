@@ -1,6 +1,6 @@
 //! Handlers for declaration node kinds in scope analysis.
 
-use super::imports::imported_variables;
+use super::imports::{has_empty_import_list, imported_variables};
 use super::{AnalysisContext, IssueKind, Scope, ScopeAnalyzer, ScopeIssue, is_builtin_global};
 use crate::ast::{Node, NodeKind};
 use std::rc::Rc;
@@ -119,6 +119,9 @@ pub(super) fn handle_variable_declaration<'a>(
         is_initialized,
         context,
     );
+    if declarator == "our" {
+        analyzer.alias_our_variable(scope, sigil, var_name_part, context);
+    }
 
     match issue_kind_opt {
         Some(IssueKind::VariableRedeclaration) if is_our => {
@@ -247,6 +250,9 @@ pub(super) fn handle_variable_list_declaration<'a>(
             is_initialized,
             context,
         );
+        if declarator == "our" {
+            analyzer.alias_our_variable(scope, sigil, var_name_part, context);
+        }
 
         match issue_kind_opt {
             Some(IssueKind::VariableRedeclaration) if is_our => {
@@ -336,6 +342,9 @@ pub(super) fn handle_use(
     let mut root = scope;
     while let Some(parent) = &root.parent {
         root = parent;
+    }
+    if args.is_empty() && has_empty_import_list(context.code, node) {
+        return;
     }
     for (sigil, name) in imported_variables(module, args) {
         // Package globals that are assumed to be initialized by the exporter.

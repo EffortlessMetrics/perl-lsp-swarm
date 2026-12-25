@@ -94,6 +94,8 @@ fn bareword_filehandles_are_legal_in_handle_positions() {
         "open(OUT, '>x') or die; while (<STDIN>) { print OUT; }",
         "open(OUT, '>x') || die; while (<STDIN>) { print OUT; }",
         "print STDOUT;",
+        "eof(FH) > 0 and die;",
+        "open(FH, '<', 'x') ? 1 : 0;",
         "print 1 if -t STDIN;",
         "print 1 if -e 'x' && -f _;",
     ]);
@@ -102,6 +104,8 @@ fn bareword_filehandles_are_legal_in_handle_positions() {
         // Only `print {*STDERR}` and `print {$fh}` are blocks Perl accepts.
         ("print {STDERR} 'hi';", "STDERR"),
         ("seek(1, 0, FOO);", "FOO"),
+        ("open(my $f, '>', fiel); close $f;", "fiel"),
+        ("open(my $f, '<&', STDIN); close $f;", "STDIN"),
         ("my $x = ref(FOO);", "FOO"),
     ]);
 }
@@ -158,7 +162,65 @@ fn imported_variables_are_declared() {
         ("print $Config{osname};", "$Config"),
         ("use Config (); print $Conf{osname};", "$Conf"),
         ("use vars qw($A1); print $A2;", "$A2"),
+        ("use Config (); print $Config{osname};", "$Config"),
+        ("use English qw(-no_match_vars); print $MATCH;", "$MATCH"),
+        ("package P; use vars qw($A1); package main; print $A1;", "$A1"),
     ]);
+}
+
+/// A module with unknown exports makes later barewords in its package
+/// unproven, and nothing else does.
+#[test]
+fn unknown_imports_silence_only_what_they_can_define() {
+    // These modules are not installed, so perl cannot check the snippets.
+    accepts(&[
+        "use Unknown::Module; my $x = maybe_imported; print $x;",
+        "use Unknown::Module qw(:all); my $x = maybe_imported; print $x;",
+        "use Unknown::Module; my $x = Unknown::Module::VALUE; print $x;",
+    ]);
+    rejects(&[
+        ("use Unknown::Module (); my $x = wrong; print $x;", "wrong"),
+        ("use Unknown::Module qw(right); my $x = wrong; print $x;", "wrong"),
+        ("my $x = wrong; print $x; use Unknown::Module;", "wrong"),
+        ("my $x = Nope::bar; print $x; use Unknown::Module;", "Nope::bar"),
+        ("use Unknown::Module; package Other; my $x = wrong; print $x;", "wrong"),
+        ("use Moose; my $x = udnef; print $x;", "udnef"),
+    ]);
+    rejects(&[
+        ("use 5.010; my $x = wrong; print $x;", "wrong"),
+        ("use 5.006; my $x = Nope::bar; print $x;", "Nope::bar"),
+        ("require 5.006; my $x = Nope::bar; print $x;", "Nope::bar"),
+        ("sub f { require Carp } my $x = Nope::bar; print $x;", "Nope::bar"),
+        ("use Test::More; my $x = undeff; print $x;", "undeff"),
+    ]);
+}
+
+#[test]
+fn test_more_plan_is_not_an_import_list() {
+    accepts(&[
+        "use Test::More tests => 1; ok(1); done_testing;",
+        "use Test::More; $TODO = 'later'; done_testing;",
+        "BEGIN { require Carp; Carp->import; } my $x = croak; print $x;",
+    ]);
+    rejects(&[("use Test::More tests => 1; done_tseting;", "done_tseting")]);
+}
+
+#[test]
+fn our_alias_outlives_a_package_statement() {
+    accepts(&[
+        "package P; our %C; package main; local $C{a} = 1; print $C{a};",
+        "package P; our ($x, @y) = (1); package main; print $x, @y;",
+    ]);
+    rejects(&[("{ package P; our $x = 1; } print $x;", "$x")]);
+}
+
+#[test]
+fn goto_labels_and_indirect_import_are_not_barewords() {
+    accepts(&[
+        "my $h; close($h) || goto FAIL if $h; FAIL: print 1;",
+        "require Getopt::Std; import Getopt::Std;",
+    ]);
+    rejects(&[("my $x = $::import . wrong; print $x;", "wrong")]);
 }
 
 #[test]

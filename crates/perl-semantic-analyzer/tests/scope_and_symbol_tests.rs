@@ -3278,13 +3278,15 @@ print $GLOBAL;
 #[test]
 fn package_our_from_other_package_not_visible_as_bare_name()
 -> Result<(), Box<dyn std::error::Error>> {
-    // Bare `$VAR` in a later package must not resolve against an `our $VAR`
-    // declared in an earlier package. Package switches change which package
-    // global a bare name refers to under `strict 'vars'`.
+    // Once the block that declared `our $VAR` has ended, bare `$VAR` in a later
+    // package must not resolve to it. (`our` is lexically scoped: without the
+    // block, perl accepts `$VAR` in Beta as an alias of `$Alpha::VAR`.)
     let code = r#"
 use strict;
-package Alpha;
-our $VAR = 1;
+{
+    package Alpha;
+    our $VAR = 1;
+}
 
 package Beta;
 print $VAR;

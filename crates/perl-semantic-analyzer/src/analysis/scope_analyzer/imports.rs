@@ -65,9 +65,6 @@ const ENGLISH_SCALARS: &[&str] = &[
     "$LAST_REGEXP_CODE_RESULT",
     "$EXCEPTIONS_BEING_CAUGHT",
     "$LAST_SUBMATCH_RESULT",
-    "$MATCH",
-    "$PREMATCH",
-    "$POSTMATCH",
     // Aggregate slots of the same globs.
     "@ARG",
     "@LAST_MATCH_START",
@@ -77,19 +74,24 @@ const ENGLISH_SCALARS: &[&str] = &[
     "%ERRNO",
 ];
 
+/// What `use English` adds unless the list says `-no_match_vars`.
+const ENGLISH_MATCH_SCALARS: &[&str] = &["$MATCH", "$PREMATCH", "$POSTMATCH"];
+
 /// Variables a module puts into its caller whatever the import list says
 /// (`English`) or when there is no list (`Config`, `Getopt::Long`).
 fn exported_variables(module: &str, has_import_list: bool) -> &'static [&'static str] {
     match module {
         "English" => ENGLISH_SCALARS,
         "Config" | "ExtUtils::MakeMaker::Config" if !has_import_list => &["%Config"],
+        "Test::More" => &["$TODO"],
         "Getopt::Long" if !has_import_list => &["$REQUIRE_ORDER", "$PERMUTE", "$RETURN_IN_ORDER"],
         _ => &[],
     }
 }
 
 /// Subs in `@EXPORT` of common modules, or `None` when the module's default
-/// exports are unknown. Generated from the Perl 5.38 core modules.
+/// exports are unknown. Taken from the Perl 5.38 core modules, Moo 2.005005 and
+/// Moose 2.2207. A list must be complete: a missing name is a false error.
 fn default_exported_subs(module: &str) -> Option<&'static [&'static str]> {
     Some(match module {
         "Carp" => &["confess", "croak", "carp"],
@@ -122,6 +124,45 @@ fn default_exported_subs(module: &str) -> Option<&'static [&'static str]> {
         "Text::ParseWords" => &["shellwords", "quotewords", "nested_quotewords", "parse_line"],
         "Text::Wrap" => &["wrap", "fill"],
         "Time::Local" => &["timegm", "timelocal"],
+        "Test::More" => &[
+            "ok",
+            "use_ok",
+            "require_ok",
+            "is",
+            "isnt",
+            "like",
+            "unlike",
+            "is_deeply",
+            "cmp_ok",
+            "skip",
+            "todo",
+            "todo_skip",
+            "pass",
+            "fail",
+            "eq_array",
+            "eq_hash",
+            "eq_set",
+            "plan",
+            "done_testing",
+            "can_ok",
+            "isa_ok",
+            "new_ok",
+            "diag",
+            "note",
+            "explain",
+            "subtest",
+            "BAIL_OUT",
+        ],
+        "Moo" => &["extends", "with", "has", "before", "after", "around"],
+        "Moo::Role" => &["requires", "with", "has", "before", "after", "around"],
+        "Moose" => &[
+            "extends", "with", "has", "before", "after", "around", "override", "augment", "super",
+            "inner", "confess", "blessed",
+        ],
+        "Moose::Role" => &[
+            "with", "requires", "excludes", "has", "after", "before", "around", "override",
+            "extends", "super", "inner", "augment", "confess", "blessed",
+        ],
         "Config" | "DBI" | "Digest::MD5" | "English" | "Errno" | "Exporter" | "File::Spec"
         | "FindBin" | "IO::Handle" | "List::Util" | "Scalar::Util" | "Time::HiRes" => &[],
         _ => return None,
@@ -134,10 +175,20 @@ fn module_name(module: &str) -> &str {
     module.split_whitespace().next().unwrap_or(module)
 }
 
-/// Pragmas are lowercase by convention and do not export subs. `if` forwards
-/// to an arbitrary module, so it does not count.
+/// Pragmas, which are lowercase by convention, and version requirements
+/// (`use 5.010`) do not export subs. `if` forwards to an arbitrary module, so
+/// it does not count.
 fn is_pragma(module: &str) -> bool {
-    module != "if" && !module.contains("::") && module.starts_with(|c: char| c.is_ascii_lowercase())
+    module != "if"
+        && !module.contains("::")
+        && module.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+/// Whether a `use` node without arguments spells `use Foo ();`, which imports
+/// nothing. The parser gives it the same empty `args` as `use Foo;`.
+pub(super) fn has_empty_import_list(code: &str, node: &Node) -> bool {
+    code.get(node.location.start..node.location.end)
+        .is_some_and(|text| text.trim_end().trim_end_matches(';').trim_end().ends_with(')'))
 }
 
 /// Words of one `qw` argument, for any delimiter, or `None` for other arguments.
@@ -167,11 +218,16 @@ pub(super) fn imported_variables<'a>(
     let lists_names = module == "vars" || !is_pragma(module);
     let listed = literal_words(if lists_names { args } else { &[] });
     let exported = exported_variables(module, !args.is_empty());
-    listed.chain(exported.iter().copied()).map(split_variable_name).filter(|(sigil, name)| {
-        matches!(*sigil, "$" | "@" | "%")
-            && !name.is_empty()
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    })
+    let match_vars =
+        module == "English" && !literal_words(args).any(|word| word == "-no_match_vars");
+    let match_vars = if match_vars { ENGLISH_MATCH_SCALARS } else { &[] };
+    listed.chain(exported.iter().chain(match_vars).copied()).map(split_variable_name).filter(
+        |(sigil, name)| {
+            matches!(*sigil, "$" | "@" | "%")
+                && !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        },
+    )
 }
 
 /// Whether a listed import can install names other than the words themselves.
@@ -201,10 +257,11 @@ fn is_opaque_import_arg(module: &str, arg: &str) -> bool {
 pub(super) struct VisibleSubs {
     /// Package subs under `Package::name`, lexical subs under their bare name.
     known: HashMap<String, Vec<Range<usize>>>,
-    /// Packages that received an import whose names are unknown.
-    opaque_packages: HashSet<String>,
-    /// Whether the file loads any non-pragma module.
-    loads_modules: bool,
+    /// Packages that received an import whose names are unknown, with the
+    /// offset from which it is in effect.
+    opaque_packages: HashMap<String, usize>,
+    /// Offset from which a non-pragma module is loaded at compile time.
+    loads_modules_from: Option<usize>,
     /// Bareword filehandles the file opens or names as a glob (`*OUT`).
     filehandles: HashSet<String>,
 }
@@ -252,11 +309,12 @@ impl VisibleSubs {
             Some((_, "")) => true,
             Some((target, _)) => {
                 self.is_known(name, offset)
-                    || self.opaque_packages.contains(target)
-                    || (self.loads_modules && !package_is_local(target))
+                    || self.is_opaque(target, offset)
+                    || (self.loads_modules_from.is_some_and(|start| start <= offset)
+                        && !package_is_local(target))
             }
             None => {
-                self.opaque_packages.contains(package)
+                self.is_opaque(package, offset)
                     || self.is_known(name, offset)
                     || self.is_known(&format!("{package}::{name}"), offset)
             }
@@ -265,6 +323,15 @@ impl VisibleSubs {
 
     pub(super) fn is_filehandle(&self, name: &str) -> bool {
         matches!(name, "STDIN" | "STDOUT" | "STDERR") || self.filehandles.contains(name)
+    }
+
+    fn is_opaque(&self, package: &str, offset: usize) -> bool {
+        self.opaque_packages.get(package).is_some_and(|start| *start <= offset)
+    }
+
+    // Nodes are visited in source order, so the first offset is the earliest.
+    fn mark_opaque(&mut self, package: &str, start: usize) {
+        self.opaque_packages.entry(package.to_string()).or_insert(start);
     }
 
     fn is_known(&self, name: &str, offset: usize) -> bool {
@@ -299,10 +366,23 @@ impl VisibleSubs {
                 return;
             }
             NodeKind::Use { module, args, .. } => {
-                let text = code.get(node.location.start..node.location.end).unwrap_or_default();
-                self.record_use(module_name(module), args, text, at.package, node.location.end);
+                let imports_nothing = args.is_empty() && has_empty_import_list(code, node);
+                let end = node.location.end;
+                self.record_use(module_name(module), args, imports_nothing, at.package, end);
             }
-            NodeKind::FunctionCall { name, .. } if name == "require" => self.loads_modules = true,
+            // At run time these are too late to affect a bareword.
+            NodeKind::FunctionCall { name, args } if at.in_begin && name == "require" => {
+                if !matches!(args.first().map(|arg| &arg.kind), Some(NodeKind::Number { .. })) {
+                    self.loads_modules_from.get_or_insert(node.location.end);
+                }
+            }
+            NodeKind::MethodCall { object, method, args }
+                if at.in_begin && method == "import" && args.is_empty() =>
+            {
+                if let NodeKind::Identifier { name } = &object.kind {
+                    self.record_use(name, &[], false, at.package, node.location.end);
+                }
+            }
             NodeKind::FunctionCall { name, args }
                 if matches!(name.as_str(), "open" | "sysopen" | "socket" | "pipe" | "accept") =>
             {
@@ -326,7 +406,7 @@ impl VisibleSubs {
             NodeKind::Assignment { lhs, .. } if at.in_begin => {
                 if let NodeKind::Typeglob { name, body } = &lhs.kind {
                     if body.is_some() || name.starts_with('{') {
-                        self.opaque_packages.insert(at.package.to_string());
+                        self.mark_opaque(at.package, node.location.end);
                     } else {
                         self.declare_package_sub(name, at.package, node.location.end);
                     }
@@ -337,28 +417,38 @@ impl VisibleSubs {
         node.for_each_child(|child| self.visit(child, at, code));
     }
 
-    fn record_use(&mut self, module: &str, args: &[String], text: &str, package: &str, end: usize) {
+    fn record_use(
+        &mut self,
+        module: &str,
+        args: &[String],
+        imports_nothing: bool,
+        package: &str,
+        end: usize,
+    ) {
         if is_pragma(module) {
             return;
         }
-        self.loads_modules = true;
+        self.loads_modules_from.get_or_insert(end);
+        if imports_nothing {
+            return;
+        }
         let defaults = default_exported_subs(module);
-        let opaque = if !args.is_empty() {
+        // `use Test::More tests => 1` is a plan, not an import list.
+        if args.is_empty() || module == "Test::More" {
+            for name in defaults.into_iter().flatten() {
+                self.declare_package_sub(name, package, end);
+            }
+        }
+        let opaque = if args.is_empty() {
+            defaults.is_none()
+        } else {
             // `HashBase` derives `FOO` constants from the listed field names.
             module == "if"
                 || module.ends_with("::HashBase")
                 || args.iter().any(|arg| is_opaque_import_arg(module, arg))
-        } else if text.trim_end().trim_end_matches(';').trim_end().ends_with(')') {
-            // `use Foo ()` imports nothing, but parses to the same empty `args`.
-            false
-        } else {
-            for name in defaults.into_iter().flatten() {
-                self.declare_package_sub(name, package, end);
-            }
-            defaults.is_none()
         };
         if opaque {
-            self.opaque_packages.insert(package.to_string());
+            self.mark_opaque(package, end);
         }
     }
 }

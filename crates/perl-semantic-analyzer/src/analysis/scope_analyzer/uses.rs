@@ -309,15 +309,20 @@ fn filehandle_arg_positions(function: &str) -> &'static [usize] {
     match function {
         "close" | "binmode" | "eof" | "fileno" | "seek" | "tell" | "truncate" | "flock"
         | "fcntl" | "ioctl" | "read" | "sysread" | "syswrite" | "sysseek" | "sysopen" | "getc"
-        | "readline" | "write" | "select" | "stat" | "lstat" | "chdir" | "opendir" | "readdir"
-        | "closedir" | "rewinddir" | "seekdir" | "telldir" | "socket" | "bind" | "connect"
-        | "listen" | "shutdown" | "send" | "recv" | "getsockname" | "getpeername"
+        | "readline" | "write" | "select" | "stat" | "lstat" | "chdir" | "open" | "opendir"
+        | "readdir" | "closedir" | "rewinddir" | "seekdir" | "telldir" | "socket" | "bind"
+        | "connect" | "listen" | "shutdown" | "send" | "recv" | "getsockname" | "getpeername"
         | "getsockopt" | "setsockopt" => &[0],
         "pipe" | "socketpair" | "accept" => &[0, 1],
-        // `open(my $copy, ">&", STDERR)` duplicates a bareword handle.
-        "open" => &[0, 2],
         _ => &[],
     }
+}
+
+/// Whether `arg` is the mode of an `open` that duplicates the bareword handle
+/// after it, as in `open(my $copy, ">&", STDERR)`. Perl allows only these two.
+fn is_duplicating_mode(arg: &Node) -> bool {
+    matches!(&arg.kind, NodeKind::String { value, .. }
+        if matches!(value.trim_matches(['\'', '"']), ">&" | ">&="))
 }
 
 /// Whether strict subs allows a bareword at this position whatever it names:
@@ -337,8 +342,23 @@ fn is_legal_bareword_position(
         return true;
     }
 
+    // The parser splits `|| goto LABEL` and `import Some::Class` into two
+    // statements, so only the source shows what the word belongs to.
+    let before = code.get(..node.location.start).unwrap_or_default();
+    let head = before.trim_end();
+    if head.len() < before.len()
+        && ["goto", "import"].iter().any(|keyword| {
+            head.strip_suffix(keyword).is_some_and(|rest| {
+                !rest.ends_with(|c: char| c.is_alphanumeric() || "_$@%&*>:".contains(c))
+            })
+        })
+    {
+        return true;
+    }
+
     let mut current = node;
     let mut list_index = None;
+    let mut call_args: &[Node] = &[];
     for parent in ancestors.iter().rev() {
         match &parent.kind {
             // Unary minus, or a file test such as `-f HANDLE` or `-d _`.
@@ -361,11 +381,14 @@ fn is_legal_bareword_position(
                     && code.as_bytes().get(parent.location.start) == Some(&b'(') =>
             {
                 list_index = elements.iter().position(|element| std::ptr::eq(element, current));
+                call_args = elements;
             }
             // `close(FH) || die` parses as `close((FH) || die)`.
             NodeKind::Binary { op, left, .. }
-                if matches!(op.as_str(), "||" | "&&" | "//" | "==" | "!=")
-                    && std::ptr::eq(left.as_ref(), current) => {}
+                if std::ptr::eq(left.as_ref(), current)
+                    && !op.starts_with(['[', '{', '-'])
+                    && op != "." => {}
+            NodeKind::Ternary { condition, .. } if std::ptr::eq(condition.as_ref(), current) => {}
             NodeKind::FunctionCall { name: function, args } if is_output_function(function) => {
                 return args.len() == 1
                     && list_index.is_none_or(|index| index == 0)
@@ -373,9 +396,19 @@ fn is_legal_bareword_position(
             }
             NodeKind::FunctionCall { name: function, args } => {
                 let index = args.iter().position(|arg| std::ptr::eq(arg, current));
-                let index = if index == Some(0) { list_index.or(index) } else { index };
-                return index
-                    .is_some_and(|index| filehandle_arg_positions(function).contains(&index));
+                let index = match list_index {
+                    Some(inner) if index == Some(0) => Some(inner),
+                    _ => {
+                        call_args = args;
+                        index
+                    }
+                };
+                return index.is_some_and(|index| {
+                    filehandle_arg_positions(function).contains(&index)
+                        || (function == "open"
+                            && index == 2
+                            && call_args.get(1).is_some_and(is_duplicating_mode))
+                });
             }
             _ => return false,
         }
