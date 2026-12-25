@@ -19,8 +19,8 @@ import {
   PERL_ALIAS_LANGUAGE_ID,
   isPerlLanguageId,
 } from './languageIdentity';
+import { projectIncludePaths } from './projectIncludePaths';
 
-const SERVER_DEBUG_TEST_COMMAND = 'perl.debugTest';
 export const VSCODE_DEBUG_TEST_COMMAND = 'perl-lsp.debugTest';
 const DEBUGGING_GUIDE_URL =
   'https://github.com/EffortlessMetrics/perl-lsp/blob/master/docs/tutorials/DAP_USER_GUIDE.md';
@@ -392,36 +392,7 @@ export function resetDebugConfigPromptFlag(): void {
   _debugConfigPromptShown = false;
 }
 
-const SERVER_RUN_TEST_COMMAND = 'perl.runTest';
 export const VSCODE_RUN_TEST_COMMAND = 'perl-lsp.runTests';
-
-export function rewriteTestLensCommand<T extends { command?: { command?: string } }>(lens: T): T {
-  if (!lens.command) {
-    return lens;
-  }
-
-  if (lens.command.command === SERVER_DEBUG_TEST_COMMAND) {
-    return {
-      ...lens,
-      command: {
-        ...lens.command,
-        command: VSCODE_DEBUG_TEST_COMMAND,
-      },
-    };
-  }
-
-  if (lens.command.command === SERVER_RUN_TEST_COMMAND) {
-    return {
-      ...lens,
-      command: {
-        ...lens.command,
-        command: VSCODE_RUN_TEST_COMMAND,
-      },
-    };
-  }
-
-  return lens;
-}
 
 export function parseDebugTestLaunchTarget(test: unknown): DebugTestLaunchTarget | undefined {
   if (typeof test === 'string') {
@@ -1051,6 +1022,15 @@ export class PerlDebugConfigurationProvider implements vscode.DebugConfiguration
       return vscode.window.showInformationMessage('Cannot find a Perl file to debug').then(() => {
         return undefined;
       });
+    }
+
+    // Without a choice of its own, a launch finds modules where the editor
+    // does. An explicit list, even an empty one, is the person's choice.
+    if (config.includePaths === undefined && folder) {
+      const includePaths = projectIncludePaths(folder.uri);
+      if (includePaths.length > 0) {
+        config.includePaths = includePaths;
+      }
     }
 
     return config;

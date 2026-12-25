@@ -632,6 +632,11 @@ sub helper {
             Some("perl.runScript"),
             "Run Script lens should use perl.runScript command"
         );
+        assert_eq!(
+            command.get("arguments"),
+            Some(&json!(["file:///script.pl"])),
+            "perl.runScript refuses to run without the script's address"
+        );
     }
 
     Ok(())

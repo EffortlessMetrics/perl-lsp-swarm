@@ -1130,7 +1130,11 @@ impl LspServer {
                     let mut lenses = provider.extract(ast);
 
                     // Add shebang lens if applicable
-                    if let Some(shebang_lens) = get_shebang_lens(&doc.text) {
+                    if let Some(mut shebang_lens) = get_shebang_lens(&doc.text) {
+                        // `perl.runScript` refuses to run without a file.
+                        if let Some(command) = shebang_lens.command.as_mut() {
+                            command.arguments = Some(vec![json!(uri)]);
+                        }
                         lenses.insert(0, shebang_lens);
                     }
 
