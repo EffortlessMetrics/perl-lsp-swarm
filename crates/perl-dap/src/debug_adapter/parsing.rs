@@ -24,12 +24,16 @@ struct TReportCall {
 /// Split a `T` report into its calls, innermost first.
 ///
 /// The text of an `eval "..."` may span several lines, so a call ends at its
-/// ` called from ` tail rather than at the end of a line.
+/// ` called from ` tail rather than at the end of a line. Until then, a line of
+/// that text may look like the start of a call.
 fn t_report_calls(report: &str) -> Vec<TReportCall> {
     let mut calls = Vec::new();
     let mut open: Option<String> = None;
     for line in report.lines() {
-        let start = ["$ = ", "@ = ", ". = "].iter().find_map(|mark| line.trim().strip_prefix(mark));
+        let start = ["$ = ", "@ = ", ". = "]
+            .iter()
+            .find_map(|mark| line.trim().strip_prefix(mark))
+            .filter(|_| open.as_ref().is_none_or(|text| text.contains(" called from ")));
         let what = match (start, open.take()) {
             (Some(start), _) => start.to_string(),
             (None, Some(previous)) => format!("{previous}\n{line}"),
@@ -206,6 +210,15 @@ impl DebugAdapter {
             if indent > 0 || ordinal != Some(top_level.len() as u64) {
                 return None;
             }
+            // Evaluate dumps strings in the dumper's `"` mode, where every
+            // control character is escaped, so a complete `"..."` payload is
+            // one whole string. It is shown the way the dumper's default mode
+            // showed it, except that a newline, tab or CR is now written as
+            // `\n`, `\t`, `\r` instead of breaking the line (#19900).
+            if payload.starts_with('"') {
+                top_level.push(Self::display_dumpvar_double_quoted(&payload)?);
+                continue;
+            }
             // An odd number of unescaped quotes means the payload's string
             // continues on the next output line; the following lines would
             // be continuations masquerading as further elements. An escaped
@@ -224,6 +237,105 @@ impl DebugAdapter {
             }
             _ => Some((format!("({})", top_level.join(", ")), "array".to_string())),
         }
+    }
+
+    /// Decode one complete `"..."` string written by perl5db's dumper in its
+    /// double-quote mode: `\\`, `\"`, `\$`, `\@`, `\e`, `\cX` (control
+    /// character X^64, `\c?` for DEL) and `\x{HHHH}` (code points above 255).
+    /// Returns `None` for anything else, including a payload that does not
+    /// end at its closing quote, so a cut or unknown string is never guessed.
+    pub(super) fn decode_dumpvar_double_quoted(payload: &str) -> Option<String> {
+        let body = payload.strip_prefix('"')?;
+        let mut out = String::new();
+        let mut chars = body.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return chars.next().is_none().then_some(out),
+                '\\' => match chars.next()? {
+                    c @ ('\\' | '"' | '$' | '@') => out.push(c),
+                    'e' => out.push('\u{1b}'),
+                    'c' => match chars.next()? {
+                        '?' => out.push('\u{7f}'),
+                        '\\' => {
+                            if chars.next()? != '\\' {
+                                return None;
+                            }
+                            out.push('\u{1c}');
+                        }
+                        c if ('@'..='_').contains(&c) => {
+                            out.push(char::from_u32(u32::from(c) ^ 64)?);
+                        }
+                        _ => return None,
+                    },
+                    'x' => {
+                        if chars.next()? != '{' {
+                            return None;
+                        }
+                        let hex: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                        out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                    }
+                    _ => return None,
+                },
+                c => out.push(c),
+            }
+        }
+        None
+    }
+
+    /// Display text for a dumper `"..."` payload. A string with no control
+    /// character keeps the single-quoted form perl5db's default mode gives
+    /// (`'it\'s'`). Otherwise it stays double-quoted, with `\n`, `\t`, `\r`,
+    /// `\e` and `\cX` for controls and `\$`/`\@` escaped, so the text is a
+    /// Perl literal for the same string.
+    pub(super) fn display_dumpvar_double_quoted(payload: &str) -> Option<String> {
+        let value = Self::decode_dumpvar_double_quoted(payload)?;
+        let wide = |c: char, out: &mut String| {
+            // The reader already replaced a byte it could not decode with
+            // U+FFFD; writing that as an escape would claim it is the value.
+            if u32::from(c) > 255 && c != char::REPLACEMENT_CHARACTER {
+                out.push_str(&format!("\\x{{{:04X}}}", u32::from(c)));
+            } else {
+                out.push(c);
+            }
+        };
+        let mut out = String::new();
+        if !value.chars().any(|c| c.is_control() && u32::from(c) < 0x80) {
+            out.push('\'');
+            for c in value.chars() {
+                if c == '\'' || c == '\\' {
+                    out.push('\\');
+                }
+                wide(c, &mut out);
+            }
+            out.push('\'');
+            return Some(out);
+        }
+        out.push('"');
+        for c in value.chars() {
+            match c {
+                '"' | '\\' | '$' | '@' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\u{1b}' => out.push_str("\\e"),
+                '\u{7f}' => out.push_str("\\c?"),
+                c if u32::from(c) < 0x20 => {
+                    out.push_str("\\c");
+                    let escaped = char::from_u32(u32::from(c) ^ 64).unwrap_or('?');
+                    if escaped == '\\' {
+                        out.push_str("\\\\");
+                    } else {
+                        out.push(escaped);
+                    }
+                }
+                c => wide(c, &mut out),
+            }
+        }
+        out.push('"');
+        Some(out)
     }
 
     /// Count single quotes that are not escaped: a quote preceded by an
@@ -358,7 +470,7 @@ impl DebugAdapter {
         input: OriginatedParseInput<'_>,
     ) -> Option<(Vec<StackFrame>, HashMap<i32, Vec<String>>)> {
         let mut calls = t_report_calls(input.text()).into_iter();
-        let suspension = calls.next().filter(|call| call.what == "DB::DB")?;
+        let suspension = calls.next().filter(|call| split_called_sub(&call.what).0 == "DB::DB")?;
         let mut position = (suspension.file, suspension.line);
         // A leading frame inside the debugger's own source carries shim
         // positions, not the user's suspension point.
@@ -969,6 +1081,93 @@ mod tests {
         assert_eq!(DebugAdapter::parse_evaluate_result_from_x_dump(&list_with_multiline), None);
     }
 
+    /// #19900: with the dumper in `"` mode, a string holding newlines is one
+    /// dump line, and evaluate shows the whole value, not its last fragment.
+    #[test]
+    pub(super) fn x_dump_shows_whole_multiline_string_in_double_quote_mode() {
+        let one = |line: &str| DebugAdapter::parse_evaluate_result_from_x_dump(&[line.to_string()]);
+        assert_eq!(
+            one(r#"0  "ab\cJcd\cJ""#),
+            Some((r#""ab\ncd\n""#.to_string(), "string".to_string()))
+        );
+        assert_eq!(one(r#"0  "\cJ\cJ""#), Some((r#""\n\n""#.to_string(), "string".to_string())));
+        // A string with no control character keeps the default-mode form.
+        assert_eq!(one(r#"0  "hello""#), Some(("'hello'".to_string(), "string".to_string())));
+        assert_eq!(
+            one(r#"0  "it's \$5 \@x \"q\"""#),
+            Some((r#"'it\'s $5 @x "q"'"#.to_string(), "string".to_string()))
+        );
+        assert_eq!(one("0  42"), Some(("42".to_string(), "integer".to_string())));
+        let list = vec![r#"0  1"#.to_string(), r#"1  "x\cJy""#.to_string()];
+        assert_eq!(
+            DebugAdapter::parse_evaluate_result_from_x_dump(&list),
+            Some((r#"(1, "x\ny")"#.to_string(), "array".to_string()))
+        );
+        // A payload that does not end at its closing quote, or an unknown
+        // escape, is not guessed at.
+        assert_eq!(one(r#"0  "ab"#), None);
+        assert_eq!(one(r#"0  "ab"c""#), None);
+        assert_eq!(one(r#"0  "a\qb""#), None);
+        // The mark the reader leaves for an undecodable byte stays a mark.
+        assert_eq!(
+            one("0  \"caf\u{FFFD}\""),
+            Some(("'caf\u{FFFD}'".to_string(), "string".to_string()))
+        );
+    }
+
+    /// The decoder is checked against perl's own dumper: every string printed
+    /// by `dumpvar::stringify` in `"` mode decodes back to the original.
+    #[test]
+    pub(super) fn dumpvar_double_quote_decoding_round_trips_under_perl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if std::process::Command::new("perl").arg("-e").arg("1").output().is_err() {
+            return Ok(());
+        }
+        let values: Vec<String> = vec![
+            "ab\ncd\n".into(),
+            "\n\n".into(),
+            "it's $5 @x \"q\"\nend".into(),
+            "a\tb\r".into(),
+            "\u{1b}[1m\u{7f}\u{1c}\u{0}".into(),
+            "back\\slash \\c".into(),
+            "smile \u{263A}\n".into(),
+            "caf\u{e9}".into(),
+            "plain".into(),
+            "".into(),
+        ];
+        let script = r#"
+            binmode STDOUT, ':utf8'; require 'dumpvar.pl'; $dumpvar::tick = '"';
+            local $/; my $in = <STDIN>; utf8::decode($in);
+            for my $v (split /<<SEP>>/, $in, -1) { print dumpvar::stringify($v), "\n" }
+        "#;
+        let mut child = std::process::Command::new("perl")
+            .arg("-e")
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        {
+            use std::io::Write as _;
+            let mut stdin = child.stdin.take().ok_or("perl stdin")?;
+            stdin.write_all(values.join("<<SEP>>").as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        assert!(output.status.success());
+        let printed = String::from_utf8(output.stdout)?.replace("\r\n", "\n");
+        let lines: Vec<&str> = printed.lines().collect();
+        assert_eq!(lines.len(), values.len(), "one dump line per value: {printed}");
+        for (line, value) in lines.iter().zip(&values) {
+            assert_eq!(
+                DebugAdapter::decode_dumpvar_double_quoted(line).as_deref(),
+                Some(value.as_str()),
+                "dumper wrote {line}"
+            );
+            let shown = DebugAdapter::display_dumpvar_double_quoted(line).ok_or("display")?;
+            assert!(!shown.contains('\n'), "shown on one line: {shown}");
+        }
+        Ok(())
+    }
+
     /// Quoted string payloads keep their exact perl5db rendering; `undef` and
     /// floats keep their coarse types after the prefix strip (#17244).
     #[test]
@@ -1332,6 +1531,26 @@ mod tests {
                  . = eval 'inner(5);\n1' called from file 'm.pl' line 11\n\
                  . = main::mid() called from file 'm.pl' line 16\n\
                  $ = eval {...} called from file 'm.pl' line 15"
+            ),
+            expected(&[
+                ("main::inner", "m.pl", 2),
+                ("main::mid", "m.pl", 11),
+                ("main", "m.pl", 16),
+            ])
+        );
+    }
+
+    /// A line of the evaluated text can look like the start of a call. A call
+    /// whose position cannot be read must still not hide the ones after it.
+    #[test]
+    fn t_report_starts_a_call_only_after_the_previous_one_ended() {
+        assert_eq!(
+            call_stack(
+                "@ = DB::DB called from file 'm.pl' line 2\n\
+                 . = main::inner(5) called from file '(eval 9)[m.pl:11]' line 4\n\
+                 $ = eval 'my $t = q(\n$ = payload\n);\ninner(5)' called from file 'm.pl' line 11\n\
+                 . = main::odd() called from file 'm.pl' line 0\n\
+                 . = main::mid() called from file 'm.pl' line 16"
             ),
             expected(&[
                 ("main::inner", "m.pl", 2),

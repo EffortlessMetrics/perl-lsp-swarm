@@ -25,9 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use xtask::git_ancestry::{
-    AncestryDisposition, AncestryReceipt, classify_ancestry, is_ancestor_verdict,
-};
+use xtask::git_ancestry::{AncestryDisposition, AncestryReceipt, classify_ancestry};
 
 #[cfg(test)]
 static RIPR_BIN_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -1334,16 +1332,9 @@ pub(crate) fn pr_comparison_subject(
         );
     }
     let comparison_base = revision_sha(repo, parents[0])?;
-    let ancestry = classify_ancestry(repo, &event_base, &comparison_base);
-    match is_ancestor_verdict(&ancestry) {
-        Some(true) => {}
-        Some(false) => bail!(
-            "RIPR comparison NOT_PROVEN: event base is not an ancestor of integration parent P"
-        ),
-        None => bail!(
-            "RIPR comparison NOT_PROVEN: ancestry of the event base is undecided:\n{}",
-            ancestry.render_human()
-        ),
+    let ancestry = run_git_output(repo, &["merge-base", &event_base, &comparison_base])?;
+    if ancestry.trim() != event_base {
+        bail!("RIPR comparison NOT_PROVEN: event base is not an ancestor of integration parent P");
     }
     let tree = run_git_output(repo, &["rev-parse", &format!("{evaluated}^{{tree}}")])?;
     Ok(Some(json!({"schema_version":"ripr-pr-comparison.v1", "event_base_sha":event_base,

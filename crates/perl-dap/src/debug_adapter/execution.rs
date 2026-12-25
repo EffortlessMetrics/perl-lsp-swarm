@@ -153,6 +153,7 @@ impl DebugAdapter {
             };
         let mut thread_id = live_thread.unwrap_or(1);
 
+        self.finish_engine_breakpoints();
         let has_session = if let Some(ref mut session) =
             *lock_or_recover(&self.session, "debug_adapter.session")
             && let Some(stdin) = session.process.stdin.as_mut()
@@ -222,6 +223,7 @@ impl DebugAdapter {
         ) {
             return rejection;
         }
+        self.finish_engine_breakpoints();
         let has_session = if let Some(ref mut session) =
             *lock_or_recover(&self.session, "debug_adapter.session")
             && let Some(stdin) = session.process.stdin.as_mut()
@@ -304,6 +306,7 @@ impl DebugAdapter {
                 ),
             };
         }
+        self.finish_engine_breakpoints();
         let has_session = if let Some(ref mut session) =
             *lock_or_recover(&self.session, "debug_adapter.session")
             && let Some(stdin) = session.process.stdin.as_mut()
@@ -364,6 +367,7 @@ impl DebugAdapter {
         ) {
             return rejection;
         }
+        self.finish_engine_breakpoints();
         let has_session = if let Some(ref mut session) =
             *lock_or_recover(&self.session, "debug_adapter.session")
             && let Some(stdin) = session.process.stdin.as_mut()
@@ -457,7 +461,18 @@ impl DebugAdapter {
         // interrupt; the program or a later prompt would read them as input.
         let (signal_sent, failure_message) = {
             let mut session_guard = lock_or_recover(&self.session, "debug_adapter.session");
-            if let Some(ref mut session) = *session_guard {
+            if let Some(session) =
+                session_guard.as_ref().filter(|session| session.state == DebugState::Stopped)
+            {
+                // The client knows about this stop, unless it is perl's own
+                // pause before `configurationDone`. An interrupt would only be
+                // left over for the next resume, and the saved frame is the
+                // only record of a stop outside any sub (#19898).
+                (
+                    !session.initial_stop_pending,
+                    "The program is still starting; pause again in a moment",
+                )
+            } else if let Some(ref mut session) = *session_guard {
                 #[cfg(windows)]
                 {
                     let _ = session;
@@ -610,7 +625,7 @@ impl DebugAdapter {
             }
         };
 
-        let content = match std::fs::read_to_string(&validated_path) {
+        let content = match crate::source_text::read_source_text(&validated_path) {
             Ok(c) => c,
             Err(_) => {
                 let body = GotoTargetsResponseBody { targets: Vec::new() };

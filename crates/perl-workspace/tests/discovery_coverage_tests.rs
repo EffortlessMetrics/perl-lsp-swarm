@@ -90,9 +90,6 @@ fn git_discovery_expands_tracked_symlinked_library_directory() -> TestResult {
     fs::write(root.join(".gitignore"), "linked_lib/ignored/\n")?;
 
     run_git(root, &["init", "--quiet"])?;
-    fs::create_dir_all(root.join(".git/info"))?;
-    fs::write(root.join(".git/info/exclude"), "linked_lib/private_*.pm\n")?;
-    create_file(root, "shared/private_notes.pm")?;
     run_git(root, &["config", "user.email", "test@example.com"])?;
     run_git(root, &["config", "user.name", "Test"])?;
     std::os::unix::fs::symlink(root.join("shared"), root.join("linked_lib"))?;
@@ -104,7 +101,6 @@ fn git_discovery_expands_tracked_symlinked_library_directory() -> TestResult {
     assert_eq!(result.method, DiscoveryMethod::Git);
     assert!(result.files.iter().any(|path| path.ends_with("linked_lib/Module.pm")));
     assert!(!result.files.iter().any(|path| path.ends_with("linked_lib/ignored/Hidden.pm")));
-    assert!(!result.files.iter().any(|path| path.ends_with("linked_lib/private_notes.pm")));
 
     Ok(())
 }

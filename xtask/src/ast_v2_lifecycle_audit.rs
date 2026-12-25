@@ -3746,9 +3746,6 @@ fn reconcile_package_surface_sites(m: &Manifest, repo_root: &Path) -> Result<()>
 /// anchor is reported rather than silently resolved to whichever copy comes
 /// first, and deleting the audited surface cannot be masked by a lookalike
 /// elsewhere in the file, because a match may not cross a blank line.
-///
-/// A `version = "…"` value is ignored on both sides: every release bump moves it,
-/// and the audited surface is the dependency, not the release it was read at.
 fn resolve_anchor(text: &str, anchor: &[String], row_id: &str, file: &str) -> Result<usize> {
     if anchor.is_empty() {
         bail!("{row_id}: anchor is empty; a row must say what it points at in {file}");
@@ -3757,15 +3754,14 @@ fn resolve_anchor(text: &str, anchor: &[String], row_id: &str, file: &str) -> Re
         bail!("{row_id}: anchor carries a blank element, which no source line can match");
     }
 
-    let lines: Vec<String> = text.lines().map(without_version_value).collect();
-    let anchor_lines: Vec<String> = anchor.iter().map(|l| without_version_value(l)).collect();
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let mut matches: Vec<usize> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        if *line != anchor_lines[0] {
+        if *line != anchor[0].trim() {
             continue;
         }
         let mut cursor = index + 1;
-        let mut remaining = anchor_lines[1..].iter();
+        let mut remaining = anchor[1..].iter();
         let mut next = remaining.next();
         while let Some(wanted) = next {
             // A run of consecutive non-blank lines is the block. Stopping at the
@@ -3775,7 +3771,7 @@ fn resolve_anchor(text: &str, anchor: &[String], row_id: &str, file: &str) -> Re
             else {
                 break;
             };
-            if candidate == wanted {
+            if *candidate == wanted.trim() {
                 next = remaining.next();
             }
             cursor += 1;
@@ -3797,19 +3793,6 @@ fn resolve_anchor(text: &str, anchor: &[String], row_id: &str, file: &str) -> Re
              distinguishes them.",
             several.len()
         ),
-    }
-}
-
-/// `line` trimmed, with the value of its first `version = "…"` key emptied.
-fn without_version_value(line: &str) -> String {
-    const KEY: &str = "version = \"";
-    let line = line.trim();
-    if let Some((before, rest)) = line.split_once(KEY)
-        && let Some((_, after)) = rest.split_once('"')
-    {
-        format!("{before}{KEY}\"{after}")
-    } else {
-        line.to_string()
     }
 }
 

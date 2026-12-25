@@ -16,7 +16,6 @@ const {
   formatViolations,
   parseArgs,
   platformForPackagedFile,
-  rollingDapStaged,
   summarizeInventory,
 } = require('./check-vsix-inventory');
 
@@ -726,37 +725,3 @@ void test('CLI rejects a manifest whose required native member is absent', async
     }
   }
 });
-
-const rollingAdapterTargets = /** @type {const} */ ([
-  ['win32', 'bin/win32-x64/perl-dap.exe'],
-  ['linux', 'bin/linux-x64/perl-dap'],
-]);
-
-for (const [platform, adapter] of rollingAdapterTargets) {
-  void test(`rolling inventory requires the staged adapter on ${platform}`, () => {
-    const env = {
-      PERL_LSP_SMOKE_SOURCE_LABEL: 'rolling-installed-fixture',
-      PERL_LSP_CURRENT_SOURCE_SMOKE: '1',
-      PERL_LSP_CURRENT_SOURCE_DAP_STAGED: '1',
-    };
-    const files = currentSourceBundleFiles(platform, 'x64', true);
-    const extension = { file: 'out/extension.js', bytes: 20 };
-    const baseline = summarizeInventory([extension]);
-    const serverOnly = [extension, { file: files[0], bytes: 14 }];
-    function check(entries, environment) {
-      return compareInventory(summarizeInventory(entries), baseline, platform, {
-        arch: 'x64',
-        allowedFiles: files,
-        requireRollingDap: rollingDapStaged(environment),
-      });
-    }
-    assert.deepEqual(check([...serverOnly, { file: adapter, bytes: 7000 }], env), []);
-    const missing = check(serverOnly, env);
-    assert.deepEqual(missing, [
-      `staged rolling adapter is missing from the produced VSIX: ${adapter}`,
-    ]);
-    assert.equal(classifyInventoryViolations(missing), 'structural');
-    assert.deepEqual(check(serverOnly, { ...env, PERL_LSP_SMOKE_SOURCE_LABEL: 'local' }), []);
-    assert.deepEqual(check(serverOnly, { ...env, PERL_LSP_CURRENT_SOURCE_DAP_STAGED: '0' }), []);
-  });
-}

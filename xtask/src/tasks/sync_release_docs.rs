@@ -150,18 +150,6 @@ fn collect_release_dates(
     let shipped_date = current_index.and_then(|index| releases.get(index)).and_then(|(_, date)| {
         (!date.eq_ignore_ascii_case("unreleased")).then_some((*date).to_string())
     });
-    if let Some(date) = &shipped_date {
-        let recorded = ledger_release_date(root, version)?;
-        if recorded.as_deref() != Some(date.as_str()) {
-            let recorded = recorded
-                .map_or_else(|| "has no row for it".to_string(), |cell| format!("says `{cell}`"));
-            bail!(
-                "CHANGELOG.md dates {version} as released on {date}, but RELEASE_HISTORY.md \
-                 {recorded}; record the same date in both, or use `## [{version}] - Unreleased` \
-                 until it ships"
-            );
-        }
-    }
     let prior_index = current_index.map_or(0, |index| index.saturating_add(1));
     let (prior_version, prior_shipped_date) = releases
         .iter()
@@ -173,23 +161,6 @@ fn collect_release_dates(
         .map_or((None, None), |(version, date)| (Some(version), Some(date)));
 
     Ok((shipped_date, prior_version, prior_shipped_date))
-}
-
-/// The Released column of the ledger row for `version`, or `None` if the
-/// ledger or the row does not exist.
-fn ledger_release_date(root: &Path, version: &str) -> Result<Option<String>> {
-    let path = root.join("RELEASE_HISTORY.md");
-    if !path.exists() {
-        return Ok(None);
-    }
-    let ledger =
-        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let row_start = format!("| [{version}] |");
-    Ok(ledger
-        .lines()
-        .find(|line| line.starts_with(&row_start))
-        .and_then(|row| row.split('|').nth(4))
-        .map(|released| released.trim().to_string()))
 }
 
 fn parse_changelog_release(line: &str) -> Option<(&str, &str)> {
@@ -857,39 +828,6 @@ mod tests {
         assert_eq!(shipped_date, None);
         assert_eq!(prior_version.as_deref(), Some("0.16.0"));
         assert_eq!(prior_shipped_date.as_deref(), Some("2026-06-06"));
-        Ok(())
-    }
-
-    #[test]
-    fn collect_release_dates_requires_the_ledger_to_record_the_same_date() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let ledger_path = dir.path().join("RELEASE_HISTORY.md");
-        let row = |version: &str, released: &str| {
-            format!("| [{version}] | `v{version}` | pending | {released} | `pending` | x | y |\n")
-        };
-        fs::write(
-            dir.path().join("CHANGELOG.md"),
-            "## [0.18.0] - 2026-11-22\n\n## [0.17.0] - 2026-06-28\n",
-        )?;
-
-        let refused = |case: &str, expected: &str| -> Result<()> {
-            let Err(error) = collect_release_dates(dir.path(), "0.18.0") else {
-                bail!("{case}: an unrecorded release date was accepted");
-            };
-            assert!(error.to_string().contains(expected), "{case}: {error}");
-            Ok(())
-        };
-        refused("no ledger", "has no row for it")?;
-        fs::write(&ledger_path, row("0.17.0", "2026-11-22"))?;
-        refused("no row", "has no row for it")?;
-        fs::write(&ledger_path, row("0.18.0", "pending"))?;
-        refused("pending", "says `pending`")?;
-        fs::write(&ledger_path, row("0.18.0", "2026-12-30"))?;
-        refused("other date", "says `2026-12-30`")?;
-
-        fs::write(&ledger_path, row("0.18.0", "2026-11-22"))?;
-        let (shipped_date, _, _) = collect_release_dates(dir.path(), "0.18.0")?;
-        assert_eq!(shipped_date.as_deref(), Some("2026-11-22"));
         Ok(())
     }
 

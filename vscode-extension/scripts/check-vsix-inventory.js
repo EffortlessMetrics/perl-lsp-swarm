@@ -77,12 +77,6 @@ function compareInventory(actual, baseline, platform = process.platform, options
     projectedActual.map(([file, bytes]) => ({ file, bytes })),
   );
   const violations = [];
-  if (options.requireRollingDap) {
-    const adapter = currentSourceDapFile(platform, arch);
-    if (!Object.hasOwn(actual.files, adapter)) {
-      violations.push(`staged rolling adapter is missing from the produced VSIX: ${adapter}`);
-    }
-  }
   if (effectiveActual.total_files > effectiveBaseline.total_files) {
     violations.push(
       `file count grew from ${effectiveBaseline.total_files} to ${effectiveActual.total_files}`,
@@ -157,20 +151,6 @@ function currentSourceBundleFile(platform = process.platform, arch = process.arc
   return `bin/${platform}-${arch}/${binaryName}`;
 }
 
-function rollingDapStaged(env) {
-  return (
-    env.PERL_LSP_CURRENT_SOURCE_SMOKE === '1' &&
-    env.PERL_LSP_CURRENT_SOURCE_DAP_STAGED === '1' &&
-    (env.PERL_LSP_SMOKE_SOURCE_LABEL || '').trim().startsWith('rolling-installed-')
-  );
-}
-
-/** @param {BundlePlatform | NodeJS.Platform} platform */
-function currentSourceDapFile(platform, arch) {
-  const dapName = platform === 'win32' ? 'perl-dap.exe' : 'perl-dap';
-  return `bin/${platform}-${arch}/${dapName}`;
-}
-
 /**
  * @param {BundlePlatform | NodeJS.Platform} [platform]
  * @returns {string[]}
@@ -180,9 +160,10 @@ function currentSourceBundleFiles(
   arch = process.arch,
   includeDap = false,
 ) {
+  const dapName = platform === 'win32' ? 'perl-dap.exe' : 'perl-dap';
   return [
     currentSourceBundleFile(platform, arch),
-    ...(includeDap ? [currentSourceDapFile(platform, arch)] : []),
+    ...(includeDap ? [`bin/${platform}-${arch}/${dapName}`] : []),
   ];
 }
 
@@ -273,7 +254,6 @@ async function main() {
   }
   const violations = compareInventory(actual, baseline, process.platform, {
     allowedFiles,
-    requireRollingDap: rollingDapStaged(process.env),
     arch: process.arch,
   });
   const classification = classifyInventoryViolations(violations);
@@ -312,7 +292,6 @@ module.exports = {
   formatViolations,
   platformForPackagedFile,
   parseArgs,
-  rollingDapStaged,
   summarizeInventory,
 };
 

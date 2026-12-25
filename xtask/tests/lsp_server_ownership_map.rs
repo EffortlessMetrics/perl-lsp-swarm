@@ -398,15 +398,6 @@ const OWNERSHIP: &[OwnershipRow] = &[
         "#8386"
     ),
     row!(
-        "server_instance_id",
-        ClientTransport,
-        "immutable",
-        "server instance drop",
-        "connection",
-        false,
-        "#6854"
-    ),
-    row!(
         "resolve_session_authenticator",
         ClientTransport,
         "Mutex",
@@ -760,6 +751,15 @@ const OWNERSHIP: &[OwnershipRow] = &[
         "client session",
         false,
         "#8386"
+    ),
+    row!(
+        "core_module_notice_shown",
+        ClientSession,
+        "Arc<AtomicBool>",
+        "server session",
+        "server session",
+        false,
+        "#16551"
     ),
     row!(
         "module_ambiguity_notices",

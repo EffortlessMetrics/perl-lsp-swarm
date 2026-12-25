@@ -174,8 +174,8 @@ impl LspServer {
             }
             "textDocument/prepareRename" => self.handle_prepare_rename_dispatch(request.params),
             "workspace/symbol" => {
-                return self.route_cancellable(id, method, should_respond, |request_id| {
-                    self.handle_workspace_symbols_dispatch(request.params, request_id)
+                return self.route_cancellable(id, method, should_respond, |_| {
+                    self.handle_workspace_symbols_dispatch(request.params)
                 });
             }
             // LSP spec name; the legacy `workspace/symbol/resolve` spelling
@@ -265,7 +265,6 @@ impl LspServer {
                     self.handle_outgoing_calls_dispatch(request.params)
                 });
             }
-            "perl/binaryIdentity" => self.handle_binary_identity_dispatch(request.params),
             "perl/showAst" => self.handle_show_ast_dispatch(request.params),
             "experimental/testDiscovery" => self.handle_test_discovery_dispatch(request.params),
             "workspace/didChangeWatchedFiles" => {

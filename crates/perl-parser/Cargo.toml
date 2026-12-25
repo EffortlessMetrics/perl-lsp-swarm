@@ -152,14 +152,4 @@ required-features = ["incremental"]
 name = "incremental_parse_snapshot"
 required-features = ["incremental"]
 
-# Every case in these two needs its feature. Without this, a default build
-# yields a harness with no cases, which the merge queue rejects.
-[[test]]
-name = "incremental_performance_tests"
-required-features = ["incremental"]
-
-[[test]]
-name = "crash_reproducer_test"
-required-features = ["crash-repros"]
-
 # Edge case test examples

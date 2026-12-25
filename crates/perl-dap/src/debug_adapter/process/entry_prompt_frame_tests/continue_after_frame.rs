@@ -131,7 +131,7 @@ fn run(output: Output) -> TestResult {
 
     let prefix_len = prefix.len();
     let (tx, rx) = sync_channel(1);
-    adapter.start_output_reader_with(PathBuf::from("/tmp"), move |pipe| {
+    adapter.start_output_reader_with(PathBuf::from("/tmp"), None, move |pipe| {
         let (all, all_read) = measured(pipe, sizes);
         let (first, first_read) = measured(all, vec![prefix_len]);
         let _ = tx.send((first_read, all_read));

@@ -12,34 +12,12 @@
 
 use lsp_types::Diagnostic as LspDiagnostic;
 use lsp_types::NumberOrString;
-use perl_lsp_rs_core::tooling::perl_critic::{CriticFindingOrigin, CriticIdentityRegistry};
 
 /// Returns `true` if the code string is a native-critic code (`native.*`).
 /// Other non-`PL*` identities (dead-code rows, codeless rows) are not native
 /// critic rows and must not collapse against a built-in twin.
 pub(crate) fn is_native_critic_code(code: Option<&str>) -> bool {
     code.is_some_and(|c| c.starts_with("native."))
-}
-
-/// Whether the critic identity registry lets `builtin_code` stand for this
-/// native rule.
-///
-/// Sharing a range and severity is not enough: `open(my $fh, "ls |")` is a
-/// two-argument open (`PL401`), a pipe open and possibly an unchecked open, and
-/// only the first is what `PL401` says. A native code the registry does not know
-/// keeps the coincidence collapse.
-fn registry_allows_twin(native_code: &str, builtin_code: &str) -> bool {
-    let entries = CriticIdentityRegistry::entries_for_native_code(native_code);
-    entries.is_empty()
-        || entries.iter().flat_map(|entry| entry.aliases()).any(|alias| {
-            alias.origin() == CriticFindingOrigin::BuiltInDiagnostic && alias.code() == builtin_code
-        })
-}
-
-/// Drop the rows flagged in `absorbed`, which is parallel to `rows`.
-pub(crate) fn drop_absorbed_rows<T>(rows: &mut Vec<T>, absorbed: Vec<bool>) {
-    let mut absorbed = absorbed.into_iter();
-    rows.retain(|_| !absorbed.next().unwrap_or(false));
 }
 
 /// Whether one `(PL* code, native rule id)` pair is a reviewed alias whose
@@ -79,18 +57,13 @@ pub(crate) fn is_upstream_merged_alias_pair(a_code: Option<&str>, b_code: Option
 }
 
 /// Whether two diagnostics at the same `(range, severity)` collapse into one
-/// row: the pair must be one native-critic row and one built-in `PL*` row that
-/// the registry records as its alias, and must not be a reviewed
-/// upstream-merged alias (#11918).
+/// row: the pair must be one native-critic row and one built-in `PL*` row,
+/// and must not be a reviewed upstream-merged alias (#11918).
 pub(crate) fn codes_collapse_pair(a_code: Option<&str>, b_code: Option<&str>) -> bool {
-    let (Some(a), Some(b)) = (a_code, b_code) else {
-        return false;
-    };
-    let (native, builtin) = if is_native_critic_code(a_code) { (a, b) } else { (b, a) };
-    is_native_critic_code(Some(native))
-        && builtin.starts_with("PL")
-        && !is_upstream_merged_alias_pair(a_code, b_code)
-        && registry_allows_twin(native, builtin)
+    let is_builtin = |code: Option<&str>| code.is_some_and(|c| c.starts_with("PL"));
+    let native_builtin_pair = (is_native_critic_code(a_code) && is_builtin(b_code))
+        || (is_builtin(a_code) && is_native_critic_code(b_code));
+    native_builtin_pair && !is_upstream_merged_alias_pair(a_code, b_code)
 }
 
 /// Wire code of an LSP diagnostic, when it carries a string code.
@@ -104,11 +77,10 @@ fn lsp_code_str(code: Option<&NumberOrString>) -> Option<&str> {
 /// Collapse native↔built-in overlap pairs in a projected LSP row list.
 ///
 /// Mirrors the push path's internal-list collapse: stable sort so `PL*` rows
-/// come first at equal `(range, severity)`, then drop each native row whose
-/// built-in twin is in the same group, wherever it sits there. Two distinct
-/// `PL*` rows sharing a range and severity (e.g. PL100 vs PL101 at the same
-/// insertion point) never collapse, because the pair predicate requires exactly
-/// one native code.
+/// come first at equal `(range, severity)`, then drop the native twin of each
+/// adjacent collapse pair. Two distinct `PL*` rows sharing a range and
+/// severity (e.g. PL100 vs PL101 at the same insertion point) never collapse,
+/// because the pair predicate requires exactly one native code.
 pub(crate) fn collapse_overlapping_lsp_diagnostics(diagnostics: &mut Vec<LspDiagnostic>) {
     diagnostics.sort_by(|a, b| {
         let a_native = is_native_critic_code(lsp_code_str(a.code.as_ref()));
@@ -120,19 +92,11 @@ pub(crate) fn collapse_overlapping_lsp_diagnostics(diagnostics: &mut Vec<LspDiag
             b_native,
         ))
     });
-    let absorbed = diagnostics
-        .chunk_by(|a, b| a.range == b.range && a.severity == b.severity)
-        .flat_map(|group| {
-            group.iter().map(|row| {
-                let code = lsp_code_str(row.code.as_ref());
-                group.iter().any(|twin| {
-                    is_native_critic_code(code)
-                        && codes_collapse_pair(code, lsp_code_str(twin.code.as_ref()))
-                })
-            })
-        })
-        .collect();
-    drop_absorbed_rows(diagnostics, absorbed);
+    diagnostics.dedup_by(|a, b| {
+        a.range == b.range
+            && a.severity == b.severity
+            && codes_collapse_pair(lsp_code_str(a.code.as_ref()), lsp_code_str(b.code.as_ref()))
+    });
 }
 
 #[cfg(test)]
@@ -243,42 +207,6 @@ mod tests {
             vec!["PL100".to_string(), "PL101".to_string()],
             "both built-in rows survive; both native twins collapse"
         );
-    }
-
-    #[test]
-    fn lsp_collapse_keeps_a_native_fact_no_builtin_reports() {
-        // PL401 reports the two-argument form; the unchecked result is a
-        // separate failure the registry gives no built-in twin. The distinct
-        // row must survive in every arrival order without shielding the real
-        // PL401 twin from the collapse.
-        let range = Range::new(Position::new(0, 0), Position::new(0, 25));
-        let arrival = ["native.io.unchecked_open_close", "native.io.two_arg_open", "PL401"];
-        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
-            let mut rows: Vec<LspDiagnostic> = order
-                .iter()
-                .map(|index| row(range, DiagnosticSeverity::WARNING, arrival[*index]))
-                .collect();
-            collapse_overlapping_lsp_diagnostics(&mut rows);
-            assert_eq!(
-                codes(&rows),
-                vec!["PL401".to_string(), "native.io.unchecked_open_close".to_string()],
-                "arrival order {order:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn lsp_collapse_keeps_an_aliased_native_fact_whose_own_builtin_is_absent() {
-        // `open(my $fh, "ls |")`: the native pipe rule sees the trailing pipe and
-        // the built-in PL605 does not. PL401 is not its twin and must not hide it.
-        let range = Range::new(Position::new(0, 0), Position::new(0, 21));
-        let mut rows = vec![
-            row(range, DiagnosticSeverity::WARNING, "native.io.pipe_open"),
-            row(range, DiagnosticSeverity::WARNING, "native.io.two_arg_open"),
-            row(range, DiagnosticSeverity::WARNING, "PL401"),
-        ];
-        collapse_overlapping_lsp_diagnostics(&mut rows);
-        assert_eq!(codes(&rows), vec!["PL401".to_string(), "native.io.pipe_open".to_string()]);
     }
 
     #[test]

@@ -118,12 +118,7 @@ pub fn validate_workspace_path(
         // moment the leaf is created. So canonicalize the deepest ancestor that
         // *does* exist, verify that real location is inside the workspace, and
         // only then append the non-existent remainder lexically.
-        //
-        // A dangling link counts as missing there, so follow it first: its
-        // target may be created later, outside the workspace.
-        let followed = follow_dangling_links(&resolved)?;
-        let through_dangling_link = followed != resolved;
-        let (existing_ancestor, remainder) = deepest_existing_ancestor(&followed);
+        let (existing_ancestor, remainder) = deepest_existing_ancestor(&resolved);
         if let Some(ancestor) = existing_ancestor {
             let ancestor_canonical =
                 normalize_filesystem_path(ancestor.canonicalize().map_err(|error| {
@@ -133,7 +128,7 @@ pub fn validate_workspace_path(
                     ))
                 })?);
             if !ancestor_canonical.starts_with(&workspace_canonical) {
-                if through_dangling_link || path_has_symlink_component(&ancestor) {
+                if path_has_symlink_component(&ancestor) {
                     return Err(WorkspacePathError::SymlinkOutsideWorkspace(format!(
                         "Symlink ancestor resolves outside workspace: {} -> {} (workspace: {})",
                         ancestor.display(),
@@ -185,32 +180,6 @@ pub fn validate_workspace_path(
     }
 
     Ok(final_path)
-}
-
-/// Replace links whose target does not exist with that target, so containment
-/// is checked against the place a later file would be created in.
-fn follow_dangling_links(path: &Path) -> Result<PathBuf, WorkspacePathError> {
-    // Far more than a real layout needs; reaching it means a link cycle.
-    const MAX_LINKS: usize = 40;
-
-    let mut current = path.to_path_buf();
-    for _ in 0..MAX_LINKS {
-        let (Some(ancestor), remainder) = deepest_existing_ancestor(&current) else {
-            return Ok(current);
-        };
-        let mut rest = remainder.components();
-        let Some(first) = rest.next() else {
-            return Ok(current);
-        };
-        let Ok(target) = std::fs::read_link(ancestor.join(first)) else {
-            return Ok(current);
-        };
-        current = ancestor.join(target).join(rest.as_path());
-    }
-    Err(WorkspacePathError::SymlinkOutsideWorkspace(format!(
-        "Too many symlinks: {}",
-        path.display()
-    )))
 }
 
 /// Split `path` into its deepest existing ancestor and the remaining
@@ -1236,32 +1205,6 @@ mod tests {
     fn test_normalize_filesystem_path_strips_verbatim_prefix() {
         let normalized = normalize_filesystem_path(PathBuf::from(r"\\?\C:\workspace\lib\Foo.pm"));
         assert_eq!(normalized, PathBuf::from(r"C:\workspace\lib\Foo.pm"));
-    }
-
-    /// A link to a place that does not exist yet still points there.
-    #[test]
-    #[cfg(unix)]
-    fn dangling_symlink_is_judged_by_its_target() -> TestResult {
-        use std::os::unix::fs::symlink;
-        let workspace = tempfile::tempdir()?;
-        let outside = tempfile::tempdir()?;
-        let root = workspace.path();
-        symlink(outside.path().join("later.pl"), root.join("escape"))?;
-        symlink("escape", root.join("chained"))?;
-        symlink("../later.pl", root.join("relative"))?;
-        symlink("build/later.pl", root.join("inside"))?;
-        symlink("cycle", root.join("cycle"))?;
-
-        for name in ["escape", "escape/child.pl", "chained", "relative", "cycle"] {
-            let result = validate_workspace_path(&PathBuf::from(name), root);
-            assert!(
-                matches!(result, Err(WorkspacePathError::SymlinkOutsideWorkspace(_))),
-                "{name} must be rejected, got {result:?}"
-            );
-        }
-        let inside = validate_workspace_path(&PathBuf::from("inside"), root)?;
-        assert_eq!(inside, normalize_filesystem_path(root.canonicalize()?).join("build/later.pl"));
-        Ok(())
     }
 
     /// Regression: an existing symlink ancestor that escapes the workspace must

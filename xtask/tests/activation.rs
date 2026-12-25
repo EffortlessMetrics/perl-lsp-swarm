@@ -77,9 +77,7 @@ const EXPECTED_CLASS_COUNTS: &[(&str, usize)] = &[
     ("product", 18),
     ("preview", 2),
     ("compatibility_shim", 1),
-    // 27 -> 28: `perl-lsp-ux-tests/cold-index-proof` (#16650), usage-proven
-    // because every cfg site is under tests/.
-    ("test_api", 28),
+    ("test_api", 27),
     ("lab", 21),
     ("oracle", 1),
     // 15 -> 16: `perl-ripr-facts/ripr_facts_benchmark` [[bench]] target
@@ -133,8 +131,7 @@ const EXPECTED_DERIVATION: &[(&str, usize, usize)] = &[
     // (perllsp full/slim composition, perl-lsp-rs product gates,
     // perl-lsp-perltidy engine). None declares test-only intent by name or
     // usage, so emitted rows remain unchanged.
-    // 96/27 -> 97/28: `perl-lsp-ux-tests/cold-index-proof` (#16650).
-    ("cargo-test-features", 97, 28),
+    ("cargo-test-features", 96, 27),
     ("fuzz-targets", 21, 21),
     ("override", 2, 2),
 ];
@@ -802,11 +799,9 @@ fn every_test_api_row_records_which_signal_classified_it() -> TestResult {
     // signal note as an error, and a split that drifted is the same kind of
     // finding about the same inventory. A panic here would report it through a
     // different channel than the row-level failure it sits beside.
-    // 14/13 -> 14/14: `perl-lsp-ux-tests/cold-index-proof` (#16650) is
-    // usage-classified: every cfg site is under tests/.
-    if (by_name, by_usage) != (14, 14) {
+    if (by_name, by_usage) != (14, 13) {
         return Err(format!(
-            "test_api signal split drifted: expected 14 by name and 14 by usage, \
+            "test_api signal split drifted: expected 14 by name and 13 by usage, \
              read {by_name} by name and {by_usage} by usage"
         )
         .into());

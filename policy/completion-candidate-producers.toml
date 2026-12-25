@@ -215,11 +215,7 @@ outcome_owner = "#10230"
 # The later request-dispatch and Dancer2 edits are behavior-preserving Rust 1.100
 # lint repairs. The same 41 files, 60 producers, 18 classes, and existing evidence,
 # identity, completeness, and migration ceilings remain current.
-# Re-anchor 2026-12-25: documentation only. Four public functions in
-# completion.rs gained rustdoc sections and examples; no code line changed
-# under the scan roots, so no producer was added, removed, or re-channeled and
-# every row is unchanged. Projection diff is digest-only.
-source_digest = "sha256:d76419735bba8982b69c3c60e38a2bbad9f6b5909e88a1f239e953220c758484"
+source_digest = "sha256:21e0f9b8d51e0b5c955651f6e6b54fab424dbf58c8307c34c8b5c23345108094"
 
 [[delegations]]
 module = "dancer2"

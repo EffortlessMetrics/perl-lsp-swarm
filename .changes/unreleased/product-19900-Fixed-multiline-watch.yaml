@@ -1,0 +1,9 @@
+project: product
+component: Editor behavior
+kind: Fixed
+body: "Watching or evaluating a string that contains newlines now shows the whole string instead of its last piece."
+time: 2026-12-25T07:00:00Z
+custom:
+  PR: "19917"
+  Slug: multiline-watch
+  Breaking: "no"

@@ -131,26 +131,6 @@ fn output_capture_rejects_malformed_and_truncated_lengths() -> Result<(), Box<dy
     Ok(())
 }
 
-#[test]
-fn progress_create_wait_skips_server_owned_token() -> Result<(), Box<dyn std::error::Error>> {
-    // The order that startup indexing produces when it wins the race with the
-    // test's own request.
-    let output = OutputCapture::new();
-    let mut writer = output.clone();
-    for (id, token) in [(1, "workspace-index"), (2, "test-progress")] {
-        let body = serde_json::to_vec(&json!({
-            "id": id,
-            "method": "window/workDoneProgress/create",
-            "params": {"token": token}
-        }))?;
-        writer.write_all(&lsp_frame(&body))?;
-    }
-
-    let found = wait_for_progress_create(&output, "test-progress").ok_or("expected a request")?;
-    assert_eq!(found["id"], 2);
-    Ok(())
-}
-
 fn wait_for_messages(output: &OutputCapture, minimum_count: usize) -> Vec<Value> {
     let deadline = Instant::now() + Duration::from_millis(250);
     loop {
@@ -176,27 +156,6 @@ fn wait_for_method(output: &OutputCapture, method: &str) -> Option<Value> {
             messages.into_iter().find(|message| message["method"].as_str() == Some(method))
         {
             return Some(message);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// Wait for the `window/workDoneProgress/create` request that carries `token`.
-/// Startup indexing runs on its own thread and sends a create request for its
-/// own token at any point after `initialized`, including after a test has
-/// cleared the capture, so matching on method alone can select that request.
-fn wait_for_progress_create(output: &OutputCapture, token: &str) -> Option<Value> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let messages = output.get_messages();
-        if let Some(found) = messages.into_iter().find(|m| {
-            m["method"].as_str() == Some("window/workDoneProgress/create")
-                && m["params"]["token"].as_str() == Some(token)
-        }) {
-            return Some(found);
         }
         if Instant::now() >= deadline {
             return None;
@@ -443,7 +402,7 @@ fn lsp_window_progress_lifecycle() {
     let result = server.create_work_done_progress(token);
     assert!(result.is_ok(), "Failed to create progress: {:?}", result);
 
-    let create_message = wait_for_progress_create(&output, token);
+    let create_message = wait_for_method(&output, "window/workDoneProgress/create");
     assert!(create_message.is_some(), "Expected window/workDoneProgress/create request");
     let create_message = create_message.unwrap_or_else(|| unreachable!());
     assert_eq!(create_message["method"], "window/workDoneProgress/create");

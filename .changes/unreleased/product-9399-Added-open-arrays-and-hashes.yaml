@@ -1,0 +1,9 @@
+project: product
+component: Editor behavior
+kind: Added
+body: "Small arrays and hashes can now be opened in the debugger's Variables view. Larger, tied and nested ones still show only their type."
+time: 2026-12-25T07:00:00Z
+custom:
+  PR: "19917"
+  Slug: open-arrays-and-hashes
+  Breaking: "no"

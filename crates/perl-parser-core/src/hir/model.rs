@@ -1863,8 +1863,6 @@ pub struct PragmaStateFact {
     pub warnings: bool,
     /// Warning categories explicitly disabled in this state.
     pub disabled_warning_categories: Vec<String>,
-    /// Warning categories enabled one by one while global warnings are off.
-    pub enabled_warning_categories: Vec<String>,
     /// Effective feature names in this state.
     pub features: Vec<String>,
     /// How this fact was produced.
@@ -1883,11 +1881,7 @@ impl PragmaStateFact {
     /// Whether warnings are active for a category in this state.
     #[must_use]
     pub fn warning_active(&self, category: &str) -> bool {
-        if self.warnings {
-            !self.disabled_warning_categories.iter().any(|name| name == category)
-        } else {
-            self.enabled_warning_categories.iter().any(|name| name == category)
-        }
+        self.warnings && !self.disabled_warning_categories.iter().any(|name| name == category)
     }
 
     /// Whether a feature is active in this state.

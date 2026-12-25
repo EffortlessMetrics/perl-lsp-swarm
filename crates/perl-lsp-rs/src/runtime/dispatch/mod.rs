@@ -45,7 +45,6 @@
 //! - Enhanced error responses include method context for debugging
 
 mod ast_explorer;
-mod binary_identity;
 mod cancellation;
 mod experimental;
 mod formatting_policy;

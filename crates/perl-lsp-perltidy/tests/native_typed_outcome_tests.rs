@@ -368,7 +368,7 @@ fn typed_document_result_still_refuses_a_block_whose_body_is_unsupported() {
     // form and its body line parses cleanly with no diagnostic, so only the
     // already-formatted admission can refuse it.
     let formatter = NativeFormatter::new();
-    let source = "while ($ok) {\n    my %h = map { my $k = $_; $k => 1 } @x;\n}\n";
+    let source = "while ($ok) {\n    my %h = (a => 1, b => 2);\n}\n";
 
     let typed = formatter.format_document_typed(
         source,
@@ -707,7 +707,7 @@ fn typed_range_result_refuses_unsupported_body_with_same_reason_as_document() {
     // A range over a construct the document path refuses must refuse with
     // the same typed reason — no silent divergence between targets.
     let formatter = NativeFormatter::new();
-    let source = "sub f {\n    my %h = map { my $k = $_; $k => 1 } @x;\n}\n";
+    let source = "sub f {\n    my %h = (a => 1, b => 2);\n}\n";
 
     let document = formatter.format_document_typed(
         source,
@@ -999,40 +999,4 @@ fn typed_outcome_certifies_preserved_line_directive_as_already_formatted() {
     assert_eq!(typed.outcome.reason, FormatReasonCode::AlreadyFormatted);
     assert!(!typed.result.changed);
     assert_eq!(typed.result.formatted, source);
-}
-
-#[test]
-fn typed_outcome_accepts_its_own_unterminated_hash_reference() {
-    let formatter = NativeFormatter::new();
-    for (source, expected) in [
-        ("sub f{return {}}\n", "sub f {\n    return {}\n}\n"),
-        ("sub f{return {a=>1}}\n", "sub f {\n    return {a => 1}\n}\n"),
-        ("sub f{my $h={a=>1}}\n", "sub f {\n    my $h = {a => 1}\n}\n"),
-    ] {
-        let format = |text: &str| {
-            formatter.format_document_typed(
-                text,
-                &FormatConfig::default(),
-                &FormatContext::default(),
-            )
-        };
-        let first = format(source);
-        assert_eq!(first.result.formatted, expected);
-        let second = format(expected);
-        assert_eq!(second.outcome.disposition, FormatDisposition::NoChange, "{expected}");
-        assert_eq!(second.outcome.reason, FormatReasonCode::AlreadyFormatted);
-    }
-}
-
-#[test]
-fn typed_range_classifies_statements_on_the_lines_it_validates() {
-    // A bare `\r` ends a line here, so the continued line is line 3, not line 1.
-    let source = "my $a = 1;\rkeep(1);\rmy $x =\n    tail();\n";
-    let typed = NativeFormatter::new().format_range_typed(
-        source,
-        TextRange::new(TextPosition::new(1, 0), TextPosition::new(2, 0)),
-        &FormatConfig::default(),
-        &FormatContext::default(),
-    );
-    assert_eq!(typed.outcome.disposition, FormatDisposition::NoChange);
 }

@@ -1,9 +1,0 @@
-project: product
-component: Developer experience
-kind: Changed
-body: The perllsp page on docs.rs and crates.io is now the product guide, covering installation, editor setup, project configuration, limits, and troubleshooting, and project badges link to it.
-time: 2026-12-24T23:59:00Z
-custom:
-  PR: "19823"
-  Slug: perllsp-docs-front-door
-  Breaking: "no"

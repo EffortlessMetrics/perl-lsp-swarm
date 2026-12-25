@@ -243,9 +243,6 @@ impl LspServer {
 
             let documents = self.documents_guard();
             if let Some(doc) = self.get_document(&documents, uri) {
-                let Some(text) = doc.text_for_user_answers() else {
-                    return Ok(Some(json!([])));
-                };
                 let offset = self.pos16_to_offset(doc, line, character);
 
                 // Try AST-based approach first
@@ -256,7 +253,7 @@ impl LspServer {
 
                     // Prepare type hierarchy at the position
                     if let Some(items) = provider
-                        .prepare_with_cancellation(ast, text, offset, &is_cancelled)
+                        .prepare_with_cancellation(ast, &doc.text, offset, &is_cancelled)
                         .map_err(|_| crate::protocol::request_cancelled_error())?
                     {
                         let lsp_items: Vec<Value> = items
@@ -309,7 +306,7 @@ impl LspServer {
 
                 // Find all subs and packages with their positions
                 let mut exact_sub: Option<(String, usize, usize)> = None;
-                for cap in sub_regex.captures_iter(text) {
+                for cap in sub_regex.captures_iter(&doc.text) {
                     if is_cancelled() {
                         return Err(crate::protocol::request_cancelled_error());
                     }
@@ -345,7 +342,7 @@ impl LspServer {
 
                 // Check packages
                 let mut exact_pkg: Option<(String, usize, usize)> = None;
-                for cap in package_regex.captures_iter(text) {
+                for cap in package_regex.captures_iter(&doc.text) {
                     if is_cancelled() {
                         return Err(crate::protocol::request_cancelled_error());
                     }

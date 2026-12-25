@@ -378,12 +378,6 @@ pub(crate) const REGISTRY: &[MethodDescriptor] = &[
         LifecyclePhase::Anytime,
     ),
     ext(
-        "perl/binaryIdentity",
-        EnvelopeKind::Request,
-        MethodDirection::ClientToServer,
-        LifecyclePhase::RequiresInitialized,
-    ),
-    ext(
         "perl/showAst",
         EnvelopeKind::Request,
         MethodDirection::ClientToServer,

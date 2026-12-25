@@ -103,7 +103,7 @@ void test('Linux first-hour byte leaf uses one standalone stable leg and retains
   const source = readWorkflow('vscode-current-source-linux-smoke.yml');
   assertManualSmoke(source);
   const start = source.indexOf('- name: Run installed first-hour byte leaf under Xvfb');
-  const end = source.indexOf('- name: Run two-root definition smoke', start);
+  const end = source.indexOf('- name: Record exact-subject scheduling result', start);
   assert.ok(start > 0 && end > start);
   const step = source.slice(start, end);
   assert.match(step, /matrix\.vscode_version == 'stable'/);
@@ -121,25 +121,6 @@ void test('Linux first-hour byte leaf uses one standalone stable leg and retains
     /PERL_LSP_(?:CANDIDATE_ID|ARTIFACT_SET_ID|CANDIDATE_ARTIFACT_MANIFEST|CONSTRUCT_CANDIDATE_MANIFEST|TEST_EXPLORER_JOURNEY):/,
   );
   assert.match(source, /path: target\/receipts\/vscode-smoke\/\*\*/);
-});
-
-void test('Linux smoke runs the two-root definition observer on every VS Code leg', () => {
-  const source = readWorkflow('vscode-current-source-linux-smoke.yml');
-  const start = source.indexOf('- name: Run two-root definition smoke under Xvfb');
-  const end = source.indexOf('- name: Record exact-subject scheduling result', start);
-  assert.ok(start > 0 && end > start);
-  const step = source.slice(start, end);
-  assert.match(step, /if: \$\{\{ always\(\) && steps\.build\.outcome == 'success' \}\}/);
-  assert.match(step, /PERL_LSP_FIRST_HOUR_SERVER_PATH:.*\/release\/perllsp/);
-  assert.match(step, /PERL_LSP_SERVER_SOURCE_SHA: \$\{\{ env\.PERL_LSP_SMOKE_SUBJECT_SHA \}\}/);
-  assert.match(
-    step,
-    /PERL_LSP_SMOKE_RECEIPTS_DIR:.*\/target\/receipts\/vscode-smoke\/workspace-capabilities/,
-  );
-  assert.match(step, /run: xvfb-run -a npm run test:workspace-capabilities -- --multi-root-only/);
-  // The runner refuses non-default server tuning and selectors that replace the first-hour suite.
-  assert.doesNotMatch(step, /PERL_LSP_(?:E2E|EAGER_WORKSPACE_INDEXING):/);
-  assert.doesNotMatch(step, /PERL_LSP_(?:CONSTRUCT_CANDIDATE_MANIFEST|\w+_SMOKE):/);
 });
 
 void test('installed current-source smoke keeps E2E tuning but enables normal diagnostics', () => {

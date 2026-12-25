@@ -151,15 +151,10 @@ impl TcpAttachSession {
     /// returned.
     pub fn disconnect(&mut self) -> Result<()> {
         self.reader_retirement.retire();
-        let shutdown_result = self.stream.take().map(|s| s.shutdown(std::net::Shutdown::Both));
+        let shutdown_result =
+            self.stream.take().map(|stream| stream.shutdown(std::net::Shutdown::Both)).transpose();
         self.set_connected(false);
-        match shutdown_result {
-            // macOS reports this when the debugger closed its end first.
-            Some(Err(error)) if error.kind() != std::io::ErrorKind::NotConnected => {
-                return Err(error.into());
-            }
-            _ => {}
-        }
+        shutdown_result?;
         tracing::info!("Disconnected from Perl debugger");
         Ok(())
     }

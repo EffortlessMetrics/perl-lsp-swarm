@@ -1,8 +1,8 @@
 use crate::{
-    PragmaState, add_disabled_warning_category, add_enabled_warning_category,
-    admitted_vstring_version, apply_builtin_imports_if_changed, apply_feature_state,
-    conditional_pragma_target, enable_effective_version_semantics, looks_like_version_literal,
-    normalized_pragma_token, parse_perl_version, pragma_arg_items,
+    PragmaState, add_disabled_warning_category, admitted_vstring_version,
+    apply_builtin_imports_if_changed, apply_feature_state, conditional_pragma_target,
+    enable_effective_version_semantics, looks_like_version_literal, normalized_pragma_token,
+    parse_perl_version, pragma_arg_items,
 };
 use std::ops::Range;
 
@@ -267,91 +267,28 @@ fn apply_use_warnings(
     push_state(range, state, ranges);
 }
 
-/// Apply `use warnings LIST` in list order, as `warnings->import` does.
-///
-/// A named category never turns on the global flag. Fatality is not modeled:
-/// a list with `FATAL`/`NONFATAL` or a dynamic item claims no category as
-/// enabled, but it still ends an earlier disable of the categories it names.
 fn enable_warnings_categories(args: &[String], state: &mut PragmaState) {
-    let items = warning_list_items(args);
-    if args.is_empty() || matches!(items.as_slice(), [only] if is_fatality_marker(only)) {
-        activate_global_warnings(state);
-        return;
-    }
+    state.warnings = true;
 
-    let claims_exact_subset =
-        items.iter().all(|item| is_warning_category(item.strip_prefix('-').unwrap_or(item)));
-
-    for item in &items {
-        if item == "all" {
-            activate_global_warnings(state);
-        } else if let Some(removed) = item.strip_prefix('-') {
-            disable_warning_category(state, removed);
-        } else if is_warning_category(item) {
-            state.disabled_warning_categories.retain(|disabled| disabled != item);
-            if claims_exact_subset && !state.warnings {
-                add_enabled_warning_category(state, item);
-            }
-        }
-    }
-}
-
-/// Apply `no warnings LIST` in list order, as `warnings->unimport` does.
-fn disable_warnings_categories(args: &[String], state: &mut PragmaState) {
-    let items = warning_list_items(args);
-    if args.is_empty() || matches!(items.as_slice(), [only] if only == "FATAL") {
-        deactivate_all_warnings(state);
+    if args.is_empty() {
         state.disabled_warning_categories.clear();
         return;
     }
 
-    for item in &items {
-        disable_warning_category(state, item);
+    for arg in args {
+        for category in pragma_arg_items(arg) {
+            if category == "all" {
+                // `use warnings 'all'` re-enables every category, exactly like a
+                // bare `use warnings`. Clearing the disabled set keeps the list
+                // accurate so a later per-category query does not read a stale
+                // `disabled_warning_categories` entry as still disabled after the
+                // blanket re-enable.
+                state.disabled_warning_categories.clear();
+            } else {
+                state.disabled_warning_categories.retain(|disabled| disabled != &category);
+            }
+        }
     }
-}
-
-fn disable_warning_category(state: &mut PragmaState, category: &str) {
-    if category == "all" {
-        deactivate_all_warnings(state);
-    } else if is_warning_category(category) {
-        state.enabled_warning_categories.retain(|enabled| enabled != category);
-        // Recorded even while the global flag is off: consumers read this list
-        // as an explicit opt-out from a category.
-        add_disabled_warning_category(state, category);
-    }
-}
-
-fn activate_global_warnings(state: &mut PragmaState) {
-    state.warnings = true;
-    state.disabled_warning_categories.clear();
-    state.enabled_warning_categories.clear();
-}
-
-/// Turn every category off. Explicit per-category disables stay recorded, so
-/// `no warnings 'all'` cannot bring back a hint the author opted out of.
-fn deactivate_all_warnings(state: &mut PragmaState) {
-    state.warnings = false;
-    state.enabled_warning_categories.clear();
-}
-
-/// Flatten a `warnings` argument list, dropping list punctuation.
-fn warning_list_items(args: &[String]) -> Vec<String> {
-    args.iter()
-        .flat_map(|arg| pragma_arg_items(arg))
-        .filter(|item| !matches!(item.as_str(), "" | "," | "=>" | "(" | ")"))
-        .collect()
-}
-
-fn is_fatality_marker(item: &str) -> bool {
-    matches!(item, "FATAL" | "NONFATAL")
-}
-
-/// Whether `item` is a literal category name rather than a fatality marker or
-/// a dynamic expression such as `$category`.
-fn is_warning_category(item: &str) -> bool {
-    !item.is_empty()
-        && !is_fatality_marker(item)
-        && item.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | ':'))
 }
 
 fn apply_no_warnings(
@@ -361,15 +298,31 @@ fn apply_no_warnings(
     ranges: &mut Vec<(Range<usize>, PragmaState)>,
 ) {
     let warnings_before = state.warnings;
-    let disabled_before = state.disabled_warning_categories.clone();
-    let enabled_before = state.enabled_warning_categories.clone();
+    let had_disabled_before = !state.disabled_warning_categories.is_empty();
+    let before = state.disabled_warning_categories.len();
     disable_warnings_categories(args, state);
 
-    if state.warnings != warnings_before
-        || state.disabled_warning_categories != disabled_before
-        || state.enabled_warning_categories != enabled_before
-    {
+    let changed = if args.is_empty() {
+        warnings_before || had_disabled_before
+    } else {
+        state.disabled_warning_categories.len() != before
+    };
+    if changed {
         push_state(range, state, ranges);
+    }
+}
+
+fn disable_warnings_categories(args: &[String], state: &mut PragmaState) {
+    if args.is_empty() {
+        state.warnings = false;
+        state.disabled_warning_categories.clear();
+        return;
+    }
+
+    for arg in args {
+        for category in pragma_arg_items(arg) {
+            add_disabled_warning_category(state, &category);
+        }
     }
 }
 
