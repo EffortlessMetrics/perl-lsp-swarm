@@ -61,6 +61,8 @@ interface CriticResult {
 
 interface CriticView {
   readonly diagnostics: string[];
+  /** Every diagnostic from any source, so a finding under an unknown name still shows up. */
+  readonly allDiagnostics: string[];
   readonly command: string[];
   readonly summary: string;
   readonly fixes: string[];
@@ -81,6 +83,16 @@ function criticDiagnostics(uri: vscode.Uri): string[] {
     .map((entry) => {
       const { line, character } = entry.range.start;
       return `${codeOf(entry)}@${line + 1}:${character + 1} ${entry.message}`;
+    })
+    .sort();
+}
+
+function allDiagnostics(uri: vscode.Uri): string[] {
+  return vscode.languages
+    .getDiagnostics(uri)
+    .map((entry) => {
+      const { line, character } = entry.range.start;
+      return `${entry.source ?? ''} ${codeOf(entry)}@${line + 1}:${character + 1} ${entry.message}`;
     })
     .sort();
 }
@@ -106,15 +118,16 @@ async function runCritic(uri: vscode.Uri): Promise<CriticResult> {
 
 suite('Installed native critic', function () {
   this.timeout(240_000);
+  const checks = this.tests;
 
   const observations: ReceiptValue = {};
   const tools = new OptionalPerlTools();
   let installed: InstalledExtension;
   let document: vscode.TextDocument;
   let absent: CriticView | undefined;
-  let failed = false;
   const unopened = path.join(workspaceRoot(), 'native_critic_unopened.pl');
   const opened = path.join(workspaceRoot(), 'native_critic.pl');
+  const profile = path.join(workspaceRoot(), 'retired_critic_profile.ini');
 
   async function waitForFindings(count: number): Promise<void> {
     let previous = '';
@@ -148,6 +161,7 @@ suite('Installed native critic', function () {
     const summary = /\[critic\] native_critic\.pl: [^\n]+/.exec(written)?.[0].trim() ?? '';
 
     const diagnostics = criticDiagnostics(document.uri);
+    const everything = allDiagnostics(document.uri);
     const command = commandFindings(await runCritic(document.uri));
     const target = vscode.languages
       .getDiagnostics(document.uri)
@@ -171,6 +185,7 @@ suite('Installed native critic', function () {
 
     return {
       diagnostics,
+      allDiagnostics: everything,
       command,
       summary,
       fixes,
@@ -191,17 +206,13 @@ suite('Installed native critic', function () {
     await installed.api.waitForActiveDocumentReady(document.uri.toString(), 60_000);
   });
 
-  teardown(function () {
-    failed ||= this.currentTest?.state === 'failed';
-  });
-
   suiteTeardown(async () => {
     try {
       if (installed) {
         writeCheckReceipt(
           'native_only_critic',
           installed,
-          failed ? 'failed' : 'completed',
+          checks.every((check) => check.state === 'passed') ? 'completed' : 'failed',
           observations,
         );
       }
@@ -211,7 +222,7 @@ suite('Installed native critic', function () {
       await config.update('perlcritic.profile', undefined, vscode.ConfigurationTarget.Global);
       await vscode.commands.executeCommand('workbench.action.files.revert');
       await vscode.commands.executeCommand('workbench.action.closeAllEditors');
-      for (const file of [opened, unopened]) fs.rmSync(file, { force: true });
+      for (const file of [opened, unopened, profile]) fs.rmSync(file, { force: true });
     }
   });
 
@@ -268,13 +279,25 @@ suite('Installed native critic', function () {
     assert.ok(absent, 'needs the result without the setting');
     const config = (): vscode.WorkspaceConfiguration =>
       vscode.workspace.getConfiguration('perl-lsp');
-    const profile = path.join(workspaceRoot(), '.perlcriticrc');
+    // A server that still read this profile would drop findings. Its name is not one that Perl::Critic
+    // finds by itself, so only the setting can lead to it.
+    fs.writeFileSync(
+      profile,
+      [
+        'severity = 5',
+        `exclude = ${EXPECTED.map((finding) => finding.split('@')[0]).join(' ')} ProhibitStringyEval ProhibitBacktickOperators`,
+        '[-BuiltinFunctions::ProhibitStringyEval]',
+        '[-InputOutput::ProhibitBacktickOperators]',
+        '',
+      ].join('\n'),
+    );
     const start = (await perlOutput()).length;
     await config().update('perlcritic.profile', profile, vscode.ConfigurationTarget.Global);
     const notice = await perlOutputAfter(start, /perlcritic\.profile/);
     observations.retired_profile = notice;
     assert.match(notice, /ignored|inert|no effect/i);
     assert.equal(config().inspect('perlcritic.profile')?.globalValue, profile);
+    await restartServer(installed, document);
     assert.deepEqual(await observe(), absent, 'the retired setting must not change results');
   });
 });

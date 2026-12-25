@@ -37,11 +37,11 @@ function row(health: HealthCheck, label: string): { status: string; detail: stri
 
 suite('Installed health check without optional tools', function () {
   this.timeout(180_000);
+  const checks = this.tests;
 
   const observations: ReceiptValue = {};
   const tools = new OptionalPerlTools();
   let installed: InstalledExtension;
-  let failed = false;
 
   async function runHealthCheck(): Promise<{ health: HealthCheck; output: string }> {
     const start = (await perlOutput()).length;
@@ -109,17 +109,13 @@ suite('Installed health check without optional tools', function () {
     await openWithPackagedServer(installed, file);
   });
 
-  teardown(function () {
-    failed ||= this.currentTest?.state === 'failed';
-  });
-
   suiteTeardown(async () => {
     try {
       if (installed) {
         writeCheckReceipt(
           'doctor_optional_tools',
           installed,
-          failed ? 'failed' : 'completed',
+          checks.every((check) => check.state === 'passed') ? 'completed' : 'failed',
           observations,
         );
       }

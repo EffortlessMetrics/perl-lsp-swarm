@@ -19,8 +19,8 @@ import { pathsEquivalent, withTimeout, type ReceiptValue } from './journeySuppor
  *
  * Each test makes one real request, checks what came back, and then checks what the user can be
  * told about it: the message the editor shows, plus the explanation from `Perl: Explain Provider
- * Result`. The wording is not fixed here. Each state must only name itself, not claim to be a
- * stronger one, and differ from the other six.
+ * Result`. The wording is not fixed here. Each state must name itself and differ from the other six,
+ * and the not-ready, empty and fallback states must not claim the confidence of an exact answer.
  */
 
 const SOURCE = [
@@ -104,6 +104,7 @@ function writeFillerModules(library: string): void {
 
 suite('Installed result states', function () {
   this.timeout(300_000);
+  const checks = this.tests;
 
   const observations: Record<string, ReceiptValue> = {};
   const told = new Map<ResultState, Told>();
@@ -112,7 +113,6 @@ suite('Installed result states', function () {
   const mathModule = path.join(library, 'ResultStates', 'Math.pm');
   let installed: InstalledExtension;
   let document: vscode.TextDocument;
-  let failed = false;
 
   function positionOf(text: string, offset = 1): vscode.Position {
     const index = SOURCE.indexOf(text);
@@ -196,17 +196,13 @@ suite('Installed result states', function () {
     document = await openWithPackagedServer(installed, source);
   });
 
-  teardown(function () {
-    failed ||= this.currentTest?.state === 'failed';
-  });
-
   suiteTeardown(async () => {
     try {
       if (installed) {
         writeCheckReceipt(
           'result_state_distinctions',
           installed,
-          failed ? 'failed' : 'completed',
+          checks.every((check) => check.state === 'passed') ? 'completed' : 'failed',
           observations,
         );
       }
@@ -257,6 +253,7 @@ suite('Installed result states', function () {
     assert.ok(pathsEquivalent(target.file, mathModule), JSON.stringify(found));
     assert.equal(target.line, 5);
     assert.match(text, /answered|found/i);
+    assert.doesNotMatch(text, /not (answered|found)|\bno (result|definition|match|target)/i);
   });
 
   test('empty: a definition with no target says that nothing was found', async () => {
