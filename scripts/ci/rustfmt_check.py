@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import deque
+from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -42,6 +42,7 @@ DEFAULT_MAX_METADATA_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_MANIFESTS = 512
 DEFAULT_MAX_TARGETS = 4096
 DEFAULT_MAX_FINDINGS = 1024
+MAX_FORMATTER_WORKERS = 4
 DEFAULT_RECEIPT = Path("target/receipts/rustfmt/rustfmt-check.json")
 
 
@@ -689,6 +690,7 @@ def formatter_runs(
     manifests: list[dict[str, object]],
     runner: Runner,
     *,
+    targets: Sequence[dict[str, object]],
     cargo: Path,
     root: Path,
     env: dict[str, str],
@@ -730,23 +732,30 @@ def formatter_runs(
         available = len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
         available = os.cpu_count() or 1
-    workers = max(1, min(4, available, len(manifests)))
+    workers = max(1, min(MAX_FORMATTER_WORKERS, available, len(manifests)))
     if workers == 1:
         yield from map(check, manifests)
         return
-    # Bound retained output even when the first package finishes last. Allow
-    # one extra batch to keep the workers busy behind a slow package.
-    pending = deque()
+    # Overlap large packages using the validated inventory, without another
+    # Cargo probe. Stable ties keep inventory order. Reserve at least one
+    # slot for the next ordinary manifest so it can always be consumed.
+    window = 2 * workers
+    counts = Counter(target["manifest"] for target in targets)
+    indices = range(len(manifests))
+    ranked = sorted(indices, key=lambda i: counts[manifests[i]["manifest"]], reverse=True)
+    first = ranked[:min(MAX_FORMATTER_WORKERS, window - 1)]
+    schedule = iter(first + [i for i in indices if i not in first])
+    pending = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for manifest in manifests:
-            try:
-                pending.append(pool.submit(check, manifest))
-            except RuntimeError as error:
-                raise InstrumentError(f"could not schedule formatter: {error}") from error
-            if len(pending) == 2 * workers:
-                yield pending.popleft().result()
-        for future in pending:
-            yield future.result()
+        for i in indices:
+            for position in schedule:
+                try:
+                    pending[position] = pool.submit(check, manifests[position])
+                except RuntimeError as error:
+                    raise InstrumentError(f"could not schedule formatter: {error}") from error
+                if len(pending) == window:
+                    break
+            yield pending.pop(i).result()
 
 
 def execute(args: argparse.Namespace) -> tuple[dict[str, object], int]:
@@ -849,7 +858,9 @@ def execute(args: argparse.Namespace) -> tuple[dict[str, object], int]:
     findings: list[dict[str, object]] = []
     instrument_failures: list[dict[str, object]] = []
     findings_truncated = False
-    for row, row_findings in formatter_runs(manifests, runner, cargo=args.cargo, root=root, env=env):
+    for row, row_findings in formatter_runs(
+        manifests, runner, targets=targets, cargo=args.cargo, root=root, env=env
+    ):
         runs.append(row)
         if row_findings and len(findings) + len(row_findings) > args.max_findings:
             if not findings_truncated:
