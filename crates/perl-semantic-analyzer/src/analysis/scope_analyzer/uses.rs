@@ -327,20 +327,6 @@ fn quoted_text(literal: &str) -> &str {
     chars.as_str()
 }
 
-/// Whether `node` directly follows the word `keyword`, outside a comment.
-///
-/// The parser splits `|| goto LABEL` and `import Some::Class` into two
-/// statements, so only the source shows what the word belongs to.
-pub(super) fn follows_keyword(code: &str, node: &Node, keyword: &str) -> bool {
-    let before = code.get(..node.location.start).unwrap_or_default();
-    let head = before.trim_end();
-    head.len() < before.len()
-        && head.strip_suffix(keyword).is_some_and(|rest| {
-            !rest.ends_with(|c: char| c.is_alphanumeric() || "_$@%&*>:".contains(c))
-                && !rest.rsplit('\n').next().is_some_and(|line| line.contains('#'))
-        })
-}
-
 /// Whether `arg` is the mode of an `open` that duplicates the bareword handle
 /// after it, as in `open(my $copy, ">&", STDERR)`. Perl allows only these two.
 fn is_duplicating_mode(arg: &Node) -> bool {
@@ -365,7 +351,7 @@ fn is_legal_bareword_position(
         return true;
     }
 
-    if follows_keyword(code, node, "goto") || follows_keyword(code, node, "import") {
+    if context.visible_subs.follows_split_keyword(code, node) {
         return true;
     }
 
@@ -416,7 +402,7 @@ fn is_legal_bareword_position(
                         .is_some_and(|text| text.trim_end().ends_with('('))
                     && !code
                         .get(node.location.end..)
-                        .is_some_and(|text| text.trim_start().starts_with(')'))
+                        .is_some_and(|text| text.trim_start().starts_with([')', '#']))
                 {
                     return false;
                 }

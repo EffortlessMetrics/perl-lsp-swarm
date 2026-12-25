@@ -6,7 +6,6 @@
 //! unknown rather than wrong.
 
 use super::split_variable_name;
-use super::uses::follows_keyword;
 use crate::ast::{Node, NodeKind};
 use perl_module::resolve_known_export_tag;
 use std::collections::{HashMap, HashSet};
@@ -265,6 +264,9 @@ pub(super) struct VisibleSubs {
     loads_modules_from: Option<usize>,
     /// Bareword filehandles the file opens or names as a glob (`*OUT`).
     filehandles: HashSet<String>,
+    /// End offsets of the words `goto` and `import` where the parser split
+    /// `|| goto LABEL` or `import Some::Class` into two statements.
+    split_keyword_ends: HashSet<usize>,
 }
 
 /// The first word of an argument list, which the parser wraps for
@@ -322,6 +324,13 @@ impl VisibleSubs {
         }
     }
 
+    /// Whether `node` is the label or class name that belongs to a `goto` or
+    /// `import` just before it.
+    pub(super) fn follows_split_keyword(&self, code: &str, node: &Node) -> bool {
+        code.get(..node.location.start)
+            .is_some_and(|before| self.split_keyword_ends.contains(&before.trim_end().len()))
+    }
+
     pub(super) fn is_filehandle(&self, name: &str) -> bool {
         matches!(name, "STDIN" | "STDOUT" | "STDERR") || self.filehandles.contains(name)
     }
@@ -377,10 +386,14 @@ impl VisibleSubs {
                     self.loads_modules_from.get_or_insert(node.location.end);
                 }
             }
+            NodeKind::Identifier { name } if matches!(name.as_str(), "goto" | "import") => {
+                self.split_keyword_ends.insert(node.location.end);
+            }
             NodeKind::Identifier { name }
-                if at.in_begin && follows_keyword(code, node, "import") =>
+                if at.in_begin && self.follows_split_keyword(code, node) =>
             {
-                self.record_use(name, &[], false, at.package, node.location.end);
+                let rest = code.get(node.location.end..).unwrap_or_default();
+                self.record_indirect_import(name, rest, at.package, node.location.end);
             }
             NodeKind::MethodCall { object, method, args }
                 if at.in_begin && method == "import" && args.is_empty() =>
@@ -421,6 +434,25 @@ impl VisibleSubs {
             _ => {}
         }
         node.for_each_child(|child| self.visit(child, at, code));
+    }
+
+    /// Record `import Carp;` or `import Carp qw(croak);`, given the source
+    /// after the class name, because the parser detaches the list.
+    fn record_indirect_import(&mut self, module: &str, rest: &str, package: &str, end: usize) {
+        let list = rest.split(';').next().unwrap_or_default().trim();
+        if list.is_empty() || list.starts_with('}') {
+            self.record_use(module, &[], false, package, end);
+            return;
+        }
+        let args = [list.to_string()];
+        self.record_use(module, &args, false, package, end);
+        for word in literal_words(&args) {
+            if word.starts_with(':') {
+                self.mark_opaque(package, end);
+            } else {
+                self.declare_package_sub(word, package, end);
+            }
+        }
     }
 
     fn record_use(

@@ -97,6 +97,7 @@ fn bareword_filehandles_are_legal_in_handle_positions() {
         "open(my $f, q{>&}, STDERR); close $f;",
         "open(my $f, '>& ', STDERR); close $f;",
         "chdir(DIR) || die;",
+        "chdir(DIR # why\n) || die;",
         "eof(FH) > 0 and die;",
         "open(FH, '<', 'x') ? 1 : 0;",
         "print 1 if -t STDIN;",
@@ -208,6 +209,8 @@ fn test_more_plan_is_not_an_import_list() {
         "use Test::More; sub f { our $TODO; return $TODO; } f(); done_testing;",
         "BEGIN { require Carp; Carp->import; } my $x = croak; print $x;",
         "BEGIN { require Carp; import Carp; } my $x = croak; print $x;",
+        "BEGIN { require Carp; import Carp qw(cluck); } my $x = cluck; print $x;",
+        "BEGIN { require File::Glob; import File::Glob qw(:glob); } print GLOB_TILDE;",
     ]);
     let issues = analyze("use Test::More tests => 1; { local our $TODO = 'x'; ok(0); }");
     assert!(issues.is_empty(), "`our $TODO` names the exported variable: {issues:?}");
@@ -241,9 +244,16 @@ fn goto_labels_and_indirect_import_are_not_barewords() {
     accepts(&[
         "my $h; close($h) || goto FAIL if $h; FAIL: print 1;",
         "require Getopt::Std; import Getopt::Std;",
+        // None of these `#` starts a comment.
+        "print '#' || goto DONE; DONE: print 1;",
+        "my @l; print $#l; close(FH) || goto FAIL; FAIL: print 1;",
+        "my $u = 'x # y'; print $u; require Getopt::Std; import Getopt::Std;",
+        "BEGIN { my $c = '#'; print $c; require Carp; import Carp; } my $x = croak; print $x;",
     ]);
     rejects(&[
         ("my $x = $::import . wrong; print $x;", "wrong"),
+        ("BEGIN { require Carp; import Carp qw(carp); } my $x = croak; print $x;", "croak"),
+        ("BEGIN { require POSIX; import POSIX qw(floor); } my $x = wrong; print $x;", "wrong"),
         ("my $x = 1; # where to goto\nwrong; print $x;", "wrong"),
         ("my $x = 1; # TODO: fix import\nwrong if $x;", "wrong"),
     ]);
