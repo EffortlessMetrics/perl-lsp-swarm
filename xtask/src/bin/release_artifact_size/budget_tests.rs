@@ -443,8 +443,12 @@ fn zip_archive_and_vsix_require_their_own_nonempty_members() -> Result<()> {
     let names = ["perllsp.exe", "perl-dap.exe"];
     let zip = Path::new("native.zip");
     let complete = make_zip(&files)?;
-    assert!(archive_matches(zip, &complete, "native.zip", &names));
-    assert!(!archive_matches(zip, &make_zip(&files[..1])?, "native.zip", &names));
+    let stored = archive_binaries(zip, &complete, "native.zip", &names)?;
+    for (name, (_, data)) in names.into_iter().zip(files) {
+        assert_eq!(stored[name].bytes, data.len() as u64);
+        assert_eq!(stored[name].sha256, measure::hex_lower(&Sha256::digest(data)));
+    }
+    assert!(archive_binaries(zip, &make_zip(&files[..1])?, "native.zip", &names).is_err());
     let mut fixture = Fixture::new()?;
     let vsix = fixture.dir.path().join("perl-lsp-rs-0.17.0.vsix");
     fixture.args.vsix = Some(vsix.clone());
@@ -473,9 +477,88 @@ fn tar_requires_all_selected_binaries_and_an_intact_gzip_trailer() -> Result<()>
     let bytes = archive.into_inner()?.finish()?;
     let name = "native.tar.gz";
     let path = Path::new(name);
-    assert!(archive_matches(path, &bytes, name, &BINARY_NAMES));
-    assert!(!archive_matches(path, &bytes, name, &[SERVER, ADAPTER, "helper"]));
-    assert!(!archive_matches(path, &bytes[..bytes.len() - 1], name, &BINARY_NAMES));
-    assert!(!archive_matches(path, &bytes[..bytes.len() / 2], name, &BINARY_NAMES));
+    assert!(archive_binaries(path, &bytes, name, &BINARY_NAMES).is_ok());
+    assert!(archive_binaries(path, &bytes, name, &[SERVER, ADAPTER, "helper"]).is_err());
+    assert!(archive_binaries(path, &bytes[..bytes.len() - 1], name, &BINARY_NAMES).is_err());
+    assert!(archive_binaries(path, &bytes[..bytes.len() / 2], name, &BINARY_NAMES).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_large_download_is_reported_only_for_matching_executables() -> Result<()> {
+    use flate2::{Compression, write::GzEncoder};
+    let mut fixture = Fixture::new()?;
+    let root = fixture.dir.path();
+    let parent = format!("perllsp-0.17.0-{TARGET}");
+    let path = root.join(format!("{parent}.tar.gz"));
+    fixture.args.archive = Some(path.clone());
+    // Store two half-guard executables. Tar and gzip overhead put the download
+    // above the per-image engineering guard, without requiring random data.
+    let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::none()));
+    archive.sparse(false);
+    for name in BINARY_NAMES {
+        let member = root.join(name);
+        fs::OpenOptions::new().write(true).open(&member)?.set_len(ENGINEERING_CAP_BYTES / 2)?;
+        archive.append_path_with_name(&member, format!("{parent}/{name}"))?;
+    }
+    let bytes = archive.into_inner()?.finish()?;
+    assert!(bytes.len() as u64 > ENGINEERING_CAP_BYTES);
+    fs::write(&path, &bytes)?;
+    let receipt = fixture.receipt()?;
+    assert_eq!(receipt["archive"]["bytes"], bytes.len());
+    assert_eq!(receipt["archive"]["sha256"], measure::hex_lower(&Sha256::digest(&bytes)));
+    assert_eq!(receipt["total_executable_bytes"], ENGINEERING_CAP_BYTES);
+    assert_eq!(receipt["hard_cap_bytes"], Value::Null);
+    for name in BINARY_NAMES {
+        assert_eq!(receipt["artifacts"][name]["within_engineering_cap"], true);
+        assert_eq!(receipt["artifacts"][name]["within_hard_cap"], Value::Null);
+    }
+    assert!(!receipt["limitations"].to_string().contains("hard-cap"));
+    let mut changed = fs::read(root.join(ADAPTER))?;
+    changed[120] ^= 4;
+    fs::write(root.join(ADAPTER), changed)?;
+    let mismatched = fixture.receipt()?;
+    assert_eq!(mismatched["total_executable_bytes"], ENGINEERING_CAP_BYTES);
+    assert_eq!(mismatched["archive"], Value::Null);
+    assert!(mismatched["limitations"].to_string().contains("member identity"));
+    Ok(())
+}
+
+#[test]
+fn zip_must_not_choose_between_conflicting_entries() -> Result<()> {
+    // The writer refuses duplicate names. Produce distinct entries then
+    // collide just the local header, followed by the central directory.
+    let mut bytes = make_zip(&[("native/unbound", b"other"), ("native/perllsp", b"server")])?;
+    let offsets = bytes
+        .windows(7)
+        .enumerate()
+        .filter_map(|(offset, window)| (window == b"unbound").then_some(offset))
+        .collect::<Vec<_>>();
+    assert_eq!(offsets.len(), 2);
+    assert!(read_zip_members(&bytes, "native", &["unbound", SERVER]).is_ok());
+    for offset in offsets {
+        bytes[offset..offset + 7].copy_from_slice(b"perllsp");
+        assert!(read_zip_members(&bytes, "native", &["unbound", SERVER]).is_err());
+    }
+    assert!(read_zip_members(&bytes, "native", &[SERVER]).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_link_cannot_replace_a_measured_tar_member() -> Result<()> {
+    use flate2::{Compression, write::GzEncoder};
+    let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let mut file = tar::Header::new_gnu();
+    file.set_size(1);
+    file.set_mode(0o755);
+    file.set_cksum();
+    archive.append_data(&mut file, "native/perllsp", &b"x"[..])?;
+    let mut link = tar::Header::new_gnu();
+    link.set_entry_type(tar::EntryType::Symlink);
+    link.set_size(0);
+    link.set_mode(0o777);
+    archive.append_link(&mut link, "native/perllsp", ADAPTER)?;
+    let bytes = archive.into_inner()?.finish()?;
+    assert!(measure::read_tar_binaries(&bytes[..], &[SERVER], Some("native")).is_err());
     Ok(())
 }

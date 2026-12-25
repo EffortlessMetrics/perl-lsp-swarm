@@ -456,6 +456,26 @@ fn measure_archive(
     Ok(ArchiveEvidence { artifact, embedded_binaries, matches_directory })
 }
 
+pub(super) fn read_member(mut entry: impl Read, declared: u64) -> Result<EmbeddedArtifact> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut bytes_count = 0_u64;
+    loop {
+        let read = entry.read(&mut buffer).context("reading archive member")?;
+        if read == 0 {
+            break;
+        }
+        bytes_count = bytes_count
+            .checked_add(u64::try_from(read).context("archive read length exceeds u64")?)
+            .ok_or_else(|| eyre!("archive member length exceeds u64"))?;
+        hasher.update(&buffer[..read]);
+    }
+    if bytes_count == 0 || bytes_count != declared {
+        bail!("empty or incomplete archive member");
+    }
+    Ok(EmbeddedArtifact { bytes: bytes_count, sha256: hex_lower(&hasher.finalize()) })
+}
+
 pub(super) fn read_tar_binaries(
     reader: impl Read,
     names: &[&str],
@@ -466,10 +486,7 @@ pub(super) fn read_tar_binaries(
     let mut binaries = BTreeMap::new();
 
     for entry in archive.entries().context("reading archive entries")? {
-        let mut entry = entry.context("reading archive entry")?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
+        let entry = entry.context("reading archive entry")?;
         let entry_path = entry.path().context("reading archive entry path")?.into_owned();
         let Some(base_name) = entry_path.file_name().and_then(OsStr::to_str).map(ToOwned::to_owned)
         else {
@@ -477,6 +494,9 @@ pub(super) fn read_tar_binaries(
         };
         if !names.contains(&base_name.as_str()) {
             continue;
+        }
+        if !entry.header().entry_type().is_file() {
+            bail!("archive member `{base_name}` is not a regular file");
         }
         if parent.is_some_and(|dir| entry_path.parent() != Some(Path::new(dir))) {
             bail!("wrong archive directory for `{base_name}`");
@@ -487,25 +507,8 @@ pub(super) fn read_tar_binaries(
         if binaries.contains_key(&base_name) {
             bail!("archive contains duplicate `{base_name}` entries");
         }
-        let mut hasher = Sha256::new();
-        let mut buffer = [0_u8; 64 * 1024];
-        let mut bytes_count = 0_u64;
-        loop {
-            let read = entry
-                .read(&mut buffer)
-                .with_context(|| format!("reading `{base_name}` from archive"))?;
-            if read == 0 {
-                break;
-            }
-            bytes_count = bytes_count
-                .checked_add(u64::try_from(read).context("archive read length exceeds u64")?)
-                .ok_or_else(|| eyre!("archive member length exceeds u64"))?;
-            hasher.update(&buffer[..read]);
-        }
-        binaries.insert(
-            base_name,
-            EmbeddedArtifact { bytes: bytes_count, sha256: hex_lower(&hasher.finalize()) },
-        );
+        let declared = entry.size();
+        binaries.insert(base_name, read_member(entry, declared)?);
     }
 
     // Tar may stop on a zero block before gzip checks its checksum and trailer.

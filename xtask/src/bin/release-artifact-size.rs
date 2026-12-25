@@ -40,10 +40,10 @@ pub(crate) use policy::{BINARY_NAMES, GOVERNED_TARGETS, REPOSITORY, SAFE_ICF_RUS
 const CHECK_NAME: &str = "release-executable-budget";
 const SCHEMA_VERSION: &str = "release_executable_budget.v2";
 const CLAIM_BOUNDARY: &str = concat!(
-    "Local file measurements only. The per-executable engineering target is not ",
-    "a release limit. Archive and VSIX observations do not prove their contents ",
-    "match the measured directory. No ABI, strip, capability, build provenance, ",
-    "installation or publication claim is made."
+    "Local files only. For the first v0.18 RC, compressed archive sizes are for measurement only. ",
+    "The engineering guard applies to each executable. Matching selected archive members does ",
+    "not prove the full package, VSIX contents, ABI, strip, capability, build provenance, ",
+    "installation or publication eligibility."
 );
 const KNOWN_NON_EXECUTABLE_MEMBERS: &[&str] =
     &["README.md", "LICENSE-APACHE", "LICENSE-MIT", "SHA256SUMS.txt"];
@@ -58,7 +58,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Measure a v1 target. Always blocking until an external archive cap and release evidence exist.
+    /// Measure a v1 target. First v0.18 RC archive sizes are reported without a hard limit.
     Budget(BudgetArgs),
 }
 
@@ -82,7 +82,7 @@ struct BudgetArgs {
     #[arg(long)]
     capability_manifest: Option<PathBuf>,
 
-    /// Optional compressed download named by the selected topology row.
+    /// Optional download. Its native members must match the measured executables byte for byte.
     #[arg(long)]
     archive: Option<PathBuf>,
 
@@ -468,7 +468,7 @@ impl Observations {
             Ok(bytes) if accepts(path, &bytes) => Some(file_identity(root, path, &bytes)),
             Ok(_) => {
                 self.limitations.push(format!(
-                    "{label} has an invalid file name or format: {}",
+                    "{label} has an invalid file name, format or member identity: {}",
                     path.display()
                 ));
                 None
@@ -483,30 +483,41 @@ impl Observations {
     }
 }
 
-fn zip_has_members(bytes: &[u8], names: impl IntoIterator<Item = String>) -> Result<()> {
+fn read_zip_members(
+    bytes: &[u8],
+    parent: &str,
+    members: &[&str],
+) -> Result<BTreeMap<String, model::EmbeddedArtifact>> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
-    for name in names {
-        let mut entry = zip.by_name(&name)?;
-        if !entry.is_file()
-            || entry.size() == 0
-            || io::copy(&mut entry, &mut io::sink())? != entry.size()
-        {
-            bail!("empty or incomplete ZIP member {name}");
+    let mut embedded = BTreeMap::new();
+    for &name in members {
+        // Ordinary by_name can silently pick the last of two identically
+        // named files. Also require the local and central headers to agree.
+        let options = zip::read::ZipReadOptions::default().enforce_header_consistency(true);
+        let entry = zip.by_name_with_options(&format!("{parent}/{name}"), options)?;
+        if !entry.is_file() {
+            bail!("expected a regular ZIP member {name}");
         }
+        let declared = entry.size();
+        embedded.insert(name.to_owned(), measure::read_member(entry, declared)?);
     }
-    Ok(())
+    Ok(embedded)
 }
 
-fn archive_matches(path: &Path, bytes: &[u8], expected: &str, members: &[&str]) -> bool {
+fn archive_binaries(
+    path: &Path,
+    bytes: &[u8],
+    expected: &str,
+    members: &[&str],
+) -> Result<BTreeMap<String, model::EmbeddedArtifact>> {
     if path.file_name().and_then(|name| name.to_str()) != Some(expected) {
-        return false;
+        bail!("wrong archive name");
     }
     if let Some(parent) = expected.strip_suffix(".tar.gz") {
-        return measure::read_tar_binaries(bytes, members, Some(parent)).is_ok();
+        return measure::read_tar_binaries(bytes, members, Some(parent));
     }
-    expected.strip_suffix(".zip").is_some_and(|parent| {
-        zip_has_members(bytes, members.iter().map(|name| format!("{parent}/{name}"))).is_ok()
-    })
+    let parent = expected.strip_suffix(".zip").ok_or_else(|| eyre!("unsupported archive"))?;
+    read_zip_members(bytes, parent, members)
 }
 
 fn run_budget(args: BudgetArgs) -> Result<()> {
@@ -544,7 +555,6 @@ fn run_budget(args: BudgetArgs) -> Result<()> {
     xtask::file_identity::ensure_distinct_output(&out, &inputs)?;
 
     let mut obs = Observations::default();
-    obs.limitations.push("no approved external hard-cap source".to_string());
     if let Some(claimed) = args.hard_cap_bytes {
         obs.limitations
             .push(format!("caller-supplied --hard-cap-bytes {claimed} is not cap authority"));
@@ -560,12 +570,9 @@ fn run_budget(args: BudgetArgs) -> Result<()> {
             serde_json::from_slice::<serde_json::Value>(data)
                 .is_ok_and(|document| document.as_object().is_some_and(|object| !object.is_empty()))
         });
-    let archive = obs.optional(&root, "archive", archive.as_deref(), |path, bytes| {
-        archive_matches(path, bytes, &target.archive_name, &members)
-    });
     let vsix = obs.optional(&root, "vsix", vsix.as_deref(), |path, bytes| {
         path.file_name().and_then(|name| name.to_str()) == Some(&topology.vsix.asset_name)
-            && zip_has_members(bytes, ["extension/package.json".to_string()]).is_ok()
+            && read_zip_members(bytes, "extension", &["package.json"]).is_ok()
     });
 
     let mut artifacts = BTreeMap::new();
@@ -584,6 +591,19 @@ fn run_budget(args: BudgetArgs) -> Result<()> {
         }
         artifacts.insert(name, row);
     }
+    // A local total can still be useful when a download contains a different build.
+    // Never attach that archive to the measured pair, even when the lengths agree.
+    let archive = obs.optional(&root, "archive", archive.as_deref(), |path, bytes| {
+        archive_binaries(path, bytes, &target.archive_name, &members).is_ok_and(|stored| {
+            artifacts.iter().all(|(name, row)| {
+                stored.get(*name).is_some_and(|file| {
+                    row.format_architecture_matches
+                        && row.bytes == Some(file.bytes)
+                        && row.sha256.as_ref() == Some(&file.sha256)
+                })
+            })
+        })
+    });
     obs.limitations.sort();
     obs.limitations.dedup();
     let state =

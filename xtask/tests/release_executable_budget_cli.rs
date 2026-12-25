@@ -35,6 +35,9 @@ fn budget_process_writes_blocking_measurements_and_preserves_the_topology() -> R
     let evidence: Value = serde_json::from_slice(&fs::read(&receipt)?)?;
     assert_eq!(evidence["state"], "not_proven");
     assert_eq!(evidence["hard_cap_bytes"], Value::Null);
+    assert!(evidence["claim_boundary"].as_str().is_some_and(|s| s.contains("measurement only")));
+    assert!(evidence["limitations"].to_string().contains("999999999 is not cap authority"));
+    assert!(!evidence["limitations"].to_string().contains("no approved external hard-cap"));
     assert_eq!(evidence["total_executable_bytes"], 256);
     assert_eq!(evidence["artifacts"][SERVER]["within_engineering_cap"], true);
 
@@ -47,5 +50,18 @@ fn budget_process_writes_blocking_measurements_and_preserves_the_topology() -> R
     fs::write(&manifest, b"{")?;
     assert_eq!(budget(&receipt)?.status.code(), Some(1));
     assert!(!receipt.exists());
+    Ok(())
+}
+
+#[test]
+fn budget_help_explains_the_first_rc_archive_policy() -> Result<()> {
+    for args in [&["--help"][..], &["budget", "--help"]] {
+        let output =
+            Command::new(env!("CARGO_BIN_EXE_release-artifact-size")).args(args).output()?;
+        assert!(output.status.success());
+        let help =
+            String::from_utf8(output.stdout)?.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("without a hard limit"), "{help}");
+    }
     Ok(())
 }
