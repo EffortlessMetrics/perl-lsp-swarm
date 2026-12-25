@@ -60,6 +60,9 @@ suite('Installed shutdown cleanup', function () {
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
       assert.deepEqual(reported, [], 'a problem from the earlier server came back');
+      // The silence above only counts if this server reports problems at all.
+      await project.edit(broken);
+      await eventually('problem from the new server', problems, ['PL102@6:3-9', 'PL103@7:6-12']);
       assert.equal((await servers()).length, 1);
       observations.push({ servers_seen: [...seen, restarted], after_stop: 0 });
       passed = true;

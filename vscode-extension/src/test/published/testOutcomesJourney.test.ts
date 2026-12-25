@@ -12,7 +12,8 @@ import { withTimeout, type ReceiptValue } from './journeySupport';
 
 /**
  * `retained_test_entry` and the test part of `shutdown_cleanup` (#17126): Test Explorer shows a
- * failing test as failed and a passing one as passed, and cancelling a run ends its processes.
+ * failing test as failed and does not show a passing one as failed, and cancelling a run ends its
+ * processes.
  *
  * VS Code has no public way to read a test's state. `testing.reRunFailTests` runs exactly the
  * tests VS Code recorded as failed, so the tests that run again are the ones it shows as failed.
@@ -88,15 +89,16 @@ suite('Installed Test Explorer outcomes', function () {
     );
   }
 
-  /** Discovery reaches Test Explorer a moment after refresh ends, so ask until a test runs. */
-  async function runAllOnce(): Promise<void> {
+  /** Discovery reaches Test Explorer a moment after refresh ends, so ask until it has them all. */
+  async function runAll(expected: string[]): Promise<void> {
     await eventually(
-      'Run All to start the tests',
+      'Run All to run every test once',
       async () => {
+        fs.rmSync(log, { force: true });
         await withTimeout('Run All', vscode.commands.executeCommand('testing.runAll'), 60_000);
-        return runs().length > 0;
+        return namesRun();
       },
-      true,
+      expected,
     );
   }
 
@@ -125,8 +127,7 @@ suite('Installed Test Explorer outcomes', function () {
     writeTest('failing.t', ["is(1, 2, 'bad');"]);
     writeTest('dies.t', ["ok(1, 'good so far');", 'die "stopped early";']);
     await discover();
-    await runAllOnce();
-    assert.deepEqual(namesRun(), ['dies.t', 'failing.t', 'passing.t']);
+    await runAll(['dies.t', 'failing.t', 'passing.t']);
 
     fs.rmSync(log);
     await withTimeout(
@@ -177,6 +178,7 @@ suite('Installed Test Explorer outcomes', function () {
     await eventually('the slow test to start', () => runs().length, 1);
     const [slow] = runs();
     assert.ok(slow);
+    assert.notEqual(slow.parent, process.pid, 'the test must run under its own harness');
     started.push(slow.pid, slow.parent);
     assert.ok(isRunning(slow.pid), 'the slow test must be running before it is cancelled');
     assert.equal(ended, false, 'the run must still be going when it is cancelled');

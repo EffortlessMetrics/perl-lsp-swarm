@@ -134,17 +134,26 @@ suite('Installed commands', function () {
     await vscode.commands.executeCommand('notifications.clearAll');
   }
 
-  /** The effect of a command that shows `pattern` after this call. */
+  /** The effect of a command that tells the user `pattern` after this call; a question is not one. */
   function shows(pattern: RegExp): () => boolean {
     const mark = prompts.prompts.length;
-    return () => prompts.since(mark).some((prompt) => pattern.test(prompt.message));
+    return () =>
+      prompts
+        .since(mark)
+        .some(
+          ({ kind, message }) =>
+            (kind === 'information' || kind === 'warning') && pattern.test(message),
+        );
   }
 
+  /** The effect of a command that brings up output with `pattern`, which must not be there yet. */
   function outputShows(pattern: RegExp): () => boolean {
-    return () =>
+    const shown = (): boolean =>
       vscode.window.visibleTextEditors.some(
         ({ document }) => document.uri.scheme === 'output' && pattern.test(document.getText()),
       );
+    assert.equal(shown(), false, `${pattern} is already visible, so it would prove nothing`);
+    return shown;
   }
 
   function tabOpen(label: RegExp): () => boolean {
@@ -319,7 +328,7 @@ suite('Installed commands', function () {
     await show('commands.pl');
     await run('perl-lsp.showParserAst', outputShows(/^AST for: commands\.pl/));
     await run('perl-lsp.showIncPaths', outputShows(/^Perl @INC of the `perl` found on PATH:/));
-    await run('perl-lsp.showWorkspaceTrustReport', outputShows(/trust/i));
+    await run('perl-lsp.showWorkspaceTrustReport', outputShows(/Perl LSP Trust Report\s+Schema: /));
     await run('perl-lsp.showCoexistenceStatus', tabOpen(/Perl LSP coexistence status/));
     // The report is an unsaved file, which would otherwise ask to be saved when it closes.
     await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');

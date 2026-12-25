@@ -12,7 +12,7 @@ import { observeExtensionPrompts, type PromptObserver } from './installedPromptO
 import type { ReceiptValue } from './journeySupport';
 
 /**
- * A two-file project and its installed extension, shared by the journeys that each prove one
+ * A small project and its installed extension, shared by the journeys that each prove one
  * everyday check of #17126.
  */
 
@@ -33,6 +33,10 @@ const MODULE = [
   '1;',
   '',
 ].join('\n');
+
+/** Nothing opens or loads this module, so only the project index can know its function. */
+const UNUSED_MODULE =
+  'package Everyday::Unused;\nuse strict;\nuse warnings;\n\nsub known_to_the_index { return 1; }\n\n1;\n';
 
 export const EVERYDAY_SCRIPT = [
   'use strict;',
@@ -103,6 +107,7 @@ export class EverydayProject {
     const root = workspaceRoot();
     fs.mkdirSync(path.join(root, 'lib', 'Everyday'), { recursive: true });
     fs.writeFileSync(path.join(root, 'lib', 'Everyday', 'Basket.pm'), MODULE);
+    fs.writeFileSync(path.join(root, 'lib', 'Everyday', 'Unused.pm'), UNUSED_MODULE);
     fs.writeFileSync(path.join(root, 'everyday.pl'), EVERYDAY_SCRIPT);
     const extension = installedExtension();
     assert.equal(extension.isActive, false, 'startup messages must be observed from the beginning');

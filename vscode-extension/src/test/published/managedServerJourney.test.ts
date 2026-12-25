@@ -26,12 +26,13 @@ import {
 } from './journeySupport';
 
 /**
- * `restart_recovery_rollback` and the managed part of `install_upgrade_identity` (#17126): a
- * download that is corrupt, cut short or broken leaves the working server and debugger in place,
- * an upgrade replaces both together, and the user can go back to the previous version.
+ * The managed-download parts of `restart_recovery_rollback` and `install_upgrade_identity`
+ * (#17126): a download that is corrupt, cut short or broken leaves the working server and debugger
+ * in place, and a good one replaces both together, whichever release it carries.
  *
  * Releases come from a mirror on this machine (`perl-lsp.downloadBaseUrl`), so every byte and
- * every failure is chosen here. Upgrading from the public v0.17.0 release belongs to #5903.
+ * every failure is chosen here. A version upgrade and a rollback between real releases
+ * belong to #5903.
  */
 
 const WINDOWS = process.platform === 'win32';
@@ -51,7 +52,7 @@ interface Pair {
 
 const digest = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
 
-suite('Installed server download, upgrade and rollback', function () {
+suite('Installed server downloads', function () {
   this.timeout(240_000);
 
   const extension = installedExtension();
@@ -250,7 +251,7 @@ suite('Installed server download, upgrade and rollback', function () {
     });
   }
 
-  test('upgrades both files together and goes back to the previous version', async () => {
+  test('replaces both files together with another release and with the first one again', async () => {
     for (const release of ['new', 'old'] as const) {
       const before = await runningPair();
       offer(release);
@@ -281,14 +282,21 @@ suite('Installed server download, upgrade and rollback', function () {
     observations.push({ repaired });
   });
 
-  test('a check for updates always gives an answer', async () => {
+  test('a check for updates says the newest release is installed', async () => {
     const mark = prompts.prompts.length;
     await withTimeout(
       'check for updates',
       vscode.commands.executeCommand('perl-lsp.checkForUpdate'),
       60_000,
     );
-    await eventually('an answer', () => prompts.since(mark).length > 0, true);
+    await eventually(
+      'an answer that the newest release is installed',
+      () =>
+        prompts
+          .since(mark)
+          .some(({ kind, message }) => kind === 'information' && /up to date/i.test(message)),
+      true,
+    );
     observations.push({ update_check: prompts.since(mark) });
   });
 });

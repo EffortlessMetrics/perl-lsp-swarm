@@ -16,7 +16,8 @@ suite('Installed definition after an edit', function () {
     let passed = false;
     try {
       await projectReady(project.api);
-      for (const added of [0, 3, 1, 5]) {
+      // A stale or refused answer depends on timing, so a few edits can pass by luck.
+      for (const added of [0, 3, 1, 5, 2, 7, 4, 6, 1, 3, 8, 2]) {
         const script = EVERYDAY_SCRIPT.replace(
           'my $basket',
           `${'# a comment\n'.repeat(added)}my $basket`,

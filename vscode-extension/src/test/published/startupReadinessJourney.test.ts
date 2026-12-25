@@ -1,4 +1,6 @@
 import * as assert from 'assert';
+import * as path from 'path';
+import * as vscode from 'vscode';
 import { definitionTargets } from './installedJourneySupport';
 import { EverydayProject, projectReady, workspaceStatus } from './everydayProject';
 
@@ -20,6 +22,16 @@ suite('Installed startup readiness', function () {
         project.positionAfter('::total_pr'),
       );
       assert.match(target ?? '', /^Basket\.pm:6:/);
+
+      // The definition can be looked up on demand; this function is only found through the index.
+      const symbols = await vscode.commands.executeCommand<vscode.SymbolInformation[]>(
+        'vscode.executeWorkspaceSymbolProvider',
+        'known_to_the_index',
+      );
+      assert.deepEqual(
+        symbols.map(({ location }) => path.basename(location.uri.fsPath)),
+        ['Unused.pm'],
+      );
 
       const status = await workspaceStatus(project.prompts);
       assert.match(status, /^Server state: running$/m);
