@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 
 #[path = "release_artifact_size/executable.rs"]
@@ -346,13 +346,47 @@ fn main() -> Result<()> {
 }
 
 fn read_input(path: &Path) -> io::Result<Vec<u8>> {
-    if !fs::symlink_metadata(path)?.file_type().is_file() {
+    let before = fs::symlink_metadata(path)?;
+    if !before.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a regular, non-link file",
         ));
     }
-    fs::read(path)
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(before.len().saturating_add(1)).read_to_end(&mut bytes)?;
+    verify_snapshot(path, &before, &bytes)?;
+    Ok(bytes)
+}
+
+// A concurrent in-place rewrite can produce a buffer that never existed on disk.
+// Reopen the path and compare every byte, even on filesystems with coarse timestamps.
+fn verify_snapshot(path: &Path, before: &fs::Metadata, bytes: &[u8]) -> io::Result<()> {
+    let changed = || io::Error::new(io::ErrorKind::InvalidData, "input changed during measurement");
+    let check_path = || -> io::Result<()> {
+        let now = fs::symlink_metadata(path)?;
+        if !now.is_file() || now.len() != before.len() || now.modified()? != before.modified()? {
+            return Err(changed());
+        }
+        Ok(())
+    };
+    if bytes.len() as u64 != before.len() {
+        return Err(changed());
+    }
+    check_path()?;
+    let mut file = fs::File::open(path)?;
+    let mut block = [0; 8192];
+    for expected in bytes.chunks(block.len()) {
+        let actual = &mut block[..expected.len()];
+        file.read_exact(actual)?;
+        if actual != expected {
+            return Err(changed());
+        }
+    }
+    if file.read(&mut block[..1])? != 0 {
+        return Err(changed());
+    }
+    check_path()
 }
 
 fn file_identity(root: &Path, path: &Path, bytes: &[u8]) -> FileIdentity {

@@ -41,6 +41,34 @@ impl Fixture {
 }
 
 #[test]
+fn a_same_length_rewrite_cannot_supply_a_mixed_measurement() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(SERVER);
+    let first = vec![0; 16_385];
+    fs::write(&path, &first)?;
+    let before = fs::symlink_metadata(&path)?;
+
+    // Simulate the reader seeing the old first chunk and the new final byte.
+    let mut rewritten = first.clone();
+    rewritten[0] = 1;
+    rewritten[16_384] = 1;
+    fs::write(&path, &rewritten)?;
+    fs::OpenOptions::new().write(true).open(&path)?.set_modified(before.modified()?)?;
+    assert_eq!(fs::metadata(&path)?.modified()?, before.modified()?);
+    for offset in [0, 16_384] {
+        let mut mixed = rewritten.clone();
+        mixed[offset] = 0;
+        let err = verify_snapshot(&path, &before, &mixed)
+            .err()
+            .ok_or_else(|| eyre!("mixed snapshot accepted at {offset}"))?;
+        assert_eq!(unavailable(&err), BudgetState::InstrumentFailed);
+    }
+    assert!(verify_snapshot(&path, &before, &first[..8192]).is_err());
+    assert_eq!(read_input(&path)?, rewritten);
+    Ok(())
+}
+
+#[test]
 fn exact_bytes_drive_the_guard_and_a_caller_cannot_grant_a_pass() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let cap = 10_485_760_usize;
