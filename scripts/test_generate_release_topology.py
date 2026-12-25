@@ -1336,6 +1336,40 @@ class ReleaseTopologyTests(unittest.TestCase):
                         frozen_root,
                     )
 
+    def test_cli_emits_lf_when_native_text_writes_use_crlf(self):
+        with self.valid_manifest_fixture() as (root, _, frozen_sha):
+            output = root / "topology.json"
+            original_open = Path.open
+
+            # Exercise Windows text translation on POSIX too. A second run
+            # on the same host would reproduce the same wrong digest.
+            def native_open(path, mode="r", *args, **kwargs):
+                if path == output and mode == "w" and kwargs.get("newline") is None:
+                    kwargs["newline"] = "\r\n"
+                return original_open(path, mode, *args, **kwargs)
+
+            argv = [
+                "generate_release_topology.py", "--root", str(root),
+                "--release", "0.18.0", "--frozen-product-sha", frozen_sha,
+                "--output", str(output),
+            ]
+            with patch.object(Path, "open", native_open), patch.object(sys, "argv", argv):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(MODULE.main(), 0)
+            raw = output.read_bytes()
+            self.assertEqual(raw, (json.dumps(json.loads(raw), indent=2) + "\n").encode("utf-8"))
+            digest = MODULE.sha256(output)
+            # Previously produced CRLF documents remain valid under their own digest.
+            crlf = raw.replace(b"\n", b"\r\n")
+            output.write_bytes(crlf)
+            with patch.object(sys, "argv", [*argv, "--check"]), redirect_stdout(io.StringIO()):
+                self.assertEqual(MODULE.main(), 0)
+            self.assertEqual(output.read_bytes(), crlf)
+            original, _ = MODULE.load_frozen_authority(output, MODULE.sha256(output))
+            self.assertEqual(original, json.loads(raw))
+            with self.assertRaisesRegex(MODULE.TopologyError, "digest differs"):
+                MODULE.load_frozen_authority(output, digest)
+
     def test_prepared_output_is_deterministic_for_identical_inputs(self):
         with self.valid_manifest_fixture() as (root, frozen, frozen_sha):
             frozen_root = root.parent / f"{root.name}-frozen"

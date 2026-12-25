@@ -1946,8 +1946,9 @@ def main() -> int:
                 args.frozen_root,
                 vsix_mapping=vsix_mapping,
             )
+            # Consumers hash the file itself. Never translate LF to the host newline.
             args.output.write_text(
-                json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+                json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n"
             )
     except (
         OSError,
