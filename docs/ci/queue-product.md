@@ -166,6 +166,8 @@ is deprecated. Requalify the parser on a toolchain update. Loss of the
 case log refuses proof. Serialized xtask tests receive a 16 MiB thread
 stack for debug CLI traversal. The unoptimized `perl_lsp` library and
 `lsp_behavioral_tests` harnesses use the same stack for fatal-parse diagnostics.
+Five named `perl-parser-core` integration harnesses with deep-nesting fixtures
+use it as well ([#19799](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/19799)).
 Other LSP harnesses retain their usual stack. LSP tests use two threads
 except for the serial semantic and API smoke targets.
 Missing artifacts, altered bytes, empty

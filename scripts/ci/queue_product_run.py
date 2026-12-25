@@ -231,8 +231,21 @@ def verify_test_path(relative, pkg, name):
         raise ValueError(f"wrong prepared executable for {pkg}:{name}")
 
 
+# Deep-nesting fixtures in these perl-parser-core harnesses overflow the default
+# libtest thread stack in the unoptimized worker build (#19799).
+PARSER_STACK = {
+    "fix_when_modifier_in_given_1356",
+    "guard_bypass_regression",
+    "hash_list_resources",
+    "parse_stop_cause_tests",
+    "retained_regex_session_tests",
+}
+
+
 def suite_env(pkg, suite, env):
     """Apply per-harness limits without changing the shared product environment."""
+    if pkg == "perl-parser-core" and suite["kind"] == "test" and suite["name"] in PARSER_STACK:
+        return dict(env, RUST_MIN_STACK=str(16 << 20))
     if pkg != "perl-lsp-rs":
         return env
     smoke = suite["kind"] == "test" and suite["name"] in SMOKE_CASES

@@ -394,6 +394,12 @@ class EvidenceTests(unittest.TestCase):
         def env(kind, name, package="perl-lsp-rs"):
             return runner.suite_env(package, {"kind": kind, "name": name}, base)
 
+        for name in runner.PARSER_STACK:
+            self.assertTrue(Path(f"crates/perl-parser-core/tests/{name}.rs").is_file())
+            reserved = env("test", name, "perl-parser-core")
+            self.assertEqual(reserved, {**base, "RUST_MIN_STACK": str(16 << 20)})
+            self.assertEqual(env("lib", name, "perl-parser-core"), base)
+            self.assertEqual(env("test", name, "perl-parser"), base)
         library = env("lib", "perl_lsp")
         self.assertEqual(library["RUST_MIN_STACK"], str(16 << 20))
         self.assertEqual(library["RUST_TEST_THREADS"], "2")
