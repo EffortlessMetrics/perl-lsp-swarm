@@ -323,12 +323,18 @@ pub(crate) enum PullCriticOutcome {
     /// The run settled but cannot be presented as current: unpublishable, or
     /// the accepted policy moved before the boundary.
     Withheld {
-        /// The service reported cancellation rather than staleness.
-        cancelled: bool,
+        /// Why: the run's own disposition when it is unpublishable, otherwise
+        /// `Stale` because the accepted policy moved.
+        completeness: perl_lsp_rs_core::tooling::perl_critic::NativeCriticRunCompleteness,
     },
-    /// The publishable, current native findings, in service order, each with
-    /// the row the pull report shows for it.
-    Current(Vec<PullCriticRow>),
+    /// A publishable, current run.
+    Current {
+        /// The native findings, in service order, each with the row the pull
+        /// report shows for it.
+        rows: Vec<PullCriticRow>,
+        /// Whether the run was complete, disabled or partial.
+        completeness: perl_lsp_rs_core::tooling::perl_critic::NativeCriticRunCompleteness,
+    },
 }
 
 /// One native Critic finding and the pull-report row that carries it.
@@ -458,13 +464,14 @@ impl PullDiagnosticsProvider {
         let Some(critic) = pending.critic.as_ref() else {
             return PullCriticOutcome::NotEvaluated;
         };
+        let completeness = critic.run.completeness().clone();
         if !critic.is_current_for(context) {
-            return PullCriticOutcome::Withheld {
-                cancelled: matches!(
-                    critic.run.completeness(),
-                    NativeCriticRunCompleteness::Cancelled
-                ),
+            let completeness = if critic.run.is_publishable() {
+                NativeCriticRunCompleteness::Stale
+            } else {
+                completeness
             };
+            return PullCriticOutcome::Withheld { completeness };
         }
         let candidates: Vec<_> = critic
             .run
@@ -483,7 +490,9 @@ impl PullDiagnosticsProvider {
         let (mut report_rows, current) =
             self.finalize_pending_diagnostics(uri, content, context, pending);
         if !current {
-            return PullCriticOutcome::Withheld { cancelled: false };
+            return PullCriticOutcome::Withheld {
+                completeness: NativeCriticRunCompleteness::Stale,
+            };
         }
         // Pair each finding with exactly one committed row. Pass one takes the
         // finding's own projection, or a collapse twin whose code is one of
@@ -525,7 +534,7 @@ impl PullDiagnosticsProvider {
             .zip(shown)
             .filter_map(|((finding, _), shown)| Some(PullCriticRow { finding, shown: shown? }))
             .collect();
-        PullCriticOutcome::Current(rows)
+        PullCriticOutcome::Current { rows, completeness }
     }
 
     /// Handle workspace/diagnostic request.
@@ -2777,7 +2786,7 @@ mod tests {
 
     /// `(finding canonical id, shown code)` pairs of a command outcome.
     fn outcome_pairs(outcome: PullCriticOutcome) -> Result<Vec<(String, String)>, String> {
-        let PullCriticOutcome::Current(rows) = outcome else {
+        let PullCriticOutcome::Current { rows, .. } = outcome else {
             return Err("expected a current critic outcome".to_string());
         };
         Ok(rows

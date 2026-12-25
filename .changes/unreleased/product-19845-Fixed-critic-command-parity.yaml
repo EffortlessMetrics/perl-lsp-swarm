@@ -1,0 +1,12 @@
+project: product
+component: Language intelligence
+kind: Fixed
+body: >-
+  Run Critic now reports the same rule codes, messages and positions for a file
+  whether or not it is open. An unopened file used to show names such as
+  `native.security.string_eval` where the editor shows `PL600` (#6969).
+time: 2026-12-25T02:00:00Z
+custom:
+  PR: "19845"
+  Slug: critic-command-parity
+  Breaking: "no"

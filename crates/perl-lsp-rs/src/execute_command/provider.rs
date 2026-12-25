@@ -75,6 +75,14 @@ pub(crate) fn normalize_path_for_external_command(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Admitted target of one unopened `perl.runCritic` request.
+pub(crate) enum CriticTarget {
+    /// Canonical path of an existing file inside the workspace.
+    File(PathBuf),
+    /// The target cannot be analyzed; carries the command result to return.
+    Unavailable(Value),
+}
+
 /// Execute command provider implementing the LSP executeCommand method.
 pub struct ExecuteCommandProvider {
     workspace_roots: Vec<PathBuf>,
@@ -327,7 +335,26 @@ impl ExecuteCommandProvider {
         if let Some(snapshot) = &self.accepted_critic_snapshot {
             return snapshot.state().clone();
         }
-        if let Some(config) = &self.accepted_critic_config {
+        if let Some(snapshot) = self.accepted_critic_snapshot_for(file_path) {
+            return snapshot.state().clone();
+        }
+        let cfg = &self.native_critic_config;
+        let mut config = perl_lsp_rs_core::config::ServerConfig::default();
+        config.perlcritic_enabled = true;
+        config.native_critic_profile.clone_from(&cfg.profile);
+        config.perlcritic_severity = cfg.severity;
+        config.native_critic_include.clone_from(&cfg.include);
+        config.native_critic_exclude.clone_from(&cfg.exclude);
+        config.effective_critic_state(None)
+    }
+
+    /// Capture the accepted snapshot for the deepest canonical workspace root
+    /// containing `file_path`, or `None` when no live config is attached.
+    pub(crate) fn accepted_critic_snapshot_for(
+        &self,
+        file_path: &Path,
+    ) -> Option<AcceptedCriticSnapshot> {
+        self.accepted_critic_config.as_ref().map(|config| {
             // `file_path` arrives canonicalized (`resolve_path_from_args`),
             // which on Windows yields `\\?\`-prefixed paths, while the
             // registered roots are plain paths: compare canonical forms on
@@ -350,16 +377,8 @@ impl ExecuteCommandProvider {
                 })
                 .max_by_key(|(root, depth)| (*depth, root.as_os_str().len()))
                 .map(|(root, _)| root.to_string_lossy().into_owned());
-            return AcceptedCriticSnapshot::capture(config, owning_root.as_deref()).state().clone();
-        }
-        let cfg = &self.native_critic_config;
-        let mut config = perl_lsp_rs_core::config::ServerConfig::default();
-        config.perlcritic_enabled = true;
-        config.native_critic_profile.clone_from(&cfg.profile);
-        config.perlcritic_severity = cfg.severity;
-        config.native_critic_include.clone_from(&cfg.include);
-        config.native_critic_exclude.clone_from(&cfg.exclude);
-        config.effective_critic_state(None)
+            AcceptedCriticSnapshot::capture(config, owning_root.as_deref())
+        })
     }
 
     /// Attach a workspace configuration to enable PerlOracleEnv isolation for
@@ -822,6 +841,20 @@ impl ExecuteCommandProvider {
     }
 
     fn run_critic_secure(&self, arguments: &[Value]) -> Result<Value, String> {
+        match self.resolve_critic_target(arguments)? {
+            CriticTarget::File(path) => self.run_native_critic(&path),
+            CriticTarget::Unavailable(result) => Ok(result),
+        }
+    }
+
+    /// Resolve and admit the target file of one unopened `perl.runCritic`.
+    ///
+    /// Shared by [`Self::run_critic_secure`] and the server's unopened-file
+    /// route, so both enforce the same path containment.
+    pub(crate) fn resolve_critic_target(
+        &self,
+        arguments: &[Value],
+    ) -> Result<CriticTarget, String> {
         let canonical_path = match self.resolve_path_from_args(arguments) {
             Ok(resolved) => resolved.canonical,
             Err(e) => {
@@ -848,7 +881,9 @@ impl ExecuteCommandProvider {
                     } else {
                         e.clone()
                     };
-                    return Ok(self.format_critic_error(error_message, "none"));
+                    return Ok(CriticTarget::Unavailable(
+                        self.format_critic_error(error_message, "none"),
+                    ));
                 }
 
                 if e.contains("Path traversal")
@@ -858,23 +893,21 @@ impl ExecuteCommandProvider {
                     return Err(format!("Path resolution failed: {}", e));
                 }
 
-                return Ok(self.format_critic_error(e, "none"));
+                return Ok(CriticTarget::Unavailable(self.format_critic_error(e, "none")));
             }
         };
 
-        // Route through the native rule registry so the
-        // command reports the same `native.*` rule set as the editor's on-type
-        // native pull diagnostics.
-        self.run_native_critic(&canonical_path)
+        Ok(CriticTarget::File(canonical_path))
     }
 
     /// Run the native critic service (`NativeCriticService`) — the same
     /// entrypoint the editor's pull diagnostics and code actions use — and
     /// format its findings into the `perl.runCritic` result shape.
     ///
-    /// This is the only `perl.runCritic` implementation (#9068); no `perlcritic`
-    /// process is ever started. It reports the profile-selected `native.*`
-    /// rules, so command results and native diagnostics agree.
+    /// No `perlcritic` process is ever started (#9068). Findings carry their
+    /// `native.*` rule codes. The server's own `perl.runCritic` instead reports
+    /// each finding as the editor's diagnostics show it (#6969) and uses this
+    /// only for text the parser cannot build a tree for.
     pub(crate) fn run_native_critic(&self, file_path: &Path) -> Result<Value, String> {
         use crate::Parser;
 
@@ -966,7 +999,7 @@ impl ExecuteCommandProvider {
     }
 
     /// Project the service disposition and formatted findings onto the command response.
-    fn native_critic_command_result(
+    pub(crate) fn native_critic_command_result(
         completeness: &NativeCriticRunCompleteness,
         formatted_violations: Vec<Value>,
     ) -> Value {

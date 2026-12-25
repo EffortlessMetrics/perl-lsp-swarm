@@ -176,7 +176,7 @@ fn dispatcher_attaches_current_accepted_config_for_unopened_critic() -> Result<(
         assert_eq!(result["violationCount"], violations.len());
         if enabled {
             assert!(
-                violations.iter().any(|row| row["policy"] == "native.security.string_eval"),
+                violations.iter().any(|row| row["policy"] == "PL600"),
                 "enabled control must execute the real native service: {result}"
             );
         } else {
@@ -253,17 +253,17 @@ fn nested_folders_use_their_own_critic_policy_in_both_orders() -> Result<(), Box
         };
 
         assert!(server.documents.lock().is_empty());
-        assert_eq!(policies(&parent)?, [STRICT], "unopened parent file, roots {roots:?}");
-        assert_eq!(policies(&child)?, [WARNINGS], "unopened child file, roots {roots:?}");
+        // Both routes report these rules under their built-in diagnostic codes.
+        assert_eq!(policies(&parent)?, ["PL100"], "unopened parent file, roots {roots:?}");
+        assert_eq!(policies(&child)?, ["PL101"], "unopened child file, roots {roots:?}");
         let bare_unopened = policies(&bare)?;
         assert!(
-            bare_unopened.iter().any(|policy| policy == STRICT)
-                && bare_unopened.iter().any(|policy| policy == WARNINGS),
+            bare_unopened.iter().any(|policy| policy == "PL100")
+                && bare_unopened.iter().any(|policy| policy == "PL101"),
             "a folder with no project file must keep the unfiltered defaults: {bare_unopened:?}"
         );
 
-        // The open-document route resolves the same owner and policy. It reports
-        // these two rules under their built-in diagnostic codes.
+        // The open-document route resolves the same owner and policy.
         for folder in [&parent, &child] {
             let uri = Url::from_file_path(folder.join("sample.pl")).map_err(|()| "file URI")?;
             server.handle_request(JsonRpcRequest {
@@ -296,6 +296,59 @@ fn nested_folders_use_their_own_critic_policy_in_both_orders() -> Result<(), Box
             "honored per-folder policies must not be reported as ignored: {sent}"
         );
     }
+    Ok(())
+}
+
+/// Opening a file must not change what the command says about it: the same
+/// source yields the same rows, field for field (#6969).
+#[test]
+fn unopened_and_open_file_report_identical_rows() -> Result<(), Box<dyn Error>> {
+    // Rules with a built-in twin, a native-only rule, non-ASCII text before a
+    // finding, and text after `__END__`.
+    const SOURCE: &str = "my @list = (1);\nif (defined @list) { print 'x'; }\n\
+        my $n = '\u{1F600}'; eval \"1\";\nmy $out = `ls`;\nopen(FH, \"<$n\");\n\
+        __END__\neval \"2\";\n";
+    let temp = tempdir()?;
+    let file = temp.path().join("sample.pl");
+    fs::write(&file, SOURCE)?;
+    let root_uri = Url::from_directory_path(temp.path()).map_err(|()| "invalid root URI")?;
+    let uri = Url::from_file_path(&file).map_err(|()| "invalid file URI")?;
+    let server =
+        LspServer::with_io(Box::new(Cursor::new(Vec::<u8>::new())), Box::new(Vec::<u8>::new()));
+    request_result(
+        &server,
+        1,
+        "initialize",
+        json!({"rootUri": root_uri.as_str(), "capabilities": {}}),
+    )?;
+    let run = || {
+        request_result(
+            &server,
+            2,
+            "workspace/executeCommand",
+            json!({"command": "perl.runCritic", "arguments": [uri.as_str()]}),
+        )
+    };
+
+    let unopened = run()?;
+    server.handle_request(JsonRpcRequest {
+        _jsonrpc: "2.0".to_string(),
+        id: None,
+        method: "textDocument/didOpen".to_string(),
+        params: Some(json!({"textDocument": {
+            "uri": uri.as_str(), "languageId": "perl", "version": 1, "text": SOURCE,
+        }})),
+    });
+    assert_eq!(server.documents.lock().len(), 1);
+    let open = run()?;
+
+    assert_eq!(unopened, open);
+    let rows = open["violations"].as_array().ok_or("violations must be an array")?;
+    let codes: Vec<_> = rows.iter().filter_map(|row| row["policy"].as_str()).collect();
+    for code in ["PL500", "PL600", "PL601"] {
+        assert_eq!(codes.iter().filter(|seen| **seen == code).count(), 1, "{code}: {codes:?}");
+    }
+    assert!(codes.iter().any(|code| code.starts_with("native.")), "{codes:?}");
     Ok(())
 }
 

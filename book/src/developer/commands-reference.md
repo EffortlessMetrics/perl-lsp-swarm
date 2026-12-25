@@ -378,6 +378,8 @@ and advanced code actions.
 
 `perl.runCritic` runs the same built-in native critic as the editor's
 diagnostics. It never runs the external `perlcritic` program.
+Each finding has the code, message and position the editor shows for it, whether
+or not the file is open.
 
 **Basic Usage** (*Diataxis: Tutorial* - Getting started with code quality analysis):
 ```bash
@@ -476,19 +478,20 @@ cargo test -p perl-lsp-rs --test lsp_performance_tests -- test_execute_command_l
   "jsonrpc": "2.0",
   "id": 1,
   "result": {
-    "success": true,
+    "status": "success",
     "violations": [
       {
-        "policy": "Subroutines::RequireFinalReturn",
-        "severity": "medium",
-        "message": "Subroutine does not end with explicit return",
-        "line": 15,
-        "column": 1
+        "policy": "PL100",
+        "description": "Consider adding 'use strict;' for better error checking\nSuggestion: Add 'use strict;' at the top of the file",
+        "explanation": "Always use strict to catch common mistakes",
+        "severity": 3,
+        "line": 1,
+        "column": 1,
+        "file": "/path/to/file.pl"
       }
     ],
-    "analyzer_used": "external",
-    "execution_time": "0.125s",
-    "file_path": "/path/to/file.pl"
+    "violationCount": 1,
+    "analyzerUsed": "native"
   }
 }
 ```

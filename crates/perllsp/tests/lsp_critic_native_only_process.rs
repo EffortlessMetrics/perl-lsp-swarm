@@ -190,13 +190,9 @@ fn run_session(trap: &CriticTrap, workspace: &Path, engine: &str) -> Result<Valu
         .and_then(Value::as_array)
         .context("native success omitted violations")?;
     ensure!(
-        violations.iter().any(|finding| {
-            finding
-                .get("policy")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id.starts_with("native."))
-        }),
-        "native positive control produced no native finding: {result}"
+        // `eval $c`, under the code the editor's diagnostics give it.
+        violations.iter().any(|finding| finding.get("policy") == Some(&json!("PL600"))),
+        "native positive control produced no string-eval finding: {result}"
     );
     ensure!(
         result.get("violationCount").and_then(Value::as_u64) == Some(violations.len() as u64),

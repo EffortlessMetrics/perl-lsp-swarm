@@ -86,18 +86,18 @@ cargo test -p perl-lsp-rs native_critic_engine --profile agent --locked --lib --
   "status": "success",
   "violations": [
     {
-      "policy": "RequireUseStrict",
-      "description": "Missing 'use strict' pragma",
-      "explanation": "Always use 'use strict' to catch common errors",
+      "policy": "PL100",
+      "description": "Consider adding 'use strict;' for better error checking\nSuggestion: Add 'use strict;' at the top of the file",
+      "explanation": "Always use strict to catch common mistakes",
       "severity": 3,
       "line": 1,
       "column": 1,
       "file": "/tmp/sample_analysis.pl"
     },
     {
-      "policy": "RequireUseWarnings",
-      "description": "Missing 'use warnings' pragma",
-      "explanation": "Always use 'use warnings' to catch potential issues",
+      "policy": "PL101",
+      "description": "Consider adding 'use warnings;' for better error detection\nSuggestion: Add 'use warnings;' at the top of the file",
+      "explanation": "Always use warnings to catch potential issues",
       "severity": 3,
       "line": 1,
       "column": 1,
@@ -105,7 +105,7 @@ cargo test -p perl-lsp-rs native_critic_engine --profile agent --locked --lib --
     }
   ],
   "violationCount": 2,
-  "engine": "native"
+  "analyzerUsed": "native"
 }
 ```
 
