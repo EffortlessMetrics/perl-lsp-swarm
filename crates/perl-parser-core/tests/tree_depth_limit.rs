@@ -1,26 +1,28 @@
 //! No input may produce a tree too deep for its recursive consumers, and no
 //! input may overflow the parser's own stack.
 //!
-//! Every parse here runs on a 2 MiB thread, the default for a Rust thread.
-//! An overflow aborts the whole test process.
+//! Optimized, every parse here runs on a 2 MiB thread, the default for a Rust
+//! thread. An overflow aborts the whole test process.
 
 use perl_parser_core::{Node, NodeKind, ParseError, ParseStopCause, Parser};
 use std::thread;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const DEFAULT_STACK: usize = 2 * 1024 * 1024;
+/// The merge queue tests without optimization, where frames are several times
+/// larger: the parser then overflows 4 MiB but not 8 MiB.
+const PARSER_STACK: usize = if cfg!(debug_assertions) { 8 * 1024 * 1024 } else { 2 * 1024 * 1024 };
 const MAX_TREE_DEPTH: usize = 1024;
 
-fn on_default_stack<T: Send + 'static>(
+fn on_parser_stack<T: Send + 'static>(
     run: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Box<dyn std::error::Error>> {
-    let worker = thread::Builder::new().stack_size(DEFAULT_STACK).spawn(run)?;
+    let worker = thread::Builder::new().stack_size(PARSER_STACK).spawn(run)?;
     worker.join().map_err(|_| "parser thread panicked".into())
 }
 
 fn parse(source: String) -> Result<Result<Node, ParseError>, Box<dyn std::error::Error>> {
-    on_default_stack(move || {
+    on_parser_stack(move || {
         let mut parser = Parser::new(&source);
         let ast = parser.parse()?;
         match parser.errors().first() {
@@ -81,7 +83,7 @@ fn every_looping_operator_family_is_bounded() -> TestResult {
 
 #[test]
 fn a_refused_tree_is_reported_as_a_resource_limit() -> TestResult {
-    let output = on_default_stack(|| Parser::new(&chain(" . ", 5_000)).parse_with_recovery())?;
+    let output = on_parser_stack(|| Parser::new(&chain(" . ", 5_000)).parse_with_recovery())?;
     assert!(matches!(
         output.stop_cause(),
         Some(ParseStopCause::NestingOrDepthBudgetExhausted { limit: MAX_TREE_DEPTH, .. })

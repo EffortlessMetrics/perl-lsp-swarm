@@ -69,7 +69,11 @@ mod workspace_progress;
 /// The parser caps tree depth, and the hungriest walk needs about 1.5 KiB per
 /// level at that cap. Rust's 2 MiB default would leave little margin for a
 /// platform or build with larger frames.
-pub(crate) const ANALYSIS_STACK_BYTES: usize = 8 * 1024 * 1024;
+///
+/// Debug builds get more. Without optimization the hungriest walk (HIR
+/// lowering) needs between 24 and 32 MiB at the cap, about 25 KiB per level.
+pub(crate) const ANALYSIS_STACK_BYTES: usize =
+    if cfg!(debug_assertions) { 64 * 1024 * 1024 } else { 8 * 1024 * 1024 };
 
 #[cfg(test)]
 mod active_document_readiness_tests;
