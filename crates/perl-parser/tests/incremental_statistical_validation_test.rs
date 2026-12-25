@@ -70,8 +70,14 @@ impl StatisticalAnalyzer {
             percentiles.insert(p as u32, self.samples[index] as f64);
         }
 
-        // Calculate coefficient of variation
-        let cv = if mean > 0.0 { std_dev / mean } else { 0.0 };
+        // Coefficient of variation of the fastest 95% of samples. A few runs that
+        // the scheduler interrupted would otherwise decide it alone; the mean and
+        // the percentiles still count every sample.
+        let steady = &self.samples[..count - count / 20];
+        let steady_mean = steady.iter().sum::<u128>() as f64 / steady.len() as f64;
+        let steady_variance = steady.iter().map(|&x| (x as f64 - steady_mean).powi(2)).sum::<f64>()
+            / steady.len() as f64;
+        let cv = if steady_mean > 0.0 { steady_variance.sqrt() / steady_mean } else { 0.0 };
 
         // Outlier detection using IQR method
         let q1 = percentiles.get(&25).copied().unwrap_or(median);

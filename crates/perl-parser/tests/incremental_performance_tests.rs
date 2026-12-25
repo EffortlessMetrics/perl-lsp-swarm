@@ -220,15 +220,19 @@ mod incremental_performance_tests {
             );
         }
 
+        /// Every run repeats the same edit, so an uneven parser is slow again and
+        /// again, while a run that the scheduler interrupted is slow once. Allow one
+        /// run in ten above three times the median, and fail when more are.
         pub fn assert_consistency(&self) {
-            let variation_factor =
-                self.max_incremental_micros as f64 / self.avg_incremental_micros as f64;
+            let mut times: Vec<u128> =
+                self.individual_reports.iter().map(|r| r.incremental_time_micros).collect();
+            times.sort_unstable();
+            let median = times[times.len() / 2];
+            let slow = times.iter().filter(|&&t| t > median * 3).count();
             assert!(
-                variation_factor <= 3.0,
-                "Performance variation too high: max {}µs vs avg {}µs (factor: {:.1}) for test '{}'",
-                self.max_incremental_micros,
-                self.avg_incremental_micros,
-                variation_factor,
+                slow <= times.len().div_ceil(10),
+                "{slow} of {} runs took over 3x the median {median}µs for test '{}': {times:?}",
+                times.len(),
                 self.test_name
             );
         }
