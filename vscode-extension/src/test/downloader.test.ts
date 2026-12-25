@@ -3802,6 +3802,32 @@ describeOnPosix('Managed install health check', () => {
     expect(await newWindow().ensureBinary(false)).toBe(working);
   });
 
+  test('a download cancelled during its health check is not selected', async () => {
+    offered = HEALTHY;
+    const working = await downloader.ensureBinary(true);
+    const baseDir = hostNamespaceDir(path.join(root, 'storage'));
+    const selection = readManagedCurrentSelection(baseDir);
+
+    const token = {
+      isCancellationRequested: false,
+      onCancellationRequested: jest.fn(() => ({ dispose: jest.fn() })),
+    };
+    const report = ({ message }: { message?: string }): void => {
+      token.isCancellationRequested ||= message === 'Checking server health...';
+    };
+    require('vscode').window.withProgress.mockImplementationOnce(
+      (_options: unknown, task: (progress: unknown, token: unknown) => Promise<unknown>) =>
+        task({ report }, token),
+    );
+
+    expect(await downloader.ensureBinary(true)).toBeNull();
+    expect(token.isCancellationRequested).toBe(true);
+    expect(downloader.getLastErrorMessage()).toBe('Download cancelled');
+    expect(shownErrors()).toEqual([]);
+    expect(readManagedCurrentSelection(baseDir)).toEqual(selection);
+    expect(installs()).toEqual([path.basename(path.dirname(working!))]);
+  });
+
   test('a broken first download is refused, so the next start can download again', async () => {
     offered = BROKEN;
     expect(await downloader.ensureBinary(false)).toBeNull();

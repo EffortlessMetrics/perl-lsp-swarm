@@ -1414,6 +1414,10 @@ export class BinaryDownloader {
               this.removeRefusedInstall(installDir);
               throw new Error(`${MANAGED_HEALTH_CHECK_FAILURE}, so it was not installed.`);
             }
+            if (token.isCancellationRequested) {
+              this.removeRefusedInstall(installDir);
+              throw new Error('Download cancelled');
+            }
 
             // Best-effort: copy perl-dap when the archive carried exactly one.
             const dapName = process.platform === 'win32' ? 'perl-dap.exe' : 'perl-dap';
