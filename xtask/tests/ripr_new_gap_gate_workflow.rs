@@ -1439,35 +1439,24 @@ gh() {
 }
 
 #[test]
-fn ripr_workflow_runs_on_ready_for_review_without_path_filter()
+fn ripr_runs_only_as_a_bounded_campaign_or_explicit_diagnostic()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = project_root()?;
     let workflow = fs::read_to_string(root.join(".github/workflows/ripr.yml"))?;
     let xtask_main = fs::read_to_string(root.join("xtask/src/main.rs"))?;
 
-    assert!(workflow.contains("pull_request:"), "ripr.yml must run from pull_request events");
-    assert!(
-        workflow.contains("cancel-in-progress: false"),
-        "RIPR evidence runs must queue newer heads instead of cancelling active analysis"
-    );
-    assert!(
-        !workflow.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}"),
-        "RIPR must not turn normal PR synchronization into a cancelled no-verdict"
-    );
-    assert!(
-        workflow.contains("types: [opened, synchronize, reopened, ready_for_review]"),
-        "ripr.yml must rerun when a draft PR becomes ready for review because the job skips draft PRs"
-    );
-    assert!(
-        !workflow.contains("\n    paths:"),
-        "ripr.yml must not path-filter the ready-for-review proof run"
-    );
-    assert!(
-        workflow.contains(
-            "(github.event.pull_request.draft != true || github.event_name != 'pull_request')"
-        ),
-        "ripr.yml may skip draft PRs while they are still draft"
-    );
+    let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&workflow)?;
+    let on = yaml.get("on").and_then(serde_yaml_ng::Value::as_mapping).ok_or("ripr events")?;
+    if on.len() != 2
+        || !on.contains_key("schedule")
+        || !on.contains_key("workflow_dispatch")
+        || !workflow.contains("cancel-in-progress: false")
+        || !workflow.contains(
+            "if: always() && github.event_name == 'workflow_dispatch' && inputs.seed_cache != true",
+        )
+    {
+        return Err("RIPR diagnostics and weekly analysis must stay outside ordinary CI".into());
+    }
     let gate_step = workflow_step(&workflow, "Enforce new RIPR gap quality gate")
         .ok_or("missing RIPR gate step")?;
     assert!(
@@ -2180,7 +2169,7 @@ ci-disk-guard() {
 }
 
 #[test]
-fn ripr_docs_describe_unfiltered_ready_for_review_receipt_routing()
+fn ripr_docs_describe_deferred_analysis_and_explicit_coverage_loss()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = project_root()?;
     let docs = fs::read_to_string(root.join("docs/ci/ripr.md"))?;
@@ -2191,27 +2180,28 @@ fn ripr_docs_describe_unfiltered_ready_for_review_receipt_routing()
     let behavior = section_block(&docs, "## Behavior")
         .ok_or("docs/ci/ripr.md is missing the Behavior section")?;
 
-    assert!(
-        posture.contains("blocks PRs that introduce")
-            && posture.contains("Repo-wide")
-            && posture.contains("RIPR+ total zero remains a burn-down target"),
-        "RIPR docs must describe the promoted new-gap blocking posture without final total-zero enforcement"
-    );
-    assert!(
-        when_it_runs.contains("Every PR targeting `master` or `main`"),
-        "RIPR docs must describe the workflow as an every-PR proof run"
-    );
-    assert!(
-        when_it_runs.contains("No path filter is applied")
-            && when_it_runs.contains("docs-only")
-            && when_it_runs.contains("policy-only")
-            && when_it_runs.contains("workflow-only"),
-        "RIPR docs must make docs/policy/workflow-only PR coverage explicit"
-    );
-    assert!(
-        when_it_runs.contains("ready_for_review"),
-        "RIPR docs must say draft PRs run the workflow when they become ready"
-    );
+    for phrase in
+        ["#16126", "reduces pre-merge detection", "RIPR+ total zero remains a burn-down target"]
+    {
+        if !posture.contains(phrase) {
+            return Err(format!("missing RIPR policy boundary {phrase}").into());
+        }
+    }
+    for phrase in [
+        "Monday",
+        "90 minutes",
+        "30 days",
+        "newest requested",
+        "newest completed",
+        "newest clean",
+        "workflow_dispatch",
+        "seed_cache",
+        "CI maintainer",
+    ] {
+        if !when_it_runs.contains(phrase) {
+            return Err(format!("missing RIPR campaign obligation {phrase}").into());
+        }
+    }
     assert!(
         behavior.contains("target/ripr/pr/")
             && behavior.contains("target/receipts/quality/ripr-plus.json")
@@ -2317,15 +2307,18 @@ fn ripr_infra_retry_is_bounded_and_gate_classified() -> Result<()> {
         "configured-timeout diagnosis must preserve the retrieved lane log tail (#17450)"
     );
 
-    // The retry workflow fires on completed failing ripr runs only.
-    assert!(
-        retry.contains("workflow_run:")
-            && retry.contains("workflows: [ripr]")
-            && retry.contains("types: [completed]")
-            && retry.contains("github.event.workflow_run.conclusion == 'failure'"),
-        "ripr-infra-retry must trigger on completed failing ripr runs"
-    );
-    // Bound: exactly one automatic retry; attempt 2+ takes the manual path.
+    // Retain rollback classifier tests below, but never arm the old listener.
+    let retry_yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&retry)?;
+    let triggers = retry_yaml
+        .get("on")
+        .and_then(serde_yaml_ng::Value::as_mapping)
+        .ok_or_else(|| anyhow!("retry events"))?;
+    if triggers.len() != 1
+        || !triggers.contains_key("workflow_call")
+        || !retry.contains("github.event.workflow_run.conclusion == 'failure'")
+    {
+        return Err(anyhow!("retired retry must be unarmed and fail closed on a non-failure"));
+    }
     assert!(
         retry.contains("[ \"${RUN_ATTEMPT}\" != \"1\" ]"),
         "ripr-infra-retry must bound the automatic retry to run attempt 1"

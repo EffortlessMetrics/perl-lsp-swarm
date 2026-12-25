@@ -161,6 +161,19 @@ pub fn build_canonical_fact_shard(
     }
 }
 
+/// Rebind the same reference inventory after a workspace change. The
+/// canonical layout places references before dynamic occurrences and after
+/// definition edges. Source anchors and all non-reference facts stay put.
+pub(crate) fn replace_reference_facts(shard: &mut FileFactShard, refs: SymbolRefSemanticFacts) {
+    for (current, updated) in shard.occurrences.iter_mut().zip(refs.occurrences) {
+        *current = updated;
+    }
+    shard.edges.retain(|edge| edge.kind != perl_semantic_facts::EdgeKind::References);
+    shard.edges.extend(refs.reference_edges);
+    shard.occurrences_hash = Some(compute_occurrences_hash(&shard.occurrences));
+    shard.edges_hash = Some(compute_edges_hash(&shard.edges));
+}
+
 /// Deterministic byte-span to LSP range mapping.
 ///
 /// Uses [`perl_position_tracking::WireRange`] to convert byte offsets to

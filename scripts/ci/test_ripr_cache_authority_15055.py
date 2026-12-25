@@ -498,11 +498,13 @@ class RiprCacheAuthorityTests(unittest.TestCase):
         condition = field(router, "if", 4) or ""
         self.assertEqual(EXPECTED_ROUTER, condition)
 
-    def test_self_test_trigger_reaches_this_contract(self) -> None:
-        trigger = block(self_test_lines(), "on", 0)
-        pull_request = block(trigger, "pull_request", 2)
-        paths = block(pull_request, "paths", 4)
-        self.assertIn("      - 'scripts/ci/test_ripr_cache_authority_15055.py'", paths)
+    def test_manual_self_test_and_qualification_keep_the_contract(self) -> None:
+        source = self_test_lines()
+        trigger = block(source, "on", 0)
+        self.assertIn("  workflow_dispatch: {}", trigger)
+        self.assertNotIn("  pull_request:", trigger)
+        self.assertIn("run: python3 -m unittest scripts/ci/test_ripr_cache_authority_15055.py",
+                      {line.strip() for line in source})
 
     def test_seed_is_one_canonical_writer_and_analysis_is_restore_only(self) -> None:
         steps = cache_steps(self.source)

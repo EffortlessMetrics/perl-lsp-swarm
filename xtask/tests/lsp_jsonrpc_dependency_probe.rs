@@ -34,7 +34,7 @@ publish = false
 
 [dependencies]
 serde = { version = "=1.0.230", features = ["derive"] }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 "#;
 
 #[derive(Clone, Copy)]
@@ -52,8 +52,8 @@ const REVIEWED_DIRECT_PACKAGES: &[ReviewedRegistryPackage] = &[
     },
     ReviewedRegistryPackage {
         name: "serde_json",
-        version: "1.0.151",
-        checksum: "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14",
+        version: "1.0.157",
+        checksum: "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc",
     },
 ];
 
@@ -260,7 +260,7 @@ checksum = "{}"
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "{CRATES_IO_REGISTRY_SOURCE}"
 checksum = "{}"
 "#,

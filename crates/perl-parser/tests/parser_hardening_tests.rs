@@ -319,10 +319,10 @@ fn extract_modifiers_from_node(node: &perl_parser::ast::Node) -> Option<String> 
 
 #[test]
 fn test_recursion_depth_limiting() {
-    // Test that deeply nested blocks are rejected with NestingTooDeep error
+    // Test that deeply nested blocks are rejected with NestingTooDeep error.
 
-    // Create a string with nested blocks below the recursion limit
-    let safe_depth = 50; // Well below the 128 limit
+    // Create a string with nested blocks below the nesting limit
+    let safe_depth = 50; // Well below MAX_BLOCK_NESTING_DEPTH (512)
     let mut safe_code = String::new();
     for _ in 0..safe_depth {
         safe_code.push('{');
@@ -337,8 +337,11 @@ fn test_recursion_depth_limiting() {
     let result = parser.parse();
     assert!(result.is_ok(), "Safe depth should parse successfully");
 
-    // Create a string with nested blocks that exceeds the limit
-    let unsafe_depth = 200; // Above the 128 limit
+    // Create a string with nested blocks that exceeds the limit. A statement
+    // that starts with `{` skips the 128-deep recursion guard, so nested
+    // blocks are bounded only by `MAX_BLOCK_NESTING_DEPTH = 512`
+    // (perl-parser-core/src/engine/parser/mod.rs:196).
+    let unsafe_depth = 600; // Above MAX_BLOCK_NESTING_DEPTH (512)
     let mut unsafe_code = String::new();
     for _ in 0..unsafe_depth {
         unsafe_code.push('{');
