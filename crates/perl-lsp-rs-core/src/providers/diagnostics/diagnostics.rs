@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use perl_parser_core::error::ParseError;
 use perl_parser_core::{Node, RegexAnalysisTable};
+use perl_semantic_analyzer::scope_analyzer::is_package_fragment;
 use perl_semantic_facts::{
     DefinitionCandidate, EntityFact, EntityId, FileId, OccurrenceFact, RenamePlan, SafeDeletePlan,
     ScopeId, VisibleSymbol,
@@ -728,6 +729,16 @@ impl DiagnosticsProvider {
                 file_id,
                 semantic_queries,
             ));
+
+            // A package that another file may complete is not known to lack a sub.
+            let is_unresolved_call = |diagnostic: &Diagnostic| {
+                diagnostic.code.as_deref() == Some(DiagnosticCode::UnresolvedQualifiedCall.as_str())
+            };
+            if diagnostics.iter().any(is_unresolved_call)
+                && source_path.is_some_and(|path| is_package_fragment(ast, path))
+            {
+                diagnostics.retain(|diagnostic| !is_unresolved_call(diagnostic));
+            }
 
             // Detect heredoc anti-patterns
             let heredoc_diags = super::heredoc_antipatterns::detect_heredoc_antipatterns(source);

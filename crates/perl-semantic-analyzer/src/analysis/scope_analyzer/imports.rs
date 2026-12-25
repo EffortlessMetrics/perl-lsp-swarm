@@ -338,6 +338,13 @@ impl VisibleSubs {
         }
     }
 
+    /// Whether an import anywhere in the file gives `package` the sub `name`, or
+    /// may do so. Calls with parentheses look their sub up at run time, so
+    /// position does not matter.
+    pub(super) fn may_import(&self, package: &str, name: &str) -> bool {
+        self.opaque_packages.contains_key(package) || self.known.contains_key(name)
+    }
+
     /// Whether `node` is the label or class name that belongs to a `goto` or
     /// `import` just before it.
     pub(super) fn follows_split_keyword(&self, code: &str, node: &Node) -> bool {

@@ -329,3 +329,70 @@ fn undeclared_and_out_of_scope_subs_are_still_barewords() {
         ("*DEBUG = sub () { 0 }; print 1 if DEBUG;", "DEBUG"),
     ]);
 }
+
+fn unresolved_calls(code: &str) -> Vec<String> {
+    analyze(code)
+        .into_iter()
+        .filter(|issue| issue.kind == IssueKind::UnresolvedQualifiedCall)
+        .map(|issue| issue.variable_name)
+        .collect()
+}
+
+// These calls run only if the sub exists by then, so what matters is whether
+// anything besides the `sub`s in the file can add it.
+#[test]
+fn qualified_calls_into_packages_with_unseen_subs_are_not_judged() {
+    for code in [
+        // Imports, whatever their position.
+        "use Test::More; package Other; main::is(1, 1, 'one'); package main; done_testing();",
+        "{ package Other; sub t { main::is(1, 1) } } use Test::More; done_testing();",
+        "{ package Foo; use Carp qw(croak); sub f { 1 } } eval { Foo::croak('x') }; print 1;",
+        "{ package Foo; use Unknown::Module; sub f { 1 } } print Foo::g();",
+        "{ package Foo; sub f { 1 } require Carp; Carp->import('croak'); } Foo::croak('x');",
+        "{ package Foo; use constant K => 1; sub f { 1 } } print Foo::K();",
+        // The package's own module, loaded next to an addition to it.
+        "use Cwd (); { package Cwd; sub extra { 1 } } print Cwd::getcwd();",
+        "{ package Cwd; sub extra { 1 } } require Cwd; print Cwd::getcwd();",
+        // Subs made at run time.
+        "{ package Foo; our $AUTOLOAD; sub AUTOLOAD { 1 } } print Foo::anything();",
+        "{ package Foo; sub f { 1 } *g = \\&f; } print Foo::g();",
+        "{ package Foo; sub f { 1 } } *Foo::g = sub { 1 }; print Foo::g();",
+        "{ package Foo; sub f { 1 } } { no strict 'refs'; *{'Foo::g'} = sub { 1 }; } print Foo::g();",
+        "{ package Foo; sub f { 1 } } eval 'sub Foo::g { 1 }'; print Foo::g();",
+        "{ package Foo; sub f { 1 } } my $file = shift; do $file if $file; print Foo::g() if $file;",
+        "{ package Foo; sub f { 1 } sub load { require 'foo_extra.pl' } } print 1; sub g { Foo::g() }",
+        "{ package Foo; require XSLoader; sub f { 1 } sub l { XSLoader::load('Foo') } } sub g { Foo::g() } print 1;",
+        // The program that loads this file supplies `main`.
+        "package Foo; sub usage { main::HELP() } 1;",
+        // The code asks first.
+        "{ package Foo; sub f { 1 } } print Foo::g() if defined &Foo::g;",
+    ] {
+        assert_eq!(unresolved_calls(code), Vec::<String>::new(), "{code}");
+    }
+}
+
+#[test]
+fn misspelled_qualified_calls_into_whole_packages_are_reported() {
+    for (code, name) in [
+        ("package Foo; sub bar { 1 } package main; print Foo::baz();", "Foo::baz"),
+        (
+            "{ package Foo; sub bar { 1 } } sub main_sub { 1 } print main::man_sub();",
+            "main::man_sub",
+        ),
+        // Known imports, in this package or another, do not hide a typo.
+        ("{ package Foo; use Carp; sub f { 1 } } print Foo::crok('x');", "Foo::crok"),
+        ("use Unknown::Module; { package Foo; sub f { 1 } } print Foo::g();", "Foo::g"),
+        ("{ package Foo; use Unknown::Module (); sub f { 1 } } print Foo::g();", "Foo::g"),
+        (
+            "{ package Foo; sub f { eval { 1 }; do { 1 }; require Carp; } } print Foo::g();",
+            "Foo::g",
+        ),
+        (
+            "{ package Foo; sub f { 1 } } { package Bar; sub AUTOLOAD { 1 } } print Foo::g();",
+            "Foo::g",
+        ),
+        ("{ package Foo; sub f { 1 } } print Foo::g() if defined &Foo::f;", "Foo::g"),
+    ] {
+        assert_eq!(unresolved_calls(code), [name], "{code}");
+    }
+}

@@ -272,6 +272,8 @@ pub(super) fn handle_array_literal<'a>(
 ///   `use`/`require`) and we cannot prove the sub is missing — skip.
 /// - If the sub is defined (possibly with an explicit `sub Foo::bar {}` even
 ///   from a different package) — skip.
+/// - If the package can get the sub from elsewhere (an import, `AUTOLOAD`, XS,
+///   a file loaded at run time) — skip.
 /// - Method-call-shaped names (`Foo->bar`) never arrive here (they parse as
 ///   `NodeKind::MethodCall`) so we do not need to exclude them.
 fn check_qualified_call(
@@ -299,6 +301,9 @@ fn check_qualified_call(
     // defined in the file (from any package), so an explicitly-qualified
     // `sub Foo::bar {}` in package `main` still suppresses.
     if context.has_defined_sub(name) {
+        return;
+    }
+    if context.may_have_unseen_sub(pkg, name) {
         return;
     }
     let _ = analyzer; // reserved for future cross-file resolution

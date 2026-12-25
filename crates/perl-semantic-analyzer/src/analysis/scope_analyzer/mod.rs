@@ -54,14 +54,17 @@ mod declarations;
 mod imports;
 mod interpolation;
 mod require_operand;
+mod runtime_subs;
 mod scope_constructs;
 mod uses;
+
+pub use runtime_subs::is_package_fragment;
 
 use crate::ast::{Node, NodeKind};
 use crate::pragma_tracker::{PragmaQueryCursor, PragmaState};
 use perl_module::resolve_known_export_tag;
 use rustc_hash::FxHashMap;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -619,6 +622,7 @@ pub(super) enum ExtractedName<'a> {
 }
 
 pub(super) struct AnalysisContext<'a> {
+    ast: &'a Node,
     code: &'a str,
     pragma_map: &'a [(Range<usize>, PragmaState)],
     pragma_cursor: RefCell<PragmaQueryCursor>,
@@ -629,6 +633,8 @@ pub(super) struct AnalysisContext<'a> {
     defined_subs: HashSet<String>,
     /// Subs that barewords can call, by source position.
     visible_subs: imports::VisibleSubs,
+    /// Built for the first qualified call that has no `sub` in this file.
+    runtime_subs: OnceCell<runtime_subs::RuntimeSubs>,
     /// Package names declared anywhere in this file via `package Foo;` or
     /// `package Foo { ... }` (excluding the implicit `main`).  Used by the
     /// strict-subs check for package-qualified calls (#3014): a call to
@@ -664,14 +670,16 @@ pub(super) struct AnalysisContext<'a> {
 }
 
 impl<'a> AnalysisContext<'a> {
-    fn new(ast: &Node, code: &'a str, pragma_map: &'a [(Range<usize>, PragmaState)]) -> Self {
+    fn new(ast: &'a Node, code: &'a str, pragma_map: &'a [(Range<usize>, PragmaState)]) -> Self {
         Self {
+            ast,
             code,
             pragma_map,
             pragma_cursor: RefCell::new(PragmaQueryCursor::new()),
             imported_barewords: collect_imported_barewords(ast),
             defined_subs: collect_defined_subs(ast),
             visible_subs: imports::VisibleSubs::collect(ast, code),
+            runtime_subs: OnceCell::new(),
             defined_packages: collect_defined_packages(ast),
             has_declared_version: has_declared_perl_version(ast),
             line_starts: RefCell::new(None),
@@ -709,6 +717,19 @@ impl<'a> AnalysisContext<'a> {
         let package = self.current_package.borrow();
         self.visible_subs
             .may_resolve(name, offset, package.as_str(), |target| self.has_defined_package(target))
+    }
+
+    /// Whether the sub `name` of `package` may exist although the file has no
+    /// `sub` for it: imported, autoloaded, or declared in another file.
+    fn may_have_unseen_sub(&self, package: &str, name: &str) -> bool {
+        (package == "main" && !runtime_subs::runs_code_in_main(self.ast))
+            || self.defined_subs.contains(&format!("{package}::AUTOLOAD"))
+            || self.visible_subs.may_import(package, name)
+            || name.rsplit_once("::").is_some_and(|(_, sub)| self.has_imported_bareword(sub))
+            || self
+                .runtime_subs
+                .get_or_init(|| runtime_subs::RuntimeSubs::collect(self.ast))
+                .may_define(package, name)
     }
 
     /// Run `body`, which analyzes the statements of one block. A `package Foo;`
