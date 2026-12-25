@@ -1724,6 +1724,11 @@ rehome_overwritten_current_if_needed() {
             # old installer leaves its adapter as a file beside the link.
             [ ! -L "${INSTALL_DIR}/${DAP_BIN_NAME}" ] || return 0
             [ "$(product_member_version "${INSTALL_DIR}/${DAP_BIN_NAME}")" = "$_version" ] || return 0
+            # File both PATH members as the pair they are, before the adapter's
+            # file gives way to a link. The server beside it must be this one.
+            [ "${INSTALL_DIR}/${BIN_NAME}" -ef "${_current}/${BIN_NAME}" ] || return 0
+            _current="$INSTALL_DIR"
+            _disposition="archive_pair_required"
         fi
     fi
     _id="$(publish_immutable_candidate "$_current" "$_disposition" 0)" || return

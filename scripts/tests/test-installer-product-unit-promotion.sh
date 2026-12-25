@@ -630,19 +630,35 @@ fi
 
 # The v0.17.0 installer copies over a source build: the server goes through the
 # link, and the adapter lands beside it because a source build has none.
-setup_root
-stage_executable_pair "$EXTRACT_DIR" "perllsp 2" "perl-dap 2"
-rm "$EXTRACT_DIR/$DAP_BIN_NAME"
-run_promote source
-stage_executable_pair "$EXTRACT_DIR" "perllsp 1" "perl-dap 1"
-cp "$EXTRACT_DIR/$BIN_NAME" "$EXTRACT_DIR/$DAP_BIN_NAME" "$INSTALL_DIR/"
-stage_executable_pair "$EXTRACT_DIR" "perllsp 3" "perl-dap 3"
+old_installer_over_source_build() {
+    setup_root
+    stage_executable_pair "$EXTRACT_DIR" "perllsp 2" "perl-dap 2"
+    rm "$EXTRACT_DIR/$DAP_BIN_NAME"
+    run_promote source
+    stage_executable_pair "$EXTRACT_DIR" "perllsp 1" "perl-dap 1"
+    cp "$EXTRACT_DIR/$BIN_NAME" "$EXTRACT_DIR/$DAP_BIN_NAME" "$INSTALL_DIR/"
+    stage_executable_pair "$EXTRACT_DIR" "perllsp 3" "perl-dap 3"
+}
+
+old_installer_over_source_build
+PERL_LSP_INSTALL_FAULT=before_commit
+run_promote release
+unset PERL_LSP_INSTALL_FAULT
+if [ "$LAST_STATUS" -ne 0 ] && assert_executable_pair "perllsp 1" "perl-dap 1"; then
+    pass "a failed upgrade keeps the old installer's pair over a source build working"
+else
+    fail_case "a failed upgrade keeps the old installer's pair over a source build working" "$LAST_OUTPUT"
+fi
+
+old_installer_over_source_build
 run_promote release
 if [ "$LAST_STATUS" -eq 0 ] && assert_executable_pair "perllsp 3" "perl-dap 3" \
-    && [ "$("$INSTALL_DIR/.perl-lsp/previous/$BIN_NAME")" = "perllsp 1" ]; then
-    pass "an old installer's server over a source build is what to go back to"
+    && [ "$("$INSTALL_DIR/.perl-lsp/previous/$BIN_NAME")" = "perllsp 1" ] \
+    && [ "$("$INSTALL_DIR/.perl-lsp/previous/$DAP_BIN_NAME" 2>&1)" = "perl-dap 1" ] \
+    && grep -qx 'disposition=archive_pair_required' "$INSTALL_DIR/.perl-lsp/previous/product_unit.v1"; then
+    pass "an old installer's pair over a source build is what to go back to"
 else
-    fail_case "an old installer's server over a source build is what to go back to" "$LAST_OUTPUT"
+    fail_case "an old installer's pair over a source build is what to go back to" "$LAST_OUTPUT"
 fi
 
 # Only the record of a source build is damaged, then the next install fails.
