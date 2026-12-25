@@ -11,7 +11,7 @@
 use super::get_supported_commands;
 use super::provider::{ExecuteCommandProvider, TestRunner, select_test_runner};
 use super::test_support::mock_status;
-use perl_lsp_rs_core::config::{CriticEngine, WorkspaceConfig};
+use perl_lsp_rs_core::config::WorkspaceConfig;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -911,7 +911,7 @@ fn test_supported_commands_includes_run_critic() {
 }
 
 #[test]
-fn test_execute_command_run_critic_builtin() -> Result<(), Box<dyn std::error::Error>> {
+fn test_execute_command_run_critic() -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempdir()?;
     let temp_file = temp_dir.path().join("test_violations_unit.pl");
 
@@ -1356,81 +1356,11 @@ fn test_format_critic_error_structure() {
     assert_eq!(error_response["analyzerUsed"], "test_analyzer");
 }
 
-#[test]
-#[allow(deprecated)]
-fn test_run_critic_file_exists_check() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = ExecuteCommandProvider::new();
-
-    // Test with non-existent file
-    let result = provider.run_critic("/tmp/definitely_nonexistent_file_12345.pl");
-    assert!(result.is_ok(), "Should handle missing files gracefully");
-
-    let result_value = result?;
-    assert_eq!(result_value["status"], "error", "Should report error status");
-    assert!(
-        result_value["error"].as_str().ok_or("expected error string")?.contains("File not found"),
-        "Should indicate file not found"
-    );
-    assert_eq!(result_value["analyzerUsed"], "none", "Should indicate no analyzer used");
-    Ok(())
-}
-
-#[test]
-fn test_run_builtin_critic_with_valid_file() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = ExecuteCommandProvider::new();
-
-    // Create a temporary file with content using a portable temp directory
-    let tmp = tempdir()?;
-    let test_content = "#!/usr/bin/perl\nmy $var = 42;\nprint $var;\n";
-    let temp_file = tmp.path().join("test_builtin_critic.pl");
-    fs::write(&temp_file, test_content)?;
-
-    let result = provider.run_builtin_critic(&temp_file);
-
-    assert!(result.is_ok(), "Built-in critic should execute successfully");
-    let result_value = result?;
-    assert_eq!(result_value["status"], "success");
-    assert!(result_value["violations"].is_array());
-    // #16550: the fallback analyzer is labeled `builtin`, distinct from the
-    // native registry engine's `native`, so the client can tell which rule
-    // set produced the verdict.
-    assert_eq!(result_value["analyzerUsed"], "builtin");
-    Ok(())
-}
-
-// ============= NATIVE-FIRST CRITIC ENGINE GATING =============
-// perl.runCritic must default to the native analyzer. Merely having
-// `perlcritic` on PATH must NOT change the default behavior — external
-// perlcritic runs only when the critic engine is explicitly set to
-// legacy/external/perlcritic.
-
-#[test]
-#[allow(deprecated)]
-fn run_critic_defaults_to_native_analyzer() -> Result<(), Box<dyn std::error::Error>> {
-    // A provider with no workspace config (the common case) must report the
-    // native analyzer, regardless of whether `perlcritic` is installed on the
-    // host running this test.
-    let provider = ExecuteCommandProvider::new();
-
-    let tmp = tempdir()?;
-    let file = tmp.path().join("native_default.pl");
-    fs::write(&file, "#!/usr/bin/perl\nmy $x = 1;\nprint $x;\n")?;
-
-    let result = provider.run_critic(file.to_str().ok_or("path is not utf-8")?)?;
-    assert_eq!(result["status"], "success");
-    assert_eq!(
-        result["analyzerUsed"], "native",
-        "default runCritic must use the native analyzer, not external perlcritic"
-    );
-    Ok(())
-}
-
-// #3299: default `perl.runCritic` (engine Native) must route through the
-// `NativeCriticRegistry` — the same engine the editor's on-type native pull
-// diagnostics use — so the command reports `native.*` rules (here
-// `native.security.string_eval`, in the default `recommended` profile) that the
-// legacy `BuiltInAnalyzer` does not emit. Before #3299 the command ran
-// `BuiltInAnalyzer` and diverged from native diagnostics on native.*-only rules.
+// ============= NATIVE CRITIC =============
+// #3299/#9068: `perl.runCritic` runs the native critic and nothing else. It uses
+// the same rule registry as the editor's pull diagnostics, so the command reports
+// `native.*` rules (here `native.security.string_eval`, in the default
+// `recommended` profile).
 #[test]
 fn run_critic_native_matches_pull_diagnostics_registry() -> Result<(), Box<dyn std::error::Error>> {
     use crate::perl_critic::{
@@ -1443,7 +1373,7 @@ fn run_critic_native_matches_pull_diagnostics_registry() -> Result<(), Box<dyn s
     let file = tmp.path().join("string_eval.pl");
     fs::write(&file, source)?;
 
-    // Default provider = engine Native, `recommended` profile (the real default).
+    // Default provider = `recommended` profile (the real default).
     let provider = ExecuteCommandProvider::new();
     let result = provider.run_native_critic(&file)?;
     assert_eq!(result["analyzerUsed"], "native");
@@ -1472,20 +1402,6 @@ fn run_critic_native_matches_pull_diagnostics_registry() -> Result<(), Box<dyn s
     assert!(
         pull_rule_ids.iter().any(|id| id == "native.security.string_eval"),
         "native pull path must report the same rule: {pull_rule_ids:?}"
-    );
-
-    // Regression proof: the legacy `BuiltInAnalyzer` path omits native.* rules —
-    // exactly the divergence #3299 removes for the default engine.
-    let builtin = provider.run_builtin_critic(&file)?;
-    let builtin_policies: Vec<&str> = builtin["violations"]
-        .as_array()
-        .ok_or("violations is not an array")?
-        .iter()
-        .filter_map(|v| v["policy"].as_str())
-        .collect();
-    assert!(
-        !builtin_policies.contains(&"native.security.string_eval"),
-        "BuiltInAnalyzer must not emit native.* rules (the pre-#3299 gap): {builtin_policies:?}"
     );
     Ok(())
 }
@@ -1797,62 +1713,11 @@ fn run_critic_unopened_accepted_snapshot_applies_exclude_policy()
 }
 
 #[test]
-fn external_critic_not_requested_without_config() {
-    // The structural guarantee behind "perlcritic on PATH does not change the
-    // default": with no config the external branch is never reached, so the
-    // presence of `perlcritic` on PATH is irrelevant to the default analyzer.
-    let provider = ExecuteCommandProvider::new();
-    assert!(
-        !provider.external_critic_requested(),
-        "no config must default to the native critic engine"
-    );
-}
-
-#[test]
-fn external_critic_not_requested_for_native_engine() {
-    let provider = ExecuteCommandProvider::new().with_critic_engine(CriticEngine::Native);
-    assert!(
-        !provider.external_critic_requested(),
-        "native critic engine must not select external perlcritic"
-    );
-}
-
-#[test]
-fn external_critic_requested_for_legacy_engine() {
-    let provider = ExecuteCommandProvider::new().with_critic_engine(CriticEngine::Legacy);
-    assert!(
-        provider.external_critic_requested(),
-        "explicit legacy/external critic engine must be detected so the public command can refuse it"
-    );
-}
-
-#[test]
-fn public_critic_refuses_external_policy_without_claiming_native_equivalence()
--> Result<(), Box<dyn std::error::Error>> {
-    // Unopened-file public command: refuse Legacy/external intent before PATH
-    // lookup or spawn, and without returning native/builtin findings (#18377).
-    let tmp = tempdir()?;
-    let file = tmp.path().join("unopened.pl");
-    fs::write(&file, "use strict; use warnings; my $x = 1;\n")?;
-    let provider = ExecuteCommandProvider::with_workspace_roots(vec![tmp.path().to_path_buf()])
-        .with_critic_engine(CriticEngine::Legacy);
-    let error = provider
-        .execute_command("perl.runCritic", vec![json!(file.to_string_lossy().to_string())])
-        .err()
-        .ok_or("legacy command must refuse without claiming native equivalence")?;
-    assert!(error.contains("External critic engines are retired"), "{error}");
-    assert!(error.contains("critic.engine = native"), "{error}");
-    Ok(())
-}
-
-#[test]
-fn public_critic_native_engine_still_reports_native_findings()
--> Result<(), Box<dyn std::error::Error>> {
+fn public_critic_reports_native_findings() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempdir()?;
     let file = tmp.path().join("unopened.pl");
     fs::write(&file, "my $c = '1';\neval $c;\nprint $c;\n")?;
-    let provider = ExecuteCommandProvider::with_workspace_roots(vec![tmp.path().to_path_buf()])
-        .with_critic_engine(CriticEngine::Native);
+    let provider = ExecuteCommandProvider::with_workspace_roots(vec![tmp.path().to_path_buf()]);
     let result = provider
         .execute_command("perl.runCritic", vec![json!(file.to_string_lossy().to_string())])?;
     assert_eq!(result["status"], "success");
@@ -2175,38 +2040,6 @@ fn test_is_test_file_operator_mutations() {
 }
 
 #[test]
-fn test_run_builtin_critic_arithmetic_mutations() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = ExecuteCommandProvider::new();
-
-    // Create a test file with content at known line/column positions
-    let tmp = tempdir()?;
-    let test_content = "#!/usr/bin/perl\n# Line 2\nmy $var = 42;\nprint $var;\n";
-    let temp_file = tmp.path().join("test_arithmetic_mutations.pl");
-    fs::write(&temp_file, test_content)?;
-
-    let result = provider.run_builtin_critic(&temp_file);
-
-    assert!(result.is_ok(), "Should analyze file successfully");
-    let result_value = result?;
-
-    // Verify that line/column arithmetic is correct
-    let violations = result_value["violations"].as_array().ok_or("expected violations array")?;
-    for violation in violations {
-        let line = violation["line"].as_u64().ok_or("expected line number")?;
-        let column = violation["column"].as_u64().ok_or("expected column number")?;
-
-        // Line and column should be positive (+ 1 conversions work)
-        assert!(line > 0, "Line numbers should be positive (not result of - or * mutations)");
-        assert!(column > 0, "Column numbers should be positive (not result of - or * mutations)");
-
-        // Should be reasonable values for a short file
-        assert!(line <= 10, "Line numbers should be reasonable");
-        assert!(column <= 100, "Column numbers should be reasonable");
-    }
-    Ok(())
-}
-
-#[test]
 fn test_format_command_result_negation_mutation() {
     let provider = ExecuteCommandProvider::new();
 
@@ -2321,27 +2154,6 @@ fn test_command_exists_not_hardcoded_true() {
     // Test multiple times to catch inconsistencies from mutations
     let exists2 = provider.command_exists("definitely_nonexistent_command_xyz_12345");
     assert_eq!(exists, exists2, "Should be consistent");
-}
-
-#[test]
-#[allow(deprecated)]
-fn test_run_critic_file_existence_logic() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = ExecuteCommandProvider::new();
-
-    // Test the file existence negation - ensure ! is not deleted
-    let result = provider.run_critic("/tmp/absolutely_nonexistent_file_xyz_12345.pl");
-
-    assert!(result.is_ok(), "Should handle gracefully");
-    let result_value = result?;
-    assert_eq!(result_value["status"], "error", "Should detect missing file");
-    assert!(
-        result_value["error"].as_str().ok_or("expected error string")?.contains("File not found"),
-        "Should indicate file not found"
-    );
-
-    // If the ! in !path.exists() was deleted, this test would fail
-    // because it would try to process a non-existent file
-    Ok(())
 }
 
 #[test]

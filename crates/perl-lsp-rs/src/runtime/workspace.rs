@@ -1692,8 +1692,7 @@ fn record_client_settings(cache: &Arc<Mutex<Option<Value>>>, perl: &Value) {
 /// `load_and_apply_project_config` so both stay in lockstep with the
 /// parser's folding of the legacy `perlcritic.*` and native `critic.*`
 /// keys into the same fields (#15715).
-pub(super) type CriticConfigSnapshot =
-    (bool, u8, Option<String>, Option<String>, String, Vec<String>, Vec<String>);
+pub(super) type CriticConfigSnapshot = (bool, u8, String, Vec<String>, Vec<String>);
 
 pub(super) fn critic_config_snapshot(
     config: &perl_lsp_rs_core::config::ServerConfig,
@@ -1701,8 +1700,6 @@ pub(super) fn critic_config_snapshot(
     (
         config.perlcritic_enabled,
         config.perlcritic_severity,
-        config.perlcritic_profile.clone(),
-        config.perlcritic_theme.clone(),
         config.native_critic_profile.clone(),
         config.native_critic_include.clone(),
         config.native_critic_exclude.clone(),
@@ -1809,9 +1806,8 @@ impl LspServer {
             if let Some(perl) = extract_perl_settings(settings) {
                 self.warn_invalid_client_settings(perl);
                 // Snapshot the critic-relevant config fields before applying the
-                // update so we can decide whether to reset the shared
-                // CriticAnalyzer (config-bound on severity/profile/enabled). We
-                // compare before/after `update_from_value` rather than re-parsing
+                // update so we can decide whether to clear
+                // retained critic warnings. We compare before/after `update_from_value` rather than re-parsing
                 // the payload here so this stays in lockstep with the parser — in
                 // particular it detects severity/enabled changes that arrive via
                 // either the legacy `perlcritic.*` keys or the native `critic.*`
@@ -1864,8 +1860,8 @@ impl LspServer {
                     critic_snapshot_before != critic_config_snapshot(&cfg)
                 };
 
-                // Reset the shared CriticAnalyzer when any critic-related setting
-                // changed so the next diagnostic cycle rebuilds it with the new config.
+                // Clear retained critic warnings when any critic-related setting
+                // changed, so warnings under the new config are not suppressed.
                 #[cfg(not(target_arch = "wasm32"))]
                 if critic_config_changed {
                     self.session_warning_dedup
@@ -4868,7 +4864,7 @@ mod tests {
             }
         })));
 
-        let current_engine = server.config.lock().critic_engine;
+        let critic_state = server.config.lock().effective_critic_state(None);
         drop(server);
 
         let messages = output.messages()?;
@@ -4913,7 +4909,11 @@ mod tests {
             formatter_text.contains("Valid values"),
             "formatter warning must list the accepted values: {formatter_text}"
         );
-        assert_eq!(current_engine, perl_lsp_rs_core::config::CriticEngine::Native);
+        assert_eq!(
+            critic_state,
+            perl_lsp_rs_core::config::ServerConfig::default().effective_critic_state(None),
+            "a rejected value must leave the critic unchanged"
+        );
         Ok(())
     }
 

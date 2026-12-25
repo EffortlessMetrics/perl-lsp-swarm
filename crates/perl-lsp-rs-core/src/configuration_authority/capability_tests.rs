@@ -321,25 +321,6 @@ fn reduce_role_itself_requires_exception_even_without_marker() -> TestResult {
     Ok(())
 }
 #[test]
-fn canonical_legacy_critic_planners_cannot_claim_presentation_or_none() -> TestResult {
-    for id in ["critic.legacy_profile", "critic.legacy_theme"] {
-        let field = authority_by_id(id).ok_or("missing canonical legacy critic row")?;
-        require(
-            field.consumers.contains(&ConfigConsumer::LegacyCritic),
-            "fixture no longer targets legacy planner",
-        )?;
-        for effect in [ExternalEffect::None, ExternalEffect::PresentationOnly] {
-            let mut sample = row(id, CapabilityRole::Project, effect);
-            if effect == ExternalEffect::None {
-                sample.proof = None;
-            }
-            rejected(&[sample], CapabilityViolationKind::PlannerEffectMismatch)?;
-        }
-    }
-    Ok(())
-}
-
-#[test]
 fn no_effect_rejects_first_effect_but_retains_owned_dispositions() -> TestResult {
     let mut sample = row("inlay.enabled", CapabilityRole::Project, ExternalEffect::None);
     rejected(&[sample.clone()], CapabilityViolationKind::InvalidProof)?;

@@ -17,6 +17,7 @@ use super::{
     types::best_workspace_folder_for_doc,
 };
 use crate::features::diagnostics::overlap::{codes_collapse_pair, is_native_critic_code};
+use crate::features::diagnostics::pull::DIAGNOSTIC_SOURCE;
 use crate::features::diagnostics::report_identity::{
     DiagnosticProjectionFragment, PullPositionEncoding, PullReportResultId, compose_report_identity,
 };
@@ -236,8 +237,6 @@ impl PullDiagnosticsOrchestrator {
         let (
             perlcritic_enabled,
             perlcritic_severity,
-            perlcritic_profile,
-            critic_engine,
             native_critic_profile,
             native_critic_include,
             native_critic_exclude,
@@ -247,8 +246,6 @@ impl PullDiagnosticsOrchestrator {
             (
                 cfg.perlcritic_enabled,
                 cfg.perlcritic_severity,
-                cfg.perlcritic_profile.clone(),
-                cfg.critic_engine,
                 cfg.native_critic_profile.clone(),
                 cfg.native_critic_include.clone(),
                 cfg.native_critic_exclude.clone(),
@@ -287,8 +284,6 @@ impl PullDiagnosticsOrchestrator {
                     && accepted_snapshot.is_current(&config.lock())
             }))
         };
-
-        let profile = perlcritic_profile.filter(|p| !p.trim().is_empty());
 
         let identity_root_path = workspace_root.clone();
 
@@ -334,8 +329,6 @@ impl PullDiagnosticsOrchestrator {
         Ok(PullDiagnosticsContext {
             perlcritic_enabled,
             perlcritic_severity: perlcritic_severity.into(),
-            perlcritic_profile: profile,
-            critic_engine,
             native_critic_profile,
             native_critic_include,
             native_critic_exclude,
@@ -807,7 +800,7 @@ impl LspServer {
                         end_char,
                         severity,
                         code_str,
-                        push_diagnostic_source(d.code.as_deref()),
+                        DIAGNOSTIC_SOURCE,
                         json!(message),
                     );
                     if !d.tags.is_empty() {
@@ -2208,7 +2201,7 @@ impl LspServer {
                                         _ => 1,
                                     },
                                     "code": d.code.clone(),
-                                    "source": diagnostic_source(d.code.as_deref()),
+                                    "source": DIAGNOSTIC_SOURCE,
                                     "message": Self::diagnostic_message_value(
                                         &message,
                                         None,
@@ -2308,7 +2301,7 @@ impl LspServer {
                                     _ => 1,
                                 },
                                 "code": d.code.clone(),
-                                "source": diagnostic_source(d.code.as_deref()),
+                                "source": DIAGNOSTIC_SOURCE,
                                 "message": Self::diagnostic_message_value(
                                     &message,
                                     None,
@@ -2644,37 +2637,6 @@ fn dedup_overlapping_diagnostics(diagnostics: &mut Vec<perl_lsp_rs_core::provide
             && a.severity == b.severity
             && codes_collapse_pair(a.code.as_deref(), b.code.as_deref())
     });
-}
-
-/// Determine the diagnostic source based on the code.
-///
-/// Source taxonomy (see issue #4627):
-/// - `perl-lsp` — all built-in diagnostics: parse errors, built-in lints, and
-///   native critic findings (`native.*` codes).
-/// - `perl-lsp-critic` — findings from the external `perlcritic` binary, whose
-///   codes are fully-qualified Perl::Critic policy names (`Policy::Name`).
-fn diagnostic_source(code: Option<&str>) -> &'static str {
-    match code {
-        Some(code) if code.contains("::") && DiagnosticCode::parse_code(code).is_none() => {
-            "perl-lsp-critic"
-        }
-        _ => "perl-lsp",
-    }
-}
-
-/// Determine the push-path diagnostic source based on the code.
-///
-/// Mirrors [`diagnostic_source`] so the same logical finding carries the same
-/// source regardless of whether it traveled the push or pull transport. Parse
-/// errors previously used the divergent `perl-parser` string here; they now use
-/// `perl-lsp` to match the pull path (see issue #4627).
-fn push_diagnostic_source(code: Option<&str>) -> &'static str {
-    match code {
-        Some(code) if code.contains("::") && DiagnosticCode::parse_code(code).is_none() => {
-            "perl-lsp-critic"
-        }
-        _ => "perl-lsp",
-    }
 }
 
 /// Convert one normalized logical critic finding to an internal diagnostic.
@@ -4917,7 +4879,6 @@ mod tests {
     #[test]
     fn native_critic_engine_publishes_native_policy_diagnostics() {
         let (server, buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.test_configure_native_critic_profile("strict");
         let uri = "file:///native_critic_push_test.pl";
         server
@@ -5017,7 +4978,6 @@ mod tests {
     #[test]
     fn native_critic_recommended_profile_publishes_lower_noise_policy_diagnostics() {
         let (server, buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.test_configure_native_critic_profile("recommended");
         let uri = "file:///native_critic_recommended_push_test.pl";
         server
@@ -5062,7 +5022,6 @@ mod tests {
         // normalizes case and surrounding whitespace, so this carrier yields
         // the recommended profile and the strict-only POD rule stays absent.
         let (server, buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.config.lock().native_critic_profile = " RECOMMENDED ".to_string();
         let uri = "file:///native_critic_normalized_profile_test.pl";
         server
@@ -5090,7 +5049,6 @@ mod tests {
     #[test]
     fn native_critic_push_diagnostics_honor_include_and_exclude_filters() {
         let (server, buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.test_configure_native_critic_profile("recommended");
         server.test_configure_native_critic_filters(
             vec!["native.testing.require_use_strict".to_string()],
@@ -5148,7 +5106,6 @@ mod tests {
         // independently owned built-in core proposition; removing the core
         // row itself is a built-in-policy decision, never Critic config.
         let (server, buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.test_configure_native_critic_profile("strict");
         server.test_configure_native_critic_filters(Vec::new(), vec!["PL601".to_string()]);
         let uri = "file:///native_critic_alias_exclude_test.pl";
@@ -5188,7 +5145,6 @@ mod tests {
         // selector suppresses the normalized logical row. Raw producer-side
         // suppression matched only exact rule IDs and could not honor it.
         let (server, buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.test_configure_native_critic_profile("strict");
         let uri = "file:///native_critic_alias_suppression_test.pl";
         server
@@ -5229,7 +5185,6 @@ mod tests {
         // prevents duplicates. `system()` fires both the PL603 core lint and
         // the native rule; the published set must carry exactly one row.
         let (server, buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.test_configure_native_critic_profile("strict");
         let uri = "file:///native_critic_overlap_merge_test.pl";
         server
@@ -5276,7 +5231,6 @@ mod tests {
         // text and related information. This server-initiated workspace
         // surface is the push renderer that appends twin suggestions.
         let (server, _buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.test_configure_native_critic_profile("strict");
         let uri = "file:///overlap_remediation_push_test.pl";
         server.test_handle_did_open(Some(json!({
@@ -5346,7 +5300,6 @@ mod tests {
         // its own logical row (qx merges with the native qx alias, backtick
         // with the native backtick alias) and readpipe stays PL606.
         let (server, buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.test_configure_native_critic_profile("strict");
         let uri = "file:///native_critic_overlap_shapes_test.pl";
         server
@@ -5408,9 +5361,9 @@ mod tests {
         // the transport dedup (#5088) collapses `native.testing.require_use_strict`
         // into the core `PL100` row at the same range and severity. Comparing the
         // two configurations directly is immune to that.
-        fn published_for(engine: perl_lsp_rs_core::config::CriticEngine) -> String {
+        fn published_for(engine: &str) -> String {
             let (server, buf) = make_server_with_capture();
-            server.test_configure_critic_engine(engine);
+            server.test_apply_project_critic_engine(engine);
             server.test_configure_native_critic_profile("strict");
             let uri = "file:///deprecated_engine_push_test.pl";
             server
@@ -5431,8 +5384,8 @@ system($path);
             String::from_utf8(buf.lock().clone()).unwrap_or_default()
         }
 
-        let deprecated = published_for(perl_lsp_rs_core::config::CriticEngine::Legacy);
-        let native = published_for(perl_lsp_rs_core::config::CriticEngine::Native);
+        let deprecated = published_for("legacy");
+        let native = published_for("native");
 
         assert!(
             !deprecated.contains("Perl::Critic"),
@@ -5500,7 +5453,6 @@ system($path);
     fn native_critic_engine_adds_native_workspace_diagnostics()
     -> Result<(), Box<dyn std::error::Error>> {
         let (server, _buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.test_configure_native_critic_profile("strict");
         let uri = "file:///native_critic_workspace_test.pl";
         server.test_handle_did_open(Some(json!({
@@ -6484,8 +6436,7 @@ print \"unreachable\\n\";\n";
     #[test]
     fn disabled_critic_state_retains_core_overlap_carrier_rows_on_push() {
         let (server, _buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
-        server.test_configure_perlcritic(false, 3, None);
+        server.test_configure_perlcritic(false, 3);
         let uri = "file:///disabled_carrier_push.pl";
         server
             .test_handle_did_open(Some(json!({
@@ -6578,9 +6529,8 @@ system($path);
 
         fn open(uri: &str, enabled: bool) -> LspServer {
             let (server, _buf) = make_server_with_capture();
-            server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
             server.test_configure_native_critic_profile("strict");
-            server.test_configure_perlcritic(enabled, 3, None);
+            server.test_configure_perlcritic(enabled, 3);
             server
                 .test_handle_did_open(Some(json!({
                     "textDocument": {
@@ -6609,7 +6559,7 @@ system($path);
         let server = open("file:///fin_b.pl", true);
         let mut rows = core_rows(&server, "file:///fin_b.pl");
         let pending = evaluate(&server, "file:///fin_b.pl", &rows);
-        server.test_configure_perlcritic(true, 5, None);
+        server.test_configure_perlcritic(true, 5);
         assert!(
             !server.finalize_pending_critic(&mut rows, pending),
             "a moved subject must not be reusable"
@@ -6633,7 +6583,7 @@ system($path);
         let server = open("file:///fin_d.pl", false);
         let mut rows = core_rows(&server, "file:///fin_d.pl");
         let pending = evaluate(&server, "file:///fin_d.pl", &rows);
-        server.test_configure_perlcritic(true, 3, None);
+        server.test_configure_perlcritic(true, 3);
         assert!(
             !server.finalize_pending_critic(&mut rows, pending),
             "enabling the critic must invalidate a disabled subject"
@@ -6648,13 +6598,13 @@ system($path);
         let server = open("file:///fin_e.pl", true);
         let mut rows = core_rows(&server, "file:///fin_e.pl");
         let snapshot = server.capture_accepted_critic("file:///fin_e.pl");
-        server.test_configure_perlcritic(true, 5, None);
+        server.test_configure_perlcritic(true, 5);
         let pending = evaluate_with(&server, "file:///fin_e.pl", &rows, snapshot);
         assert!(
             !pending.run.is_publishable(),
             "moving the policy during evaluation must settle the run unpublishable"
         );
-        server.test_configure_perlcritic(true, 3, None);
+        server.test_configure_perlcritic(true, 3);
         assert!(
             !server.finalize_pending_critic(&mut rows, pending),
             "a current subject cannot make an unpublishable run reusable"
@@ -6687,7 +6637,6 @@ system($path);
         // (#17241), the publish identity for require-use-strict is the
         // built-in PL100 row, and the action embeds that same identity.
         let (server, _buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.test_configure_native_critic_profile("strict");
         let uri = "file:///native_critic_code_action.pl";
         server
@@ -6752,7 +6701,6 @@ system($path);
     #[test]
     fn native_critic_code_action_diagnostic_matches_the_published_row() {
         let (server, buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.test_configure_native_critic_profile("strict");
         let uri = "file:///native_critic_action_parity.pl";
         server
@@ -6840,10 +6788,9 @@ system($path);
     fn deprecated_engine_value_cannot_select_the_legacy_analyzer_for_code_actions() {
         // Same ruling on the action transport: the deprecated raw value cannot
         // select a second evaluator, so no action may carry the external
-        // `Perl::Critic` brand or a legacy policy name. Before the cutover this
-        // path ran `BuiltInAnalyzer` directly and emitted both.
+        // `Perl::Critic` brand or a legacy policy name.
         let (server, _buf) = make_server_with_capture();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Legacy);
+        server.test_apply_project_critic_engine("legacy");
         server.test_configure_native_critic_profile("strict");
         let uri = "file:///deprecated_engine_code_action.pl";
         server
@@ -6902,7 +6849,6 @@ system($path);
     }
 
     fn open_native_critic_document(server: &LspServer, uri: &str, text: &str) {
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.test_configure_native_critic_profile("strict");
         server
             .test_handle_did_open(Some(json!({

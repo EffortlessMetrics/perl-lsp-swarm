@@ -1,9 +1,9 @@
-//! Public-process regression for the native-only Critic boundary (#6969/#9072).
+//! Public-process regression for the native-only Critic boundary (#6969/#9068).
 //!
 //! A failing external analyzer can be hidden behind `analyzerUsed = "native"`.
 //! Observe a real PATH trap's side effect, not only that response label. Keep
 //! useful native unopened-file analysis as a positive control. This is Unix
-//! Cargo-exact process proof, not installed-editor or complete migration proof.
+//! Cargo-exact process proof, not installed-editor proof.
 #![cfg(unix)]
 #![deny(clippy::map_err_ignore)]
 
@@ -24,7 +24,7 @@ use url::Url;
 const SOURCE: &str = "my $c = '1';\neval $c;\nprint $c;\n";
 
 struct CriticTrap {
-    _directory: TempDir,
+    directory: TempDir,
     marker: PathBuf,
     path_env: String,
 }
@@ -90,11 +90,16 @@ impl CriticTrap {
         .context("construct trap-prefixed child PATH")?
         .into_string()
         .map_err(|path| anyhow::anyhow!("test child PATH is not UTF-8: {path:?}"))?;
-        Ok(Self { _directory: directory, marker, path_env })
+        Ok(Self { directory, marker, path_env })
     }
 
     fn spawn(&self) -> Result<RealProcessClient> {
         RealProcessClient::spawn_exact_with_env(&[("PATH", self.path_env.as_str())])
+    }
+
+    /// Take the external tool off the child PATH, leaving everything else.
+    fn uninstall(&self) -> Result<()> {
+        fs::remove_file(self.directory.path().join("perlcritic")).context("remove Critic trap")
     }
 
     fn assert_not_invoked(&self, engine: &str, response: &Value) -> Result<()> {
@@ -124,20 +129,19 @@ fn successful_result(response: &Value) -> Result<&Value> {
     response.get("result").with_context(|| format!("missing result: {response}"))
 }
 
-fn run_unopened(engine: &str, exit_code: i32, require_native_success: bool) -> Result<()> {
-    let trap = CriticTrap::new(exit_code)?;
-    let workspace = tempfile::tempdir().context("create unopened Critic workspace")?;
+/// Analyze one unopened file in a fresh server and return the command result.
+fn run_session(trap: &CriticTrap, workspace: &Path, engine: &str) -> Result<Value> {
     fs::write(
-        workspace.path().join(".perl-lsp.toml"),
+        workspace.join(".perl-lsp.toml"),
         format!(
             "[diagnostics]\nperlcritic = true\nperlcritic_severity = 1\n\n\
              [critic]\nengine = \"{engine}\"\nprofile = \"recommended\"\n"
         ),
     )
     .context("write project Critic settings")?;
-    let target = workspace.path().join("unopened.pl");
+    let target = workspace.join("unopened.pl");
     fs::write(&target, SOURCE).context("write unopened native-positive source")?;
-    let root_uri = file_uri(workspace.path())?;
+    let root_uri = file_uri(workspace)?;
     let target_uri = file_uri(&target)?;
     let mut client = trap.spawn()?;
     let initialized = request(
@@ -178,73 +182,72 @@ fn run_unopened(engine: &str, exit_code: i32, require_native_success: bool) -> R
     // Inspect after the server is settled; a swallowed external failure must
     // fail this assertion even when the response reports a native fallback.
     trap.assert_not_invoked(engine, &response)?;
-    if require_native_success {
-        let result = successful_result(&response)?;
-        ensure!(result.get("status") == Some(&json!("success")), "native run failed: {result}");
-        ensure!(result.get("analyzerUsed") == Some(&json!("native")), "wrong analyzer: {result}");
-        let violations = result
-            .get("violations")
-            .and_then(Value::as_array)
-            .context("native success omitted violations")?;
-        ensure!(
-            violations.iter().any(|finding| {
-                finding
-                    .get("policy")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id.starts_with("native."))
-            }),
-            "native positive control produced no native finding: {result}"
-        );
-        ensure!(
-            result.get("violationCount").and_then(Value::as_u64) == Some(violations.len() as u64),
-            "native finding count disagrees with payload: {result}"
-        );
-    }
+    let result = successful_result(&response)?;
+    ensure!(result.get("status") == Some(&json!("success")), "native run failed: {result}");
+    ensure!(result.get("analyzerUsed") == Some(&json!("native")), "wrong analyzer: {result}");
+    let violations = result
+        .get("violations")
+        .and_then(Value::as_array)
+        .context("native success omitted violations")?;
+    ensure!(
+        violations.iter().any(|finding| {
+            finding
+                .get("policy")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("native."))
+        }),
+        "native positive control produced no native finding: {result}"
+    );
+    ensure!(
+        result.get("violationCount").and_then(Value::as_u64) == Some(violations.len() as u64),
+        "native finding count disagrees with payload: {result}"
+    );
+    Ok(result.clone())
+}
+
+/// Every engine value runs the native critic, and an installed `perlcritic`
+/// (working or broken) neither runs nor changes the result.
+fn run_unopened(engine: &str, exit_code: i32) -> Result<()> {
+    let trap = CriticTrap::new(exit_code)?;
+    let workspace = tempfile::tempdir().context("create unopened Critic workspace")?;
+    let present = run_session(&trap, workspace.path(), engine)?;
+    trap.uninstall()?;
+    let absent = run_session(&trap, workspace.path(), engine)?;
+    ensure!(
+        present == absent,
+        "installing perlcritic changed the result: present={present}; absent={absent}"
+    );
     Ok(())
 }
 
 // Separate tests keep a successful external invocation from preventing the
-// failing-tool/fallback cases from running in the same regression target.
+// failing-tool cases from running in the same regression target.
 #[test]
 fn native_unopened_analysis_ignores_successful_external_tool() -> Result<()> {
-    run_unopened("native", 0, true)
+    run_unopened("native", 0)
 }
 
 #[test]
 fn native_unopened_analysis_ignores_failing_external_tool() -> Result<()> {
-    run_unopened("native", 73, true)
-}
-
-// These assert process containment only. Migration messaging, normalized-result
-// parity and validated disk identity remain separate obligations; an arbitrary
-// refusal is not proof of them.
-#[test]
-fn legacy_project_engine_cannot_invoke_successful_external_tool() -> Result<()> {
-    run_unopened("legacy", 0, false)
+    run_unopened("native", 73)
 }
 
 #[test]
-fn legacy_project_engine_cannot_hide_failed_external_tool_behind_native_fallback() -> Result<()> {
-    run_unopened("legacy", 73, false)
+fn legacy_project_engine_runs_native_beside_successful_external_tool() -> Result<()> {
+    run_unopened("legacy", 0)
 }
 
 #[test]
-fn external_project_engine_cannot_invoke_successful_external_tool() -> Result<()> {
-    run_unopened("external", 0, false)
+fn legacy_project_engine_runs_native_beside_failing_external_tool() -> Result<()> {
+    run_unopened("legacy", 73)
 }
 
 #[test]
-fn external_project_engine_cannot_hide_failed_external_tool_behind_native_fallback() -> Result<()> {
-    run_unopened("external", 73, false)
+fn external_project_engine_runs_native_beside_failing_external_tool() -> Result<()> {
+    run_unopened("external", 73)
 }
 
 #[test]
-fn perlcritic_project_engine_cannot_invoke_successful_external_tool() -> Result<()> {
-    run_unopened("perlcritic", 0, false)
-}
-
-#[test]
-fn perlcritic_project_engine_cannot_hide_failed_external_tool_behind_native_fallback() -> Result<()>
-{
-    run_unopened("perlcritic", 73, false)
+fn perlcritic_project_engine_runs_native_beside_failing_external_tool() -> Result<()> {
+    run_unopened("perlcritic", 73)
 }

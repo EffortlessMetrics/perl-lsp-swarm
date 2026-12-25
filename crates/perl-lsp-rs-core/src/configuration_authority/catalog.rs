@@ -73,8 +73,6 @@ const LIMITS_CHANNELS: &[Source] = &[
 
 const AI: &[Consumer] = &[Consumer::InlineCompletion, Consumer::AiTransport];
 const AI_SCHEDULER: &[Consumer] = &[Consumer::InlineCompletion, Consumer::AiScheduler];
-const CRITIC: &[Consumer] =
-    &[Consumer::NativeCritic, Consumer::LegacyCritic, Consumer::DiagnosticCache];
 const NATIVE_CRITIC: &[Consumer] = &[Consumer::NativeCritic, Consumer::DiagnosticCache];
 const FORMATTER: &[Consumer] = &[Consumer::NativeFormatter, Consumer::ExternalFormatter];
 const FORMATTER_SAVE: &[Consumer] =
@@ -390,22 +388,8 @@ pub(crate) static CONFIGURATION_AUTHORITY: &[FieldAuthority] = &[
         Ordinary,
         SafeValue,
         Diagnostics,
-        CRITIC,
+        NATIVE_CRITIC,
         ["critic.enabled", "perlcritic.enabled"]
-    ),
-    authority!(
-        "critic.engine",
-        Server.critic_engine,
-        Global,
-        Enum,
-        CLIENT_GLOBAL,
-        Validation::KnownEnum,
-        KeepLastValid,
-        Ordinary,
-        SafeValue,
-        Diagnostics,
-        CRITIC,
-        ["critic.engine"]
     ),
     authority!(
         "critic.exclude",
@@ -436,34 +420,6 @@ pub(crate) static CONFIGURATION_AUTHORITY: &[FieldAuthority] = &[
         ["critic.include"]
     ),
     authority!(
-        "critic.legacy_profile",
-        Server.perlcritic_profile,
-        Global,
-        OptionalString,
-        PROJECT_ONLY,
-        Validation::OptionalNonEmptyString,
-        RejectSource,
-        Path,
-        PathIdentityOnly,
-        Diagnostics,
-        CRITIC,
-        ["perlcritic.profile"]
-    ),
-    authority!(
-        "critic.legacy_theme",
-        Server.perlcritic_theme,
-        Global,
-        OptionalString,
-        PROJECT_ONLY,
-        Validation::OptionalNonEmptyString,
-        RejectSource,
-        Ordinary,
-        BoundedValue,
-        Diagnostics,
-        CRITIC,
-        ["perlcritic.theme"]
-    ),
-    authority!(
         "critic.profile",
         Server.native_critic_profile,
         Global,
@@ -488,7 +444,7 @@ pub(crate) static CONFIGURATION_AUTHORITY: &[FieldAuthority] = &[
         Ordinary,
         SafeValue,
         Diagnostics,
-        CRITIC,
+        NATIVE_CRITIC,
         ["critic.severity", "perlcritic.severity"]
     ),
     authority!(

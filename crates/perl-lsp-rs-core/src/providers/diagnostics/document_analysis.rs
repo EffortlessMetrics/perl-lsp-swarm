@@ -42,9 +42,8 @@ use perl_semantic_analyzer::type_inference::TypeInferenceEngine;
 /// itself runs no pass at all. That matters because the three facts do not
 /// share a consumer set: `DiagnosticsProvider` skips its whole
 /// pragma/scope/symbol block for a document with a blocking parse error,
-/// native critic composition consumes only the pragma map and scope issues,
-/// and the legacy (`BuiltInAnalyzer`) critic engine consumes none of them. If
-/// construction ran all three eagerly, a generation whose consumers want two
+/// and native critic composition consumes only the pragma map and scope issues.
+/// If construction ran all three eagerly, a generation whose consumers want two
 /// of them -- or none -- would pay for passes nobody reads, which for a
 /// malformed mid-edit document is strictly *worse* than the per-evaluation
 /// rebuilding this type exists to remove. Deferring per fact makes the

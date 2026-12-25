@@ -1,0 +1,14 @@
+project: product
+component: Language intelligence
+kind: Removed
+body: >-
+  Perl LSP no longer contains an external `perlcritic` engine; the built-in
+  native critic is the only one, and its results are the same whether or not
+  `perlcritic` is installed. `[critic] engine = "legacy"`, `"perlcritic"` or
+  `"external"` in `.perl-lsp.toml` now shows a one-time warning and runs the
+  native critic with your other settings (#9068).
+time: 2026-12-25T01:00:00Z
+custom:
+  PR: "PRNUM"
+  Slug: external-critic-engines
+  Breaking: "yes"

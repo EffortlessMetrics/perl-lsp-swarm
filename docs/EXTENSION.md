@@ -45,7 +45,7 @@ The Marketplace package is designed to work with `PATH`, `serverPath`, or runtim
 | `perl-lsp.disabledFeatures` | `[]` | Array of LSP feature IDs to disable (e.g. `["lsp.hover", "lsp.semantic_tokens"]`). See the feature catalog via `perllsp --features-json`. |
 | `perl-lsp.aiCompletion.enabled` | `false` | Client preference for AI-assisted inline completion. The prompt requires explicit activation capability and registered inline support. Server activation rules depend on the connected build; see [the AI completion reference](reference/AI_COMPLETION.md). |
 | `perl-lsp.critic.enabled` | `true` | Enable Perl::Critic diagnostics. |
-| `perl-lsp.critic.engine` | `"native"` | Critic engine: `native` (Rust-native) or `legacy` (shells out to `perlcritic`). |
+| `perl-lsp.critic.engine` | `"native"` | Critic engine. `native` is the only engine; Perl LSP does not run `perlcritic`. |
 | `perl-lsp.critic.severity` | `3` | Minimum critic severity to report (1 = least severe, 5 = most severe). |
 
 For the complete settings inventory (including deprecated `perl-lsp.perlcritic.*` settings, AI completion streaming, MCP servers, Linux libc selection, and update intervals), see [CONFIG.md](reference/CONFIG.md) and the VS Code Settings UI.

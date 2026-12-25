@@ -26,25 +26,37 @@ use std::path::{Path, PathBuf};
 
 /// Composition entry points reserved to the service and the seam modules.
 ///
-/// `BuiltInAnalyzer::new(` is included deliberately: the legacy analyzer is a
-/// second critic evaluator that runs outside the service, its accepted-state
-/// and currentness gates, canonical normalization, and work receipt. After the
-/// #9062 cutover no diagnostic or action transport may reach it; only the
-/// #6969 command adapter is still allowed to, and that allowance is temporary.
-const SERVICE_ONLY_COMPOSITION: [&str; 7] = [
+/// The deleted second evaluators are covered separately by
+/// [`RETIRED_CRITIC_TOKENS`], which has no allowlist.
+const SERVICE_ONLY_COMPOSITION: [&str; 6] = [
     "native_finding_candidates(",
     "normalize_with_native_policy(",
     "NativeCriticPolicy::new(",
     "for_profile_with_config(",
     ".check_unfiltered(",
     "built_in_observation_candidates(",
-    "BuiltInAnalyzer::new(",
+];
+
+/// Names of the critic implementations deleted in #9068: the text-scan
+/// `BuiltInAnalyzer`, the `perlcritic` subprocess wrapper, its output parser,
+/// and the engine selector that chose between them. No production source may
+/// bring one back, so this list has no allowlist.
+const RETIRED_CRITIC_TOKENS: [&str; 9] = [
+    "BuiltInAnalyzer",
+    "CriticAnalyzer",
+    "CriticEngine::",
+    "enum CriticEngine ",
+    "critic_parser",
+    "parse_perlcritic_output",
+    "Command::new(\"perlcritic\"",
+    "run_command(\"perlcritic\"",
+    "command_exists(\"perlcritic\"",
 ];
 
 /// Files allowed to contain composition entry points, with the reason each
 /// allowance exists. Paths are relative to the workspace `crates/` directory
 /// using forward slashes so the table reads identically on every platform.
-const ALLOWED_SITES: [(&str, &str); 4] = [
+const ALLOWED_SITES: [(&str, &str); 3] = [
     (
         "perl-lsp-rs-core/src/tooling/perl_critic/service.rs",
         "#9062: the one protocol-neutral service",
@@ -56,10 +68,6 @@ const ALLOWED_SITES: [(&str, &str); 4] = [
     (
         "perl-lsp-rs-core/src/tooling/perl_critic/native/native_registry.rs",
         "the registry implementation itself (definition and internal check())",
-    ),
-    (
-        "perl-lsp-rs/src/execute_command/provider.rs",
-        "#6969 pending: the perl.runCritic command adapter cuts over separately",
     ),
 ];
 
@@ -482,6 +490,13 @@ fn scan_roots(roots: &[&Path]) -> Result<Vec<String>, String> {
                 }
             }
         }
+        for token in RETIRED_CRITIC_TOKENS {
+            if production.contains(token) {
+                violations.push(format!(
+                    "{relative} reintroduces `{token}`; the native critic is the only engine (#9068)"
+                ));
+            }
+        }
     }
     Ok(violations)
 }
@@ -733,8 +748,9 @@ fn production_test_named_files_stay_in_the_ownership_denominator() -> Result<(),
             "mod fixture_tests;\n",
         ),
     )?;
-    write("test_more.rs", "pub fn reconcile() { BuiltInAnalyzer::new(x); }\n")?;
+    write("test_more.rs", "pub fn reconcile() { NativeCriticPolicy::new(x); }\n")?;
     write("tests.rs", "pub fn reconcile() { NativeCriticPolicy::new(a, b, c, d); }\n")?;
+    write("engine.rs", "fn pick() { run(CriticEngine::Legacy) } // BuiltInAnalyzer is gone\n")?;
     write("fixture_tests.rs", "fn hidden() { native_finding_candidates(x); }\n")?;
 
     let violations = scan_roots(&[src.as_path()])?;
@@ -748,6 +764,10 @@ fn production_test_named_files_stay_in_the_ownership_denominator() -> Result<(),
         joined.contains("fixture/src/widget/tests.rs"),
         "a production module named tests.rs carrying a forbidden token must be \
          flagged, got:\n{joined}"
+    );
+    assert!(
+        joined.contains("engine.rs reintroduces `CriticEngine::`"),
+        "production code naming a retired critic engine must be flagged, got:\n{joined}"
     );
     assert!(
         !joined.contains("fixture_tests.rs"),

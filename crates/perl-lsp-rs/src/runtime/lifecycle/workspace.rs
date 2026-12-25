@@ -32,7 +32,10 @@ const PROJECT_CONFIG_SUBJECT: &str = "project-config";
 /// Project keys resolved per owning folder by
 /// `ServerConfig::set_folder_critic_policies` (#6969). Folders may disagree on
 /// them without either value being ignored.
-const FOLDER_SCOPED_CRITIC_KEYS: [&str; 5] = [
+const FOLDER_SCOPED_CRITIC_KEYS: [&str; 6] = [
+    // `engine` selects nothing any more (#9068), so differing values are not a
+    // conflict; a retired value gets its own notice per file.
+    "critic.engine",
     "diagnostics.perlcritic",
     "diagnostics.perlcritic_severity",
     "critic.profile",
@@ -221,9 +224,9 @@ impl LspServer {
     /// Multi-root workspaces: each folder loads its own `.perl-lsp.toml` independently.
     ///
     /// The `[perl]` section is scoped per-folder through `effective_workspace_config`.
-    /// The native critic policy (`[diagnostics]` and `[critic]` except `engine`) is
+    /// The native critic policy (`[diagnostics]` and `[critic]`) is
     /// also per-folder, through `ServerConfig::set_folder_critic_policies` (#6969).
-    /// The server-global sections (`[critic].engine`, `[features]`,
+    /// The server-global sections (`[features]`,
     /// `[formatting]`, `[ai_completion]`) target the single shared
     /// `ServerConfig`; they are merged with **first-folder-wins** semantics via
     /// [`perl_lsp_rs_core::config::merge_project_configs_for_server`] so a later
@@ -333,6 +336,13 @@ impl LspServer {
                         selected_config_path.as_deref(),
                     );
                 }
+                if let Some(engine) = config.critic.retired_engine() {
+                    self.emit_retired_critic_engine_warning(
+                        engine,
+                        "single-file project",
+                        selected_config_path.as_deref(),
+                    );
+                }
                 let mut server_config = self.config.lock();
                 config.apply_to_server_config(&mut server_config);
             }
@@ -416,6 +426,16 @@ impl LspServer {
                                 &format!("project folder {}", folder_path.display()),
                                 perl_lsp_rs_core::config::discover_project_config_path(&folder_path)
                                     .as_deref(),
+                            );
+                        }
+                        if let Some(engine) = project_config.critic.retired_engine() {
+                            self.emit_retired_critic_engine_warning(
+                                engine,
+                                &format!("project folder {}", folder_path.display()),
+                                perl_lsp_rs_core::config::discover_project_config_path(
+                                    &folder_path,
+                                )
+                                .as_deref(),
                             );
                         }
 
@@ -674,6 +694,32 @@ impl LspServer {
                 Ok(()) => true,
                 Err(error) => {
                     tracing::warn!(%error, "Failed to send invalid project version warning");
+                    false
+                }
+            },
+        );
+    }
+
+    /// Tell the user once per config file that its critic engine is retired.
+    fn emit_retired_critic_engine_warning(
+        &self,
+        engine: &str,
+        authority: &str,
+        selected_config_path: Option<&std::path::Path>,
+    ) {
+        let user_msg = format!(
+            "Perl LSP: [critic].engine {engine:?} in {authority} has no effect. Perl LSP no longer runs external perlcritic; its built-in native critic is used instead. Remove the setting from .perl-lsp.toml to dismiss this message."
+        );
+        let identity_path = selected_config_path
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| authority.to_string());
+        let _ = self.session_warning_dedup.emit_project_config_warning(
+            SessionWarningCode::ProjectConfigRetiredCriticEngine,
+            &identity_path,
+            || match self.show_message(MessageType::Warning, &user_msg) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, "Failed to send retired critic engine warning");
                     false
                 }
             },

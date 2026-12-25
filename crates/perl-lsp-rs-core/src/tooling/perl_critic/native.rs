@@ -108,9 +108,6 @@ impl CriticRule for RequireUseStrictRule {
 /// Native rule that requires a parsed `use warnings` import in the file.
 ///
 /// Like the strict rule, this does not prove lexical pragma coverage.
-///
-/// Like [`RequireUseStrictRule`], this is exposed through the native critic
-/// contract without replacing the existing legacy built-in analyzer yet.
 pub struct RequireUseWarningsRule;
 
 impl CriticRule for RequireUseWarningsRule {
@@ -331,7 +328,7 @@ impl CriticRule for BarewordFilehandleRule {
 ///
 /// The rule keeps the current native critic migration pattern: stable native
 /// policy ID, suppression/config filtering, violation bridge support, and
-/// quick-fix metadata while explicit legacy critic behavior remains available.
+/// quick-fix metadata.
 pub struct TwoArgOpenRule;
 
 impl CriticRule for TwoArgOpenRule {
@@ -6156,7 +6153,6 @@ mod tests {
             severity: 1,
             include: vec!["native.test.dummy".to_string()],
             exclude: vec!["native.test.second".to_string()],
-            ..Default::default()
         };
         let ctx = CriticContext::new("dummy second", &ast, &config);
         let registry =

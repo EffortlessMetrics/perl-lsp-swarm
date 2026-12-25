@@ -15,7 +15,6 @@ Optional:
 
 - Perl, for running project code, tests, and system `@INC` probing
 - `perltidy`, only if explicit external formatting compatibility is enabled
-- `perlcritic`, only if explicit legacy Perl::Critic compatibility is enabled
 
 Verify `perllsp` before changing Sublime settings:
 

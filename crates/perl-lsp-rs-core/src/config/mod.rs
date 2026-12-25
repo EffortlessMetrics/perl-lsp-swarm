@@ -52,20 +52,6 @@ pub use project_metadata::{
 };
 pub use toolchain_profile::PerlToolchainProfile;
 
-/// Critic diagnostic engine used for LSP policy diagnostics.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum CriticEngine {
-    /// Existing built-in/external Perl::Critic-compatible path.
-    Legacy,
-    /// Rust-native critic rule registry.
-    ///
-    /// This is the default: native diagnostics are always on and require no
-    /// external `perlcritic`. The legacy/external engine is opt-in via
-    /// `.perl-lsp.toml`.
-    #[default]
-    Native,
-}
-
 /// Server configuration
 ///
 /// Runtime configuration for LSP server features. Updated dynamically via
@@ -88,9 +74,7 @@ pub struct ServerConfig {
 
     /// Whether critic diagnostics are enabled.
     ///
-    /// The default engine is native and does not require `perlcritic`. Projects
-    /// can select the legacy/external engine when exact Perl::Critic behavior is
-    /// required.
+    /// The critic is native and in-process; it never runs `perlcritic` (#9068).
     pub perlcritic_enabled: bool,
 
     /// Minimum Perl::Critic severity level to report (1-5, where 5 = most severe).
@@ -101,21 +85,7 @@ pub struct ServerConfig {
     /// Equivalent to `perlcritic --severity`.
     pub perlcritic_severity: u8,
 
-    /// Path to a `.perlcriticrc` profile file.
-    ///
-    /// When `Some`, passes `--profile=<path>` to perlcritic. When `None`,
-    /// the auto-discovery logic looks for `.perlcriticrc` in the workspace root.
-    pub perlcritic_profile: Option<String>,
-
-    /// Optional Perl::Critic theme expression.
-    ///
-    /// When `Some`, passes `--theme=<expr>` to perlcritic.
-    pub perlcritic_theme: Option<String>,
-
-    /// Critic engine used for LSP policy diagnostics.
-    pub critic_engine: CriticEngine,
-
-    /// Native critic profile used when `critic_engine` is [`CriticEngine::Native`].
+    /// Native critic profile.
     ///
     /// Defaults to `recommended` for the lower-noise native rule bundle. Projects
     /// can select `strict` for the full native rule surface.
@@ -419,9 +389,6 @@ impl Default for ServerConfig {
             telemetry_enabled: false,
             perlcritic_enabled: true,
             perlcritic_severity: 3,
-            perlcritic_profile: None,
-            perlcritic_theme: None,
-            critic_engine: CriticEngine::Native,
             native_critic_profile: "recommended".to_string(),
             native_critic_include: Vec::new(),
             native_critic_exclude: Vec::new(),
@@ -756,7 +723,12 @@ impl ServerConfig {
             if let Some(engine) = critic.get("engine") {
                 let invalid_engine = engine
                     .as_str()
-                    .map(|value| parse_lsp_critic_engine(value).is_none())
+                    .map(|value| {
+                        !matches!(
+                            CriticEngineSetting::parse(value),
+                            Some(CriticEngineSetting::Native)
+                        )
+                    })
                     .unwrap_or(true);
                 if invalid_engine {
                     invalid.push(InvalidClientSetting {
@@ -887,18 +859,40 @@ fn parse_client_formatter_mode(value: &str) -> Option<FormatterMode> {
     }
 }
 
-fn parse_critic_engine(value: &str) -> Option<CriticEngine> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "legacy" | "external" | "perlcritic" => Some(CriticEngine::Legacy),
-        "native" => Some(CriticEngine::Native),
-        _ => None,
+/// What a `critic.engine` value means now that the native critic is the only
+/// implementation (#9068).
+///
+/// This classifies configuration input only. It is never stored, so no
+/// configuration can carry an engine choice into critic execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CriticEngineSetting {
+    /// Names the native critic, which always runs.
+    Native,
+    /// Names a retired external engine. The rest of the configuration still
+    /// applies and the native critic runs.
+    Retired,
+}
+
+impl CriticEngineSetting {
+    /// Classify one value, or return `None` for an unrecognized one.
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "native" => Some(Self::Native),
+            "legacy" | "external" | "perlcritic" => Some(Self::Retired),
+            _ => None,
+        }
     }
 }
 
-fn parse_lsp_critic_engine(value: &str) -> Option<CriticEngine> {
-    match parse_critic_engine(value) {
-        Some(CriticEngine::Native) => Some(CriticEngine::Native),
-        Some(CriticEngine::Legacy) | None => None,
+impl ProjectCriticConfig {
+    /// The configured `engine` value when it names a retired external engine.
+    ///
+    /// Callers use this to tell the user that the value has no effect.
+    #[must_use]
+    pub fn retired_engine(&self) -> Option<&str> {
+        self.engine
+            .as_deref()
+            .filter(|value| CriticEngineSetting::parse(value) == Some(CriticEngineSetting::Retired))
     }
 }
 
@@ -913,8 +907,7 @@ const FORMATTER_MODE_VALID_OPTIONS: &str =
 const CLIENT_FORMATTER_MODE_VALID_OPTIONS: &str = "native, off (disabled, none)";
 
 /// Human-readable values accepted for `critic.engine` on the LSP client-settings
-/// channel. Legacy subprocess aliases remain available only through trusted
-/// project configuration.
+/// channel. The retired external aliases are reported, never executed (#9068).
 const CLIENT_CRITIC_ENGINE_VALID_OPTIONS: &str = "native";
 
 /// Which config channel supplied a critic rule-ID list.
@@ -2487,7 +2480,7 @@ pub struct ProjectConfig {
     pub next_edit: ProjectNextEditConfig,
     /// `[formatting]` section: native formatter and legacy adapter configuration.
     pub formatting: ProjectFormattingConfig,
-    /// `[critic]` section: native critic and legacy adapter configuration.
+    /// `[critic]` section: native critic configuration.
     pub critic: ProjectCriticConfig,
 }
 
@@ -2530,7 +2523,9 @@ pub struct ProjectDiagnosticsConfig {
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct ProjectCriticConfig {
-    /// Critic engine (`legacy`, `perlcritic`, or `native`).
+    /// Critic engine setting. `native` is the only engine; the retired external
+    /// names (`legacy`, `external`, `perlcritic`) are reported and ignored
+    /// (#9068).
     pub engine: Option<String>,
     /// Native critic profile (`recommended` or `strict`).
     pub profile: Option<String>,
@@ -2625,9 +2620,8 @@ pub struct ProjectFormattingConfig {
 
 /// Walk parent directories from `start_dir` upward looking for `.perl-lsp.toml`.
 ///
-/// This mirrors the parent-walk strategy used by `.perlcriticrc` discovery
-/// (`find_workspace_perlcritic_profile`) so that a monorepo opened at a
-/// subdirectory still finds a root-level `.perl-lsp.toml`. The search starts
+/// The walk lets a monorepo opened at a subdirectory still find a root-level
+/// `.perl-lsp.toml`. The search starts
 /// at `start_dir` itself and proceeds upward to the filesystem root.
 ///
 /// Returns the path to the first `.perl-lsp.toml` found, or `None` if no
@@ -4150,8 +4144,6 @@ profile = "recommended"
         assert!(config.telemetry_enabled);
         assert!(!config.perlcritic_enabled);
         assert_eq!(config.perlcritic_severity, 5);
-        assert!(config.perlcritic_profile.is_none());
-        assert!(config.perlcritic_theme.is_none());
 
         config.update_from_value(&serde_json::json!({
             "perlcritic": {
@@ -4162,8 +4154,6 @@ profile = "recommended"
         }));
 
         assert_eq!(config.perlcritic_severity, 1);
-        assert!(config.perlcritic_profile.is_none());
-        assert!(config.perlcritic_theme.is_none());
         Ok(())
     }
 
@@ -4572,9 +4562,8 @@ profile = "recommended"
     }
 
     #[test]
-    fn server_config_accepts_native_critic_engine() {
+    fn retired_client_critic_engine_does_not_block_sibling_settings() {
         let mut config = ServerConfig::default();
-        assert_eq!(config.critic_engine, CriticEngine::Native);
         assert_eq!(config.native_critic_profile, "recommended");
 
         config.update_from_value(&serde_json::json!({
@@ -4583,7 +4572,6 @@ profile = "recommended"
                 "profile": "recommended"
             }
         }));
-        assert_eq!(config.critic_engine, CriticEngine::Native);
         assert_eq!(config.native_critic_profile, "recommended");
 
         config.update_from_value(&serde_json::json!({
@@ -4592,7 +4580,6 @@ profile = "recommended"
                 "profile": "strict"
             }
         }));
-        assert_eq!(config.critic_engine, CriticEngine::Native);
         assert_eq!(config.native_critic_profile, "strict");
 
         config.update_from_value(&serde_json::json!({
@@ -4745,7 +4732,7 @@ profile = "recommended"
     }
 
     #[test]
-    fn project_config_applies_native_critic_engine() {
+    fn project_config_applies_native_critic_settings() {
         let mut config = ServerConfig::default();
         let mut project = ProjectConfig::default();
         project.critic.engine = Some("native".to_string());
@@ -4759,7 +4746,6 @@ profile = "recommended"
 
         project.apply_to_server_config(&mut config);
 
-        assert_eq!(config.critic_engine, CriticEngine::Native);
         assert_eq!(config.native_critic_profile, "recommended");
         assert_eq!(
             config.native_critic_include,
@@ -4841,14 +4827,14 @@ profile = "recommended"
     #[test]
     fn json_invalid_critic_engine_warns_and_keeps_default() {
         let mut config = ServerConfig::default();
-        let prior = config.critic_engine;
+        let prior = config.effective_critic_state(None);
         let captured = capture_warnings(|| {
             config.update_from_value(&serde_json::json!({
                 "critic": { "engine": "nativ" }
             }));
         });
         // Behaviour: typo is ignored, default/current setting kept.
-        assert_eq!(config.critic_engine, prior);
+        assert_eq!(config.effective_critic_state(None), prior);
         // Signal: a warning was emitted naming the setting and value.
         assert_warned_contains(&captured, &["critic.engine", "nativ"]);
     }
@@ -5092,11 +5078,11 @@ profile = "recommended"
     #[test]
     fn toml_invalid_critic_engine_warns_and_keeps_default() {
         let mut config = ServerConfig::default();
-        let prior = config.critic_engine;
+        let prior = config.effective_critic_state(None);
         let mut project = ProjectConfig::default();
         project.critic.engine = Some("nativ".to_string());
         let captured = capture_warnings(|| project.apply_to_server_config(&mut config));
-        assert_eq!(config.critic_engine, prior);
+        assert_eq!(config.effective_critic_state(None), prior);
         assert_warned_contains(&captured, &["critic.engine", "nativ"]);
     }
 
@@ -6163,9 +6149,6 @@ profile = "recommended"
             }
         }));
 
-        assert!(config.perlcritic_profile.is_none());
-        assert!(config.perlcritic_theme.is_none());
-        assert_eq!(config.critic_engine, CriticEngine::Native);
         assert!(config.perltidy_profile.is_none());
         assert!(config.perltidy_extra_args.is_empty());
     }

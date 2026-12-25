@@ -20,7 +20,6 @@ pub use configuration_authority::{
 /// producers only until #10386 consumes it.
 mod configuration_observation;
 /// Parser for Perl::Critic output emitted by external lint runs.
-pub mod critic_parser;
 /// Registry-driven, native-first external-tool doctor projection.
 pub mod external_tool_doctor;
 /// Canonical policy roles and native replacements for external Perl tooling.

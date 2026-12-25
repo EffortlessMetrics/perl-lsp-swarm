@@ -4,7 +4,7 @@ use crate::tasks::git_context::git_stdout_with_worktree_fallback;
 
 use chrono::{DateTime, Utc};
 use color_eyre::eyre::{Context, Result, eyre};
-use perl_lsp_rs_core::config::{CriticEngine, FormatterMode, ServerConfig};
+use perl_lsp_rs_core::config::{FormatterMode, ServerConfig};
 use perl_lsp_rs_core::tooling::native_compat::{
     PerlcriticCompatItem, PerlcriticCompatReport, PerlcriticNativeConfigSuggestion,
     classify_perlcritic_profile, render_perlcritic_compat_markdown,
@@ -580,15 +580,12 @@ fn build_readiness_receipt(
         "critic",
         "native critic default",
         server_defaults.perlcritic_enabled
-            && server_defaults.critic_engine == CriticEngine::Native
             && server_defaults.native_critic_profile == "recommended",
         true,
         true,
         format!(
-            "default perlcritic_enabled={} critic_engine={:?} profile={}",
-            server_defaults.perlcritic_enabled,
-            server_defaults.critic_engine,
-            server_defaults.native_critic_profile
+            "default perlcritic_enabled={} profile={}",
+            server_defaults.perlcritic_enabled, server_defaults.native_critic_profile
         ),
         "keep default critic path on the low-noise native recommended profile",
     ));
@@ -799,12 +796,10 @@ fn native_tooling_default_checks(root: &Path) -> Result<Vec<DefaultCheck>> {
         DefaultCheck {
             name: "critic_default_no_shell_out",
             passed: server_defaults.perlcritic_enabled
-                && server_defaults.critic_engine == CriticEngine::Native
                 && server_defaults.native_critic_profile == "recommended",
             detail: format!(
-                "ServerConfig default critic enabled={} engine={:?} profile={}",
+                "ServerConfig default critic enabled={} profile={}",
                 server_defaults.perlcritic_enabled,
-                server_defaults.critic_engine,
                 server_defaults.native_critic_profile
             ),
         },
@@ -849,10 +844,10 @@ fn native_tooling_default_checks(root: &Path) -> Result<Vec<DefaultCheck>> {
             passed: configuration_docs
                 .contains("| `[critic] engine = \"native\"` | `\"critic\": {\"engine\": \"native\"}` |")
                 && configuration_docs.contains(
-                    "Use `\"legacy\"` or `\"external\"` for Perl::Critic shell-out compatibility",
-                ),
-            detail: "configuration docs describe native critic default and explicit legacy adapter"
-                .to_string(),
+                    "`native` is the only engine; retired external values have no effect",
+                )
+                && !configuration_docs.contains("Perl::Critic shell-out compatibility"),
+            detail: "configuration docs describe the native critic as the only engine".to_string(),
         },
     ])
 }
@@ -2224,6 +2219,22 @@ color = 1
     }
 
     #[test]
+    fn native_tooling_default_checks_reject_external_critic_advice() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        write_default_guard_sources(temp.path())?;
+        let docs = temp.path().join("docs/reference/CONFIGURATION.md");
+        let mut text = fs::read_to_string(&docs)?;
+        text.push_str("Use `\"legacy\"` for Perl::Critic shell-out compatibility\n");
+        fs::write(&docs, text)?;
+
+        let checks = native_tooling_default_checks(temp.path())?;
+        let failed: Vec<_> =
+            checks.iter().filter(|check| !check.passed).map(|check| check.name).collect();
+        assert_eq!(failed, ["configuration_docs_mark_native_critic_default"]);
+        Ok(())
+    }
+
+    #[test]
     fn native_tooling_default_checks_require_native_paths_to_avoid_shell_out() -> Result<()> {
         let temp = tempfile::tempdir()?;
         write_default_guard_sources(temp.path())?;
@@ -2459,7 +2470,7 @@ fn push_diagnostics(&self, uri: &str) {
         fs::write(
             docs_path,
             r#"
-| `[critic] engine = "native"` | `"critic": {"engine": "native"}` | Use `"legacy"` or `"external"` for Perl::Critic shell-out compatibility |
+| `[critic] engine = "native"` | `"critic": {"engine": "native"}` | `native` is the only engine; retired external values have no effect |
 | `[formatting] engine = "native"` | `"formatting": {"engine": "native"}` | Generic LSP settings accept native or off; external-perltidy is project-only |
 "#,
         )?;

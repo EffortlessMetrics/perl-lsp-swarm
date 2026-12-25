@@ -2058,25 +2058,6 @@ impl LspServer {
         Ok(Some(json!([])))
     }
 
-    /// Report the #16550 builtin-fallback fact for one `perl.runCritic` result.
-    ///
-    /// Under an explicitly legacy (`external`) critic engine, a result labeled
-    /// `analyzerUsed: "builtin"` can only mean the external `perlcritic` binary
-    /// was unavailable: a present-but-failing binary now surfaces its own
-    /// bounded error instead of degrading silently. The user-facing warning is
-    /// deduped per session via the bounded Critic warning family.
-    pub(crate) fn note_critic_command_fallback(
-        &self,
-        result: &Value,
-        engine: perl_lsp_rs_core::config::CriticEngine,
-    ) {
-        if matches!(engine, perl_lsp_rs_core::config::CriticEngine::Legacy)
-            && result.get("analyzerUsed").and_then(Value::as_str) == Some("builtin")
-        {
-            self.notify_critic_external_unavailable();
-        }
-    }
-
     /// Run `perl.runCritic` for an open document through
     /// [`NativeCriticService::analyze`] (#6969).
     ///
@@ -2424,11 +2405,10 @@ impl LspServer {
             }
 
             // Snapshot the critic config under a short-lived lock (not held across
-            // the workspace_config lock below) so `perl.runCritic` (engine Native)
+            // the workspace_config lock below) so `perl.runCritic`
             // reports the same rule set as the editor's on-type native pull
             // diagnostics.
             let (
-                critic_engine,
                 native_profile,
                 native_include,
                 native_exclude,
@@ -2445,7 +2425,6 @@ impl LspServer {
                 // policy) instead of rebuilding policy from raw siblings.
                 let accepted_critic_config = config.clone();
                 (
-                    config.critic_engine,
                     config.native_critic_profile.clone(),
                     config.native_critic_include.clone(),
                     config.native_critic_exclude.clone(),
@@ -2455,7 +2434,6 @@ impl LspServer {
             };
             let provider = ExecuteCommandProvider::with_workspace_roots(workspace_roots)
                 .with_workspace_config(self.workspace_config.lock().clone())
-                .with_critic_engine(critic_engine)
                 .with_native_critic_config(
                     native_profile,
                     native_include,
@@ -2566,9 +2544,6 @@ impl LspServer {
                 | "perl.explainProviderDecision" => {
                     match provider.execute_command(command, arguments) {
                         Ok(result) => {
-                            if command == "perl.runCritic" {
-                                self.note_critic_command_fallback(&result, critic_engine);
-                            }
                             return Ok(Some(result));
                         }
                         Err(e) => {

@@ -9,8 +9,10 @@ The migration target is native-first tooling:
 - native formatting for normal editor formatting and range formatting
 - native critic diagnostics for structured LSP findings, suppressions, and code
   actions
-- external `perltidy` and `perlcritic` only when a project still needs exact
-  legacy behavior
+- external `perltidy` only when a project still needs exact legacy formatting
+
+Perl LSP no longer runs `perlcritic`. A project that needs exact Perl::Critic
+output can run `perlcritic` itself, for example in CI.
 
 The current native path is useful, but it is still intentionally conservative.
 Use the status and compatibility receipts below to decide whether a project can
@@ -114,9 +116,8 @@ source and records the unsupported surface through native-format receipts.
 
 ## Critic Migration
 
-The native critic recommended profile is the default critic engine. Legacy
-`perlcritic` remains available as an explicit compatibility adapter for teams
-that still need exact Perl::Critic policy behavior.
+The native critic is the only critic engine; the recommended profile is the
+default.
 
 Default native project config is equivalent to:
 
@@ -126,12 +127,11 @@ perlcritic = true
 perlcritic_severity = 3
 
 [critic]
-engine = "native"
 profile = "recommended"
 exclude = ["native.documentation.require_pod_sections"]
 ```
 
-Use native critic diagnostics when:
+Check before you migrate that:
 
 - the needed policies map to native rule IDs in the compatibility receipt
 - suppressions and severity filtering match the project policy
@@ -144,20 +144,16 @@ policy names. During migration, the compatibility report includes a suggested
 `exclude` policy names. Review any unmapped legacy filters before adding the
 snippet to `.perl-lsp.toml`.
 
-Keep external `perlcritic` compatibility when:
+Run `perlcritic` separately, outside Perl LSP, when:
 
 - the project depends on policies classified as `external_only`
 - theme expansion or profile loading behavior is required
 - the team needs exact Perl::Critic policy output during a transition window
 
-To select the external adapter deliberately:
+The former `engine` values `legacy`, `perlcritic`, and `external` have no effect.
+The server warns once and runs the native critic.
 
-```toml
-[critic]
-engine = "legacy" # or "perlcritic" / "external"
-```
-
-Native critic diagnostics use `source: perl-lsp-critic` and rule IDs such as
+Native critic diagnostics use `source: perl-lsp` and rule IDs such as
 `native.io.two_arg_open` or `native.variables.unused_lexical`. Inline
 suppressions can use the native suppression prefix:
 
@@ -166,8 +162,8 @@ suppressions can use the native suppression prefix:
 ```
 
 Use `cargo xtask native-critic check` to run the native recommended rule set
-over source files without involving editor diagnostics or the external
-`perlcritic` adapter. The command emits JSON and Markdown receipts with files
+over source files without involving editor diagnostics or
+`perlcritic`. The command emits JSON and Markdown receipts with files
 checked, rules run, findings, suppressed findings, and fixable findings.
 
 ## Interpret Compatibility Results
@@ -180,7 +176,7 @@ Compatibility receipts use these classifications:
 | `native_superset` | Native behavior covers the legacy policy and adds more precise or broader checks. |
 | `approximated` | Native behavior is close, but not a one-to-one legacy match. Review before cutover. |
 | `unsupported_safe` | The legacy setting has no runtime effect on native tooling or can be ignored safely. |
-| `external_only` | Keep the external adapter if this behavior is required. |
+| `external_only` | Native tooling does not cover this. For critic policies, run `perlcritic` separately; for formatting, keep the external perltidy adapter. |
 
 After regenerating compatibility receipts, refresh the dashboard:
 

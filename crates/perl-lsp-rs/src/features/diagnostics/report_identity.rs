@@ -534,7 +534,7 @@ mod tests {
 
     use super::{DiagnosticProjectionFragment, PullPositionEncoding, *};
     use crate::features::diagnostics::PullDiagnosticsContext;
-    use perl_lsp_rs_core::config::{AcceptedCriticSnapshot, CriticEngine, ServerConfig};
+    use perl_lsp_rs_core::config::{AcceptedCriticSnapshot, ServerConfig};
 
     fn projection(encoding: PullPositionEncoding, markup: bool) -> DiagnosticProjectionFragment {
         DiagnosticProjectionFragment { position_encoding: encoding, markup_messages: markup }
@@ -704,7 +704,6 @@ mod tests {
         // Raw legacy observations are not accepted authority. Moving all of
         // them alone must leave the identity unchanged.
         let mut context = baseline_context.clone();
-        context.critic_engine = CriticEngine::Legacy;
         context.perlcritic_severity = 4;
         context.native_critic_profile = "strict".to_string();
         context.native_critic_include = vec!["native.testing.require_use_strict".to_string()];
@@ -839,9 +838,8 @@ mod tests {
     }
 
     #[test]
-    fn raw_legacy_selector_is_observation_only() -> Result<(), Box<dyn std::error::Error>> {
-        let mut context = context_with(Some(ROOT_A));
-        context.critic_engine = CriticEngine::Legacy;
+    fn raw_native_profile_is_observation_only() -> Result<(), Box<dyn std::error::Error>> {
+        let context = context_with(Some(ROOT_A));
         let baseline =
             subject_for(&context, URI_A, CONTENT).compose().map_err(|error| error.to_string())?;
 

@@ -19,7 +19,7 @@ use crate::state::DocumentState;
 use crate::util::escape_markdown_text;
 use crate::util::uri::parse_uri;
 use perl_diagnostics::codes::DiagnosticCode;
-use perl_lsp_rs_core::config::{AcceptedCriticSnapshot, CriticEngine, ServerConfig};
+use perl_lsp_rs_core::config::{AcceptedCriticSnapshot, ServerConfig};
 use perl_lsp_rs_core::providers::diagnostics::{parse_error_code, parse_error_severity};
 use perl_lsp_rs_core::tooling::perl_critic::Severity;
 use perl_module::{
@@ -109,10 +109,6 @@ pub struct PullDiagnosticsContext {
     /// Deprecated raw migration observation; not Critic behavior authority.
     pub perlcritic_severity: i32,
     /// Deprecated raw migration observation; not Critic behavior authority.
-    pub perlcritic_profile: Option<String>,
-    /// Deprecated raw migration observation; not Critic behavior authority.
-    pub critic_engine: CriticEngine,
-    /// Deprecated raw migration observation; not Critic behavior authority.
     pub native_critic_profile: String,
     /// Deprecated raw migration observation; not Critic behavior authority.
     pub native_critic_include: Vec<String>,
@@ -193,8 +189,6 @@ impl PullDiagnosticsContext {
         Self {
             perlcritic_enabled: true,
             perlcritic_severity: 3,
-            perlcritic_profile: None,
-            critic_engine: CriticEngine::Native,
             native_critic_profile: "recommended".to_string(),
             native_critic_include: Vec::new(),
             native_critic_exclude: Vec::new(),
@@ -229,8 +223,6 @@ impl PullDiagnosticsContext {
         Self {
             perlcritic_enabled: true,
             perlcritic_severity: 3,
-            perlcritic_profile: None,
-            critic_engine: CriticEngine::Native,
             native_critic_profile: "recommended".to_string(),
             native_critic_include: Vec::new(),
             native_critic_exclude: Vec::new(),
@@ -262,8 +254,6 @@ impl std::fmt::Debug for PullDiagnosticsContext {
         f.debug_struct("PullDiagnosticsContext")
             .field("perlcritic_enabled", &self.perlcritic_enabled)
             .field("perlcritic_severity", &self.perlcritic_severity)
-            .field("perlcritic_profile", &self.perlcritic_profile)
-            .field("critic_engine", &self.critic_engine)
             .field("native_critic_profile", &self.native_critic_profile)
             .field("native_critic_include", &self.native_critic_include)
             .field("native_critic_exclude", &self.native_critic_exclude)
@@ -1485,7 +1475,6 @@ impl PullDiagnosticsProvider {
         let range = lsp_range_from_offsets(text, diagnostic.range.0, diagnostic.range.1);
         let severity = Some(to_lsp_severity(diagnostic.severity));
         let code = diagnostic.code.map(NumberOrString::String);
-        let code_for_source = code.clone();
         let related_information =
             to_lsp_related_information(uri, text, &diagnostic.related_information);
 
@@ -1557,7 +1546,7 @@ impl PullDiagnosticsProvider {
             severity,
             code,
             code_description,
-            source: diagnostic_source(code_for_source.as_ref()),
+            source: Some(DIAGNOSTIC_SOURCE.to_string()),
             message,
             related_information,
             tags,
@@ -1836,32 +1825,13 @@ fn is_fixable_diagnostic(code: &str) -> bool {
     )
 }
 
-/// Determine the diagnostic source based on the code.
+/// The one `source` string of every published diagnostic: parse errors,
+/// built-in lints, and native critic findings alike (#4627).
 ///
-/// Source taxonomy (see issue #4627):
-/// - `perl-lsp` — all built-in diagnostics: parse errors (`PL***` codes),
-///   built-in lints, and native critic findings (`native.*` codes).
-/// - `perl-lsp-critic` — findings from the external `perlcritic` binary,
-///   whose codes are fully-qualified Perl::Critic policy names (`Policy::Name`).
-///
-/// This resolves the former fragmentation across four strings
-/// (`perl-lsp`, `perl-lsp-critic`, `perlcritic`, `perl-parser`) so that the
-/// same logical finding carries the same source regardless of transport path.
-fn diagnostic_source(code: Option<&NumberOrString>) -> Option<String> {
-    match code {
-        Some(NumberOrString::String(code_str)) => {
-            // External Perl::Critic policies contain "::" and are not in our
-            // DiagnosticCode enum. Native critic codes (`native.*`) and built-in
-            // lint codes (`PL***`) are both built-in and use `perl-lsp`.
-            if code_str.contains("::") && DiagnosticCode::parse_code(code_str).is_none() {
-                Some("perl-lsp-critic".to_string())
-            } else {
-                Some("perl-lsp".to_string())
-            }
-        }
-        _ => Some("perl-lsp".to_string()),
-    }
-}
+/// Push and pull share it so one finding carries the same source on both
+/// transports. The former `perl-lsp-critic` source labeled only rows from the
+/// external `perlcritic` process, which was deleted in #9068.
+pub(crate) const DIAGNOSTIC_SOURCE: &str = "perl-lsp";
 
 #[cfg(test)]
 mod tests {
@@ -2190,7 +2160,6 @@ mod tests {
         let provider = PullDiagnosticsProvider::new();
         let uri: Uri = "file:///test.pl".parse()?;
         let mut context = PullDiagnosticsContext::new();
-        context.critic_engine = CriticEngine::Native;
         context.native_critic_profile = "strict".to_string();
         context.accepted_critic_snapshot = strict_accepted_state(3);
         context.perlcritic_severity = 3;
@@ -2719,7 +2688,6 @@ mod tests {
         let provider = PullDiagnosticsProvider::new();
         let uri: Uri = "file:///test.pl".parse()?;
         let mut context = PullDiagnosticsContext::new();
-        context.critic_engine = CriticEngine::Native;
         context.native_critic_profile = "recommended".to_string();
 
         let items = get_full_items(provider.get_document_diagnostics_with_context(
@@ -2783,7 +2751,6 @@ mod tests {
         let provider = PullDiagnosticsProvider::new();
         let uri: Uri = "file:///test.pl".parse()?;
         let mut context = PullDiagnosticsContext::new();
-        context.critic_engine = CriticEngine::Native;
         context.native_critic_profile = " RECOMMENDED ".to_string();
         context.accepted_critic_snapshot =
             accepted_state(" RECOMMENDED ", 3, Vec::new(), Vec::new());
@@ -2888,7 +2855,6 @@ mod tests {
         let provider = PullDiagnosticsProvider::new();
         let uri: Uri = "file:///test.pl".parse()?;
         let mut context = PullDiagnosticsContext::new();
-        context.critic_engine = CriticEngine::Native;
         context.native_critic_profile = "recommended".to_string();
         context.native_critic_include = vec!["native.common.stale_dollar_at".to_string()];
         context.native_critic_exclude = vec!["native.io.unchecked_open_close".to_string()];
@@ -2947,7 +2913,6 @@ mod tests {
         let provider = PullDiagnosticsProvider::new();
         let uri: Uri = "file:///test.pl".parse()?;
         let mut context = PullDiagnosticsContext::new();
-        context.critic_engine = CriticEngine::Native;
         context.native_critic_profile = "recommended".to_string();
         context.native_critic_include = vec!["native.syntax.prohibit_leading_zeros".to_string()];
         context.accepted_critic_snapshot = accepted_state(
@@ -3015,7 +2980,6 @@ mod tests {
         let provider = PullDiagnosticsProvider::new();
         let uri: Uri = "file:///overlap.pl".parse()?;
         let mut context = PullDiagnosticsContext::new();
-        context.critic_engine = CriticEngine::Native;
         context.native_critic_profile = "strict".to_string();
 
         let items = get_full_items(provider.get_document_diagnostics_with_context(
@@ -3055,7 +3019,6 @@ mod tests {
         let provider = PullDiagnosticsProvider::new();
         let uri: Uri = "file:///overlap_remediation_system.pl".parse()?;
         let mut context = PullDiagnosticsContext::new();
-        context.critic_engine = CriticEngine::Native;
         context.native_critic_profile = "strict".to_string();
 
         let items = get_full_items(provider.get_document_diagnostics_with_context(
@@ -3100,7 +3063,6 @@ mod tests {
         let provider = PullDiagnosticsProvider::new();
         let uri: Uri = "file:///overlap_remediation_undef.pl".parse()?;
         let mut context = PullDiagnosticsContext::new();
-        context.critic_engine = CriticEngine::Native;
         context.native_critic_profile = "strict".to_string();
 
         let items = get_full_items(provider.get_document_diagnostics_with_context(
@@ -3143,7 +3105,6 @@ mod tests {
         let provider = PullDiagnosticsProvider::new();
         let uri: Uri = "file:///shapes.pl".parse()?;
         let mut context = PullDiagnosticsContext::new();
-        context.critic_engine = CriticEngine::Native;
         context.native_critic_profile = "strict".to_string();
 
         let items = get_full_items(provider.get_document_diagnostics_with_context(
@@ -3187,7 +3148,6 @@ mod tests {
         let provider = PullDiagnosticsProvider::new();
         let uri: Uri = "file:///suppress.pl".parse()?;
         let mut context = PullDiagnosticsContext::new();
-        context.critic_engine = CriticEngine::Native;
         context.native_critic_profile = "strict".to_string();
 
         let items = get_full_items(provider.get_document_diagnostics_with_context(
@@ -3335,7 +3295,6 @@ system($path);
 ";
 
         let mut context = PullDiagnosticsContext::new();
-        context.critic_engine = CriticEngine::Native;
         let mut disabled_config = ServerConfig::default();
         disabled_config.perlcritic_enabled = false;
         context.accepted_critic_snapshot = AcceptedCriticSnapshot::capture(
@@ -3380,7 +3339,6 @@ system($path);
     /// Build the strict native context the currentness proofs share.
     fn strict_native_context() -> PullDiagnosticsContext {
         let mut context = PullDiagnosticsContext::new();
-        context.critic_engine = CriticEngine::Native;
         context.native_critic_profile = "strict".to_string();
         context.accepted_critic_snapshot = strict_accepted_state(3);
         context.perlcritic_severity = 3;
@@ -3684,10 +3642,8 @@ system($path);
         let baseline_items = get_full_items(baseline);
 
         let mut observed = baseline_context.clone();
-        observed.critic_engine = CriticEngine::Legacy;
         observed.perlcritic_enabled = false;
         observed.perlcritic_severity = 5;
-        observed.perlcritic_profile = Some("/ignored/.perlcriticrc".to_string());
         observed.native_critic_profile = "recommended".to_string();
         observed.native_critic_include = vec!["ignored.include".to_string()];
         observed.native_critic_exclude = vec!["ignored.exclude".to_string()];

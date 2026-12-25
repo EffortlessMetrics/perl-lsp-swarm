@@ -50,7 +50,6 @@ pub fn perl_lsp::execute_command::ExecuteCommandProvider::execute_command(&self,
 pub fn perl_lsp::execute_command::ExecuteCommandProvider::module_to_test_stem(&self, module_name: &str) -> alloc::string::String
 pub fn perl_lsp::execute_command::ExecuteCommandProvider::new() -> perl_lsp::execute_command::ExecuteCommandProvider
 pub fn perl_lsp::execute_command::ExecuteCommandProvider::resolve_debug_file_path(&self, file_path: &str) -> core::result::Result<std::path::PathBuf, alloc::string::String>
-pub fn perl_lsp::execute_command::ExecuteCommandProvider::with_critic_engine(self, engine: perl_lsp_rs_core::config::CriticEngine) -> perl_lsp::execute_command::ExecuteCommandProvider
 pub fn perl_lsp::execute_command::ExecuteCommandProvider::with_native_critic_config(self, profile: alloc::string::String, include: alloc::vec::Vec<alloc::string::String>, exclude: alloc::vec::Vec<alloc::string::String>, severity: u8) -> perl_lsp::execute_command::ExecuteCommandProvider
 pub fn perl_lsp::execute_command::ExecuteCommandProvider::with_workspace_config(self, config: perl_lsp_rs_core::config::WorkspaceConfig) -> perl_lsp::execute_command::ExecuteCommandProvider
 pub fn perl_lsp::execute_command::ExecuteCommandProvider::with_workspace_roots(workspace_roots: alloc::vec::Vec<std::path::PathBuf>) -> perl_lsp::execute_command::ExecuteCommandProvider
@@ -146,7 +145,6 @@ pub struct perl_lsp::features::diagnostics::pull::PullDiagnosticsContext
 pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::accepted_critic_snapshot: perl_lsp_rs_core::config::critic_state::AcceptedCriticSnapshot
 pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::accepted_state_currentness: perl_lsp::features::diagnostics::pull::AcceptedStateCurrentness
 pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::configuration_generation: core::option::Option<u64>
-pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::critic_engine: perl_lsp_rs_core::config::CriticEngine
 pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::facts_generation: core::option::Option<u64>
 pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::identity_root_key: core::option::Option<alloc::string::String>
 pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::identity_root_path: core::option::Option<std::path::PathBuf>
@@ -156,7 +154,6 @@ pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::native_critic
 pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::native_critic_include: alloc::vec::Vec<alloc::string::String>
 pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::native_critic_profile: alloc::string::String
 pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::perlcritic_enabled: bool
-pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::perlcritic_profile: core::option::Option<alloc::string::String>
 pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::perlcritic_severity: i32
 pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::project_version: core::option::Option<alloc::string::String>
 pub perl_lsp::features::diagnostics::pull::PullDiagnosticsContext::projection: perl_lsp::features::diagnostics::report_identity::DiagnosticProjectionFragment
@@ -245,7 +242,6 @@ pub struct perl_lsp::features::diagnostics::PullDiagnosticsContext
 pub perl_lsp::features::diagnostics::PullDiagnosticsContext::accepted_critic_snapshot: perl_lsp_rs_core::config::critic_state::AcceptedCriticSnapshot
 pub perl_lsp::features::diagnostics::PullDiagnosticsContext::accepted_state_currentness: perl_lsp::features::diagnostics::pull::AcceptedStateCurrentness
 pub perl_lsp::features::diagnostics::PullDiagnosticsContext::configuration_generation: core::option::Option<u64>
-pub perl_lsp::features::diagnostics::PullDiagnosticsContext::critic_engine: perl_lsp_rs_core::config::CriticEngine
 pub perl_lsp::features::diagnostics::PullDiagnosticsContext::facts_generation: core::option::Option<u64>
 pub perl_lsp::features::diagnostics::PullDiagnosticsContext::identity_root_key: core::option::Option<alloc::string::String>
 pub perl_lsp::features::diagnostics::PullDiagnosticsContext::identity_root_path: core::option::Option<std::path::PathBuf>
@@ -255,7 +251,6 @@ pub perl_lsp::features::diagnostics::PullDiagnosticsContext::native_critic_exclu
 pub perl_lsp::features::diagnostics::PullDiagnosticsContext::native_critic_include: alloc::vec::Vec<alloc::string::String>
 pub perl_lsp::features::diagnostics::PullDiagnosticsContext::native_critic_profile: alloc::string::String
 pub perl_lsp::features::diagnostics::PullDiagnosticsContext::perlcritic_enabled: bool
-pub perl_lsp::features::diagnostics::PullDiagnosticsContext::perlcritic_profile: core::option::Option<alloc::string::String>
 pub perl_lsp::features::diagnostics::PullDiagnosticsContext::perlcritic_severity: i32
 pub perl_lsp::features::diagnostics::PullDiagnosticsContext::project_version: core::option::Option<alloc::string::String>
 pub perl_lsp::features::diagnostics::PullDiagnosticsContext::projection: perl_lsp::features::diagnostics::report_identity::DiagnosticProjectionFragment

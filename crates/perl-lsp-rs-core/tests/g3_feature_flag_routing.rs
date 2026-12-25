@@ -97,16 +97,8 @@ fn g3_absorbed_modules_in_public_api() -> Result<(), Box<dyn std::error::Error>>
 
     let content = fs::read_to_string(&lib_rs)?;
 
-    // Verify that all 7 absorbed modules are re-exported from lib.rs
-    let modules = vec![
-        "governance",
-        "protocol",
-        "uri",
-        "transport",
-        "performance",
-        "critic_parser",
-        "tooling",
-    ];
+    // Verify that the surviving absorbed modules are re-exported from lib.rs
+    let modules = vec!["governance", "protocol", "uri", "transport", "performance", "tooling"];
 
     for module in modules {
         // Check for `pub mod <module>` (direct sub-module declaration).

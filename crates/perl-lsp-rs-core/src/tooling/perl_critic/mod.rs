@@ -1,14 +1,15 @@
-//! Perl::Critic integration for code quality analysis.
+//! Native, in-process Perl critic.
 //!
-//! Provides integration with Perl::Critic for static code analysis
-//! and policy enforcement in Perl code.
+//! [`NativeCriticService`] is the only critic implementation in the shipped
+//! product (#9068). Nothing in this module starts a `perlcritic` process:
+//! `.perlcriticrc` files are translated by [`crate::tooling::native_compat`]
+//! without running them, and the real Perl::Critic oracle lives in
+//! repository-only conformance tooling.
 
-mod analyzer;
-mod built_in;
+mod content_hash;
 mod identity;
 mod native;
 mod normalized;
-mod quick_fix;
 mod remediation;
 mod result_identity;
 mod semantic;
@@ -18,8 +19,7 @@ mod test_core_authority_policy;
 mod types;
 mod work_receipt;
 
-pub use analyzer::{CriticAnalyzer, hash_content};
-pub use built_in::{BuiltInAnalyzer, Policy};
+pub use content_hash::hash_content;
 pub use identity::{
     CRITIC_IDENTITY_SCHEMA_VERSION, CriticAlias, CriticFindingOrigin, CriticFindingShape,
     CriticIdentityCategory, CriticIdentityDisposition, CriticIdentityEntry, CriticIdentityRegistry,
@@ -47,12 +47,11 @@ pub use normalized::{
     CriticFindingCandidate, CriticFindingContributor, CriticPolicyRetention, CriticSourceIdentity,
     NormalizedCriticFinding, OwnedCriticObservedIdentity, normalize_critic_findings,
 };
-pub use quick_fix::{QuickFix, TextEdit};
 pub use remediation::{CriticRemediationClass, CriticRemediationEligibility};
 pub use result_identity::{
-    AcceptedCriticPolicyIdentity, CriticPolicyIdentity, CriticPolicyIdentityError,
-    DIAGNOSTIC_RESULT_IDENTITY_SCHEMA_VERSION, DiagnosticFactIdentity, DiagnosticResultIdentity,
-    DiagnosticResultIdentityInput, DiagnosticResultSchemaVersions, DiagnosticSourceIdentity,
+    AcceptedCriticPolicyIdentity, DIAGNOSTIC_RESULT_IDENTITY_SCHEMA_VERSION,
+    DiagnosticFactIdentity, DiagnosticResultIdentity, DiagnosticResultIdentityInput,
+    DiagnosticResultSchemaVersions, DiagnosticSourceIdentity,
 };
 pub use semantic::{
     BuiltInCriticObservation, NativeCriticPolicy, UnresolvedNativeFindingIdentity,
@@ -80,7 +79,4 @@ pub type NativeCriticProfileParseError = <NativeCriticProfile as std::str::FromS
 #[cfg(not(feature = "lsp-compat"))]
 pub use types::ViolationSummary;
 
-pub(crate) use quick_fix::built_in_quick_fix;
-#[cfg(feature = "lsp-compat")]
-pub(crate) use quick_fix::perlcritic_quick_fix;
 pub(crate) use types::insertion_range;

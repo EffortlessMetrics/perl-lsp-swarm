@@ -1,6 +1,6 @@
 //! Tool detection and management
 //!
-//! Handles detection of external tools like perltidy and perlcritic.
+//! Handles detection of external tools such as perltidy.
 
 use super::super::LspServer;
 

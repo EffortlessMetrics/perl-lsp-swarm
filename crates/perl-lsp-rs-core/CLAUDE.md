@@ -14,7 +14,6 @@ By module (see `src/lib.rs` doc comments for the authoritative list):
 
 - `capability_map` -- feature-catalog-to-client-capability translation
 - `config` -- runtime configuration loading, validation, compat adapters
-- `critic_parser` -- Perl::Critic output parsing
 - `feature_catalog` / `features` -- feature model, IDs, registry, capability gating
 - `governance` -- feature-profile / rollout policy APIs
 - `hashing` -- shared hashing helpers
@@ -26,7 +25,7 @@ By module (see `src/lib.rs` doc comments for the authoritative list):
   semantic_tokens, folding, inlay_hints, ...)
 - `runtime` -- cancellation, resource limits, input validation, process
   launcher, text-editing utilities
-- `tooling` -- perlcritic/perltidy integration glue
+- `tooling` -- native critic, `.perlcriticrc` mapping, and perltidy integration
 - `transport` -- Content-Length message framing for stdio/socket
 - `uri` -- URI parsing/conversion for protocol-facing code
 

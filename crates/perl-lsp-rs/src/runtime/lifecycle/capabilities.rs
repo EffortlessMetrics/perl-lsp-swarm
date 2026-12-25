@@ -707,9 +707,8 @@ impl LspServer {
         // Check for available tools quickly with a timeout
         // Use which/where command which is much faster than spawning the actual tools
         let has_perltidy = self.detect_tool("perltidy");
-        let has_perlcritic = self.detect_tool("perlcritic");
 
-        tracing::debug!(perltidy = has_perltidy, perlcritic = has_perlcritic, "Tool availability");
+        tracing::debug!(perltidy = has_perltidy, "Tool availability");
 
         // TextDocumentSyncKind::Full (1): the server always reparses the full
         // document on every didChange notification.  Advertising Incremental (2)

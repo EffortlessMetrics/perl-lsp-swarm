@@ -22,8 +22,9 @@
 //! instead of reconstructing critic state from mutable settings.
 
 use super::{
-    CriticEngine, CriticRuleIdSource, ProjectConfig, ProjectCriticConfig, ProjectDiagnosticsConfig,
-    ServerConfig, as_config_u64, normalize_string_list, warn_unknown_rule_ids,
+    CriticEngineSetting, CriticRuleIdSource, ProjectConfig, ProjectCriticConfig,
+    ProjectDiagnosticsConfig, ServerConfig, as_config_u64, normalize_string_list,
+    warn_unknown_rule_ids,
 };
 use crate::hashing::fnv1a64_hex;
 use crate::tooling::perl_critic::NativeCriticProfile;
@@ -397,11 +398,6 @@ pub(crate) struct CriticSettingsCandidate {
     profile: Option<NativeCriticProfile>,
     include: Option<Vec<String>>,
     exclude: Option<Vec<String>>,
-    /// Interim raw-engine carrier. The accepted state family never represents
-    /// an engine (#8253); this field only preserves current raw-field behavior
-    /// for pre-migration consumers until #9062 reroutes them and #9068 deletes
-    /// the external path.
-    engine_raw: Option<CriticEngine>,
 }
 
 impl CriticSettingsCandidate {
@@ -411,7 +407,6 @@ impl CriticSettingsCandidate {
             && self.profile.is_none()
             && self.include.is_none()
             && self.exclude.is_none()
-            && self.engine_raw.is_none()
     }
 
     /// Apply every validated sibling as one accepted transaction.
@@ -434,15 +429,9 @@ impl CriticSettingsCandidate {
         if let Some(exclude) = self.exclude {
             config.native_critic_exclude = exclude;
         }
-        if let Some(engine) = self.engine_raw {
-            config.critic_engine = engine;
-        }
     }
 
     /// Apply the native policy siblings to one folder's policy (#6969).
-    ///
-    /// The raw engine carrier is skipped: it never contributes to an accepted
-    /// state and stays server-global.
     pub(crate) fn apply_to_policy(&self, policy: &mut CriticPolicy) {
         if let Some(enabled) = self.enabled {
             policy.enabled = enabled;
@@ -485,24 +474,23 @@ impl CriticSettingsCandidate {
             parse_severity(native, "critic.severity", &mut candidate, &mut rejected);
             match native.get("engine") {
                 None => {}
-                Some(value) => match value.as_str() {
-                    Some("native") => candidate.engine_raw = Some(CriticEngine::Native),
-                    Some(alias)
-                        if matches!(
-                            alias.trim().to_ascii_lowercase().as_str(),
-                            "legacy" | "external" | "perlcritic"
-                        ) =>
-                    {
+                Some(value) => match value
+                    .as_str()
+                    .map(|raw| (raw, CriticEngineSetting::parse(raw)))
+                {
+                    Some((_, Some(CriticEngineSetting::Native))) => {}
+                    Some((alias, Some(CriticEngineSetting::Retired))) => {
                         tracing::warn!(
                             target: "perl_lsp::config",
                             setting = "critic.engine",
                             value = %alias,
-                            "ignoring deprecated critic.engine from LSP settings channel; \
-                             external Perl::Critic is not a runtime engine (#8253), \
-                             migration owned by #9072",
+                            "ignoring retired critic.engine from LSP settings channel; \
+                             the native critic is the only engine (#9068)",
                         );
                     }
-                    Some(other) => rejected.push(RejectedSibling::new("critic.engine", other)),
+                    Some((other, None)) => {
+                        rejected.push(RejectedSibling::new("critic.engine", other));
+                    }
                     None => rejected.push(RejectedSibling::new("critic.engine", value.to_string())),
                 },
             }
@@ -517,10 +505,8 @@ impl CriticSettingsCandidate {
     /// Parse the trusted `.perl-lsp.toml` `[diagnostics]`/`[critic]` sections
     /// into one initialization candidate.
     ///
-    /// The trusted project channel may still select the deprecated external
-    /// engine until #9072/#9068 remove it; that selection stays confined to
-    /// pre-migration raw consumers and can never appear in the accepted state
-    /// family.
+    /// A retired external `engine` value is reported and otherwise ignored; the
+    /// remaining siblings still apply to the native critic.
     pub(crate) fn parse_project_config(
         diagnostics: &ProjectDiagnosticsConfig,
         critic: &ProjectCriticConfig,
@@ -546,19 +532,16 @@ impl CriticSettingsCandidate {
         let mut rejected: Vec<RejectedSibling> = Vec::new();
 
         if let Some(engine) = &critic.engine {
-            match crate::config::parse_critic_engine(engine) {
-                Some(parsed) => {
-                    if parsed == CriticEngine::Legacy {
-                        tracing::warn!(
-                            target: "perl_lsp::config",
-                            setting = "critic.engine",
-                            value = %engine,
-                            "deprecated critic.engine in .perl-lsp.toml selects the \
-                             external compatibility path only; it cannot construct a \
-                             product runtime engine state (#8253), migration owned by #9072",
-                        );
-                    }
-                    candidate.engine_raw = Some(parsed);
+            match CriticEngineSetting::parse(engine) {
+                Some(CriticEngineSetting::Native) => {}
+                Some(CriticEngineSetting::Retired) => {
+                    tracing::warn!(
+                        target: "perl_lsp::config",
+                        setting = "critic.engine",
+                        value = %engine,
+                        "ignoring retired critic.engine in .perl-lsp.toml; \
+                         the native critic is the only engine (#9068)",
+                    );
                 }
                 None => rejected.push(RejectedSibling::new("critic.engine", engine)),
             }
@@ -1195,24 +1178,6 @@ mod tests {
     }
 
     #[test]
-    fn external_residue_has_zero_selection_authority_over_accepted_state() {
-        let clean = ServerConfig::default();
-        let contaminated = ServerConfig {
-            critic_engine: CriticEngine::Legacy,
-            perlcritic_profile: Some("/discovered/.perlcriticrc".to_string()),
-            perlcritic_theme: Some("core && !pbp".to_string()),
-            ..ServerConfig::default()
-        };
-
-        assert_eq!(
-            clean.effective_critic_state(Some("root")),
-            contaminated.effective_critic_state(Some("root")),
-            ".perlcriticrc paths, themes, and deprecated engine selection cannot \
-             alter the accepted implementation or its fingerprint"
-        );
-    }
-
-    #[test]
     fn deprecated_engine_inputs_cannot_construct_an_external_accepted_state() {
         for alias in ["legacy", "external", "perlcritic"] {
             let mut config = ServerConfig::default();
@@ -1256,20 +1221,26 @@ mod tests {
     }
 
     #[test]
-    fn project_file_trusted_legacy_selection_stays_out_of_accepted_family() {
-        let mut config = ServerConfig::default();
-        let mut project = ProjectConfig::default();
-        project.critic.engine = Some("legacy".to_string());
-        project.critic.profile = Some("strict".to_string());
-        project.apply_to_server_config(&mut config);
+    fn project_file_retired_engine_keeps_siblings_and_runs_native() {
+        for alias in ["legacy", "external", "perlcritic", " Legacy "] {
+            let mut project = ProjectConfig::default();
+            project.critic.engine = Some(alias.to_string());
+            project.critic.profile = Some("strict".to_string());
+            let mut config = ServerConfig::default();
+            project.apply_to_server_config(&mut config);
 
-        assert_eq!(config.critic_engine, CriticEngine::Legacy);
-        assert_eq!(
-            config.effective_critic_state(Some("root")),
-            strict_native_state(Some("root"), 3),
-            "trusted external selection maps to complete native accepted policy; \
-             no external runtime state exists"
-        );
+            assert_eq!(project.critic.retired_engine(), Some(alias));
+            assert_eq!(
+                config.effective_critic_state(Some("root")),
+                strict_native_state(Some("root"), 3),
+                "retired engine {alias:?} must leave the native critic running with its siblings"
+            );
+        }
+
+        for current in [None, Some("native".to_string()), Some("nativ".to_string())] {
+            let critic = ProjectCriticConfig { engine: current, ..Default::default() };
+            assert_eq!(critic.retired_engine(), None, "{:?} is not retired", critic.engine);
+        }
     }
 
     #[test]
