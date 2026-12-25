@@ -167,6 +167,22 @@ fn deep_workspace_files_do_not_kill_the_server() -> Result<()> {
     ensure!(limit["severity"] == json!(2), "valid Perl must not be an error: {limit}");
     ensure!(limit["range"]["start"] == json!({"line": 1, "character": 8}), "{limit}");
 
+    // A workspace pull explains the refused file too, instead of omitting it.
+    let report = client.request(
+        json!("workspace-diagnostics"),
+        "workspace/diagnostic",
+        json!({"previousResultIds": []}),
+        TIMEOUT,
+    )?;
+    let refused = uri("too_long.pl")?;
+    let explained = report["result"]["items"].as_array().is_some_and(|reports| {
+        reports.iter().any(|entry| {
+            entry["uri"] == json!(refused)
+                && entry["items"].to_string().contains("too long to analyze")
+        })
+    });
+    ensure!(explained, "the workspace pull omits the refused file: {report}");
+
     client.request(json!("bye"), "shutdown", Value::Null, TIMEOUT)?;
     client.notify("exit", Value::Null)?;
     ensure!(client.wait_for_exit(TIMEOUT)?.success());

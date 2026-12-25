@@ -104,6 +104,9 @@ fn self_nesting_constructs_hit_a_limit_instead_of_the_stack() -> TestResult {
         ("then-branches", nest("$a ? ", " : 1")),
         ("else-branches", nest("$a ? 1 : ", "")),
         ("returns", nest("return ", "")),
+        ("typeglob bodies", nest("*{", "}")),
+        ("assigned typeglob bodies", format!("{}$x{} = 1;", "*{".repeat(n), "}".repeat(n))),
+        ("an assigned typeglob's chain", format!("*{{{}}} = 1;", vec!["$v"; n].join(" . "))),
     ] {
         let result = parse(source)?;
         assert!(
@@ -112,10 +115,6 @@ fn self_nesting_constructs_hit_a_limit_instead_of_the_stack() -> TestResult {
             result.err()
         );
     }
-
-    // A failed `*{...}` body is dropped without its own diagnostic, so only
-    // survival is observable here.
-    let _ = parse(nest("*{", "}"))?;
     Ok(())
 }
 

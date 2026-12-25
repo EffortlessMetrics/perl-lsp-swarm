@@ -1922,8 +1922,12 @@ impl LspServer {
             // other two transports (#17332). No resultId is minted: an ID
             // computed under the reduced subject must not be reusable as
             // `unchanged` under the full subject.
+            //
+            // A document without a tree has nothing else to report in any mode.
+            // Omitting it would hide why it was not analyzed (#18537).
             if self.runtime_tuning.diagnostic_mode
                 == perl_lsp_rs_core::runtime::tuning::DiagnosticMode::SyntaxOnly
+                || parsed.ast().is_none()
             {
                 if generation.load(std::sync::atomic::Ordering::SeqCst) != *gen_at_snapshot {
                     continue;
