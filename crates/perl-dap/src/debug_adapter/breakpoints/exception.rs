@@ -1,12 +1,14 @@
 use super::{
     DapMessage, DebugAdapter, SetExceptionBreakpointsArguments, Value, catalog_has_feature, json,
+    lock_or_recover,
 };
 
 impl DebugAdapter {
     /// Handle setExceptionBreakpoints request.
     ///
-    /// Supports `die`/uncaught exception breaks via output classification in the
-    /// debugger reader thread.
+    /// The program itself stops at an uncaught `die` or a `warn` when the filter
+    /// is on (see `process::exception_stops`). A `die` that an `eval` catches
+    /// never stops.
     pub(in crate::debug_adapter) fn handle_set_exception_breakpoints(
         &self,
         seq: i64,
@@ -48,6 +50,19 @@ impl DebugAdapter {
         }
         if let Ok(mut guard) = self.exception_break_on_warn.lock() {
             *guard = break_on_warn;
+        }
+        if let Some(filters) =
+            lock_or_recover(&self.exception_filters, "debug_adapter.exception_filters").as_mut()
+            && let Err(error) = filters.set(break_on_die, break_on_warn)
+        {
+            return DapMessage::Response {
+                seq,
+                request_seq,
+                success: false,
+                command: "setExceptionBreakpoints".to_string(),
+                body: None,
+                message: Some(format!("Cannot change exception breakpoints: {error}")),
+            };
         }
 
         DapMessage::Response {
