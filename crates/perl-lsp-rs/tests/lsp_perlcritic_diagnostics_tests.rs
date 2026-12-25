@@ -36,6 +36,14 @@ const SOURCE: &str = "my $path = 'f.txt';\nsystem($path);\nopen(FH, '<', 'f.txt'
 
 fn server_with_engine(engine: CriticEngine, uri: &str) -> LspServer {
     let server = LspServer::new();
+    // Diagnostics need the position encoding that `initialize` negotiates.
+    server
+        .test_handle_initialize_dispatch(Some(json!({
+            "capabilities": {},
+            "rootUri": null,
+            "workspaceFolders": null
+        })))
+        .expect("initialize should succeed");
     server.test_configure_critic_engine(engine);
     server.test_configure_perlcritic(true, 3, None);
     server.test_configure_native_critic_profile("strict");
