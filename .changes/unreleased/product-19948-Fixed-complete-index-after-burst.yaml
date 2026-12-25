@@ -1,0 +1,9 @@
+project: product
+component: Performance and reliability
+kind: Fixed
+body: "Find References and other project-wide results stay complete after more than ten open files change at once, for example when switching branches."
+time: 2026-12-25T08:03:00Z
+custom:
+  PR: "19948"
+  Slug: complete-index-after-burst
+  Breaking: "no"
