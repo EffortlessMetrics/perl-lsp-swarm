@@ -381,6 +381,32 @@ for damage in missing-manifest wrong-id missing-adapter failed-version; do
     fi
 done
 
+restore_saved() {
+    rm -rf "$BIN"
+    command cp -a "$TMP/saved" "$BIN"
+}
+
+restore_saved
+rm "$store/current/product_unit.v1"
+install_version "$OLD"
+expect_running "going back without a record runs $OLD" "$OLD"
+expect_previous "going back without a record keeps $NEW to return to" "$NEW"
+
+# The v0.17.0 installer replaced the server and stopped before the debugger.
+restore_saved
+cp "$TMP/saved/.perl-lsp/previous/perllsp" "$BIN/perllsp"
+install_version "$NEW"
+expect_running "installing over a half-replaced pair repairs it" "$NEW"
+expect_previous "a half-replaced pair does not replace the version to go back to" "$OLD"
+
+restore_saved
+install_with_v017_installer
+rm "$store/current/product_unit.v1"
+export PERL_LSP_INSTALL_FAULT=before_commit
+install_version "$NEW"
+unset PERL_LSP_INSTALL_FAULT
+expect_running "a failed upgrade over $OLD without a record leaves $OLD running" "$OLD" failed
+
 new_user shadowed
 mkdir -p "$USER_HOME/older"
 printf '#!/bin/sh\necho "perllsp %s"\n' "$OLD" > "$USER_HOME/older/perllsp"

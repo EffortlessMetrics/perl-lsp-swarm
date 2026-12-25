@@ -1438,13 +1438,14 @@ product_unit_intact() {
     product_unit_matches "$1" "$_server_hash" "$_dap_hash"
 }
 
-product_member_runs() {
+# Prints the version a program reports, or fails if the program does not work.
+product_member_version() {
     local _banner
     _banner="$("$1" --version 2>/dev/null)" || return 1
     case "$_banner" in
-        "${1##*/} "*) return 0 ;;
+        "${1##*/} "*) printf '%s\n' "$_banner" | awk 'NR == 1 {print $2}' ;;
+        *) return 1 ;;
     esac
-    return 1
 }
 
 publish_immutable_candidate() {
@@ -1650,29 +1651,36 @@ promote_legacy_layout_if_needed() {
 # v0.17.0. File those bytes under their own identity and select them there, so
 # the user keeps what they are running and the overwritten name is free again.
 rehome_overwritten_current_if_needed() {
-    local _store _current _disposition="historical_server_only" _id _overwritten
+    local _store _current _record _disposition _id _overwritten _version _dap_version
     _store="$(product_store_dir)"
     _current="${_store}/current"
-    [ -L "$_current" ] && [ -f "${_current}/product_unit.v1" ] || return 0
+    [ -L "$_current" ] || return 0
     if product_unit_intact "$_current"; then
         return 0
     fi
     # Damaged rather than replaced: not worth keeping.
-    product_member_runs "${_current}/${BIN_NAME}" || return 0
-    if [ -f "${_current}/${DAP_BIN_NAME}" ]; then
-        product_member_runs "${_current}/${DAP_BIN_NAME}" || return 0
-        _disposition="archive_pair_required"
-    elif grep -qx 'disposition=archive_pair_required' "$_current/product_unit.v1"; then
-        # The old installer copies both members. A missing adapter is damage.
-        return 0
-    elif grep -qx 'disposition=advanced_source_server_only' "$_current/product_unit.v1"; then
-        # The kind is part of the name: keep it, or a damaged record would file
-        # an unchanged source build as a different unit.
-        _disposition="advanced_source_server_only"
-    fi
+    _version="$(product_member_version "${_current}/${BIN_NAME}")" || return 0
     _overwritten="$(readlink "$_current")"
+    if [ -f "${_current}/${DAP_BIN_NAME}" ]; then
+        _dap_version="$(product_member_version "${_current}/${DAP_BIN_NAME}")" || return 0
+        # The old installer replaced one of the two and stopped.
+        [ "$_version" = "$_dap_version" ] || return 0
+        _disposition="archive_pair_required"
+    else
+        # The kind is part of the name: keep it, or a damaged record would file
+        # an unchanged source build as a different unit. Anything but a
+        # server-only kind means that the adapter is missing, which is damage.
+        _record="${_current}/product_unit.v1"
+        if grep -qx 'disposition=advanced_source_server_only' "$_record" 2>/dev/null; then
+            _disposition="advanced_source_server_only"
+        elif grep -qx 'disposition=historical_server_only' "$_record" 2>/dev/null; then
+            _disposition="historical_server_only"
+        else
+            return 0
+        fi
+    fi
     _id="$(publish_immutable_candidate "$_current" "$_disposition" 0)" || return
-    # If just the manifest was damaged, the running bytes still have their
+    # If just the manifest was damaged or missing, the running bytes keep their
     # original identity. Neither selection should change, and deleting the
     # "overwritten" directory would delete the very pair we just verified.
     [ "$_overwritten" != "candidates/${_id}" ] || return 0
