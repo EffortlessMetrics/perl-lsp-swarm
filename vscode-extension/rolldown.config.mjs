@@ -11,10 +11,8 @@
 //
 // Rolldown is ESM-only (no CJS export), so this config file is itself ESM
 // (.mjs) even though the rest of the extension's tooling is CommonJS.
-import { createHash } from 'node:crypto';
-import { builtinModules, createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
-import { defineConfig, RolldownMagicString } from 'rolldown';
+import { builtinModules } from 'node:module';
+import { defineConfig } from 'rolldown';
 
 // Node built-ins must never be bundled — Node resolves `require('fs')` etc.
 // natively at runtime. Cover both the bare form (`fs`) and the explicit
@@ -36,92 +34,11 @@ const nodeBuiltins = new Set([...builtinModules, ...builtinModules.map((m) => `n
 // above.
 const external = (id) => id === 'vscode' || nodeBuiltins.has(id);
 
-const PINNED_LANGUAGE_CLIENT_SOURCE_SHA256 =
-    '457CF63D6AFF5F6DEA29AEC63CB473ED2802FDE98661A34070551C2EF0146AC6';
-const resolvedLanguageClientEntry = createRequire(import.meta.url).resolve('vscode-languageclient');
-const LANGUAGE_CLIENT_SOURCE_ID = join(
-    dirname(dirname(dirname(resolvedLanguageClientEntry))),
-    'lib',
-    'common',
-    'client.js',
-);
-
-function normalizeModuleId(id) {
-    return id.replaceAll('\\', '/').toLowerCase();
-}
-
-/**
- * vscode-languageclient 10.1.2 returns the mutable `_onStart` field after
- * `handleConnectionClosed` can clear it. That can orphan the rejection from
- * the start operation. Keep this narrowly pinned to the exact resolved source
- * and hash until the dependency ships the equivalent upstream correction.
- */
-function patchPinnedLanguageClientDetails(source, id) {
-    if (normalizeModuleId(id) !== normalizeModuleId(LANGUAGE_CLIENT_SOURCE_ID)) {
-        return null;
-    }
-    const sourceSha256 = createHash('sha256').update(source).digest('hex').toUpperCase();
-    if (sourceSha256 !== PINNED_LANGUAGE_CLIENT_SOURCE_SHA256) {
-        throw new Error(
-            `Refusing to patch unexpected vscode-languageclient source ${id}: expected ${PINNED_LANGUAGE_CLIENT_SOURCE_SHA256}, got ${sourceSha256}.`,
-        );
-    }
-    const start = source.indexOf('    async start() {');
-    const end = source.indexOf('    createOnStartPromise()', start);
-    if (start < 0 || end <= start) {
-        throw new Error(
-            `Refusing to patch vscode-languageclient source with an unexpected start() shape: ${id}.`,
-        );
-    }
-    const body = source.slice(start, end);
-    const returnText = '        return this._onStart;';
-    const returnOffsets = [];
-    let offset = body.indexOf(returnText);
-    while (offset >= 0) {
-        returnOffsets.push(offset);
-        offset = body.indexOf(returnText, offset + returnText.length);
-    }
-    if (returnOffsets.length !== 2) {
-        throw new Error(
-            `Refusing to patch vscode-languageclient start() with ${returnOffsets.length} mutable-return sites; expected 2.`,
-        );
-    }
-    const finalReturnOffset = start + returnOffsets[returnOffsets.length - 1];
-    return { start: finalReturnOffset, end: finalReturnOffset + returnText.length };
-}
-
-export function patchPinnedLanguageClientSource(source, id) {
-    const details = patchPinnedLanguageClientDetails(source, id);
-    if (details === null) return null;
-    return `${source.slice(0, details.start)}        return promise;${source.slice(details.end)}`;
-}
-
-// vscode-jsonrpc 9.0.3 already rejects the public response promise and
-// returns from the write-failure handler without throwing, so the 9.0.2
-// bundle patch is obsolete and intentionally no longer applied.
-let pinnedLanguageClientPatchApplied = false;
-const pinnedLanguageClientPatch = {
-    name: 'patch-pinned-languageclient-promise',
-    transform(source, id) {
-        const details = patchPinnedLanguageClientDetails(source, id);
-        if (details === null) return null;
-        const magic = new RolldownMagicString(source);
-        pinnedLanguageClientPatchApplied = true;
-        magic.overwrite(details.start, details.end, '        return promise;');
-        return { code: magic };
-    },
-    buildEnd() {
-        if (!pinnedLanguageClientPatchApplied) {
-            throw new Error(`Refusing to build without patching ${LANGUAGE_CLIENT_SOURCE_ID}.`);
-        }
-    },
-};
 export default defineConfig({
     input: 'src/extension.ts',
     tsconfig: './tsconfig.json',
     platform: 'node',
     external,
-    plugins: [pinnedLanguageClientPatch],
     output: {
         file: 'out/extension.js',
         format: 'cjs',
