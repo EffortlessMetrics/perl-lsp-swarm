@@ -721,21 +721,24 @@ fn search_stopped_early(receipt: &Value) -> bool {
         )
 }
 
-/// Whether the receipt's proof covers only some of the returned results.
-fn proof_is_partial(receipt: &Value) -> bool {
+/// Number of returned results the receipt proves individually, for the providers
+/// that count them.
+fn recorded_proven_count(receipt: &Value) -> Option<u64> {
     let number = |value: &Value, key: &str| value.get(key).and_then(Value::as_u64);
-    if number(receipt, "fallback_candidate_count").is_some_and(|unproven| unproven > 0) {
-        return true;
-    }
     // Semantic tokens prove individual tokens, one trace per token class.
-    let proven = match receipt.get("acted_class_traces").and_then(Value::as_array) {
-        Some(traces) => {
-            Some(traces.iter().filter_map(|t| number(t, "live_token_match_count")).sum())
-        }
-        None => number(receipt, "live_token_match_count"),
-    };
-    let returned = recorded_result_count(receipt);
-    proven.zip(returned).is_some_and(|(proven, returned): (u64, u64)| proven < returned)
+    if let Some(traces) = receipt.get("acted_class_traces").and_then(Value::as_array) {
+        return Some(traces.iter().filter_map(|t| number(t, "live_token_match_count")).sum());
+    }
+    number(receipt, "live_token_match_count")
+        .or_else(|| number(receipt, "compiler_fact_item_count"))
+}
+
+/// Whether some returned results lack the proof that others may have.
+fn has_unproven_results(receipt: &Value) -> bool {
+    receipt.get("fallback_candidate_count").and_then(Value::as_u64).is_some_and(|count| count > 0)
+        || recorded_proven_count(receipt)
+            .zip(recorded_result_count(receipt))
+            .is_some_and(|(proven, returned)| proven < returned)
 }
 
 /// Whether the receipt records fresh, complete, source-backed proof for an answer.
@@ -749,7 +752,7 @@ fn answer_is_proven(receipt: &Value, decision: &str, reason: &str) -> bool {
         && !matches!(reason, "fallback_policy" | "generated_no_source" | "dynamic_boundary")
         && incomplete_index_reason(receipt).is_none()
         && !search_stopped_early(receipt)
-        && !proof_is_partial(receipt)
+        && !has_unproven_results(receipt)
 }
 
 fn answer_evidence_sentence(receipt: &Value, decision: &str, reason: &str) -> &'static str {
@@ -766,7 +769,7 @@ fn answer_evidence_sentence(receipt: &Value, decision: &str, reason: &str) -> &'
         }
         _ => {}
     }
-    if text("confidence") == Some("high") && proof_is_partial(receipt) {
+    if has_unproven_results(receipt) && recorded_proven_count(receipt) > Some(0) {
         return "Only part of the answer is backed by current source facts.";
     }
     if decision == "fallback" || text("fact_source") == Some("fallback") {
@@ -1394,40 +1397,40 @@ mod tests {
             request_outcome(provider, receipt)
         };
         let class = |count: u64| serde_json::json!({"live_token_match_count": count});
-        for (provider, extra, whole) in [
+        let completion = |proven: u64, unproven: u64| {
             (
-                ProviderDecisionProvider::SemanticTokens,
-                serde_json::json!({"live_token_match_count": 1}),
-                false,
-            ),
-            (
-                ProviderDecisionProvider::SemanticTokens,
+                ProviderDecisionProvider::Completion,
                 serde_json::json!({
+                    "compiler_fact_item_count": proven, "fallback_candidate_count": unproven
+                }),
+            )
+        };
+        let tokens = |extra| (ProviderDecisionProvider::SemanticTokens, extra);
+        const PART: &str = "Only part of the answer is backed by current source facts.";
+        const NONE: &str = "No proof was recorded that this answer is exact.";
+        const WHOLE: &str = "The answer is backed by current source facts.";
+        for ((provider, extra), expected) in [
+            (tokens(class(0)), NONE),
+            (tokens(class(1)), PART),
+            (
+                tokens(serde_json::json!({
                     "live_token_match_count": 1, "acted_class_traces": [class(1), class(1)]
-                }),
-                false,
+                })),
+                PART,
             ),
             (
-                ProviderDecisionProvider::SemanticTokens,
-                serde_json::json!({
+                tokens(serde_json::json!({
                     "live_token_match_count": 1, "acted_class_traces": [class(1), class(2)]
-                }),
-                true,
+                })),
+                WHOLE,
             ),
-            (
-                ProviderDecisionProvider::Completion,
-                serde_json::json!({"fallback_candidate_count": 2}),
-                false,
-            ),
-            (
-                ProviderDecisionProvider::Completion,
-                serde_json::json!({"fallback_candidate_count": 0}),
-                true,
-            ),
+            (completion(0, 3), NONE),
+            (completion(1, 2), PART),
+            (completion(3, 0), WHOLE),
         ] {
             let message = outcome(provider, extra);
-            assert_eq!(message.contains("Confidence: high."), whole, "{message}");
-            assert_eq!(message.contains("Only part of the answer"), !whole, "{message}");
+            assert!(message.contains(expected), "{expected}: {message}");
+            assert_eq!(message.contains("Confidence: high."), expected == WHOLE, "{message}");
         }
     }
 

@@ -893,3 +893,23 @@ fn references_runtime_quality_receipt_missing_params_rejects_nominal_compiler_ke
     );
     Ok(())
 }
+
+/// Completion items without compiler facts are not partly proven.
+#[test]
+fn completion_explanation_claims_no_proof_when_none_was_recorded()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = create_server();
+    let uri = "file:///workspace/complete.pl";
+    open_document(&server, uri, "use strict;\npri\n")?;
+    server.test_handle_completion(Some(json!({
+        "textDocument": {"uri": uri},
+        "position": {"line": 1, "character": 3}
+    })))?;
+    let explanation = explain_provider_decision(&server, "completion")?;
+    assert_eq!(explanation["request_receipt"]["compiler_fact_item_count"], 0, "{explanation}");
+    let message = explained_message(&server, "completion")?;
+    assert!(message.starts_with("Completion answered with "), "{message}");
+    assert!(message.contains("No proof was recorded that this answer is exact."), "{message}");
+    assert!(message.contains("Confidence: not established."), "{message}");
+    Ok(())
+}
