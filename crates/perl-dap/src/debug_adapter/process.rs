@@ -1,5 +1,6 @@
 //! Process lifecycle management: initialize, launch, attach, disconnect, terminate, restart.
 
+use super::breakpoints::EngineReport;
 use super::logpoint::{DrainStep, LogpointDrain, LogpointStep, PendingLogpoint};
 use super::{
     Arc, BufRead, BufReader, Child, DapEvent, DapMessage, DebugAdapter, DebugSession, DebugState,
@@ -1387,6 +1388,7 @@ impl DebugAdapter {
                     );
                 }
                 self.operation_broker.open_session();
+                self.engine_breakpoints.reset(output_label.is_some());
                 self.admit_terminal_lifecycle();
 
                 // Apply any function breakpoints configured before launch.
@@ -1394,6 +1396,10 @@ impl DebugAdapter {
 
                 // Start output reader thread
                 self.start_output_reader_with(debuggee_cwd, output_label, std::convert::identity);
+
+                if self.has_engine_breakpoint_sync() {
+                    self.replay_engine_breakpoints();
+                }
 
                 // Replay source breakpoints admitted before launch after the
                 // reader is ready to capture each engine acknowledgement.
@@ -1403,6 +1409,7 @@ impl DebugAdapter {
                     .launch_source_identity
                     .lock()
                     .ok()
+                    .filter(|_| !self.has_engine_breakpoint_sync())
                     .and_then(|identity| identity.as_ref().map(|(path, _)| path.clone()))
                     .map(|source_path| {
                         let raw_key = source_path.to_string_lossy().into_owned();
@@ -1856,6 +1863,7 @@ impl DebugAdapter {
         let sender = self.event_sender.clone();
         let recent_output = self.recent_output.clone();
         let breakpoints = self.breakpoints.clone();
+        let engine_breakpoints = self.engine_breakpoints.clone();
         let workspace_root = self.workspace_root.clone();
         let exception_break_on_die = self.exception_break_on_die.clone();
         let exception_break_on_warn = self.exception_break_on_warn.clone();
@@ -2005,6 +2013,8 @@ impl DebugAdapter {
             // The client may resume in between; that prompt is then old news, not
             // a second stop.
             let mut published_stop_awaits_prompt = false;
+            // The debugger has prompted, so its implicit first stop is over.
+            let mut startup_stop_over = false;
             let mut program_exceptions = ProgramExceptions::default();
 
             loop {
@@ -2129,6 +2139,20 @@ impl DebugAdapter {
                             && logpoint_drain.is_none()
                             && pending_logpoint.is_none();
                         let record_body = prompt_suffix.unwrap_or(trimmed);
+                        startup_stop_over |= labelled && prompt_suffix.is_some();
+                        if labelled && let Some(report) = EngineReport::parse(record_body) {
+                            if report == EngineReport::Done {
+                                suppress_prompt_after_frame = framed_reader_marker.is_none();
+                            } else if let Some(body) =
+                                report.record(&breakpoints, session_generation)
+                                && let Some(ref sender) = sender
+                                && !emit_event_safe(sender, &seq, "breakpoint", Some(body))
+                            {
+                                break;
+                            }
+                            native_context_pending_prompt &= prompt_suffix.is_none();
+                            continue;
+                        }
                         // perl5db may echo its numbered source listing alongside the
                         // prompt for this exact native location. Other free text is
                         // telemetry and must not spend the pending entry prompt.
@@ -2744,6 +2768,11 @@ impl DebugAdapter {
                                                 should_auto_continue = true;
                                             }
                                         } else if matches!(resume_mode, ResumeMode::RunToBreakpoint)
+                                            // Perl stops nowhere without a reason after its
+                                            // first prompt, for example at `$DB::single = 1`
+                                            // or at a breakpoint removed in the meantime.
+                                            // Hiding that stop would hang the session.
+                                            && !(startup_stop_over && native_context_has_source)
                                         {
                                             // Not at a user breakpoint while in RunToBreakpoint
                                             // mode.  The `c` command sent by configurationDone is
@@ -2788,6 +2817,11 @@ impl DebugAdapter {
 
                                         if !should_auto_continue {
                                             s.last_resume_mode = ResumeMode::Unknown;
+                                        }
+                                        if s.state == DebugState::Stopped
+                                            && native_context_has_source
+                                        {
+                                            engine_breakpoints.send_at_stop(s, &breakpoints);
                                         }
                                     }
 

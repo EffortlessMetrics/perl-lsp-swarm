@@ -225,7 +225,9 @@ impl DebugAdapter {
         // stack depth, not the size of the paginated window (DAP spec §StackTraceResponse:
         // "totalFrames: The total number of frames available in the stack").
         let total_frames = stack_frames.len();
-        let stack_frames = Self::paginate_stack_frames(stack_frames, start_frame, requested_count);
+        let mut stack_frames =
+            Self::paginate_stack_frames(stack_frames, start_frame, requested_count);
+        self.name_sources_for_client(&mut stack_frames);
 
         DapMessage::Response {
             seq,

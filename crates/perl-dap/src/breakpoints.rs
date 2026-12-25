@@ -17,7 +17,7 @@
 
 use crate::breakpoint::{AstBreakpointValidator, BreakpointValidator};
 use crate::protocol::{Breakpoint, SetBreakpointsArguments};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 // ============= AST Validation Utilities (AC7) =============
@@ -145,6 +145,25 @@ struct EngineInstallation {
     session_generation: u64,
     source_digest: String,
     line: i64,
+    /// Names under which the debugger loaded the source. Perl may use a
+    /// relative name or a symlink that the source path does not show (#1742).
+    engine_files: Vec<String>,
+}
+
+/// What the debugger said about breakpoints it has not (yet) set.
+#[derive(Debug, Default)]
+struct EngineReports {
+    refusals: HashMap<i64, String>,
+    /// Breakpoints the client was told are not verified, so a change needs an event.
+    awaited: HashSet<i64>,
+}
+
+/// What a debugger report means for the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EngineReportOutcome {
+    NothingNew,
+    Installed,
+    Refused(&'static str),
 }
 
 fn parse_hit_condition_operand(raw: &str) -> Option<u64> {
@@ -355,6 +374,8 @@ pub struct BreakpointStore {
     /// Engine acknowledgements are owned by the same store as static records,
     /// so replacement and runtime attribution cannot observe split state.
     engine_installations: Arc<Mutex<HashMap<i64, EngineInstallation>>>,
+    /// Locked after `engine_installations`.
+    engine_reports: Arc<Mutex<EngineReports>>,
     /// Counts visits to the source read boundary, shared by clones of this store.
     #[cfg(test)]
     source_read_attempts: Arc<std::sync::atomic::AtomicUsize>,
@@ -375,6 +396,7 @@ impl BreakpointStore {
             breakpoints: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(Mutex::new(1)),
             engine_installations: Arc::new(Mutex::new(HashMap::new())),
+            engine_reports: Arc::new(Mutex::new(EngineReports::default())),
             #[cfg(test)]
             source_read_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -406,9 +428,122 @@ impl BreakpointStore {
                 session_generation,
                 source_digest,
                 line,
+                engine_files: Vec::new(),
             },
         );
         true
+    }
+
+    /// All sources with their breakpoints.
+    pub(crate) fn sources(&self) -> Vec<String> {
+        self.breakpoints.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect()
+    }
+
+    /// Forget what an earlier debugger said. Returns the breakpoints the client
+    /// still believes are verified.
+    pub(crate) fn start_engine_session(&self) -> Vec<i64> {
+        let breakpoints_map = self.breakpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let mut installations = self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reports = self.engine_reports.lock().unwrap_or_else(|e| e.into_inner());
+        reports.refusals.clear();
+        reports.awaited = breakpoints_map.values().flatten().map(|record| record.id).collect();
+        let mut verified: Vec<i64> = installations.drain().map(|(id, _)| id).collect();
+        verified.sort_unstable();
+        verified
+    }
+
+    /// Record that the debugger set or refused one breakpoint in `engine_file`.
+    /// `read_digest` is called with the source path of a breakpoint that was set.
+    pub(crate) fn record_engine_report(
+        &self,
+        id: i64,
+        line: i64,
+        refusal: Option<&'static str>,
+        engine_file: &str,
+        session_generation: u64,
+        read_digest: impl FnOnce(&str) -> Option<String>,
+    ) -> EngineReportOutcome {
+        let mut breakpoints_map = self.breakpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((source_path, record)) = breakpoints_map.iter_mut().find_map(|(path, records)| {
+            let record = records.iter_mut().find(|record| record.id == id && record.line == line);
+            record.map(|record| (path, record))
+        }) else {
+            // Replaced since the debugger was asked.
+            return EngineReportOutcome::NothingNew;
+        };
+        let mut installations = self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reports = self.engine_reports.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(message) = refusal {
+            // Another copy of the file may have taken it.
+            if installations.contains_key(&id)
+                || reports.refusals.insert(id, message.to_string()).as_deref() == Some(message)
+                || !reports.awaited.contains(&id)
+            {
+                return EngineReportOutcome::NothingNew;
+            }
+            return EngineReportOutcome::Refused(message);
+        }
+        let Some(source_digest) = read_digest(source_path) else {
+            return EngineReportOutcome::NothingNew;
+        };
+        if !record.verified {
+            // Unset by a module reload; the debugger has set it again.
+            record.verified = true;
+            record.message = None;
+        }
+        let mut engine_files =
+            installations.remove(&id).map(|known| known.engine_files).unwrap_or_default();
+        if !engine_files.iter().any(|known| known == engine_file) {
+            engine_files.push(engine_file.to_string());
+        }
+        installations.insert(
+            id,
+            EngineInstallation {
+                source_path: source_path.clone(),
+                session_generation,
+                source_digest,
+                line,
+                engine_files,
+            },
+        );
+        reports.refusals.remove(&id);
+        if reports.awaited.remove(&id) {
+            EngineReportOutcome::Installed
+        } else {
+            EngineReportOutcome::NothingNew
+        }
+    }
+
+    /// The answer for the client about one breakpoint: `Some(None)` when the
+    /// debugger set it, `Some(reason)` when it refused, `None` when it has said
+    /// nothing. After anything but the first, a later change needs an event.
+    pub(crate) fn engine_answer(&self, id: i64, session_generation: u64) -> Option<Option<String>> {
+        let installations = self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reports = self.engine_reports.lock().unwrap_or_else(|e| e.into_inner());
+        if installations
+            .get(&id)
+            .is_some_and(|known| known.session_generation == session_generation)
+        {
+            return Some(None);
+        }
+        reports.awaited.insert(id);
+        reports.refusals.get(&id).cloned().map(Some)
+    }
+
+    /// The source path of a file that the debugger knows as `engine_file`.
+    pub(crate) fn source_for_engine_file(
+        &self,
+        engine_file: &str,
+        session_generation: u64,
+    ) -> Option<String> {
+        let installations = self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
+        installations
+            .values()
+            .find(|known| {
+                known.session_generation == session_generation
+                    && known.engine_files.iter().any(|file| file == engine_file)
+            })
+            .map(|known| known.source_path.clone())
     }
 
     #[cfg(test)]
@@ -502,8 +637,11 @@ impl BreakpointStore {
             let old_ids = old_records.iter().map(|record| record.id).collect::<Vec<_>>();
             let mut installations =
                 self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
+            let mut reports = self.engine_reports.lock().unwrap_or_else(|e| e.into_inner());
             for id in old_ids {
                 installations.remove(&id);
+                reports.refusals.remove(&id);
+                reports.awaited.remove(&id);
             }
         }
         breakpoints_map.remove(&source_path);

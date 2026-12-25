@@ -158,6 +158,8 @@ pub struct DebugAdapter {
     tcp_session: Arc<Mutex<Option<TcpAttachSession>>>,
     /// Breakpoints store
     breakpoints: BreakpointStore,
+    /// Keeps the debugger's breakpoints in line with the store.
+    engine_breakpoints: breakpoints::EngineBreakpointSync,
     /// Thread ID counter
     ///
     /// Atomic rather than lock-based: a poisoned-mutex fallback that returned
@@ -329,6 +331,7 @@ impl DebugAdapter {
             attached_pid: Arc::new(Mutex::new(None)),
             tcp_session: Arc::new(Mutex::new(None)),
             breakpoints: BreakpointStore::new(),
+            engine_breakpoints: breakpoints::EngineBreakpointSync::default(),
             thread_counter: Arc::new(AtomicI32::new(0)),
             event_sender: None,
             termination_state: Arc::new(Mutex::new(TerminationState::default())),
@@ -692,9 +695,10 @@ impl DebugAdapter {
         debuggee_cwd: &Path,
         session_generation: u64,
     ) -> EngineBreakpointHitOutcome {
+        let known_source = breakpoints.source_for_engine_file(source_path, session_generation);
         Self::register_observed_engine_breakpoint_hit_with_digest_reader(
             breakpoints,
-            source_path,
+            known_source.as_deref().unwrap_or(source_path),
             line,
             workspace_root,
             debuggee_cwd,
@@ -767,41 +771,7 @@ impl DebugAdapter {
         timeout: Duration,
     ) -> Result<(), EngineBreakpointAcknowledgeError> {
         let command = Self::engine_breakpoint_probe_command(source_path, line);
-        let captured_generation = self.current_session_generation();
-        let (operation, begin, end, prior_state, prior_stop_epoch) = {
-            let mut guard = lock_or_recover(&self.session, "debug_adapter.session");
-            let session = guard.as_mut().ok_or_else(|| {
-                EngineBreakpointAcknowledgeError::Rejected("no active debugger session".to_string())
-            })?;
-            let stdin = session.process.stdin.as_mut().ok_or_else(|| {
-                EngineBreakpointAcknowledgeError::Rejected(
-                    "debugger stdin is unavailable".to_string(),
-                )
-            })?;
-            // The query is an adapter-internal inspection while perl5db is at a
-            // prompt. Mark that interval stopped so the reader does not expose
-            // the query's context echo as a user step stop. configurationDone
-            // will establish the real running mode afterward.
-            let prior_state = session.state.clone();
-            let prior_stop_epoch = session.reader_stop_epoch;
-            session.state = DebugState::Stopped;
-            let timeout_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
-            let (operation, begin, end) =
-                match self.send_framed_debugger_query(stdin, &[command], timeout_ms) {
-                    Ok(query) => query,
-                    Err(error) => {
-                        session.state = prior_state;
-                        return Err(if error.starts_with("framed query not submitted") {
-                            EngineBreakpointAcknowledgeError::Rejected(error)
-                        } else {
-                            EngineBreakpointAcknowledgeError::Ambiguous(error)
-                        });
-                    }
-                };
-            (operation, begin, end, prior_state, prior_stop_epoch)
-        };
-        let result = match self.await_framed_debugger_output_for_operation(&operation, &begin, &end)
-        {
+        match self.query_at_prompt(&[command], timeout)? {
             operation_broker::BrokerTerminal::Completed(lines) => {
                 if engine_breakpoint_acknowledged(&lines) {
                     Ok(())
@@ -824,9 +794,52 @@ impl DebugAdapter {
                 "engine breakpoint acknowledgement settled as {}",
                 terminal.as_str()
             ))),
+        }
+    }
+
+    /// Run debugger commands while perl5db is at, or on its way to, a prompt,
+    /// without showing the client a stop.
+    fn query_at_prompt(
+        &self,
+        commands: &[String],
+        timeout: Duration,
+    ) -> Result<operation_broker::BrokerTerminal, EngineBreakpointAcknowledgeError> {
+        let captured_generation = self.current_session_generation();
+        let (operation, begin, end, prior_state, prior_stop_epoch) = {
+            let mut guard = lock_or_recover(&self.session, "debug_adapter.session");
+            let session = guard.as_mut().ok_or_else(|| {
+                EngineBreakpointAcknowledgeError::Rejected("no active debugger session".to_string())
+            })?;
+            let stdin = session.process.stdin.as_mut().ok_or_else(|| {
+                EngineBreakpointAcknowledgeError::Rejected(
+                    "debugger stdin is unavailable".to_string(),
+                )
+            })?;
+            // The query is an adapter-internal inspection while perl5db is at a
+            // prompt. Mark that interval stopped so the reader does not expose
+            // the query's context echo as a user step stop. configurationDone
+            // will establish the real running mode afterward.
+            let prior_state = session.state.clone();
+            let prior_stop_epoch = session.reader_stop_epoch;
+            session.state = DebugState::Stopped;
+            let timeout_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+            let (operation, begin, end) =
+                match self.send_framed_debugger_query(stdin, commands, timeout_ms) {
+                    Ok(query) => query,
+                    Err(error) => {
+                        session.state = prior_state;
+                        return Err(if error.starts_with("framed query not submitted") {
+                            EngineBreakpointAcknowledgeError::Rejected(error)
+                        } else {
+                            EngineBreakpointAcknowledgeError::Ambiguous(error)
+                        });
+                    }
+                };
+            (operation, begin, end, prior_state, prior_stop_epoch)
         };
+        let terminal = self.await_framed_debugger_output_for_operation(&operation, &begin, &end);
         if self.current_session_generation() == captured_generation {
-            let mut guard = lock_or_recover(&self.session, "acknowledge_engine_breakpoint.restore");
+            let mut guard = lock_or_recover(&self.session, "query_at_prompt.restore");
             if let Some(session) = guard.as_mut() {
                 // Restore the masked state only when the reader published no
                 // suspension while the query was in flight (#18491). The
@@ -840,7 +853,7 @@ impl DebugAdapter {
                 }
             }
         }
-        result
+        Ok(terminal)
     }
 
     pub(super) fn launch_source_revision_matches(&self, source_path: &str, digest: &str) -> bool {
