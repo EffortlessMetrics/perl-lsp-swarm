@@ -225,7 +225,9 @@ impl DebugAdapter {
         // stack depth, not the size of the paginated window (DAP spec §StackTraceResponse:
         // "totalFrames: The total number of frames available in the stack").
         let total_frames = stack_frames.len();
-        let stack_frames = Self::paginate_stack_frames(stack_frames, start_frame, requested_count);
+        let mut stack_frames =
+            Self::paginate_stack_frames(stack_frames, start_frame, requested_count);
+        self.name_sources_for_client(&mut stack_frames);
         let mut stack_frames = json!(stack_frames);
         for frame in stack_frames.as_array_mut().into_iter().flatten() {
             // `croak` dies inside Carp. An editor opens the first frame that is

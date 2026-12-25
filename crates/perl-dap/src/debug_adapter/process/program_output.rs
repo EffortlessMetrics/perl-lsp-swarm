@@ -200,6 +200,96 @@ const PRELUDE: &str = r#"BEGIN {
     eval q{END {
         $tell->("\x1eexit ", ($^O eq 'MSWin32' ? $? : $? & 255), "\n") if $$ == $process;
     }};
+
+    # Breakpoints the client wants, by source path, loaded or not (#1742).
+    # `use`, `require` and `eval "require ..."` announce each file to
+    # DB::postponed once it is compiled and before it runs.
+    my (%wanted, %installed, %loaded_from);
+    my $is_source = sub {
+        my ($file, $path) = @_;
+        $file = "$loaded_from{$file}/$file" if exists $loaded_from{$file};
+        return 1 if $file eq $path;
+        my @file = stat $file or return 0;
+        my @path = stat $path or return 0;
+        return $file[0] == $path[0] && $file[1] eq $path[1] if $file[1] && $path[1];
+
+        # Perl before 5.34 has no file ids on Windows.
+        my ($one, $two) = map {
+            my $name = eval { Cwd::realpath($_) };
+            $name = $_ unless defined $name;
+            $name =~ tr{\\}{/};
+            lc $name;
+        } $file, $path;
+        return $one eq $two;
+    };
+    my $install = sub {
+        my ($file, $path) = @_;
+        my @text;
+
+        # The program's last-read handle, which its warnings also name.
+        local $.;
+        if (open(my $source, '<:raw', $path)) {
+            local $/ = "\n";
+            @text = ('', <$source>);
+        }
+        local *dbline = $main::{"_<$file"};
+        for (@{ $wanted{$path} }) {
+            my ($id, $line) = @$_;
+
+            # The program may have loaded an older version of the file.
+            my ($loaded, $now) = map {
+                my $text = defined $_ ? "$_" : '';
+                utf8::encode($text) if utf8::is_utf8($text);
+                $text =~ s/^\xef\xbb\xbf//;
+                $text =~ s/[\r\n]+\z//;
+                $text;
+            } $dbline[$line], $text[$line];
+            my $state = $loaded ne $now ? 'changed' : $dbline[$line] == 0 ? 'unbreakable' : 'set';
+            if ($state eq 'set') {
+                break_on_filename_line($file, $line);
+                push @{ $installed{$path} }, [$file, $line];
+            }
+            print OUT "DAP_BREAKPOINT $id $line $state ", unpack('H*', $file), "\n";
+        }
+    };
+    # Replaces all breakpoints of one source.
+    *dap_breakpoints = sub {
+        my ($path, @breakpoints) = @_;
+        $path = pack 'H*', $path;
+        local ($@, $!, $_, $,, $\);
+        local $SIG{__DIE__};
+        for (@{ delete $installed{$path} || [] }) {
+            my ($file, $line) = @$_;
+            local *dbline     = $main::{"_<$file"};
+            local $filename   = $file;
+            delete_breakpoint($line) if $dbline[$line] != 0 && defined $dbline{$line};
+        }
+        delete $wanted{$path};
+        push @{ $wanted{$path} }, [splice @breakpoints, 0, 2] while @breakpoints;
+        if ($wanted{$path}) {
+            for my $file (map { substr $_, 2 } grep { /^_</ } keys %main::) {
+                $install->($file, $path) if $is_source->($file, $path);
+            }
+        }
+        print OUT "DAP_BREAKPOINT done\n";
+    };
+    my $postponed = \&postponed;
+    local $^W = 0;
+    *postponed = sub {
+        if (ref \$_[0] eq 'GLOB') {
+            local ($@, $!, $_, $,, $\);
+            local $SIG{__DIE__};
+            my $file = ${ *{ $_[0] }{SCALAR} };
+            $file =~ s/^_<//;
+
+            # The program may change directory later.
+            $loaded_from{$file} = Cwd::getcwd() unless $file =~ m{^(?:[/\\]|[A-Za-z]:)};
+            for my $path (keys %wanted) {
+                $install->($file, $path) if $is_source->($file, $path);
+            }
+        }
+        goto &$postponed;
+    };
 }
 "#;
 const LABEL_LEAD: u8 = 0x1e;

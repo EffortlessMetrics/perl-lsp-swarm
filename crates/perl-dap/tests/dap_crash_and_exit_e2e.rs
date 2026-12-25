@@ -34,6 +34,10 @@ impl Program {
             directory.path().join("Broken.pm"),
             "package Broken;\ndie \"broken\\n\";\n",
         )?;
+        std::fs::write(
+            directory.path().join("Helper.pm"),
+            "package Helper;\nsub help {\n    my $n = shift;\n    return $n + 1;\n}\n1;\n",
+        )?;
         let path = path.to_str().ok_or("temporary path is not UTF-8")?.to_string();
         let mut session = DapWorkflowSession::new(workflow_timeout())?;
         session.launch(&path)?;
@@ -359,6 +363,33 @@ $! = 0; die \"later\\n\";
         program.filters(after)?;
         std::fs::write(format!("{}.go", program.path), "")?;
         assert_eq!(program.events()?, expected);
+    }
+    Ok(())
+}
+
+/// The debugger reads commands only while stopped, and an exception stop is the
+/// first one after the change.
+#[test]
+fn a_breakpoint_changed_while_running_is_set_at_an_exception_stop() -> TestResult {
+    for (filter, raise) in [("warn", "warn \"w\\n\"; Helper::help(1);"), ("die", "die \"d\\n\";")] {
+        let source = format!(
+            "use FindBin; use lib $FindBin::Bin; use Helper;\n\
+             $| = 1; print \"running\\n\";\n\
+             select undef, undef, undef, 0.01 while !-e \"$0.go\";\n\
+             {raise}\n\
+             END {{ Helper::help(2) }}\n"
+        );
+        let Some(mut program) = Program::run(&source, &[filter], &[])? else { return Ok(()) };
+        program.session.drain_until_event("output")?;
+        let helper = std::path::Path::new(&program.path).with_file_name("Helper.pm");
+        let breakpoints = json!({ "source": { "path": helper }, "breakpoints": [{ "line": 4 }] });
+        program.request("setBreakpoints", breakpoints)?;
+        std::fs::write(format!("{}.go", program.path), "")?;
+
+        assert_eq!(program.events()?, ["exception"], "{filter}");
+        program.control("continue")?;
+        assert_eq!(program.events()?, ["breakpoint"], "{filter}");
+        assert_eq!(program.stack()?[0], "Helper::help:4", "{filter}");
     }
     Ok(())
 }

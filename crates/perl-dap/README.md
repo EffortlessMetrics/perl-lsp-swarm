@@ -33,16 +33,27 @@ and fail before bind with a `perl-dap --stdio` migration, including when
 combined with `--external-peer`. Do not start `perl-dap` as an ambient DAP
 listener for an editor.
 
-Source breakpoints set before launch remain pending until the launched Perl
-debugger acknowledges the exact source and line. The adapter then reports the
-same breakpoint ID as verified. If the launched source is changed or cannot be
-matched to the recorded source identity, the breakpoint remains unverified.
-This bounded behavior applies to plain line breakpoints on the launched main
-source. Module breakpoints and entries with a condition, hit condition, or log
-message remain unverified in this implementation. If the debugger may have received a
-breakpoint command but does not acknowledge it, the adapter invalidates the
-session and reports the launch or request failure instead of resuming through
-an uncertain breakpoint state.
+A plain line breakpoint is reported as verified only once the Perl debugger has
+set it. That works in the launched program and in every file Perl loads with
+`use` or `require`, also inside a string `eval`. Files are matched by the real
+file on disk, so symlinks and relative `@INC` entries work.
+
+- Until Perl loads the file, the breakpoint stays unverified with a message that
+  says so. It is set before the file's own code runs, and a `breakpoint` event
+  then reports the same breakpoint ID as verified.
+- Code that runs while the program is still compiling, such as the top level of
+  a file loaded with `use`, cannot be stopped in.
+- A file run with `do FILE` gets its breakpoints only if they are set again
+  after it has been loaded.
+- A change made while the program runs takes effect at its next stop.
+- If the line on disk no longer matches what Perl loaded, the breakpoint stays
+  unverified.
+- Entries with a condition, hit condition, or log message are not supported.
+
+A launch that sets its own `PERL5DB` replaces the adapter's debugger start-up.
+Breakpoints then work only in the launched program. There, if the debugger may
+have received a breakpoint command but does not acknowledge it, the adapter
+invalidates the session and reports the failure.
 
 ## External dependencies
 

@@ -20,6 +20,7 @@ import native_suites
 import native_trusted
 import queue_product
 import queue_product_run
+import rustfmt_check
 from native_policy import group_checks
 
 
@@ -340,6 +341,59 @@ class NativeSelection(unittest.TestCase):
             self.assertNotIn("--rustc", call.args[0])
             self.assertEqual(call.kwargs["env"]["RUSTUP_AUTO_INSTALL"], "0")
             self.assertEqual(call.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
+
+    def test_formatter_pool_is_bounded_and_never_resets_an_exhausted_deadline(self) -> None:
+        manifests = [{"package": f"p{n}", "manifest": f"p{n}/Cargo.toml"} for n in range(12)]
+        runner = rustfmt_check.Runner(deadline=0.0, max_output_bytes=256)
+        for count in (1, 2, 16, None):
+            with (
+                self.subTest(count=count),
+                patch.object(
+                    os, "sched_getaffinity", return_value=set(range(count or 0)), create=True,
+                    side_effect=OSError if count is None else None,
+                ),
+                patch.object(os, "cpu_count", return_value=None),
+                patch.object(runner, "run", side_effect=AssertionError("started after expiry")),
+                patch.object(
+                    rustfmt_check, "ThreadPoolExecutor", wraps=rustfmt_check.ThreadPoolExecutor
+                ) as pool,
+            ):
+                results = list(rustfmt_check.formatter_runs(
+                    manifests, runner, root=Path("."), env={}, cargo=Path("cargo")
+                ))
+                if count in (1, None):
+                    pool.assert_not_called()
+                else:
+                    pool.assert_called_once_with(max_workers=min(4, count))
+                self.assertEqual([row["package"] for row, _ in results], [m["package"] for m in manifests])
+                self.assertTrue(all(row["timed_out"] and not row["command"] and not findings
+                                    for row, findings in results))
+
+    def test_formatter_worker_unavailable_fails_closed(self):
+        runner = rustfmt_check.Runner(deadline=0.0, max_output_bytes=256)
+        with (
+            patch.object(os, "sched_getaffinity", return_value={0, 1}, create=True),
+            patch.object(rustfmt_check.ThreadPoolExecutor, "submit", side_effect=RuntimeError("no threads")),
+            self.assertRaisesRegex(rustfmt_check.InstrumentError, "could not schedule formatter"),
+        ):
+            list(rustfmt_check.formatter_runs(
+                [{"manifest": "a", "package": "a"}, {"manifest": "b", "package": "b"}],
+                runner, root=Path("."), env={}, cargo=Path("cargo"),
+            ))
+
+    def test_formatter_preserves_classified_errors_and_their_records(self):
+        runner = rustfmt_check.Runner(deadline=float("inf"), max_output_bytes=256)
+        manifests = [{"package": "a", "manifest": "a/Cargo.toml"}]
+        for error in (
+            rustfmt_check.EvidenceError("unknown subject"),
+            rustfmt_check.InstrumentError("failed probe", {"exit_code": 2}),
+        ):
+            with self.subTest(error=type(error).__name__), patch.object(runner, "run", side_effect=error):
+                with self.assertRaises(type(error)) as caught:
+                    list(rustfmt_check.formatter_runs(
+                        manifests, runner, root=Path("."), env={}, cargo=Path("cargo"),
+                    ))
+                self.assertIs(caught.exception, error)
 
     def test_docs_and_mixed_group_obligations(self):
         self.assertEqual(
