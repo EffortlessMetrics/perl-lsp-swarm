@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
+use xtask::git_ancestry::{is_ancestor, is_ancestor_verdict};
 use xtask::pre_freeze_public_beta_acceptance::{CELLS, SCHEMA, ZeroBudgetCounts};
 
 type TestResult<T = ()> = Result<T, String>;
@@ -1134,7 +1135,8 @@ fn rewritten_history_proves_nothing() -> TestResult {
     world.select_prepared(&sibling)?;
     expect_refusal(world.emit()?, RefusalCode::SubjectUnreachable, "sibling preparation")?;
     world.git(&["replace", "--graft", &sibling, &world.frozen])?;
-    world.git(&["merge-base", "--is-ancestor", &world.frozen, &sibling])?;
+    let grafted = is_ancestor(&world.repository(), &world.frozen, &sibling);
+    require(is_ancestor_verdict(&grafted) == Some(true), "premise: the graft fakes the ancestry")?;
     expect_refusal(world.emit()?, RefusalCode::NotProven, "grafted preparation")?;
 
     // A legacy graft file rewrites the same ancestry without any ref.
