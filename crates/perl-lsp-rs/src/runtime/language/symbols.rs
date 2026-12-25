@@ -91,16 +91,21 @@ impl LspServer {
         ast: &perl_parser::ast::Node,
     ) -> Vec<perl_lsp_rs_core::providers::document_symbols::DocumentSymbol> {
         use perl_lsp_rs_core::providers::dancer2::{
-            dancer2_document_symbols, dancer2_request_kind,
+            dancer2_document_symbols, dancer2_request_kind, dancer2_source_route_document_symbols,
         };
         use perl_lsp_rs_core::providers::document_symbols::leaf_document_symbol;
         use perl_position_tracking::WireRange;
 
         let context = self.dancer2_request_context(uri, text, snapshot.content_hash(), ast);
-        if !context.activations.has_exact() {
-            return Vec::new();
-        }
-        dancer2_document_symbols(&context.facts)
+        // Without a confirmed module the canonical facts are empty, but the
+        // extractor has already retired the plain route symbols, so list the
+        // routes from source instead of dropping them (#19942).
+        let symbols = if context.activations.has_exact() {
+            dancer2_document_symbols(&context.facts)
+        } else {
+            dancer2_source_route_document_symbols(ast)
+        };
+        symbols
             .into_iter()
             .map(|symbol| {
                 let start = usize::try_from(symbol.start).unwrap_or(0);
@@ -1446,6 +1451,113 @@ mod tests {
             "textDocument": { "uri": uri, "version": version },
             "contentChanges": null
         })
+    }
+
+    /// #19942: without a resolvable `Dancer2` module (this server has no
+    /// workspace root, so nothing resolves), the outline still lists every
+    /// route from source, once each, with the route label and a detail that
+    /// says the module is not confirmed. Before the fix only `$x` was listed.
+    #[test]
+    fn dancer2_routes_stay_in_the_outline_when_the_module_is_not_confirmed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::new();
+        let uri = "file:///unconfirmed-dancer2-app.pl";
+        let content = "use strict;\nuse warnings;\nuse Dancer2;\n\nget '/' => sub { return 'home' };\nget '/a' => sub { my $x = 1; return $x };\npost '/b/:id' => sub { return 'b' };\n";
+        server.test_apply_did_open(uri, content, 1)?;
+        let result = server
+            .handle_document_symbol(Some(json!({ "textDocument": { "uri": uri } })))?
+            .ok_or("documentSymbol must return a result")?;
+        let names = document_symbol_names(&result)?;
+        for route in [
+            "GET, HEAD / [Dancer2 route]",
+            "GET, HEAD /a [Dancer2 route]",
+            "POST /b/:id [Dancer2 route]",
+        ] {
+            assert_eq!(
+                names.iter().filter(|name| name.as_str() == route).count(),
+                1,
+                "{route} must be listed once: {result}"
+            );
+        }
+        for path in ["/", "/a", "/b/:id"] {
+            assert!(
+                !names.iter().any(|name| name == path),
+                "no plain legacy symbol duplicates route {path}: {result}"
+            );
+        }
+        let roots = result.as_array().ok_or("documentSymbol must return an array")?;
+        assert!(
+            roots
+                .iter()
+                .filter(|s| s["name"].as_str().is_some_and(|n| n.ends_with("[Dancer2 route]")))
+                .all(|s| s["detail"].as_str().is_some_and(|d| d.contains("not confirmed"))),
+            "source-only routes say the module is not confirmed: {result}"
+        );
+        Ok(())
+    }
+
+    /// #19942 negative controls: an excluded keyword keeps its plain legacy
+    /// symbol and gets no route label, and a file without `use Dancer2`
+    /// gets no Dancer2 entries at all.
+    #[test]
+    fn dancer2_source_routes_respect_exclusions_and_need_use_dancer2()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::new();
+        let excluded = "file:///unconfirmed-excluded.pl";
+        server.test_apply_did_open(
+            excluded,
+            "use Dancer2 '!get';\nget '/excluded' => sub { 'x' };\npost '/kept' => sub { 'y' };\n",
+            1,
+        )?;
+        let result = server
+            .handle_document_symbol(Some(json!({ "textDocument": { "uri": excluded } })))?
+            .ok_or("documentSymbol must return a result")?;
+        let names = document_symbol_names(&result)?;
+        assert!(
+            names.iter().any(|n| n == "POST /kept [Dancer2 route]"),
+            "kept route listed: {result}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("/excluded [Dancer2 route]")),
+            "excluded get is not a Dancer2 route: {result}"
+        );
+
+        let plain = "file:///no-dancer2.pl";
+        server.test_apply_did_open(
+            plain,
+            "sub get { return 'local' }\nget '/plain' => sub { 'x' };\n",
+            1,
+        )?;
+        let result = server
+            .handle_document_symbol(Some(json!({ "textDocument": { "uri": plain } })))?
+            .ok_or("documentSymbol must return a result")?;
+        let names = document_symbol_names(&result)?;
+        assert!(
+            !names.iter().any(|n| n.contains("[Dancer2 route]")),
+            "no Dancer2 entries without use Dancer2: {result}"
+        );
+        Ok(())
+    }
+
+    /// #19942 sibling frameworks: Dancer (v1) and Mojolicious::Lite routes
+    /// come from source with no module lookup, so they are listed even though
+    /// neither module is installed for this server.
+    #[test]
+    fn other_web_framework_routes_need_no_installed_module()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::new();
+        for (uri, content) in [
+            ("file:///dancer1-app.pl", "use Dancer;\nget '/one' => sub { 'x' };\n"),
+            ("file:///mojo-lite-app.pl", "use Mojolicious::Lite;\nget '/one' => sub { 'x' };\n"),
+        ] {
+            server.test_apply_did_open(uri, content, 1)?;
+            let result = server
+                .handle_document_symbol(Some(json!({ "textDocument": { "uri": uri } })))?
+                .ok_or("documentSymbol must return a result")?;
+            let names = document_symbol_names(&result)?;
+            assert!(names.iter().any(|n| n.contains("/one")), "{uri} lists its route: {result}");
+        }
+        Ok(())
     }
 
     fn document_symbol_names(value: &Value) -> Result<Vec<String>, Box<dyn std::error::Error>> {

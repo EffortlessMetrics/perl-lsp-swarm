@@ -518,6 +518,28 @@ pub struct FrameworkFlags {
 /// fixed local identity: admission compares package names and keyword
 /// anchor start bytes, both file-local.
 fn canonical_dancer2_route_admission(node: &Node) -> HashSet<(String, u32)> {
+    source_admitted_dancer2_route_declarations(node)
+        .into_iter()
+        .map(|declaration| {
+            (declaration.package.unwrap_or_default(), declaration.route.keyword_anchor.start_byte)
+        })
+        .collect()
+}
+
+/// Route declarations whose legacy route-path `Subroutine` symbol the
+/// extractor retires (#8928): canonical route contexts in a package with a
+/// source-exact `use Dancer2` site, under a route keyword that import did not
+/// exclude.
+///
+/// The retirement is decided from source alone, but the canonical facts that
+/// replace those symbols need a resolved, versioned `Dancer2` module. A
+/// consumer that cannot confirm the module uses this set to keep showing the
+/// routes from source, so what the outline lists never depends on whether
+/// Dancer2 is installed (#19942).
+#[must_use]
+pub fn source_admitted_dancer2_route_declarations(
+    node: &Node,
+) -> Vec<perl_semantic_facts::framework_adapters::dancer2_routes::Dancer2RouteDeclaration> {
     use crate::analysis::dancer2_activation::extract_dancer2_activation_sites;
     use crate::analysis::dancer2_routes::extract_dancer2_route_contexts;
     use perl_semantic_facts::framework_adapters::dancer2::DslSelection;
@@ -528,11 +550,11 @@ fn canonical_dancer2_route_admission(node: &Node) -> HashSet<(String, u32)> {
     // the common non-Dancer2 file.
     let sites = extract_dancer2_activation_sites(node, file_id);
     if sites.is_empty() {
-        return HashSet::new();
+        return Vec::new();
     }
     let contexts = extract_dancer2_route_contexts(node, file_id);
     if contexts.routes.is_empty() {
-        return HashSet::new();
+        return Vec::new();
     }
 
     // Per-package exclusions from the first source-exact activation site
@@ -557,8 +579,8 @@ fn canonical_dancer2_route_admission(node: &Node) -> HashSet<(String, u32)> {
             .iter()
             .copied()
             .collect();
-    let mut admitted = HashSet::new();
-    for declaration in &contexts.routes {
+    let mut admitted = Vec::new();
+    for declaration in contexts.routes {
         let Some(package) = &declaration.package else { continue };
         let Some(exclusions) = exact_packages.get(package) else { continue };
         let keyword = declaration.route.keyword.as_str();
@@ -567,7 +589,7 @@ fn canonical_dancer2_route_admission(node: &Node) -> HashSet<(String, u32)> {
         {
             continue;
         }
-        admitted.insert((package.clone(), declaration.route.keyword_anchor.start_byte));
+        admitted.push(declaration);
     }
     admitted
 }
