@@ -32,6 +32,8 @@ struct Client {
     hold: Option<std::sync::mpsc::Sender<()>>,
     seq: i64,
     program: PathBuf,
+    /// Environment added by the launch request.
+    env: Value,
     /// Every `output` event so far, as (category, text).
     output: Vec<(String, String)>,
     /// All output received before each `stopped` event.
@@ -97,6 +99,7 @@ impl Client {
             hold: Some(hold),
             seq: 0,
             program: path,
+            env: json!({}),
             output: Vec::new(),
             output_at_stops: Vec::new(),
             events: VecDeque::new(),
@@ -116,7 +119,10 @@ impl Client {
         let program = self.program.clone();
         self.request(
             "launch",
-            json!({ "program": program, "cwd": self.directory.path(), "stopOnEntry": false }),
+            json!({
+                "program": program, "cwd": self.directory.path(), "stopOnEntry": false,
+                "env": self.env
+            }),
         )?;
         let lines: Vec<_> = breakpoint_lines.iter().map(|line| json!({ "line": line })).collect();
         self.request(
@@ -348,6 +354,29 @@ fn a_death_or_warning_stops_and_shows_only_its_own_message() -> Result<()> {
         let stops: Vec<_> = line.iter().map(|_| shown.clone()).collect();
         assert_eq!(client.output_at_stops, stops, "{source}");
     }
+    Ok(())
+}
+
+/// Before perl5db opens its own output it complains on STDERR, as it does on
+/// Windows without a console. This stand-in complains, then loads perl5db.
+#[test]
+fn what_the_debugger_says_while_loading_stays_hidden() -> Result<()> {
+    if skip_without_perl("what_the_debugger_says_while_loading_stays_hidden") {
+        return Ok(());
+    }
+    let mut client = Client::start("print STDERR \"mine\\n\";\n")?;
+    let library = client.directory.path().join("lib");
+    fs::create_dir(&library)?;
+    fs::write(
+        library.join("perl5db.pl"),
+        "print STDERR \"no console\\n\"; print \"loading\\n\";\n\
+         shift @INC; delete $INC{'perl5db.pl'}; require 'perl5db.pl';\n",
+    )?;
+    client.env = json!({ "PERL5LIB": library });
+    client.run(&[])?;
+    client.wait_event("terminated")?;
+    assert_eq!(client.text("stdout"), "loading\n", "the stand-in was not loaded");
+    assert_eq!(client.text("stderr"), "mine\n");
     Ok(())
 }
 
