@@ -202,9 +202,6 @@ HELPERS = {("perl-ast", "helpers"), ("perl-parser", "test_utils"), ("perl-parser
 UX = "perl-lsp-ux-tests"
 UX_DEEP = {"ux_package_scope_references", "ux_reference_declarations", "ux_scenario_18_real_repo_perf"}
 OUTSIDE_DEFAULT = {
-    # Its five nested Cargo commands are refused at run time. The same change
-    # selects each one directly: consumers, build:perl-dap, lint:lib and format.
-    ("perl-dap", "wave_h_workspace_verification"): "repeats build, lint and format obligations",
     ("perllsp", "powershell_completion"): "Windows",
     ("perl-lsp-rs", "hash_in_string_latency_receipt"): "manual latency #19206",
     **{

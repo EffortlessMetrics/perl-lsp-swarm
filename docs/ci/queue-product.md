@@ -109,9 +109,7 @@ select the gate independently of Cargo source changes.
 retained test names and feature contexts. Package groups share compilation only
 within compatible feature contexts. Explicit `outside_default` entries identify
 Windows, UX integration, performance, profiling and quarantined tests that
-require their separate platform or campaign. They also name perl-dap's
-`wave_h_workspace_verification`, whose nested Cargo commands the runtime refuses:
-the same change selects its builds and library lint directly. Helper-only Cargo targets widen to
+require their separate platform or campaign. Helper-only Cargo targets widen to
 their consumers. The public facade's unit tests live in its binary.
 
 The first addition of the planner has no protected predecessor. Its CI-only
