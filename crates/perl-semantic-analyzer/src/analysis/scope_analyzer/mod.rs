@@ -597,6 +597,15 @@ impl Scope {
     }
 }
 
+/// Whether a statement is a plain `do { ... }`.
+fn is_do_block(statement: &Node) -> bool {
+    match &statement.kind {
+        NodeKind::ExpressionStatement { expression } => is_do_block(expression),
+        NodeKind::Do { block } => matches!(block.kind, NodeKind::Block { .. }),
+        _ => false,
+    }
+}
+
 /// Whether an arrow follows the variable `node`. `$self->${\ ...}` parses like the
 /// subscript `$self{...}`, but it uses the scalar.
 fn is_arrow_dereferenced(node: &Node, context: &AnalysisContext<'_>) -> bool {
@@ -1281,6 +1290,10 @@ impl ScopeAnalyzer {
                 );
             }
 
+            NodeKind::If { .. } | NodeKind::While { .. } => {
+                scope_constructs::handle_conditional(self, node, scope, ancestors, issues, context);
+            }
+
             NodeKind::For { init, condition, update, body, .. } => {
                 scope_constructs::handle_for(
                     self,
@@ -1400,7 +1413,7 @@ impl ScopeAnalyzer {
                 interpolation::handle_regex(scope);
             }
 
-            NodeKind::StatementModifier { statement, condition, .. } => {
+            NodeKind::StatementModifier { statement, modifier, condition } => {
                 // Perl exposes new my/state bindings only after the whole statement,
                 // so neither child can see declarations in the other (#1772).
                 // Deferral belongs to this Scope: a nested block owns independent
@@ -1434,8 +1447,16 @@ impl ScopeAnalyzer {
 
                 let already_deferred = scope.deferring_declarations.replace(true);
                 ancestors.push(node);
-                self.analyze_node(condition, scope, ancestors, issues, context);
-                self.analyze_node(statement, scope, ancestors, issues, context);
+                // `do { ... } while` and `until` run the block before the first test.
+                let children =
+                    if is_do_block(statement) && matches!(modifier.as_str(), "while" | "until") {
+                        [statement, condition]
+                    } else {
+                        [condition, statement]
+                    };
+                for child in children {
+                    self.analyze_node(child, scope, ancestors, issues, context);
+                }
                 ancestors.pop();
                 if !already_deferred {
                     scope.finish_deferred_declarations();
@@ -1700,6 +1721,14 @@ impl ScopeAnalyzer {
                     ) && ancestor.location.start > variable.declaration_offset
                 })
         };
+        // Another file can set a package variable, except in `our $x = 1 if $x;`,
+        // where the statement around the read is what declares it.
+        if binding
+            .as_ref()
+            .is_some_and(|variable| variable.is_our && !variable.is_pre_pass_placeholder)
+        {
+            return;
+        }
         match binding.filter(|variable| may_run_after_later_store(variable)) {
             Some(variable) => {
                 let mut read = Vec::new();

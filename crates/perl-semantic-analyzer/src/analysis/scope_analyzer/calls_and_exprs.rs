@@ -93,17 +93,14 @@ pub(super) fn handle_function_call<'a>(
         analyzer.mark_stored(target, scope, context);
     }
     let declaration_arg_positions = builtin_declaration_arg_positions(name);
-    if is_known_function(name) {
-        // `open($fh, ...)` and `read($fh, $buffer, 10)` set these arguments.
-        for (arg_index, arg) in parenthesized_list_args(args, context.code).into_iter().enumerate()
-        {
-            if declaration_arg_positions.contains(&arg_index) {
-                analyzer.mark_stored(arg, scope, context);
-            }
+    // `open($fh, ...)` and `read($fh, $buffer, 10)` set these arguments.
+    for (arg_index, arg) in parenthesized_list_args(args, context.code).into_iter().enumerate() {
+        if declaration_arg_positions.contains(&arg_index) {
+            analyzer.mark_stored(arg, scope, context);
         }
     }
     ancestors.push(node);
-    if is_known_function(name) {
+    if is_known_function(name) || !declaration_arg_positions.is_empty() {
         for arg in args {
             analyzer.analyze_node(arg, scope, ancestors, issues, context);
         }
@@ -167,9 +164,15 @@ fn analyze_stored<'a>(
 /// Bracket and brace constructors stay wrapped. Nested literals inside a pair
 /// or element are not flattened.
 fn parenthesized_list_args<'a>(args: &'a [Node], source: &str) -> Vec<&'a Node> {
-    let [arg] = args else {
+    let [mut arg] = args.iter().collect::<Vec<_>>()[..] else {
         return args.iter().collect();
     };
+    // `open($fh, ...) || die` parses as `open(($fh, ...) || die)`.
+    while let NodeKind::Binary { op, left, .. } = &arg.kind
+        && matches!(op.as_str(), "||" | "&&" | "//")
+    {
+        arg = left;
+    }
     if source.as_bytes().get(arg.location.start) != Some(&b'(') {
         return args.iter().collect();
     }

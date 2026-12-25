@@ -417,6 +417,12 @@ fn is_legal_bareword_position(
                 list_index = elements.iter().position(|element| std::ptr::eq(element, current));
                 call_args = elements;
             }
+            // `$object isa Some::Class`
+            NodeKind::Binary { op, right, .. }
+                if op == "isa" && std::ptr::eq(right.as_ref(), current) =>
+            {
+                return true;
+            }
             // `close(FH) || die` parses as `close((FH) || die)`.
             NodeKind::Binary { op, left, .. }
                 if std::ptr::eq(left.as_ref(), current)
@@ -486,6 +492,7 @@ pub(super) fn handle_identifier(
         return;
     }
     if name == "$_" // implicit target of `s///` and `tr///`
+        || name == "__SUB__"
         || is_legal_bareword_position(node, name, ancestors, context)
         || context.may_resolve_bareword(name, node.location.start)
     {

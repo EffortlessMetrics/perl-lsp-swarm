@@ -46,6 +46,29 @@ pub(super) fn handle_phase_block<'a>(
     analyzer.collect_unused_variables(&phase_scope, issues, context);
 }
 
+/// Handle `NodeKind::If` and `NodeKind::While`. A variable declared in a condition
+/// lives until the end of the whole statement.
+pub(super) fn handle_conditional<'a>(
+    analyzer: &ScopeAnalyzer,
+    node: &'a Node,
+    scope: &Rc<Scope>,
+    ancestors: &mut Vec<&'a Node>,
+    issues: &mut Vec<ScopeIssue>,
+    context: &AnalysisContext<'a>,
+) {
+    let statement_scope = Rc::new(Scope::with_parent(scope.clone()));
+    ancestors.push(node);
+    for child in node.children() {
+        analyzer.analyze_node(child, &statement_scope, ancestors, issues, context);
+    }
+    ancestors.pop();
+    // Captures from the condition stay readable after the statement.
+    if statement_scope.has_regex_match.get() {
+        scope.has_regex_match.set(true);
+    }
+    analyzer.collect_unused_variables(&statement_scope, issues, context);
+}
+
 /// Handle `NodeKind::For`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_for<'a>(
@@ -119,7 +142,7 @@ pub(super) fn handle_foreach<'a>(
         &variable.kind,
         NodeKind::VariableDeclaration { declarator, .. } if declarator == "our"
     );
-    let iterator_is_declaration = matches!(&variable.kind, NodeKind::VariableDeclaration { .. });
+    let iterator_is_declaration = is_iterator_declaration(variable);
     let record_iterator_before_list =
         iterator_is_our || (!iterator_is_declaration && !is_implicit_topic);
 
@@ -156,6 +179,14 @@ pub(super) fn handle_foreach<'a>(
     analyzer.collect_unused_variables(&loop_scope, issues, context);
 }
 
+/// `for my $x (...)` or `for my ($key, $value) (...)`.
+fn is_iterator_declaration(variable: &Node) -> bool {
+    matches!(
+        &variable.kind,
+        NodeKind::VariableDeclaration { .. } | NodeKind::VariableListDeclaration { .. }
+    )
+}
+
 fn declare_foreach_iterator<'a>(
     analyzer: &ScopeAnalyzer,
     variable: &'a Node,
@@ -178,7 +209,7 @@ fn declare_foreach_iterator<'a>(
             context,
         );
         analyzer.mark_initialized(variable, loop_scope, context);
-    } else if matches!(&variable.kind, NodeKind::VariableDeclaration { .. }) {
+    } else if is_iterator_declaration(variable) {
         analyzer.analyze_node(variable, loop_scope, ancestors, issues, context);
         analyzer.mark_initialized(variable, loop_scope, context);
     } else {

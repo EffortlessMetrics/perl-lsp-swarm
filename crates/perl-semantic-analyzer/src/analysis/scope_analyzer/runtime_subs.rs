@@ -56,6 +56,8 @@ impl RuntimeSubs {
                 self.packages.extend(module.split_whitespace().next().map(str::to_string));
             }
             NodeKind::Typeglob { body: Some(_), .. } => self.any_package = true,
+            // `*$name = sub { ... }`
+            NodeKind::Unary { op, .. } if op == "*" => self.any_package = true,
             NodeKind::Typeglob { name, .. } => self.add_name(name, package),
             // `eval $code`, `do $file`: only the block forms show their code.
             NodeKind::Eval { block } | NodeKind::Do { block }

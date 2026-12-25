@@ -362,6 +362,7 @@ fn qualified_calls_into_packages_with_unseen_subs_are_not_judged() {
         "{ package Foo; sub f { 1 } } my $file = shift; do $file if $file; print Foo::g() if $file;",
         "{ package Foo; sub f { 1 } sub load { require 'foo_extra.pl' } } print 1; sub g { Foo::g() }",
         "{ package Foo; require XSLoader; sub f { 1 } sub l { XSLoader::load('Foo') } } sub g { Foo::g() } print 1;",
+        "{ package Foo; sub f { 1 } } for my $n ('Foo::g') { no strict 'refs'; *$n = sub { 1 } } print Foo::g();",
         // The program that loads this file supplies `main`.
         "package Foo; sub usage { main::HELP() } 1;",
         // The code asks first.
@@ -427,6 +428,9 @@ fn stores_that_perl_accepts_on_unset_variables_are_not_uninitialized_reads() {
         // A sub runs after the file has set the variable.
         "my %h; sub get { return $h{x} } $h{x} = 1; print get();",
         "my $x; sub show { print $x } $x = 1; show();",
+        "my $r; do { $r = shift @ARGV } while ($r); my $s; do { $s = 1 } until $s;",
+        "my %h = (a => 1); for my ($k, $v) (%h) { print $k, $v }",
+        "our $DEBUG; print 1 if $DEBUG;",
         // Filled in through a reference or an alias.
         "my %h; sub fill { $_[0]{x} = 1 } fill(\\%h); print $h{x};",
         "my $x; my $r = \\$x; $$r = 1; print $x;",
@@ -434,6 +438,10 @@ fn stores_that_perl_accepts_on_unset_variables_are_not_uninitialized_reads() {
         "my $o = bless {}; my $x; sub put { $_[1] = 1 } $o->put($x); print $x;",
         "my $b; open(my $fh, '<', $0) or die; read($fh, $b, 3); print $b;",
         "my $fh; open($fh, '<', $0) or die; print scalar <$fh>;",
+        "my $fh; open($fh, '<', $0) || die; print scalar <$fh>;",
+        "my $d; opendir($d, '.') || die; print readdir $d;",
+        "my ($r, $w); pipe($r, $w) || die; print $r, $w;",
+        "my $b; open(my $fh, '<', $0) || die; sysread($fh, $b, 3) || die; print $b;",
         // Asking is not using.
         "my %h; print 'none' if !exists $h{x} && !defined $h{x}; delete $h{x};",
         "my $x; print 'unset' unless defined $x;",
@@ -446,6 +454,8 @@ fn stores_that_perl_accepts_on_unset_variables_are_not_uninitialized_reads() {
 fn reads_that_no_store_can_precede_are_still_reported() {
     for (code, name) in [
         ("my $x; print $x; $x = 1;", "$x"),
+        ("my $x; do { print 1 } while ($x + 1 > 2);", "$x"),
+        ("my $x; $x = 1 while $x + 1 < 2;", "$x"),
         ("my %h; print $h{x};", "$h"),
         ("my @items; print $items[0];", "$items"),
         ("my %h; my $k = 'x'; for (1) { print $h{$k}; }", "$h"),
@@ -510,4 +520,47 @@ fn declarations_that_a_call_or_list_assignment_fills_in_are_set() {
         assert_eq!(uninitialized(code), Vec::<String>::new(), "{code}");
     }
     assert_eq!(uninitialized("my $r = \\my $x; my $y; print $y;"), ["$y"]);
+}
+
+#[test]
+fn a_condition_declares_for_its_own_statement_only() {
+    let redeclared = |code: &str| {
+        analyze(code).iter().any(|issue| issue.kind == IssueKind::VariableRedeclaration)
+    };
+    for code in [
+        "if (my $x = 1) { print $x } if (my $x = 2) { print $x }",
+        "if (my $x = 0) { print $x } elsif (my $y = 1) { print $x, $y } else { print $x, $y }",
+        "unless (my $x = 1) { print $x } unless (my $x = 2) { print $x }",
+        "my %h; while (my ($k, $v) = each %h) { print $k, $v } while (my ($k, $v) = each %h) { print $k, $v }",
+        "until (my $x = 1) { print $x } until (my $x = 1) { print $x }",
+        "if ('ab' =~ /(.)/) { print 1 } print $1;",
+    ] {
+        accepts(&[code]);
+        assert!(!redeclared(code), "{code}");
+        assert!(
+            analyze(code).iter().all(|i| i.kind != IssueKind::CaptureVarWithoutRegexMatch),
+            "{code}"
+        );
+    }
+    assert!(redeclared("my $x = 1; my $x = 2; print $x;"));
+    rejects(&[("if (my $x = 1) { print $x } print $x;", "$x")]);
+}
+
+#[test]
+fn constants_classes_and_current_sub_are_not_barewords() {
+    accepts(&[
+        "package Cn; use constant X => 1; package main; my $x = Cn::X; print $x;",
+        "package Cn; use constant { X => 1, Y => 2 }; package main; print Cn::X + Cn::Y;",
+        "use constant X => 1; my $x = main::X; print $x;",
+        "use feature 'isa'; no warnings; my $o = bless {}; print 1 if $o isa Foo;",
+        "use feature 'isa'; no warnings; my $o = bless {}; print 1 if $o isa Foo::Bar;",
+        "use feature 'current_sub'; my $f = sub { my $n = shift; __SUB__->($n - 1) if $n }; $f->(2);",
+        "use Fcntl; my $x = O_RDWR | O_CREAT; print $x;",
+        "use Fcntl qw(:DEFAULT :flock); my $x = O_RDWR | LOCK_EX; print $x;",
+    ]);
+    rejects(&[
+        ("package Cn; use constant X => 1; package main; my $x = Cn::Y; print $x;", "Cn::Y"),
+        ("package Cn; use constant { X => 'Z' }; package main; my $x = Cn::Z; print $x;", "Cn::Z"),
+        ("use Fcntl; my $x = LOCK_EX; print $x;", "LOCK_EX"),
+    ]);
 }
