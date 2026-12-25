@@ -262,8 +262,8 @@ impl Authorities for LandedAuthorities {
 /// the preparation still refuses.
 ///
 /// The checker also reports a version bump in an unpublished crate that sets its
-/// own version (`perl-tree-sitter-compat`, `perl-workspace-core`) as a change
-/// outside version metadata. Preparation must leave those versions alone.
+/// own version as a change outside version metadata. Preparation must leave those
+/// versions alone.
 pub(crate) fn as_product_change(refusal: Refusal) -> Refusal {
     let product_change = [
         "prepared source changed outside version metadata",
