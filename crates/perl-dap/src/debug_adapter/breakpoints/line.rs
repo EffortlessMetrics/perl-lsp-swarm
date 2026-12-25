@@ -1,4 +1,4 @@
-use super::{DapMessage, DebugAdapter, Value, Write, json};
+use super::{DapMessage, DebugAdapter, HashMap, Value, Write, json};
 use crate::breakpoints::BreakpointRecord;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -39,7 +39,11 @@ impl DebugAdapter {
         let mut cleanup_succeeded = true;
         let deadline = Instant::now() + Duration::from_secs(5);
         for record in records {
-            if !record.verified || record.is_decided_by_engine() {
+            if !record.verified
+                || record.condition.is_some()
+                || record.hit_condition.is_some()
+                || record.log_message.is_some()
+            {
                 continue;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -88,8 +92,8 @@ impl DebugAdapter {
 
     /// Handle setBreakpoints request
     ///
-    /// #9578: entries carrying optional fields (`condition`, `hitCondition`,
-    /// `logMessage`) that are not advertised are rejected per item with a deterministic
+    /// #9578: entries carrying floored optional fields (`condition`,
+    /// `hitCondition`, `logMessage`) are rejected per item with a deterministic
     /// field-specific message naming the floored capability and its re-enable
     /// gate. A rejected entry is never silently stripped into an unconditional
     /// breakpoint, never converted into an ordinary stopping breakpoint, and
@@ -130,7 +134,7 @@ impl DebugAdapter {
                 }
             };
 
-        // #9578: partition unadvertised optional-field entries out of the request
+        // #9578: partition floored optional-field entries out of the request
         // before any store or session work. Each rejection is gated on its own
         // authority, so promotion flips advertisement and admission together
         // and one capability's receipt can never widen another. Unsupported
@@ -225,26 +229,13 @@ impl DebugAdapter {
         } else {
             Vec::new()
         };
-        let decided_by_engine: HashSet<i64> = new_breakpoint_records
-            .iter()
-            .filter(|record| record.is_decided_by_engine())
-            .map(|record| record.id)
+        let condition_by_id: HashMap<i64, Option<String>> = new_breakpoint_records
+            .into_iter()
+            .map(|record| (record.id, record.condition))
             .collect();
-
-        // A labelled launch tracks every source, loaded or not (#1742).
-        let engine_answers = args
-            .source
-            .path
-            .as_deref()
-            .filter(|_| !all_entries_rejected && self.has_engine_breakpoint_sync())
-            .map(|source_path| {
-                self.sync_engine_breakpoints([source_path.to_string()]);
-                self.engine_breakpoint_answers(source_path)
-            });
 
         // If a session is active, also sync the breakpoints to the Perl debugger
         if !all_entries_rejected
-            && engine_answers.is_none()
             && let Ok(mut guard) = self.session.lock()
             && let Some(ref mut session) = *guard
             && let Some(stdin) = session.process.stdin.as_mut()
@@ -260,8 +251,14 @@ impl DebugAdapter {
 
             // Set new breakpoints that were successfully verified
             for bp in &verified_breakpoints {
-                if bp.verified && !decided_by_engine.contains(&bp.id) {
-                    command_batch.push_str(&format!("b {}\n", bp.line));
+                if bp.verified {
+                    // Retrieve original condition (if present) from records produced by this call.
+                    let cmd = if let Some(Some(cond)) = condition_by_id.get(&bp.id) {
+                        format!("b {} {}\n", bp.line, cond)
+                    } else {
+                        format!("b {}\n", bp.line)
+                    };
+                    command_batch.push_str(&cmd);
                 }
             }
 
@@ -271,7 +268,7 @@ impl DebugAdapter {
             }
         }
 
-        let engine_installation = if all_entries_rejected || engine_answers.is_some() {
+        let engine_installation = if all_entries_rejected {
             SourceBreakpointInstallation::default()
         } else {
             args.source
@@ -337,23 +334,16 @@ impl DebugAdapter {
                 // Static AST validity is a pending state.  A client-visible
                 // verified breakpoint requires the current debugger engine's
                 // acknowledgement for this session and source digest.
-                let engine_answer = engine_answers.as_ref().and_then(|all| all.get(&bp.id));
-                let engine_verified = engine_installation.installed.contains(&bp.id)
-                    || engine_answer.is_some_and(Option::is_none);
-                value["verified"] = Value::Bool(bp.verified && engine_verified);
-                if let Some(Some(reason)) = engine_answer.filter(|_| bp.verified) {
-                    value["message"] = json!(reason);
-                } else if bp.verified && !engine_verified {
+                let engine_verified = engine_installation.installed.contains(&bp.id);
+                value["verified"] = Value::Bool(engine_verified);
+                if bp.verified && !engine_verified {
                     let active = self.session.lock().map(|guard| guard.is_some()).unwrap_or(false);
-                    value["message"] =
-                        Value::String(if active && decided_by_engine.contains(&bp.id) {
-                            super::engine::NO_ENGINE.to_string()
-                        } else if active {
-                            "Breakpoint is pending acknowledgement by the current debugger engine"
-                                .to_string()
-                        } else {
-                            "Breakpoint is pending debugger launch".to_string()
-                        });
+                    value["message"] = Value::String(if active {
+                        "Breakpoint is pending acknowledgement by the current debugger engine"
+                            .to_string()
+                    } else {
+                        "Breakpoint is pending debugger launch".to_string()
+                    });
                 }
                 body_breakpoints.push(value);
             } else if let Some((_, line)) = plain_slots.next_if(|(i, _)| *i == index) {

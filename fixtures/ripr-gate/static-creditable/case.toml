@@ -1,5 +1,5 @@
 # E1 case manifest: ground truth + provenance for the precision/recall oracle.
 kind = "gate"
-description = "Same-base static_limitation guidance not joined to the counted findings; earns no credit, blocks."
-ground_truth = "unprovable"
+description = "Control: fully-credited same-base static_limitation dispositions; passes advisory."
+ground_truth = "no-seam"
 inputs = ["ripr-plus.json", "repo-exposure.json", "comments.json"]

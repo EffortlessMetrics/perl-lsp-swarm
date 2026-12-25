@@ -1,9 +1,0 @@
-project: product
-component: Editor behavior
-kind: Fixed
-body: "Breakpoints in modules now stop the program. A breakpoint in a file that Perl has not loaded yet is set when the file loads."
-time: 2026-12-25T05:30:00Z
-custom:
-  PR: "19899"
-  Slug: module-breakpoints
-  Breaking: "no"

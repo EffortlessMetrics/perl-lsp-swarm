@@ -72,11 +72,6 @@ pub(super) enum ResumeMode {
     Next,
     StepIn,
     StepOut,
-    /// An interrupt was delivered to the running program (#19878). The next
-    /// native source context is the pause the client asked for, whatever resume
-    /// command was in flight.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    Pause,
     /// Run-to-line resume. Unreachable while standard DAP `goto` is fail-closed
     /// (#9064); retained for the proven-primitive re-enable gate.
     #[allow(dead_code)]

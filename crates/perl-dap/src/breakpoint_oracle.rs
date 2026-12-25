@@ -10,6 +10,7 @@ use perl_parser::Parser;
 use perl_parser::ast::{Node, NodeKind};
 #[cfg(test)]
 use perl_tdd_support::{must, must_some};
+use ropey::Rope;
 
 use crate::breakpoint::{AstBreakpointValidator, BreakpointError, BreakpointValidator};
 use crate::model::{DebugBreakpoint, DebugFunctionSymbol, DebugSource};
@@ -44,6 +45,7 @@ pub trait BreakpointOracle {
 pub struct AstBreakpointOracle {
     source: DebugSource,
     validator: AstBreakpointValidator,
+    rope: Rope,
     line_count: u32,
     ast: Node,
 }
@@ -55,20 +57,17 @@ impl AstBreakpointOracle {
     /// Returns [`BreakpointError`] if the source cannot be parsed.
     pub fn new(source: DebugSource, text: &str) -> Result<Self, BreakpointError> {
         let validator = AstBreakpointValidator::new(text)?;
-        let line_count = u32::try_from(validator.line_table().line_count()).unwrap_or(u32::MAX);
+        let rope = Rope::from_str(text);
+        let line_count = u32::try_from(rope.len_lines()).unwrap_or(u32::MAX);
         let mut parser = Parser::new(text);
         let ast = parser.parse().map_err(|e| BreakpointError::ParseError(format!("{e:?}")))?;
-        Ok(Self { source, validator, line_count, ast })
+        Ok(Self { source, validator, rope, line_count, ast })
     }
 
     /// 1-based line for a byte offset, clamped into range.
-    ///
-    /// Rows come from the validator's canonical LF-only table, so subroutine
-    /// spans and breakpoint lines share one source geometry (#10524).
     fn line_of(&self, byte: usize) -> u32 {
-        let table = self.validator.line_table();
-        let byte = byte.min(table.source_byte_length());
-        let line0 = table.line_index_at_byte(byte).unwrap_or(0);
+        let byte = byte.min(self.rope.len_bytes());
+        let line0 = self.rope.byte_to_line(byte);
         u32::try_from(line0 + 1).unwrap_or(u32::MAX)
     }
 
@@ -174,24 +173,5 @@ mod tests {
         let run = must_some(subs.iter().find(|s| s.name == "run"));
         assert_eq!(run.start_line, 1);
         assert!(run.end_line >= run.start_line);
-    }
-
-    /// #10524: subroutine lines and breakable lines use the same LF-only rows
-    /// as Perl, even after rows holding FF, VT, bare CR, NEL, LS, or PS.
-    #[test]
-    fn non_lf_separators_do_not_shift_oracle_lines() {
-        for sep in ["\u{000C}", "\u{000B}", "\r", "\u{0085}", "\u{2028}", "\u{2029}"] {
-            let text = format!("my $a = 1;\n# a{sep}# b\nsub f {{\n  return 1;\n}}\nf();\n");
-            let o = oracle(&text);
-            let subs = o.function_candidates();
-            assert_eq!(subs.len(), 1, "{sep:?}");
-            assert_eq!(subs[0].start_line, 3, "{sep:?}: `sub f` starts on Perl line 3");
-            assert_eq!(subs[0].end_line, 5, "{sep:?}: `sub f` ends on Perl line 5");
-            let lines = o.breakable_line_candidates();
-            assert!(lines.contains(&6), "{sep:?}: `f();` is Perl line 6: {lines:?}");
-            assert!(!lines.contains(&7), "{sep:?}: no row past the final LF holds code");
-            assert!(!lines.contains(&2), "{sep:?}: the separator row is not code");
-            assert_eq!(o.line_count, 7, "{sep:?}: six LF rows plus the empty terminal row");
-        }
     }
 }

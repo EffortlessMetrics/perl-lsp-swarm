@@ -265,45 +265,6 @@ impl EventSender {
         dispatch_event(&sender, seq, event, body)
     }
 
-    /// Send program output, waiting for queue room instead of dropping it.
-    ///
-    /// Only for producers that may be held up without holding up anything the
-    /// client is waiting for. The seq guard is released between attempts, so
-    /// other events keep flowing while this one waits.
-    pub(super) fn send_output_waiting(
-        &self,
-        seq: &Mutex<i64>,
-        body: &Value,
-        stale: &dyn Fn() -> bool,
-    ) -> OutputDispatch {
-        loop {
-            if stale() {
-                return OutputDispatch::Stale;
-            }
-            // Take the sender again each time, so closing the gate ends the wait.
-            let Some(sender) = self.admitted_sender() else {
-                return OutputDispatch::Disconnected;
-            };
-            {
-                let mut seq_lock = lock_or_recover(seq, "send_output_waiting.seq");
-                let message = DapMessage::Event {
-                    seq: *seq_lock + 1,
-                    event: "output".to_string(),
-                    body: Some(body.clone()),
-                };
-                match sender.try_send((message, current_drain_epoch())) {
-                    Ok(()) => {
-                        *seq_lock += 1;
-                        return OutputDispatch::Sent;
-                    }
-                    Err(TrySendError::Full(_)) => {}
-                    Err(TrySendError::Disconnected(_)) => return OutputDispatch::Disconnected,
-                }
-            }
-            std::thread::sleep(GENERATION_GUARD_PARK);
-        }
-    }
-
     pub(crate) fn send_event_generation_guarded(
         &self,
         seq: &Mutex<i64>,
@@ -316,17 +277,6 @@ impl EventSender {
         };
         dispatch_event_generation_guarded(&sender, seq, event, body, stale)
     }
-}
-
-/// Result of [`EventSender::send_output_waiting`].
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum OutputDispatch {
-    /// Event was accepted into the queue.
-    Sent,
-    /// The session was replaced while waiting for queue room.
-    Stale,
-    /// The channel is disconnected; the transport has gone away.
-    Disconnected,
 }
 
 /// Result of a generation-guarded dispatch ([`dispatch_event_generation_guarded`]).

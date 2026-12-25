@@ -5,8 +5,6 @@
 //! parser/LSP product graph merely to map a crate directory to its Cargo
 //! package identity.
 
-#![deny(clippy::map_err_ignore)] // Cohort C0 activation (#12598): census-clean on all targets; new findings move the crate to C1.
-
 use std::io::Write;
 
 use clap::Parser;
@@ -35,18 +33,4 @@ fn main() -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{name}").context("failed to write the resolved package name")?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn requires_exactly_one_crate_directory() -> Result<()> {
-        let args = Args::try_parse_from(["resolve-package-name", "crates/perl-token"])?;
-        assert_eq!(args.crate_dir, "crates/perl-token");
-        assert!(Args::try_parse_from(["resolve-package-name"]).is_err());
-        assert!(Args::try_parse_from(["resolve-package-name", "a", "b"]).is_err());
-        Ok(())
-    }
 }

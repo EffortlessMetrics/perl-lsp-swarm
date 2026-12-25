@@ -1557,7 +1557,7 @@ fn handle_breakpoint_locations(args: Option<&Value>) -> Value {
         return empty;
     };
     let end = args.get("endLine").and_then(Value::as_u64).map(|v| v as u32).unwrap_or(start);
-    let Ok(text) = crate::source_text::read_source_text(path) else {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return empty;
     };
     let Ok(oracle) = AstBreakpointOracle::new(DebugSource::from_path(path), &text) else {

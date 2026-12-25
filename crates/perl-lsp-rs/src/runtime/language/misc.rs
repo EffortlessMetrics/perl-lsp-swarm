@@ -40,7 +40,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Serialize a slice of typed values to a JSON array (#4995).
-#[cfg(feature = "legacy-runner")]
 fn to_json_array<T: serde::Serialize>(values: &[T]) -> Value {
     serde_json::to_value(values).unwrap_or(Value::Array(Vec::new()))
 }
@@ -1976,22 +1975,17 @@ impl LspServer {
     }
 
     /// Handle test discovery request
-    ///
-    /// Slim build: the same empty result as the full build's no-AST fallback.
-    #[cfg(not(feature = "legacy-runner"))]
-    pub(crate) fn handle_test_discovery(
-        &self,
-        _params: Option<Value>,
-    ) -> Result<Option<Value>, JsonRpcError> {
-        Ok(Some(json!([])))
-    }
-
-    /// Handle test discovery request
-    #[cfg(feature = "legacy-runner")]
     pub(crate) fn handle_test_discovery(
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
+        #[cfg(not(feature = "legacy-runner"))]
+        {
+            let _ = params;
+            // Slim build: same empty result as the no-AST fallback below.
+            return Ok(Some(json!([])));
+        }
+        #[cfg(feature = "legacy-runner")]
         if let Some(params) = params {
             let uri = req_uri(&params)?;
 

@@ -15,6 +15,10 @@
 
 set -euo pipefail
 
+# Byte order for the `[a-f]` identity checks below. Bash 3.2 on macOS otherwise
+# matches uppercase letters there in a UTF-8 locale.
+export LC_ALL=C
+
 # Remote-bootstrap aborts share one remedy so the unpublished-packet pointer
 # cannot drift across the missing-ref, bad-ref, HTTP, and digest-mismatch sites
 # (#16542). Clone-local exec never reaches this function.
