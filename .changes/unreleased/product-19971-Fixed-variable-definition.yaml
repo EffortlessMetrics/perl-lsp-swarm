@@ -1,0 +1,9 @@
+project: product
+component: Language intelligence
+kind: Fixed
+body: "Go to definition on a variable now goes to the declaration in scope. It could list same-named variables from the whole project, or pick one in another file (#19970)."
+time: 2026-12-25T09:05:00Z
+custom:
+  PR: "19971"
+  Slug: variable-definition
+  Breaking: "no"
