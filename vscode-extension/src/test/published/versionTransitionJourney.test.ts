@@ -124,15 +124,21 @@ suite('Installed version transition', function () {
     );
     await vscode.commands.executeCommand('workbench.action.files.revert');
 
+    // A restart or a second server during the edit invalidates the startup observation.
+    const finalServers = await scanServerProcessIdentities(installRoot);
+    assert.deepStrictEqual(finalServers, servers, 'the same sole server must survive the edit');
+    const finalDigest = sha256(server);
+    assert.equal(finalDigest, expectedDigest, 'the installed server changed during the edit');
+
     fs.writeFileSync(
       path.join(required('PERL_LSP_VERSION_TRANSITION_DIR'), `${leg}.json`),
       `${JSON.stringify(
         {
           leg,
           extension_version: expectedVersion,
-          server_sha256: expectedDigest,
+          server_sha256: finalDigest,
           server_version: version.version,
-          server_pid: servers[0]?.pid,
+          server_pid: finalServers[0]?.pid,
           vscode_version: vscode.version,
           tabs: tabLabels(),
         },

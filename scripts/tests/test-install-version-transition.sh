@@ -321,6 +321,60 @@ install_version "$NEW"
 expect_running "installing over a damaged server repairs it" "$NEW"
 expect_previous "a damaged server does not replace the version to go back to" "$OLD"
 
+# A damaged manifest need not mean that either program changed. Rehoming the
+# running pair under its own name must not remove it or replace the rollback pair.
+new_user metadata
+install_version "$OLD"
+install_version "$NEW"
+store="$BIN/.perl-lsp"
+selections() {
+    readlink "$store/current" && readlink "$store/previous" \
+        && sha256 "$store/current/perllsp" "$store/current/perl-dap" \
+            "$store/previous/perllsp" "$store/previous/perl-dap"
+}
+original="$(selections)"
+save_install
+cp "$store/current/product_unit.v1" "$TMP/manifest"
+sed 's/^server_sha256=.*/server_sha256=damaged/' "$TMP/manifest" > "$store/current/product_unit.v1"
+export PERL_LSP_INSTALL_FAULT=before_commit
+install_version "$OLD"
+unset PERL_LSP_INSTALL_FAULT
+if [ "$STATUS" -ne 0 ] && [[ "$OUTPUT" == *"before_commit"* ]] \
+    && [ "$(selections)" = "$original" ]; then
+    pass "a failed rollback after manifest damage keeps both selections"
+else
+    fail_case "a failed rollback after manifest damage keeps both selections" "$OUTPUT"
+fi
+expect_running "the current pair still runs after a failed rollback" "$NEW"
+install_version "$NEW"
+if [ "$STATUS" -eq 0 ] && cmp -s "$TMP/manifest" "$store/current/product_unit.v1" \
+    && [ "$(selections)" = "$original" ]; then
+    pass "reinstall repairs the manifest and keeps the rollback pair"
+else
+    fail_case "reinstall repairs the manifest and keeps the rollback pair" "$OUTPUT"
+fi
+
+# Other retries must preserve both identities too. A missing adapter does not
+# turn a pair into a historical server-only install. A banner followed by a
+# failing exit status does not make a working program.
+for damage in missing-manifest wrong-id missing-adapter failed-version; do
+    rm -rf "$BIN"
+    command cp -a "$TMP/saved" "$BIN"
+    case "$damage" in
+        missing-manifest) rm "$store/current/product_unit.v1" ;;
+        wrong-id) sed 's/^candidate_id=.*/candidate_id=bad/' "$TMP/manifest" > "$store/current/product_unit.v1" ;;
+        missing-adapter) rm "$store/current/perl-dap" ;;
+        failed-version) printf '#!/bin/sh\necho "perllsp %s"\nexit 127\n' "$NEW" > "$store/current/perllsp" ;;
+    esac
+    install_version "$NEW"
+    if [ "$STATUS" -eq 0 ] && cmp -s "$TMP/manifest" "$store/current/product_unit.v1" \
+        && [ "$(selections)" = "$original" ]; then
+        pass "reinstall after $damage preserves both pairs"
+    else
+        fail_case "reinstall after $damage preserves both pairs" "$OUTPUT"
+    fi
+done
+
 new_user shadowed
 mkdir -p "$USER_HOME/older"
 printf '#!/bin/sh\necho "perllsp %s"\n' "$OLD" > "$USER_HOME/older/perllsp"

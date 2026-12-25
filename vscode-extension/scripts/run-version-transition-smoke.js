@@ -80,7 +80,7 @@ function writeProject(workspace, userDataDir) {
     [path.join(workspace, '.vscode', 'settings.json')]:
       '{\n  // chosen by the user\n  "perl-lsp.includePaths": ["site/perl", "lib"],\n  "perl-lsp.autoPopulateNewFiles": false\n}\n',
     [path.join(userDataDir, 'User', 'settings.json')]:
-      '{\n  "perl-lsp.autoDownload": false,\n  "extensions.autoUpdate": false\n}\n',
+      '{\n  "perl-lsp.autoDownload": false,\n  "extensions.autoUpdate": "off"\n}\n',
   };
   for (const [file, text] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -92,7 +92,7 @@ function writeProject(workspace, userDataDir) {
 function changedFiles(files) {
   return Object.entries(files)
     .filter(([file, text]) => !fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== text)
-    .map(([file]) => file);
+    .map(([file]) => `${file}: ${fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : 'deleted'}`);
 }
 
 async function waitForNoServers(extensionsDir) {
@@ -148,7 +148,7 @@ async function runStep({ leg, subject }, profile, files) {
   if (running.length > 0)
     problems.push(`still running after VS Code closed: ${running.join(', ')}`);
   const changed = changedFiles(files);
-  if (changed.length > 0) problems.push(`user files changed: ${changed.join(', ')}`);
+  if (changed.length > 0) problems.push(`user files changed: ${changed.join('\n')}`);
   return {
     leg,
     version: subject.version,

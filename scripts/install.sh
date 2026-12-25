@@ -1373,9 +1373,9 @@ product_unit_candidate_id() {
     printf '%s\n' "$_id"
 }
 
-write_product_unit_manifest() {
-    local _dir="$1" _disposition="$2" _id="$3" _server_hash="$4" _dap_hash="$5"
-    cat > "${_dir}/product_unit.v1" <<EOF
+product_unit_manifest() {
+    local _disposition="$1" _id="$2" _server_hash="$3" _dap_hash="$4"
+    cat <<EOF
 schema=standalone_product_unit.v1
 disposition=${_disposition}
 candidate_id=${_id}
@@ -1424,7 +1424,7 @@ atomic_symlink_replace() {
 
 product_unit_matches() {
     local _dir="$1" _server_hash="$2" _dap_hash="$3"
-    [ -f "${_dir}/product_unit.v1" ] || return 1
+    [ -f "${_dir}/${BIN_NAME}" ] || return 1
     [ "$(path_visible_member_hash "${_dir}/${BIN_NAME}")" = "$_server_hash" ] || return 1
     [ "$(path_visible_member_hash "${_dir}/${DAP_BIN_NAME}")" = "$_dap_hash" ]
 }
@@ -1439,7 +1439,9 @@ product_unit_intact() {
 }
 
 product_member_runs() {
-    case "$("$1" --version 2>/dev/null || true)" in
+    local _banner
+    _banner="$("$1" --version 2>/dev/null)" || return 1
+    case "$_banner" in
         "${1##*/} "*) return 0 ;;
     esac
     return 1
@@ -1447,7 +1449,7 @@ product_member_runs() {
 
 publish_immutable_candidate() {
     local _src="$1" _disposition="$2" _allow_fault="${3:-1}"
-    local _store _server_src _server_hash _dap_src _dap_hash="-" _id _dest _attempt
+    local _store _server_src _server_hash _dap_src _dap_hash="-" _id _dest _attempt _manifest _record
     _store="$(product_store_dir)"
     _server_src="${_src}/${BIN_NAME}"
     _server_hash="$(hash_product_member "$_server_src")" || return
@@ -1459,6 +1461,19 @@ publish_immutable_candidate() {
     _dest="${_store}/candidates/${_id}"
     mkdir -p "${_store}/candidates" "${_store}/attempts"
     if product_unit_matches "$_dest" "$_server_hash" "$_dap_hash"; then
+        # The programs are already here. If only the record is wrong, replace it
+        # with rename(2) and leave the programs, which may be in use, alone.
+        _manifest="${_dest}/product_unit.v1"
+        if [ -L "$_dest" ] || [ -d "$_manifest" ]; then
+            err "cannot repair the record of the installed version: $_manifest"
+        fi
+        _record="$(product_unit_manifest "$_disposition" "$_id" "$_server_hash" "$_dap_hash")"
+        if [ -L "$_manifest" ] || [ "$(cat "$_manifest" 2>/dev/null)" != "$_record" ]; then
+            if ! printf '%s\n' "$_record" > "${_manifest}.tmp.$$" || ! mv -f "${_manifest}.tmp.$$" "$_manifest"; then
+                rm -f "${_manifest}.tmp.$$"
+                err "could not repair the record of the installed version: $_manifest"
+            fi
+        fi
         printf '%s\n' "$_id"
         return 0
     fi
@@ -1472,7 +1487,7 @@ publish_immutable_candidate() {
         cp "$_dap_src" "${_attempt}/${DAP_BIN_NAME}"
         chmod 755 "${_attempt}/${DAP_BIN_NAME}"
     fi
-    write_product_unit_manifest "$_attempt" "$_disposition" "$_id" "$_server_hash" "$_dap_hash"
+    product_unit_manifest "$_disposition" "$_id" "$_server_hash" "$_dap_hash" > "$_attempt/product_unit.v1"
     # Callers use `|| return`, which turns errexit off in here, so a copy cut short
     # by a full disk gets this far. It must not replace anything that works.
     if ! product_unit_matches "$_attempt" "$_server_hash" "$_dap_hash" || ! product_unit_intact "$_attempt"; then
@@ -1647,9 +1662,16 @@ rehome_overwritten_current_if_needed() {
     if [ -f "${_current}/${DAP_BIN_NAME}" ]; then
         product_member_runs "${_current}/${DAP_BIN_NAME}" || return 0
         _disposition="archive_pair_required"
+    elif grep -qx 'disposition=archive_pair_required' "$_current/product_unit.v1"; then
+        # The old installer copies both members. A missing adapter is damage.
+        return 0
     fi
     _overwritten="$(readlink "$_current")"
     _id="$(publish_immutable_candidate "$_current" "$_disposition" 0)" || return
+    # If just the manifest was damaged, the running bytes still have their
+    # original identity. Neither selection should change, and deleting the
+    # "overwritten" directory would delete the very pair we just verified.
+    [ "$_overwritten" != "candidates/${_id}" ] || return 0
     commit_current_selection "$_id" 0 || return
     # `previous` may name the unit that is about to go.
     atomic_symlink_replace "${_store}/previous" "candidates/${_id}"
