@@ -9,8 +9,8 @@ use super::result::{FormatDiagnosticSeverity, FormatResult, TextEdit, TextRange}
 #[cfg(feature = "engine")]
 use super::{
     NativeFormatter, PerlFormatter, format_simple_line, indent_unit, is_perl_line_directive,
-    is_rendered_block_boundary_line, literal_preserve_region, preserve_region_lines,
-    range_includes_line, rendered_boundary_role, split_trailing_comment,
+    is_rendered_block_boundary_line, line_statement, line_statements, literal_preserve_region,
+    preserve_region_lines, range_includes_line, rendered_boundary_role, split_trailing_comment,
 };
 use serde::{Deserialize, Serialize};
 
@@ -623,6 +623,22 @@ fn split_lines_for_range_validation(source: &str) -> Vec<&str> {
     result
 }
 
+/// Byte offsets of `lines`, the [`split_lines_for_range_validation`] of
+/// `source`.
+#[cfg(feature = "engine")]
+fn line_starts(source: &str, lines: &[&str]) -> Vec<usize> {
+    let mut start = 0;
+    lines
+        .iter()
+        .map(|line| {
+            let this_line = start;
+            start += line.len();
+            start += if source[start..].starts_with("\r\n") { 2 } else { 1 };
+            this_line
+        })
+        .collect()
+}
+
 #[cfg(all(test, feature = "engine"))]
 mod supported_lines_comment_tests {
     use super::{FormatConfig, FormatRequestTarget, target_has_only_supported_lines};
@@ -744,7 +760,9 @@ fn target_has_only_supported_lines(
     // stack and are never adjudicated, so string content shaped like a
     // block header cannot invent an opener for a later range.
     let literal_lines = preserve_region_lines(source);
-    for (line, text) in split_lines_for_range_validation(source).into_iter().enumerate() {
+    let lines = split_lines_for_range_validation(source);
+    let line_statements = line_statements(source, &line_starts(source, &lines));
+    for (line, text) in lines.into_iter().enumerate() {
         if literal_lines.contains(&line) {
             continue;
         }
@@ -822,7 +840,7 @@ fn target_has_only_supported_lines(
             if code.ends_with('{') && !code.starts_with('{') {
                 open_blocks.push(indent);
             }
-        } else if format_simple_line(text, config).is_none()
+        } else if format_simple_line(text, config, line_statement(&line_statements, line)).is_none()
             || open_blocks
                 .last()
                 .is_some_and(|open| !indent.starts_with(&format!("{open}{body_indent}")))
