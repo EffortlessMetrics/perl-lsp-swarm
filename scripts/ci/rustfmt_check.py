@@ -42,7 +42,6 @@ DEFAULT_MAX_METADATA_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_MANIFESTS = 512
 DEFAULT_MAX_TARGETS = 4096
 DEFAULT_MAX_FINDINGS = 1024
-MAX_FORMATTER_WORKERS = 4
 DEFAULT_RECEIPT = Path("target/receipts/rustfmt/rustfmt-check.json")
 
 
@@ -732,18 +731,16 @@ def formatter_runs(
         available = len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
         available = os.cpu_count() or 1
-    workers = max(1, min(MAX_FORMATTER_WORKERS, available, len(manifests)))
+    workers = max(1, min(4, available, len(manifests)))
     if workers == 1:
         yield from map(check, manifests)
         return
-    # Overlap large packages using the validated inventory, without another
-    # Cargo probe. Stable ties keep inventory order. Reserve at least one
-    # slot for the next ordinary manifest so it can always be consumed.
-    window = 2 * workers
+    # Start one batch of large packages early. Leave the other batch
+    # available in inventory order even if every early result is needed last.
     counts = Counter(target["manifest"] for target in targets)
     indices = range(len(manifests))
     ranked = sorted(indices, key=lambda i: counts[manifests[i]["manifest"]], reverse=True)
-    first = ranked[:min(MAX_FORMATTER_WORKERS, window - 1)]
+    first = ranked[:workers]
     schedule = iter(first + [i for i in indices if i not in first])
     pending = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -753,7 +750,7 @@ def formatter_runs(
                     pending[position] = pool.submit(check, manifests[position])
                 except RuntimeError as error:
                     raise InstrumentError(f"could not schedule formatter: {error}") from error
-                if len(pending) == window:
+                if len(pending) == 2 * workers:
                     break
             yield pending.pop(i).result()
 

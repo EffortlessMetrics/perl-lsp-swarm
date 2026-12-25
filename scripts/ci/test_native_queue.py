@@ -355,7 +355,13 @@ class NativeSelection(unittest.TestCase):
         def clean(command, **kwargs):
             return rustfmt_check.ProcessResult(tuple(command), 0, None, False, "", "", False, False)
 
-        for cpus, prefix in ((2, [10, 9, 11, 0]), (4, [10, 9, 11, 8, 0, 1, 2, 3])):
+        # Even when all large packages occur last in the inventory, the
+        # initial window must have a full batch of ordinary work available.
+        for cpus, prefix in (
+            (2, [10, 9, 0, 1]),
+            (3, [10, 9, 11, 0, 1, 2]),
+            (4, [10, 9, 11, 8, 0, 1, 2, 3]),
+        ):
             with (
                 self.subTest(cpus=cpus),
                 patch.object(os, "sched_getaffinity", return_value=set(range(cpus)), create=True),
