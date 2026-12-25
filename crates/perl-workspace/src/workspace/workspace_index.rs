@@ -281,6 +281,10 @@ pub struct IndexCoordinator {
     /// Current index state (RwLock for state transitions)
     state: Arc<RwLock<IndexState>>,
 
+    /// State the current parse storm interrupted, put back when it settles.
+    /// Only locked while `state` is held for writing.
+    before_parse_storm: Mutex<Option<IndexState>>,
+
     /// The actual workspace index
     index: Arc<WorkspaceIndex>,
 
@@ -338,6 +342,7 @@ impl IndexCoordinator {
                 total_count: 0,
                 started_at: Instant::now(),
             })),
+            before_parse_storm: Mutex::new(None),
             index: Arc::new(WorkspaceIndex::with_resource_limits(limits.clone())),
             limits,
             caps: IndexPerformanceCaps::default(),
@@ -372,6 +377,7 @@ impl IndexCoordinator {
                 total_count: 0,
                 started_at: Instant::now(),
             })),
+            before_parse_storm: Mutex::new(None),
             index: Arc::new(WorkspaceIndex::with_resource_limits(limits.clone())),
             limits,
             caps: IndexPerformanceCaps::default(),
@@ -394,6 +400,7 @@ impl IndexCoordinator {
                 total_count: 0,
                 started_at: Instant::now(),
             })),
+            before_parse_storm: Mutex::new(None),
             index: Arc::new(WorkspaceIndex::with_resource_limits(limits.clone())),
             limits,
             caps,
@@ -532,25 +539,45 @@ impl IndexCoordinator {
     pub fn notify_parse_complete(&self, _uri: &str) {
         let pending = self.metrics.decrement_pending_parses();
 
-        // Check for recovery from parse storm
-        if pending == 0
-            && let IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. } =
-                self.state()
-        {
-            // Attempt recovery - transition back to Building for re-scan
-            let mut state = self.state.write();
-            let from_kind = state.kind();
-            self.instrumentation.record_state_transition(from_kind, IndexStateKind::Building);
-            *state = IndexState::Building {
-                phase: IndexPhase::Idle,
-                indexed_count: 0,
-                total_count: 0,
-                started_at: Instant::now(),
-            };
+        if pending == 0 {
+            self.settle_parse_storm();
         }
 
         // Enforce resource limits after parse completion
         self.enforce_limits();
+    }
+
+    /// End a parse storm once no reported change is waiting any more.
+    ///
+    /// A change is reported complete only after its index update was written or
+    /// refused, so every file of the storm is indexed by then and the index is as
+    /// complete as it was before. Put that state back: an idle Building state
+    /// with no scan behind it would leave requests on partial answers (#10332).
+    fn settle_parse_storm(&self) {
+        let mut state = self.state.write();
+        if !matches!(
+            &*state,
+            IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. }
+        ) || self.metrics.pending_count() > 0
+        {
+            return;
+        }
+        let restored = match self.before_parse_storm.lock().take() {
+            Some(IndexState::Ready { .. }) => IndexState::Ready {
+                symbol_count: self.index.symbol_count(),
+                file_count: self.index.file_count(),
+                completed_at: Instant::now(),
+            },
+            Some(interrupted) => interrupted,
+            None => IndexState::Building {
+                phase: IndexPhase::Idle,
+                indexed_count: 0,
+                total_count: 0,
+                started_at: Instant::now(),
+            },
+        };
+        self.instrumentation.record_state_transition(state.kind(), restored.kind());
+        *state = restored;
     }
 
     /// Transition to Ready state
@@ -804,6 +831,15 @@ impl IndexCoordinator {
             IndexState::Degraded { available_symbols, .. } => *available_symbols,
             IndexState::Building { .. } => 0,
         };
+
+        if !matches!(reason, DegradationReason::ParseStorm { .. }) {
+            *self.before_parse_storm.lock() = None;
+        } else if !matches!(
+            &*state,
+            IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. }
+        ) {
+            *self.before_parse_storm.lock() = Some(state.clone());
+        }
 
         self.instrumentation.record_state_transition(from_kind, IndexStateKind::Degraded);
         *state = IndexState::Degraded { reason, available_symbols, since: Instant::now() };
@@ -9403,8 +9439,53 @@ use Data::Dumper;
             coordinator.notify_parse_complete("file.pm");
         }
 
-        // Should recover to Building state
-        assert!(matches!(coordinator.state(), IndexState::Building { .. }));
+        // Nothing is left to scan, so the index is usable again (#10332).
+        assert!(matches!(coordinator.state(), IndexState::Ready { .. }));
+    }
+
+    /// Regression (#10332): a second burst that starts before the first one has
+    /// drained keeps the index marked as unfinished until both are done.
+    #[test]
+    fn a_second_burst_keeps_the_parse_storm_open() {
+        let coordinator = IndexCoordinator::new();
+        coordinator.transition_to_ready(100, 5000);
+
+        for _ in 0..50 {
+            coordinator.notify_change("file.pm");
+        }
+        for _ in 0..49 {
+            coordinator.notify_parse_complete("file.pm");
+        }
+        for _ in 0..12 {
+            coordinator.notify_change("file.pm");
+        }
+        for _ in 0..12 {
+            coordinator.notify_parse_complete("file.pm");
+        }
+        assert!(matches!(coordinator.state(), IndexState::Degraded { .. }));
+        coordinator.notify_parse_complete("file.pm");
+        assert!(matches!(coordinator.state(), IndexState::Ready { .. }));
+    }
+
+    /// Regression (#17288): a storm during the first scan must not make the
+    /// index look idle, which let the next opened file declare it complete.
+    #[test]
+    fn a_parse_storm_during_a_scan_returns_to_the_scan() {
+        let coordinator = IndexCoordinator::new();
+        coordinator.transition_to_scanning();
+
+        for _ in 0..15 {
+            coordinator.notify_change("file.pm");
+        }
+        assert!(matches!(coordinator.state(), IndexState::Degraded { .. }));
+        for _ in 0..15 {
+            coordinator.notify_parse_complete("file.pm");
+        }
+
+        assert!(matches!(
+            coordinator.state(),
+            IndexState::Building { phase: IndexPhase::Scanning, .. }
+        ));
     }
 
     #[test]
