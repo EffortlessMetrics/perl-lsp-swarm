@@ -42,5 +42,5 @@ cd -- "$REPO_ROOT"
 # redirect its installation/check into another repository. Only the child is
 # normalized, leaving the invoking hook's Git environment intact.
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
-exec "$REPO_ROOT/scripts/cargo-admitted" "${admission_args[@]}" \
+exec "$REPO_ROOT/scripts/cargo-admitted" ${admission_args[@]+"${admission_args[@]}"} \
   run -p perl-ci-hygiene --bin perl-ci-hygiene --profile agent --locked -- "$command" "$@"

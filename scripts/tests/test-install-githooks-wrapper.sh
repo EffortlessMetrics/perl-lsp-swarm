@@ -58,7 +58,7 @@ write_fake_cargo() {
   mkdir -p "$fake_bin"
   cat > "${fake_bin}/cargo" <<FAKE
 #!/usr/bin/env bash
-if [ "\${1:-}" = "--version" ]; then printf 'cargo %s (stub)\n' "\${FAKE_CARGO_VERSION:-1.95.0}"; exit 0; fi
+if [ "\${1:-}" = "--version" ]; then printf 'cargo %s (stub)\n' "\${FAKE_CARGO_VERSION:-1.100.0}"; exit 0; fi
 printf '%s\n' "\$@" > "${log_path}"
 exit "\${FAKE_CARGO_EXIT:-0}"
 FAKE
@@ -180,6 +180,22 @@ if [[ "$code" -eq 2 ]]; then
   pass "missing budget path refuses before admission"
 else
   fail "missing budget path must refuse with status2"
+fi
+# macOS /bin/bash is 3.2, where expanding an empty array aborts under `set -u`.
+# The ordinary install passes no wrapper options, so run that path for real.
+LEGACY_BASH_IMAGE="${PERL_LSP_LEGACY_BASH_IMAGE:-bash:3.2}"
+if command -v docker >/dev/null 2>&1 && docker pull "$LEGACY_BASH_IMAGE" >/dev/null 2>&1; then
+  code=0
+  rm -f "$FAKE_LOG"
+  docker run --rm --network none -v "${TMPDIR_BASE}:${TMPDIR_BASE}" \
+    -e FAKE_CWD_LOG -e FAKE_CARGO_VERSION -e "FAKE_BIN=${FAKE_BIN}" "$LEGACY_BASH_IMAGE" \
+    bash -c 'PATH="$FAKE_BIN:$PATH" bash "$1" --check' _ "$INSTALL_GITHOOKS_SCRIPT" \
+    > "$TMPDIR_BASE/legacy.log" 2>&1 || code=$?
+  [[ "$code" -eq 0 ]] || cat "$TMPDIR_BASE/legacy.log"
+  assert_exit_zero "optionless install runs under $LEGACY_BASH_IMAGE" "$code"
+  assert_args_equal "legacy bash forwards the same request" "$EXPECTED_PASS_ARGS" "$FAKE_LOG"
+else
+  echo "SKIP optionless install under $LEGACY_BASH_IMAGE (docker or image unavailable)"
 fi
 rm "$FIXTURE_ROOT/scripts/cargo-admitted"
 code=0

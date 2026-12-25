@@ -149,6 +149,16 @@ exit "${ADMISSION_EXIT:-0}"
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.log.exists())
 
+    def test_empty_wrapper_options_use_the_legacy_bash_expansion(self):
+        # macOS /bin/bash is 3.2, where a bare "${empty[@]}" aborts under
+        # `set -u`. The ordinary install passes no wrapper options, so that
+        # array is empty on the main path. Bash 5 cannot reproduce the abort.
+        source = (ROOT / 'scripts' / 'githooks-bootstrap.sh').read_text(encoding='utf-8')
+        portable = '${admission_args[@]+"${admission_args[@]}"}'
+        self.assertIn(portable, source)
+        self.assertNotIn('"${admission_args[@]}"', source.replace(portable, ''))
+        # test-install-githooks-wrapper.sh executes this under a real Bash 3.2.
+
     def test_stale_cargo_guard_still_refuses(self):
         shutil.copy2(ROOT / 'scripts' / 'cargo-admitted', self.root / 'scripts' / 'cargo-admitted')
         result = self.run_wrapper(FAKE_CARGO_VERSION='1.75.0')

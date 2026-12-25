@@ -183,13 +183,9 @@ fn is_excluded_test_path(path: &Path) -> bool {
         return true;
     }
 
-    if path.components().any(|component| {
+    path.components().any(|component| {
         CI_REPORT_CRATES_EXCLUDE.iter().any(|item| component.as_os_str() == OsStr::new(item))
-    }) {
-        return true;
-    }
-
-    false
+    })
 }
 
 /// The 1-based line where the file's test scope begins, or [`usize::MAX`].
@@ -3619,6 +3615,24 @@ mod tests {
         )));
     }
 
+    /// The three exclusion branches are `||`-equivalent, but only the `bin`
+    /// branch had coverage. The crate-component branch and the not-excluded
+    /// tail are the two paths that a rewrite of the final branch can silently
+    /// invert, so both are pinned here.
+    #[test]
+    fn excluded_test_paths_skip_excluded_crate_components_and_keep_production_paths() {
+        // The crate-component branch: a path component listed in
+        // CI_REPORT_CRATES_EXCLUDE is excluded even though no path component
+        // is a test directory and the file name is not a test suffix.
+        assert!(is_excluded_test_path(Path::new("crates/perl-parser-pest/src/lib.rs")));
+        assert!(is_excluded_test_path(Path::new("crates/perl-ci-hygiene/src/main.rs")));
+
+        // The not-excluded tail: no directory component, no test-suffix file
+        // name, and no excluded crate component. This is the path whose
+        // truth value the final branch now produces directly.
+        assert!(!is_excluded_test_path(Path::new("crates/perl-workspace/src/lib.rs")));
+    }
+
     #[test]
     fn allowlisted_prod_panic_hit_matches_heredoc_regex_initializers() {
         // Line content is the discriminator — path no longer matters after the
@@ -3713,39 +3727,39 @@ mod tests {
     }
 
     #[test]
-    fn pre_push_hook_skips_gate_on_delete_only_push() {
+    fn pre_push_hook_publishes_without_a_gate() {
         let hook = pre_push_hook_script();
-        // The hook must detect when all refs have a zero local SHA (deletion).
+        // #17484 / #19326: publication starts no build. Deletion and ordinary
+        // pushes alike reach only the ref-safety guards; product proof is an
+        // explicit authoring action and merge-group qualification.
         assert!(
-            hook.contains("0000000000000000000000000000000000000000"),
-            "hook must check for all-zero SHA (deletion sentinel)"
+            hook.contains("ZERO_SHA=\"0000000000000000000000000000000000000000\""),
+            "hook must still recognise deletions for the protected-ref guard"
         );
+        assert!(!hook.contains("just pr-fast"), "publication must not run the fast gate");
+        assert!(!hook.contains("cargo test"), "publication must not run product tests");
         assert!(
-            hook.contains("IS_DELETE_ONLY"),
-            "hook must track whether this is a delete-only push"
-        );
-        assert!(
-            hook.contains("Branch deletion"),
-            "hook must print a message when skipping due to deletion"
-        );
-        // Normal pushes (non-zero SHA) must still run the fast push gate.
-        assert!(
-            hook.contains("just pr-fast"),
-            "hook must invoke the fast PR gate for normal pushes"
+            hook.contains(
+                "Publication guards passed; product proof remains explicit before queue entry."
+            ),
+            "hook must say what it did not prove"
         );
     }
 
     #[test]
     fn pre_push_hook_documents_bypass_policy() {
         let hook = pre_push_hook_script();
-        // The header comment block must explain when --no-verify is appropriate
-        // so contributors can make informed decisions instead of bypassing blindly.
+        // The remaining guards are ref safety only, so the header says to
+        // repair a broken hook or use the explicit admit list, never to
+        // disable the hook.
         assert!(
-            hook.contains("Bypass policy"),
-            "hook must contain a 'Bypass policy' header explaining --no-verify rules"
+            hook.contains("Do not disable the hook to avoid a guard."),
+            "hook header must refuse --no-verify as a way around a guard"
         );
-        assert!(hook.contains("OK to bypass"), "hook must list when bypass is acceptable");
-        assert!(hook.contains("NOT OK to bypass"), "hook must list when bypass is unacceptable");
+        assert!(
+            hook.contains("PERL_LSP_ALLOW_HISTORY_REWRITE admit list"),
+            "hook header must name the explicit admit list"
+        );
     }
 
     #[test]
@@ -3763,56 +3777,6 @@ mod tests {
     }
 
     #[test]
-    fn pre_push_hook_has_doc_only_fast_path() -> color_eyre::Result<()> {
-        let hook = pre_push_hook_script();
-        // Doc-only pushes (markdown, text, license, changelog) should run a
-        // lighter gate instead of the full ci-gate. The full test suite is
-        // pointless for prose-only changes.
-        assert!(
-            hook.contains("DOC_ONLY") || hook.contains("doc_only"),
-            "hook must detect doc-only diffs"
-        );
-        assert!(
-            hook.contains("Doc-only push") || hook.contains("doc-only push"),
-            "hook must announce when it picks the doc-only fast path"
-        );
-        // The lighter gate should NOT shell out to `just ci-gate` from the
-        // doc-only branch — it should exit before reaching that fallback.
-        // We verify this indirectly: the doc-only message must precede an exit.
-        let doc_idx = hook
-            .find("Doc-only push")
-            .or_else(|| hook.find("doc-only push"))
-            .ok_or_else(|| color_eyre::eyre::eyre!("doc-only message must exist in hook script"))?;
-        let after_doc = &hook[doc_idx..];
-        assert!(
-            after_doc.contains("exit 0"),
-            "doc-only branch must exit 0 without invoking the full gate"
-        );
-        let exit_idx = after_doc
-            .find("exit 0")
-            .ok_or_else(|| color_eyre::eyre::eyre!("doc-only branch must contain 'exit 0'"))?;
-        let doc_branch = &after_doc[..exit_idx];
-        assert!(
-            !doc_branch.contains("cargo fmt --all -- --check"),
-            "doc-only branch must not run workspace-wide rustfmt checks before exiting"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn pre_push_hook_doc_only_fast_path_matches_crate_subdir_license_files() {
-        let hook = pre_push_hook_script();
-        // Issue #3305: the doc-only case pattern must also match license files
-        // in crate subdirectories (e.g. crates/tree-sitter-perl-rs/LICENSE-APACHE).
-        // Pattern `LICENSE*` only matches root-level files; `*/LICENSE*` is required
-        // to handle files like `crates/*/LICENSE-APACHE` and `crates/*/LICENSE-MIT`.
-        assert!(
-            hook.contains("*/LICENSE*"),
-            "hook doc-only pattern must include '*/LICENSE*' to match crate-subdir license files              (e.g. crates/tree-sitter-perl-rs/LICENSE-APACHE) — see issue #3305"
-        );
-    }
-
-    #[test]
     fn checked_in_pre_push_hook_matches_generated_hook() {
         let checked_in = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../hooks/pre-push"))
             .replace("\r\n", "\n");
@@ -3825,72 +3789,6 @@ mod tests {
     }
 
     #[test]
-    fn pre_push_hook_has_single_crate_tier() -> color_eyre::Result<()> {
-        let hook = pre_push_hook_script();
-        // When all changed files are under crates/<name>/, run a targeted
-        // cargo fmt/clippy/test -p <name> instead of the workspace-wide
-        // just pr-fast.  This is the single-crate proportional tier.
-        assert!(
-            hook.contains("SINGLE_CRATE") || hook.contains("single_crate"),
-            "hook must detect single-crate diffs"
-        );
-        assert!(
-            hook.contains("cargo test -p"),
-            "hook must run targeted 'cargo test -p <crate>' for single-crate pushes"
-        );
-        assert!(
-            hook.contains("cargo clippy -p") || hook.contains("cargo clippy --package"),
-            "hook must run targeted clippy for single-crate pushes"
-        );
-        assert!(
-            hook.contains("cargo fmt -p") || hook.contains("cargo fmt --package"),
-            "hook must run targeted fmt for single-crate pushes"
-        );
-        // The single-crate path must announce itself so the contributor knows
-        // why the gate is faster than usual.
-        assert!(
-            hook.contains("Single-crate") || hook.contains("single-crate"),
-            "hook must announce when it picks the single-crate fast path"
-        );
-        // The single-crate path must exit before reaching just pr-fast
-        let single_idx = hook
-            .find("Single-crate")
-            .or_else(|| hook.find("single-crate"))
-            .ok_or_else(|| color_eyre::eyre::eyre!("single-crate message must exist"))?;
-        let after_single = &hook[single_idx..];
-        assert!(
-            after_single.contains("exit 0"),
-            "single-crate branch must exit 0 without invoking just pr-fast"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn pre_push_hook_single_crate_tier_falls_back_on_cross_crate() {
-        let hook = pre_push_hook_script();
-        // When files span multiple crates, we must NOT run the single-crate
-        // path — it must fall through to the full just pr-fast gate.
-        // The safest way to verify this is: the hook must still invoke
-        // just pr-fast for the cross-crate (default) case.
-        assert!(
-            hook.contains("just pr-fast"),
-            "hook must still invoke just pr-fast for cross-crate pushes"
-        );
-    }
-
-    #[test]
-    fn pre_push_hook_explains_known_failure_modes() {
-        let hook = pre_push_hook_script();
-        // When the gate fails, the hook should hint at known issues so
-        // contributors can recognize them instead of bypassing in confusion.
-        assert!(hook.contains("#3202"), "hook must mention issue #3202 (Windows file-lock race)");
-        assert!(
-            hook.contains("cargo xtask fmt") || hook.contains("cargo fmt"),
-            "hook must suggest the fmt fix command on fmt failures"
-        );
-    }
-
-    #[test]
     fn pre_push_hook_has_stale_hook_self_heal() {
         let hook = pre_push_hook_script();
         // Issue #4220 — when hooks/pre-push is updated in master, the installed
@@ -3899,17 +3797,6 @@ mod tests {
         assert!(
             hook.contains("REPO_ROOT_FOR_HOOK") && hook.contains("hooks/pre-push"),
             "hook must self-heal stale installation (issue #4220)"
-        );
-    }
-
-    #[test]
-    fn pre_push_hook_has_os_error_206_hint() {
-        let hook = pre_push_hook_script();
-        // Issue #4220 — Windows CreateProcess command-line limit (os error 206)
-        // hint must appear in the gate-failure handler so contributors know how to fix it.
-        assert!(
-            hook.contains("os error 206") || hook.contains("CreateProcess"),
-            "hook must hint at Windows CreateProcess limit fix (issue #4220)"
         );
     }
 

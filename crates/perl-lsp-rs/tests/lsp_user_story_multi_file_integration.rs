@@ -81,7 +81,8 @@ sub fetch_user_by_email {
         "textDocument/references",
         json!({
             "textDocument": {"uri": main_uri},
-            "position": {"line": 6, "character": 25},
+            // `fetch_user_by_email` on the `$db->fetch_user_by_email(...)` call line
+            "position": {"line": 7, "character": 25},
             "context": {"includeDeclaration": true}
         }),
         Duration::from_secs(2),
