@@ -22,21 +22,22 @@ impl DebugAdapter {
     /// (e.g. `  DB<1>   DB<2> main::(/path/file.pl:5):`). All prompts must
     /// be stripped so that the context pattern can match the tail of the line.
     pub(super) fn normalize_debugger_output_line(line: &str) -> String {
-        let mut normalized = if let Some(re) = ansi_escape_re() {
+        let normalized = if let Some(re) = ansi_escape_re() {
             re.replace_all(line, "").into_owned()
         } else {
             line.to_string()
         };
 
         // Strip all occurrences of DB<N> prompt tokens from the line.
-        while let Some(prompt_start) = normalized.find("DB<")
-            && let Some(prompt_end) = normalized[prompt_start..].find('>')
+        let mut remaining = normalized.as_str();
+        while let Some(prompt_start) = remaining.find("DB<")
+            && let Some(prompt_end) = remaining[prompt_start..].find('>')
         {
             let content_start = prompt_start + prompt_end + 1;
-            normalized = normalized[content_start..].to_string();
+            remaining = &remaining[content_start..];
         }
 
-        normalized.trim().to_string()
+        remaining.trim().to_string()
     }
 
     /// Normalize one debugger output line for `x`-dump parsing.
