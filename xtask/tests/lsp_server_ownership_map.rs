@@ -606,6 +606,17 @@ const OWNERSHIP: &[OwnershipRow] = &[
         true,
         "#7394"
     ),
+    // #19717 added the prepared gate beside the commit gate; same test-gate
+    // ownership and lifecycle as its siblings (#7394).
+    row!(
+        "live_index_prepared_gate",
+        RuntimeServices,
+        "Arc<std::sync::Mutex>",
+        "test gate release / server drop",
+        "test runtime",
+        true,
+        "#7394"
+    ),
     row!(
         "pod_cache",
         AnalysisServices,

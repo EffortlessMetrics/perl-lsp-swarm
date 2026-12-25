@@ -1,5 +1,5 @@
 # E1 case manifest: ground truth + provenance for the precision/recall oracle.
 kind = "gate"
-description = "Control: counted gaps outside production scope; nonproduction-only passes."
-ground_truth = "no-seam"
+description = "Positive raw count beside empty guidance scope; advisory scope cannot override the count, blocks."
+ground_truth = "unprovable"
 inputs = ["ripr-plus.json", "repo-exposure.json", "comments.json"]

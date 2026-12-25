@@ -2357,6 +2357,11 @@ build_requires:
         // 60k unique keys were previously quadratic in duplicate detection
         // (~4s); the seen-key set keeps the whole parse well under a second,
         // and the node budget bounds how far a flat document can run at all.
+        // At opt-level 0, which the merge queue exports, the linear scan alone
+        // takes 270 to 660 ms, so only that build gets a larger budget.
+        let unoptimized =
+            std::env::var("CARGO_PROFILE_TEST_OPT_LEVEL").is_ok_and(|level| level == "0");
+        let budget = std::time::Duration::from_millis(if unoptimized { 1500 } else { 500 });
         let mut wide = String::new();
         for i in 0..60_000 {
             wide.push_str(&format!("k{i}: 0\n"));
@@ -2365,10 +2370,7 @@ build_requires:
         let outcome = parse_meta_yml(fid(), &wide);
         let elapsed = start.elapsed();
         assert_non_success(&outcome, MetaYmlFindingKind::ResourceLimit, "wide map over budget");
-        assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "60k-entry parse must stay bounded, took {elapsed:?}"
-        );
+        assert!(elapsed < budget, "60k-entry parse must stay bounded, took {elapsed:?}");
 
         // Duplicate detection at scale: 9k unique keys then a repeat, fast
         // and still a typed refusal.

@@ -447,17 +447,21 @@ print $x;
             ("performance/large_file.pl", vec![10, 100, 500]),
         ];
 
+        // 300 ms was set for the repository's opt-level 1 profile. The merge
+        // queue exports opt-level 0, where parsing the 19,939-line large file
+        // alone takes longer than that (280 to 590 ms measured).
+        let unoptimized =
+            std::env::var("CARGO_PROFILE_TEST_OPT_LEVEL").is_ok_and(|level| level == "0");
+
         for (fixture, lines) in fixtures {
+            let large = fixture == "performance/large_file.pl";
+            let budget = Duration::from_millis(if unoptimized && large { 1500 } else { 300 });
             let path = fixture_path(fixture);
             let start = Instant::now();
             let breakpoints = set_breakpoints(&path, &lines);
             let elapsed = start.elapsed();
             assert_eq!(breakpoints.len(), lines.len());
-            assert!(
-                elapsed < Duration::from_millis(300),
-                "breakpoint baseline too slow for {fixture}: {:?}",
-                elapsed
-            );
+            assert!(elapsed < budget, "breakpoint baseline too slow for {fixture}: {:?}", elapsed);
         }
         Ok(())
     }

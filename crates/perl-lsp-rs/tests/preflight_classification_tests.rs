@@ -21,18 +21,28 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use support::lsp_harness::LspHarness;
 
+/// Wait for a response to a payload past the one-megabyte params ceiling. An
+/// unoptimized server needs most of a second just to read one, too close to the
+/// harness's load-scaled default. These cases check the error code, not speed.
+const OVERSIZED_RESPONSE_WAIT: Duration = Duration::from_secs(10);
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn error_code(response: &Value) -> Option<i64> {
     response.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64)
 }
 
+/// Wait for the refusal of a payload past the text-sync ceiling, about 2 MB.
+/// An unoptimized server takes 3 to 5 seconds per payload on a busy machine.
+/// These cases check that the refusal is reported, not how fast.
+const OVERSIZED_SYNC_WAIT: Duration = Duration::from_secs(30);
+
 fn wait_for_message_containing(
     harness: &mut LspHarness,
     method: &str,
     fragment: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + OVERSIZED_SYNC_WAIT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -64,7 +74,7 @@ fn refused_first_did_open_notifies_the_client() -> TestResult {
             }
         }),
     );
-    let notice = harness.wait_for_notification("window/showMessage", Duration::from_secs(5))?;
+    let notice = harness.wait_for_notification("window/showMessage", OVERSIZED_SYNC_WAIT)?;
     let message = notice["message"].as_str().ok_or("missing refusal message")?;
     assert_eq!(notice["type"], 2, "refusal must be a visible warning: {notice}");
     assert!(message.contains(uri), "refusal must identify the unopened document: {notice}");
@@ -119,7 +129,7 @@ fn refused_first_did_open_notifies_the_client() -> TestResult {
     // notification, and no document identity can safely be inferred.
     harness
         .notify("textDocument/didOpen", json!({"textDocument": {"text": "x".repeat(ceiling + 1)}}));
-    let unknown = harness.wait_for_notification("window/showMessage", Duration::from_secs(5))?;
+    let unknown = harness.wait_for_notification("window/showMessage", OVERSIZED_SYNC_WAIT)?;
     assert!(
         unknown["message"].as_str().is_some_and(|message| message.contains("could be identified")),
         "missing-URI refusal must still be visible: {unknown}"
@@ -145,7 +155,7 @@ fn refused_first_did_open_notifies_the_client() -> TestResult {
         "textDocument/didOpen",
         json!({"textDocument": {"uri": long_uri, "languageId": "perl", "version": 1, "text": "x"}}),
     );
-    let bounded = harness.wait_for_notification("window/showMessage", Duration::from_secs(5))?;
+    let bounded = harness.wait_for_notification("window/showMessage", OVERSIZED_SYNC_WAIT)?;
     let bounded_message = bounded["message"].as_str().ok_or("missing bounded refusal message")?;
     assert!(bounded_message.len() < 1_024, "URI refusal echoed too much data");
     assert!(!bounded_message.contains('\n'), "URI refusal contained a control character");
@@ -228,12 +238,15 @@ fn error_classification_matrix_matches_the_layer_boundaries() -> TestResult {
     // Generic resource bound stays explicit and deterministic: a payload past
     // the flat serialized-params ceiling is refused before routing with -32600.
     let oversized = "a".repeat(1_000_001);
-    let response = harness.request_raw(json!({
-        "jsonrpc": "2.0",
-        "id": 10,
-        "method": "custom/blobSink",
-        "params": {"blob": oversized}
-    }));
+    let response = harness.request_raw_with_timeout(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "custom/blobSink",
+            "params": {"blob": oversized}
+        }),
+        OVERSIZED_RESPONSE_WAIT,
+    );
     assert_eq!(
         error_code(&response),
         Some(-32600),
@@ -244,12 +257,15 @@ fn error_classification_matrix_matches_the_layer_boundaries() -> TestResult {
     // `$/cancelRequest` is still subject to generic resource admission before
     // its special notification handling. The request-shaped envelope makes the
     // -32600 response observable while preserving normal notification behavior.
-    let response = harness.request_raw(json!({
-        "jsonrpc": "2.0",
-        "id": 16,
-        "method": "$/cancelRequest",
-        "params": {"id": 999, "padding": "a".repeat(1_000_001)}
-    }));
+    let response = harness.request_raw_with_timeout(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "$/cancelRequest",
+            "params": {"id": 999, "padding": "a".repeat(1_000_001)}
+        }),
+        OVERSIZED_RESPONSE_WAIT,
+    );
     assert_eq!(
         error_code(&response),
         Some(-32600),
