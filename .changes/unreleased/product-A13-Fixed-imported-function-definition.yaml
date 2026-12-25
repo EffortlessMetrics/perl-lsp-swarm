@@ -10,6 +10,6 @@ body: >-
   the sub that contains the call.
 time: 2026-12-25T00:00:00Z
 custom:
-  PR: ""
+  PR: "19833"
   Slug: imported-function-definition
   Breaking: "no"
