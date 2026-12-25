@@ -5208,7 +5208,10 @@ impl WorkspaceIndex {
     ///   name reference;
     /// - any symbol whose bare name appears in its own file's `@EXPORT` /
     ///   `@EXPORT_OK` list: an export list is itself usage evidence, because
-    ///   `Exporter::import` hands those names to every importing module.
+    ///   `Exporter::import` hands those names to every importing module;
+    /// - constants whose name appears anywhere else in their own file: the
+    ///   index records no reference for a bareword such as `return if DEBUG`
+    ///   or `$self->[_name_]` (#19945).
     ///
     /// Symbols whose file text is unavailable (not in the document store)
     /// fall back to the name-only conventions, matching the pre-existing
@@ -5247,6 +5250,14 @@ impl WorkspaceIndex {
         candidate_uris.dedup();
         let mut export_lists: HashMap<&str, HashSet<String>> = HashMap::new();
         let mut oo_framework_files: HashSet<&str> = HashSet::new();
+        let mut constant_mentions: HashMap<&str, HashMap<&str, Vec<usize>>> = HashMap::new();
+        let mut constants_by_uri: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for symbol in unused.iter().filter(|symbol| symbol.kind == SymbolKind::Constant) {
+            constants_by_uri
+                .entry(symbol.uri.as_str())
+                .or_default()
+                .insert(bare_constant_name(&symbol.name));
+        }
         for uri in &candidate_uris {
             let Some(content) = self.document_store.get_text(uri) else {
                 continue;
@@ -5258,18 +5269,32 @@ impl WorkspaceIndex {
             if !exported.is_empty() {
                 export_lists.insert(uri.as_str(), exported);
             }
+            if let Some(constants) = constants_by_uri.get(uri.as_str()) {
+                constant_mentions.insert(uri.as_str(), collect_word_offsets(&content, constants));
+            }
         }
 
-        unused
-            .into_iter()
-            .filter(|symbol| {
-                !Self::is_dead_code_convention_symbol(
-                    symbol,
-                    export_lists.get(symbol.uri.as_str()),
-                    oo_framework_files.contains(symbol.uri.as_str()),
-                )
+        let keep: Vec<bool> = unused
+            .iter()
+            .map(|symbol| {
+                let mentioned_elsewhere = symbol.kind == SymbolKind::Constant
+                    && constant_mentions
+                        .get(symbol.uri.as_str())
+                        .and_then(|mentions| mentions.get(bare_constant_name(&symbol.name)))
+                        .is_some_and(|offsets| {
+                            let declaration = symbol.range.start.byte..symbol.range.end.byte;
+                            offsets.iter().any(|offset| !declaration.contains(offset))
+                        });
+                !mentioned_elsewhere
+                    && !Self::is_dead_code_convention_symbol(
+                        symbol,
+                        export_lists.get(symbol.uri.as_str()),
+                        oo_framework_files.contains(symbol.uri.as_str()),
+                    )
             })
-            .collect()
+            .collect();
+
+        unused.into_iter().zip(keep).filter_map(|(symbol, keep)| keep.then_some(symbol)).collect()
     }
 
     /// Whether `symbol` matches a dead-code convention that must not be
@@ -7898,6 +7923,43 @@ fn file_uses_oo_framework(content: &str) -> bool {
             .and_then(|rest| rest.split_once(')'))
             .is_some_and(|(inside, after)| inside.trim().is_empty() && after.trim().is_empty())
     })
+}
+
+/// The name of a constant symbol without the quotes that the index keeps for
+/// `use constant { 'NAME' => 1 }`.
+fn bare_constant_name(name: &str) -> &str {
+    name.trim_matches(['\'', '"'])
+}
+
+/// Byte offsets at which each of `names` appears in `content` as a whole word
+/// without a `$` or `@` sigil (#19945).
+///
+/// This reads plain text, so a name in a comment or string counts too, and so
+/// does `%NAME`, which plain text can't tell from the modulo in `$n%NAME`.
+/// That direction only hides an "unused" hint; it never adds a false one.
+fn collect_word_offsets<'a>(
+    content: &str,
+    names: &HashSet<&'a str>,
+) -> HashMap<&'a str, Vec<usize>> {
+    let bytes = content.as_bytes();
+    let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii();
+    let mut offsets: HashMap<&'a str, Vec<usize>> = HashMap::new();
+    let mut position = 0;
+    while position < bytes.len() {
+        if !is_word(bytes[position]) {
+            position += 1;
+            continue;
+        }
+        let start = position;
+        while position < bytes.len() && is_word(bytes[position]) {
+            position += 1;
+        }
+        let has_sigil = start > 0 && matches!(bytes[start - 1], b'$' | b'@');
+        if !has_sigil && let Some(name) = names.get(&content[start..position]) {
+            offsets.entry(*name).or_default().push(start);
+        }
+    }
+    offsets
 }
 
 /// Bare names listed in `content`'s own `@EXPORT` / `@EXPORT_OK` assignment

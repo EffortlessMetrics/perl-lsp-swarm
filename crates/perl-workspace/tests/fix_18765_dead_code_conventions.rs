@@ -456,3 +456,61 @@ fn inactive_imports_and_commented_export_lists_keep_symbols_flagged()
     );
     Ok(())
 }
+
+/// Barewords such as `return if DEBUG` leave no reference in the index, so a
+/// constant named elsewhere in its file must not be called unused (#19945).
+#[test]
+fn constants_named_elsewhere_in_the_file_are_not_flagged() -> Result<(), Box<dyn std::error::Error>>
+{
+    let index = WorkspaceIndex::new();
+    index_doc(
+        &index,
+        "file:///lib/Row.pm",
+        r#"package Row;
+use strict;
+use constant DEBUG => 0;
+use constant NEVER_READ => 1;
+use constant { _name_ => 0, _size_ => 1, _dead_ => 2 };
+my $NEVER_READ = 'a variable, not the constant';
+sub name { my $self = shift; return if DEBUG; return $self->[_name_] . $self->[_size_] }
+1;
+"#,
+    )?;
+
+    let mut constants: Vec<String> = unused_names(&index)
+        .into_iter()
+        .filter(|name| {
+            name.starts_with('_') || name.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+        })
+        .collect();
+    constants.sort();
+    assert_eq!(constants, ["NEVER_READ", "_dead_"]);
+    Ok(())
+}
+
+/// The index keeps the quotes of a quoted constant name, and `$n%WIDTH` is a
+/// modulo, not the hash `%WIDTH` (#19945).
+#[test]
+fn quoted_constants_and_modulo_operands_are_not_flagged() -> Result<(), Box<dyn std::error::Error>>
+{
+    let index = WorkspaceIndex::new();
+    index_doc(
+        &index,
+        "file:///lib/Grid.pm",
+        r#"package Grid;
+use constant { 'DEFAULT_TYPE' => 'a', "OTHER_TYPE" => 'b', 'DEAD_TYPE' => 'c' };
+use constant WIDTH => 3;
+use constant SIZE => 9;
+sub type { return $_[0] ? DEFAULT_TYPE : OTHER_TYPE }
+sub cell { my $n = shift; return $n%WIDTH + ($n+1)%SIZE }
+1;
+"#,
+    )?;
+
+    let names = unused_names(&index);
+    for used in ["DEFAULT_TYPE", "OTHER_TYPE", "WIDTH", "SIZE"] {
+        assert!(!names.iter().any(|name| name.contains(used)), "{used} is used; got {names:?}");
+    }
+    assert!(names.iter().any(|name| name.contains("DEAD_TYPE")), "got {names:?}");
+    Ok(())
+}
