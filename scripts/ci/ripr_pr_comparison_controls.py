@@ -166,7 +166,7 @@ class Comparison(unittest.TestCase):
         self.assertEqual(self.pr_packet()['summary']['changed_files'], 0)
         self.assertEqual(self.pr_packet()['comparison_subject']['pr_head_sha'], self.H)
 
-    def test_stale_or_absent_scope_is_rejected_by_both_validators_and_gate(self):
+    def test_stale_or_absent_scope_is_rejected_by_both_validators_and_raw_scope_by_gate(self):
         self.generate()
         paths = ['target/ripr/pr/repo-exposure.json', 'target/ripr/review/comments.json']
         for path in paths:
@@ -181,7 +181,9 @@ class Comparison(unittest.TestCase):
                     self.write(path, json.dumps(mutant))
                     name = 'ripr-pr' if '/pr/' in path else 'ripr-review-comments'
                     self.run_xtask(*self.command(name, '--check'), ok=False)
-                    self.gate(ok=False)
+                    # Raw evidence owns the verdict. Guidance is advisory since
+                    # #19383: its validator refuses it, but the gate goes on.
+                    self.gate(ok='/pr/' not in path)
             self.write(path, json.dumps(original))
         self.gate()
         self.gate(pr=False, ok=False)
