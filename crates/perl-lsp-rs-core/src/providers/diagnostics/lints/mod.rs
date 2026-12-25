@@ -171,6 +171,8 @@ pub mod deprecated;
 pub mod duplicate_hash_keys;
 /// Conservative `$@` / `$EVAL_ERROR` flow checks after `eval` / `try`
 pub mod eval_error_flow;
+/// Modules that supply a version-gated keyword or feature, for PL900 (#19943)
+mod feature_providers;
 /// FFI::CheckLib native-library validation hints
 pub mod ffi_checklib;
 /// Conservative `goto LABEL` validation

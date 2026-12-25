@@ -1976,6 +1976,24 @@ impl ScopeAnalyzer {
     }
 }
 
+/// Whether a plain `use $module;` gives its caller a working `say`, either as
+/// an exported function or by enabling the feature (#19943).
+fn module_supplies_say(module: &str) -> bool {
+    matches!(
+        module,
+        "Perl6::Say"
+            | "Say::Compat"
+            | "common::sense"
+            | "Catmandu::Sane"
+            | "experimentals"
+            | "latest"
+            | "Moops"
+            | "perl5i::1"
+            | "perl5i::2"
+            | "perl5i::latest"
+    )
+}
+
 fn collect_imported_barewords(ast: &Node) -> HashSet<String> {
     fn push_symbol(imported: &mut HashSet<String>, module: &str, token: &str) {
         let symbol = token.trim().trim_matches('\'').trim_matches('"').trim();
@@ -2145,6 +2163,9 @@ fn collect_imported_barewords(ast: &Node) -> HashSet<String> {
     // suppression analysis for the current block.
     fn visit(node: &Node, imported: &mut HashSet<String>, in_eval: bool) {
         if let NodeKind::Use { module, args, .. } = &node.kind {
+            if module.split_whitespace().next().is_some_and(module_supplies_say) {
+                imported.insert("say".to_string());
+            }
             for arg in args {
                 if arg.starts_with("qw") {
                     let content = arg
@@ -2826,6 +2847,24 @@ mod tests_feature_keyword_gate {
         assert!(
             feature_gate_issues(&issues, "say").is_empty(),
             "with a version declared, the scope-analyzer say gate must defer to version_compat; got: {issues:?}"
+        );
+    }
+
+    /// A module that supplies `say` makes a bare `say` valid without a version
+    /// pragma, and an unrelated module does not (#19943).
+    #[test]
+    fn say_supplied_by_a_module_is_clean() {
+        for module in ["Perl6::Say", "Say::Compat", "common::sense", "Catmandu::Sane 1.0"] {
+            let issues = analyze(&format!("use {module};\nsay \"hello\";\n"));
+            assert!(
+                feature_gate_issues(&issues, "say").is_empty(),
+                "{module} supplies say; got: {issues:?}"
+            );
+        }
+        let issues = analyze("use Try::Tiny;\nsay \"hello\";\n");
+        assert!(
+            !feature_gate_issues(&issues, "say").is_empty(),
+            "Try::Tiny does not supply say; got: {issues:?}"
         );
     }
 
