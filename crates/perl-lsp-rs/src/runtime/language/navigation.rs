@@ -1952,9 +1952,13 @@ impl LspServer {
             "textDocument/definition",
             None,
         )?;
+        // The receipt waits for the first project scan, so that a definition in
+        // another file isn't missed. One settled by the open file needs no wait.
         #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-        let semantic_shadow_receipt =
-            params.as_ref().and_then(|params| self.definition_semantic_shadow_receipt(params));
+        let semantic_shadow_receipt = params
+            .as_ref()
+            .filter(|params| !self.open_file_settles_definition(params))
+            .and_then(|params| self.definition_semantic_shadow_receipt(params));
         #[cfg(not(all(feature = "workspace", not(target_arch = "wasm32"))))]
         let semantic_shadow_receipt = None;
         let result = self.handle_definition_inner(params)?;
@@ -3409,6 +3413,99 @@ impl LspServer {
                 }
             })))
         }
+    }
+
+    /// Whether a scan is running and the open file already has the definition.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn open_file_settles_definition(&self, params: &Value) -> bool {
+        self.index_wait_pending()
+            && !self.cursor_names_another_package(Some(params))
+            && self.handle_definition_inner(Some(params.clone())).is_ok_and(|result| {
+                self.definition_is_settled_by_open_file(Some(params), result.as_ref())
+            })
+    }
+
+    /// Whether a definition answer comes from the open file and can't change once
+    /// the project scan is done.
+    ///
+    /// Two kinds of answer can still change. One that spans the cursor is the
+    /// surrounding sub or package, the last resort when nothing better is known.
+    /// One in another package of the file only shares the name: the sub meant may
+    /// be imported or inherited from a file the scan hasn't reached.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn definition_is_settled_by_open_file(
+        &self,
+        params: Option<&Value>,
+        result: Option<&Value>,
+    ) -> bool {
+        let (Some((uri, (line, character))), Some(locations)) = (
+            params.and_then(|params| Some((req_uri(params).ok()?, req_position(params).ok()?))),
+            result.and_then(Value::as_array),
+        ) else {
+            return false;
+        };
+        let documents = self.documents_guard();
+        let Some(doc) = self.get_document(&documents, uri) else {
+            return false;
+        };
+        let Some(parsed) = doc.current_parsed() else {
+            return false;
+        };
+        let Some(ast) = parsed.ast() else {
+            return false;
+        };
+        let cursor = self.pos16_to_offset(doc, line, character);
+        let package = crate::declaration::current_package_at(ast, cursor);
+        let offset_of = |location: &Value, end: &str| {
+            let position = location.pointer(end)?;
+            let line = u32::try_from(position.get("line")?.as_u64()?).ok()?;
+            let character = u32::try_from(position.get("character")?.as_u64()?).ok()?;
+            Some(self.pos16_to_offset(doc, line, character))
+        };
+        !locations.is_empty()
+            && locations.iter().all(|location| {
+                let (Some(start), Some(end)) =
+                    (offset_of(location, "/range/start"), offset_of(location, "/range/end"))
+                else {
+                    return false;
+                };
+                // A cursor on the declared name itself is inside its answer too.
+                let is_a_name = doc.text.get(start..end).is_some_and(|text| {
+                    !text.contains(|c: char| c.is_whitespace() || matches!(c, '{' | '(' | ';'))
+                });
+                location.get("uri").and_then(Value::as_str) == Some(uri)
+                    && (is_a_name || !(start..=end).contains(&cursor))
+                    && crate::declaration::current_package_at(ast, start) == package
+            })
+    }
+
+    /// Whether the name under the cursor may belong to another package: a
+    /// qualified name, or a method called on anything but `$self`. The open file
+    /// may have a sub of the same name that isn't the one meant.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn cursor_names_another_package(&self, params: Option<&Value>) -> bool {
+        let Some((uri, (line, character))) =
+            params.and_then(|params| Some((req_uri(params).ok()?, req_position(params).ok()?)))
+        else {
+            return false;
+        };
+        let documents = self.documents_guard();
+        let Some(doc) = self.get_document(&documents, uri) else {
+            return false;
+        };
+        let offset = self.pos16_to_offset(doc, line, character);
+        let Some((before, after)) = doc.text.split_at_checked(offset) else {
+            return false;
+        };
+        let in_name = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
+        let receiver = before.trim_end_matches(in_name);
+        let name_end = after.find(|c| !in_name(c)).unwrap_or(after.len());
+        before[receiver.len()..].contains("::")
+            || after[..name_end].contains("::")
+            || receiver
+                .trim_end()
+                .strip_suffix("->")
+                .is_some_and(|receiver| !receiver.trim_end().ends_with("$self"))
     }
 
     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]

@@ -1,0 +1,9 @@
+project: product
+component: Language intelligence
+kind: Performance
+body: "Hover and go to definition no longer wait up to two seconds for project indexing when the open file has the answer (#19983)."
+time: 2026-12-25T10:21:01Z
+custom:
+  PR: "19985"
+  Slug: first-hover
+  Breaking: "no"
