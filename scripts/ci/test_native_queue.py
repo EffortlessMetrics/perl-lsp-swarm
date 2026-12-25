@@ -342,6 +342,50 @@ class NativeSelection(unittest.TestCase):
             self.assertEqual(call.kwargs["env"]["RUSTUP_AUTO_INSTALL"], "0")
             self.assertEqual(call.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
 
+    def test_formatter_overlaps_large_tail_without_unbounded_buffering(self):
+        manifests = [{"package": f"p{i}", "manifest": f"p{i}/Cargo.toml"} for i in range(12)]
+        inventory = copy.deepcopy(manifests)
+        targets = [
+            {"manifest": manifest["manifest"], "name": f"t{j}"}
+            for manifest, size in zip(manifests, [1] * 8 + [2, 4, 6, 4], strict=True)
+            for j in range(size)
+        ]
+        runner = rustfmt_check.Runner(deadline=float("inf"), max_output_bytes=256)
+
+        def clean(command, **kwargs):
+            return rustfmt_check.ProcessResult(tuple(command), 0, None, False, "", "", False, False)
+
+        # Even when all large packages occur last in the inventory, the
+        # initial window must have a full batch of ordinary work available.
+        for cpus, prefix in (
+            (2, [10, 9, 0, 1]),
+            (3, [10, 9, 11, 0, 1, 2]),
+            (4, [10, 9, 11, 8, 0, 1, 2, 3]),
+        ):
+            with (
+                self.subTest(cpus=cpus),
+                patch.object(os, "sched_getaffinity", return_value=set(range(cpus)), create=True),
+                patch.object(runner, "run", side_effect=clean),
+                patch.object(
+                    rustfmt_check.ThreadPoolExecutor, "submit", autospec=True,
+                    side_effect=rustfmt_check.ThreadPoolExecutor.submit,
+                ) as submit,
+            ):
+                rows = rustfmt_check.formatter_runs(
+                    manifests, runner, targets=targets, root=Path("."), env={}, cargo=Path("cargo")
+                )
+                observed = []
+                for row, findings in rows:
+                    self.assertEqual(row["status"], "pass")
+                    self.assertFalse(findings)
+                    self.assertLessEqual(submit.call_count - len(observed), 2 * cpus)
+                    observed.append(row["manifest"])
+                submitted = [call.args[2] for call in submit.call_args_list]
+                self.assertEqual(submitted[:len(prefix)], [inventory[i] for i in prefix])
+                self.assertCountEqual(submitted, inventory)
+                self.assertEqual(observed, [m["manifest"] for m in inventory])
+                self.assertEqual(manifests, inventory)
+
     def test_formatter_pool_is_bounded_and_never_resets_an_exhausted_deadline(self) -> None:
         manifests = [{"package": f"p{n}", "manifest": f"p{n}/Cargo.toml"} for n in range(12)]
         runner = rustfmt_check.Runner(deadline=0.0, max_output_bytes=256)
@@ -359,7 +403,7 @@ class NativeSelection(unittest.TestCase):
                 ) as pool,
             ):
                 results = list(rustfmt_check.formatter_runs(
-                    manifests, runner, root=Path("."), env={}, cargo=Path("cargo")
+                    manifests, runner, targets=[], root=Path("."), env={}, cargo=Path("cargo")
                 ))
                 if count in (1, None):
                     pool.assert_not_called()
@@ -378,7 +422,7 @@ class NativeSelection(unittest.TestCase):
         ):
             list(rustfmt_check.formatter_runs(
                 [{"manifest": "a", "package": "a"}, {"manifest": "b", "package": "b"}],
-                runner, root=Path("."), env={}, cargo=Path("cargo"),
+                runner, targets=[], root=Path("."), env={}, cargo=Path("cargo"),
             ))
 
     def test_formatter_preserves_classified_errors_and_their_records(self):
@@ -391,7 +435,7 @@ class NativeSelection(unittest.TestCase):
             with self.subTest(error=type(error).__name__), patch.object(runner, "run", side_effect=error):
                 with self.assertRaises(type(error)) as caught:
                     list(rustfmt_check.formatter_runs(
-                        manifests, runner, root=Path("."), env={}, cargo=Path("cargo"),
+                        manifests, runner, targets=[], root=Path("."), env={}, cargo=Path("cargo"),
                     ))
                 self.assertIs(caught.exception, error)
 
