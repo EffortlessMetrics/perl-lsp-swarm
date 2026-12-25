@@ -1,6 +1,7 @@
 //! Read-only Git facts about the declared release subjects.
 
 use super::refusal::{Refusal, RefusalCode, ensure};
+use crate::tasks::sync_divergence::is_product_or_test_path;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
@@ -47,14 +48,33 @@ pub(crate) fn committed_blob(
     git(repository, ["cat-file", "blob", &format!("{commit}:{path}")])
 }
 
-/// Require `ancestor` to be `descendant` or one of its ancestors.
-pub(crate) fn require_reachable(
+/// Refuse a store whose history Git would silently rewrite.
+///
+/// Replace refs and grafts change ancestry for every later Git process,
+/// including the landed validators that this module does not launch itself.
+pub(crate) fn require_unrewritten_history(repository: &Path) -> Result<(), Refusal> {
+    let replaced = git(repository, ["for-each-ref", "--count=1", "refs/replace/"])?;
+    let grafts = git_directory(repository)?.join("info/grafts");
+    ensure(replaced.is_empty() && !grafts.exists(), RefusalCode::NotProven, || {
+        "a declared repository has replace refs or grafts, so its ancestry proves nothing"
+            .to_string()
+    })
+}
+
+fn git_directory(repository: &Path) -> Result<PathBuf, Refusal> {
+    let common = git(repository, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let common = String::from_utf8(common)
+        .map_err(|_| not_proven("the object store path is not UTF-8".to_string()))?;
+    Ok(PathBuf::from(common.trim_end_matches(['\r', '\n'])))
+}
+
+/// Decide whether `ancestor` is `descendant` or one of its ancestors.
+pub(crate) fn is_reachable(
     repository: &Path,
     ancestor: &str,
     descendant: &str,
-    code: RefusalCode,
     claim: &str,
-) -> Result<(), Refusal> {
+) -> Result<bool, Refusal> {
     let receipt = is_ancestor(repository, ancestor, descendant);
     match receipt.disposition {
         // An annotated tag peels to a commit; the declared identity must be the commit.
@@ -63,11 +83,9 @@ pub(crate) fn require_reachable(
                 && receipt.head_sha.as_deref() == Some(descendant),
             RefusalCode::SubjectUnreachable,
             || format!("{claim}: {ancestor} or {descendant} is not itself a commit"),
-        ),
-        AncestryDisposition::Diverged | AncestryDisposition::Unrelated => Err(Refusal::new(
-            code,
-            format!("{claim}: {ancestor} is not reachable from {descendant}"),
-        )),
+        )
+        .map(|()| true),
+        AncestryDisposition::Diverged | AncestryDisposition::Unrelated => Ok(false),
         AncestryDisposition::NotProvenMissingObject => Err(Refusal::new(
             RefusalCode::SubjectUnreachable,
             format!(
@@ -78,9 +96,26 @@ pub(crate) fn require_reachable(
     }
 }
 
+/// Require `ancestor` to be `descendant` or one of its ancestors.
+pub(crate) fn require_reachable(
+    repository: &Path,
+    ancestor: &str,
+    descendant: &str,
+    claim: &str,
+) -> Result<(), Refusal> {
+    let reachable = is_reachable(repository, ancestor, descendant, claim)?;
+    ensure(reachable, RefusalCode::SubjectUnreachable, || {
+        format!("{claim}: {ancestor} is not reachable from {descendant}")
+    })
+}
+
 /// Hold the complete frozen→prepared tree difference to in-place edits of
 /// version-bearing files. Field-level edits inside them belong to the topology
 /// checker; no caller-supplied path widens this set.
+///
+/// Every other path refuses. Only a product or test path demonstrates a product
+/// change: notes, status and lockfile edits stay inadmissible, without condemning
+/// the freeze, until preparation settles their field law (#4347, #6068).
 pub(crate) fn require_version_only_paths(
     repository: &Path,
     frozen: &str,
@@ -89,10 +124,22 @@ pub(crate) fn require_version_only_paths(
 ) -> Result<(), Refusal> {
     let raw = git(
         repository,
-        ["diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", frozen, prepared],
+        [
+            "diff-tree",
+            "-r",
+            "-z",
+            "--raw",
+            "--no-renames",
+            "--no-abbrev",
+            // A worktree `.gitmodules` must not hide a changed submodule pointer.
+            "--ignore-submodules=none",
+            frozen,
+            prepared,
+        ],
     )?;
     let raw = String::from_utf8(raw)
         .map_err(|_| not_proven("the prepared diff has a non-UTF-8 path".to_string()))?;
+    let mut inadmissible = Vec::new();
     let mut fields = raw.split('\0').filter(|field| !field.is_empty());
     while let Some(header) = fields.next() {
         let Some(path) = fields.next() else {
@@ -102,18 +149,22 @@ pub(crate) fn require_version_only_paths(
         let [old_mode, new_mode, _, _, status] = columns.as_slice() else {
             return Err(not_proven("git returned an unrecognized raw diff".to_string()));
         };
-        ensure(
-            *status == "M" && old_mode == new_mode && *old_mode == "100644",
-            RefusalCode::PreparationOutsideAllowlist,
-            || format!("preparation changes the kind or mode of {path}"),
-        )?;
-        ensure(
-            VERSION_DERIVED_PATHS.contains(&path) || topology_manifests.contains(path),
-            RefusalCode::PreparationOutsideAllowlist,
-            || format!("preparation changes {path}, which carries no release version"),
-        )?;
+        let edited_in_place = *status == "M" && old_mode == new_mode && *old_mode == "100644";
+        let carries_version =
+            VERSION_DERIVED_PATHS.contains(&path) || topology_manifests.contains(path);
+        if !(edited_in_place && carries_version) {
+            inadmissible.push(path);
+        }
     }
-    Ok(())
+    if let Some(path) = inadmissible.iter().find(|path| is_product_or_test_path(path)) {
+        return Err(Refusal::new(
+            RefusalCode::PreparationProductChange,
+            format!("preparation changes product or test file {path}"),
+        ));
+    }
+    ensure(inadmissible.is_empty(), RefusalCode::PreparationOutsideAllowlist, || {
+        format!("preparation makes unadmitted changes to: {}", inadmissible.join(", "))
+    })
 }
 
 /// A private checkout of one commit, borrowing the declared object store.
@@ -127,10 +178,7 @@ impl Checkout {
     pub(crate) fn materialize(repository: &Path, commit: &str) -> Result<Self, Refusal> {
         let instrument =
             |error: std::io::Error| not_proven(format!("cannot create a checkout: {error}"));
-        let common = git(repository, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-        let common = String::from_utf8(common)
-            .map_err(|_| not_proven("the object store path is not UTF-8".to_string()))?;
-        let objects = PathBuf::from(common.trim_end_matches(['\r', '\n'])).join("objects");
+        let objects = git_directory(repository)?.join("objects");
         let directory = tempfile::tempdir().map_err(instrument)?;
         let root = directory.path();
         git(root, ["init", "--quiet"])?;

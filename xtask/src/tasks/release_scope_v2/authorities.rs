@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use xtask::pre_freeze_public_beta_acceptance::{
-    InstalledQualification, Recommendation, Role, TopologyRequirements, parse_v2, validate_v2,
+    InstalledQualification, Recommendation, TopologyRequirements, parse_v2, validate_v2,
 };
 
 /// Facts one leaf authority established. The engine compares the subject and
@@ -52,6 +52,8 @@ pub(crate) struct TopologyManifest {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct TopologyTarget {
     pub(crate) target: String,
+    pub(crate) os: String,
+    pub(crate) architecture: String,
 }
 
 pub(crate) trait Authorities {
@@ -171,17 +173,34 @@ impl Authorities for LandedAuthorities {
         let requirements: TopologyRequirements =
             parse_json(requirements, "installed acceptance requirements")?;
         let report = validate_v2(&packet, &requirements).map_err(invalid)?;
-        // The packet author cannot drop a target that the pinned topology ships.
-        let covered: BTreeSet<&str> = packet
-            .artifacts
-            .iter()
-            .filter(|artifact| artifact.role == Role::Perllsp)
-            .map(|artifact| artifact.target.as_str())
-            .collect();
+        ensure(
+            packet.source_version == topology.release,
+            RefusalCode::EvidenceSubjectMismatch,
+            || format!("installed acceptance ran version {}", packet.source_version),
+        )?;
+        // The caller supplies the row targets, so hold each journey to the platform
+        // that the pinned topology gives its server artifact.
+        for row in &packet.rows {
+            let native = packet
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.id == row.artifacts.perllsp)
+                .and_then(|artifact| {
+                    topology.binary_targets.iter().find(|target| target.target == artifact.target)
+                })
+                .is_some_and(|target| target.os == row.platform && target.architecture == "x86_64");
+            ensure(native, RefusalCode::TopologyMismatch, || {
+                format!("installed journey {} did not run a {} x64 target", row.id, row.platform)
+            })?;
+        }
+        // The packet author cannot drop a target that the pinned topology ships:
+        // each needs preparation proof, whether or not a full journey ran on it.
+        let covered: BTreeSet<&str> =
+            packet.preparation.iter().map(|row| row.target.as_str()).collect();
         let shipped: BTreeSet<&str> =
             topology.binary_targets.iter().map(|target| target.target.as_str()).collect();
         ensure(covered == shipped, RefusalCode::TopologyMismatch, || {
-            format!("installed acceptance covers {covered:?}, topology ships {shipped:?}")
+            format!("installed preparation covers {covered:?}, topology ships {shipped:?}")
         })?;
         let failure = (report.bundle_recommendation == Recommendation::Blocked)
             .then(|| "installed acceptance is blocked".to_string());
@@ -231,7 +250,7 @@ pub(crate) fn as_product_change(refusal: Refusal) -> Refusal {
     .into_iter()
     .any(|message| refusal.detail.contains(message));
     if product_change && refusal.code == RefusalCode::TopologyInvalid {
-        Refusal::new(RefusalCode::PreparationOutsideAllowlist, refusal.detail)
+        Refusal::new(RefusalCode::PreparationProductChange, refusal.detail)
     } else {
         refusal
     }
@@ -307,7 +326,10 @@ fn not_proven(detail: String) -> Refusal {
 pub(crate) fn python() -> Command {
     let interpreter = if cfg!(windows) { "python" } else { "python3" };
     let mut command = xtask::git_environment::isolate(Command::new(interpreter));
-    command.env("PYTHONDONTWRITEBYTECODE", "1").env_remove("PYTHONPATH");
+    command
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env_remove("PYTHONPATH");
     command
 }
 

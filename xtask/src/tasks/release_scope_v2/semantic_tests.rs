@@ -11,7 +11,7 @@ use super::authorities::{
 use super::inputs::{ReleaseScopeInputs, SWARM_REPOSITORY, parse_json, sha256_digest};
 use super::refusal::{Refusal, RefusalCode};
 use super::semantic::{Evaluation, emit, verify};
-use super::subjects::VERSION_DERIVED_PATHS;
+use super::subjects::{Checkout, VERSION_DERIVED_PATHS};
 use super::*;
 use crate::tasks::sync_divergence::{ScaffoldConfig, scaffold};
 use crate::utils::project_root;
@@ -310,7 +310,9 @@ impl World {
                 "publish_order": 1, "internal_dependencies": []
             }],
             "crate_count": 1,
-            "binary_targets": [{"target": "x86_64-unknown-linux-gnu"}],
+            "binary_targets": [{
+                "target": "x86_64-unknown-linux-gnu", "os": "linux", "architecture": "x86_64"
+            }],
             "archive_count": 1,
             "vsix": {"version": release, "asset_name": format!("perl-lsp-rs-{release}.vsix")},
             "sources": sources
@@ -664,7 +666,10 @@ fn a_ready_installed_bundle_is_consistent_but_still_unproven() -> TestResult {
     let landed = LandedAuthorities { verifier_root: project_root().map_err(text)? };
     let (packet, requirements) = complete_installed_bundle();
     let topology = |targets: &[&str]| -> TestResult<TopologyManifest> {
-        let targets: Vec<Value> = targets.iter().map(|name| json!({"target": name})).collect();
+        let targets: Vec<Value> = targets
+            .iter()
+            .map(|name| json!({"target": name, "os": name, "architecture": "x86_64"}))
+            .collect();
         serde_json::from_value(json!({
             "schema": 1, "release": "0.17.0", "frozen_product_sha": "a".repeat(40),
             "binary_targets": targets, "sources": {}
@@ -686,6 +691,22 @@ fn a_ready_installed_bundle_is_consistent_but_still_unproven() -> TestResult {
         judge(&packet, &topology(&["linux", "macos", "windows"])?)?,
         RefusalCode::TopologyMismatch,
         "shipped target without installed coverage",
+    )?;
+    let mut mislabelled = shipped.clone();
+    for target in &mut mislabelled.binary_targets {
+        target.os = "linux".to_string();
+    }
+    expect_refusal(
+        judge(&packet, &mislabelled)?,
+        RefusalCode::TopologyMismatch,
+        "Linux build presented as the Windows journey",
+    )?;
+    let mut other_version = packet.clone();
+    other_version["source_version"] = json!("9.9.9");
+    expect_refusal(
+        judge(&other_version, &shipped)?,
+        RefusalCode::EvidenceSubjectMismatch,
+        "installed run of another version",
     )?;
     let mut blocked = packet.clone();
     blocked["zero_budget_counts"]["unsafe_edit"] = json!(1);
@@ -862,6 +883,33 @@ fn evidence_mutations_refuse_for_the_intended_reason() -> TestResult {
             array(doc, "blockers")?.pop();
             Ok(())
         }),
+        (
+            "denominator for another freeze",
+            "denominator.json",
+            RefusalCode::EvidenceSubjectMismatch,
+            |doc| {
+                doc["frozen_product_sha"] = json!("e".repeat(40));
+                Ok(())
+            },
+        ),
+        (
+            "observation of another repository",
+            "observation.json",
+            RefusalCode::MalformedInput,
+            |doc| {
+                doc["repository"] = json!("EffortlessMetrics/perl-lsp");
+                Ok(())
+            },
+        ),
+        (
+            "closeout for another release",
+            "critic.json",
+            RefusalCode::EvidenceSubjectMismatch,
+            |doc| {
+                doc["release"] = json!("0.17.0");
+                Ok(())
+            },
+        ),
         ("other controller", "denominator.json", RefusalCode::EvidenceSubjectMismatch, |doc| {
             doc["blockers"][0]["controller_issue"] = json!(1);
             Ok(())
@@ -1017,14 +1065,32 @@ fn unproven_leaves_never_become_a_pass() -> TestResult {
 }
 
 #[test]
-fn work_merged_after_the_frozen_commit_is_not_included() -> TestResult {
+fn work_merged_after_the_frozen_commit_is_recorded_but_not_included() -> TestResult {
     let mut world = World::new()?;
     let observed = json!(world.observed);
     let row = &mut world.documents.get_mut("observation.json").ok_or("no observation")?["pull_requests"]
         [0];
     require(row["landed_sha"] != observed, "premise: the control landed before the freeze")?;
     row["landed_sha"] = observed;
-    expect_refusal(world.emit()?, RefusalCode::MergedNotIncluded, "landed after freeze")?;
+    let case = "landed after freeze";
+    expect_refusal(world.emit()?, RefusalCode::MergedNotIncluded, case)?;
+    let row = &mut world.documents.get_mut("observation.json").ok_or("no observation")?["pull_requests"]
+        [0];
+    row["disposition"] = json!("post-0.18");
+    world.accepted()?;
+    Ok(())
+}
+
+#[test]
+fn rewritten_history_proves_nothing() -> TestResult {
+    let mut world = World::new()?;
+    world.git(&["checkout", "--quiet", "--detach", &world.base])?;
+    let sibling = world.commit(&version_files("0.18.0"), "chore: sibling")?;
+    world.select_prepared(&sibling)?;
+    expect_refusal(world.emit()?, RefusalCode::SubjectUnreachable, "sibling preparation")?;
+    world.git(&["replace", "--graft", &sibling, &world.frozen])?;
+    world.git(&["merge-base", "--is-ancestor", &world.frozen, &sibling])?;
+    expect_refusal(world.emit()?, RefusalCode::NotProven, "grafted preparation")?;
     Ok(())
 }
 
@@ -1048,11 +1114,12 @@ fn unresolved_lineage_decisions_refuse() -> TestResult {
 fn preparation_cannot_carry_a_product_change() -> TestResult {
     type Prepare = fn(&mut Vec<(&'static str, String)>);
     let cases: &[(&str, Prepare)] = &[
+        ("source edit after an unadmitted note", |files| {
+            files.push(("README.md", "0.18.0\n".into()));
+            files.push(("src/lib.rs", "pub fn changed() {}\n".into()));
+        }),
         ("source edit", |files| files.push(("src/lib.rs", "pub fn changed() {}\n".into()))),
         ("new file", |files| files.push(("src/extra.rs", String::new()))),
-        ("manifest outside the topology", |files| {
-            files.push(("other/Cargo.toml", "[package]\nname = 'other'\n".into()));
-        }),
         ("dependency hidden in a version file", |files| {
             for (path, contents) in files {
                 if *path == "fixture/Cargo.toml" {
@@ -1073,13 +1140,65 @@ fn preparation_cannot_carry_a_product_change() -> TestResult {
         let mut files = version_files("0.18.0");
         edit(&mut files);
         world.prepare(&files)?;
-        let refusal =
-            expect_refusal(world.emit()?, RefusalCode::PreparationOutsideAllowlist, case)?;
+        let refusal = expect_refusal(world.emit()?, RefusalCode::PreparationProductChange, case)?;
         require(
             refusal.invalidates() == PRODUCT_INVALIDATIONS,
             format!("{case}: a product change must invalidate the freeze itself"),
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn unadmitted_metadata_refuses_without_condemning_the_freeze() -> TestResult {
+    for path in ["README.md", "vscode-extension/package-lock.json", "other/Cargo.toml"] {
+        let mut world = World::new()?;
+        let mut files = version_files("0.18.0");
+        files.push((path, "version = '0.18.0'\n".into()));
+        world.prepare(&files)?;
+        let refusal =
+            expect_refusal(world.emit()?, RefusalCode::PreparationOutsideAllowlist, path)?;
+        require(refusal.invalidates().is_empty(), format!("{path} invalidated the freeze"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_submodule_pointer_cannot_be_hidden_by_worktree_configuration() -> TestResult {
+    let mut world = World::new()?;
+    world.git(&["checkout", "--quiet", "--detach", &world.frozen])?;
+    let pointer = |sha: &str| format!("160000,{sha},vendored");
+    world.git(&["update-index", "--add", "--cacheinfo", &pointer(&world.base)])?;
+    world.git(&["commit", "--quiet", "--message", "feat: vendored"])?;
+    world.frozen = world.git(&["rev-parse", "HEAD"])?;
+    world.observed = world.frozen.clone();
+    world.describe()?;
+    world.accepted()?;
+    for (path, contents) in version_files("0.18.0") {
+        fs::write(world.repository().join(path), contents).map_err(text)?;
+        world.git(&["add", path])?;
+    }
+    world.git(&["update-index", "--cacheinfo", &pointer(&world.frozen)])?;
+    world.git(&["commit", "--quiet", "--message", "chore: prepare"])?;
+    let prepared = world.git(&["rev-parse", "HEAD"])?;
+    world.select_prepared(&prepared)?;
+    fs::write(
+        world.repository().join(".gitmodules"),
+        "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./x\n\tignore = all\n",
+    )
+    .map_err(text)?;
+    expect_refusal(world.emit()?, RefusalCode::PreparationOutsideAllowlist, "hidden pointer")?;
+    Ok(())
+}
+
+#[test]
+fn preparation_must_target_this_release() -> TestResult {
+    let mut world = World::new()?;
+    world.prepare(&version_files("9.9.9"))?;
+    let prepared = world.inputs["prepared_swarm_sha"].as_str().unwrap_or_default().to_string();
+    let topology = world.topology("9.9.9", &world.frozen, Some(&prepared))?;
+    world.documents.insert("prepared-topology.json".into(), topology);
+    expect_refusal(world.emit()?, RefusalCode::TopologyMismatch, "another release version")?;
     Ok(())
 }
 
@@ -1112,6 +1231,89 @@ fn preparation_subject_must_be_a_distinct_descendant() -> TestResult {
 }
 
 #[test]
+fn declared_subjects_must_be_exact_contained_commits() -> TestResult {
+    let mut world = World::new()?;
+    world.accepted()?;
+    let control = world.inputs.clone();
+    world.git(&["tag", "--annotate", "--message", "tag", "anchor", &world.observed])?;
+    let tag = world.git(&["rev-parse", "anchor"])?;
+    require(tag != world.observed, "premise: an annotated tag is its own object")?;
+    world.inputs["swarm"]["main_anchor_sha"] = json!(tag);
+    expect_refusal(world.emit()?, RefusalCode::SubjectUnreachable, "tag as a commit")?;
+
+    // An older observation could not have seen work that is in the freeze.
+    world.inputs = control;
+    let early = json!(world.base);
+    world.inputs["observation_sha"] = early.clone();
+    world.inputs["pull_request_observation"] =
+        world.receipt("observation.json", SWARM_REPOSITORY, &world.base);
+    world.documents.get_mut("observation.json").ok_or("no observation")?["observation_sha"] = early;
+    expect_refusal(world.emit()?, RefusalCode::SubjectUnreachable, "observed before freeze")?;
+
+    let mut world = World::new()?;
+    world.prepare(&version_files("0.18.0"))?;
+    world.accepted()?;
+    world.inputs["swarm"]["preparation_anchor_sha"] = json!(world.observed);
+    expect_refusal(world.emit()?, RefusalCode::SubjectUnreachable, "unanchored preparation")?;
+    Ok(())
+}
+
+#[test]
+fn a_closeout_from_another_commit_does_not_close_the_blocker() -> TestResult {
+    let mut world = World::new()?;
+    world.documents.insert("critic.json".into(), closeout("critic", 80001, &world.base, false));
+    expect_refusal(world.emit()?, RefusalCode::EvidenceSubjectMismatch, "older closeout")?;
+    Ok(())
+}
+
+#[test]
+fn a_refused_command_leaves_no_receipt() -> TestResult {
+    let mut world = World::new()?;
+    let packet = world.accepted()?;
+    let directory = world.directory.path().to_path_buf();
+    let (inputs, output) = (directory.join("inputs.json"), directory.join("receipt.json"));
+    let Err(refusal) = super::emit(&inputs, &output) else {
+        return Err("the landed authorities authorized a synthetic freeze".into());
+    };
+    require(text(&refusal).contains("release-scope-v2 refused: ["), text(&refusal))?;
+    require(!output.exists(), "a refused emit wrote a receipt")?;
+    fs::write(&output, packet).map_err(text)?;
+    require(super::verify(&output, &inputs).is_err(), "verify skipped the landed authorities")?;
+
+    // The landed checker must have judged the preparation, not merely failed to start.
+    world.prepare(&version_files("0.18.0"))?;
+    let frozen: TopologyManifest =
+        serde_json::from_value(world.documents["topology.json"].clone()).map_err(text)?;
+    let prepared_document = world.documents["prepared-topology.json"].clone();
+    let prepared: TopologyManifest =
+        serde_json::from_value(prepared_document.clone()).map_err(text)?;
+    let prepared_sha = prepared.prepared_swarm_sha.clone().unwrap_or_default();
+    let store = world.repository();
+    let frozen_checkout = Checkout::materialize(&store, &world.frozen).map_err(text)?;
+    let prepared_checkout = Checkout::materialize(&store, &prepared_sha).map_err(text)?;
+    let refusal = expect_refusal(
+        LandedAuthorities { verifier_root: project_root().map_err(text)? }.prepared_topology(
+            &TopologySubject {
+                checkout: &frozen_checkout,
+                sha: &world.frozen,
+                bytes: &encode(&world.documents["topology.json"])?,
+                manifest: &frozen,
+            },
+            &TopologySubject {
+                checkout: &prepared_checkout,
+                sha: &prepared_sha,
+                bytes: &encode(&prepared_document)?,
+                manifest: &prepared,
+            },
+            None,
+        ),
+        RefusalCode::TopologyInvalid,
+        "landed prepared checker",
+    )?;
+    require(refusal.detail.contains("release-topology: NOT_PROVEN"), refusal.detail)
+}
+
+#[test]
 fn prepared_phase_does_not_inherit_preliminary_lineage() -> TestResult {
     let mut world = World::new()?;
     let preliminary = (world.documents["lineage.json"].clone(), world.inputs["lineage"].clone());
@@ -1134,6 +1336,19 @@ fn subject_movement_invalidates_only_its_own_downstream() -> TestResult {
         RefusalCode::StalePreparedSubject,
         "preparation moved",
     )?;
+    let prepared = world.accepted()?;
+    let mut older = World::new()?;
+    older.directory = world.directory;
+    older.base = world.base;
+    older.frozen = world.frozen;
+    older.observed = world.observed;
+    older.describe()?;
+    let newer = expect_refusal(
+        older.verify(&prepared)?,
+        RefusalCode::PacketMismatch,
+        "inputs older than the packet",
+    )?;
+    require(newer.invalidates().is_empty(), "stale inputs condemned a newer preparation")?;
     require(
         refusal.invalidates() == RELEASE_METADATA_INVALIDATIONS
             && !refusal.invalidates().contains(&InvalidatedStage::Freeze),

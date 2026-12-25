@@ -669,7 +669,7 @@ fn commit_changed_paths(commit: &str, directory: Option<&Path>) -> Result<Vec<St
     Ok(paths)
 }
 
-fn is_product_or_test_path(path: &str) -> bool {
+pub(crate) fn is_product_or_test_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     if normalized.split('/').any(|segment| PRODUCT_PATH_SEGMENTS.contains(&segment)) {
         return true;
@@ -1002,12 +1002,20 @@ fn fail_with_receipt(config: &CheckConfig, subjects: &Subjects, error: Report) -
     ))
 }
 
-fn git_output_in<const N: usize>(args: [&str; N], directory: Option<&Path>) -> Result<String> {
+/// An explicitly selected repository must not be overridden by inherited Git
+/// context, and a missing object must fail rather than be fetched.
+fn git_command_in(directory: Option<&Path>) -> Command {
     let mut command = Command::new("git");
-    command.args(args);
     if let Some(directory) = directory {
-        command.current_dir(directory);
+        command = xtask::git_environment::isolate(command);
+        command.current_dir(directory).env("GIT_NO_LAZY_FETCH", "1");
     }
+    command
+}
+
+fn git_output_in<const N: usize>(args: [&str; N], directory: Option<&Path>) -> Result<String> {
+    let mut command = git_command_in(directory);
+    command.args(args);
     let output = command.output().context("running git for sync-divergence preflight")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1017,11 +1025,8 @@ fn git_output_in<const N: usize>(args: [&str; N], directory: Option<&Path>) -> R
 }
 
 fn git_stderr_in<const N: usize>(args: [&str; N], directory: Option<&Path>) -> Result<String> {
-    let mut command = Command::new("git");
+    let mut command = git_command_in(directory);
     command.args(args);
-    if let Some(directory) = directory {
-        command.current_dir(directory);
-    }
     let output = command.output().context("running git for sync-divergence preflight")?;
     Ok(String::from_utf8_lossy(&output.stderr).to_string())
 }

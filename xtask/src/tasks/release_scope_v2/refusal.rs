@@ -30,6 +30,7 @@ pub(crate) enum RefusalCode {
     NotProven,
     PacketMismatch,
     PreparationOutsideAllowlist,
+    PreparationProductChange,
     PreparedEqualsFrozen,
     PullRequestDisposition,
     PullRequestDuplicate,
@@ -68,6 +69,7 @@ impl RefusalCode {
             Self::NotProven => "not-proven",
             Self::PacketMismatch => "packet-mismatch",
             Self::PreparationOutsideAllowlist => "preparation-outside-allowlist",
+            Self::PreparationProductChange => "preparation-product-change",
             Self::PreparedEqualsFrozen => "prepared-equals-frozen",
             Self::PullRequestDisposition => "pull-request-disposition",
             Self::PullRequestDuplicate => "pull-request-duplicate",
@@ -85,7 +87,7 @@ impl RefusalCode {
     /// The change class this refusal demonstrates, when it demonstrates one.
     const fn invalidation(self) -> Option<InvalidationKind> {
         match self {
-            Self::PreparationOutsideAllowlist | Self::StaleFrozenSubject => {
+            Self::PreparationProductChange | Self::StaleFrozenSubject => {
                 Some(InvalidationKind::ProductChange)
             }
             Self::StalePreparedSubject => Some(InvalidationKind::ReleaseMetadataChange),

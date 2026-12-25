@@ -19,7 +19,10 @@ use super::inputs::{
     parse_json, sha256_digest,
 };
 use super::refusal::{Refusal, RefusalCode, ensure};
-use super::subjects::{Checkout, require_reachable, require_version_only_paths};
+use super::subjects::{
+    Checkout, is_reachable, require_reachable, require_unrewritten_history,
+    require_version_only_paths,
+};
 use super::{
     BlockerBinding, BlockerStatus, ClaimStrength, EXPECTED_ALLOWED_CHANGES, FreezeRules,
     InvalidationClass, InvalidationKind, InvalidationPolicy, KnownLimitation, ObservedPullRequest,
@@ -114,6 +117,8 @@ fn assemble<A: Authorities>(evaluation: &Evaluation<'_, A>) -> Result<Assembled,
     let mut evidence = EvidenceStore::new(evaluation.base, &swarm, &publication);
     let frozen = inputs.frozen_product_sha.as_str();
 
+    require_unrewritten_history(&swarm)?;
+    require_unrewritten_history(&publication)?;
     require_subjects(inputs, &swarm)?;
     let observed_pull_requests = pull_requests(inputs, &swarm, &mut evidence)?;
     let closeouts = blocker_closeouts(evaluation, &swarm, &mut evidence)?;
@@ -212,7 +217,6 @@ fn require_subjects(inputs: &ReleaseScopeInputs, swarm: &Path) -> Result<(), Ref
         swarm,
         &inputs.observation_sha,
         &inputs.swarm.main_anchor_sha,
-        RefusalCode::SubjectUnreachable,
         "observation_sha",
     )?;
     // An observation taken before the freeze commit could miss work inside it.
@@ -220,7 +224,6 @@ fn require_subjects(inputs: &ReleaseScopeInputs, swarm: &Path) -> Result<(), Ref
         swarm,
         frozen,
         &inputs.observation_sha,
-        RefusalCode::SubjectUnreachable,
         "frozen_product_sha must be contained in the observed main",
     )?;
     if let (Some(prepared), Some(anchor)) =
@@ -229,18 +232,11 @@ fn require_subjects(inputs: &ReleaseScopeInputs, swarm: &Path) -> Result<(), Ref
         ensure(prepared != frozen, RefusalCode::PreparedEqualsFrozen, || {
             "prepared_swarm_sha must be a distinct commit; use null before preparation".to_string()
         })?;
-        require_reachable(
-            swarm,
-            prepared,
-            anchor,
-            RefusalCode::SubjectUnreachable,
-            "prepared_swarm_sha",
-        )?;
+        require_reachable(swarm, prepared, anchor, "prepared_swarm_sha")?;
         require_reachable(
             swarm,
             frozen,
             prepared,
-            RefusalCode::SubjectUnreachable,
             "prepared_swarm_sha must descend from the frozen product",
         )?;
     }
@@ -300,32 +296,32 @@ fn pull_requests(
         )?;
         match (&row.state, &row.landed_sha) {
             (PullRequestState::Merged, Some(landed)) => {
-                ensure(included, RefusalCode::MergedNotIncluded, || {
-                    format!("merged PR #{number} is still classified as a separate candidate")
-                })?;
                 ensure(is_sha(landed), RefusalCode::MalformedInput, || {
                     format!("PR #{number} landed_sha must be a lowercase 40-character SHA")
                 })?;
-                require_reachable(
-                    swarm,
-                    landed,
-                    &inputs.frozen_product_sha,
-                    RefusalCode::MergedNotIncluded,
-                    &format!("merged PR #{number} is not in the frozen product"),
-                )?;
+                let claim = format!("merged PR #{number}");
+                require_reachable(swarm, landed, &inputs.observation_sha, &claim)?;
+                // Main may move between the freeze and the observation. Work that
+                // landed in between is merged, but it is not in this release.
+                let in_product = is_reachable(swarm, landed, &inputs.frozen_product_sha, &claim)?;
+                ensure(included == in_product, RefusalCode::MergedNotIncluded, || {
+                    let place = if in_product { "inside" } else { "outside" };
+                    format!("merged PR #{number} landed {place} the frozen product")
+                })?;
             }
             _ => ensure(!included, RefusalCode::PullRequestDisposition, || {
                 format!("PR #{number} is not merged, so it cannot be already-included")
             })?,
         }
         ensure(
-            row.state != PullRequestState::Closed
+            row.state == PullRequestState::Open
+                || included
                 || matches!(
                     row.disposition,
                     ReleaseDisposition::Superseded | ReleaseDisposition::Post018
                 ),
             RefusalCode::PullRequestDisposition,
-            || format!("closed PR #{number} cannot remain a 0.18 blocker or candidate"),
+            || format!("finished PR #{number} cannot remain a 0.18 blocker or candidate"),
         )?;
         rows.push(ObservedPullRequest {
             number,
@@ -586,6 +582,13 @@ fn topology<A: Authorities>(
             RefusalCode::TopologyMismatch,
             || format!("prepared topology does not describe {frozen_sha} → {prepared_sha}"),
         )?;
+        let version = prepared_manifest.release.as_str();
+        ensure(
+            version == RELEASE
+                || version.strip_prefix(RELEASE).is_some_and(|suffix| suffix.starts_with('-')),
+            RefusalCode::TopologyMismatch,
+            || format!("preparation targets version {version}, not {RELEASE}"),
+        )?;
         let checkout = Checkout::materialize(swarm, prepared_sha)?;
         let prepared = TopologySubject {
             checkout: &checkout,
@@ -630,23 +633,27 @@ fn compare(supplied: &ReleaseScopeV2, expected: &ReleaseScopeV2) -> Result<(), R
         RefusalCode::StaleFrozenSubject,
         || {
             format!(
-                "packet froze {}, current frozen product is {}",
+                "packet froze {}, the inputs declare {}",
                 supplied.frozen_product_sha, expected.frozen_product_sha
             )
         },
     )?;
-    ensure(
-        supplied.prepared_swarm_sha == expected.prepared_swarm_sha,
-        RefusalCode::StalePreparedSubject,
-        || {
-            let name = |sha: &Option<String>| sha.clone().unwrap_or_else(|| "none".to_string());
+    if supplied.prepared_swarm_sha != expected.prepared_swarm_sha {
+        let name = |sha: &Option<String>| sha.clone().unwrap_or_else(|| "none".to_string());
+        return Err(Refusal::new(
+            // Inputs that predate preparation cannot show that a preparation is stale.
+            if expected.prepared_swarm_sha.is_some() {
+                RefusalCode::StalePreparedSubject
+            } else {
+                RefusalCode::PacketMismatch
+            },
             format!(
-                "packet prepared {}, current preparation is {}",
+                "packet prepared {}, the inputs declare {}",
                 name(&supplied.prepared_swarm_sha),
                 name(&expected.prepared_swarm_sha)
-            )
-        },
-    )?;
+            ),
+        ));
+    }
     ensure(
         supplied.observation_sha == expected.observation_sha,
         RefusalCode::EvidenceSubjectMismatch,
