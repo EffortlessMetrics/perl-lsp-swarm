@@ -5213,7 +5213,7 @@ impl WorkspaceIndex {
     /// - a `.pm` file's packages, subroutines, and constants, unless named as
     ///   private (`_name`): they are the module's API, and its callers can live
     ///   outside the workspace. The file's own package is never flagged;
-    /// - any symbol its own file mentions again outside comments, POD, and
+    /// - in a `.pm`, any other symbol its own file mentions again outside comments, POD, and
     ///   `__DATA__`, which covers uses the reference index does not type, such
     ///   as `use overload '+' => \&_plus` and variables inside a regex.
     ///
@@ -5266,7 +5266,9 @@ impl WorkspaceIndex {
             if !exported.is_empty() {
                 export_lists.insert(uri.as_str(), exported);
             }
-            texts.insert(uri.as_str(), content);
+            if library_module_stem(uri).is_some() {
+                texts.insert(uri.as_str(), content);
+            }
         }
         let mut mentions: HashMap<&str, NameMentions<'_>> =
             texts.iter().map(|(uri, text)| (*uri, NameMentions::new(text))).collect();
@@ -7854,6 +7856,11 @@ fn extract_qw_words(input: &str) -> (Vec<String>, String) {
     (words, remainder)
 }
 
+/// File stem of a `.pm` library module URI, or `None` for any other file.
+fn library_module_stem(uri: &str) -> Option<&str> {
+    uri.rsplit('/').next().and_then(|file_name| file_name.strip_suffix(".pm"))
+}
+
 /// Whether `symbol` belongs to the public surface of a `.pm` library module.
 ///
 /// Callers of a module can live outside the workspace, so an unreferenced
@@ -7861,8 +7868,7 @@ fn extract_qw_words(input: &str) -> (Vec<String>, String) {
 /// leading underscore marks a name as private, except for the package the file
 /// is named after.
 fn is_public_module_symbol(symbol: &WorkspaceSymbol) -> bool {
-    let file_name = symbol.uri.rsplit('/').next().unwrap_or_default();
-    let Some(stem) = file_name.strip_suffix(".pm") else {
+    let Some(stem) = library_module_stem(&symbol.uri) else {
         return false;
     };
     let last_segment = symbol.name.rsplit("::").next().unwrap_or_default();

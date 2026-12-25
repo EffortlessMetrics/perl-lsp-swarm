@@ -223,8 +223,8 @@ pub fn check_unused_imports(node: &Node, source: &str, diagnostics: &mut Vec<Dia
             continue;
         }
 
-        // Skip version-like imports (e.g., `use 5.010;`)
-        if module.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        // Skip version-like imports (e.g., `use 5.010;` or `use v5.36;`)
+        if module.strip_prefix('v').unwrap_or(module).starts_with(|c: char| c.is_ascii_digit()) {
             continue;
         }
 
@@ -409,6 +409,8 @@ mod tests {
         let source = "use 5.010;\nmy $x = 1;\n";
         let diags = unused_import_diags(source);
         assert!(!has_unused_import(&diags), "use 5.010 should not be flagged: {diags:?}");
+        let diags = unused_import_diags("use v5.36;\nmy $x = 1;\n");
+        assert!(!has_unused_import(&diags), "use v5.36 should not be flagged: {diags:?}");
     }
 
     // --- module used by qualified call ---

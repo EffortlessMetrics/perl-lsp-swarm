@@ -43,8 +43,12 @@ fn a_modules_own_package_is_never_unused_even_with_a_private_name() -> TestResul
 
 #[test]
 fn scripts_keep_reporting_public_subroutines() -> TestResult {
-    let names = unused(&[("file:///bin/tool.pl", "sub never_called { 1 }\nprint 1;\n")])?;
-    assert_eq!(names, ["never_called"]);
+    let names = unused(&[(
+        "file:///bin/tool.pl",
+        "sub open_log { 1 }\nsub path { 1 }\n\
+         my $path = '/tmp';\nprint \"usage: open_log first $path\";\n",
+    )])?;
+    assert_eq!(names, ["open_log", "path"], "a lookalike word is not a call");
     Ok(())
 }
 
