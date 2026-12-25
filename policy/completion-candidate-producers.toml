@@ -215,7 +215,15 @@ outcome_owner = "#10230"
 # The later request-dispatch and Dancer2 edits are behavior-preserving Rust 1.100
 # lint repairs. The same 41 files, 60 producers, 18 classes, and existing evidence,
 # identity, completeness, and migration ceilings remain current.
-source_digest = "sha256:21e0f9b8d51e0b5c955651f6e6b54fab424dbf58c8307c34c8b5c23345108094"
+# Re-anchor 2026-12-25 (#19836): `add_keyword_completions` in the scanned
+# `completion/keywords.rs` now takes `source` and inserts the bare keyword for
+# `if`/`elsif`/`unless`/`while`/`for`/`foreach` when `(` already follows the
+# replaced word on the same line; request dispatch passes `source`. The keyword
+# producer row, its `&mut Vec<CompletionItem>` append channel and its single push
+# are unchanged. The same 41 files, 60 producers and 18 classes remain current.
+# This is a source re-audit of changed insert text, not a claim that completion
+# behavior is unchanged.
+source_digest = "sha256:4ff032645050401b8d61e09d74e2588987418571cffe737e29a1080cc2b83263"
 
 [[delegations]]
 module = "dancer2"

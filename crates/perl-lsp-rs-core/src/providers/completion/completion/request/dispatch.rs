@@ -670,6 +670,7 @@ fn complete_general_context(
         keywords::add_keyword_completions(
             completions,
             context,
+            source,
             keyword_set,
             in_expression_position,
         );
