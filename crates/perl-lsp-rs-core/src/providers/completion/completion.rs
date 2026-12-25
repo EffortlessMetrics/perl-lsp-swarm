@@ -346,8 +346,13 @@ fn word_suffix_end(source: &str, position: usize) -> usize {
 /// When an open argument list already follows the replacement range, omit the
 /// synthetic `()` suffix so accepting the item does not produce `foo()(…)`.
 pub(super) fn callable_insert_text(name: &str, source: &str, edit_end: usize) -> String {
-    let rest = source.get(edit_end..).unwrap_or_default().trim_start();
-    if rest.starts_with('(') { name.to_string() } else { format!("{name}()") }
+    if argument_list_follows(source, edit_end) { name.to_string() } else { format!("{name}()") }
+}
+
+/// Whether an open argument list (`(`, after optional whitespace) already
+/// follows a completion's replacement range ending at `edit_end`.
+pub(super) fn argument_list_follows(source: &str, edit_end: usize) -> bool {
+    source.get(edit_end..).unwrap_or_default().trim_start().starts_with('(')
 }
 
 impl CompletionProvider {

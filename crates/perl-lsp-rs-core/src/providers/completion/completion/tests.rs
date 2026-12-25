@@ -10974,3 +10974,100 @@ fn mid_token_use_cached_module_end_control() -> Result<(), Box<dyn std::error::E
         "external module",
     )
 }
+
+/// #18438: workspace-indexed method emitters (class receiver and inherited
+/// `$self` receiver) must not append `()` when an argument list follows.
+#[test]
+fn workspace_method_completion_on_existing_call_does_not_duplicate_parens()
+-> Result<(), Box<dyn std::error::Error>> {
+    let index = Arc::new(WorkspaceIndex::new());
+    index.index_file(
+        Url::parse("file:///workspace/Foo.pm")?,
+        "package Foo;\nsub bark { }\n1;\n".to_string(),
+    )?;
+    index.index_file(
+        Url::parse("file:///workspace/Parent.pm")?,
+        "package Parent;\nsub inherited_method { }\n1;\n".to_string(),
+    )?;
+    index.index_file(
+        Url::parse("file:///workspace/Child.pm")?,
+        "package Child;\nuse parent 'Parent';\n1;\n".to_string(),
+    )?;
+
+    for (code, needle, label) in [
+        ("Foo->ba(1);\n", "Foo->ba", "bark"),
+        (
+            "package Child;\nsub run {\nmy $self = shift;\n$self->inh(1);\n}\n",
+            "$self->inh",
+            "inherited_method",
+        ),
+    ] {
+        let cursor = code.find(needle).ok_or("call site missing")? + needle.len();
+        let mut parser = Parser::new(code);
+        let ast = must(parser.parse());
+        let provider = CompletionProvider::new_with_index(&ast, Some(Arc::clone(&index)));
+        let completions = provider.get_completions(code, cursor);
+        let item = completions
+            .iter()
+            .find(|c| c.label == label)
+            .ok_or_else(|| format!("{label} completion missing for {code:?}"))?;
+        assert_eq!(
+            item.insert_text.as_deref(),
+            Some(label),
+            "{label}: must not append () when an argument list already follows"
+        );
+
+        // Without a following argument list the item keeps its `()`.
+        let bare = &code[..cursor];
+        let mut parser = Parser::new(bare);
+        let ast = must(parser.parse());
+        let provider = CompletionProvider::new_with_index(&ast, Some(Arc::clone(&index)));
+        let completions = provider.get_completions(bare, bare.len());
+        let item = completions
+            .iter()
+            .find(|c| c.label == label)
+            .ok_or_else(|| format!("{label} completion missing for {bare:?}"))?;
+        assert_eq!(item.insert_text.as_deref(), Some(format!("{label}()").as_str()));
+    }
+    Ok(())
+}
+
+/// #18438: builtin and Test::More call snippets are replaced by the bare
+/// name when an argument list already follows (`pu|sh(@a, 1)` would
+/// otherwise become `push(@, )(@a, 1)`), and keep their snippet otherwise.
+#[test]
+fn builtin_and_test_more_completion_on_existing_call_does_not_duplicate_args()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (code, needle, label) in [
+        ("my @a;\npu(@a, 1);\n", "pu", "push"),
+        ("use Test::More;\nmy $x = 1;\no($x);\n", "\no", "ok"),
+    ] {
+        let cursor = code.find(needle).ok_or("call site missing")? + needle.len();
+        let mut parser = Parser::new(code);
+        let ast = must(parser.parse());
+        let provider = CompletionProvider::new(&ast);
+        let completions = provider.get_completions(code, cursor);
+        let item = completions
+            .iter()
+            .find(|c| c.label == label)
+            .ok_or_else(|| format!("{label} completion missing"))?;
+        assert_eq!(item.insert_text.as_deref(), Some(label), "{label}: bare name before `(`");
+        assert_eq!(item.insert_text_format, InsertTextFormat::PlainText);
+
+        let bare = &code[..cursor];
+        let mut parser = Parser::new(bare);
+        let ast = must(parser.parse());
+        let provider = CompletionProvider::new(&ast);
+        let completions = provider.get_completions(bare, bare.len());
+        let item = completions
+            .iter()
+            .find(|c| c.label == label)
+            .ok_or_else(|| format!("{label} completion missing at end"))?;
+        assert_ne!(
+            item.insert_text.as_deref(),
+            Some(label),
+            "{label}: without a following argument list the call snippet stays"
+        );
+    }
+    Ok(())
+}

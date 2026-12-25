@@ -219,8 +219,10 @@ outcome_owner = "#10230"
 # methods.rs, workspace.rs) build insert text through `callable_insert_text`,
 # which omits the synthetic `()` when an argument list already follows the
 # replacement range. Insert text only; no candidate append, route, class or
-# finalizer change. The same 41 files, 60 producers and 18 classes remain current.
-source_digest = "sha256:91b5aec6d40d6b113823a97de6a91c56a654ebdbf72009229e7b93545f1d219b"
+# finalizer change. Builtin and Test::More items insert the bare name instead of
+# their call snippet in the same position. The same 41 files, 60 producers and
+# 18 classes remain current.
+source_digest = "sha256:d4a5287f51db2fe5330ad845c7f09f0061a33e6e94e74696563f55456fe16cdc"
 
 [[delegations]]
 module = "dancer2"

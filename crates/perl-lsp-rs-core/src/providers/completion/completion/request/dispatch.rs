@@ -685,7 +685,7 @@ fn complete_general_context(
     builtins::filter_pragma_gated(&mut filtered_builtins, &pragma_state);
     xs_api::add_xs_api_completions(completions, context, source, filepath);
     if context.prefix.is_empty() || provider.could_be_function(&context.prefix, builtin_set) {
-        builtins::add_builtin_completions(completions, context, &filtered_builtins);
+        builtins::add_builtin_completions(completions, context, source, &filtered_builtins);
         if is_cancelled() {
             return CompletionFlow::Cancelled;
         }
@@ -756,7 +756,7 @@ fn complete_general_context(
     }
 
     if provider.is_test_context(source, filepath) {
-        test_more::add_test_more_completions(completions, context);
+        test_more::add_test_more_completions(completions, context, source);
     }
 
     CompletionFlow::SortAndReturn
