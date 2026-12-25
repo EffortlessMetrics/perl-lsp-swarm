@@ -194,15 +194,23 @@ fn keyword_doc(keyword: &str) -> Option<&'static str> {
 ///
 /// `in_expression_position` selects the anonymous `sub { }` snippet, because a
 /// named `sub NAME { }` is not a term after `=>` or another value operator.
+///
+/// When the replaced word is already followed by `(` on the same line, as in
+/// editing `if ($x)` to `while ($x)`, the condition-taking keywords (see
+/// [`takes_condition`]) insert the bare word: their snippets would add a second
+/// condition before the existing one.
 pub fn add_keyword_completions(
     completions: &mut Vec<CompletionItem>,
     context: &CompletionContext,
+    source: &str,
     keywords: &[&'static str],
     in_expression_position: bool,
 ) {
+    let paren_follows = condition_paren_follows(source, context.suffix_end);
     for &keyword in keywords {
         if keyword.starts_with(&context.prefix) {
             let (insert_text, snippet) = match keyword {
+                _ if paren_follows && takes_condition(keyword) => (keyword, false),
                 "sub" if in_expression_position => ("sub {\n    $0\n}", true),
                 "sub" => ("sub ${1:name} {\n    $0\n}", true),
                 "if" => ("if ($1) {\n    $0\n}", true),
@@ -249,6 +257,16 @@ pub fn add_keyword_completions(
     }
 }
 
+/// Keywords whose snippets open with their own parenthesized condition.
+pub(super) fn takes_condition(keyword: &str) -> bool {
+    matches!(keyword, "if" | "elsif" | "unless" | "until" | "while" | "for" | "foreach")
+}
+
+/// Whether `(` follows `edit_end`, skipping spaces and tabs but not line breaks.
+pub(super) fn condition_paren_follows(source: &str, edit_end: usize) -> bool {
+    source.get(edit_end..).is_some_and(|rest| rest.trim_start_matches([' ', '\t']).starts_with('('))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::context::CompletionContext;
@@ -274,7 +292,7 @@ mod tests {
 
     fn completion_for(keyword: &str) -> CompletionItem {
         let mut items = Vec::new();
-        add_keyword_completions(&mut items, &context_for(keyword), keywords(), false);
+        add_keyword_completions(&mut items, &context_for(keyword), keyword, keywords(), false);
         must_some(items.into_iter().find(|item| item.label == keyword))
     }
 
@@ -323,11 +341,50 @@ mod tests {
     #[test]
     fn expression_position_sub_snippet_is_anonymous_and_well_formed() {
         let mut items = Vec::new();
-        add_keyword_completions(&mut items, &context_for("sub"), &["sub"], true);
+        add_keyword_completions(&mut items, &context_for("sub"), "sub", &["sub"], true);
         let item = must_some(items.into_iter().find(|item| item.label == "sub"));
         assert_eq!(item.insert_text.as_deref(), Some("sub {\n    $0\n}"));
         let defects = snippet_body_defects(must_some(item.insert_text.as_deref()));
         assert!(defects.is_empty(), "anonymous sub snippet: {defects:?}");
+    }
+
+    fn completion_in(source: &str, prefix_end: usize, keyword: &str) -> CompletionItem {
+        let mut items = Vec::new();
+        let context = context_for(&source[..prefix_end]);
+        add_keyword_completions(&mut items, &context, source, keywords(), false);
+        must_some(items.into_iter().find(|item| item.label == keyword))
+    }
+
+    /// Completing a keyword in front of an existing condition must not insert
+    /// a second `(...)` and an empty block before it.
+    #[test]
+    fn condition_keywords_before_an_existing_paren_insert_the_bare_word() {
+        for keyword in ["if", "elsif", "unless", "until", "while", "for", "foreach"] {
+            for gap in ["", " ", " \t "] {
+                let source = format!("{keyword}{gap}($x) {{ 1 }}");
+                let item = completion_in(&source, keyword.len(), keyword);
+                assert_eq!(item.insert_text.as_deref(), Some(keyword), "{source:?}");
+                assert_eq!(item.insert_text_format, InsertTextFormat::PlainText, "{source:?}");
+                assert_eq!(item.kind, super::super::items::CompletionItemKind::Keyword);
+            }
+        }
+    }
+
+    /// A `(` on a later line, or no `(` at all, keeps the full snippet.
+    #[test]
+    fn condition_keywords_without_a_following_paren_keep_the_snippet() {
+        for source in ["if", "if\n($a, $b) = f();", "if $x;", "if {"] {
+            let item = completion_in(source, 2, "if");
+            assert_eq!(item.insert_text.as_deref(), Some("if ($1) {\n    $0\n}"), "{source:?}");
+            assert!(item.insert_text_format.is_snippet(), "{source:?}");
+        }
+    }
+
+    /// Keywords without a condition are unaffected by a following `(`.
+    #[test]
+    fn non_condition_snippets_ignore_a_following_paren() {
+        let item = completion_in("sub ()", 3, "sub");
+        assert_eq!(item.insert_text.as_deref(), Some("sub ${1:name} {\n    $0\n}"));
     }
 
     #[test]
