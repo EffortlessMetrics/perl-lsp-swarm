@@ -28,11 +28,19 @@ enum ControlTransfer {
     Return,
     Raise,
     ProcessTransfer,
+    /// `exec`, which returns only when it fails.
+    Exec,
     GotoLabel(String),
     DynamicGoto,
-    ContinueLoop { label: Option<String> },
-    BreakLoop { label: Option<String> },
-    RedoLoop { label: Option<String> },
+    ContinueLoop {
+        label: Option<String>,
+    },
+    BreakLoop {
+        label: Option<String>,
+    },
+    RedoLoop {
+        label: Option<String>,
+    },
 }
 
 /// Whether a statement or block can reach its next sibling, plus the control
@@ -361,8 +369,13 @@ fn summarize_statement_list(stmts: &[Node], diagnostics: &mut Vec<Diagnostic>) -
     let mut can_fall_through = true;
     let mut terminal_summary = FlowSummary::falls_through();
     let mut pending_goto_labels: Vec<String> = Vec::new();
+    let mut exec_may_have_failed = false;
 
     for stmt in stmts {
+        if exec_may_have_failed && is_failure_report(stmt) {
+            can_fall_through = true;
+        }
+        exec_may_have_failed = false;
         if !can_fall_through {
             let restores_fallthrough = labeled_statement_name(stmt).is_some_and(|label| {
                 pending_goto_labels.iter().any(|target| target.as_str() == label)
@@ -414,6 +427,7 @@ fn summarize_statement_list(stmts: &[Node], diagnostics: &mut Vec<Diagnostic>) -
         } else {
             can_fall_through = false;
             terminal_summary.can_fall_through = false;
+            exec_may_have_failed = summary.transfers.contains(&ControlTransfer::Exec);
         }
     }
 
@@ -530,9 +544,8 @@ fn summarize_function_call(
     analyze_expression_list(args, diagnostics);
     match name {
         "die" | "CORE::die" => FlowSummary::transfer(ControlTransfer::Raise),
-        "exit" | "CORE::exit" | "exec" | "CORE::exec" => {
-            FlowSummary::transfer(ControlTransfer::ProcessTransfer)
-        }
+        "exit" | "CORE::exit" => FlowSummary::transfer(ControlTransfer::ProcessTransfer),
+        "exec" | "CORE::exec" => FlowSummary::transfer(ControlTransfer::Exec),
         // `croak`/`confess` are Carp's documented non-returning API and were
         // accepted PL406 terminators under closed issue #5062 ("verified
         // correct — do not regress", fixed by #5151). Framework spellings
@@ -598,6 +611,21 @@ fn is_compile_time_declaration(node: &Node) -> bool {
         NodeKind::Block { statements } => {
             !statements.is_empty() && statements.iter().all(is_compile_time_declaration)
         }
+        _ => false,
+    }
+}
+
+/// Whether `node` reports or acts on a failure, as in
+/// `exec @cmd; die "cannot exec: $!";`. Right after `exec` it is reachable:
+/// `exec` returns when it fails, and perl's own "Statement unlikely to be
+/// reached" warning accepts `die`, `warn` and `exit` there too (#19944).
+fn is_failure_report(node: &Node) -> bool {
+    match &node.kind {
+        NodeKind::ExpressionStatement { expression } => is_failure_report(expression),
+        NodeKind::FunctionCall { name, .. } => matches!(
+            name.strip_prefix("CORE::").or(name.strip_prefix("Carp::")).unwrap_or(name),
+            "die" | "warn" | "exit" | "croak" | "confess" | "carp" | "cluck"
+        ),
         _ => false,
     }
 }
@@ -892,6 +920,26 @@ mod tests {
                 has_pl406(&diags),
                 "exact process transfer should close fallthrough: {diags:?}"
             );
+        }
+    }
+
+    #[test]
+    fn failure_handling_right_after_exec_is_reachable() {
+        for source in [
+            r#"exec(@cmd); die "cannot exec: $!";"#,
+            r#"exec @cmd; warn "cannot exec: $!"; print 1; exit 1;"#,
+            r#"{ exec @cmd; } die "cannot exec: $!";"#,
+            r#"if ($x) { exec @a; } else { exec @b; } exit 127;"#,
+            r#"unless (fork) { exec @cmd; croak("cannot exec: $!"); }"#,
+        ] {
+            let diags = unreachable_diags(source);
+            assert!(!has_pl406(&diags), "{source}: {diags:?}");
+        }
+        for source in
+            [r#"exec @cmd; die "no"; print 1;"#, r#"exec @cmd; print 1;"#, r#"exit 0; die "no";"#]
+        {
+            let diags = unreachable_diags(source);
+            assert_eq!(count_pl406(&diags), 1, "{source}: {diags:?}");
         }
     }
 
