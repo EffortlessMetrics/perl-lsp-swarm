@@ -17,6 +17,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 struct Program {
     session: DapWorkflowSession,
     path: String,
+    locals_reference: Value,
     _directory: TempDir,
 }
 
@@ -41,7 +42,8 @@ impl Program {
         let path = path.to_str().ok_or("temporary path is not UTF-8")?.to_string();
         let mut session = DapWorkflowSession::new(workflow_timeout())?;
         session.launch(&path)?;
-        let mut program = Self { session, path, _directory: directory };
+        let mut program =
+            Self { session, path, locals_reference: Value::Null, _directory: directory };
         program.filters(filters)?;
         if !breakpoints.is_empty() {
             let lines: Vec<_> = breakpoints.iter().map(|line| json!({ "line": line })).collect();
@@ -129,7 +131,21 @@ impl Program {
         let scopes = self.request("scopes", json!({ "frameId": frame }))?;
         let scopes = scopes["scopes"].as_array().ok_or("no scopes")?.clone();
         let locals = scopes.iter().find(|scope| scope["name"] == "Locals").ok_or("no Locals")?;
-        let reference = locals["variablesReference"].clone();
+        self.locals_reference = locals["variablesReference"].clone();
+        self.children(None)
+    }
+
+    /// What opening a variable of the last [`Self::locals`] shows, as
+    /// `name=value`, or the Locals themselves without a name.
+    fn children(&mut self, name: Option<&str>) -> TestResult<Vec<String>> {
+        let mut reference = self.locals_reference.clone();
+        if let Some(name) = name {
+            let body = self.request("variables", json!({ "variablesReference": reference }))?;
+            let rows = body["variables"].as_array().ok_or("no variables")?;
+            let row = rows.iter().find(|row| row["name"] == name).ok_or("no such local")?;
+            reference = row["variablesReference"].clone();
+            assert_ne!(reference, 0, "{row} cannot be opened");
+        }
         let body = self.request("variables", json!({ "variablesReference": reference }))?;
         let describe = |variable: &Value| {
             let text = |key: &str| variable[key].as_str().unwrap_or_default().to_string();
@@ -170,6 +186,31 @@ print \"unreachable\\n\";
     let (output, events) = program.next_events()?;
     assert_eq!(output, format!("{message}\n"));
     assert_eq!(events, ["exited 255", "terminated"]);
+    Ok(())
+}
+
+/// #9399: arrays and hashes open, at an exception as well as at a breakpoint.
+#[test]
+fn local_arrays_and_hashes_can_be_opened() -> TestResult {
+    let source = "\
+sub f {
+    my @list = @_;
+    my %map = (k => \"v\\n\", n => undef);
+    my $ready = 1;
+    die \"d\\n\";
+}
+f(10, 'a, b', [1]);
+";
+    let Some(mut program) = Program::run(source, &["die"], &[4])? else { return Ok(()) };
+    for reason in ["breakpoint", "exception"] {
+        assert_eq!(program.events()?, [reason]);
+        program.locals()?;
+        let list = program.children(Some("@list"))?;
+        assert_eq!(list[..2], ["[0]=10", "[1]=\"a, b\""], "{reason}");
+        assert!(list.len() == 3 && list[2].starts_with("[2]=\"ARRAY(0x"), "{list:?}");
+        assert_eq!(program.children(Some("%map"))?, ["k=\"v\\n\"", "n=undef"], "{reason}");
+        program.control("continue")?;
+    }
     Ok(())
 }
 
