@@ -532,19 +532,33 @@ impl LspServer {
                 self.emit_multi_root_config_conflict_warning(&conflicts);
             }
 
-            // The merged config is a cross-folder projection, so no single
-            // config file owns a rejected value here; name the folders that
-            // contributed one instead. The per-setting dedup key falls back to
-            // that folder list, which is stable for the merge.
-            if !rejected_setting_values.is_empty() {
-                let contributing = global_configs
+            // The merged config is a cross-folder projection, so attribute each
+            // rejected value to the folder(s) whose own file carries it: that
+            // is the file the user has to edit, and it keeps the dedup
+            // identity stable when an unrelated configured folder comes or
+            // goes.
+            for rejection in &rejected_setting_values {
+                let owners = global_configs
                     .iter()
+                    .filter(|(_, cfg)| {
+                        let raw = match rejection.setting.as_str() {
+                            "formatting.engine" => cfg.formatting.engine.as_deref(),
+                            "critic.engine" => cfg.critic.engine.as_deref(),
+                            "critic.profile" => cfg.critic.profile.as_deref(),
+                            _ => None,
+                        };
+                        raw == Some(rejection.value.as_str())
+                    })
                     .map(|(name, _)| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                    .collect::<Vec<_>>();
+                let authority = match owners.as_slice() {
+                    [] => "a workspace folder".to_string(),
+                    [one] => format!("workspace folder {one}"),
+                    many => format!("workspace folders {}", many.join(", ")),
+                };
                 self.emit_rejected_setting_value_warning(
-                    &format!("workspace folders {contributing}"),
-                    &rejected_setting_values,
+                    &authority,
+                    std::slice::from_ref(rejection),
                     None,
                 );
             }
@@ -678,16 +692,19 @@ impl LspServer {
     /// Emit a `window/showMessage` Warning for every `.perl-lsp.toml` setting
     /// value the server refused to apply (#16598).
     ///
-    /// The file loaded and parsed cleanly — only these values were unusable —
-    /// so the remedy is "correct this value", not "fix the file". One warning
+    /// The file loaded and parsed cleanly, so the remedy is "correct this
+    /// value", not "fix the file" (a critic rejection also drops the file's
+    /// other critic settings; [`RejectedSettingValue::render`] says so). One warning
     /// is emitted per offending setting so each names its own edit, and each
     /// is deduplicated on the config path, setting name, and rejected value for
     /// the session, because the folder is re-read on every `didOpen` and a
     /// repeated popup trains the user to dismiss the one message that matters
     /// (#16548); a new unusable value is a new edit and warns again.
     ///
-    /// The prior accepted value for every rejected setting is already retained
-    /// by the time this runs; rendering the warning changes no server state.
+    /// The rejected values were never applied by the time this runs; rendering
+    /// the warning changes no server state.
+    ///
+    /// [`RejectedSettingValue::render`]: perl_lsp_rs_core::config::RejectedSettingValue::render
     fn emit_rejected_setting_value_warning(
         &self,
         authority: &str,
@@ -702,9 +719,8 @@ impl LspServer {
             .unwrap_or_else(|| authority.to_string());
         for rejection in rejections {
             let user_msg = format!(
-                "Perl LSP: {authority}'s .perl-lsp.toml has a setting this server \
-                 could not apply: {}. The previous value is still in use; correct \
-                 the file to enable it.",
+                "Perl LSP: {authority}'s .perl-lsp.toml: {}. Correct the value in \
+                 the file to apply it.",
                 rejection.render()
             );
             tracing::warn!(

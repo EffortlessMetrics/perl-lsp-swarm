@@ -3111,14 +3111,27 @@ impl RejectedSettingValue {
     }
 
     /// Render a single human-readable line for `window/showMessage` and doctor
-    /// reports.
+    /// reports: the setting, the rejected value, and what the server uses
+    /// instead.
     ///
-    /// Both the setting and the value are escaped via [`escape_for_display`]:
-    /// the value is workspace-controlled, so it is echoed back, not trusted.
+    /// The value is escaped via [`escape_for_display`] because it is
+    /// workspace-controlled; setting names are static strings. The fallback
+    /// text names what is really in force: a project reload restores the
+    /// server baseline (defaults plus editor settings) before applying the
+    /// file, so a value accepted from an earlier version of the file is *not*
+    /// kept. A critic rejection is all-or-nothing (#8253), so it also says that
+    /// the file's other critic settings were not applied.
     #[must_use]
     pub fn render(&self) -> String {
+        let fallback = if self.setting.starts_with("critic.") {
+            "critic settings apply together, so none of this file's [critic] or \
+             critic-related [diagnostics] settings were applied; the defaults or \
+             your editor settings are used instead"
+        } else {
+            "the default or your editor setting is used instead"
+        };
         format!(
-            "{} = {} was ignored (the previous value is kept)",
+            "{} = {} is not a valid value; {fallback}",
             self.setting,
             escape_for_display(&self.value)
         )
@@ -5230,6 +5243,14 @@ profile = "recommended"
         let rendered = RejectedSettingValue::new("critic.engine", "turbo").render();
         assert!(rendered.contains("critic.engine"), "{rendered}");
         assert!(rendered.contains("turbo"), "{rendered}");
+        // A critic rejection drops the whole critic transaction, so the text
+        // must not suggest only this one value was skipped.
+        assert!(rendered.contains("none of this file's [critic]"), "{rendered}");
+        assert!(!rendered.contains("previous value"), "{rendered}");
+
+        let formatting = RejectedSettingValue::new("formatting.engine", "perltide").render();
+        assert!(formatting.contains("default or your editor setting"), "{formatting}");
+        assert!(!formatting.contains("[critic]"), "{formatting}");
     }
 
     #[test]

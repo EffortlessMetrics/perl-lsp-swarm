@@ -3675,7 +3675,7 @@ mod tests {
             "the rejected formatting value must be shown: {warning_output}"
         );
         // The message is a Warning, not an Error: a bad value is recoverable by
-        // editing the file, and the rest of the file stays in force.
+        // editing the file.
         assert!(
             warning_output.contains("\"type\":2") || warning_output.contains("\"type\": 2"),
             "the warning must be LSP Warning level: {warning_output}"
@@ -3683,8 +3683,9 @@ mod tests {
         Ok(())
     }
 
-    /// The rejected value must not have been applied: the prior accepted
-    /// setting survives, so the file fails visibly rather than half- applying.
+    /// Guard (not a regression test for #16598: it held before this change):
+    /// the rejected value is never applied, so the engine stays at what the
+    /// server would use without the file.
     #[test]
     fn an_unusable_setting_value_leaves_the_prior_accepted_value_in_force()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3751,6 +3752,79 @@ mod tests {
             second.matches("critic.engine = turbo").count(),
             first_count,
             "an unchanged rejected value must warn once per session, not once per load: {second}"
+        );
+        Ok(())
+    }
+
+    /// Single-file mode (no workspace folders) applies the file through its
+    /// own path, which the folder-backed tests above never reach.
+    #[test]
+    fn single_file_mode_shows_an_unusable_setting_value_to_the_editor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("single-file-rejected");
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(folder.join(".perl-lsp.toml"), "[formatting]\nengine = \"perltide\"\n")?;
+        let file = folder.join("main.pl");
+        let uri =
+            url::Url::from_file_path(&file).map_err(|()| "failed to build single-file URI")?;
+        let (server, output) = make_server_with_capture();
+        assert!(server.workspace_folders.lock().is_empty(), "fixture must be single-file mode");
+
+        server.test_handle_did_open(Some(json!({
+            "textDocument": {"uri": uri.as_str(), "languageId": "perl", "version": 1, "text": "1;\n"}
+        })))?;
+
+        let warning_output = capture_until(&output, |output| {
+            output.contains("formatting.engine") && output.contains("window/showMessage")
+        });
+        assert!(
+            warning_output.contains("window/showMessage")
+                && warning_output.contains("formatting.engine = perltide")
+                && warning_output.contains("single-file project"),
+            "the single-file load path must show the rejected value: {warning_output}"
+        );
+        Ok(())
+    }
+
+    /// In a multi-root workspace the popup must name the folder whose file
+    /// carries the bad value, not every folder that has a config.
+    #[test]
+    fn multi_root_warning_names_only_the_folder_with_the_bad_value()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let clean = temp.path().join("clean-root");
+        let broken = temp.path().join("broken-root");
+        std::fs::create_dir_all(&clean)?;
+        std::fs::create_dir_all(&broken)?;
+        std::fs::write(clean.join(".perl-lsp.toml"), "[features]\ninlay_hints = true\n")?;
+        std::fs::write(broken.join(".perl-lsp.toml"), "[critic]\nengine = \"turbo\"\n")?;
+        let (server, output) = make_server_with_capture();
+        for folder in [&clean, &broken] {
+            server.workspace_folders.lock().push(
+                crate::runtime::workspace_folder::WorkspaceFolderState::new(
+                    url::Url::from_directory_path(folder)
+                        .map_err(|()| "failed to build multi-root folder URI")?
+                        .to_string(),
+                )
+                .with_path(folder.clone()),
+            );
+        }
+
+        server.load_and_apply_project_config();
+
+        let warning_output = capture_until(&output, |output| {
+            output.contains("critic.engine") && output.contains("window/showMessage")
+        });
+        let line = warning_output
+            .split("Content-Length")
+            .find(|frame| frame.contains("critic.engine = turbo"))
+            .ok_or_else(|| format!("no rejected-value warning: {warning_output}"))?;
+        assert!(line.contains("broken-root"), "must name the folder to edit: {line}");
+        assert!(!line.contains("clean-root"), "must not blame the clean folder: {line}");
+        assert!(
+            line.contains("none of this file's [critic]"),
+            "a critic rejection must say the whole critic section was dropped: {line}"
         );
         Ok(())
     }

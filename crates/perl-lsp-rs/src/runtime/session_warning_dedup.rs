@@ -142,8 +142,9 @@ pub(crate) enum SessionWarningCode {
     ///
     /// A separate kind from [`SessionWarningCode::ProjectConfigInvalid`] and
     /// [`SessionWarningCode::ProjectConfigVersionInvalid`] because the file
-    /// parsed and loaded cleanly: only one value was unusable, and the rest of
-    /// the file is in force. The user fixes the value, not the file (#16598).
+    /// parsed and loaded cleanly; the user fixes the value, not the file
+    /// (#16598). (A critic value still drops the file's whole critic
+    /// transaction, #8253; the message says so.)
     ///
     /// The subject also carries the **setting name and rejected value**,
     /// unlike its siblings. A file with two unusable settings gets one warning
