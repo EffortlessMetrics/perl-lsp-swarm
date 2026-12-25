@@ -5253,7 +5253,10 @@ impl WorkspaceIndex {
         let mut constant_mentions: HashMap<&str, HashMap<&str, Vec<usize>>> = HashMap::new();
         let mut constants_by_uri: HashMap<&str, HashSet<&str>> = HashMap::new();
         for symbol in unused.iter().filter(|symbol| symbol.kind == SymbolKind::Constant) {
-            constants_by_uri.entry(symbol.uri.as_str()).or_default().insert(symbol.name.as_str());
+            constants_by_uri
+                .entry(symbol.uri.as_str())
+                .or_default()
+                .insert(bare_constant_name(&symbol.name));
         }
         for uri in &candidate_uris {
             let Some(content) = self.document_store.get_text(uri) else {
@@ -5277,7 +5280,7 @@ impl WorkspaceIndex {
                 let mentioned_elsewhere = symbol.kind == SymbolKind::Constant
                     && constant_mentions
                         .get(symbol.uri.as_str())
-                        .and_then(|mentions| mentions.get(symbol.name.as_str()))
+                        .and_then(|mentions| mentions.get(bare_constant_name(&symbol.name)))
                         .is_some_and(|offsets| {
                             let declaration = symbol.range.start.byte..symbol.range.end.byte;
                             offsets.iter().any(|offset| !declaration.contains(offset))
@@ -7922,11 +7925,18 @@ fn file_uses_oo_framework(content: &str) -> bool {
     })
 }
 
+/// The name of a constant symbol without the quotes that the index keeps for
+/// `use constant { 'NAME' => 1 }`.
+fn bare_constant_name(name: &str) -> &str {
+    name.trim_matches(['\'', '"'])
+}
+
 /// Byte offsets at which each of `names` appears in `content` as a whole word
-/// without a `$`, `@` or `%` sigil (#19945).
+/// without a `$` or `@` sigil (#19945).
 ///
-/// This reads plain text, so a name in a comment or string counts too. That
-/// direction only hides an "unused" hint; it never adds a false one.
+/// This reads plain text, so a name in a comment or string counts too, and so
+/// does `%NAME`, which plain text can't tell from the modulo in `$n%NAME`.
+/// That direction only hides an "unused" hint; it never adds a false one.
 fn collect_word_offsets<'a>(
     content: &str,
     names: &HashSet<&'a str>,
@@ -7944,7 +7954,7 @@ fn collect_word_offsets<'a>(
         while position < bytes.len() && is_word(bytes[position]) {
             position += 1;
         }
-        let has_sigil = start > 0 && matches!(bytes[start - 1], b'$' | b'@' | b'%');
+        let has_sigil = start > 0 && matches!(bytes[start - 1], b'$' | b'@');
         if !has_sigil && let Some(name) = names.get(&content[start..position]) {
             offsets.entry(*name).or_default().push(start);
         }

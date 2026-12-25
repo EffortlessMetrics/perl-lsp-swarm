@@ -487,3 +487,30 @@ sub name { my $self = shift; return if DEBUG; return $self->[_name_] . $self->[_
     assert_eq!(constants, ["NEVER_READ", "_dead_"]);
     Ok(())
 }
+
+/// The index keeps the quotes of a quoted constant name, and `$n%WIDTH` is a
+/// modulo, not the hash `%WIDTH` (#19945).
+#[test]
+fn quoted_constants_and_modulo_operands_are_not_flagged() -> Result<(), Box<dyn std::error::Error>>
+{
+    let index = WorkspaceIndex::new();
+    index_doc(
+        &index,
+        "file:///lib/Grid.pm",
+        r#"package Grid;
+use constant { 'DEFAULT_TYPE' => 'a', "OTHER_TYPE" => 'b', 'DEAD_TYPE' => 'c' };
+use constant WIDTH => 3;
+use constant SIZE => 9;
+sub type { return $_[0] ? DEFAULT_TYPE : OTHER_TYPE }
+sub cell { my $n = shift; return $n%WIDTH + ($n+1)%SIZE }
+1;
+"#,
+    )?;
+
+    let names = unused_names(&index);
+    for used in ["DEFAULT_TYPE", "OTHER_TYPE", "WIDTH", "SIZE"] {
+        assert!(!names.iter().any(|name| name.contains(used)), "{used} is used; got {names:?}");
+    }
+    assert!(names.iter().any(|name| name.contains("DEAD_TYPE")), "got {names:?}");
+    Ok(())
+}

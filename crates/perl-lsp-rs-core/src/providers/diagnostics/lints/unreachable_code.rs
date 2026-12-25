@@ -583,14 +583,18 @@ fn summarize_goto(target: &Node, form: &GotoTargetForm) -> FlowSummary {
     }
 }
 
-/// Whether Perl handles `node` while compiling, so that it takes effect even
-/// when control never gets there: `exit main(); sub main { ... }` (#19944).
+/// Whether `node` takes effect even when control never gets there, because Perl
+/// handles it while compiling (`exit main(); sub main { ... }`) or runs it at
+/// a fixed phase (`exit 1; END { ... }`) (#19944).
 fn is_compile_time_declaration(node: &Node) -> bool {
     match &node.kind {
         NodeKind::Subroutine { name, .. } => name.is_some(),
         NodeKind::Method { .. } | NodeKind::Package { block: None, .. } => true,
         NodeKind::Package { block: Some(block), .. } => is_compile_time_declaration(block),
-        NodeKind::Use { .. } | NodeKind::No { .. } => true,
+        NodeKind::Use { .. }
+        | NodeKind::No { .. }
+        | NodeKind::PhaseBlock { .. }
+        | NodeKind::Format { .. } => true,
         NodeKind::Block { statements } => {
             !statements.is_empty() && statements.iter().all(is_compile_time_declaration)
         }
@@ -836,6 +840,16 @@ mod tests {
             "exit main(); use strict; sub main { return 0 } { package P; sub new { 1 } }",
         );
         assert!(!has_pl406(&diags), "declarations take effect anyway: {diags:?}");
+        for source in [
+            "exit 250; END { $? = 0; }",
+            "exit 0; BEGIN { $x = 1; } CHECK { $x = 2; } INIT { $x = 3; } UNITCHECK { $x = 4; }",
+            "exit 0;\nformat STDOUT =\n@<<<\n$x\n.\n",
+        ] {
+            let diags = unreachable_diags(source);
+            assert!(!has_pl406(&diags), "{source}: {diags:?}");
+        }
+        let diags = unreachable_diags("exit 0; END { exit 1; print 2; }");
+        assert_eq!(count_pl406(&diags), 1, "dead code inside the block: {diags:?}");
         let diags = unreachable_diags("exit 0; sub f { return 1 } print 1; my $f = sub { 1 };");
         assert_eq!(count_pl406(&diags), 2, "statements stay reported: {diags:?}");
     }
