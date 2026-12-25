@@ -30,6 +30,13 @@ function requireFirstHourRoute(env) {
   }
 }
 
+/** The definition verdict must describe the server's default indexing, not a harness tuning. */
+function requireDefaultServerTuning(env) {
+  for (const name of ['PERL_LSP_E2E', 'PERL_LSP_EAGER_WORKSPACE_INDEXING']) {
+    assert.ok(!env[name], `two-root definitions require default server tuning; unset ${name}`);
+  }
+}
+
 function writeMultiRootFixture(directory) {
   fs.mkdirSync(directory, { recursive: true });
   for (const root of fixture.roots) {
@@ -98,6 +105,7 @@ function runSmoke(
   const environment = options.env ?? process.env;
   requireFirstHourRoute(environment);
   const runId = expectedMode === 'multi-root' ? crypto.randomUUID() : '';
+  if (runId) requireDefaultServerTuning(environment);
   const receiptsRoot = path.resolve(
     environment.PERL_LSP_SMOKE_RECEIPTS_DIR ||
       path.join(extensionRoot, '..', 'target', 'receipts', 'vscode-smoke'),

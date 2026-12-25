@@ -125,7 +125,7 @@ void test('real wrapper refuses exit zero without a fresh observer receipt and f
     platform,
     'first_hour_vscode_receipt.json',
   );
-  const run = (child) =>
+  const run = (child, extraEnv = {}) =>
     runSmoke(
       'workspace-multi-root',
       'fixture.code-workspace',
@@ -135,7 +135,7 @@ void test('real wrapper refuses exit zero without a fresh observer receipt and f
       'disabled',
       'server-hash',
       {
-        env: { PERL_LSP_SMOKE_RECEIPTS_DIR: directory },
+        env: { PERL_LSP_SMOKE_RECEIPTS_DIR: directory, ...extraEnv },
         run: child,
       },
     );
@@ -159,6 +159,12 @@ void test('real wrapper refuses exit zero without a fresh observer receipt and f
       fs.writeFileSync(receiptFile, JSON.stringify(receipt));
       return { status: 0 };
     });
+    for (const name of ['PERL_LSP_E2E', 'PERL_LSP_EAGER_WORKSPACE_INDEXING']) {
+      assert.throws(
+        () => run(() => assert.fail('the child must not start'), { [name]: '1' }),
+        new RegExp(`unset ${name}`),
+      );
+    }
     assert.throws(() => run(() => ({ status: 9 })), /exit 9; two-root definitions not proven/);
     assert.throws(
       () =>

@@ -137,7 +137,8 @@ void test('Linux smoke runs the two-root definition observer on every VS Code le
     /PERL_LSP_SMOKE_RECEIPTS_DIR:.*\/target\/receipts\/vscode-smoke\/workspace-capabilities/,
   );
   assert.match(step, /run: xvfb-run -a npm run test:workspace-capabilities -- --multi-root-only/);
-  // The runner refuses selectors that replace the first-hour suite.
+  // The runner refuses non-default server tuning and selectors that replace the first-hour suite.
+  assert.doesNotMatch(step, /PERL_LSP_(?:E2E|EAGER_WORKSPACE_INDEXING):/);
   assert.doesNotMatch(step, /PERL_LSP_(?:CONSTRUCT_CANDIDATE_MANIFEST|\w+_SMOKE):/);
 });
 
