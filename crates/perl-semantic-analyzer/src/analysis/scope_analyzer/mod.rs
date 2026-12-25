@@ -2504,19 +2504,15 @@ pub(super) fn builtin_declaration_arg_positions(name: &str) -> &'static [usize] 
 /// scope; a later `use warnings 'uninitialized'` removes the entry and re-enables
 /// the diagnostic in source order.
 ///
-/// Deliberately scoped to the *specific* category rather than the blanket `all`
-/// marker. Two considerations drive this:
+/// Deliberately scoped to the *specific* category rather than a blanket
+/// disable. Two considerations drive this:
 /// - Gating on explicit category membership — not the global `warnings` flag —
 ///   keeps the analyzer's default behaviour (emit for files with no
 ///   `use warnings`) unchanged; only an explicit per-category opt-out silences it.
-/// - Treating a bare `all` entry as suppression would misfire on re-enable
-///   transitions the flattened `disabled_warning_categories` list cannot express:
-///   after `no warnings 'all'; use warnings 'uninitialized'` the list still holds
-///   `all` even though `uninitialized` is active, so matching `all` would wrongly
-///   suppress a diagnostic Perl emits. The trade-off is that a blanket
-///   `no warnings 'all'` does not suppress this static lint — a conservative
-///   (never a false-negative) choice; use `no warnings 'uninitialized'` to
-///   suppress it explicitly.
+/// - `no warnings 'all'` only turns the global flag off, which looks the same as
+///   a file that never enabled warnings. The trade-off is that it does not
+///   suppress this static lint — a conservative (never a false-negative) choice;
+///   use `no warnings 'uninitialized'` to suppress it explicitly.
 fn uninitialized_warning_suppressed(state: &PragmaState) -> bool {
     state.disabled_warning_categories.iter().any(|category| category == "uninitialized")
 }
@@ -2915,11 +2911,8 @@ mod tests_uninitialized_warning_gate {
         );
     }
 
-    /// Suppression is scoped to the specific `uninitialized` category, not the
-    /// blanket `all` marker. The flattened `disabled_warning_categories` list
-    /// cannot express `all`-minus-a-re-enabled-category transitions, so treating
-    /// a bare `all` entry as suppression would produce false-negatives (see the
-    /// re-enable regression tests below). The deliberate trade-off: a blanket
+    /// Suppression is scoped to the specific `uninitialized` category, not to a
+    /// blanket disable. The deliberate trade-off: a blanket
     /// `no warnings 'all'` does not silence this static lint — a conservative,
     /// never-false-negative choice.
     #[test]
@@ -2946,8 +2939,7 @@ mod tests_uninitialized_warning_gate {
 
     /// Regression (#4803 review, P1): `no warnings 'all'` followed by a specific
     /// `use warnings 'uninitialized'` re-enables the category — Perl emits, so we
-    /// must too. The pragma list still holds `all` here, which is exactly why the
-    /// predicate matches the specific category only, never `all`.
+    /// must too.
     #[test]
     fn all_disable_then_specific_reenable_reports() {
         let issues =
@@ -2972,6 +2964,15 @@ mod tests_uninitialized_warning_gate {
             "use warnings 'all' after no warnings 'uninitialized' must re-enable the diagnostic; got: {:?}",
             issues
         );
+    }
+
+    /// An explicit opt-out survives a nested `no warnings 'all'` (#8450).
+    #[test]
+    fn blanket_disable_keeps_an_earlier_specific_opt_out() {
+        let issues = analyze(
+            "use warnings;\nno warnings 'uninitialized';\n{ no warnings 'all'; my $x; print $x; }\n",
+        );
+        assert!(uninit_for_var(&issues, "$x").is_empty(), "{issues:?}");
     }
 
     /// A later `use warnings 'uninitialized'` re-enables the diagnostic in source
