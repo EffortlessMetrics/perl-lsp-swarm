@@ -301,6 +301,7 @@ fn disable_warnings_categories(args: &[String], state: &mut PragmaState) {
     let items = warning_list_items(args);
     if args.is_empty() || matches!(items.as_slice(), [only] if only == "FATAL") {
         deactivate_all_warnings(state);
+        state.disabled_warning_categories.clear();
         return;
     }
 
@@ -326,9 +327,10 @@ fn activate_global_warnings(state: &mut PragmaState) {
     state.enabled_warning_categories.clear();
 }
 
+/// Turn every category off. Explicit per-category disables stay recorded, so
+/// `no warnings 'all'` cannot bring back a hint the author opted out of.
 fn deactivate_all_warnings(state: &mut PragmaState) {
     state.warnings = false;
-    state.disabled_warning_categories.clear();
     state.enabled_warning_categories.clear();
 }
 

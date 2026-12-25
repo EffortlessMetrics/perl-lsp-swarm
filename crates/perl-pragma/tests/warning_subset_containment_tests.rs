@@ -54,6 +54,7 @@ fn a_positive_subset_enables_only_what_it_names() {
         ("use warnings 'uninitialized'; no warnings 'all';", false, false, false),
         ("no warnings 'all'; use warnings 'uninitialized';", false, true, false),
         ("use warnings; use warnings 'void';", true, true, true),
+        ("use warnings 'uninitialized'; use v5.36;", true, true, true),
     ]);
     assert!(!state_after("use warnings 'uninitialized';").is_warning_active("void"));
 }
@@ -80,6 +81,9 @@ fn a_disable_is_recorded_while_global_warnings_are_off() {
     assert_eq!(state.disabled_warning_categories, ["uninitialized"]);
     let state = state_after("no warnings 'uninitialized'; use warnings 'uninitialized';");
     assert!(state.disabled_warning_categories.is_empty());
+    let state = state_after("use warnings; no warnings 'uninitialized'; no warnings 'all';");
+    assert_eq!(state.disabled_warning_categories, ["uninitialized"]);
+    assert!(state_after("use warnings 'void'; use v5.36;").enabled_warning_categories.is_empty());
 }
 
 #[test]

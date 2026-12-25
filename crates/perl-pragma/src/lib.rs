@@ -76,7 +76,8 @@ pub struct PragmaState {
     /// When `no warnings` is used with specific category arguments (e.g.
     /// `no warnings 'uninitialized'`), the global `warnings` flag stays `true`
     /// and the disabled categories are recorded here. Bare `no warnings` and
-    /// `no warnings 'all'` clear the global `warnings` flag and this list.
+    /// `no warnings 'all'` clear the global `warnings` flag; the bare form also
+    /// clears this list.
     pub disabled_warning_categories: Vec<String>,
     /// Warning categories enabled by a positive subset such as
     /// `use warnings 'uninitialized'` while the global [`Self::warnings`] flag
