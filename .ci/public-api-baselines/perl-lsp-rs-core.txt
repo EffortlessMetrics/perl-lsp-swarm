@@ -6300,6 +6300,7 @@ pub fn perl_lsp_rs_core::providers::ProviderDecisionRequestPosition::deserialize
 pub const perl_lsp_rs_core::providers::provider_decision::PROVIDER_DECISION_COPYABLE_PAYLOAD_VERSION: &str
 pub const perl_lsp_rs_core::providers::provider_decision::PROVIDER_DECISION_SCHEMA_VERSION: &str
 pub fn perl_lsp_rs_core::providers::provider_decision::format_provider_decision_explanation(explanation: &perl_lsp_rs_core::providers::ProviderDecisionExplanation) -> alloc::string::String
+pub fn perl_lsp_rs_core::providers::provider_decision::format_provider_request_outcome(provider: perl_lsp_rs_core::providers::ProviderDecisionProvider, receipt: &serde_json::value::Value) -> alloc::string::String
 pub fn perl_lsp_rs_core::providers::provider_decision::normalize_provider_decision_receipt(receipt: serde_json::value::Value) -> serde_json::value::Value
 pub mod perl_lsp_rs_core::providers::pull_diagnostics
 pub mod perl_lsp_rs_core::providers::range_admission
@@ -9861,6 +9862,7 @@ pub fn perl_lsp_rs_core::providers::find_references_single_file(ast: &perl_ast::
 pub fn perl_lsp_rs_core::providers::find_references_with_pir_shadow(ast: &perl_ast::ast::Node, offset: usize, source: &str) -> core::option::Option<alloc::vec::Vec<(usize, usize)>>
 pub fn perl_lsp_rs_core::providers::find_symbol_at_position(position: usize, symbol_table: &perl_semantic_analyzer::analysis::symbol::SymbolTable, source: &str) -> core::option::Option<(alloc::string::String, perl_symbol::types::SymbolKind)>
 pub fn perl_lsp_rs_core::providers::format_provider_decision_explanation(explanation: &perl_lsp_rs_core::providers::ProviderDecisionExplanation) -> alloc::string::String
+pub fn perl_lsp_rs_core::providers::format_provider_request_outcome(provider: perl_lsp_rs_core::providers::ProviderDecisionProvider, receipt: &serde_json::value::Value) -> alloc::string::String
 pub fn perl_lsp_rs_core::providers::get_dbi_method_documentation(receiver_hint: &str, method_name: &str) -> core::option::Option<(&'static str, &'static str)>
 pub fn perl_lsp_rs_core::providers::get_shebang_lens(source: &str) -> core::option::Option<perl_lsp_rs_core::providers::CodeLens>
 pub fn perl_lsp_rs_core::providers::get_symbol_range_at_position(position: usize, source: &str) -> core::option::Option<perl_position_tracking::span::SourceLocation>
