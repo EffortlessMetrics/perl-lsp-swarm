@@ -2042,7 +2042,7 @@ EOF
         if !store.has_engine_breakpoint_candidate(&observed_spelling, 5, 7) {
             return Err("stop under the launch spelling was not admitted as a hit candidate".into());
         }
-        let outcome = store.register_engine_breakpoint_hit(&observed_spelling, 5, 7, &digest);
+        let outcome = store.register_engine_breakpoint_hit(&observed_spelling, 5, 7, &digest, &[]);
         if !outcome.matched || outcome.hit_breakpoint_ids != vec![id] {
             return Err(format!(
                 "stop under the launch spelling did not correlate with the installation: {outcome:?}"
