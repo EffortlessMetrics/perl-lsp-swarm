@@ -141,7 +141,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export PATH="$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          build_path="$PATH"
+          export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
           hash -r
           dir="$HOME/pérl lsp 雪/bin"
           use() { "$dir/perllsp" --version; "$dir/perl-dap" --version; ls -la "$dir"; codesign -dv "$dir/perllsp" 2>&1 | grep -i signature; xattr "$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$dir/perllsp")"; }
@@ -155,7 +156,7 @@ jobs:
           for f in perllsp perl-dap; do [ ! -e "$dir/$f" ] || { echo "::error::$f is still there"; exit 1; }; done
           echo "--- package this source the way release.yml does"
           export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-          cargo build --release --locked -p perllsp -p perl-dap --bins
+          PATH="$build_path" cargo build --release --locked -p perllsp -p perl-dap --bins
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           pkg="perllsp-$version-aarch64-apple-darwin"
           export SERVE="$RUNNER_TEMP/serve"
