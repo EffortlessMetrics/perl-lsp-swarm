@@ -66,6 +66,8 @@ use url::Url;
 
 #[cfg(feature = "workspace")]
 mod configuration_response;
+#[cfg(feature = "workspace")]
+mod folder_reindex;
 
 const WORKSPACE_CONFIGURATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -2056,6 +2058,10 @@ impl LspServer {
         // the same republish tail (#17332).
         let mut watched_create_or_change = false;
 
+        // Whether the queue refused a created or changed folder.
+        #[cfg(feature = "workspace")]
+        let mut refused_folder = false;
+
         for change in params.changes {
             let uri = change.uri.to_string();
             let change_type = change.typ;
@@ -2100,11 +2106,25 @@ impl LspServer {
                     // Either way, fall through to immediate synchronous
                     // processing so degraded modes never lose events.
                     metadata_roots.extend(self.project_metadata_roots_for_uri(&uri));
-                    self.process_file_watcher_uri_immediate(&uri);
                     watched_create_or_change = true;
+                    // Looking inside a folder can take long, and this is the
+                    // thread that applies edits.
+                    #[cfg(feature = "workspace")]
+                    if folder_reindex::folder_path_from_uri(&uri).is_some() {
+                        refused_folder = true;
+                        continue;
+                    }
+                    self.process_file_watcher_uri_immediate(&uri);
                 }
                 _ => {}
             }
+        }
+
+        // One background scan finds the files of every refused folder.
+        #[cfg(feature = "workspace")]
+        if refused_folder {
+            self.clear_module_resolution_negative_cache();
+            self.start_workspace_indexing();
         }
 
         // One refresh per affected folder for the whole notification (#13640).
@@ -2133,11 +2153,23 @@ impl LspServer {
     /// Called by the [`FileWatcherDebouncer`] background thread after the quiet
     /// period expires.  Re-reads and re-indexes each URI.  Files that no longer
     /// exist on disk are silently skipped — they should have arrived as DELETED
-    /// events and been handled immediately.
+    /// events and been handled immediately. A URI that names a folder stands for
+    /// every file below it.
     pub(crate) fn handle_watched_file_batch(&self, uris: Vec<String>) {
         tracing::debug!("Processing debounced file watcher batch: {} URIs", uris.len());
+        #[cfg(feature = "workspace")]
+        let mut folders = std::collections::BTreeMap::new();
         for uri in &uris {
+            #[cfg(feature = "workspace")]
+            if let Some(path) = folder_reindex::folder_path_from_uri(uri) {
+                folders.insert(path, uri.clone());
+                continue;
+            }
             self.process_file_watcher_uri_immediate(uri);
+        }
+        #[cfg(feature = "workspace")]
+        if !folders.is_empty() {
+            self.reindex_folders(&folders);
         }
 
         // The debouncer already coalesced this burst; refresh each affected
@@ -2583,6 +2615,13 @@ impl LspServer {
 
                 tracing::debug!("File created: {}", uri);
 
+                // A created folder may already hold files, which get no event.
+                #[cfg(feature = "workspace")]
+                if folder_reindex::folder_path_from_uri(uri).is_some() {
+                    self.queue_folder_reindex(uri);
+                    continue;
+                }
+
                 // Open-buffer authority (#8041): `didCreateFiles` is client
                 // FILE-operation authority, not document lifecycle authority.
                 // When a created path collides with an open document, the
@@ -2695,8 +2734,9 @@ impl LspServer {
                     // coexist as current workspace facts.
                     coordinator.index().remove_file(&old_uri);
                     // A renamed directory URI must carry its indexed
-                    // descendants away with it (#14186 review); per-file
-                    // didRename events re-index them at their new paths.
+                    // descendants away with it (#14186 review). No per-file
+                    // events follow; the folder is queued below, and its files
+                    // are indexed again at their new paths.
                     // Open descendants record the same RenamedOrMoved
                     // backing handoff as the exact-URI seam (#14074
                     // review).
@@ -2757,6 +2797,11 @@ impl LspServer {
 
                     coordinator.notify_parse_complete(&old_uri);
                     coordinator.notify_parse_complete(&new_uri);
+                }
+
+                #[cfg(feature = "workspace")]
+                if folder_reindex::folder_path_from_uri(&new_uri).is_some() {
+                    self.queue_folder_reindex(&new_uri);
                 }
 
                 // No document-store mutation here (#8041): the open buffer
