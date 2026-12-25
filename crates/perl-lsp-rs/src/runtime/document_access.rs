@@ -218,7 +218,9 @@ impl LspServer {
     /// - `None` — this URI contributes nothing cross-file. It is stale only if it
     ///   was ever expected to reach the index (its latest snapshot has an AST);
     ///   an intentionally unindexed buffer cannot make the workspace stale, and
-    ///   must not disable cross-file navigation for every other document.
+    ///   must not disable cross-file navigation for every other document. Nor
+    ///   can a document whose file was deleted or moved away: its entry was
+    ///   removed on purpose (#19852).
     #[cfg(feature = "workspace")]
     pub(crate) fn workspace_index_stale_for_any_open_document(&self) -> bool {
         let Some(coordinator) = self.coordinator() else {
@@ -270,7 +272,8 @@ impl LspServer {
             .filter_map(|(uri, document)| {
                 let generation = document.current_generation();
                 let expected_to_index =
-                    document.latest_parsed().is_some_and(|snapshot| snapshot.ast().is_some());
+                    document.latest_parsed().is_some_and(|snapshot| snapshot.ast().is_some())
+                        && !self.backing_file_is_gone(uri);
                 let desync = document.full_sync_required();
                 (generation > 0 || desync)
                     .then(|| (uri.clone(), (generation, expected_to_index, desync)))

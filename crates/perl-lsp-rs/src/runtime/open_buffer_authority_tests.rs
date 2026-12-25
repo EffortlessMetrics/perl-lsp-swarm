@@ -618,3 +618,149 @@ fn late_watcher_batch_resolves_authority_at_execution_time() {
         "once closed, the watcher path indexes disk truth again"
     );
 }
+
+// =====================================================================
+// A deleted file that stays open must not affect the rest (#19852)
+// =====================================================================
+
+const KEPT_MODULE: &str = "package J::A;\nsub aa_sub { 1 }\n1;\n";
+const DELETED_MODULE: &str = "package J::G;\nsub gg_sub { 1 }\n1;\n";
+const CALLER: &str = "use J::A;\nJ::A::aa_sub();\n";
+
+/// `c.pl` calls into the closed `lib/A.pm`; `gone/G.pm` is open as well.
+struct DeletedWhileOpen {
+    dir: TempDir,
+    server: LspServer,
+    caller: String,
+    deleted: String,
+}
+
+impl DeletedWhileOpen {
+    fn new() -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::create_dir(dir.path().join("gone")).expect("create directory");
+        write_file(&dir, "A.pm", KEPT_MODULE);
+        write_file(&dir, "gone/G.pm", DELETED_MODULE);
+        let (caller, deleted) = (file_uri(&dir, "c.pl"), file_uri(&dir, "gone/G.pm"));
+        let server = LspServer::new();
+        let kept = url::Url::parse(&file_uri(&dir, "A.pm")).expect("module URI");
+        server
+            .coordinator()
+            .expect("index coordinator")
+            .index()
+            .index_file(kept, KEPT_MODULE.to_string())
+            .expect("index the closed module");
+        did_open(&server, &caller, CALLER);
+        did_open(&server, &deleted, DELETED_MODULE);
+        let fixture = Self { dir, server, caller, deleted };
+        fixture.assert_kept_module_reachable("before the delete");
+        assert_eq!(fixture.symbols("gg_sub"), 1, "before the delete");
+        fixture
+    }
+
+    fn delete_backing_file(&self) {
+        delete_file(&self.dir, "gone/G.pm");
+        watched_changes(&self.server, &self.deleted, 3);
+    }
+
+    fn symbols(&self, query: &str) -> usize {
+        self.server
+            .handle_workspace_symbols_v2(Some(json!({ "query": query })))
+            .expect("workspace symbols must answer")
+            .and_then(|result| result.as_array().map(Vec::len))
+            .unwrap_or_default()
+    }
+
+    fn assert_kept_module_reachable(&self, when: &str) {
+        let definition = self
+            .server
+            .handle_definition(Some(json!({
+                "textDocument": { "uri": self.caller },
+                "position": { "line": 1, "character": 8 }
+            })))
+            .expect("definition must answer")
+            .unwrap_or_default();
+        assert!(
+            definition.to_string().contains("A.pm"),
+            "definition into an unrelated file {when}: {definition}"
+        );
+        assert_eq!(self.symbols("aa_sub"), 1, "symbols of an unrelated file {when}");
+    }
+}
+
+#[test]
+fn deleting_an_open_file_leaves_other_files_navigable_and_hides_its_symbols() {
+    for how in ["watched delete", "didDeleteFiles", "deleted directory"] {
+        let fixture = DeletedWhileOpen::new();
+        delete_file(&fixture.dir, "gone/G.pm");
+        match how {
+            "watched delete" => watched_changes(&fixture.server, &fixture.deleted, 3),
+            "didDeleteFiles" => {
+                fixture
+                    .server
+                    .handle_did_delete_files(Some(json!({ "files": [{ "uri": fixture.deleted }] })))
+                    .expect("didDeleteFiles params are valid");
+            }
+            _ => watched_changes(&fixture.server, &file_uri(&fixture.dir, "gone"), 3),
+        }
+
+        fixture.assert_kept_module_reachable(how);
+        assert_eq!(fixture.symbols("gg_sub"), 0, "{how}");
+
+        // Editing the leftover buffer does not put the file back on disk.
+        did_change_full(&fixture.server, &fixture.deleted, 2, "package J::G;\nsub gg_sub2 { 1 }\n");
+        fixture.assert_kept_module_reachable("after editing the deleted file");
+        assert_eq!(fixture.symbols("gg_sub"), 0, "{how}, after an edit");
+    }
+}
+
+#[test]
+fn saving_a_deleted_open_file_brings_its_symbols_back() {
+    let fixture = DeletedWhileOpen::new();
+    fixture.delete_backing_file();
+    assert_eq!(fixture.symbols("gg_sub"), 0);
+
+    write_file(&fixture.dir, "gone/G.pm", DELETED_MODULE);
+    fixture
+        .server
+        .handle_did_save(Some(json!({ "textDocument": { "uri": fixture.deleted } })))
+        .expect("didSave params are valid");
+    wait_for_index_tasks(&fixture.server);
+
+    assert_eq!(fixture.symbols("gg_sub"), 1);
+    fixture.assert_kept_module_reachable("after the save");
+}
+
+/// Switching branches deletes a file and writes it again while it stays open,
+/// with no save or edit in between.
+#[test]
+fn a_deleted_open_file_recreated_on_disk_is_indexed_from_the_buffer_again() {
+    let fixture = DeletedWhileOpen::new();
+    fixture.delete_backing_file();
+
+    // A change event debounced past the delete is about a file that is gone.
+    watched_changes(&fixture.server, &fixture.deleted, 2);
+    assert_eq!(fixture.symbols("gg_sub"), 0);
+    fixture.assert_kept_module_reachable("after a late change event");
+
+    write_file(&fixture.dir, "gone/G.pm", "package J::G;\nsub disk_only { 1 }\n");
+    watched_changes(&fixture.server, &fixture.deleted, 1);
+    assert_eq!(fixture.symbols("gg_sub"), 1, "the open buffer is authoritative");
+    assert_eq!(fixture.symbols("disk_only"), 0, "disk text must not replace the buffer");
+    fixture.assert_kept_module_reachable("after the file came back");
+}
+
+/// The exemption covers only the missing file. An edit elsewhere that the
+/// index has not caught up with still blocks stale cross-file answers.
+#[test]
+fn a_deleted_open_file_does_not_hide_another_documents_stale_index() {
+    let fixture = DeletedWhileOpen::new();
+    fixture.delete_backing_file();
+    assert!(!fixture.server.workspace_index_stale_for_any_open_document());
+
+    fixture
+        .server
+        .test_replace_document_without_index(&fixture.caller, "J::A::aa_sub();\n", 2)
+        .expect("replace the caller");
+    assert!(fixture.server.workspace_index_stale_for_any_open_document());
+}

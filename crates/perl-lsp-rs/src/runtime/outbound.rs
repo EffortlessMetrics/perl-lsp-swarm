@@ -51,6 +51,16 @@ use std::time::Duration;
 /// 64 × (max serialized message size).
 pub(crate) const OUTBOUND_CAPACITY: usize = 64;
 
+/// Free slots [`OutboundSender::wait_for_response_room`] waits for.
+///
+/// Leaves room for the other producers (concurrent handlers and their
+/// notifications) that may send between the check and the caller's own send.
+const RESPONSE_HEADROOM: usize = 16;
+
+/// How long [`OutboundSender::wait_for_response_room`] waits for a client that
+/// is not reading before the response is attempted anyway.
+const RESPONSE_ROOM_BUDGET: Duration = Duration::from_secs(5);
+
 /// An outbound LSP message (response, notification, or server→client request).
 pub(crate) enum OutboundMessage {
     /// JSON-RPC response to a client request.
@@ -348,6 +358,29 @@ impl OutboundSender {
             self.completion.signal_failure();
         }
         result
+    }
+
+    /// Wait, for a bounded time, until the writer has caught up enough to take
+    /// another response.
+    ///
+    /// A response refused because the channel is full ends the connection. The
+    /// scheduler can answer a whole backlog of superseded requests faster than
+    /// the writer thread wakes up, which is not a client that stopped reading,
+    /// so it calls this before each response. It returns at once when the
+    /// channel is closed, and after [`RESPONSE_ROOM_BUDGET`] a client that
+    /// really has stopped reading still ends the connection as before.
+    pub(crate) async fn wait_for_response_room(&self) {
+        let has_room = || {
+            self.gate.lock().as_ref().is_none_or(|tx| {
+                tx.is_closed() || tx.capacity() >= RESPONSE_HEADROOM.min(tx.max_capacity())
+            })
+        };
+        // Polled rather than reserved: a waiting multi-slot reservation would
+        // take freed slots away from the producers that never wait.
+        let deadline = std::time::Instant::now() + RESPONSE_ROOM_BUDGET;
+        while !has_room() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(EGRESS_IDLE_POLL).await;
+        }
     }
 
     pub(crate) async fn response_failure_notified(&self) {
