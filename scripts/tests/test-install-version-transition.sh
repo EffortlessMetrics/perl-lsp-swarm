@@ -392,6 +392,12 @@ install_version "$OLD"
 expect_running "going back without a record runs $OLD" "$OLD"
 expect_previous "going back without a record keeps $NEW to return to" "$NEW"
 
+restore_saved
+rm "$store/current/product_unit.v1"
+mkdir "$store/current/product_unit.v1"
+install_version "$OLD"
+expect_running "going back over a record that is a directory runs $OLD" "$OLD"
+
 # The v0.17.0 installer replaced the server and stopped before the debugger.
 restore_saved
 cp "$TMP/saved/.perl-lsp/previous/perllsp" "$BIN/perllsp"

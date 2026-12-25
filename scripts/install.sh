@@ -1655,6 +1655,8 @@ rehome_overwritten_current_if_needed() {
     _store="$(product_store_dir)"
     _current="${_store}/current"
     [ -L "$_current" ] || return 0
+    # A directory cannot be repaired in place. It must not stop the install.
+    [ ! -d "${_current}/product_unit.v1" ] || return 0
     if product_unit_intact "$_current"; then
         return 0
     fi
