@@ -135,7 +135,11 @@ pub fn add_variable_completions(
         }
     }
 
-    if context.prefix.starts_with('$') {
+    // In `$$ref{key}` or `@$list` only a scalar can be dereferenced.
+    let dereferenced = source
+        .get(..context.prefix_start)
+        .is_some_and(|before| before.ends_with(['$', '@', '%', '&']));
+    if context.prefix.starts_with('$') && !dereferenced {
         add_element_completions(completions, context, symbol_table, source, edit_end);
     }
 }
@@ -161,7 +165,7 @@ fn add_element_completions(
         [(SymbolKind::array(), '[', "[…]"), (SymbolKind::hash(), '{', "{…}")]
     {
         let sort_tier = match following {
-            Some(next) if next == open => '1',
+            Some(next) if next == open => '0',
             Some('[' | '{') => continue,
             _ => '2',
         };
@@ -175,7 +179,8 @@ fn add_element_completions(
                     &name[1..],
                     name,
                     subscript,
-                    format!("{sort_tier}z_{name}"),
+                    // Listed with the other predefined variables unless meant.
+                    format!("{}_{name}", if sort_tier == '0' { "0z" } else { "3" }),
                     Some(Cow::Borrowed(description)),
                 ));
             }
@@ -497,6 +502,27 @@ mod tests {
         let items = offered("my $row = 1; my @row = (1);\nprint $ro|;\n");
         assert_eq!(labels(&items), ["$row"]);
         assert!(items[0].label_details.is_none(), "{:?}", items[0]);
+        // With a subscript the same label means the container.
+        let items = offered("my $row = 1; my @row = (1);\nprint $ro|[0];\n");
+        assert_eq!(labels(&items), ["$row"]);
+        assert_eq!(items[0].detail.as_deref(), Some("element of @row"));
+    }
+
+    #[test]
+    fn a_dereferenced_name_completes_to_a_scalar_and_keeps_the_dereference() {
+        for typed in ["@$co|", "%$co|", "$$co|{a}", "&$co|()", "@{$co|}"] {
+            let marked = format!("my $code; my %config;\nf({typed});\n");
+            let items = offered(&marked);
+            let source = marked.replacen('|', "", 1);
+            let item = &items[0];
+            assert_eq!(item.label, "$code", "{typed}");
+            let (start, _) = perl_tdd_support::must_some(item.text_edit_range);
+            assert_eq!(source[start..].chars().next(), Some('$'), "{typed}");
+            assert_eq!(source[start..].chars().nth(1), Some('c'), "{typed}");
+            let elements_allowed = typed == "@{$co|}";
+            assert_eq!(labels(&items).contains(&"$config"), elements_allowed, "{typed}");
+        }
+        assert!(labels(&offered("my $code;\nprint $$|;\n")).contains(&"$$"));
     }
 
     #[test]
@@ -536,6 +562,30 @@ mod tests {
             "sub run_for { 1 }\n{\n    package Foo;\n    sub run_foo { 1 }\n    run_f|;\n}\n",
         );
         assert_eq!(labels(&items), ["run_foo"]);
+    }
+
+    /// Clients drop an item whose filter text doesn't match the text its edit
+    /// replaces, so a qualified name must filter as a qualified name.
+    #[test]
+    fn qualified_members_filter_by_the_text_they_replace() {
+        for (marked, inserted) in [
+            (
+                "package Foo; our $limit = 1; sub load { 1 }\npackage main;\nFoo::lo|;\n",
+                "Foo::load",
+            ),
+            ("package Foo; our $limit = 1;\npackage main;\nprint $Foo::li|;\n", "$Foo::limit"),
+            ("use Scalar::Util;\nScalar::Util::ble|;\n", "Scalar::Util::blessed"),
+        ] {
+            let items = offered(marked);
+            let source = marked.replacen('|', "", 1);
+            let cursor = marked.find('|').unwrap_or(0);
+            let item = perl_tdd_support::must_some(
+                items.iter().find(|item| item.insert_text.as_deref() == Some(inserted)),
+            );
+            let (start, _) = perl_tdd_support::must_some(item.text_edit_range);
+            let filter = item.filter_text.as_deref().unwrap_or(&item.label);
+            assert!(filter.starts_with(&source[start..cursor]), "{marked}: {filter:?}");
+        }
     }
 
     #[test]
