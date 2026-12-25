@@ -138,11 +138,12 @@ impl LspServer {
                     // frame with no usable version carries no ordering
                     // evidence at all: those keep the conservative marking.
                     let allow_same_version = method != "textDocument/didChange";
+                    let has_stale_gate = method != "textDocument/didOpen";
                     let admitted_handler_would_ignore = match incoming_version {
-                        Some(version) => {
+                        Some(version) if has_stale_gate => {
                             version < doc.version || (!allow_same_version && version == doc.version)
                         }
-                        None => false,
+                        _ => false,
                     };
                     if admitted_handler_would_ignore {
                         RejectionDisposition::Unchanged

@@ -3320,9 +3320,11 @@ fn refused_did_open_withdraws_the_already_open_predecessor()
     for refused in [
         json!({ "uri": uri, "languageId": "perl", "version": 2, "text": "x".repeat(100_001) }),
         json!({ "uri": uri, "languageId": "perl", "version": 2 }),
+        // A restarted version sequence is normal for an open.
+        json!({ "uri": uri, "languageId": "perl", "version": 1 }),
     ] {
         let server = LspServer::new();
-        server.test_apply_did_open(uri, "my $x = 1;\n", 1)?;
+        server.test_apply_did_open(uri, "my $x = 1;\n", 2)?;
         assert!(server.did_open(json!({ "textDocument": refused })).is_err());
         assert!(
             matches!(

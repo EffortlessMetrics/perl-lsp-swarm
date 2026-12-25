@@ -1978,6 +1978,14 @@ impl LspServer {
             let req_version =
                 params["textDocument"]["version"].as_i64().and_then(|n| i32::try_from(n).ok());
             self.ensure_latest(uri, req_version)?;
+            // Module, label, and template targets below are read from raw text,
+            // so a missing parse alone does not stop them (#9382).
+            if matches!(
+                self.lookup_user_answer_text(uri),
+                crate::runtime::document_access::UserAnswerTextLookup::Unavailable
+            ) {
+                return Ok(Some(json!([])));
+            }
             #[cfg(feature = "workspace")]
             let workspace_index_is_fresh = || !self.workspace_index_stale_for_any_open_document();
             #[cfg(not(feature = "workspace"))]
@@ -5394,6 +5402,34 @@ mod tests {
     /// a Full-sync violation is outstanding, and must recover after an admitted
     /// full replacement plus index catch-up (#8129).
     #[cfg(feature = "workspace")]
+    #[test]
+    fn definition_does_not_resolve_text_targets_from_a_desynchronized_document()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::new();
+        let uri = "file:///workspace/desync-label.pl";
+        let source = "goto DONE;\nDONE: print 1;\n";
+        let definition = |server: &LspServer| {
+            server.handle_definition(Some(json!({
+                "textDocument": { "uri": uri }, "position": { "line": 0, "character": 6 }
+            })))
+        };
+        server.test_apply_did_open(uri, source, 1)?;
+        let before = definition(&server)?.ok_or("definition must answer")?;
+        assert!(!before.as_array().is_none_or(Vec::is_empty), "vacuous baseline: {before}");
+
+        server.handle_did_change(Some(json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": "\n", "range": {
+                "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 0 }
+            } }]
+        })))?;
+        assert_eq!(definition(&server)?, Some(json!([])), "predecessor label was offered");
+
+        server.test_apply_did_change(uri, source, 3)?;
+        assert_eq!(definition(&server)?, Some(before));
+        Ok(())
+    }
+
     #[test]
     fn definition_skips_workspace_index_while_full_sync_required()
     -> Result<(), Box<dyn std::error::Error>> {
