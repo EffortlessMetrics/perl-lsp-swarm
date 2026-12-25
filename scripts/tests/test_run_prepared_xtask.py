@@ -326,5 +326,14 @@ fn main() {
         self.assertIn("nested Cargo rebuilt the original", result.stdout)
 
 
+def load_tests(loader, _tests, _pattern):
+    # The queue counts a skipped case as missing, so load only this host's cases.
+    native = NativeCargoTests if os.name == "nt" else UnixRouteTests
+    classes = [c for c in vars(sys.modules[__name__]).values()
+               if isinstance(c, type) and issubclass(c, unittest.TestCase)
+               and c not in (NativeCargoTests, UnixRouteTests)]
+    return unittest.TestSuite(loader.loadTestsFromTestCase(c) for c in [*classes, native])
+
+
 if __name__ == "__main__":
     unittest.main()
