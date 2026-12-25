@@ -290,6 +290,33 @@ observed window. A ratio requires at least one linked landing. It divides
 the window total by unique landed PRs, charging a batch once. The all-in
 cost per landing remains unknown without allocation evidence.
 
+### Earlier work on a landed PR
+
+The reader first verifies the successful admissions, group receipts and
+main history. Only an unambiguous singleton landing can anchor an earlier
+charge. The separate cost check needs a complete sample, one assigned
+native job, the same workflow registration and source repository, and
+a first attempt with no retries. If the API supplies a PR association
+it must agree with the source number, branch, repository and head.
+Conflicting registration metadata prevents the cost link and leaves the
+existing qualification verdict intact.
+
+- A `superseded_admission` ran earlier on that PR and source branch and
+  finished by enqueue. Its source must be identical to the accepted head
+  or a verified ancestor. This includes paid cancelled or failed checks.
+- A `rejected_singleton` also needs the earlier group's evidence directory.
+  Its actual parent, tree, queue entry, prior admission, workflow policy
+  and attempted obligation sequence must reconcile. The reader requires
+  matching initial and final subjects, the same planned obligations as the
+  later landing, one terminal failure and no passing result. The group
+  remains `REJECTED` and adds no qualifying sample or accepted change.
+
+Both annotations set `charged_to_pr` on the original row. The seconds were
+already included in the window total. Do not sum them a second time.
+Ambiguous, unrelated or insufficiently supported attempts remain unmatched
+and the ratio stays unknown. For example, removing the earlier failed
+group's evidence restores `PARTIAL` even if its replacement landed.
+
 For each measured native attempt the reader reports independent
 20-minute runner and elapsed comparisons. #17075 additionally uses a
 strict **under** 20 occupied minutes, so exactly 1,200 seconds misses that
