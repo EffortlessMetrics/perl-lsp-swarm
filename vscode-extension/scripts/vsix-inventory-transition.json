@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "owner_issue": 19721,
-  "reason": "Upgrade the tar reader and language client, retire the obsolete promise patch and measure the exact installed runtime bundle.",
+  "reason": "Upgrade the tar reader and language client, retire the obsolete promise patch, move semver past GHSA-rfgr-cjwv-66j6 and measure the exact installed runtime bundle.",
   "base_baseline_file_sha256": "686faa5fef23a36add99101fb2ce23b8bf4d4f3dbae25142a6a5e359914725f0",
-  "candidate_baseline_file_sha256": "f4632af2afe8869b897b16b774f8e67119ca4b93f2719ee30bf44a44897358e0",
+  "candidate_baseline_file_sha256": "dd20b81024f3489d37ebd6dc8c892856fb9c8db9055bb81ccdff1e67aefffa77",
   "base_inventory_sha256": "eec70960e0bfaef1fcd494e7001cbccfc15624d6967143a178cd0d68ea1d9f15",
-  "candidate_inventory_sha256": "61f901a33037d90a548306470195b3b7b8ad9bd19704c218199114d7d85508b5"
+  "candidate_inventory_sha256": "22d0755cf288a4388c2f42507ac8a8a6a08706c56a9edcba5ae9a23b988f43a6"
 }
