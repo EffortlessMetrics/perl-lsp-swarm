@@ -667,7 +667,7 @@ class Attribution(unittest.TestCase):
             self.docs[phase] = dict(
                 phase=phase,
                 plan_sha256=digest,
-                results=[dict(id=check, status="passed") for check in checks],
+                results=[dict(id=check, status="passed", seconds=0.5) for check in checks],
             )
         suite = {"kind": "lib", "name": "foo"}
         names = ["a", "b", "c"]
@@ -689,6 +689,9 @@ class Attribution(unittest.TestCase):
         product_plan = dict(
             schema="queue-product.v1",
             status="planned",
+            results=[],
+            expected_cases=0,
+            passed_cases=0,
             subject=dict(base=B, head=G, tree=TREE, run_id="2", run_attempt="1"),
             plan={
                 "changed_paths": list(plan["paths"]),
@@ -754,6 +757,7 @@ class Attribution(unittest.TestCase):
             "trusted-policy": ["non-rust", *(f"cp00-{m['number']}" for m in members)],
             "product": ["product-run"],
             "extension-tests": ["extension-tests"],
+            "public-api": ["api-filter"],
         }
         s = docs["subject"]
         docs.setdefault("formatter", {
@@ -783,7 +787,10 @@ class Attribution(unittest.TestCase):
 
         for phase in ("admission", "qualification"):
             for step in docs[phase]["results"]:
-                step["reports"] = {name + ".json": fingerprint(name) for name in reports.get(step["id"], [])}
+                if step["status"] == "passed":
+                    step["reports"] = {
+                        name + ".json": fingerprint(name) for name in reports.get(step["id"], [])
+                    }
         docs["result"]["step_sha256"] = {
             key + ".json": fingerprint(key) for key in ("subject", "plan", "admission", "qualification")
         }
@@ -801,7 +808,7 @@ class Attribution(unittest.TestCase):
         self.write(self.docs)
         return self.api.report(evidence=self.root)
 
-    def previous_attempts(self):
+    def previous_attempts(self, *, after_product=False):
         """Old admitted head, paid failure, cancelled edit and refreshed admission."""
         prior, rejected = "1" * 40, "2" * 40
         self.docs["subject"]["members"][0]["head_repository_id"] = 7
@@ -846,7 +853,17 @@ class Attribution(unittest.TestCase):
         )
         docs["plan"]["run_id"] = "4"
         self.changed_paths(rejected, docs["plan"]["paths"])
-        docs["qualification"]["results"][-1]["status"] = "failed"
+        docs["product-plan"]["subject"].update(head=rejected, tree="3" * 40, run_id="4")
+        if after_product:
+            for packet in (docs, self.docs):
+                packet["plan"]["obligations"].append("public-api")
+                packet["qualification"]["results"].append(dict(id="public-api", status="passed", seconds=1))
+            self.docs["api-filter"] = {"expected": ["foo"], "passed": ["foo"]}
+            self.bind(self.docs)
+            docs["product-run"]["subject"] = dict(docs["product-plan"]["subject"])
+        else:
+            del docs["product-run"]
+        docs["qualification"]["results"][-1].update(status="failed", seconds=1.25)
         self.bind(docs)
         folder = self.write(docs)
         (folder / "result.json").unlink()
@@ -877,6 +894,163 @@ class Attribution(unittest.TestCase):
             self.assertEqual(attempts[rid]["charged_to_pr"], 9)
             self.assertEqual(attempts[rid]["attribution"],
                              "rejected_singleton" if rid == 4 else "superseded_admission")
+
+    def test_charge_a_complete_producer_stop_once_at_each_qualification_position(self):
+        *_, folder = self.previous_attempts()
+        plan = json.loads((folder / "plan.json").read_bytes())
+        selected = plan["obligations"][3:]
+        for index, failed in enumerate(selected):
+            with self.subTest(failed=failed), attribution.native_readers() as (queue, _, _):
+                # Use the producer's actual checkpoint on failure, without starting a job.
+                refusal = RuntimeError("selected check failed")
+                with (
+                    patch.dict("os.environ", GH_TOKEN=""),
+                    patch("builtins.print"),
+                    patch.object(queue, "execute", side_effect=[None] * index + [refusal]) as execute,
+                    self.assertRaisesRegex(RuntimeError, "selected check failed"),
+                ):
+                    queue.perform("qualification", plan, folder)
+                self.assertEqual([call.args[0] for call in execute.call_args_list], selected[:index + 1])
+                record = json.loads((folder / "qualification.json").read_bytes())
+                self.assertEqual(
+                    record["results"][index + 1:],
+                    [{"id": name, "status": "unattempted"} for name in selected[index + 1:]],
+                )
+                report = self.measure()
+                self.assertEqual(report["unmatched"], [])
+                row, = [r for r in report["attempts"] if r["run_id"] == 4]
+                self.assertEqual(row["attribution"], "rejected_singleton")
+                self.assertEqual(row["charged_to_pr"], 9)
+                self.assertEqual(row["qualification"], "REJECTED")
+                self.assertEqual(report["runner_seconds"], 1218)
+                self.assertEqual(report["observed_failed_runner_seconds"], 10)
+                self.assertEqual(report["verified_change_numbers"], [9])
+                self.assertEqual(report["qualification_attempts_with_receipts"], 1)
+                self.assertEqual(report["qualification_distributions"][0]["count"], 1)
+                self.assertIsNone(report["all_in_cost_per_landing"])
+
+    def test_only_a_complete_ordered_stopped_phase_can_link_a_rejection(self):
+        *_, folder = self.previous_attempts()
+        path = folder / "qualification.json"
+        phase = json.loads(path.read_bytes())
+        plan, policy, product = phase["results"]
+        first = dict(id=plan["id"], status="failed", seconds=0)
+        stop = dict(id=policy["id"], status="failed", seconds=1)
+        untouched = dict(id=product["id"], status="unattempted")
+        idle = dict(id=policy["id"], status="unattempted")
+        for case, rows in (
+            ("first only", [first]),
+            ("truncated", [plan, stop]),
+            ("reordered", [plan, untouched, stop]),
+            ("swapped untouched", [first, untouched, idle]),
+            ("repeated", [plan, stop, dict(untouched, id=stop["id"])]),
+            ("extra", [plan, stop, untouched, untouched]),
+            ("skipped", [plan, stop, dict(untouched, status="skipped")]),
+            ("continued", [plan, stop, dict(untouched, status="passed")]),
+            ("second failure", [plan, stop, product]),
+            ("unstarted before refusal", [dict(first, status="unattempted"), stop, untouched]),
+            ("never failed", [plan, policy, dict(product, status="passed", reports={})]),
+            ("wrong timing before failure", [dict(plan, seconds=False), stop, untouched]),
+            ("missing proof before failure", [dict(plan, reports={}), stop, untouched]),
+            ("substituted proof", [dict(plan, reports={"product-plan.json": "b" * 64}), stop, untouched]),
+            ("measured after stop", [plan, stop, dict(untouched, seconds=0)]),
+            ("proof after stop", [plan, stop, dict(untouched, reports={})]),
+            ("proof on failure", [plan, policy, dict(product, reports={})]),
+            ("no failure time", [plan, policy, {"id": product["id"], "status": "failed"}]),
+            ("invalid time", [plan, policy, dict(product, seconds=True)]),
+            ("negative time", [plan, policy, dict(product, seconds=-1)]),
+            ("nonfinite time", [plan, policy, dict(product, seconds=float("inf"))]),
+        ):
+            with self.subTest(case=case):
+                path.write_text(json.dumps(dict(phase, results=rows)))
+                self.unallocated(4)
+
+    def test_qualification_cost_requires_a_complete_successful_admission(self):
+        *_, folder = self.previous_attempts()
+        admission = folder / "admission.json"
+        qualification = folder / "qualification.json"
+        start = json.loads(admission.read_bytes())
+        end = json.loads(qualification.read_bytes())
+        checks = start["results"]
+        work = end["results"]
+        failure = dict(id="formatting", status="failed", seconds=1)
+        stopped = [dict(id=row["id"], status="unattempted") for row in work]
+        untimed = dict(checks[-1])
+        del untimed["seconds"]
+        for case, before, after in (
+            ("failed admission", [*checks[:-1], failure], stopped),
+            ("crossed boundary", checks[:-1], [checks[-1], *work]),
+            ("extra admission", [*checks, work[0]], work[1:]),
+            ("out of order", checks[::-1], work),
+            ("missing timing", [*checks[:-1], untimed], work),
+        ):
+            with self.subTest(case=case):
+                admission.write_text(json.dumps(dict(start, results=before)))
+                qualification.write_text(json.dumps(dict(end, results=after)))
+                self.unallocated(4)
+
+    def test_rejected_group_needs_its_own_preview_even_with_recomputed_digests(self):
+        *_, folder = self.previous_attempts()
+        docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
+        preview = docs["product-plan"]
+        no_tests = dict(preview["plan"], runtime_packages=[])
+        self.assertEqual(self.measure()["unmatched"], [])
+        for field, value in (
+            ("subject", self.docs["product-plan"]["subject"]),
+            ("subject", dict(preview["subject"], run_attempt="2")),
+            ("subject", dict(preview["subject"], tree=TREE)),
+            ("status", "failed"),
+            ("schema", "unknown"),
+            ("plan", {"changed_paths": self.docs["plan"]["paths"]}),
+            ("plan", dict(preview["plan"], obligations=[])),
+            ("plan", dict(no_tests, obligations=[])),
+            ("plan", dict(no_tests, obligations=[{"id": "lint:lib", "kind": "lint"}])),
+            ("plan", dict(no_tests, obligations=[{"id": "build:perllsp", "kind": "product"}])),
+            ("plan", dict(preview["plan"], obligations=preview["plan"]["obligations"] * 2)),
+            ("plan", dict(preview["plan"], obligations=[{"id": "invented"}])),
+            ("plan", dict(preview["plan"], obligations=[{"id": "invented", "kind": "other"}])),
+            ("plan", dict(preview["plan"], runtime_packages=["foreign"])),
+            ("results", [{"status": "passed"}]),
+            ("passed_cases", True),
+        ):
+            with self.subTest(field=field, value=value), patch.dict(preview, {field: value}):
+                self.rewrite_refusal(docs)
+                self.unallocated(4)
+
+    def test_empty_runtime_before_a_refusal_is_valid_for_documentation(self):
+        *_, folder = self.previous_attempts()
+        docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
+        paths = ["docs/ci/example.md"]
+        self.changed_paths(docs["subject"]["head"], paths)
+        docs["plan"]["paths"] = paths
+        docs["product-plan"]["plan"].update(changed_paths=paths, obligations=[], runtime_packages=[])
+        self.rewrite_refusal(docs)
+        self.assertEqual(self.measure()["unmatched"], [])
+
+    def test_product_must_be_verified_if_a_later_check_failed(self):
+        *_, folder = self.previous_attempts(after_product=True)
+        docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
+        self.assertEqual(self.measure()["unmatched"], [])
+        for field, value in (
+            ("status", "failed"),
+            ("subject", self.docs["product-run"]["subject"]),
+            ("results", []),
+            ("passed_cases", 0),
+        ):
+            with self.subTest(field=field), patch.dict(docs["product-run"], {field: value}):
+                self.rewrite_refusal(docs)
+                self.unallocated(4)
+
+    def test_malformed_refusal_preserves_spend_without_linking_it(self):
+        *_, folder = self.previous_attempts()
+        path = folder / "current.json"
+        current = json.loads(path.read_bytes())
+        current["members"][0]["admission"]["attempt"] = True
+        for case, data in (("boolean", json.dumps(current)), ("nested", "[" * 4000 + "]" * 4000)):
+            with self.subTest(case=case):
+                path.write_text(data)
+                self.unallocated(4)
+                self.assertEqual(self.measure()["runner_seconds"], 1218)
 
     def test_no_allocation_with_stale_or_missing_failed_receipts(self):
         *_, folder = self.previous_attempts()
@@ -1012,6 +1186,11 @@ class Attribution(unittest.TestCase):
                          [(3, 1), (3, 2), (4, 1)])
         self.assertIsNone(report["window_runner_seconds_per_verified_change"])
 
+    def rewrite_refusal(self, docs):
+        docs["result"] = {}
+        self.bind(docs)
+        (self.write(docs) / "result.json").unlink()
+
     def test_two_failed_groups_cannot_claim_the_same_earlier_admission(self):
         _, rejected, _, _, folder = self.previous_attempts()
         other = dict(rejected, id=7)
@@ -1019,9 +1198,8 @@ class Attribution(unittest.TestCase):
         self.api.add(other)
         docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
         docs["plan"]["run_id"] = "7"
-        docs["result"] = {}
-        self.bind(docs)
-        (self.write(docs) / "result.json").unlink()
+        docs["product-plan"]["subject"]["run_id"] = "7"
+        self.rewrite_refusal(docs)
         self.unallocated(4)
         self.unallocated(7)
 
