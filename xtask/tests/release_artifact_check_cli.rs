@@ -144,3 +144,61 @@ fn windows_server_member_x64() -> Result<()> {
 fn windows_server_member_arm64() -> Result<()> {
     check_windows_server_member("aarch64-pc-windows-msvc")
 }
+
+/// Rewrite a passing x64 ZIP and return the validator's refusal.
+fn refusal_after(mutate: impl FnOnce(&mut Vec<u8>)) -> Result<String> {
+    let dist = tempfile::tempdir()?;
+    let stem = "perllsp-9.9.9-x86_64-pc-windows-msvc";
+    write_windows_dist(dist.path(), stem, &format!("{stem}/"))?;
+    let name = format!("{stem}.zip");
+    let mut bytes = fs::read(dist.path().join(&name))?;
+    mutate(&mut bytes);
+    let digest = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    fs::write(dist.path().join(&name), bytes)?;
+    fs::write(dist.path().join("SHA256SUMS"), format!("{digest}  {name}\n"))?;
+    let output = check_windows_dist(dist.path(), true)?;
+    assert!(!output.status.success(), "a damaged Windows ZIP passed");
+    Ok(String::from_utf8(output.stderr)?)
+}
+
+/// Offset of the nth central-directory record.
+fn central_record(bytes: &[u8], nth: usize) -> usize {
+    let mut found = bytes.windows(4).enumerate().filter(|(_, w)| *w == b"PK\x01\x02");
+    found.nth(nth).map(|(at, _)| at).unwrap_or(bytes.len())
+}
+
+#[test]
+fn windows_server_member_must_be_one_regular_file() -> Result<()> {
+    // DOS directory attribute on perllsp.exe.
+    let directory = refusal_after(|zip| {
+        let record = central_record(zip, 0);
+        zip[record + 38] |= 0x10;
+    })?;
+    assert!(directory.contains("expected a regular file for Windows server member"), "{directory}");
+
+    // Unix symlink mode on perllsp.exe.
+    let symlink = refusal_after(|zip| {
+        let record = central_record(zip, 0);
+        zip[record + 40..record + 42].copy_from_slice(&0o120777u16.to_le_bytes());
+    })?;
+    assert!(symlink.contains("expected a regular file for Windows server member"), "{symlink}");
+
+    // A second record with the server's name, counted by the end record.
+    let duplicate = refusal_after(|zip| {
+        let (first, second) = (central_record(zip, 0), central_record(zip, 1));
+        let record = zip[first..second].to_vec();
+        zip.splice(second..second, record);
+        let end = zip.len() - 22;
+        zip[end + 8] += 1;
+        zip[end + 10] += 1;
+    })?;
+    assert!(duplicate.contains("duplicate Windows server member"), "{duplicate}");
+
+    // The end record hides the last member.
+    let hidden = refusal_after(|zip| {
+        let end = zip.len() - 22;
+        zip[end + 10] -= 1;
+    })?;
+    assert!(hidden.contains("inconsistent ZIP central directory"), "{hidden}");
+    Ok(())
+}
