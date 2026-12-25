@@ -544,7 +544,10 @@ fn complete_indirect_method_context(
     for item in completions.iter_mut().skip(inserted_start) {
         item.insert_text = Some(item.label.clone());
     }
-    true
+    // A variable after the word is far more often the first argument of a
+    // function (`like $res->content, ...`), so its methods must not replace
+    // the ordinary names. A class name after the word leaves little else.
+    !receiver.starts_with('$')
 }
 
 fn complete_sigil_context(

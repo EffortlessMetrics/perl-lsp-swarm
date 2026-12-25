@@ -9091,6 +9091,46 @@ fn test_indirect_variable_receiver_offers_assigned_class_methods()
     Ok(())
 }
 
+/// `verify $obj->run` calls a function: the class of `$obj` adds its methods
+/// for `verify $obj`, but must not hide the function.
+#[test]
+fn test_function_before_an_object_is_offered_beside_its_methods()
+-> Result<(), Box<dyn std::error::Error>> {
+    let code = "sub verify { }\nmy $obj = Child->new;\nver $obj->run;\n";
+    let pos = code.find("ver $obj").ok_or("missing call")? + "ver".len();
+    let mut parser = Parser::new(code);
+    let ast = must(parser.parse());
+    let provider = CompletionProvider::new_with_index(&ast, Some(indirect_child_parent_index()?));
+    let completions = provider.get_completions(code, pos);
+    let labels: Vec<&str> = completions.iter().map(|c| c.label.as_ref()).collect();
+
+    assert!(labels.contains(&"verify"), "the function must be offered; got {labels:?}");
+    assert!(labels.contains(&"run"), "methods of `$obj` stay offered; got {labels:?}");
+    Ok(())
+}
+
+/// `__PACKAGE__->` calls methods of the enclosing package, its own and
+/// inherited ones, and nothing from another package in the file.
+#[test]
+fn test_package_token_receiver_offers_the_enclosing_package()
+-> Result<(), Box<dyn std::error::Error>> {
+    let code = "package Other;\nsub stranger { }\npackage Child;\nuse parent 'Parent';\nsub setup { }\n__PACKAGE__->s;\n";
+    let index = indirect_child_parent_index()?;
+    index.index_file(Url::parse("file:///workspace/Child.pm")?, code.to_string())?;
+    let pos = code.find("->s;").ok_or("missing call")? + "->s".len();
+    let mut parser = Parser::new(code);
+    let ast = must(parser.parse());
+    let provider = CompletionProvider::new_with_index(&ast, Some(index));
+    let completions =
+        provider.get_completions_with_path(code, pos, Some("file:///workspace/Child.pm"));
+    let labels: Vec<&str> = completions.iter().map(|c| c.label.as_ref()).collect();
+
+    assert!(labels.contains(&"setup"), "own method must be offered; got {labels:?}");
+    assert!(labels.contains(&"speak"), "inherited method must be offered; got {labels:?}");
+    assert!(!labels.contains(&"stranger"), "another package's sub is not a method; got {labels:?}");
+    Ok(())
+}
+
 #[test]
 fn test_arrow_method_completion_still_works_after_indirect_routing()
 -> Result<(), Box<dyn std::error::Error>> {
