@@ -29,61 +29,51 @@ END
     }
 }
 
-#[test]
-fn test_begin_heredoc_detection() {
-    let detector = AntiPatternDetector::new();
-    let code = r###"
-BEGIN {
-    $config = <<'END';
-    server = localhost
-END
-}
-"###;
-
-    let diagnostics = detector.detect_all(code);
-    assert_eq!(diagnostics.len(), 1);
-    assert!(matches!(diagnostics[0].pattern, AntiPattern::BeginTimeHeredoc { .. }));
+/// How often the BEGIN detector reports `code`.
+fn begin_reports(code: &str) -> usize {
+    AntiPatternDetector::new()
+        .detect_all(code)
+        .iter()
+        .filter(|diag| matches!(diag.pattern, AntiPattern::BeginTimeHeredoc { .. }))
+        .count()
 }
 
+/// Every program here runs without a warning under `use strict; use warnings`.
 #[test]
-fn test_begin_heredoc_detection_with_nested_braces() {
-    let detector = AntiPatternDetector::new();
-    let code = r###"
-BEGIN {
-    if ($ENV{DEV}) {
-        $config = <<'END';
-        server = localhost
-END
+fn test_begin_heredoc_is_valid_perl() {
+    for code in [
+        // Constant text, also with nested braces and braces in comments.
+        "our $config;\nBEGIN {\n    $config = <<'END';\n    server = localhost\nEND\n}\n",
+        "our $c;\nBEGIN {\n    if ($ENV{DEV}) {\n        $c = <<'END';\n    x\nEND\n    }\n}\n",
+        "our $c;\nBEGIN {\n    # comment with } brace\n    $c = <<\"END\";\n    x }\nEND\n}\n",
+        // The scalar has a value: set inside the block, or in an earlier one.
+        "BEGIN { my $n = 1; print <<\"END\"; }\nhello $n\nEND\n",
+        "my $n; BEGIN { $n = 1 }\nBEGIN { print <<END; }\nhello $n\nEND\n",
+        // The scalar has no value, but nothing interpolates it.
+        "my $n = 1;\nBEGIN { print <<'END'; }\nhello $n\nEND\n",
+        "my $n = 1;\nBEGIN { print <<\"END\"; }\nhello \\$n\nEND\n",
+        // Another variable with the same name.
+        "my $n = 1; my @n; BEGIN { @n = (1) }\nBEGIN { print <<\"END\"; }\nhello $n[0]\nEND\n",
+        // The code runs later, or the heredoc is not in the block.
+        "my $n = 1;\nBEGIN { *hi = sub { print <<\"END\" }; }\nhello $n\nEND\n",
+        "my $n = 1;\nBEGIN { }\nprint <<\"END\";\nhello $n\nEND\n",
+        // A left shift is no heredoc.
+        "my $n = 1;\nour $m;\nBEGIN { $m = 1 << 4; }\n",
+    ] {
+        assert_eq!(begin_reports(code), 0, "valid Perl was reported:\n{code}");
     }
 }
-"###;
 
-    let diagnostics = detector.detect_all(code);
-    let begin_count = diagnostics
-        .iter()
-        .filter(|diag| matches!(diag.pattern, AntiPattern::BeginTimeHeredoc { .. }))
-        .count();
-    assert_eq!(begin_count, 1);
-}
-
+/// Perl warns "Use of uninitialized value $n" for every program here.
 #[test]
-fn test_begin_heredoc_ignores_braces_in_comments() {
-    let detector = AntiPatternDetector::new();
-    let code = r###"
-BEGIN {
-    # comment with } brace
-    $config = <<'END';
-    server = localhost
-END
-}
-"###;
-
-    let diagnostics = detector.detect_all(code);
-    let begin_count = diagnostics
-        .iter()
-        .filter(|diag| matches!(diag.pattern, AntiPattern::BeginTimeHeredoc { .. }))
-        .count();
-    assert_eq!(begin_count, 1);
+fn test_begin_heredoc_with_unset_scalar_is_reported() {
+    for code in [
+        "my $n = 'world';\nBEGIN { print <<\"END\"; }\nhello $n\nEND\n",
+        "my $n = 'world';\nBEGIN {\n    print <<END;\nhello ${n}!\nEND\n}\n",
+        "my $n = 'world';\nBEGIN {\n    if (1) {\n        print <<~\"END\";\n        } hello $n\n        END\n    }\n}\n",
+    ] {
+        assert_eq!(begin_reports(code), 1, "the mistake was not reported once:\n{code}");
+    }
 }
 
 #[test]

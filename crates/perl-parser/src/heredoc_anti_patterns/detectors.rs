@@ -223,10 +223,12 @@ impl PatternDetector for BeginTimeHeredocDetector {
     }
 
     fn availability(&self) -> DetectorState {
-        required_state(&[(
-            "BEGIN_BLOCK_START_PATTERN",
-            compiled(&BEGIN_BLOCK_START_PATTERN).is_some(),
-        )])
+        required_state(&[
+            ("BEGIN_BLOCK_START_PATTERN", compiled(&BEGIN_BLOCK_START_PATTERN).is_some()),
+            ("HEREDOC_DECL_PATTERN", compiled(&HEREDOC_DECL_PATTERN).is_some()),
+            ("SCALAR_NAME_PATTERN", compiled(&SCALAR_NAME_PATTERN).is_some()),
+            ("RUN_TIME_MY_PATTERN", compiled(&RUN_TIME_MY_PATTERN).is_some()),
+        ])
     }
 
     fn detect(
@@ -243,9 +245,9 @@ impl PatternDetector for BeginTimeHeredocDetector {
             Some(Diagnostic {
                 severity: Severity::Error,
                 pattern: pattern.clone(),
-                message: "Heredoc declared during BEGIN-time".to_string(),
-                explanation: "Heredocs declared inside BEGIN blocks are evaluated during the compilation phase. This can lead to complex side effects that are difficult to track statically.".to_string(),
-                suggested_fix: Some("Move the heredoc declaration out of the BEGIN block if it doesn't need to be evaluated during compilation.".to_string()),
+                message: "Heredoc in a BEGIN block uses a variable that has no value yet".to_string(),
+                explanation: "BEGIN blocks run while the file is being compiled, before the assignment in the variable's `my` declaration runs. The heredoc interpolates an undefined value.".to_string(),
+                suggested_fix: Some("Assign the variable inside the BEGIN block, or move the heredoc out of it.".to_string()),
                 references: vec!["perldoc perlmod".to_string()],
             })
         } else {
@@ -254,19 +256,41 @@ impl PatternDetector for BeginTimeHeredocDetector {
     }
 }
 
+/// A plain scalar in an interpolating heredoc body: `$name` or `${name}`.
+static SCALAR_NAME_PATTERN: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"));
+
+/// A `my` declaration that assigns its scalar when the statement runs.
+static RUN_TIME_MY_PATTERN: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"\bmy\s*\$([A-Za-z_]\w*)\s*=[^=~]"));
+
+/// Report a heredoc in a `BEGIN` block only when it interpolates a scalar that
+/// certainly has no value at that time.
+///
+/// A heredoc is as valid in `BEGIN` as anywhere else. The mistake is to use a
+/// file-level `my $name = ...` from above the block: the declaration is already
+/// in effect, but its assignment has not run. Any other mention of the scalar
+/// before the end of the block could have set or tested it, so the declaration
+/// has to be the only one.
 fn detect_begin_time_heredoc(
     code: &str,
     offset: usize,
     line_starts: &[usize],
     begin_pattern: Option<&Regex>,
 ) -> Vec<(AntiPattern, Location)> {
-    let Some(begin_pattern) = begin_pattern else {
+    let (Some(begin_pattern), Some(declaration_pattern)) =
+        (begin_pattern, compiled(&RUN_TIME_MY_PATTERN))
+    else {
         return Vec::new();
     };
 
-    let mut results = Vec::new();
-    let scan_code = mask_non_code_regions(code);
+    let masked = mask_non_code_regions(code);
+    if !masked.contains("<<") || !begin_pattern.is_match(&masked) {
+        return Vec::new();
+    }
+    let scan_code = blank_ranges(&masked, &heredoc_body_ranges(code, &masked));
 
+    let mut results = Vec::new();
     for begin_match in begin_pattern.find_iter(&scan_code) {
         let Some(opening_brace_rel) = begin_match.as_str().rfind('{') else {
             continue;
@@ -275,9 +299,23 @@ fn detect_begin_time_heredoc(
         let Some(closing_brace_idx) = find_matching_brace(&scan_code, opening_brace_idx) else {
             continue;
         };
-        let block_content = &scan_code[opening_brace_idx + 1..closing_brace_idx];
+        let block = opening_brace_idx + 1..closing_brace_idx;
+        let block_content = &scan_code[block.clone()];
 
-        if !block_content.contains("<<") {
+        // Code inside a `sub` runs whenever it is called, not in this phase, and
+        // a string `eval` may assign the scalar out of sight.
+        if !block_content.contains("<<")
+            || contains_word(block_content, "sub")
+            || contains_word(block_content, "eval")
+        {
+            continue;
+        }
+
+        let before_block_end = &scan_code[..closing_brace_idx];
+        let has_unset_scalar = interpolated_scalars(code, &scan_code, block)
+            .into_iter()
+            .any(|name| is_assigned_only_at_run_time(before_block_end, name, declaration_pattern));
+        if !has_unset_scalar {
             continue;
         }
 
@@ -294,6 +332,104 @@ fn detect_begin_time_heredoc(
     }
 
     results
+}
+
+/// Names of the plain scalars that the heredocs declared in `block` interpolate.
+///
+/// Only a heredoc that is alone on its line is read, because its body then
+/// starts on the next line.
+fn interpolated_scalars<'a>(
+    code: &'a str,
+    scan_code: &str,
+    block: std::ops::Range<usize>,
+) -> Vec<&'a str> {
+    let (Some(heredoc_pattern), Some(scalar_pattern)) =
+        (compiled(&HEREDOC_DECL_PATTERN), compiled(&SCALAR_NAME_PATTERN))
+    else {
+        return Vec::new();
+    };
+
+    let mut names = Vec::new();
+    let mut line_start = block.start;
+    for line in code[block.clone()].split_inclusive('\n') {
+        let line_range = line_start..line_start + line.len();
+        line_start = line_range.end;
+        let mut declarations = heredoc_pattern.captures_iter(line).filter(|capture| {
+            capture.get(0).is_some_and(|whole| {
+                let at = line_range.start + whole.start();
+                scan_code.get(at..at + 2) == Some("<<")
+            })
+        });
+        let (Some(capture), None) = (declarations.next(), declarations.next()) else {
+            continue;
+        };
+        // Groups 2 and 5 are the forms that do not interpolate: 'EOT' and \EOT.
+        let Some(delimiter) = [3, 4, 6, 7].into_iter().find_map(|group| capture.get(group)) else {
+            continue;
+        };
+        let indented = capture.get(1).is_some_and(|tilde| !tilde.as_str().is_empty());
+        let after_declaration = line_range.start + delimiter.end();
+        let Some(body_start) = code[after_declaration..].find('\n') else {
+            continue;
+        };
+        let body = &code[after_declaration + body_start + 1..];
+        let mut body_end = None;
+        let mut cursor = 0;
+        for body_line in body.split_inclusive('\n') {
+            let text = body_line.trim_end_matches(['\n', '\r']);
+            let text = if indented { text.trim_start() } else { text };
+            if text == delimiter.as_str() {
+                body_end = Some(cursor);
+                break;
+            }
+            cursor += body_line.len();
+        }
+        let Some(body_end) = body_end else {
+            continue;
+        };
+        let body = &body[..body_end];
+
+        names.extend(scalar_pattern.captures_iter(body).filter_map(|scalar| {
+            let whole = scalar.get(0)?;
+            let name = scalar.get(1).or_else(|| scalar.get(2))?;
+            // `\$name` and `$$name` are something else, and `$name[0]`,
+            // `$name{key}` and `$name::x` belong to other variables.
+            let before = body[..whole.start()].chars().next_back();
+            let after = body[whole.end()..].chars().next();
+            (!matches!(before, Some('\\' | '$' | '@')) && !matches!(after, Some('[' | '{' | ':')))
+                .then_some(name.as_str())
+        }));
+    }
+    names
+}
+
+/// Whether the only mention of `$name` in `before` is a file-level
+/// `my $name = ...`, which has not run while the file is being compiled.
+fn is_assigned_only_at_run_time(before: &str, name: &str, declaration_pattern: &Regex) -> bool {
+    let mut mentions = before.match_indices(name).filter(|(at, _)| {
+        let starts = !before[..*at].ends_with(is_word_char);
+        starts && !before[at + name.len()..].starts_with(is_word_char)
+    });
+    let (Some((mention, _)), None) = (mentions.next(), mentions.next()) else {
+        return false;
+    };
+    declaration_pattern.captures_iter(before).any(|capture| {
+        capture.get(1).is_some_and(|declared| declared.start() == mention)
+            && capture.get(0).is_some_and(|whole| {
+                let earlier = &before[..whole.start()];
+                earlier.matches('{').count() == earlier.matches('}').count()
+            })
+    })
+}
+
+fn contains_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        !text[..at].ends_with(is_word_char) && !text[at + word.len()..].starts_with(is_word_char)
+    })
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }
 
 fn extract_heredoc_delimiter_with(pattern: Option<&Regex>, body: &str) -> HeredocDelimiter {
