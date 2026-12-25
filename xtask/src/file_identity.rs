@@ -5,6 +5,7 @@
 //! here reads it through the already-vendored `winapi` dependency instead.
 
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -89,7 +90,7 @@ pub fn windows_file_identity(path: &Path) -> Result<Option<WindowsFileIdentity>>
 }
 
 /// Reject receipt paths that would overwrite or create a protected input.
-/// Check before creating any directories. An absent file still has a name,
+/// Check before creating output directories. An absent file still has a name,
 /// including when it is reached through a symlinked parent.
 ///
 /// # Errors
@@ -97,16 +98,20 @@ pub fn windows_file_identity(path: &Path) -> Result<Option<WindowsFileIdentity>>
 /// Returns an error if an identity cannot be established, an output is not a
 /// regular file, or the output path aliases any input.
 pub fn ensure_distinct_output(out: &Path, protected: &[&Path]) -> Result<()> {
-    let (output, output_exists) = resolved_path(out)?;
+    let (output, out_suffix) = resolved_path(out)?;
+    let output_exists = out_suffix.is_empty();
     for &source in protected {
-        let (input, input_exists) = resolved_path(source).wrap_err_with(|| {
+        let (input, in_suffix) = resolved_path(source).wrap_err_with(|| {
             format!("inspecting protected evidence source {}", source.display())
         })?;
+        let input_exists = in_suffix.is_empty();
         // Creating the receipt or its parent must not supply an absent input
         // or turn an absent input directory into a regular file.
-        if output == input
-            || (!input_exists && output.starts_with(&input))
-            || (!output_exists && input.starts_with(&output))
+        if (output_exists && input_exists && output == input)
+            || (!output_exists
+                && !input_exists
+                && (output == input || same_file_identity(&output, &input)?)
+                && missing_paths_overlap(&output, &out_suffix, &in_suffix)?)
         {
             bail!(
                 "receipt output {} aliases protected evidence source {}",
@@ -130,7 +135,7 @@ pub fn ensure_distinct_output(out: &Path, protected: &[&Path]) -> Result<()> {
 
 // Canonicalize the deepest existing ancestor. A dangling symlink is an
 // existing path with unknown identity and must not be treated as absent.
-fn resolved_path(path: &Path) -> Result<(PathBuf, bool)> {
+fn resolved_path(path: &Path) -> Result<(PathBuf, Vec<OsString>)> {
     if path.as_os_str().is_empty() {
         bail!("evidence path must not be empty");
     }
@@ -142,7 +147,10 @@ fn resolved_path(path: &Path) -> Result<(PathBuf, bool)> {
             Ok(_) => break,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 suffix.push(
-                    ancestor.file_name().ok_or_else(|| eyre!("invalid path {}", path.display()))?,
+                    ancestor
+                        .file_name()
+                        .ok_or_else(|| eyre!("invalid path {}", path.display()))?
+                        .to_owned(),
                 );
                 ancestor = ancestor
                     .parent()
@@ -151,15 +159,36 @@ fn resolved_path(path: &Path) -> Result<(PathBuf, bool)> {
             Err(error) => return Err(error.into()),
         }
     }
-    let mut canonical = fs::canonicalize(ancestor)
+    let canonical = fs::canonicalize(ancestor)
         .wrap_err_with(|| format!("canonicalizing {}", ancestor.display()))?;
-    canonical.extend(suffix.iter().rev());
-    // On common case-insensitive volumes the missing suffix cannot be
-    // canonicalized. Treat ASCII case variants conservatively for comparison.
-    if cfg!(any(windows, target_os = "macos")) {
-        canonical.as_mut_os_str().make_ascii_lowercase();
+    suffix.reverse();
+    Ok((canonical, suffix))
+}
+
+// Neither missing name has an inode. Ask the destination filesystem how it
+// compares different spellings, including Unicode case and normalization.
+// Never probe at either protected path. Ambiguous or failed probes propagate.
+fn missing_paths_overlap(parent: &Path, output: &[OsString], input: &[OsString]) -> Result<bool> {
+    for (left, right) in output.iter().zip(input) {
+        if left == right {
+            continue;
+        }
+        // A Windows drive prefix must never redirect a join out of the probe.
+        for name in [left, right] {
+            if Path::new(name).file_name() != Some(name.as_os_str()) {
+                bail!("ambiguous evidence path component {name:?}");
+            }
+        }
+        let probe = tempfile::tempdir_in(parent)?;
+        fs::create_dir(probe.path().join(left))?;
+        let aliases = probe.path().join(right).try_exists()?;
+        probe.close()?;
+        if !aliases {
+            return Ok(false);
+        }
     }
-    Ok((canonical, suffix.is_empty()))
+    // All common components match. Equal paths and either prefix are unsafe.
+    Ok(true)
 }
 
 #[cfg(unix)]

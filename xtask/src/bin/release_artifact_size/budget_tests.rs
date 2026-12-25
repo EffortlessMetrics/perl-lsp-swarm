@@ -245,6 +245,37 @@ fn elf_objects_shared_libraries_and_truncated_images_are_not_executables() {
 }
 
 #[test]
+fn static_pie_requires_a_dynamic_pie_flag_before_the_terminator() {
+    use object::elf::{DF_1_PIE, DT_FLAGS_1, ET_DYN, PT_DYNAMIC};
+
+    // Two program headers, PT_LOAD and PT_DYNAMIC. No PT_INTERP.
+    let mut image = elf(1);
+    image.resize(216, 0);
+    image[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+    image[24] = 208; // entry after both dynamic entries
+    image[56] = 2;
+    image[96] = 216;
+    image[104] = 216;
+    image[120..124].copy_from_slice(&PT_DYNAMIC.to_le_bytes());
+    image[124] = 4;
+    image[128] = 176; // p_offset
+    image[136] = 176; // p_vaddr
+    image[152] = 32; // p_filesz
+    image[160] = 32; // p_memsz
+    image[168] = 8;
+    image[176..180].copy_from_slice(&DT_FLAGS_1.to_le_bytes());
+    image[184..188].copy_from_slice(&DF_1_PIE.to_le_bytes());
+    assert_eq!(
+        executable::detect(&image),
+        Some(ExecutableIdentity { format: "elf", architecture: "x86_64" })
+    );
+
+    image.copy_within(176..192, 192);
+    image[176..192].fill(0); // DT_NULL before DT_FLAGS_1
+    assert!(executable::detect(&image).is_none());
+}
+
+#[test]
 fn pe_at_a_declared_offset_beyond_512_bytes_needs_an_executable_image_and_section() {
     let mut bytes = vec![0; 0x800];
     bytes[..2].copy_from_slice(b"MZ");
@@ -329,6 +360,38 @@ fn symlinks_cannot_supply_missing_inputs_through_an_aliased_parent() -> Result<(
     symlink(&input, &dangling)?;
     assert!(xtask::file_identity::ensure_distinct_output(&input, &[&dangling]).is_err());
     assert!(!input.exists());
+    Ok(())
+}
+
+#[test]
+fn missing_evidence_names_follow_the_destination_filesystem() -> Result<()> {
+    use xtask::file_identity::ensure_distinct_output;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    for (name, alternate) in [
+        ("Ä.json", "ä.json"),
+        ("Å.json", "A\u{30a}.json"),
+        ("Σ.json", "ς.json"),
+        ("Receipt.json", "receipt.json"),
+        ("Ä.json", "ö.json"),
+    ] {
+        let input = root.join(name);
+        let output = root.join(alternate);
+        // Establish this particular volume's lookup behavior independently.
+        fs::write(&input, b"reference")?;
+        let aliases = output.try_exists()?;
+        fs::remove_file(&input)?;
+        for (out, protected) in [
+            (output.clone(), input.clone()),
+            (output.join("child"), input.clone()),
+            (input.clone(), output.join("child")),
+        ] {
+            let result = ensure_distinct_output(&out, &[&protected]);
+            assert_eq!(result.is_err(), aliases, "{name} vs {alternate}: {result:?}");
+        }
+        ensure_distinct_output(&output.join("report"), &[&input.join("source")])?;
+        assert!(fs::read_dir(root)?.next().is_none());
+    }
     Ok(())
 }
 
