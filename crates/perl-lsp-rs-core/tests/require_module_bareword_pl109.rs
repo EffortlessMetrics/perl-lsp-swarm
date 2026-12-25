@@ -88,6 +88,11 @@ fn begin_eval_require_dbi_does_not_emit_pl109() {
         pl109_for(&diags, "DBI").is_empty(),
         "BEGIN/eval require DBI must not emit PL109: {diags:?}"
     );
+
+    // The same word as an expression is still an error, so silence above is
+    // not a blanket suppression.
+    let diags = diagnostics_for(&format!("{source}my $x = DBI;\n"));
+    assert_eq!(pl109_for(&diags, "DBI").len(), 1, "{diags:?}");
 }
 
 #[test]
