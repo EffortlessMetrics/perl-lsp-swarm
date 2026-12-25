@@ -653,11 +653,18 @@ impl DebugAdapter {
                 // distinct from the text "undef" or "42".
                 "  if ($str) {{ $v=~s/([\\\\'])/\\\\$1/g; $v=~s/\\n/\\\\n/g; $v=~s/\\r/\\\\r/g; $v=~s/\\t/\\\\t/g }} ",
                 "  $v=~s/([\\x00-\\x1f\\x7f])/sprintf('\\\\x{{%02x}}',ord($1))/ge if defined $v; ",
+                // Escaping can grow a value (a control byte becomes six), so
+                // clip again in bytes, never inside a UTF-8 sequence or an
+                // escape, so one value stays within `max_scalar_bytes` + 3.
+                "  if (defined $v && length($v)>{max_bytes}) {{ $v=substr($v,0,{max_bytes}); ",
+                "    $v=~s/[\\xC0-\\xFF][\\x80-\\xBF]*\\z//; ",
+                "    $v=~s/(?<!\\\\)((?:\\\\\\\\)*)\\\\(?:x(?:\\{{[0-9a-f]*)?)?\\z/$1/; $v.='...' }} ",
                 "  $v=\"'$v'\" if $str; ",
                 "  if (length($v)>{max_kept} && length($o)+length($v)>{max_total}) {{ $v=$rt eq 'B::AV' ? 'ARRAY(0x0)' : $rt eq 'B::HV' ? 'HASH(0x0)' : '...' }} ",
                 "  $o.=\"$pv = $v\\n\" ",
             ),
             max_chars = budget.max_scalar_bytes / 4,
+            max_bytes = budget.max_scalar_bytes,
             max_total = budget.max_total_bytes,
             max_kept = 64,
             ref_text = u8::from(ref_text),
@@ -1988,6 +1995,13 @@ mod hazard_invariant_tests {
             my $surrogate_bytes = "\xed\xa0\x80";
             my $above_range = "\xf4\x90\x80\x80";
             my $surrogate_char = "\x{D800}";
+            # Escaping grows these past the byte limit after the first clip.
+            my $controls = "\x00" x 10_000;
+            my $slashes = '\\' x 10_000;
+            my $nul_mid = "a\x00b";
+            # Cut offsets 0..5 into a six-byte escape, one string each.
+            my $cut0 = "\x00" x 4096; my $cut1 = 'a' . $cut0; my $cut2 = 'aa' . $cut0;
+            my $cut3 = 'aaa' . $cut0; my $cut4 = 'aaaa' . $cut0; my $cut5 = 'aaaaa' . $cut0;
             __MANY__
             my $last_number = 424242;
             # Five 3,000-byte strings leave under 3,000 bytes of total budget, so
@@ -2032,6 +2046,50 @@ mod hazard_invariant_tests {
             .ok_or("the wide string must still be listed")?;
         assert!(wide.ends_with("...'"));
         assert!(wide.len() <= budget.max_scalar_bytes + 16, "wide clip is bounded in bytes");
+        for name in ["$controls", "$slashes"] {
+            let row = dump
+                .lines()
+                .find(|line| line.starts_with(&format!("{name} = ")))
+                .ok_or("an escaped string must still be listed")?;
+            assert!(row.ends_with("...'"), "{name} must carry the truncation marker");
+            assert!(
+                row.len() <= budget.max_scalar_bytes + 16,
+                "{name} stays inside the byte limit after escaping, got {}",
+                row.len()
+            );
+        }
+        assert!(dump.lines().any(|line| line == r"$nul_mid = 'a\x{00}b'"), "{dump:.400}");
+        // The clip never cuts inside an escape: the rows still decode to
+        // whole characters followed by the marker.
+        for (name, ch) in [("$controls", '\0'), ("$slashes", '\\')] {
+            let row =
+                dump.lines().find(|line| line.starts_with(&format!("{name} = "))).ok_or(name)?;
+            let (_, parsed) = crate::variables::VariableParser::new().parse_assignment(row)?;
+            let crate::value::PerlValue::Scalar(text) = parsed else {
+                return Err(format!("{name} must parse as a string").into());
+            };
+            let body = text.strip_suffix("...").ok_or("marker")?;
+            assert!(!body.is_empty() && body.chars().all(|c| c == ch), "{name}: {row:.80}");
+        }
+        for cut in 0..6 {
+            let name = format!("$cut{cut}");
+            let row = dump
+                .lines()
+                .find(|line| line.starts_with(&format!("{name} = ")))
+                .ok_or("every cut row must be listed")?;
+            let (_, parsed) = crate::variables::VariableParser::new().parse_assignment(row)?;
+            let crate::value::PerlValue::Scalar(text) = parsed else {
+                return Err(format!("{name} must parse as a string").into());
+            };
+            let body = text.strip_suffix("...").ok_or("marker")?;
+            let nuls = body.strip_prefix(&"a".repeat(cut)).ok_or("prefix")?;
+            assert!(
+                !nuls.is_empty() && nuls.chars().all(|c| c == '\0'),
+                "{name}: ...{}",
+                &row[row.len().saturating_sub(40)..]
+            );
+            assert!(row.len() <= budget.max_scalar_bytes + 16, "{name}: {}", row.len());
+        }
         let many_rows: Vec<&str> = dump.lines().filter(|l| l.starts_with("$many")).collect();
         assert_eq!(many_rows.len(), 80, "an exhausted total budget must not drop locals");
         assert!(
