@@ -35,6 +35,41 @@ fn wait_for_symbol(client: &mut RealProcessClient, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Windows gives the main thread 1 MiB, so `--check` and `--check-project`
+/// must not parse on it. `ulimit -s` reproduces that stack on Unix.
+#[cfg(unix)]
+#[test]
+fn deep_files_do_not_kill_the_check_commands_on_a_small_main_stack() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("deep.pl");
+    let (blocks, parens) = (190, 100);
+    std::fs::write(
+        &file,
+        format!(
+            "{}{}1{};{}\n",
+            "{".repeat(blocks),
+            "(".repeat(parens),
+            ")".repeat(parens),
+            "}".repeat(blocks)
+        ),
+    )?;
+    for (mode, target) in [("--check", file.as_path()), ("--check-project", dir.path())] {
+        let output = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "ulimit -s 1024 && exec \"$0\" \"$@\"",
+                env!("CARGO_BIN_EXE_perllsp"),
+                mode,
+            ])
+            .arg(target)
+            .output()?;
+        // The file hits a nesting limit, so it fails the check. A stack overflow
+        // is a signal instead, which leaves no exit code.
+        ensure!(output.status.code() == Some(1), "{mode}: {output:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn deep_workspace_files_do_not_kill_the_server() -> Result<()> {
     let mut client = RealProcessClient::spawn_exact()?;
