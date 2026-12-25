@@ -1,0 +1,13 @@
+project: product
+component: Performance and reliability
+kind: Fixed
+body: >-
+  A Perl file with a very long expression (about 2,000 chained operators) or
+  very deep nesting no longer crashes the language server, even when the file
+  is only part of the workspace. A file nested deeper than 1,024 levels gets a
+  warning and is not analyzed.
+time: 2026-12-25T02:00:00Z
+custom:
+  PR: 19853
+  Slug: deep-expression-crash
+  Breaking: "no"
