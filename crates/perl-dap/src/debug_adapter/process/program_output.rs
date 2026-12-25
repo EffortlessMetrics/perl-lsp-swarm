@@ -63,7 +63,9 @@ const PRELUDE: &str = r#"BEGIN {
         # at this depth, DB::sub would print it here, and so call this again.
         $doret = -2;
 
-        my $text = join(defined $, ? $, : '', @_) . (defined $\ ? $\ : '');
+        # The program's `$,` and `$\` are for its own output. Here they would
+        # break up the lines that the adapter reads.
+        my $text = join '', @_;
         return 1 unless length $text;
         local ($!, $,, $\);
 

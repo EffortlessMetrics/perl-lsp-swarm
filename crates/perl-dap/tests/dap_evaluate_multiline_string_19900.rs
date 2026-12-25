@@ -46,6 +46,8 @@ struct Client {
     stdin: ChildStdin,
     messages: Receiver<Value>,
     seq: i64,
+    /// What the program printed.
+    printed: String,
 }
 
 impl Client {
@@ -68,7 +70,52 @@ impl Client {
                 }
             }
         });
-        Ok(Self { child, stdin, messages, seq: 0 })
+        Ok(Self { child, stdin, messages, seq: 0, printed: String::new() })
+    }
+
+    /// Run `source` to `line`. Returns the innermost frame too.
+    fn stopped_at(source: &str, line: i64) -> Result<(Self, Value, tempfile::TempDir)> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let program = root.join("program.pl");
+        fs::write(&program, source)?;
+        let mut client = Self::start(&root)?;
+        client.request("initialize", json!({ "adapterID": "perl-dap" }))?;
+        client
+            .request("launch", json!({ "program": program, "cwd": root, "stopOnEntry": false }))?;
+        client.request(
+            "setBreakpoints",
+            json!({ "source": { "path": program }, "breakpoints": [{ "line": line }] }),
+        )?;
+        client.request("configurationDone", json!({}))?;
+        let thread = client.wait_for("stopped")?["threadId"].clone();
+        let frames = client.request("stackTrace", json!({ "threadId": thread }))?;
+        let frame = frames["stackFrames"][0]["id"].clone();
+        Ok((client, frame, directory))
+    }
+
+    fn watch(&mut self, frame: &Value, expression: &str) -> Result<String> {
+        let body = self.request(
+            "evaluate",
+            json!({ "expression": expression, "frameId": frame, "context": "watch" }),
+        )?;
+        Ok(body["result"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Continue to the end. Returns what the program printed.
+    fn finish(mut self) -> Result<String> {
+        self.request("continue", json!({ "threadId": 1 }))?;
+        self.wait_for("terminated")?;
+        Ok(self.printed.clone())
+    }
+
+    /// The next message, keeping what the program printed.
+    fn next_message(&mut self) -> Result<Value> {
+        let message = self.messages.recv_timeout(MESSAGE_TIMEOUT).map_err(|e| anyhow!("{e}"))?;
+        if message["event"] == "output" && message["body"]["category"] == "stdout" {
+            self.printed.push_str(message["body"]["output"].as_str().unwrap_or_default());
+        }
+        Ok(message)
     }
 
     fn request(&mut self, command: &str, arguments: Value) -> Result<Value> {
@@ -80,8 +127,7 @@ impl Client {
         write!(self.stdin, "Content-Length: {}\r\n\r\n{request}", request.len())?;
         self.stdin.flush()?;
         loop {
-            let message =
-                self.messages.recv_timeout(MESSAGE_TIMEOUT).map_err(|e| anyhow!("{e}"))?;
+            let message = self.next_message()?;
             if message["type"] == "response" && message["request_seq"] == self.seq {
                 if message["success"] != true {
                     bail!("{command} failed: {message}");
@@ -91,15 +137,14 @@ impl Client {
         }
     }
 
-    fn wait_stopped(&mut self) -> Result<Value> {
+    fn wait_for(&mut self, event: &str) -> Result<Value> {
         loop {
-            let message =
-                self.messages.recv_timeout(MESSAGE_TIMEOUT).map_err(|e| anyhow!("{e}"))?;
-            if message["event"] == "stopped" {
+            let message = self.next_message()?;
+            if message["event"] == event {
                 return Ok(message["body"].clone());
             }
             if message["event"] == "terminated" {
-                bail!("terminated before stopping");
+                bail!("terminated before {event}");
             }
         }
     }
@@ -120,24 +165,8 @@ fn watching_a_string_with_newlines_shows_the_whole_value() -> Result<()> {
         );
         return Ok(());
     }
-    let directory = tempfile::tempdir()?;
-    let root = directory.path().canonicalize()?;
-    let program = root.join("program.pl");
-    fs::write(
-        &program,
-        "my $v = \"ab\\ncd\\n\";\nmy $nl = \"\\n\\n\";\nmy $plain = 'it\\'s';\nmy @l = (1, \"x\\ny\");\nmy $z = 1;\n",
-    )?;
-    let mut client = Client::start(&root)?;
-    client.request("initialize", json!({ "adapterID": "perl-dap" }))?;
-    client.request("launch", json!({ "program": program, "cwd": root, "stopOnEntry": false }))?;
-    client.request(
-        "setBreakpoints",
-        json!({ "source": { "path": program }, "breakpoints": [{ "line": 5 }] }),
-    )?;
-    client.request("configurationDone", json!({}))?;
-    let thread = client.wait_stopped()?["threadId"].clone();
-    let frames = client.request("stackTrace", json!({ "threadId": thread }))?;
-    let frame = frames["stackFrames"][0]["id"].clone();
+    let source = "my $v = \"ab\\ncd\\n\";\nmy $nl = \"\\n\\n\";\nmy $plain = 'it\\'s';\nmy @l = (1, \"x\\ny\");\nmy $z = 1;\n";
+    let (mut client, frame, _directory) = Client::stopped_at(source, 5)?;
     let mut evaluate = |expression: &str, context: &str| -> Result<String> {
         // Only the REPL lines that change the dumper's settings need this.
         let body = client.request(
@@ -164,5 +193,52 @@ fn watching_a_string_with_newlines_shows_the_whole_value() -> Result<()> {
     evaluate("$dumpvar::tick = q(')", "repl")?;
     assert_eq!(evaluate("$DB::dap_saved_tick", "watch")?, r"'\''", "user's tick is kept");
     assert_eq!(evaluate("$DB::dap_saved_unctrl", "watch")?, "'unctrl'", "user's unctrl is kept");
+    Ok(())
+}
+
+/// A failing watch is no failure of the program, so its handler stays out.
+#[test]
+fn a_failing_watch_does_not_call_the_programs_die_handler() -> Result<()> {
+    if !perl_available() {
+        eprintln!("SKIP a_failing_watch_does_not_call_the_programs_die_handler: no perl");
+        return Ok(());
+    }
+    let source = "\
+$SIG{__DIE__} = sub { print \"handler: @_\"; exit 3 };
+my $none;
+print \"end\\n\";
+die \"real\\n\";
+";
+    let (mut client, frame, _directory) = Client::stopped_at(source, 3)?;
+    let error = client.watch(&frame, "$none->name").err().context("the watch must fail")?;
+    assert!(error.to_string().contains("undefined value"), "{error}");
+    assert_eq!(client.watch(&frame, "1 + 1")?, "2");
+    // The handler is back for the program's own failure.
+    assert_eq!(client.finish()?.replace("\r\n", "\n"), "end\nhandler: real\n");
+    Ok(())
+}
+
+/// `$,` and `$\` belong to what the program prints, not to the debugger.
+#[test]
+fn watching_works_while_the_program_sets_output_separators() -> Result<()> {
+    if !perl_available() {
+        eprintln!("SKIP watching_works_while_the_program_sets_output_separators: no perl");
+        return Ok(());
+    }
+    for separator in ["n", "!\\n"] {
+        let source = format!("$, = '-'; $\\ = \"{separator}\";\nmy @l = (1, 2);\nprint @l;\n");
+        let (mut client, frame, _directory) = Client::stopped_at(&source, 3)?;
+        let scopes = client.request("scopes", json!({ "frameId": frame }))?;
+        for scope in scopes["scopes"].as_array().context("no scopes")? {
+            client.request(
+                "variables",
+                json!({ "variablesReference": scope["variablesReference"] }),
+            )?;
+        }
+        assert_eq!(client.watch(&frame, "@l")?, "(1, 2)", "{separator}");
+        assert_eq!(client.watch(&frame, "$l[1]")?, "2", "{separator}");
+        let expected = format!("1-2{}", separator.replace("\\n", "\n"));
+        assert_eq!(client.finish()?.replace("\r\n", "\n"), expected);
+    }
     Ok(())
 }
