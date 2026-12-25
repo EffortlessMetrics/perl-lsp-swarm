@@ -44,10 +44,7 @@ impl InlayHintsProvider {
         to_pos16: &impl Fn(usize) -> (u32, u32),
         range: Option<Range>,
     ) -> Vec<InlayHint> {
-        parameter_hints(ast, to_pos16, range)
-            .into_iter()
-            .filter_map(json_hint_to_model)
-            .collect()
+        parameter_hints(ast, to_pos16, range).into_iter().filter_map(json_hint_to_model).collect()
     }
 
     /// Generate trivial type hints.
@@ -131,21 +128,15 @@ pub fn parameter_hints_with_resolver(
         _ => {}
     });
 
-    let mut hints = impl_inlay_hints::parameter_hints_with_resolver(
-        ast,
-        to_pos16,
-        range,
-        method_resolver,
-    );
+    let mut hints =
+        impl_inlay_hints::parameter_hints_with_resolver(ast, to_pos16, range, method_resolver);
 
     // Remove only legacy hints attached to output-builtin FunctionCall
     // arguments. Same-named method hints occupy their own source positions and
     // remain intact.
     hints.retain(|hint| {
-        let Some(function_name) = hint
-            .get("data")
-            .and_then(|data| data.get("functionName"))
-            .and_then(Value::as_str)
+        let Some(function_name) =
+            hint.get("data").and_then(|data| data.get("functionName")).and_then(Value::as_str)
         else {
             return true;
         };
@@ -174,27 +165,11 @@ pub fn parameter_hints_with_resolver(
                 return;
             }
 
-            push_role_hint(
-                &mut hints,
-                method,
-                "filehandle",
-                0,
-                object,
-                to_pos16,
-                range,
-            );
+            push_role_hint(&mut hints, method, "filehandle", 0, object, to_pos16, range);
             if kind == OutputBuiltin::Printf
                 && let Some(format) = args.first()
             {
-                push_role_hint(
-                    &mut hints,
-                    method,
-                    "format",
-                    1,
-                    format,
-                    to_pos16,
-                    range,
-                );
+                push_role_hint(&mut hints, method, "format", 1, format, to_pos16, range);
             }
         }
         NodeKind::FunctionCall { name, args } => {

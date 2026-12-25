@@ -48,8 +48,7 @@ fn ordinary_output_calls_do_not_guess_filehandle_roles() -> TestResult {
 
 #[test]
 fn parser_preserved_output_handles_receive_exact_roles() -> TestResult {
-    let source =
-        r#"print STDERR "x"; print $fh "x"; print { $fh } "x"; printf $out "%s", $value;"#;
+    let source = r#"print STDERR "x"; print $fh "x"; print { $fh } "x"; printf $out "%s", $value;"#;
     let ast = ast_for(source)?;
     let hints = parameter_hints(&ast, &offset_position, None);
     let actual = labels(&hints);
@@ -65,9 +64,10 @@ fn parser_preserved_output_handles_receive_exact_roles() -> TestResult {
         "the explicit-handle printf format operand should be labeled exactly: {hints:#?}"
     );
 
-    for hint in hints.iter().filter(|hint| {
-        matches!(inlay_hint_label_str(hint), Some("filehandle:") | Some("format:"))
-    }) {
+    for hint in hints
+        .iter()
+        .filter(|hint| matches!(inlay_hint_label_str(hint), Some("filehandle:") | Some("format:")))
+    {
         assert!(hint.get("label").is_some_and(Value::is_array));
         assert_eq!(
             hint.get("data")
@@ -143,10 +143,8 @@ fn exact_output_roles_respect_the_requested_range() -> TestResult {
         "range end is exclusive and must exclude the handle-start hint"
     );
 
-    let handle_range = Range::new(
-        Position::new(0, handle_offset),
-        Position::new(0, source.len() as u32),
-    );
+    let handle_range =
+        Range::new(Position::new(0, handle_offset), Position::new(0, source.len() as u32));
     let included = parameter_hints(&ast, &offset_position, Some(handle_range));
     assert!(labels(&included).contains(&"filehandle:"));
     Ok(())
