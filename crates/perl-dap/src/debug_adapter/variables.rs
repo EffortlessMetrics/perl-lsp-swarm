@@ -544,9 +544,11 @@ impl DebugAdapter {
                 "      else {{ $v='REF' }} ",
                 "    }} ",
                 // A number that was also used as a string (before Perl 5.36,
-                // interpolating it sets POK) stays an unquoted number.
+                // interpolating it sets POK) stays an unquoted number, but only when
+                // its text is exactly what the number prints as (not `1.50`, `-0`
+                // or more digits than a double keeps). `0+` runs on a copy.
                 "    elsif ($f & B::SVf_POK()) {{ $v=eval{{$s->PV}}; $str=defined $v; $v//='undef'; ",
-                "      $str=0 if $str && ($f & (B::SVf_IOK()|B::SVf_NOK())) && $v=~/\\A-?(?:0|[1-9]\\d*)(?:\\.\\d+)?\\z/ }} ",
+                "      if ($str && ($f & (B::SVf_IOK()|B::SVf_NOK())) && $v=~/\\A-?(?:0|[1-9]\\d*)(?:\\.\\d+)?\\z/) {{ my $c=$v; no warnings; $str=0 if $c eq 0+$c }} }} ",
                 // `B::IV`/`B::NV` call SvIV/SvNV, which run get-magic and so
                 // FETCH a tied scalar (user code). For a tied scalar only, read
                 // the raw IVX/NVX slots: it shows its last cached value. Other
@@ -1307,7 +1309,7 @@ mod hazard_invariant_tests {
             our $big = 18446744073709551615; our $line_no = $.;
             our $obj = bless {}, 'My::Obj'; our $href = {}; our $cref = sub { 1 };
             our $multi = "first\n\$pkg = SPOOFED"; our $lead = '  lead '; our $word = 'undef';
-            our $q = "a'b\\c\r\t\\"; our $dual = "42"; my $as_num = $dual + 0;
+            our $q = "a\\nb\\\\c'd\\"; our $ctl = "\r\t"; our $d150 = "1.50"; my $n150 = $d150 + 0; our $dual = "42"; my $as_num = $dual + 0;
             'x' =~ /(x)/;
             { no strict 'refs'; ${"Probe::_<fake.pl"} = 'src'; @{"Probe::_<fake.pl"} = (1);
               ${"Probe::zz$_"} = $_ for 1 .. 600;
@@ -1351,11 +1353,16 @@ mod hazard_invariant_tests {
         assert!(dump.lines().any(|l| l == "$lead = '  lead '"), "spaces survive: {dump}");
         assert!(dump.lines().any(|l| l == "$word = 'undef'"), "the text undef stays text: {dump}");
         assert!(dump.lines().any(|l| l == "$dual = 42"), "a number used as a string: {dump}");
+        assert!(
+            dump.lines().any(|l| l == "$d150 = '1.50'"),
+            "1.50 is not the number's text: {dump}"
+        );
+        assert!(dump.lines().any(|l| l == r"$ctl = '\r\t'"), "CR and tab are escaped: {dump}");
         let q = dump.lines().find(|l| l.starts_with("$q = ")).ok_or("$q must be listed")?;
         let (_, parsed) = crate::variables::VariableParser::new().parse_assignment(q)?;
         assert_eq!(
             parsed,
-            crate::value::PerlValue::Scalar("a'b\\c\r\t\\".to_string()),
+            crate::value::PerlValue::Scalar("a\\nb\\\\c'd\\".to_string()),
             "quotes, backslashes and control characters round-trip: {q}"
         );
         assert_eq!(dump.lines().count(), 256, "rows are capped in name order");
