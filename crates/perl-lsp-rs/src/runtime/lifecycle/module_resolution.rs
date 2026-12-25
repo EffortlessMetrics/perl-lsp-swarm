@@ -3317,4 +3317,36 @@ use Overlay::OpenDoc;
         );
         Ok(())
     }
+
+    /// An open document needs no filesystem budget, so it still answers when the
+    /// search of the caller's folder runs out of time (#19838).
+    #[test]
+    fn an_open_module_answers_after_the_folder_search_times_out()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let own = perl_uri::fs_path_to_uri(temp.path())?;
+        let open = perl_uri::fs_path_to_uri(temp.path().join("lib/Fresh.pm"))?;
+        let roots = [perl_module::IncRoot {
+            kind: perl_module::IncRootKind::WorkspaceRelative,
+            path: "lib".into(),
+            precedence: 0,
+            source: "test".to_string(),
+        }];
+        let resolve = |open_documents: &[String]| {
+            resolve_module_uri_for_folder(
+                "Fresh",
+                &own,
+                open_documents,
+                std::slice::from_ref(&own),
+                &roots,
+                Duration::ZERO,
+            )
+        };
+        assert_eq!(resolve(&[]), ModuleUriResolution::TimedOut);
+        assert_eq!(
+            resolve(std::slice::from_ref(&open)),
+            ModuleUriResolution::Resolved(open.clone())
+        );
+        Ok(())
+    }
 }
