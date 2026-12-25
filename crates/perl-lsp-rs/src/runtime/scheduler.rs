@@ -1383,10 +1383,9 @@ impl Scheduler {
             };
             if let Ok(freshness) = &admitted
                 && answers_from_parse(&method)
+                && let Some(reason) = Self::stale_read_reason(&srv, freshness.as_ref())
             {
-                if let Some(reason) = Self::stale_read_reason(&srv, freshness.as_ref()) {
-                    admitted = Err(reason);
-                }
+                admitted = Err(reason);
             }
             let freshness = match admitted {
                 Ok(freshness) => freshness,
