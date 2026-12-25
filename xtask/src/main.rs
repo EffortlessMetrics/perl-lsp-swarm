@@ -66,11 +66,11 @@ use tasks::{
     protocol_type_substrate_matrix, provider_confidence_matrix, provider_promotion_ledger,
     publication_facts, publish, publish_closure, publish_manifest_check, publish_receipts,
     quality_baseline, quality_gate, queue_health, queue_snapshot, quickorm_api_matrix, receipts,
-    release, release_artifact_check, release_candidate_artifacts, release_evidence, release_notes,
-    release_trust_invariants, release_turnkey, repo_hygiene, repository_topology, ripr_evidence,
-    rust_small_proof, seam_diff, semantic_inline_next_edit, semantic_inline_receipts,
-    semantic_scorecard, semantic_shadow_compare, semantic_token_classes, session_receipt,
-    shadow_parity, srp_microcrates, standalone_diagnostics, standalone_vectors,
+    release, release_artifact_check, release_authority_graph, release_candidate_artifacts,
+    release_evidence, release_notes, release_trust_invariants, release_turnkey, repo_hygiene,
+    repository_topology, ripr_evidence, rust_small_proof, seam_diff, semantic_inline_next_edit,
+    semantic_inline_receipts, semantic_scorecard, semantic_shadow_compare, semantic_token_classes,
+    session_receipt, shadow_parity, srp_microcrates, standalone_diagnostics, standalone_vectors,
     supported_editor_inline_smoke, swarm_agent_roster, swarm_summary, sync_release_docs,
     targeted_checks, test, test_lsp, train_edge_contract, unwired_scan, update_homebrew,
     update_status, ux_regression_receipt, ux_scorecard, validate_workspace_exclusions,
@@ -4345,6 +4345,20 @@ enum ReleaseCommand {
         #[arg(long)]
         allow_partial: bool,
     },
+    /// Classify every job a bound release dispatch can reach by its public
+    /// mutation authority (`release_authority_graph.v1`, #9416). Source
+    /// evidence only; fails unless no reachable job holds public authority.
+    AuthorityGraph {
+        /// Dispatch workflow to bind, relative to the repository root.
+        #[arg(long, default_value = ".github/workflows/release.yml")]
+        workflow: PathBuf,
+        /// A `workflow_dispatch` input binding, `name=value`; repeatable.
+        #[arg(long = "input")]
+        input: Vec<String>,
+        /// Write the JSON report here instead of standard output.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Freeze one content-addressed no-publish candidate artifact packet
     /// (`release_candidate_artifacts.v1`, #9092). Hashes already-packaged
     /// files; does not rebuild or publish.
@@ -6573,6 +6587,9 @@ fn run_cli(cli: Cli) -> Result<()> {
                     version,
                     allow_partial,
                 })
+            }
+            ReleaseCommand::AuthorityGraph { workflow, input, output } => {
+                release_authority_graph::run(workflow, input, output)
             }
             ReleaseCommand::FreezeCandidateArtifacts {
                 staging,
