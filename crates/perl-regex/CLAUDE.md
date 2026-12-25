@@ -71,6 +71,6 @@ assert!(!validator.detects_code_execution("(?:foo)"));
 
 - This crate validates regex safety/complexity, not full Perl regex syntax
 - Actual regex execution is handled by Perl at runtime
-- Nested quantifier detection is heuristic-based, not a full regex parse
+- Nested quantifier detection is heuristic-based, not a full regex parse; `validator/repetition_ambiguity.rs` clears a group only when it proves that a text splits one way
 - `RegexValidator` implements `Default` (delegates to `new()`)
 - No internal workspace dependencies -- only external dep is `thiserror`

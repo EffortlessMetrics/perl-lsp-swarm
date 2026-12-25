@@ -140,7 +140,7 @@
 //!
 //! | Code | Severity | Description |
 //! |------|----------|-------------|
-//! | `PL306` | Warning | `->method` missing from the receiver class's known method table — in-file tables first, then the workspace MRO index behind a `known_package` gate |
+//! | `PL306` | Warning | `->method` that the receiver class provably lacks: the class and its ancestors are fully visible in this file, and nothing there or in the workspace index could supply the method |
 //!
 //! ## Stray POD `=cut` (`stray_pod_cut.rs`)
 //!
@@ -166,6 +166,7 @@
 //! - Diagnostic tags (Deprecated, Unnecessary) for IDE rendering
 
 pub mod common_mistakes;
+mod constructor_shape;
 pub mod deprecated;
 /// Duplicate hash key detection (PL408)
 pub mod duplicate_hash_keys;

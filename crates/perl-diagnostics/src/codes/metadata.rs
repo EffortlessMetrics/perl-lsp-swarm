@@ -432,9 +432,9 @@ impl DiagnosticCode {
                 `$dbh->prepare('... WHERE id = ?')->execute($user_id)`.",
             ),
             Self::SecuritySubstitutionEval => Some(
-                "The `e`/`ee` modifier evaluates the substitution replacement as Perl code, \
-                like string `eval`. Compute the replacement without `/e`, or keep untrusted \
-                input out of the evaluated expression.",
+                "The `ee` modifier evaluates the result of the substitution replacement as Perl \
+                code, like string `eval`. Compute the replacement with a single `/e`, or keep \
+                untrusted input out of the evaluated result.",
             ),
             Self::SecurityEmbeddedRegexCode => Some(
                 "An embedded `(?{ ... })` or `(??{ ... })` block runs Perl code while \
@@ -458,8 +458,9 @@ impl DiagnosticCode {
                 Extract the heredoc content into a variable before the format.",
             ),
             Self::HeredocInBegin => Some(
-                "Heredocs inside `BEGIN` blocks may behave unexpectedly due to \
-                compile-time execution. Move the heredoc outside the BEGIN block.",
+                "A `BEGIN` block runs before the assignments above it, so this heredoc \
+                interpolates an undefined variable. Assign the variable inside the BEGIN \
+                block, or move the heredoc out of it.",
             ),
             Self::HeredocDynamicDelimiter => Some(
                 "The heredoc delimiter contains a variable, making it dynamic. \

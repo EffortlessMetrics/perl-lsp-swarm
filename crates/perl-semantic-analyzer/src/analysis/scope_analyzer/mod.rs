@@ -2815,6 +2815,50 @@ mod tests_feature_keyword_gate {
         );
     }
 
+    /// Modules whose `import` enables a feature bundle enable `say` (#19913).
+    #[test]
+    fn say_after_module_that_enables_the_bundle_is_clean() {
+        for code in [
+            "use Mojo::Base -strict;\nsay \"hello\";\n",
+            "use Mojo::Base -strict, -signatures;\nsub f { say \"hello\" }\n",
+            "package Foo;\nuse Mojo::Base 'Bar';\nsub f { my $x = shift; if ($x) { say $x } }\n",
+            "package Foo { use Mojo::Base -base; sub f { say \"hello\" } }\n",
+            "use Mojo::Base qw(-base);\nsay \"hello\";\n",
+            "use Mojolicious::Lite;\nget '/' => sub { say \"hello\" };\n",
+            "use Modern::Perl;\nsay \"hello\";\n",
+            "use Modern::Perl '2018';\nsay \"hello\";\n",
+        ] {
+            let issues = analyze(code);
+            assert!(
+                feature_gate_issues(&issues, "say").is_empty(),
+                "the import enables say in:\n{code}\ngot: {issues:?}"
+            );
+        }
+    }
+
+    /// The same modules leave `say` disabled when nothing is imported, before
+    /// the `use`, and outside its block; other modules never enable it (#19913).
+    #[test]
+    fn say_without_an_enabling_import_stays_flagged() {
+        for code in [
+            "use Mojo::Base;\nsay \"hello\";\n",
+            "use Mojo::Base ();\nsay \"hello\";\n",
+            "use Mojo::Base qw();\nsay \"hello\";\n",
+            "use Mojo::Base 9.0;\nsay \"hello\";\n",
+            "say \"hello\";\nuse Mojo::Base -strict;\n",
+            "{ use Mojo::Base -strict; }\nsay \"hello\";\n",
+            "package Foo { use Mojo::Base -base; }\nsay \"hello\";\n",
+            "use Moo;\nsay \"hello\";\n",
+            "use Mojo::UserAgent;\nsay \"hello\";\n",
+        ] {
+            let issues = analyze(code);
+            assert!(
+                !feature_gate_issues(&issues, "say").is_empty(),
+                "nothing enables say in:\n{code}\ngot: {issues:?}"
+            );
+        }
+    }
+
     /// De-duplication guard (#2584 review): when a version pragma is declared but
     /// too low to enable `say` (`use v5.8;`), the scope-analyzer gate stands down
     /// so the `version_compat` lint (`PL900`) owns the diagnostic — otherwise the

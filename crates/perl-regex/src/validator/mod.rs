@@ -6,6 +6,7 @@ mod code_execution;
 mod complexity;
 mod config;
 mod nested_quantifier;
+mod repetition_ambiguity;
 
 #[cfg(test)]
 mod analysis_contract_tests;

@@ -1,7 +1,9 @@
+use super::repetition_ambiguity::repetition_is_unambiguous;
 use crate::syntax::event::{RegexEventKind, RegexEventStream, RegexGroupKind, RegexQuantifierMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GroupFrame {
+    open_index: usize,
     has_backtracking_quantifier: bool,
     is_atomic: bool,
 }
@@ -10,18 +12,28 @@ struct GroupFrame {
 enum LastAtom {
     None,
     Other,
-    Group { has_backtracking_quantifier: bool, is_atomic: bool },
+    Group {
+        /// Indexes of the group's `GroupOpen` and `GroupClose` events.
+        span: (usize, usize),
+        has_backtracking_quantifier: bool,
+        is_atomic: bool,
+    },
 }
 
-pub(crate) fn find_nested_quantifiers(stream: &RegexEventStream) -> Vec<usize> {
+/// Offsets of quantifiers that repeat a group with a backtracking quantifier
+/// inside, unless the group provably splits any text in only one way.
+///
+/// `pattern` is the text that `stream` was parsed from.
+pub(crate) fn find_nested_quantifiers(pattern: &str, stream: &RegexEventStream) -> Vec<usize> {
     let mut group_stack = Vec::new();
     let mut last_atom = LastAtom::None;
     let mut findings = Vec::new();
 
-    for event in &stream.events {
+    for (index, event) in stream.events.iter().enumerate() {
         match event.kind {
             RegexEventKind::GroupOpen(kind) => {
                 group_stack.push(GroupFrame {
+                    open_index: index,
                     has_backtracking_quantifier: false,
                     is_atomic: matches!(kind, RegexGroupKind::Atomic),
                 });
@@ -34,16 +46,27 @@ pub(crate) fn find_nested_quantifiers(stream: &RegexEventStream) -> Vec<usize> {
                     if has_backtracking_quantifier && let Some(parent) = group_stack.last_mut() {
                         parent.has_backtracking_quantifier = true;
                     }
-                    last_atom =
-                        LastAtom::Group { has_backtracking_quantifier, is_atomic: frame.is_atomic };
+                    last_atom = LastAtom::Group {
+                        span: (frame.open_index, index),
+                        has_backtracking_quantifier,
+                        is_atomic: frame.is_atomic,
+                    };
                 } else {
                     last_atom = LastAtom::None;
                 }
             }
             RegexEventKind::Quantifier(quantifier) => {
-                if let LastAtom::Group { has_backtracking_quantifier: true, .. } = last_atom
+                if let LastAtom::Group {
+                    span: (open, close),
+                    has_backtracking_quantifier: true,
+                    ..
+                } = last_atom
                     && quantifier.repeats_atom()
                     && !matches!(quantifier.mode, RegexQuantifierMode::Possessive)
+                    && !stream
+                        .events
+                        .get(open..=close)
+                        .is_some_and(|group| repetition_is_unambiguous(pattern, group, quantifier))
                 {
                     findings.push(event.range.start);
                 }
