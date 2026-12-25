@@ -49,6 +49,43 @@ def zero(value):
     return type(value) is int and value == 0
 
 
+def agrees_with_pull(run, pull):
+    """The API may stop listing closed PRs. A present association must agree."""
+    try:
+        n = pull["number"]
+        base, head = pull["base"], pull["head"]
+        return (
+            run["event"] == "pull_request" and positive(n)
+            and run["display_title"] == f"Admission PR {n} @ {run['head_sha']}"
+            and base["ref"] == "main" and head["ref"] == run["head_branch"]
+            and head["sha"] == run["head_sha"]
+            and all(positive(side["repo"]["id"]) and side["repo"]["id"] == run["repository"]["id"]
+                    for side in (base, head))
+        )
+    except (KeyError, TypeError):
+        return False
+
+
+def native_registration(run):
+    """Optional identity for charging earlier work. Never reconstruct it from a path."""
+    registration = run.get("workflow_id")
+    source = run.get("head_repository")
+    pulls = run.get("pull_requests", [])
+    if (
+        run["path"] == WORKFLOW and run["run_attempt"] == 1 and positive(registration)
+        and isinstance(source, dict) and positive(source.get("id"))
+        and source["id"] == run["repository"]["id"]
+        and isinstance(pulls, list)
+        and (not pulls or (len(pulls) == 1 and agrees_with_pull(run, pulls[0])))
+        and (run["event"] == "pull_request" or (
+            run["event"] == "merge_group"
+            and run.get("display_title") == "Qualification @ " + run["head_sha"]
+        ))
+    ):
+        return registration
+    return None
+
+
 def unassigned_cancellation(job):
     return (
         job["conclusion"] == "cancelled"
@@ -98,6 +135,7 @@ class Collection:
         self.partitions = []
         self.runs = {}
         self.disputed = set()
+        self.cost_disputes = set()
         self.repo_id = None
         self.jobs = {}
         self.overlaps = 0
@@ -168,6 +206,8 @@ class Collection:
                 for k in fields
             ):
                 raise ValueError("conflicting run identity")
+            if native_registration(previous) != native_registration(run):
+                self.cost_disputes.add(rid)
             self.overlaps += 1
         else:
             self.runs[rid] = run
@@ -332,6 +372,7 @@ class Collection:
             "bucket": bucket(run),
             "event": run["event"],
             "workflow": run["path"],
+            "native_registration": None if rid in self.cost_disputes else native_registration(run),
             "head": run["head_sha"],
             "admission_number": (
                 int(binding[1])

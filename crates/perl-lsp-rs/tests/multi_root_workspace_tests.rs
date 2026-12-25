@@ -12,10 +12,8 @@
 //! - Ordered scope resolution
 //! - Folder-aware ranking
 //!
-//! NOTE: These tests are designed to verify the implementation of multi-root
-//! workspace features. Some tests may fail if the feature is not yet fully
-//! implemented. The tests use best-effort assertions and provide clear error
-//! messages about what's expected vs. what's currently working.
+//! Each wire fixture must observe its own indexed files before checking
+//! cross-folder behavior. Missing responses and protocol errors fail the test.
 #![cfg(all(feature = "workspace", feature = "expose_lsp_test_api"))]
 // All tests in this file are gated behind
 // `cfg(all(feature = "workspace", feature = "expose_lsp_test_api"))`. When
@@ -28,7 +26,7 @@
 
 mod support;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 use support::lsp_harness::LspHarness;
 use support::test_workspace::TempWorkspace;
@@ -142,7 +140,161 @@ fn request_timeout() -> Duration {
     let is_ci = std::env::var("CI").is_ok() || std::env::var("GITHUB_ACTIONS").is_ok();
     if is_ci { Duration::from_secs(5) } else { Duration::from_secs(2) }
 }
+// An unrelated workspace can also answer workspace/symbol successfully.
+// Check the root, file and a real symbol from each fixture in the same reply.
+#[derive(Debug)]
+struct IndexedFolder<'a> {
+    name: &'static str,
+    uri: &'a str,
+    file: String,
+    symbol: &'static str,
+}
 
+fn folder<'a>(
+    name: &'static str,
+    uri: &'a str,
+    file: &str,
+    symbol: &'static str,
+) -> IndexedFolder<'a> {
+    IndexedFolder { name, uri, file: format!("{uri}/{file}"), symbol }
+}
+
+fn index_matches(symbols: &[Value], required: &[IndexedFolder<'_>], removed: Option<&str>) -> bool {
+    if let Some(root) = removed {
+        let prefix = format!("{root}/");
+        if symbols.iter().any(|item| {
+            item.get("workspaceFolderUri").and_then(Value::as_str) == Some(root)
+                || item
+                    .pointer("/location/uri")
+                    .and_then(Value::as_str)
+                    .is_some_and(|uri| uri.starts_with(&prefix))
+        }) {
+            return false;
+        }
+    }
+    !required.is_empty()
+        && required.iter().all(|probe| {
+            symbols.iter().any(|item| {
+                item.get("name").and_then(Value::as_str) == Some(probe.symbol)
+                    && item.get("workspaceFolderUri").and_then(Value::as_str) == Some(probe.uri)
+                    && item.pointer("/location/uri").and_then(Value::as_str)
+                        == Some(probe.file.as_str())
+            })
+        })
+}
+
+fn wait_for_index(
+    harness: &mut LspHarness,
+    required: &[IndexedFolder<'_>],
+    removed: Option<&str>,
+) -> TestResult {
+    const POLL: Duration = Duration::from_millis(10);
+    let deadline = std::time::Instant::now() + indexing_timeout();
+    let missing = || format!("index did not reach {required:?}, removed {removed:?}");
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining < POLL {
+            return Err(missing().into());
+        }
+        // The harness rounds requests of at least two seconds up to as
+        // much as twelve in CI. Do not let that floor extend this poll.
+        let timeout = if remaining >= Duration::from_secs(12) {
+            request_timeout()
+        } else {
+            remaining.min(Duration::from_millis(1900))
+        };
+        let reply = harness
+            .request_with_timeout("workspace/symbol", json!({"query": ""}), timeout)
+            .map_err(|error| format!("{}: workspace/symbol failed: {error}", missing()))?;
+        if std::time::Instant::now() >= deadline {
+            return Err(missing().into());
+        }
+        let symbols = reply.as_array().ok_or("workspace/symbol must return an array")?;
+        if index_matches(symbols, required, removed) {
+            return Ok(());
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn initialized_workspace(
+    roots: &[IndexedFolder<'_>],
+    capabilities: Value,
+) -> Result<LspHarness, Box<dyn std::error::Error>> {
+    let mut harness = LspHarness::new_raw();
+    let folders: Vec<_> = roots.iter().map(|r| json!({"uri":r.uri, "name":r.name})).collect();
+    let reply = harness.request_with_timeout(
+        "initialize",
+        json!({
+            "processId": std::process::id(),
+            "capabilities": capabilities,
+            "workspaceFolders": folders
+        }),
+        request_timeout(),
+    )?;
+    if reply.pointer("/capabilities/workspace/workspaceFolders/supported").and_then(Value::as_bool)
+        != Some(true)
+    {
+        return Err("server did not advertise workspace folder support".into());
+    }
+    harness.notify("initialized", json!({}));
+    wait_for_index(&mut harness, roots, None)?;
+    Ok(harness)
+}
+
+fn require_definition(harness: &mut LspHarness, script: &str, candidates: &[&str]) -> TestResult {
+    let reply = harness.request_with_timeout(
+        "textDocument/definition",
+        json!({"textDocument":{"uri":script}, "position":{"line":0,"character":5}}),
+        request_timeout(),
+    )?;
+    let uri = reply
+        .pointer("/0/uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing definition for {script}: {reply}"))?;
+    if !candidates.contains(&uri) {
+        return Err(
+            format!("definition for {script} resolved to {uri}, expected {candidates:?}").into()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn readiness_requires_matching_roots_files_and_symbols_in_one_response() -> TestResult {
+    let a = "file:///a";
+    let b = "file:///b";
+    let first = folder("a", a, "lib/X.pm", "run");
+    let second = folder("b", b, "lib/X.pm", "run");
+    let symbol = |root: &str, uri: &str, name: &str| {
+        json!({
+            "workspaceFolderUri":root, "location":{"uri":uri}, "name":name
+        })
+    };
+    let left = symbol(a, &first.file, "run");
+    let right = symbol(b, &second.file, "run");
+    let both = [left.clone(), right.clone()];
+    let roots = [first, second];
+    let current = [folder("a", a, "lib/X.pm", "run")];
+    if !index_matches(&both, &roots, None)
+        || !index_matches(std::slice::from_ref(&left), &current, Some(b))
+        || index_matches(&both, &current, Some(b))
+        || index_matches(std::slice::from_ref(&right), &roots, None)
+        || index_matches(&[], &current, None)
+    {
+        return Err("missing or stale root after index transition".into());
+    }
+    for wrong in [
+        symbol(b, "file:///a/lib/X.pm", "run"),
+        symbol(a, "file:///b/lib/X.pm", "run"),
+        symbol(a, "file:///a/lib/X.pm", "other"),
+    ] {
+        if index_matches(&[wrong, right.clone()], &roots, None) {
+            return Err("unrelated symbol satisfied an indexing probe".into());
+        }
+    }
+    Ok(())
+}
 /// Helper to create a workspace folder with a .perl-lsp.toml config
 fn create_folder_with_config(
     workspace: &TempWorkspace,
@@ -150,7 +302,7 @@ fn create_folder_with_config(
     include_paths: &[&str],
 ) -> Result<String, String> {
     let config_content = format!(
-        r#"[workspace]
+        r#"[perl]
 include_paths = {:?}
 "#,
         include_paths
@@ -186,12 +338,6 @@ fn create_script(
 #[test]
 #[serial_test::serial]
 fn test_per_folder_toml_config() -> TestResult {
-    use support::env_guard::EnvGuard;
-
-    // Enable workspace indexing
-    // SAFETY: Test runs single-threaded with #[serial_test::serial]
-    let _guard = unsafe { EnvGuard::set("PERL_LSP_WORKSPACE", "1") };
-
     let ws = TempWorkspace::new()?;
 
     // Setup: Two workspace folders with different .perl-lsp.toml configs
@@ -223,27 +369,13 @@ fn test_per_folder_toml_config() -> TestResult {
     let script_b_uri =
         create_script(&ws, "folder-b/script.pl", "use ModuleB;\nmy $y = ModuleB::func_b();\n")?;
 
-    // Initialize with both workspace folders
-    let mut harness = LspHarness::new_raw();
-    harness.notify(
-        "initialize",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "params": {
-                "processId": std::process::id(),
-                "capabilities": {},
-                "workspaceFolders": [
-                    { "uri": folder_a_uri, "name": "folder-a" },
-                    { "uri": folder_b_uri, "name": "folder-b" }
-                ]
-            }
-        }),
-    );
-    harness.notify("initialized", json!({}));
-
-    // Wait for indexing to complete
-    std::thread::sleep(indexing_timeout());
+    let mut harness = initialized_workspace(
+        &[
+            folder("folder-a", &folder_a_uri, "lib/ModuleA.pm", "func_a"),
+            folder("folder-b", &folder_b_uri, "vendor/lib/ModuleB.pm", "func_b"),
+        ],
+        json!({}),
+    )?;
 
     // Open both scripts
     harness.open(&script_a_uri, "use ModuleA;\nmy $x = ModuleA::func_a();\n")?;
@@ -252,59 +384,8 @@ fn test_per_folder_toml_config() -> TestResult {
     // Wait for idle
     harness.wait_for_idle(Duration::from_millis(500));
 
-    // Assert: module lookup from A uses A config
-    // Go to definition on "ModuleA" in script_a should find it in folder-a/lib
-    let def_a_result = harness.request_with_timeout(
-        "textDocument/definition",
-        json!({
-            "textDocument": { "uri": script_a_uri },
-            "position": { "line": 0, "character": 5 }
-        }),
-        request_timeout(),
-    );
-
-    // If definition works, verify it points to the correct location
-    if let Ok(def_a) = def_a_result {
-        if let Some(def_a_array) = def_a.as_array() {
-            if !def_a_array.is_empty() {
-                if let Some(def_a_uri) = def_a_array[0]["uri"].as_str() {
-                    assert!(
-                        def_a_uri.contains("ModuleA.pm"),
-                        "ModuleA definition should point to ModuleA.pm, got: {}",
-                        def_a_uri
-                    );
-                }
-            }
-        }
-    }
-
-    // Assert: module lookup from B uses B config
-    // Go to definition on "ModuleB" in script_b should find it in folder-b/vendor/lib
-    let def_b_result = harness.request_with_timeout(
-        "textDocument/definition",
-        json!({
-            "textDocument": { "uri": script_b_uri },
-            "position": { "line": 0, "character": 5 }
-        }),
-        request_timeout(),
-    );
-
-    // If definition works, verify it points to the correct location
-    if let Ok(def_b) = def_b_result {
-        if let Some(def_b_array) = def_b.as_array() {
-            if !def_b_array.is_empty() {
-                if let Some(def_b_uri) = def_b_array[0]["uri"].as_str() {
-                    assert!(
-                        def_b_uri.contains("ModuleB.pm"),
-                        "ModuleB definition should point to ModuleB.pm, got: {}",
-                        def_b_uri
-                    );
-                }
-            }
-        }
-    }
-
-    Ok(())
+    require_definition(&mut harness, &script_a_uri, &[&ws.uri("folder-a/lib/ModuleA.pm")])?;
+    require_definition(&mut harness, &script_b_uri, &[&ws.uri("folder-b/vendor/lib/ModuleB.pm")])
 }
 
 // =============================================================================
@@ -314,11 +395,6 @@ fn test_per_folder_toml_config() -> TestResult {
 #[test]
 #[serial_test::serial]
 fn test_cross_folder_module_navigation() -> TestResult {
-    use support::env_guard::EnvGuard;
-
-    // Enable workspace indexing
-    let _guard = unsafe { EnvGuard::set("PERL_LSP_WORKSPACE", "1") };
-
     let ws = TempWorkspace::new()?;
 
     // Setup:
@@ -338,27 +414,13 @@ fn test_cross_folder_module_navigation() -> TestResult {
         "use Shared;\nmy $result = Shared::shared_func();\n",
     )?;
 
-    // Initialize with both workspace folders
-    let mut harness = LspHarness::new_raw();
-    harness.notify(
-        "initialize",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "params": {
-                "processId": std::process::id(),
-                "capabilities": {},
-                "workspaceFolders": [
-                    { "uri": folder_a_uri, "name": "shared-lib" },
-                    { "uri": folder_b_uri, "name": "service-a" }
-                ]
-            }
-        }),
-    );
-    harness.notify("initialized", json!({}));
-
-    // Wait for indexing
-    std::thread::sleep(indexing_timeout());
+    let mut harness = initialized_workspace(
+        &[
+            folder("shared-lib", &folder_a_uri, "lib/Shared.pm", "shared_func"),
+            folder("service-a", &folder_b_uri, "bin/run.pl", "$result"),
+        ],
+        json!({}),
+    )?;
 
     // Open the script
     let script_uri = ws.uri("service-a/bin/run.pl");
@@ -366,33 +428,7 @@ fn test_cross_folder_module_navigation() -> TestResult {
 
     harness.wait_for_idle(Duration::from_millis(500));
 
-    // Assert: goto-definition from run.pl resolves into shared-lib
-    // This tests cross-folder module resolution
-    let def_result = harness.request_with_timeout(
-        "textDocument/definition",
-        json!({
-            "textDocument": { "uri": script_uri },
-            "position": { "line": 0, "character": 5 }
-        }),
-        request_timeout(),
-    );
-
-    // If definition works, verify it finds the Shared module
-    if let Ok(def) = def_result {
-        if let Some(def_array) = def.as_array() {
-            if !def_array.is_empty() {
-                if let Some(def_uri) = def_array[0]["uri"].as_str() {
-                    assert!(
-                        def_uri.contains("Shared.pm"),
-                        "Shared module definition should point to Shared.pm, got: {}",
-                        def_uri
-                    );
-                }
-            }
-        }
-    }
-
-    Ok(())
+    require_definition(&mut harness, &script_uri, &[&ws.uri("shared-lib/lib/Shared.pm")])
 }
 
 // =============================================================================
@@ -403,11 +439,6 @@ fn test_cross_folder_module_navigation() -> TestResult {
 #[cfg(all(feature = "workspace", feature = "expose_lsp_test_api"))]
 #[serial_test::serial]
 fn test_same_name_ambiguity() -> TestResult {
-    use support::env_guard::EnvGuard;
-
-    // Enable workspace indexing
-    let _guard = unsafe { EnvGuard::set("PERL_LSP_WORKSPACE", "1") };
-
     let ws = TempWorkspace::new()?;
 
     // Setup: Both folders define Foo::Util::run
@@ -435,27 +466,11 @@ fn test_same_name_ambiguity() -> TestResult {
     let script_b_uri =
         create_script(&ws, "folder-b/script.pl", "use Foo::Util;\nmy $y = Foo::Util::run();\n")?;
 
-    // Initialize with both workspace folders
-    let mut harness = LspHarness::new_raw();
-    harness.notify(
-        "initialize",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "params": {
-                "processId": std::process::id(),
-                "capabilities": {},
-                "workspaceFolders": [
-                    { "uri": folder_a_uri, "name": "folder-a" },
-                    { "uri": folder_b_uri, "name": "folder-b" }
-                ]
-            }
-        }),
-    );
-    harness.notify("initialized", json!({}));
-
-    // Wait for indexing
-    std::thread::sleep(indexing_timeout());
+    let roots = [
+        folder("folder-a", &folder_a_uri, "lib/Foo/Util.pm", "run"),
+        folder("folder-b", &folder_b_uri, "lib/Foo/Util.pm", "run"),
+    ];
+    let mut harness = initialized_workspace(&roots, json!({}))?;
 
     // Open both scripts
     harness.open(&script_a_uri, "use Foo::Util;\nmy $x = Foo::Util::run();\n")?;
@@ -463,69 +478,19 @@ fn test_same_name_ambiguity() -> TestResult {
 
     harness.wait_for_idle(Duration::from_millis(500));
 
-    // Assert: file in folder A prefers folder A definition
-    let def_a_result = harness.request_with_timeout(
-        "textDocument/definition",
-        json!({
-            "textDocument": { "uri": script_a_uri },
-            "position": { "line": 0, "character": 5 }
-        }),
-        request_timeout(),
-    );
-
-    if let Ok(def_a) = def_a_result {
-        if let Some(def_a_array) = def_a.as_array() {
-            if !def_a_array.is_empty() {
-                if let Some(def_a_uri) = def_a_array[0]["uri"].as_str() {
-                    assert!(
-                        def_a_uri.contains("Foo/Util.pm"),
-                        "Should find Foo::Util definition, got: {}",
-                        def_a_uri
-                    );
-                }
-            }
-        }
-    }
-
-    // Assert: file in folder B prefers folder B definition
-    let def_b_result = harness.request_with_timeout(
-        "textDocument/definition",
-        json!({
-            "textDocument": { "uri": script_b_uri },
-            "position": { "line": 0, "character": 5 }
-        }),
-        request_timeout(),
-    );
-
-    if let Ok(def_b) = def_b_result {
-        if let Some(def_b_array) = def_b.as_array() {
-            if !def_b_array.is_empty() {
-                if let Some(def_b_uri) = def_b_array[0]["uri"].as_str() {
-                    assert!(
-                        def_b_uri.contains("Foo/Util.pm"),
-                        "Should find Foo::Util definition, got: {}",
-                        def_b_uri
-                    );
-                }
-            }
-        }
-    }
-
-    // Assert: workspace symbol query is handled
-    // This tests that the server can handle workspace/symbol queries
-    // in multi-root workspaces without crashing
-    let symbols_result = harness.request_with_timeout(
+    // Either actual module may win. Both roots must be visible to the symbol query.
+    let candidates = roots.each_ref().map(|root| root.file.as_str());
+    require_definition(&mut harness, &script_a_uri, &candidates)?;
+    require_definition(&mut harness, &script_b_uri, &candidates)?;
+    let reply = harness.request_with_timeout(
         "workspace/symbol",
-        json!({
-            "query": "run"
-        }),
+        json!({"query":"run"}),
         request_timeout(),
-    );
-
-    // The server should handle the query without errors
-    // (whether it finds symbols depends on indexing implementation)
-    assert!(symbols_result.is_ok(), "Workspace symbol query should succeed");
-
+    )?;
+    let symbols = reply.as_array().ok_or("missing run symbols")?;
+    if !index_matches(symbols, &roots, None) {
+        return Err("ambiguous run symbol missing from one or both roots".into());
+    }
     Ok(())
 }
 
@@ -537,11 +502,6 @@ fn test_same_name_ambiguity() -> TestResult {
 #[cfg(all(feature = "workspace", feature = "expose_lsp_test_api"))]
 #[serial_test::serial]
 fn test_workspace_folder_removal() -> TestResult {
-    use support::env_guard::EnvGuard;
-
-    // Enable workspace indexing
-    let _guard = unsafe { EnvGuard::set("PERL_LSP_WORKSPACE", "1") };
-
     let ws = TempWorkspace::new()?;
 
     // Setup: Two workspace folders A and B with indexed files
@@ -559,36 +519,28 @@ fn test_workspace_folder_removal() -> TestResult {
         "package ModuleB;\nsub func_b { return 2; }\n1;\n",
     )?;
 
-    // Initialize with both workspace folders
-    let mut harness = LspHarness::new_raw();
-    harness.notify(
-        "initialize",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "params": {
-                "processId": std::process::id(),
-                "capabilities": {},
-                "workspaceFolders": [
-                    { "uri": folder_a_uri, "name": "folder-a" },
-                    { "uri": folder_b_uri, "name": "folder-b" }
-                ]
-            }
-        }),
-    );
-    harness.notify("initialized", json!({}));
+    let mut harness = initialized_workspace(
+        &[
+            folder("folder-a", &folder_a_uri, "lib/ModuleA.pm", "func_a"),
+            folder("folder-b", &folder_b_uri, "lib/ModuleB.pm", "func_b"),
+        ],
+        json!({}),
+    )?;
 
-    // Wait for indexing
-    std::thread::sleep(indexing_timeout());
-
-    // Verify modules can be found (best-effort check)
-    let _symbols_before_result = harness.request_with_timeout(
+    let remaining = folder("folder-a", &folder_a_uri, "lib/ModuleA.pm", "ModuleA");
+    let removed = folder("folder-b", &folder_b_uri, "lib/ModuleB.pm", "ModuleB");
+    let before = harness.request_with_timeout(
         "workspace/symbol",
-        json!({
-            "query": "Module"
-        }),
+        json!({"query":"Module"}),
         request_timeout(),
-    );
+    )?;
+    if !index_matches(
+        before.as_array().ok_or("missing symbols before removal")?,
+        &[remaining, removed],
+        None,
+    ) {
+        return Err("both modules must be visible before folder removal".into());
+    }
 
     // Remove folder B through didChangeWorkspaceFolders
     harness.notify(
@@ -601,22 +553,20 @@ fn test_workspace_folder_removal() -> TestResult {
         }),
     );
 
-    // Wait for re-indexing
-    std::thread::sleep(indexing_timeout());
-
-    // Assert: The server handles folder removal without crashing
-    // This is a basic sanity check that the removal notification is processed
-    let symbols_after_result = harness.request_with_timeout(
+    let expected = [folder("folder-a", &folder_a_uri, "lib/ModuleA.pm", "ModuleA")];
+    wait_for_index(&mut harness, &expected, Some(&folder_b_uri))?;
+    let after = harness.request_with_timeout(
         "workspace/symbol",
-        json!({
-            "query": "Module"
-        }),
+        json!({"query":"Module"}),
         request_timeout(),
-    );
-
-    // Verify the server is still responsive after folder removal
-    assert!(symbols_after_result.is_ok(), "Server should remain responsive after folder removal");
-
+    )?;
+    if !index_matches(
+        after.as_array().ok_or("missing symbols after removal")?,
+        &expected,
+        Some(&folder_b_uri),
+    ) {
+        return Err("removed root was still searchable or the surviving root was lost".into());
+    }
     Ok(())
 }
 
@@ -628,11 +578,6 @@ fn test_workspace_folder_removal() -> TestResult {
 #[cfg(all(feature = "workspace", feature = "expose_lsp_test_api"))]
 #[serial_test::serial]
 fn test_hover_definition_consistency() -> TestResult {
-    use support::env_guard::EnvGuard;
-
-    // Enable workspace indexing
-    let _guard = unsafe { EnvGuard::set("PERL_LSP_WORKSPACE", "1") };
-
     let ws = TempWorkspace::new()?;
 
     // Setup: A file with `use Module`
@@ -649,32 +594,10 @@ fn test_hover_definition_consistency() -> TestResult {
         "use MyModule;\nmy $x = MyModule::my_function();\n",
     )?;
 
-    // Initialize
-    let mut harness = LspHarness::new_raw();
-    harness.notify(
-        "initialize",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "params": {
-                "processId": std::process::id(),
-                "capabilities": {
-                    "textDocument": {
-                        "hover": {
-                            "contentFormat": ["markdown", "plaintext"]
-                        }
-                    }
-                },
-                "workspaceFolders": [
-                    { "uri": folder_uri, "name": "workspace" }
-                ]
-            }
-        }),
-    );
-    harness.notify("initialized", json!({}));
-
-    // Wait for indexing
-    std::thread::sleep(indexing_timeout());
+    let mut harness = initialized_workspace(
+        &[folder("workspace", &folder_uri, "lib/MyModule.pm", "my_function")],
+        json!({"textDocument":{"hover":{"contentFormat":["markdown","plaintext"]}}}),
+    )?;
 
     // Open script
     harness.open(&script_uri, "use MyModule;\nmy $x = MyModule::my_function();\n")?;
@@ -689,52 +612,16 @@ fn test_hover_definition_consistency() -> TestResult {
             "position": { "line": 0, "character": 5 }
         }),
         request_timeout(),
-    );
-
-    // Get definition result
-    let def_result = harness.request_with_timeout(
-        "textDocument/definition",
-        json!({
-            "textDocument": { "uri": script_uri },
-            "position": { "line": 0, "character": 5 }
-        }),
-        request_timeout(),
-    );
-
-    // Assert: Both requests are handled without errors
-    assert!(hover_result.is_ok(), "Hover request should succeed");
-
-    assert!(def_result.is_ok(), "Definition request should succeed");
-
-    // If both work, verify they're consistent
-    if let (Ok(hover), Ok(def)) = (hover_result, def_result) {
-        if let Some(def_array) = def.as_array() {
-            if !def_array.is_empty() {
-                if let Some(def_uri) = def_array[0]["uri"].as_str() {
-                    // Hover should reference the same module
-                    if let Some(hover_contents) =
-                        hover.pointer("/contents").and_then(|v| v.as_str())
-                    {
-                        assert!(
-                            hover_contents.contains("MyModule")
-                                || hover_contents.contains("package MyModule"),
-                            "Hover should reference MyModule, got: {}",
-                            hover_contents
-                        );
-                    }
-
-                    // Definition should point to MyModule.pm
-                    assert!(
-                        def_uri.contains("MyModule.pm"),
-                        "Definition should point to MyModule.pm, got: {}",
-                        def_uri
-                    );
-                }
-            }
-        }
+    )?;
+    let contents = hover_result
+        .pointer("/contents/value")
+        .or_else(|| hover_result.get("contents"))
+        .and_then(Value::as_str)
+        .ok_or("missing hover contents")?;
+    if !contents.contains("MyModule") {
+        return Err(format!("hover does not mention MyModule: {contents}").into());
     }
-
-    Ok(())
+    require_definition(&mut harness, &script_uri, &[&ws.uri("workspace/lib/MyModule.pm")])
 }
 
 // =============================================================================
@@ -745,11 +632,6 @@ fn test_hover_definition_consistency() -> TestResult {
 #[cfg(all(feature = "workspace", feature = "expose_lsp_test_api"))]
 #[serial_test::serial]
 fn test_folder_context_preservation() -> TestResult {
-    use support::env_guard::EnvGuard;
-
-    // Enable workspace indexing
-    let _guard = unsafe { EnvGuard::set("PERL_LSP_WORKSPACE", "1") };
-
     let ws = TempWorkspace::new()?;
 
     // Setup: Multiple workspace folders with files
@@ -767,88 +649,24 @@ fn test_folder_context_preservation() -> TestResult {
         "package ModuleB;\nsub func_b { return 2; }\n1;\n",
     )?;
 
-    // Initialize with both workspace folders
-    let mut harness = LspHarness::new_raw();
-    harness.notify(
-        "initialize",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "params": {
-                "processId": std::process::id(),
-                "capabilities": {},
-                "workspaceFolders": [
-                    { "uri": folder_a_uri, "name": "folder-a" },
-                    { "uri": folder_b_uri, "name": "folder-b" }
-                ]
-            }
-        }),
-    );
-    harness.notify("initialized", json!({}));
-
-    // Wait for indexing
-    std::thread::sleep(indexing_timeout());
+    let mut harness = initialized_workspace(
+        &[
+            folder("folder-a", &folder_a_uri, "lib/ModuleA.pm", "func_a"),
+            folder("folder-b", &folder_b_uri, "lib/ModuleB.pm", "func_b"),
+        ],
+        json!({}),
+    )?;
 
     // Assert: didOpen preserves folder context
     let script_a_uri = ws.uri("folder-a/script.pl");
     harness.open(&script_a_uri, "use ModuleA;\nmy $x = ModuleA::func_a();\n")?;
 
-    // Verify definition works correctly from the opened file
-    let def_result = harness.request_with_timeout(
-        "textDocument/definition",
-        json!({
-            "textDocument": { "uri": script_a_uri },
-            "position": { "line": 0, "character": 5 }
-        }),
-        request_timeout(),
-    );
+    require_definition(&mut harness, &script_a_uri, &[&ws.uri("folder-a/lib/ModuleA.pm")])?;
 
-    // If definition works, verify it points to the correct module
-    if let Ok(def) = def_result {
-        if let Some(def_array) = def.as_array() {
-            if !def_array.is_empty() {
-                if let Some(def_uri) = def_array[0]["uri"].as_str() {
-                    assert!(
-                        def_uri.contains("ModuleA.pm"),
-                        "Definition should resolve to ModuleA, got: {}",
-                        def_uri
-                    );
-                }
-            }
-        }
-    }
-
-    // Assert: didChange preserves folder context
-    // Close and reopen with modified content to simulate didChange
+    // Reopen with changed contents. The document must keep its root.
     harness.close(&script_a_uri)?;
     harness.open(&script_a_uri, "use ModuleA;\n# comment\nmy $x = ModuleA::func_a();\n")?;
-
-    // Verify definition still works correctly after change
-    let def_after_result = harness.request_with_timeout(
-        "textDocument/definition",
-        json!({
-            "textDocument": { "uri": script_a_uri },
-            "position": { "line": 0, "character": 5 }
-        }),
-        request_timeout(),
-    );
-
-    // If definition works, verify it still points to the correct module
-    if let Ok(def_after) = def_after_result {
-        if let Some(def_after_array) = def_after.as_array() {
-            if !def_after_array.is_empty() {
-                if let Some(def_after_uri) = def_after_array[0]["uri"].as_str() {
-                    assert!(
-                        def_after_uri.contains("ModuleA.pm"),
-                        "Definition should still resolve to ModuleA after change, got: {}",
-                        def_after_uri
-                    );
-                }
-            }
-        }
-    }
-
-    Ok(())
+    require_definition(&mut harness, &script_a_uri, &[&ws.uri("folder-a/lib/ModuleA.pm")])
 }
 
 // =============================================================================
@@ -859,11 +677,6 @@ fn test_folder_context_preservation() -> TestResult {
 #[cfg(all(feature = "workspace", feature = "expose_lsp_test_api"))]
 #[serial_test::serial]
 fn test_ordered_scope_resolution() -> TestResult {
-    use support::env_guard::EnvGuard;
-
-    // Enable workspace indexing
-    let _guard = unsafe { EnvGuard::set("PERL_LSP_WORKSPACE", "1") };
-
     let ws = TempWorkspace::new()?;
 
     // Setup: Document in folder A, module exists in both A and B
@@ -885,58 +698,24 @@ fn test_ordered_scope_resolution() -> TestResult {
     let script_uri =
         create_script(&ws, "folder-a/script.pl", "use Shared;\nmy $x = Shared::func();\n")?;
 
-    // Initialize with folder A first, then folder B
-    let mut harness = LspHarness::new_raw();
-    harness.notify(
-        "initialize",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "params": {
-                "processId": std::process::id(),
-                "capabilities": {},
-                "workspaceFolders": [
-                    { "uri": folder_a_uri, "name": "folder-a" },
-                    { "uri": folder_b_uri, "name": "folder-b" }
-                ]
-            }
-        }),
-    );
-    harness.notify("initialized", json!({}));
-
-    // Wait for indexing
-    std::thread::sleep(indexing_timeout());
+    let mut harness = initialized_workspace(
+        &[
+            folder("folder-a", &folder_a_uri, "lib/Shared.pm", "func"),
+            folder("folder-b", &folder_b_uri, "lib/Shared.pm", "func"),
+        ],
+        json!({}),
+    )?;
 
     // Open script
     harness.open(&script_uri, "use Shared;\nmy $x = Shared::func();\n")?;
 
     harness.wait_for_idle(Duration::from_millis(500));
 
-    // Assert: Resolution finds module
-    let def_result = harness.request_with_timeout(
-        "textDocument/definition",
-        json!({
-            "textDocument": { "uri": script_uri },
-            "position": { "line": 0, "character": 5 }
-        }),
-        request_timeout(),
-    );
-
-    // If definition works, verify it finds a Shared module
-    if let Ok(def) = def_result {
-        if let Some(def_array) = def.as_array() {
-            if !def_array.is_empty() {
-                if let Some(def_uri) = def_array[0]["uri"].as_str() {
-                    assert!(
-                        def_uri.contains("Shared.pm"),
-                        "Resolution should find Shared module, got: {}",
-                        def_uri
-                    );
-                }
-            }
-        }
-    }
-
+    require_definition(
+        &mut harness,
+        &script_uri,
+        &[&ws.uri("folder-a/lib/Shared.pm"), &ws.uri("folder-b/lib/Shared.pm")],
+    )?;
     // Create a module that only exists in folder B
     create_module(
         &ws,
@@ -948,40 +727,25 @@ fn test_ordered_scope_resolution() -> TestResult {
     let script_b_uri =
         create_script(&ws, "folder-a/script_b.pl", "use OnlyInB;\nmy $y = OnlyInB::func();\n")?;
 
-    // Wait for re-indexing
-    std::thread::sleep(indexing_timeout());
+    harness.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes":[
+            {"uri":ws.uri("folder-b/lib/OnlyInB.pm"),"type":1},
+            {"uri":script_b_uri,"type":1}
+        ]}),
+    );
+    wait_for_index(
+        &mut harness,
+        &[folder("folder-b", &folder_b_uri, "lib/OnlyInB.pm", "func")],
+        None,
+    )?;
 
     // Open script
     harness.open(&script_b_uri, "use OnlyInB;\nmy $y = OnlyInB::func();\n")?;
 
     harness.wait_for_idle(Duration::from_millis(500));
 
-    // Assert: If module not in A, resolution finds in B
-    let def_b_result = harness.request_with_timeout(
-        "textDocument/definition",
-        json!({
-            "textDocument": { "uri": script_b_uri },
-            "position": { "line": 0, "character": 5 }
-        }),
-        request_timeout(),
-    );
-
-    // If definition works, verify it finds OnlyInB
-    if let Ok(def_b) = def_b_result {
-        if let Some(def_b_array) = def_b.as_array() {
-            if !def_b_array.is_empty() {
-                if let Some(def_b_uri) = def_b_array[0]["uri"].as_str() {
-                    assert!(
-                        def_b_uri.contains("OnlyInB.pm"),
-                        "Resolution should find OnlyInB, got: {}",
-                        def_b_uri
-                    );
-                }
-            }
-        }
-    }
-
-    Ok(())
+    require_definition(&mut harness, &script_b_uri, &[&ws.uri("folder-b/lib/OnlyInB.pm")])
 }
 
 // =============================================================================
@@ -992,11 +756,6 @@ fn test_ordered_scope_resolution() -> TestResult {
 #[cfg(all(feature = "workspace", feature = "expose_lsp_test_api"))]
 #[serial_test::serial]
 fn test_folder_aware_ranking() -> TestResult {
-    use support::env_guard::EnvGuard;
-
-    // Enable workspace indexing
-    let _guard = unsafe { EnvGuard::set("PERL_LSP_WORKSPACE", "1") };
-
     let ws = TempWorkspace::new()?;
 
     // Setup: Same symbol name in multiple folders
@@ -1026,99 +785,55 @@ fn test_folder_aware_ranking() -> TestResult {
     let script_uri =
         create_script(&ws, "folder-a/script.pl", "use Common;\nmy $x = Common::helper();\n")?;
 
-    // Initialize with all three workspace folders
-    let mut harness = LspHarness::new_raw();
-    harness.notify(
-        "initialize",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "params": {
-                "processId": std::process::id(),
-                "capabilities": {},
-                "workspaceFolders": [
-                    { "uri": folder_a_uri, "name": "folder-a" },
-                    { "uri": folder_b_uri, "name": "folder-b" },
-                    { "uri": folder_c_uri, "name": "folder-c" }
-                ]
-            }
-        }),
-    );
-    harness.notify("initialized", json!({}));
-
-    // Wait for indexing
-    std::thread::sleep(indexing_timeout());
+    let mut harness = initialized_workspace(
+        &[
+            folder("folder-a", &folder_a_uri, "lib/Common.pm", "helper"),
+            folder("folder-b", &folder_b_uri, "lib/Common.pm", "helper"),
+            folder("folder-c", &folder_c_uri, "lib/Common.pm", "helper"),
+        ],
+        json!({}),
+    )?;
 
     // Open script
     harness.open(&script_uri, "use Common;\nmy $x = Common::helper();\n")?;
 
     harness.wait_for_idle(Duration::from_millis(500));
 
-    // Assert: Definition finds a Common module
-    let def_result = harness.request_with_timeout(
-        "textDocument/definition",
-        json!({
-            "textDocument": { "uri": script_uri },
-            "position": { "line": 0, "character": 5 }
-        }),
-        request_timeout(),
-    );
-
-    if let Ok(def) = def_result {
-        if let Some(def_array) = def.as_array() {
-            if !def_array.is_empty() {
-                if let Some(def_uri) = def_array[0]["uri"].as_str() {
-                    assert!(
-                        def_uri.contains("Common.pm"),
-                        "Should find Common module, got: {}",
-                        def_uri
-                    );
-                }
-            }
-        }
-    }
-
-    // Assert: Ranking is deterministic
-    // Run the same query multiple times and verify consistent ordering
-    let symbols1_result = harness.request_with_timeout(
-        "workspace/symbol",
-        json!({
-            "query": "Common"
-        }),
-        request_timeout(),
-    );
-
-    let symbols2_result = harness.request_with_timeout(
-        "workspace/symbol",
-        json!({
-            "query": "Common"
-        }),
-        request_timeout(),
-    );
-
-    // If both queries succeed, verify consistent ordering
-    if let (Ok(symbols1), Ok(symbols2)) = (symbols1_result, symbols2_result) {
-        if let (Some(symbols1_array), Some(symbols2_array)) =
-            (symbols1.as_array(), symbols2.as_array())
-        {
-            assert_eq!(
-                symbols1_array.len(),
-                symbols2_array.len(),
-                "Symbol count should be consistent"
+    require_definition(
+        &mut harness,
+        &script_uri,
+        &[
+            &ws.uri("folder-a/lib/Common.pm"),
+            &ws.uri("folder-b/lib/Common.pm"),
+            &ws.uri("folder-c/lib/Common.pm"),
+        ],
+    )?;
+    let mut query = || -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let reply = harness.request_with_timeout(
+            "workspace/symbol",
+            json!({"query":"Common"}),
+            request_timeout(),
+        )?;
+        let mut uris = Vec::new();
+        for symbol in reply.as_array().ok_or("missing Common symbols")? {
+            uris.push(
+                symbol
+                    .pointer("/location/uri")
+                    .and_then(Value::as_str)
+                    .ok_or("missing symbol URI")?
+                    .to_owned(),
             );
-
-            for (i, (s1, s2)) in symbols1_array.iter().zip(symbols2_array.iter()).enumerate() {
-                let uri1 = s1["location"]["uri"].as_str().unwrap_or("");
-                let uri2 = s2["location"]["uri"].as_str().unwrap_or("");
-                assert_eq!(
-                    uri1, uri2,
-                    "Symbol at index {} should have consistent URI: {} vs {}",
-                    i, uri1, uri2
-                );
-            }
         }
+        Ok(uris)
+    };
+    let first = query()?;
+    if first != query()?
+        || !["a", "b", "c"]
+            .iter()
+            .all(|name| first.contains(&ws.uri(&format!("folder-{name}/lib/Common.pm"))))
+    {
+        return Err(format!("unstable or incomplete Common ranking: {first:?}").into());
     }
-
     Ok(())
 }
 
@@ -1321,11 +1036,6 @@ fn test_workspace_symbol_includes_folder_uri_for_disambiguation() -> TestResult 
 #[cfg(all(feature = "workspace", feature = "expose_lsp_test_api"))]
 #[serial_test::serial]
 fn test_cross_folder_rename_spans_both_roots() -> TestResult {
-    use support::env_guard::EnvGuard;
-
-    // SAFETY: Test runs single-threaded under #[serial_test::serial]
-    let _guard = unsafe { EnvGuard::set("PERL_LSP_WORKSPACE", "1") };
-
     let ws = TempWorkspace::new()?;
 
     // root_a: defines the sub `target_name`
@@ -1344,27 +1054,13 @@ fn test_cross_folder_rename_spans_both_roots() -> TestResult {
         "package B;\n\nuse A;\n\nsub run {\n    my $obj = A->new();\n    return A::target_name($obj);\n}\n\n1;\n",
     )?;
 
-    // Initialize with both workspace folders
-    let mut harness = LspHarness::new_raw();
-    harness.notify(
-        "initialize",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "params": {
-                "processId": std::process::id(),
-                "capabilities": {},
-                "workspaceFolders": [
-                    { "uri": root_a_uri, "name": "root_a" },
-                    { "uri": root_b_uri, "name": "root_b" }
-                ]
-            }
-        }),
-    );
-    harness.notify("initialized", json!({}));
-
-    // Wait for workspace indexing to complete
-    std::thread::sleep(indexing_timeout());
+    let mut harness = initialized_workspace(
+        &[
+            folder("root_a", &root_a_uri, "lib/A.pm", "target_name"),
+            folder("root_b", &root_b_uri, "lib/B.pm", "run"),
+        ],
+        json!({}),
+    )?;
 
     // Open both files so they are in the document store
     harness.open(
@@ -1386,76 +1082,23 @@ fn test_cross_folder_rename_spans_both_roots() -> TestResult {
             "newName": "renamed_target"
         }),
         request_timeout(),
-    );
-
-    // If rename is not supported at this position, skip gracefully
-    let response = match rename_result {
-        Ok(r) => r,
-        Err(_) => {
-            // Rename request failed or timed out — treat as no-op for now
-            return Ok(());
-        }
-    };
-
-    if response.is_null() {
-        // Server returned null — rename not available at this position; skip
-        return Ok(());
-    }
-
-    // Verify structure: response must be a WorkspaceEdit
-    assert!(
-        response.is_object(),
-        "textDocument/rename must return a WorkspaceEdit object, got: {:?}",
-        response
-    );
-
-    let changes = match response.get("changes") {
-        Some(c) => c,
-        None => {
-            // documentChanges is also valid; accept either form
-            if response.get("documentChanges").is_some() {
-                return Ok(());
-            }
-            // Empty edit is acceptable if rename produced no results yet
-            return Ok(());
-        }
-    };
-
-    // If the server returned non-empty changes, assert cross-file coverage
-    let change_map = match changes.as_object() {
-        Some(m) => m,
-        None => return Ok(()),
-    };
-
-    if change_map.is_empty() {
-        // Index not ready or symbol not found — no hard failure
-        return Ok(());
-    }
-
-    // At minimum, the definition file (A.pm) must appear in the edit
-    let a_pm_key = change_map.keys().find(|k| k.contains("A.pm") || *k == &a_pm_uri);
-    assert!(
-        a_pm_key.is_some(),
-        "WorkspaceEdit must include an edit for A.pm (the definition file). \
-         Got changes for: {:?}",
-        change_map.keys().collect::<Vec<_>>()
-    );
-
-    // If B.pm is also present in the edit, verify the new name appears there
-    let b_pm_key = change_map.keys().find(|k| k.contains("B.pm") || *k == &b_pm_uri);
-    if let Some(b_key) = b_pm_key {
-        if let Some(edits) = change_map[b_key].as_array() {
-            for edit in edits {
-                let new_text = edit["newText"].as_str().unwrap_or("");
-                assert!(
-                    new_text.contains("renamed_target"),
-                    "B.pm edit must use the new name 'renamed_target', got: {:?}",
-                    edit
-                );
-            }
+    )?;
+    // This client did not negotiate documentChanges.
+    let changes =
+        rename_result.get("changes").and_then(Value::as_object).ok_or("missing rename changes")?;
+    for uri in [&a_pm_uri, &b_pm_uri] {
+        let edits = changes
+            .get(uri)
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("missing rename edits for {uri}"))?;
+        if edits.is_empty()
+            || !edits
+                .iter()
+                .all(|edit| edit.get("newText").and_then(Value::as_str) == Some("renamed_target"))
+        {
+            return Err(format!("incorrect rename edits for {uri}: {edits:?}").into());
         }
     }
-
     Ok(())
 }
 
@@ -1469,70 +1112,68 @@ fn test_cross_folder_rename_spans_both_roots() -> TestResult {
 #[cfg(all(feature = "workspace", feature = "expose_lsp_test_api"))]
 #[serial_test::serial]
 fn test_completion_does_not_leak_symbols_across_folders() -> TestResult {
-    use support::env_guard::EnvGuard;
-
-    // SAFETY: Test runs single-threaded with #[serial_test::serial]
-    let _guard = unsafe { EnvGuard::set("PERL_LSP_WORKSPACE", "1") };
-
     let ws = TempWorkspace::new()?;
 
     let folder_a_uri = create_folder_with_config(&ws, "folder-a", &["lib"])?;
-    create_module(&ws, "folder-a/lib/LibA.pm", "package LibA;\nsub only_in_a { return 1; }\n1;\n")?;
+    create_module(
+        &ws,
+        "folder-a/lib/LibA.pm",
+        "package LibA;\nour $scope_a;\nsub only_in_a { return 1; }\n1;\n",
+    )?;
 
     let folder_b_uri = create_folder_with_config(&ws, "folder-b", &["lib"])?;
-    create_module(&ws, "folder-b/lib/LibB.pm", "package LibB;\nsub only_in_b { return 2; }\n1;\n")?;
+    create_module(
+        &ws,
+        "folder-b/lib/LibB.pm",
+        "package LibB;\nour $scope_b;\nsub only_in_b { return 2; }\n1;\n",
+    )?;
 
-    // Script in folder-A — completing "only_i" should yield only folder-A symbols.
-    let script_a_uri = create_script(&ws, "folder-a/script.pl", "only_i\n")?;
+    let source = "only_i\n$scope\n";
+    let script_a_uri = create_script(&ws, "folder-a/script.pl", source)?;
+    let script_b_uri = create_script(&ws, "folder-b/script.pl", source)?;
 
-    let mut harness = LspHarness::new_raw();
-    harness.notify(
-        "initialize",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "params": {
-                "processId": std::process::id(),
-                "capabilities": {},
-                "workspaceFolders": [
-                    { "uri": folder_a_uri, "name": "folder-a" },
-                    { "uri": folder_b_uri, "name": "folder-b" }
-                ]
+    let mut harness = initialized_workspace(
+        &[
+            folder("folder-a", &folder_a_uri, "lib/LibA.pm", "only_in_a"),
+            folder("folder-b", &folder_b_uri, "lib/LibB.pm", "only_in_b"),
+        ],
+        json!({}),
+    )?;
+
+    // #11158 withdraws unimported subs before folder filtering. Keep that
+    // negative check, then require an eligible variable from each root.
+    for (uri, local, other) in
+        [(&script_a_uri, "$scope_a", "$scope_b"), (&script_b_uri, "$scope_b", "$scope_a")]
+    {
+        harness.open(uri, source)?;
+        for line in [0, 1] {
+            let reply = harness.request_with_timeout(
+                "textDocument/completion",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line, "character": 6 }
+                }),
+                request_timeout(),
+            )?;
+            let items = reply
+                .get("items")
+                .and_then(Value::as_array)
+                .or_else(|| reply.as_array())
+                .ok_or("missing completion items")?;
+            let labels = items
+                .iter()
+                .map(|item| {
+                    item.get("label").and_then(Value::as_str).ok_or("missing completion label")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if labels.contains(&other) || (uri == &script_a_uri && labels.contains(&"only_in_b")) {
+                return Err(format!("cross-folder completion in {uri}: {labels:?}").into());
             }
-        }),
-    );
-    harness.notify("initialized", json!({}));
-
-    // Wait for workspace indexing to complete.
-    std::thread::sleep(indexing_timeout());
-
-    harness.open(&script_a_uri, "only_i\n")?;
-
-    let result = harness.request_with_timeout(
-        "textDocument/completion",
-        json!({
-            "textDocument": { "uri": script_a_uri },
-            "position": { "line": 0, "character": 6 }
-        }),
-        request_timeout(),
-    );
-
-    // If the server returned a result, verify the cross-folder symbol is absent.
-    // (A timeout or error means the workspace index was not ready — not a bug in the filter.)
-    if let Ok(result) = result {
-        let items: Vec<String> = result["items"]
-            .as_array()
-            .or_else(|| result.as_array())
-            .map(|a| a.iter().filter_map(|i| i["label"].as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
-
-        assert!(
-            !items.contains(&"only_in_b".to_string()),
-            "only_in_b (folder-B symbol) must not appear in folder-A completion; got: {:?}",
-            items
-        );
+            if line == 1 && !labels.contains(&local) {
+                return Err(format!("missing {local} in {uri}: {labels:?}").into());
+            }
+        }
     }
-
     Ok(())
 }
 
