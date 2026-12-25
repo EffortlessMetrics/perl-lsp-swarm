@@ -24,7 +24,7 @@ jobs:
           CARGO_TARGET_DIR: C:/t
         run: |
           set -euo pipefail
-          git fetch -q origin 41764183f854ef3ec87a9a8664f83f79107cdff5 8eeaaea7e6acf1fce8098704789550ec77a9115e
+          git fetch -q origin 41764183f854ef3ec87a9a8664f83f79107cdff5 ea07ab6e08594f5a59e45256ae1333b4e243eb4e
           git worktree add -q --detach C:/src 41764183f854ef3ec87a9a8664f83f79107cdff5
           (cd C:/src && cargo build -q --release --locked -p perllsp -p perl-dap --bins)
           t=x86_64-pc-windows-msvc; pkg=perllsp-0.18.0-$t
@@ -35,7 +35,7 @@ jobs:
           u=https://github.com/EffortlessMetrics/perl-lsp/releases/download/v0.17.0
           for x in SHA256SUMS perllsp-0.17.0-$t.zip; do curl -fsSL "$u/$x" -o "$srv/v0.17.0/$x"; done
           7z l $srv/v0.17.0/perllsp-0.17.0-$t.zip | tail -12
-          git show 8eeaaea7e6acf1fce8098704789550ec77a9115e:install.ps1 > C:/inst/new-original.ps1
+          git show ea07ab6e08594f5a59e45256ae1333b4e243eb4e:install.ps1 > C:/inst/new-original.ps1
           git show v0.17.0:install.ps1 > C:/inst/old-published.ps1
           sed 's|^\$Name = "perl-lsp"|$Name = "perllsp"|' C:/inst/old-published.ps1 > C:/inst/old.ps1
           [ "$(diff C:/inst/old-published.ps1 C:/inst/old.ps1 | grep -c '^[<>]')" = 2 ]

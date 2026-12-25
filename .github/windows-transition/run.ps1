@@ -220,26 +220,44 @@ foreach ($ms in 300, 600, 900, 1200, 1500, 1800, 2400, 3000) {
     Expect-Running "after the kill at $ms ms, going back again runs $OLD" $d $OLD
 }
 
-# 6. A server running during the upgrade (Windows locks running files).
-$d = New-User running-old
-$null = Run-OldInstaller $d
-$srv = $null
-try {
-    $srv = Start-Server $d
-    $v = Initialize-Server $srv
-    Write-Host "note: running server before upgrade reports $v; perllsp processes: $((Server-Exes | ForEach-Object { $_.Path }) -join ', ')"
-    $r = Run-Installer $NewInstaller $d $NEW
-    Write-Host "note: upgrade with the v0.17.0 server running: exit=$($r.Code)"
-    Write-Host $r.Out
-    Expect-Status "upgrading while the v0.17.0 server runs succeeds" $r $true
-    $s = Shown $d
-    if ($s -eq "perllsp $NEW|perl-dap $NEW") { Pass "with the old server running, a new shell gets $NEW" } else { Fail "with the old server running, a new shell gets $NEW" "shown: $s; files: $((Get-ChildItem $d -Force).Name -join ',')" }
-    $st = Stop-Server $srv; $srv = $null
-    if ($st -eq "exit=0") { Pass "the old server keeps working through the upgrade and stops cleanly" } else { Fail "the old server keeps working through the upgrade and stops cleanly" $st }
-    $r = Run-Installer $NewInstaller $d $NEW
-    Expect-Running "once the old server stops, installing again runs $NEW" $d $NEW
-    Expect-Previous "once the old server stops, $OLD is kept" $d $OLD
-} catch { Fail "running-server upgrade scenario" "$_" } finally { if ($srv) { $srv.Kill($true) } }
+# 6. The real v0.17.0 server running during the upgrade (Windows locks running files).
+function Attempts([string]$Dir) { @(Get-ChildItem -LiteralPath (Join-Path $Dir ".perl-lsp\attempts") -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "old-*" } | ForEach-Object Name) }
+foreach ($ps in @(@{ Tag = "pwsh"; Exe = $Shell }, @{ Tag = "ps51"; Exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" })) {
+    $t = $ps.Tag
+    $d = New-User "running-old-$t"
+    $null = Run-OldInstaller $d
+    $srv = $null
+    try {
+        $srv = Start-Server $d
+        $v = Initialize-Server $srv
+        Write-Host "note[$t]: running server before upgrade reports $v; perllsp processes: $((Server-Exes | ForEach-Object { $_.Path }) -join ', ')"
+        $r = Run-Installer $NewInstaller $d $NEW -Exe $ps.Exe
+        Write-Host "note[$t]: upgrade with the v0.17.0 server running: exit=$($r.Code)"
+        Write-Host $r.Out
+        Expect-Status "[$t] upgrading while the v0.17.0 server runs succeeds" $r $true
+        if ($r.Out -match '(?i)restart') { Pass "[$t] the upgrade tells the user to restart the editor" } else { Fail "[$t] the upgrade tells the user to restart the editor" "no restart warning" }
+        $s = Shown $d
+        if ($s -eq "perllsp $NEW|perl-dap $NEW") { Pass "[$t] with the old server running, a new cmd.exe gets $NEW" } else { Fail "[$t] with the old server running, a new cmd.exe gets $NEW" "shown: $s; files: $((Get-ChildItem $d -Force).Name -join ',')" }
+        $a = Attempts $d
+        Write-Host "note[$t]: attempts after the upgrade: $($a -join ',')"
+        if ($a.Count -ge 1) { Pass "[$t] the running perllsp.exe was moved into attempts" } else { Fail "[$t] the running perllsp.exe was moved into attempts" "attempts: none" }
+        Write-Host "note[$t]: perllsp processes now: $((Server-Exes | ForEach-Object { $_.Path }) -join ', ')"
+        Send-Lsp $srv '{"jsonrpc":"2.0","id":7,"method":"workspace/symbol","params":{"query":"x"}}'
+        $ok = $false; for ($i = 0; $i -lt 20; $i++) { $m = Read-Lsp $srv | ConvertFrom-Json; if ($m.id -eq 7) { $ok = $true; break } }
+        if ($ok) { Pass "[$t] the old server still answers after the upgrade" } else { Fail "[$t] the old server still answers after the upgrade" "no reply" }
+        $st = Stop-Server $srv; $srv = $null
+        if ($st -eq "exit=0") { Pass "[$t] the old server stops cleanly after the upgrade" } else { Fail "[$t] the old server stops cleanly after the upgrade" $st }
+        Start-Sleep -Seconds 1
+        $r = Run-Installer $NewInstaller $d $NEW -Exe $ps.Exe
+        Expect-Status "[$t] installing again after the old server stops succeeds" $r $true
+        $a = Attempts $d
+        if ($a.Count -eq 0) { Pass "[$t] the moved file is gone after the next install" } else { Fail "[$t] the moved file is gone after the next install" "attempts: $($a -join ',')" }
+        Expect-Running "[$t] after the next install a new shell gets $NEW" $d $NEW
+        Expect-Previous "[$t] $OLD is kept to go back to" $d $OLD
+        $r = Run-Installer $NewInstaller $d $OLD -Exe $ps.Exe
+        Expect-Running "[$t] going back afterwards runs $OLD" $d $OLD
+    } catch { Fail "[$t] running-server upgrade scenario" "$_" } finally { if ($srv) { $srv.Kill($true) } }
+}
 
 $d = New-User running-new
 $null = Run-OldInstaller $d
