@@ -1478,3 +1478,12 @@ fn native_formatter_never_formats_heredoc_text() {
         assert_eq!(result.formatted, format!("{text}$c = 4;\n"));
     }
 }
+
+#[test]
+fn native_formatter_leaves_a_possible_pattern_after_a_sub_name_alone() {
+    // With `ok` imported, all three lines are one pattern.
+    let pattern = "ok /a\n$x=1;\nb/x;\n";
+    let source = format!("{pattern}$y=2;\n");
+    let result = NativeFormatter::new().format_document(&source, &FormatConfig::default());
+    assert_eq!(result.formatted, format!("{pattern}$y = 2;\n"));
+}

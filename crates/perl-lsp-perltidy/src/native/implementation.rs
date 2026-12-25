@@ -407,12 +407,25 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
     let line_of = |offset: usize| line_starts.partition_point(|start| *start <= offset) - 1;
 
     // Token-spanned literals (regex, qw, format bodies, ...).
+    let mut after_bareword = None;
     let mut stream = perl_parser_core::TokenStream::new(source);
     loop {
         match stream.next() {
             Ok(token) if token.kind() == perl_parser_core::TokenKind::Eof => break,
             Ok(token) => {
                 use perl_parser_core::TokenKind;
+                // `ok /` starts a pattern if `ok` is a declared sub, which the
+                // tokens cannot show. When it would run on to a later line,
+                // keep every line up to its possible end.
+                if token.kind() == TokenKind::Slash
+                    && after_bareword.is_some_and(|end| end < token.start())
+                    && !source[token.end()..].starts_with(' ')
+                    && let Some(length) = source[token.end()..].find('/')
+                {
+                    let end_line = line_of(token.end() + length);
+                    lines.extend(line_of(token.start()) + 1..=end_line);
+                }
+                after_bareword = is_bareword(&token).then_some(token.end());
                 if matches!(
                     token.kind(),
                     TokenKind::Regex
