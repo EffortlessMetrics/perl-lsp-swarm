@@ -1163,7 +1163,7 @@ export class BinaryDownloader {
         } else if (choice === 'View Logs') {
           this.outputChannel.show();
         } else if (choice === 'Retry Download') {
-          // Reinstall owns the health check and lifecycle restart. A detached
+          // Reinstall owns the lifecycle stop and restart. A detached
           // ensureBinary call can install bytes after its caller has stopped.
           void vscode.commands.executeCommand('perl-lsp.reinstall');
         } else if (choice === 'Report Issue') {
