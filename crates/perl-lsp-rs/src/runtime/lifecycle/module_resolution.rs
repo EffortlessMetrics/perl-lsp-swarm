@@ -3349,4 +3349,42 @@ use Overlay::OpenDoc;
         );
         Ok(())
     }
+
+    /// The caller's own copy wins over the same module on an absolute root, and
+    /// looking up its spelling does not switch to the other file (#19838).
+    #[test]
+    fn own_copy_wins_over_the_same_module_on_an_absolute_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        for copy in ["own/lib", "other/lib"] {
+            std::fs::create_dir_all(base.join(copy))?;
+            std::fs::write(base.join(copy).join("Util.pm"), "package Util;\n1;\n")?;
+        }
+        let own = perl_uri::fs_path_to_uri(base.join("own"))?;
+        let other = perl_uri::fs_path_to_uri(base.join("other"))?;
+        let root = |kind, path, precedence| perl_module::IncRoot {
+            kind,
+            path,
+            precedence,
+            source: "test".to_string(),
+        };
+        let roots = [
+            root(perl_module::IncRootKind::WorkspaceRelative, "lib".into(), 0),
+            root(perl_module::IncRootKind::Perl5LibEnv, base.join("other/lib"), 1),
+        ];
+        let expected = perl_uri::fs_path_to_uri(base.join("own/lib/Util.pm"))?;
+        assert_eq!(
+            resolve_module_uri_for_folder(
+                "Util",
+                &own,
+                &[],
+                &[other, own.clone()],
+                &roots,
+                Duration::from_secs(5),
+            ),
+            ModuleUriResolution::Resolved(expected)
+        );
+        Ok(())
+    }
 }

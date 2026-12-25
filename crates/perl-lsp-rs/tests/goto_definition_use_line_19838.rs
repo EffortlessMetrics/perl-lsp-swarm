@@ -1,0 +1,162 @@
+//! Regression tests for #19838: go-to-definition on a `use` line opens the copy
+//! Perl would load for the calling file, spelled as the client opened it.
+
+mod support;
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use support::lsp_harness::{LspHarness, TempWorkspace};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const USE_LINE: &str = "use Foo::Util;\n";
+
+/// `package <name>` with `sub marker` declared on zero-based line `line`.
+fn module(name: &str, line: usize) -> String {
+    let padding = "# padding\n".repeat(line.saturating_sub(1));
+    format!("package {name};\n{padding}sub marker {{ return {line} }}\n1;\n")
+}
+
+fn config(include_paths: &[&str]) -> String {
+    format!("[perl]\ninclude_paths = {}\n", json!(include_paths))
+}
+
+fn target(path: &str, line: u64) -> Vec<(String, u64)> {
+    vec![(path.to_string(), line)]
+}
+
+struct Session {
+    harness: LspHarness,
+    workspace: TempWorkspace,
+}
+
+impl Session {
+    /// Start a server over `folders` (paths relative to the temporary root).
+    fn start(folders: &[&str], files: &[(&str, &str)]) -> Result<Self, Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        for (relative, source) in files {
+            workspace.write(relative, source)?;
+        }
+        let folders: Vec<Value> = folders
+            .iter()
+            .map(|folder| json!({"uri": workspace.uri(folder), "name": folder}))
+            .collect();
+        let mut harness = LspHarness::new_raw();
+        harness.request_with_timeout(
+            "initialize",
+            json!({
+                "processId": std::process::id(),
+                "capabilities": {},
+                "workspaceFolders": folders
+            }),
+            Duration::from_secs(5),
+        )?;
+        harness.notify("initialized", json!({}));
+        Ok(Self { harness, workspace })
+    }
+
+    /// Definition targets, as `(path relative to the root, line)`, for the module
+    /// named on the first line of `source`.
+    fn definition(
+        &mut self,
+        relative: &str,
+        source: &str,
+    ) -> Result<Vec<(String, u64)>, Box<dyn std::error::Error>> {
+        let uri = self.workspace.uri(relative);
+        self.harness.open(&uri, source)?;
+        self.harness.barrier();
+        let result = self.harness.request_with_timeout(
+            "textDocument/definition",
+            json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 6}}),
+            Duration::from_secs(5),
+        )?;
+        let root = self.workspace.uri("");
+        let root = root.trim_end_matches('/');
+        result
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|location| {
+                let uri = location["uri"].as_str().ok_or("location without uri")?;
+                let line =
+                    location["range"]["start"]["line"].as_u64().ok_or("location without line")?;
+                let path = uri.strip_prefix(root).unwrap_or(uri).trim_start_matches('/');
+                Ok((path.to_string(), line))
+            })
+            .collect()
+    }
+}
+
+/// The `use` line opens the copy Perl would load, even when another folder's `lib` comes first or a shadowed copy is open in a tab.
+#[test]
+fn use_line_opens_the_callers_own_copy() -> TestResult {
+    let old = module("Foo::Util", 5);
+    let mut session = Session::start(
+        &["A", "B"],
+        &[
+            ("A/.perl-lsp.toml", &config(&["lib"])),
+            ("A/lib/Foo/Util.pm", &module("Foo::Util", 2)),
+            ("B/.perl-lsp.toml", &config(&["lib", "old"])),
+            ("B/lib/Foo/Util.pm", &module("Foo::Util", 4)),
+            ("B/old/Foo/Util.pm", &old),
+        ],
+    )?;
+    let own = target("B/lib/Foo/Util.pm", 0);
+    assert_eq!(session.definition("B/one.pl", USE_LINE)?, own);
+
+    // The ambiguity notice still names the copy that was opened.
+    let start = std::time::Instant::now();
+    let selected = format!("Selected: {}", session.workspace.uri("B/lib/Foo/Util.pm"));
+    let mut announced = false;
+    while !announced && start.elapsed() < Duration::from_secs(5) {
+        announced = session
+            .harness
+            .drain_notifications(Some("window/logMessage"), 100)
+            .iter()
+            .any(|notice| notice["params"]["message"].to_string().contains(&selected));
+    }
+    assert!(announced, "expected an ambiguity notice with {selected}");
+
+    let old_uri = session.workspace.uri("B/old/Foo/Util.pm");
+    session.harness.open(&old_uri, &old)?;
+    assert_eq!(session.definition("B/two.pl", USE_LINE)?, own);
+    Ok(())
+}
+
+/// Controls: with no copy in the caller's folder, another folder's module
+/// and an unsaved open module are still found.
+#[test]
+fn use_line_still_reaches_other_folders_and_unsaved_modules() -> TestResult {
+    let mut session = Session::start(
+        &["A", "B"],
+        &[
+            ("A/.perl-lsp.toml", &config(&["lib"])),
+            ("A/lib/Foo/Util.pm", &module("Foo::Util", 2)),
+            ("B/.perl-lsp.toml", &config(&["lib"])),
+        ],
+    )?;
+    assert_eq!(session.definition("B/one.pl", USE_LINE)?, target("A/lib/Foo/Util.pm", 0));
+    let unsaved = session.workspace.uri("B/lib/Fresh.pm");
+    session.harness.open(&unsaved, &module("Fresh", 2))?;
+    assert_eq!(session.definition("B/two.pl", "use Fresh;\n")?, target("B/lib/Fresh.pm", 0));
+    Ok(())
+}
+
+/// In a project opened through a symlink, the `use` line returns to the
+/// tab the editor already has instead of opening the file under its real path.
+#[cfg(unix)]
+#[test]
+fn use_line_keeps_the_open_path_of_a_symlinked_project() -> TestResult {
+    let util = module("Foo::Util", 2);
+    let mut session = Session::start(
+        &["link"],
+        &[("real/.perl-lsp.toml", &config(&["lib"])), ("real/lib/Foo/Util.pm", &util)],
+    )?;
+    let link = session.workspace.dir.path().join("link");
+    std::os::unix::fs::symlink(session.workspace.dir.path().join("real"), link)?;
+    let open = session.workspace.uri("link/lib/Foo/Util.pm");
+    session.harness.open(&open, &util)?;
+    assert_eq!(session.definition("link/one.pl", USE_LINE)?, target("link/lib/Foo/Util.pm", 0));
+    Ok(())
+}
