@@ -718,8 +718,11 @@ def formatter_runs(
             "--",
             "--check",
         ]
-        result = runner.run(command, cwd=root, env=env)
-        return classify_fmt_run(result, root=root, manifest=manifest)
+        try:
+            result = runner.run(command, cwd=root, env=env)
+            return classify_fmt_run(result, root=root, manifest=manifest)
+        except RuntimeError as error:
+            raise InstrumentError(f"formatter worker failed for {manifest['manifest']}: {error}") from error
 
     try:
         available = len(os.sched_getaffinity(0))

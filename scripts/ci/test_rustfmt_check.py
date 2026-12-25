@@ -430,6 +430,30 @@ raise SystemExit(64)
         self.assertEqual([r["manifest"] for r in receipt["instrument_failures"]], ["xtask/Cargo.toml"])
         self.assertEqual([r["path"] for r in receipt["findings"]], ["pkg-a/src/lib.rs"])
 
+    def test_worker_exception_writes_failure_receipt(self) -> None:
+        self._initialize_git_repository()
+        run = rustfmt_check.Runner.run
+
+        def controlled(runner, command, **kwargs):
+            if command[1] == "fmt" and command[3] == "xtask/Cargo.toml":
+                raise RuntimeError("worker unavailable")
+            return run(runner, command, **kwargs)
+
+        args = [
+            "--root", str(self.root), "--cargo", str(self.cargo), "--rustfmt", str(self.rustfmt),
+            "--formatter-only", "--receipt", str(self.receipt),
+        ]
+        with (
+            mock.patch.dict(os.environ, FAKE_METADATA=str(self.metadata), FAKE_ROOT=str(self.root)),
+            mock.patch.object(os, "sched_getaffinity", return_value={0, 1}, create=True),
+            mock.patch.object(rustfmt_check.Runner, "run", controlled),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(rustfmt_check.main(args), 2)
+        record = self.read_receipt()
+        self.assertEqual(record["result"], "instrument_failure")
+        self.assertIn("xtask/Cargo.toml: worker unavailable", record["reason"])
+
     def test_clean_workspace_passes_and_records_integration_target(self) -> None:
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
