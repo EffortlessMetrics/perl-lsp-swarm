@@ -228,9 +228,11 @@ outcome_owner = "#10230"
 # `add_variable_completions`. The runtime entry file also waits, bounded, for the
 # triggering edit's index commit before it chooses the index access mode, marks
 # the list incomplete when the index stays withheld, and special variables now
-# rank after the document's own. 41 files, 61 producers and 18 classes; no route
+# rank after the document's own. Qualified members keep their insertion but
+# filter by it, local ones regain their sigil, and a dereferenced name replaces
+# only itself. 41 files, 61 producers and 18 classes; no route
 # or finalizer change.
-source_digest = "sha256:09105b018817e154419e5644f86254a81583a0501815b92cbc3bcac2050dee46"
+source_digest = "sha256:29b8fcdc9e0669310e4e125120f95d2f7a143db9e03989241271457d56352204"
 
 [[delegations]]
 module = "dancer2"
