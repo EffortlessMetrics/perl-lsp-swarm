@@ -543,7 +543,10 @@ impl DebugAdapter {
                 "      if ($sv=~/0x([0-9a-fA-F]+)/) {{ if ({ref_text}) {{ $v=$sv }} else {{ no warnings 'portable'; $v=hex($1) }} }} ",
                 "      else {{ $v='REF' }} ",
                 "    }} ",
-                "    elsif ($f & B::SVf_POK()) {{ $v=eval{{$s->PV}}; $str=defined $v; $v//='undef' }} ",
+                // A number that was also used as a string (before Perl 5.36,
+                // interpolating it sets POK) stays an unquoted number.
+                "    elsif ($f & B::SVf_POK()) {{ $v=eval{{$s->PV}}; $str=defined $v; $v//='undef'; ",
+                "      $str=0 if $str && ($f & (B::SVf_IOK()|B::SVf_NOK())) && $v=~/\\A-?(?:0|[1-9]\\d*)(?:\\.\\d+)?\\z/ }} ",
                 // `B::IV`/`B::NV` call SvIV/SvNV, which run get-magic and so
                 // FETCH a tied scalar (user code). For a tied scalar only, read
                 // the raw IVX/NVX slots: it shows its last cached value. Other
@@ -1304,6 +1307,7 @@ mod hazard_invariant_tests {
             our $big = 18446744073709551615; our $line_no = $.;
             our $obj = bless {}, 'My::Obj'; our $href = {}; our $cref = sub { 1 };
             our $multi = "first\n\$pkg = SPOOFED"; our $lead = '  lead '; our $word = 'undef';
+            our $q = "a'b\\c\r\t\\"; our $dual = "42"; my $as_num = $dual + 0;
             'x' =~ /(x)/;
             { no strict 'refs'; ${"Probe::_<fake.pl"} = 'src'; @{"Probe::_<fake.pl"} = (1);
               ${"Probe::zz$_"} = $_ for 1 .. 600;
@@ -1346,6 +1350,14 @@ mod hazard_invariant_tests {
         assert!(!dump.contains("_<"), "perl5db per-file globs are not listed: {dump}");
         assert!(dump.lines().any(|l| l == "$lead = '  lead '"), "spaces survive: {dump}");
         assert!(dump.lines().any(|l| l == "$word = 'undef'"), "the text undef stays text: {dump}");
+        assert!(dump.lines().any(|l| l == "$dual = 42"), "a number used as a string: {dump}");
+        let q = dump.lines().find(|l| l.starts_with("$q = ")).ok_or("$q must be listed")?;
+        let (_, parsed) = crate::variables::VariableParser::new().parse_assignment(q)?;
+        assert_eq!(
+            parsed,
+            crate::value::PerlValue::Scalar("a'b\\c\r\t\\".to_string()),
+            "quotes, backslashes and control characters round-trip: {q}"
+        );
         assert_eq!(dump.lines().count(), 256, "rows are capped in name order");
         assert!(dump.lines().any(|l| l.starts_with("$obj = My::Obj=HASH(0x")), "{dump}");
         assert!(dump.lines().any(|l| l.starts_with("$href = HASH(0x")), "{dump}");
