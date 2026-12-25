@@ -531,6 +531,7 @@ impl DebugAdapter {
                 "  elsif ($rt eq 'B::HV') {{ $v='HASH(0x0)' }} ",
                 "  else {{ ",
                 "    my $f=eval{{$s->FLAGS}}//0; ",
+                "    my $tq=($f & B::SVs_GMG()) && grep {{ $_->TYPE eq 'q' }} eval{{$s->MAGIC}}; ",
                 "    if ($f & B::SVf_ROK()) {{ ",
                 // Read the RV's referent, not the pad slot: `$a = \$x; $b = $a`
                 // share one referent but sit in distinct slots, so stringifying
@@ -543,10 +544,12 @@ impl DebugAdapter {
                 "    }} ",
                 "    elsif ($f & B::SVf_POK()) {{ $v=eval{{$s->PV}}//'undef' }} ",
                 // `B::IV`/`B::NV` call SvIV/SvNV, which run get-magic and so
-                // FETCH a tied scalar; the raw IVX/NVX slots never do. A tied
-                // scalar therefore shows its last cached value.
-                "    elsif ($f & B::SVf_IOK()) {{ $v=eval{{$s->IVX}}//'undef' }} ",
-                "    elsif ($f & B::SVf_NOK()) {{ $v=eval{{$s->NVX}}//'undef' }} ",
+                // FETCH a tied scalar (user code). For a tied scalar only, read
+                // the raw IVX/NVX slots: it shows its last cached value. Other
+                // magic (`$.`, `$1`) is core-owned, so it keeps the live read.
+                "    elsif (($f & B::SVf_IOK()) && ($f & B::SVf_IVisUV())) {{ $v=eval{{$s->UVX}}//'undef' }} ",
+                "    elsif ($f & B::SVf_IOK()) {{ $v=eval{{$tq?$s->IVX:$s->IV}}//'undef' }} ",
+                "    elsif ($f & B::SVf_NOK()) {{ $v=eval{{$tq?$s->NVX:$s->NV}}//'undef' }} ",
                 "    else {{ $v='undef' }} ",
                 "  }} ",
                 // A flagged string is clipped in characters before it is
@@ -652,6 +655,7 @@ impl DebugAdapter {
                 "  if (!utf8::is_utf8($nm)) {{ my $t=$nm; if (utf8::decode($t)) {{ $nm=$t }} else {{ utf8::upgrade($nm) }} }} ",
                 "  utf8::encode($nm); ",
                 "  for my $sl (['$',eval{{$gv->SV}}],['@',eval{{$gv->AV}}],['%',eval{{$gv->HV}}]) {{ ",
+                "    last if $rows>={max_rows}; ",
                 "    my ($sg,$s)=@$sl; next unless defined $s && ref($s) ne 'B::SPECIAL'; ",
                 "    next if $sg eq '$' && !((eval{{$s->FLAGS}}//0) & (B::SVf_POK()|B::SVf_IOK()|B::SVf_NOK()|B::SVf_ROK())); ",
                 "    my $pv=$sg.$nm; $rows++; ",
@@ -1267,11 +1271,16 @@ mod hazard_invariant_tests {
             our $num = 42; our $huge = 'x' x 10_000_000; our $latin = "caf\xe9";
             our %th; tie %th, 'Spy'; our @ta; tie @ta, 'Spy';
             our $undef_scalar; sub only_a_sub { 1 }
-            our $ts; tie $ts, 'Spy'; $ts = 1;
+            our $ts; tie $ts, 'Spy'; $ts = 1; our $tf; tie $tf, 'Spy'; $tf = 1.5;
+            our $big = 18446744073709551615; our $line_no = $.;
             our $obj = bless {}, 'My::Obj'; our $href = {}; our $cref = sub { 1 };
             our $multi = "first\n\$pkg = SPOOFED";
             { no strict 'refs'; ${"Probe::_<fake.pl"} = 'src'; @{"Probe::_<fake.pl"} = (1);
-              ${"Probe::zz$_"} = $_ for 1 .. 600; }
+              ${"Probe::zz$_"} = $_ for 1 .. 600;
+              # Three slots on one glob that straddles the cap.
+              for my $n (map { sprintf 'zz%03d', $_ } 1 .. 300) {
+                  ${"Probe::$n"} = 1; @{"Probe::$n"} = (1); %{"Probe::$n"} = (a => 1);
+              } }
             package Probe::Inner; our $hidden = 1;
             package main;
             my $out = eval $ENV{PKG_CMD}; die $@ if $@;
@@ -1286,7 +1295,7 @@ mod hazard_invariant_tests {
         let stdout = String::from_utf8(output.stdout)?;
         let (hits, dump) = stdout.split_once('\n').ok_or("missing hit line")?;
         // The script's own `$ts = 1` calls STORE once; the dump must add nothing.
-        assert_eq!(hits, "STORE=1", "a read-only package dump must call no tie method");
+        assert_eq!(hits, "STORE=2", "a read-only package dump must call no tie method");
         assert!(
             dump.lines().any(|l| l == "$ts = 1"),
             "a tied scalar shows its cached value: {dump}"
