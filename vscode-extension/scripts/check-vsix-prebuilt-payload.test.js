@@ -346,10 +346,20 @@ async function runTests() {
     }
   }
 
-  function runChecker(script, archive, expected, extraArgs = []) {
+  function runChecker(script, archive, expected, extraArgs = [], nodeArgs = []) {
     const result = spawnSync(
       process.execPath,
-      [script, '--vsix', archive, '--member', 'perllsp.exe', '--sha256', expected, ...extraArgs],
+      [
+        ...nodeArgs,
+        script,
+        '--vsix',
+        archive,
+        '--member',
+        'perllsp.exe',
+        '--sha256',
+        expected,
+        ...extraArgs,
+      ],
       {
         encoding: 'utf8',
         env: { ...process.env, NODE_PATH: path.join(__dirname, '..', 'node_modules') },
@@ -399,6 +409,33 @@ async function runTests() {
       archiveDigest,
     ]);
     assert.equal(exact.status, 0, exact.stderr ?? '');
+
+    // Replace the archive as soon as it has been read once: a second read would see other bytes.
+    const other = await writeZip([{ name: 'extension/perllsp.exe', value: Buffer.from('other') }]);
+    t.after(() => fs.rmSync(other.root, { recursive: true, force: true }));
+    const preload = path.join(fixture.root, 'swap-after-read.js');
+    fs.writeFileSync(
+      preload,
+      `const fs = require('node:fs');
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  const bytes = read(file, ...args);
+  if (file === ${JSON.stringify(fixture.archive)}) {
+    fs.copyFileSync(${JSON.stringify(other.archive)}, file);
+  }
+  return bytes;
+};
+`,
+    );
+    const swapped = runChecker(
+      checker,
+      fixture.archive,
+      sha256(value),
+      ['--vsix-sha256', archiveDigest],
+      ['--require', preload],
+    );
+    assert.equal(swapped.status, 0, swapped.stderr ?? '');
+    assert.notEqual(sha256(fs.readFileSync(fixture.archive)), archiveDigest);
   });
 
   void test('rejects duplicate payload members', async () => {

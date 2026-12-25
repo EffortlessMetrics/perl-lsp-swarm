@@ -369,7 +369,7 @@ void test('verified packaged child receipt hashes and parses one source snapshot
     },
   };
   bindSource(Buffer.from(JSON.stringify(dapSource)));
-  assert.equal(validate(expectedDap).ok, true); // Startup and cleanup alone suffice without the opt-in.
+  assert.equal(validate(expectedDap).ok, true);
   const linuxDap = { ...expectedDap, vsix_member: 'extension/bin/linux-x64/perl-dap' };
   bindSource(
     Buffer.from(
@@ -413,15 +413,23 @@ void test('verified packaged child receipt hashes and parses one source snapshot
     validate({ ...expectedDap, vsix_member: 'extension/bin/linux-x64/perl-dap' }).ok,
     false,
   );
-  bindSource(
-    Buffer.from(
-      JSON.stringify({
-        ...dapSource,
-        dap_startup: { ...dapSource.dap_startup, correlated_disconnect: false },
-      }),
-    ),
-  );
-  assert.equal(validate(expectedDap).ok, false);
+  const { dap_startup: cleanStartup } = dapSource;
+  for (const [caseName, change] of Object.entries({
+    'launch before initialize': { initialize_then_launch: false },
+    'uncorrelated disconnect': { correlated_disconnect: false },
+    'failed cleanup': { owned_process_cleanup: 'fail' },
+    'nonzero exit': { exit: { code: 1 } },
+    'missing exit': { exit: undefined },
+    'signalled exit': { exit: { code: 0, signal: 'SIGKILL' } },
+  })) {
+    await t.test(`rejects DAP startup with ${caseName}`, () => {
+      const dap_startup = { ...cleanStartup, ...change };
+      bindSource(Buffer.from(JSON.stringify({ ...dapSource, dap_startup })));
+      const rejected = validate(expectedDap);
+      assert.equal(rejected.ok, false);
+      assert.match(rejected.violations?.join(' ') ?? '', /installed DAP startup and cleanup/);
+    });
+  }
   bindSource(failedBytes);
 
   const readFile = fs.readFileSync;
@@ -3766,7 +3774,7 @@ void test('main binds staged DAP for the editor and forwards the manifest to Tes
   const scriptDir = path.join(tmp, 'scripts');
   const dapDigest = crypto.createHash('sha256').update('built debugger').digest('hex');
   const member = 'extension/bin/win32-x64/perl-dap.exe';
-  async function exercise(archiveMember, bytes) {
+  async function exercise(archiveMember, bytes, launchDigest = '') {
     const zip = new JSZip();
     zip.file(archiveMember, bytes);
     const archive = await zip.generateAsync({ type: 'nodebuffer' });
@@ -3775,6 +3783,7 @@ void test('main binds staged DAP for the editor and forwards the manifest to Tes
     const childEnvironments = [];
     const behavioralEnvironments = [];
     const verifierArgs = [];
+    const validatorInputs = [];
     const packageEnvironments = [];
     const diagnostics = [];
     const sandbox = {
@@ -3821,6 +3830,7 @@ void test('main binds staged DAP for the editor and forwards the manifest to Tes
         return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
       },
       capture: (env) => childEnvironments.push(env),
+      captureValidation: (input) => validatorInputs.push(input),
       captureBehavioral: (env) => behavioralEnvironments.push(env),
       capturePackageEnv: (env) => packageEnvironments.push(env),
     };
@@ -3835,10 +3845,14 @@ void test('main binds staged DAP for the editor and forwards the manifest to Tes
       stageServerForPackage = () => () => {};
       runNpm = (_args, env) => { capturePackageEnv(env); return { status: 0 }; };
       sha256File = hashFile;
-      observeSmokeArtifact = (file) => ({ path: file, sha256: sha256File(file), size: 10 });
+      observeSmokeArtifact = (file) => ({
+        path: file,
+        sha256: (file.endsWith('.vsix') && '${launchDigest}') || sha256File(file),
+        size: 10,
+      });
       runInventoryTransition = () => ({ status: 'pass', behavior_safe: true });
       runPublishedSmoke = (env) => { captureBehavioral(env); return { phase: 'child', result: { status: 0 } }; };
-      validateVerifiedCandidateReceipt = () => ({ ok: true });
+      validateVerifiedCandidateReceipt = (input) => { captureValidation(input); return { ok: true }; };
       runTestExplorerJourneyStage = (env, revision, vsixPath, digest) => {
         capture(testExplorerSmokeEnv(env, revision, vsixPath, digest));
         return { status: 'pass' };
@@ -3856,17 +3870,19 @@ void test('main binds staged DAP for the editor and forwards the manifest to Tes
       childEnvironments,
       behavioralEnvironments,
       verifierArgs,
+      validatorInputs,
       packageEnvironments,
       diagnostics,
     };
   }
-  /** @type {[string, string, RegExp][]} */
+  /** @type {[string, string, RegExp, string?][]} */
   const refusals = [
     ['extension/bin/win32-arm64/perl-dap.exe', 'built debugger', /archive payload is missing/],
     [member, 'different debugger', /archive payload SHA mismatch/],
+    [member, 'built debugger', /VSIX bytes changed between packaging/, 'c'.repeat(64)],
   ];
-  for (const [archiveMember, bytes, failure] of refusals) {
-    const failed = await exercise(archiveMember, bytes);
+  for (const [archiveMember, bytes, failure, launchDigest] of refusals) {
+    const failed = await exercise(archiveMember, bytes, launchDigest);
     assert.equal(failed.behavioralEnvironments.length, 0);
     assert.equal(failed.childEnvironments.length, 0);
     assert.equal(failed.result, 2);
@@ -3879,6 +3895,7 @@ void test('main binds staged DAP for the editor and forwards the manifest to Tes
     childEnvironments,
     behavioralEnvironments,
     verifierArgs,
+    validatorInputs,
     packageEnvironments,
   } = await exercise(member, 'built debugger');
   assert.equal(result, 0, diagnostics.join(' '));
@@ -3894,6 +3911,11 @@ void test('main binds staged DAP for the editor and forwards the manifest to Tes
     '--sha256',
     dapDigest,
   ]);
+  assert.equal(validatorInputs.length, 1);
+  assert.deepEqual(
+    { ...validatorInputs[0].expectedDap },
+    { sha256: dapDigest, vsix_member: member },
+  );
   assert.equal(behavioralEnvironments.length, 1);
   assert.equal(behavioralEnvironments[0].PERL_LSP_DAP_SHA256, dapDigest);
   assert.equal(
