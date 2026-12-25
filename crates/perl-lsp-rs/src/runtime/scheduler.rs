@@ -345,6 +345,14 @@ struct QueuedMutation {
     enqueued: std::time::Instant,
 }
 
+/// The references warm-up lane `dispatch_one` may hand a read to: the set
+/// that owns warm-up waits, and the channel that returns a warmed read to the
+/// dispatch queue. Grouped so `dispatch_one` stays within the argument limit.
+struct ReferencesWarmup<'a> {
+    warming: &'a mut JoinSet<()>,
+    requeue_tx: &'a tokio::sync::mpsc::Sender<QueuedRead>,
+}
+
 /// Read-only request with priority metadata for ordered dispatch.
 ///
 /// Implements `Ord` so that a `BinaryHeap<QueuedRead>` is a max-heap ordered
@@ -795,8 +803,7 @@ impl Scheduler {
                     &latest_seq,
                     &permits,
                     &mut in_flight,
-                    &mut warming,
-                    &requeue_tx,
+                    ReferencesWarmup { warming: &mut warming, requeue_tx: &requeue_tx },
                     &server,
                     &mutation_seq_done,
                     &mutation_notify,
@@ -1083,14 +1090,14 @@ impl Scheduler {
         latest_seq: &HashMap<RequestDedupKey, u64>,
         permits: &Arc<Semaphore>,
         in_flight: &mut JoinSet<()>,
-        warming: &mut JoinSet<()>,
-        requeue_tx: &tokio::sync::mpsc::Sender<QueuedRead>,
+        warmup: ReferencesWarmup<'_>,
         server: &Arc<LspServer>,
         mutation_seq_done: &Arc<AtomicU64>,
         mutation_notify: &Arc<Notify>,
     ) {
+        let ReferencesWarmup { warming, requeue_tx } = warmup;
         #[cfg(not(feature = "workspace"))]
-        let _ = &warming;
+        let _ = (warming, requeue_tx);
         let refresh_after_barrier = refresh_after_mutation_barrier(&queued);
 
         // Stale check 1: position dedupe — newer same-position request supersedes.
@@ -2263,8 +2270,7 @@ mod tests {
             &latest_seq,
             &one_permit,
             &mut in_flight,
-            &mut JoinSet::new(),
-            &read_tx,
+            ReferencesWarmup { warming: &mut JoinSet::new(), requeue_tx: &read_tx },
             &server,
             &mutation_seq_done,
             &mutation_notify,
@@ -2412,8 +2418,7 @@ mod tests {
             &latest_seq,
             &one_permit,
             &mut in_flight,
-            &mut JoinSet::new(),
-            &read_tx,
+            ReferencesWarmup { warming: &mut JoinSet::new(), requeue_tx: &read_tx },
             &server,
             &mutation_seq_done,
             &mutation_notify,
@@ -2470,8 +2475,7 @@ mod tests {
             &latest_seq,
             &one_permit,
             &mut in_flight,
-            &mut JoinSet::new(),
-            &read_tx,
+            ReferencesWarmup { warming: &mut JoinSet::new(), requeue_tx: &read_tx },
             &server,
             &mutation_seq_done,
             &mutation_notify,
@@ -2527,8 +2531,7 @@ mod tests {
             &latest_seq,
             &one_permit,
             &mut in_flight,
-            &mut JoinSet::new(),
-            &read_tx,
+            ReferencesWarmup { warming: &mut JoinSet::new(), requeue_tx: &read_tx },
             &server,
             &mutation_seq_done,
             &mutation_notify,
@@ -2744,8 +2747,7 @@ mod tests {
                     &latest_seq,
                     &zero_permits,
                     &mut in_flight,
-                    &mut JoinSet::new(),
-                    &read_tx,
+                    ReferencesWarmup { warming: &mut JoinSet::new(), requeue_tx: &read_tx },
                     &server,
                     &mutation_seq_done,
                     &mutation_notify,
@@ -2765,8 +2767,7 @@ mod tests {
             &latest_seq,
             &one_permit,
             &mut in_flight,
-            &mut JoinSet::new(),
-            &read_tx,
+            ReferencesWarmup { warming: &mut JoinSet::new(), requeue_tx: &read_tx },
             &server,
             &mutation_seq_done,
             &mutation_notify,
