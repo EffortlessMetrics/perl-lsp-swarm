@@ -66,6 +66,7 @@ use crate::ast::{Node, NodeKind};
 use crate::document_store::{Document, DocumentStore};
 use crate::position::{Position, Range};
 use crate::workspace::monitoring::IndexInstrumentation;
+use crate::workspace::name_mentions::{MentionShape, NameMentions};
 use parking_lot::{ArcMutexGuard, Mutex, RawMutex, RwLock};
 use perl_position_tracking::{WireLocation, WirePosition, WireRange};
 use perl_semantic_facts::{
@@ -5208,7 +5209,13 @@ impl WorkspaceIndex {
     ///   name reference;
     /// - any symbol whose bare name appears in its own file's `@EXPORT` /
     ///   `@EXPORT_OK` list: an export list is itself usage evidence, because
-    ///   `Exporter::import` hands those names to every importing module.
+    ///   `Exporter::import` hands those names to every importing module;
+    /// - a `.pm` file's packages, subroutines, and constants, unless named as
+    ///   private (`_name`): they are the module's API, and its callers can live
+    ///   outside the workspace. The file's own package is never flagged;
+    /// - any symbol its own file mentions again outside comments, POD, and
+    ///   `__DATA__`, which covers uses the reference index does not type, such
+    ///   as `use overload '+' => \&_plus` and variables inside a regex.
     ///
     /// Symbols whose file text is unavailable (not in the document store)
     /// fall back to the name-only conventions, matching the pre-existing
@@ -5247,6 +5254,7 @@ impl WorkspaceIndex {
         candidate_uris.dedup();
         let mut export_lists: HashMap<&str, HashSet<String>> = HashMap::new();
         let mut oo_framework_files: HashSet<&str> = HashSet::new();
+        let mut texts: HashMap<&str, String> = HashMap::new();
         for uri in &candidate_uris {
             let Some(content) = self.document_store.get_text(uri) else {
                 continue;
@@ -5258,7 +5266,10 @@ impl WorkspaceIndex {
             if !exported.is_empty() {
                 export_lists.insert(uri.as_str(), exported);
             }
+            texts.insert(uri.as_str(), content);
         }
+        let mut mentions: HashMap<&str, NameMentions<'_>> =
+            texts.iter().map(|(uri, text)| (*uri, NameMentions::new(text))).collect();
 
         unused
             .into_iter()
@@ -5267,7 +5278,10 @@ impl WorkspaceIndex {
                     symbol,
                     export_lists.get(symbol.uri.as_str()),
                     oo_framework_files.contains(symbol.uri.as_str()),
-                )
+                ) && !is_public_module_symbol(symbol)
+                    && !mentions
+                        .get_mut(symbol.uri.as_str())
+                        .is_some_and(|text| is_mentioned_again(symbol, text))
             })
             .collect()
     }
@@ -7838,6 +7852,36 @@ fn extract_qw_words(input: &str) -> (Vec<String>, String) {
     }
 
     (words, remainder)
+}
+
+/// Whether `symbol` belongs to the public surface of a `.pm` library module.
+///
+/// Callers of a module can live outside the workspace, so an unreferenced
+/// public package, subroutine, or constant is not evidence of dead code. A
+/// leading underscore marks a name as private, except for the package the file
+/// is named after.
+fn is_public_module_symbol(symbol: &WorkspaceSymbol) -> bool {
+    let file_name = symbol.uri.rsplit('/').next().unwrap_or_default();
+    let Some(stem) = file_name.strip_suffix(".pm") else {
+        return false;
+    };
+    let last_segment = symbol.name.rsplit("::").next().unwrap_or_default();
+    match symbol.kind {
+        SymbolKind::Package => last_segment == stem || !last_segment.starts_with('_'),
+        SymbolKind::Subroutine | SymbolKind::Constant => !last_segment.starts_with('_'),
+        _ => false,
+    }
+}
+
+/// Whether the text of `symbol`'s file mentions it outside its declaration.
+fn is_mentioned_again(symbol: &WorkspaceSymbol, text: &mut NameMentions<'_>) -> bool {
+    let (name, shape) = match symbol.kind {
+        SymbolKind::Variable(_) => {
+            (symbol.name.trim_start_matches(['$', '@', '%']), MentionShape::Variable)
+        }
+        _ => (symbol.name.as_str(), MentionShape::Bareword),
+    };
+    text.mentioned_outside_definition(name, symbol.range.start.byte, shape)
 }
 
 /// Whether `content` imports an OO framework whose object construction (or

@@ -1,0 +1,9 @@
+project: product
+component: Language intelligence
+kind: Fixed
+body: "Library modules no longer get \"Unused package\", \"Unused subroutine\" or \"Unused constant\" hints on their public API. Private names stay quiet when their own file uses them, for example in `use overload '+' => \\&_plus`. `use File::Spec 0.8;` is recognised as used by `File::Spec->catfile`, and more core modules that export by default are no longer called unused."
+time: 2026-12-25T00:45:00Z
+custom:
+  PR: "18765"
+  Slug: library-module-unused-hints
+  Breaking: "no"

@@ -152,6 +152,42 @@ const IMPLICIT_EXPORT_SKIP_LIST: &[&str] = &[
     // Socket exports socket constants/functions (inet_aton, AF_INET, sockaddr_in, …)
     // by default (perldoc.perl.org/Socket).
     "Socket",
+    // Each of these adds names to the caller on a bare `use` (symbol table of
+    // an empty package compared before and after, perl 5.38).
+    "Benchmark",
+    "Encode",
+    "Env",
+    "ExtUtils::MakeMaker",
+    "ExtUtils::MakeMaker::Config",
+    "File::Compare",
+    "File::Find",
+    "File::Path",
+    "File::Temp",
+    "File::stat",
+    "IO::Compress::Base::Common",
+    "IO::File",
+    "IPC::Open2",
+    "IPC::Open3",
+    "MIME::Base64",
+    "Math::Trig",
+    "Net::Cmd",
+    "Storable",
+    "Symbol",
+    "Term::ANSIColor",
+    "Text::Abbrev",
+    "Text::ParseWords",
+    "Text::Tabs",
+    "Text::Wrap",
+    "Time::Local",
+    // --- Core modules loaded for an effect that never names them ---
+    // Backs the `%!` hash.
+    "Errno",
+    // Adds methods such as `autoflush` to every filehandle.
+    "IO::Handle",
+    // Registers the calling package as a warnings category.
+    "warnings::register",
+    // Generates the caller's constructor and accessors.
+    "Test2::Util::HashBase",
 ];
 
 /// Check for unused import statements.
@@ -169,8 +205,11 @@ pub fn check_unused_imports(node: &Node, source: &str, diagnostics: &mut Vec<Dia
         }
     });
 
-    for (module, start, end) in &use_statements {
-        let module = module.as_str();
+    for (loaded, start, end) in &use_statements {
+        // The parser keeps a minimum version in the module text
+        // (`File::Spec 0.8`); only the name can be referenced elsewhere.
+        let loaded = loaded.as_str();
+        let module = loaded.split_whitespace().next().unwrap_or(loaded);
         let start = *start;
         let end = *end;
 
@@ -190,7 +229,7 @@ pub fn check_unused_imports(node: &Node, source: &str, diagnostics: &mut Vec<Dia
         }
 
         // Skip if the use statement has explicit import arguments
-        if has_use_args(node, module) {
+        if has_use_args(node, loaded) {
             continue;
         }
 
@@ -211,7 +250,7 @@ pub fn check_unused_imports(node: &Node, source: &str, diagnostics: &mut Vec<Dia
                 tags: vec![DiagnosticTag::Unnecessary],
                 fixable: false,
                 critic_observation: None,
-                suggestion: Some(format!("Remove 'use {};' if it is not needed", module)),
+                suggestion: Some(format!("Remove 'use {};' if it is not needed", loaded)),
             });
         }
     }
@@ -382,6 +421,51 @@ mod tests {
             !has_unused_import(&diags),
             "module used via qualified call should not be flagged: {diags:?}"
         );
+    }
+
+    #[test]
+    fn versioned_module_used_by_class_method_not_flagged() {
+        let source = "use File::Spec 0.8;\nmy $p = File::Spec->catfile('a', 'b');\n";
+        let diags = unused_import_diags(source);
+        assert!(
+            !has_unused_import(&diags),
+            "a minimum version is not part of the module name: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn versioned_default_exporter_not_flagged() {
+        let source = "use Scalar::Util 1.11;\nmy $b = blessed($x);\n";
+        let diags = unused_import_diags(source);
+        assert!(!has_unused_import(&diags), "skip lists ignore the version: {diags:?}");
+    }
+
+    #[test]
+    fn versioned_unused_module_is_flagged_by_name() {
+        let source = "use Project::Ghost 1.5;\nmy $x = 1;\n";
+        let diags = unused_import_diags(source);
+        let diag = must_some(diags.iter().find(|d| d.code.as_deref() == Some("PL700")));
+        assert_eq!(diag.message, "Module 'Project::Ghost' appears to be unused");
+        assert_eq!(
+            diag.suggestion.as_deref(),
+            Some("Remove 'use Project::Ghost 1.5;' if it is not needed"),
+            "the suggestion names the statement as written"
+        );
+    }
+
+    #[test]
+    fn default_exporters_and_side_effect_modules_not_flagged() {
+        for source in [
+            "use File::Path;\nmkpath('a');\n",
+            "use Time::Local;\nmy $t = timegm(@parts);\n",
+            "use Symbol;\nmy $fh = gensym;\n",
+            "use Errno;\nretry() if $!{EINTR};\n",
+            "use IO::Handle;\nSTDOUT->autoflush(1);\n",
+            "package Foo;\nuse warnings::register;\n",
+        ] {
+            let diags = unused_import_diags(source);
+            assert!(!has_unused_import(&diags), "{source}: {diags:?}");
+        }
     }
 
     // --- diagnostic quality ---
