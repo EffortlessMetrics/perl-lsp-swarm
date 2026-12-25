@@ -193,7 +193,7 @@ class Acquisition(unittest.TestCase):
 
     def test_conflicting_run_in_saturated_overlapping_window_does_not_get_double_charged(self):
         api = Api(*(run(i + 1, i % 3, i % 3 + 1) for i in range(1200)))
-        api.runs[1].update(check_suite_id=1, display_title=f"Admission PR 9 @ {H}")
+        api.runs[1].update(name="CI", check_suite_id=1, display_title=f"Admission PR 9 @ {H}")
 
         def corrupt(path):
             payload = api(path)
@@ -205,7 +205,7 @@ class Acquisition(unittest.TestCase):
                     ]
             return payload
 
-        for conflict in ({"head_sha": M}, {"check_suite_id": 2}, {"check_suite_id": True},
+        for conflict in ({"name": "other"}, {"head_sha": M}, {"check_suite_id": 2}, {"check_suite_id": True},
                          {"display_title": f"Admission PR 10 @ {H}"}):
             with self.subTest(conflict=conflict):
                 report = actuals.Collection(REPO, at(0), at(2), at(100), corrupt, 2000).report()
@@ -336,6 +336,172 @@ class Acquisition(unittest.TestCase):
         self.assertIsNone(row["active_span_seconds"])
         item["conclusion"] = "success"
         self.assertIsNone(api.report()["runner_seconds"])
+
+    def cancelled_placeholder(self, *, end=30):
+        attempt = dict(run(7, outcome="cancelled", event="workflow_dispatch"), check_suite_id=81, name="CI")
+        api = Api(attempt)
+        assigned = dict(job(attempt, 71), started_at=at(1), completed_at=at(5))
+        listing = dict(
+            job(attempt, 72), created_at=at(30), started_at=at(30), completed_at=at(end),
+            runner_id=None, runner_name=None, runner_group_id=None, runner_group_name=None, steps=[],
+            node_id="CR_72", head_branch="main", workflow_name="CI",
+            url=f"https://api.github.com/repos/{REPO}/actions/jobs/72",
+            html_url=f"https://github.com/{REPO}/actions/runs/7/job/72",
+            run_url=f"https://api.github.com/repos/{REPO}/actions/runs/7",
+            check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/72",
+        )
+        api.data["actions/runs/7/attempts/1/jobs"] = [assigned, listing]
+        details = api.data["actions/jobs/72"] = copy.deepcopy(listing)
+        check = api.data["check-runs/72"] = dict(
+            id=72, name=listing["name"], status="completed", conclusion="cancelled", head_sha=H,
+            check_suite={"id": 81}, app={"id": 15368}, started_at=at(30), completed_at=at(end),
+            node_id=listing["node_id"], url=listing["check_run_url"], html_url=listing["html_url"],
+            details_url=listing["html_url"],
+        )
+        return api, listing, details, check
+
+    def test_corroborated_null_cancellations_retain_times_without_occupying_a_runner(self):
+        for end in (30, 29):
+            with self.subTest(end=end):
+                api, _, _, _ = self.cancelled_placeholder(end=end)
+                report = api.report()
+                row, = report["attempts"]
+                self.assertEqual(report["sample_completeness"], "complete")
+                self.assertEqual(report["runner_seconds"], 4)
+                self.assertEqual(report["observed_failed_runner_seconds"], 4)
+                self.assertEqual(row["active_span_seconds"], 4)
+                self.assertEqual(row["conclusion"], "cancelled")
+                self.assertEqual([job["runner_seconds"] for job in row["jobs"]], [4, 0])
+                cancelled = row["jobs"][1]
+                self.assertTrue(cancelled["cancelled_before_assignment"])
+                self.assertEqual(cancelled["cancellation_check_run_id"], 72)
+                self.assertEqual(cancelled["started_at"], at(30))
+                self.assertEqual(cancelled["completed_at"], at(end))
+                self.assertEqual(api.calls[-2:], ["actions/jobs/72", "check-runs/72"])
+                self.assertEqual(report["requests"], 4)
+                self.assertIsNone(report["all_in_cost_per_landing"])
+
+    def test_null_cancellation_needs_explicit_no_runner_fields_and_placeholder_times(self):
+        for field, value in {
+            "runner_id": 0, "runner_group_id": 17, "runner_name": "", "runner_group_name": "hosted",
+            "steps": [{"conclusion": "cancelled"}], "created_at": at(29), "started_at": at(29),
+            "completed_at": at(31), "check_run_url": "https://example.org/check-runs/72",
+        }.items():
+            for remove in (False, True):
+                with self.subTest(field=field, remove=remove):
+                    api, listing, details, check = self.cancelled_placeholder()
+                    for source in (listing, details):
+                        if remove:
+                            del source[field]
+                        else:
+                            source[field] = value
+                    if field in ("started_at", "completed_at"):
+                        check[field] = value
+                    report = api.report()
+                    self.assertIsNone(report["runner_seconds"])
+                    self.assertEqual(report["observed_runner_seconds"], 4)
+        for end in (28, 31):
+            api, _, _, _ = self.cancelled_placeholder(end=end)
+            self.assertIsNone(api.report()["runner_seconds"])
+
+    def test_null_cancellation_refuses_conflicting_or_unavailable_witnesses(self):
+        for source, changes in (
+            ("job", {"id": 1, "run_attempt": True, "run_id": 8, "head_sha": G, "runner_id": 8,
+                     "node_id": "other", "url": "other", "html_url": "other", "run_url": "other",
+                     "head_branch": "other", "workflow_name": "other",
+                     "steps": [{}], "status": "queued", "conclusion": "success", "completed_at": at(31)}),
+            ("check", {"id": 73, "name": "other", "app": {"id": 1}, "check_suite": {"id": 82},
+                       "node_id": "other", "url": "other", "html_url": "other",
+                       "status": "queued", "conclusion": "skipped", "head_sha": G,
+                       "details_url": f"https://github.com/{REPO}/actions/runs/8/job/72",
+                       "started_at": at(29), "completed_at": at(30)}),
+        ):
+            for field, value in changes.items():
+                with self.subTest(source=source, field=field):
+                    api, _, details, check = self.cancelled_placeholder(end=29)
+                    target = details if source == "job" else check
+                    target[field] = value
+                    self.assertIsNone(api.report()["runner_seconds"])
+        for budget in (2, 3):
+            api, _, _, _ = self.cancelled_placeholder()
+            report = api.report(limit=budget)
+            self.assertEqual(report["requests"], budget)
+            self.assertIsNone(report["runner_seconds"])
+            self.assertEqual(report["observed_runner_seconds"], 4)
+
+    def test_null_cancellation_cannot_explain_a_different_attempt_or_an_assigned_job(self):
+        for change in (
+            {"check_suite_id": 82}, {"conclusion": "failure"}, {"updated_at": at(29)},
+            {"name": "other workflow"}, {"head_branch": "another-branch"},
+        ):
+            with self.subTest(change=change):
+                api, _, _, _ = self.cancelled_placeholder(end=29)
+                api.runs[0].update(change)
+                self.assertIsNone(api.report()["runner_seconds"])
+        api, _, _, _ = self.cancelled_placeholder()
+        api.runs[0]["run_attempt"] = 2
+        api.add(api.runs[0])
+        api.data["actions/runs/7/attempts/1"] = run(7, outcome="cancelled", event="workflow_dispatch")
+        self.assertIsNone(api.report()["attempts"][0]["runner_seconds"])
+        api, listing, _, _ = self.cancelled_placeholder(end=29)
+        listing["runner_id"] = 51
+        self.assertIsNone(api.report()["runner_seconds"])
+        listing.update(completed_at=at(39))
+        report = api.report()
+        self.assertEqual(report["runner_seconds"], 13)
+        self.assertFalse(report["attempts"][0]["jobs"][1]["cancelled_before_assignment"])
+        self.assertNotIn("actions/jobs/72", api.calls)
+
+    def test_missing_null_cancellation_read_keeps_later_assigned_cost_visible(self):
+        for endpoint in ("actions/jobs/72", "check-runs/72"):
+            with self.subTest(endpoint=endpoint):
+                api, _, _, _ = self.cancelled_placeholder()
+                api.data["actions/runs/7/attempts/1/jobs"].reverse()
+                del api.data[endpoint]
+                report = api.report()
+                self.assertIsNone(report["runner_seconds"])
+                self.assertEqual(report["observed_runner_seconds"], 4)
+                self.assertEqual(report["sample_completeness"], "partial_sample")
+
+    def test_null_cancellation_does_not_certify_an_unsettled_or_disputed_run(self):
+        for invalid in (None, "", 42):
+            with self.subTest(workflow=invalid):
+                api, listing, details, _ = self.cancelled_placeholder()
+                api.runs[0]["name"] = listing["workflow_name"] = details["workflow_name"] = invalid
+                self.assertIsNone(api.report()["runner_seconds"])
+        for mode in ("late", "disputed"):
+            with self.subTest(mode=mode):
+                api, _, _, _ = self.cancelled_placeholder()
+                if mode == "disputed":
+                    api.runs.append(dict(api.runs[0], head_sha=G))
+                else:
+                    api.runs[0]["updated_at"] = at(5001)
+                report = api.report()
+                self.assertIsNone(report["runner_seconds"])
+                self.assertFalse(any(
+                    job.get("cancellation_check_run_id") for row in report["attempts"] for job in row["jobs"]
+                ))
+                self.assertNotIn("actions/jobs/72", api.calls)
+
+    def test_repeated_placeholder_keeps_only_an_identical_observation(self):
+        for change in ({}, {"runner_id": 19}, {"run_id": 8}, {"run_attempt": True}, {"node_id": "other"}):
+            with self.subTest(change=change):
+                api, listing, _, _ = self.cancelled_placeholder(end=29)
+                api.data["actions/runs/7/attempts/1/jobs"].append(dict(listing, **change))
+                report = api.report()
+                self.assertIsNone(report["runner_seconds"])
+                self.assertEqual(report["observed_runner_seconds"], 4)
+                row, = report["attempts"]
+                first, second = row["jobs"]
+                self.assertEqual(first["runner_seconds"], 4)
+                if change:
+                    self.assertIsNone(second["runner_seconds"])
+                    self.assertFalse(second["cancelled_before_assignment"])
+                    self.assertNotIn("cancellation_check_run_id", second)
+                else:
+                    self.assertEqual(second["runner_seconds"], 0)
+                    self.assertTrue(second["cancelled_before_assignment"])
+                    self.assertEqual(second["cancellation_check_run_id"], 72)
 
     def test_jobless_cancellation_requires_same_completed_empty_actions_suite(self):
         item = dict(run(9, outcome="cancelled"), check_suite_id=149)
