@@ -1,0 +1,35 @@
+{
+  "symbol": "Foo::Util::marker",
+  "caller_file": "smoke.pl",
+  "caller_text": "use strict;\nuse warnings;\nuse Foo::Util;\nFoo::Util::marker();\n",
+  "caller_position": { "line": 3, "character": 13 },
+  "module_file": "Foo/Util.pm",
+  "roots": [
+    {
+      "owner": "workspace-a",
+      "include_path": "inc-a",
+      "module_text": "package Foo::Util;\nuse strict;\nuse warnings;\nsub marker { return 'workspace-a'; }\n1;\n",
+      "declaration_range": {
+        "start": { "line": 3, "character": 0 },
+        "end": { "line": 3, "character": 36 }
+      },
+      "selection_range": {
+        "start": { "line": 3, "character": 4 },
+        "end": { "line": 3, "character": 10 }
+      }
+    },
+    {
+      "owner": "workspace-b",
+      "include_path": "inc-b",
+      "module_text": "package Foo::Util;\nuse strict;\nuse warnings;\n\n# Keep the second declaration on a distinct line.\nsub marker { return 'workspace-b'; }\n1;\n",
+      "declaration_range": {
+        "start": { "line": 5, "character": 0 },
+        "end": { "line": 5, "character": 36 }
+      },
+      "selection_range": {
+        "start": { "line": 5, "character": 4 },
+        "end": { "line": 5, "character": 10 }
+      }
+    }
+  ]
+}

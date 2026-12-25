@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test, after } = require('node:test');
+require('./run-workspace-capability-smoke.cases');
 const {
   activationFailureLegEnv,
   bundleTargetForPlatform,
