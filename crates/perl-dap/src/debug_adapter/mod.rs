@@ -3605,6 +3605,10 @@ print "result: $final\n";
         let adapter = DebugAdapter::new();
         adapter.seed_session_for_test()?;
         adapter.inject_stack_frames_for_test(vec![make_test_frame(1), make_test_frame(2)]);
+        lock_or_recover(&adapter.session, "test.pause_windows")
+            .as_mut()
+            .ok_or("test session was not seeded")?
+            .state = DebugState::Running;
 
         let refused = adapter.handle_pause(1, 1, Some(json!({"threadId": 1})));
         let DapMessage::Response { success: false, message: Some(message), .. } = refused else {
