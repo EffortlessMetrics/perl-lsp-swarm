@@ -60,7 +60,17 @@ def runner_configuration():
     host = native_host()
     check_configuration(Path.cwd().resolve(), os.environ, host)
     runner = [sys.executable, str(Path(__file__).resolve())]
-    return f"target.{host}.runner = {json.dumps(runner)}"
+    return runner_assignment(host, runner)
+
+
+def runner_assignment(host, runner):
+    # Cargo reads --config as TOML. json.dumps would write a non-BMP character
+    # as a surrogate pair, which TOML rejects, so every non-ASCII character
+    # (and DEL) becomes a TOML \U escape. The output also stays ASCII when it
+    # is piped from a native Windows Python into Bash.
+    literal = json.dumps(runner, ensure_ascii=False)
+    array = "".join(f"\\U{ord(ch):08X}" if ord(ch) >= 127 else ch for ch in literal)
+    return f"target.{host}.runner = {array}"
 
 
 def digest(path):

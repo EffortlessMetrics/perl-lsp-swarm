@@ -34,6 +34,15 @@ class ConfigurationTests(unittest.TestCase):
     def test_plain_native_configuration_is_accepted(self):
         self.check()
 
+    def test_runner_assignment_round_trips_non_ascii_paths_as_ascii_toml(self):
+        import tomllib
+        for folder in ("caf\u00e9", "\U0001F98B", "Work Space\\\u65e5\u672c", 'q"uote\x7f'):
+            paths = [f"C:\\{folder}\\python.exe", f"C:\\{folder}\\run-prepared-xtask.py"]
+            with self.subTest(folder=folder):
+                config = runner.runner_assignment(self.host, paths)
+                self.assertTrue(config.isascii(), config)
+                self.assertEqual(tomllib.loads(config)["target"][self.host]["runner"], paths)
+
     def test_environment_runner_is_refused(self):
         self.env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER"] = "custom"
         with self.assertRaisesRegex(ValueError, "existing Cargo runner"):
