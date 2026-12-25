@@ -585,6 +585,159 @@ fn watcher_observed_rename_pair_preserves_open_buffer() {
 }
 
 #[test]
+fn closing_without_saving_returns_the_index_to_the_file_on_disk() {
+    let dir = TempDir::new().expect("tempdir");
+    let uri = file_uri(&dir, "discarded.pl");
+    let on_disk = "package Discarded;\nsub kept { }\n1;\n";
+    write_file(&dir, "discarded.pl", on_disk);
+    let server = LspServer::new();
+    let kept_line = || {
+        let index = server.coordinator().expect("workspace index").index();
+        index.find_definition("Discarded::kept").map(|location| location.range.start.line)
+    };
+
+    did_open(&server, &uri, on_disk);
+    let line = kept_line();
+    assert!(line.is_some());
+    did_change_full(&server, &uri, 2, "# typed\npackage Discarded;\nsub kept { }\nsub typed { }\n");
+    assert_ne!(kept_line(), line, "the open buffer moved the sub");
+    did_close(&server, &uri);
+    assert_eq!(kept_line(), line, "the index must return to the line on disk (#17740)");
+    assert!(index_symbols(&server, "typed").is_empty(), "discarded text must leave the index");
+
+    // The next session starts at version one again and is indexed.
+    did_open(&server, &uri, on_disk);
+    did_change_full(&server, &uri, 2, "package Discarded;\nsub again { }\n");
+    assert_eq!(index_symbols(&server, "again").len(), 1);
+
+    // Nothing on disk: the file leaves the index, without any delete event.
+    delete_file(&dir, "discarded.pl");
+    did_close(&server, &uri);
+    assert!(index_symbols(&server, "again").is_empty());
+    assert_eq!(kept_line(), None);
+}
+
+#[test]
+fn closing_a_script_that_is_no_longer_perl_on_disk_drops_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let uri = file_uri(&dir, "script");
+    let source = "#!/usr/bin/perl\nsub from_script { }\n";
+    write_file(&dir, "script", source);
+    let server = LspServer::new();
+    did_open(&server, &uri, source);
+    did_close(&server, &uri);
+    assert_eq!(index_symbols(&server, "from_script").len(), 1, "a clean close keeps the facts");
+
+    did_open(&server, &uri, source);
+    write_file(&dir, "script", "plain notes\n");
+    did_close(&server, &uri);
+    assert!(index_symbols(&server, "from_script").is_empty());
+}
+
+#[test]
+fn indexing_a_closed_file_follows_the_disk_and_never_an_open_buffer() {
+    let dir = TempDir::new().expect("tempdir");
+    let uri = file_uri(&dir, "late.pl");
+    let read_at_close = "sub at_close { }\n";
+    let server = LspServer::new();
+
+    // The file was deleted, or written again, after the close read it.
+    server.index_closed_file(&uri, read_at_close.to_string());
+    assert!(index_symbols(&server, "at_close").is_empty(), "a deleted file must not come back");
+    write_file(&dir, "late.pl", "sub on_disk { }\n");
+    server.index_closed_file(&uri, read_at_close.to_string());
+    assert!(index_symbols(&server, "at_close").is_empty());
+    assert_eq!(index_symbols(&server, "on_disk").len(), 1);
+
+    // The file was opened again first.
+    did_open(&server, &uri, "sub reopened { }\n");
+    server.index_closed_file(&uri, read_at_close.to_string());
+    assert!(index_symbols(&server, "at_close").is_empty());
+    assert_eq!(index_symbols(&server, "reopened").len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_a_file_that_cannot_be_read_keeps_its_facts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let uri = file_uri(&dir, "locked.pl");
+    let source = "sub locked { }\n";
+    write_file(&dir, "locked.pl", source);
+    let server = LspServer::new();
+    did_open(&server, &uri, source);
+    let path = dir.path().join("locked.pl");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    // Root can read it anyway; then the facts stay because the text matches.
+    did_close(&server, &uri);
+    assert_eq!(index_symbols(&server, "locked").len(), 1);
+}
+
+#[test]
+fn a_closed_file_does_not_come_back_after_its_workspace_folder_is_removed() {
+    let dir = TempDir::new().expect("tempdir");
+    let uri = file_uri(&dir, "removed.pl");
+    write_file(&dir, "removed.pl", "sub on_disk { }\n");
+    let server = LspServer::new();
+    let root = url::Url::from_directory_path(dir.path()).expect("folder URI").to_string();
+    let change_folders = |added: serde_json::Value, removed: serde_json::Value| {
+        server
+            .handle_did_change_workspace_folders(Some(
+                json!({ "event": { "added": added, "removed": removed } }),
+            ))
+            .expect("folder change must succeed");
+    };
+    change_folders(json!([{ "uri": root, "name": "project" }]), json!([]));
+    did_open(&server, &uri, "sub unsaved { }\n");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    let _entered = runtime.enter();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    runtime.spawn_blocking(move || {
+        let _ = held.recv();
+    });
+    server
+        .handle_did_close(Some(json!({ "textDocument": { "uri": uri } })))
+        .expect("didClose must succeed");
+    change_folders(json!([]), json!([{ "uri": root, "name": "project" }]));
+    drop(release);
+    wait_for_index_tasks(&server);
+    assert!(index_symbols(&server, "on_disk").is_empty());
+}
+
+#[test]
+fn closing_a_file_leaves_its_parse_to_the_background() {
+    let dir = TempDir::new().expect("tempdir");
+    let uri = file_uri(&dir, "background.pl");
+    write_file(&dir, "background.pl", "sub on_disk { }\n");
+    let server = LspServer::new();
+    did_open(&server, &uri, "sub unsaved { }\n");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    let _entered = runtime.enter();
+    // Hold the only background thread, so that the parse has to wait.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    runtime.spawn_blocking(move || {
+        let _ = held.recv();
+    });
+
+    server
+        .handle_did_close(Some(json!({ "textDocument": { "uri": uri } })))
+        .expect("didClose must succeed");
+    assert!(index_symbols(&server, "unsaved").is_empty(), "discarded text leaves at once");
+    assert!(index_symbols(&server, "on_disk").is_empty(), "the close must not wait for the parse");
+    drop(release);
+    wait_for_index_tasks(&server);
+    assert_eq!(index_symbols(&server, "on_disk").len(), 1);
+}
+
+#[test]
 fn late_watcher_batch_resolves_authority_at_execution_time() {
     let dir = TempDir::new().expect("tempdir");
     let uri = file_uri(&dir, "late_batch.pl");

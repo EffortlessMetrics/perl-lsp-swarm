@@ -1,10 +1,29 @@
 use super::{Arc, AtomicU32, JsonRpcError, LspServer, NonZeroU32, Value, invalid_params, json};
 #[cfg(feature = "workspace")]
-use crate::runtime::workspace::read_watched_file_content;
+use crate::runtime::file_discovery::DiscoveryConfig;
 #[cfg(feature = "workspace")]
-use crate::runtime::{BackingFileTransition, source_path_from_uri};
+use crate::runtime::source_path_from_uri;
+#[cfg(feature = "workspace")]
+use crate::runtime::workspace::{
+    OpenDocumentsHandle, path_is_in_current_workspace, read_perl_source_file,
+};
 #[cfg(feature = "workspace")]
 use perl_workspace::workspace_index::{SourceCommit, SourceCommitOutcome};
+#[cfg(feature = "workspace")]
+use std::path::Path;
+
+/// Read a closed document's file. `None` means that nothing on disk belongs
+/// in the index; an error means that it is not known, for example because
+/// another program has the file locked.
+#[cfg(feature = "workspace")]
+fn read_closed_file(path: &Path, admission: &DiscoveryConfig) -> std::io::Result<Option<String>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
+    match read_perl_source_file(path, admission) {
+        Err(error) if matches!(error.kind(), NotFound | NotADirectory) => Ok(None),
+        text => text,
+    }
+}
 
 impl LspServer {
     /// Handle didClose notification
@@ -21,7 +40,11 @@ impl LspServer {
             tracing::debug!("Document closed: {}", uri);
 
             #[cfg(feature = "workspace")]
-            let file_on_disk = source_path_from_uri(uri).is_some_and(|path| path.is_file());
+            let disk_text = source_path_from_uri(uri).map_or(Ok(None), |path| {
+                // Read under the startup scan's rules, before taking any lock:
+                // a file it would not index is not kept after a close either.
+                read_closed_file(&path, &self.discovery_admission_config(&path))
+            });
             #[cfg(feature = "workspace")]
             if let Some(coordinator) = self.coordinator() {
                 coordinator.notify_change(uri);
@@ -31,53 +54,55 @@ impl LspServer {
             // write of deferred didOpen/didChange tasks. An earlier commit
             // is reconciled here; a later task sees an evicted document.
             #[cfg(feature = "workspace")]
-            let reload;
+            let mut reload = None;
             {
                 #[cfg(feature = "workspace")]
                 let _transition = self.indexing_transition_lock.lock();
                 #[cfg(all(test, feature = "workspace"))]
                 crate::runtime::readiness::notify_indexing_commit_gate(&self.indexing_commit_gate);
                 // Consume any divergence marker once, before eviction (#8041).
-                #[cfg(feature = "workspace")]
-                let diverged = matches!(
-                    self.take_backing_file_transition(uri),
-                    Some(BackingFileTransition::Changed | BackingFileTransition::Deleted)
-                );
-                #[cfg(not(feature = "workspace"))]
+                // The comparison with the disk below covers what it reports.
                 let _ = self.take_backing_file_transition(uri);
                 self.evict_open_document_session_state(uri);
                 self.clear_formatting_receipt_for_close(uri);
 
                 #[cfg(feature = "workspace")]
-                {
-                    reload = file_on_disk && diverged;
-                    if let Some(coordinator) = self.coordinator() {
-                        for key in Self::uri_key_variants(uri) {
-                            if !file_on_disk || diverged {
-                                coordinator.index().remove_file(&key);
-                            } else {
-                                // Keep disk-backed symbols, but let a reopened
-                                // document restart at generation one (#5438).
-                                coordinator.index().reset_generation_for_close(&key);
-                            }
+                if let Some(coordinator) = self.coordinator() {
+                    // The disk owns a closed file. The index may still hold
+                    // edits that the user discarded (#17740), and the buffer's
+                    // last text can't tell: its indexing runs behind the edits.
+                    let index = coordinator.index();
+                    let current = match &disk_text {
+                        Ok(text) => {
+                            text.as_ref().is_some_and(|text| index.is_indexed_text(uri, text))
                         }
+                        // Without the disk to compare with, keep the facts
+                        // until a later event confirms the content.
+                        Err(error) => {
+                            tracing::debug!(uri, %error, "Could not read the closed document");
+                            true
+                        }
+                    };
+                    for key in Self::uri_key_variants(uri) {
+                        if current {
+                            // Keep disk-backed symbols, but let a reopened
+                            // document restart at generation one (#5438).
+                            index.reset_generation_for_close(&key);
+                        } else {
+                            index.remove_file(&key);
+                        }
+                    }
+                    if !current {
+                        reload = disk_text.ok().flatten();
                     }
                 }
             }
 
-            // A slow disk read and re-parse must not block other documents.
-            // A re-open or watcher that won while the read was in flight
-            // takes precedence over this initial import (#8041).
+            // Parsing a large file takes a second or more, so it must hold up
+            // neither the lock other documents need nor the next request.
             #[cfg(feature = "workspace")]
-            if reload
-                && let Some(coordinator) = self.coordinator()
-                && let Ok(url) = url::Url::parse(uri)
-                && let Some(content) =
-                    read_watched_file_content(uri, "closed-file authority reload")
-                && !self.document_is_open(uri)
-                && let Err(error) = coordinator.index().index_initial_file_if_absent(url, content)
-            {
-                tracing::warn!("Failed to re-index {} on close: {}", uri, error);
+            if let Some(content) = reload {
+                self.index_closed_file(uri, content);
             }
 
             // Closing hands project metadata authority back to disk (or to
@@ -104,6 +129,91 @@ impl LspServer {
         }
 
         Ok(())
+    }
+
+    /// Index the text on disk of a file that was just closed.
+    ///
+    /// Runs in the background when a runtime is available, and counts as a
+    /// pending index task until it is done. A re-open or a watcher that wins
+    /// meanwhile takes precedence over this initial import (#8041).
+    #[cfg(feature = "workspace")]
+    pub(crate) fn index_closed_file(&self, uri: &str, mut content: String) {
+        use std::sync::atomic::Ordering;
+
+        // Enough to outlast a file being rewritten; a change after that is
+        // reported by the file watcher.
+        const MAX_ATTEMPTS: usize = 3;
+
+        let (Some(coordinator), Ok(url), Some(path)) =
+            (self.coordinator(), url::Url::parse(uri), source_path_from_uri(uri))
+        else {
+            return;
+        };
+        let index = Arc::clone(coordinator.index());
+        let documents = OpenDocumentsHandle { documents: Arc::clone(&self.documents) };
+        let transition_lock = Arc::clone(&self.indexing_transition_lock);
+        let admission = self.discovery_admission_config(&path);
+        let workspace_folders = Arc::clone(&self.workspace_folders);
+        // A file outside every folder was never the folders' to remove.
+        let was_in_workspace = path_is_in_current_workspace(&path, &workspace_folders.lock());
+        let uri = uri.to_string();
+        let reload = move || {
+            for attempt in 1..=MAX_ATTEMPTS {
+                if documents.is_open(&uri) {
+                    return;
+                }
+                let imported = index.index_initial_file_if_absent(url.clone(), content, || {
+                    let transition = transition_lock.lock();
+                    let left_workspace = was_in_workspace
+                        && !path_is_in_current_workspace(&path, &workspace_folders.lock());
+                    (!documents.is_open(&uri) && !left_workspace).then_some(transition)
+                });
+                match imported {
+                    None => return,
+                    Some(Err(error)) => {
+                        tracing::warn!("Failed to re-index {} on close: {}", uri, error);
+                        return;
+                    }
+                    Some(Ok(())) => {}
+                }
+                // The file may have changed or gone while it was parsed, and
+                // its watcher event may have come before these facts did.
+                let Ok(latest) = read_closed_file(&path, &admission) else {
+                    return;
+                };
+                // The text of the last attempt is more use than nothing.
+                if latest.as_ref().is_some_and(|text| {
+                    attempt == MAX_ATTEMPTS || index.is_indexed_text(&uri, text)
+                }) {
+                    return;
+                }
+                let _transition = transition_lock.lock();
+                if documents.is_open(&uri) {
+                    return;
+                }
+                for key in Self::uri_key_variants(&uri) {
+                    index.remove_file(&key);
+                }
+                match latest {
+                    Some(text) => content = text,
+                    None => return,
+                }
+            }
+        };
+
+        let pending = Arc::clone(&self.pending_index_task_count);
+        pending.fetch_add(1, Ordering::SeqCst);
+        let task = move || {
+            reload();
+            pending.fetch_sub(1, Ordering::SeqCst);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(task);
+            }
+            // Unit tests construct the server without a runtime.
+            Err(_) => task(),
+        }
     }
 
     /// Handle didSave notification
