@@ -62,7 +62,7 @@ All LSP workspace settings live under the `perl` namespace:
 
 `.perl-lsp.toml` is an optional, editor-agnostic project configuration file that you commit to your repository. It lets you share settings with your whole team without requiring each developer to configure their own editor. The file lives at the **workspace root** (the directory containing your `.git` folder or `Makefile.PL` / `cpanfile`).
 
-For v0.13, this per-folder `.perl-lsp.toml` model is the supported multi-root mechanism. Fully dynamic per-folder scoping through the `workspace/configuration` reverse-request flow is deferred (see [#3515](https://github.com/EffortlessMetrics/perl-lsp/issues/3515)).
+In a multi-root workspace each folder reads its own `.perl-lsp.toml`. Clients that support `workspace/configuration` can also answer with different `perl.workspace` settings for each folder, and those answers override that folder's `.perl-lsp.toml`.
 
 The server silently skips the file if it does not exist. If the file exists but contains invalid TOML, the server emits a `window/showMessage` warning and continues with defaults.
 
@@ -1153,7 +1153,7 @@ launch `perllsp --stdio`.
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
-| `perl-lsp.includePaths` | `string[]` | `["lib", "local/lib/perl5"]` | Additional module search paths (merged with server-side `perl.workspace.includePaths`). |
+| `perl-lsp.includePaths` | `string[]` | `["lib", "local/lib/perl5"]` | Additional module search paths, relative to the workspace folder. Follows VS Code's scopes: a folder value replaces a workspace value, which replaces a user value. The lists are not merged, and any of them replaces `include_paths` in `.perl-lsp.toml`. |
 | `perl-lsp.perltidyConfig` | `string` | `""` | Path to a `.perltidyrc` configuration file for external perltidy compatibility and native-tooling compatibility reports. |
 | `perl-lsp.featureProfile` | `string` | `"auto"` | Feature profile passed to the server at startup (see [Feature Profiles](#feature-profiles)). |
 

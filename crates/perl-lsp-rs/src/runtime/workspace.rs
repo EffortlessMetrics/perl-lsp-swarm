@@ -586,6 +586,8 @@ impl LspServer {
             );
             return;
         };
+        // Cloned before the folder lock, as in `load_and_apply_project_config`.
+        let pushed_settings = self.last_client_settings.lock().clone();
         let mut folders = self.workspace_folders.lock();
         // Snapshot every resolution-relevant effective setting a pulled
         // payload can change, not just include paths: `useSystemInc`,
@@ -622,6 +624,7 @@ impl LspServer {
             results,
             i64::from(id.as_i32()),
             init_options_perl.as_ref(),
+            pushed_settings.as_ref(),
             &|rejected| self.warn_rejected_client_include_paths(rejected),
         );
         let resolution_settings_changed = folders.iter().any(|folder| {

@@ -208,3 +208,228 @@ fn compatibility_initialization_starts_the_deferred_pull_after_initialize_respon
 
     clean_shutdown(&mut client)
 }
+
+/// A project whose `main.pl` imports one module from each named directory plus
+/// one that exists nowhere. None of the directories is a default include path.
+struct IncludePathProject {
+    root: tempfile::TempDir,
+}
+
+impl IncludePathProject {
+    fn new(dirs: &[&str]) -> Result<Self> {
+        let root = tempfile::tempdir().context("create project fixture")?;
+        let mut source = String::from("use strict;\nuse warnings;\nuse NeverThere;\n");
+        for dir in dirs {
+            let module = module_in(dir);
+            std::fs::create_dir_all(root.path().join(dir))?;
+            std::fs::write(
+                root.path().join(dir).join(format!("{module}.pm")),
+                format!("package {module};\nuse strict;\nuse warnings;\n1;\n"),
+            )?;
+            source.push_str(&format!("use {module};\n"));
+        }
+        std::fs::write(root.path().join("main.pl"), source)?;
+        Ok(Self { root })
+    }
+
+    fn uri(&self) -> String {
+        file_uri(self.root.path())
+    }
+
+    fn source_uri(&self) -> String {
+        file_uri(&self.root.path().join("main.pl"))
+    }
+
+    fn open(&self, client: &mut RealProcessClient) -> Result<()> {
+        let text = std::fs::read_to_string(self.root.path().join("main.pl"))?;
+        client.notify(
+            "textDocument/didOpen",
+            json!({"textDocument": {
+                "uri": self.source_uri(), "languageId": "perl", "version": 1, "text": text
+            }}),
+        )
+    }
+
+    /// Wait until exactly the modules in `dirs` are reported missing.
+    fn wait_for_missing(
+        &self,
+        client: &mut RealProcessClient,
+        next_id: &mut i32,
+        dirs: &[&str],
+    ) -> Result<()> {
+        let mut expected: Vec<String> = dirs.iter().map(|dir| module_in(dir)).collect();
+        // `NeverThere` is always missing, so a report without it is one that a
+        // configuration change cancelled, not evidence that modules resolved.
+        expected.push("NeverThere".to_string());
+        expected.sort();
+        self.wait_until(client, next_id, |messages| {
+            let mut missing: Vec<&str> = messages
+                .iter()
+                .filter_map(|message| message.strip_prefix("Module '")?.split_once("' not found"))
+                .map(|(module, _)| module)
+                .collect();
+            missing.sort_unstable();
+            missing == expected
+        })
+    }
+
+    /// Wait until modules are searched for in exactly `roots`, in that order.
+    fn wait_for_search_order(
+        &self,
+        client: &mut RealProcessClient,
+        next_id: &mut i32,
+        roots: &[std::path::PathBuf],
+    ) -> Result<()> {
+        let roots: Vec<String> = roots.iter().map(|root| root.display().to_string()).collect();
+        let expected = format!("Searched @INC: {}. ", roots.join(", "));
+        self.wait_until(client, next_id, |messages| {
+            messages.iter().any(|message| message.contains(&expected))
+        })
+        .with_context(|| format!("expected {expected}"))
+    }
+
+    fn wait_until(
+        &self,
+        client: &mut RealProcessClient,
+        next_id: &mut i32,
+        matches: impl Fn(&[&str]) -> bool,
+    ) -> Result<()> {
+        let deadline = std::time::Instant::now() + PROCESS_TIMEOUT;
+        loop {
+            *next_id += 1;
+            let response = client.request(
+                json!(*next_id),
+                "textDocument/diagnostic",
+                json!({"textDocument": {"uri": self.source_uri()}}),
+                PROCESS_TIMEOUT,
+            )?;
+            let messages: Vec<&str> = response
+                .pointer("/result/items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["message"].as_str())
+                .collect();
+            if matches(&messages) {
+                return Ok(());
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "configuration never took effect, last report: {messages:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn module_in(dir: &str) -> String {
+    format!("Only{}", dir.replace('_', ""))
+}
+
+fn start_with_folders(folders: &[&IncludePathProject]) -> Result<(RealProcessClient, Value)> {
+    let id = json!(401);
+    let mut params = initialize_request(id.clone(), &folders[0].uri(), true)["params"].clone();
+    params["workspaceFolders"] =
+        folders.iter().map(|folder| json!({"uri": folder.uri(), "name": "fixture"})).collect();
+    let mut client = RealProcessClient::spawn_exact()?;
+    let response = client.request(id.clone(), "initialize", params, PROCESS_TIMEOUT)?;
+    assert_initialize_response(&response, &id)?;
+    client.notify("initialized", json!({}))?;
+    let pull = client.receive_server_request("workspace/configuration", PROCESS_TIMEOUT)?;
+    for folder in folders {
+        folder.open(&mut client)?;
+    }
+    Ok((client, pull))
+}
+
+fn include_paths(paths: &[&str]) -> Value {
+    json!({"workspace": {"includePaths": paths}})
+}
+
+/// VS Code answers each folder's item with the winner of folder > workspace >
+/// user, and the unscoped item with the user value alone. A folder searches its
+/// own roots first and falls back to the other folders' roots.
+#[test]
+fn each_folder_uses_its_own_include_paths_and_the_rest_use_the_user_value() -> Result<()> {
+    let dirs = ["user_lib", "folder_lib"];
+    let own = IncludePathProject::new(&dirs)?;
+    let inherits = IncludePathProject::new(&dirs)?;
+    let (mut client, pull) = start_with_folders(&[&own, &inherits])?;
+    let mut id = 402;
+
+    own.wait_for_missing(&mut client, &mut id, &dirs)?;
+    inherits.wait_for_missing(&mut client, &mut id, &dirs)?;
+
+    client.respond(
+        pull["id"].clone(),
+        json!([include_paths(&["user_lib"]), include_paths(&["folder_lib"]), {}]),
+    )?;
+    let own_root = own.root.path().join("folder_lib");
+    let user_root = inherits.root.path().join("user_lib");
+    own.wait_for_search_order(&mut client, &mut id, &[own_root.clone(), user_root.clone()])?;
+    inherits.wait_for_search_order(&mut client, &mut id, &[user_root, own_root])?;
+
+    // Removing the setting takes effect on the next pull.
+    client.notify("workspace/didChangeConfiguration", json!({"settings": null}))?;
+    let pull = client.receive_server_request("workspace/configuration", PROCESS_TIMEOUT)?;
+    client.respond(pull["id"].clone(), json!([{}, {}, {}]))?;
+    own.wait_for_missing(&mut client, &mut id, &dirs)?;
+    inherits.wait_for_missing(&mut client, &mut id, &dirs)?;
+
+    clean_shutdown(&mut client)
+}
+
+/// Some editors push their settings and answer the pull that follows with null.
+#[test]
+fn an_empty_configuration_response_keeps_pushed_include_paths() -> Result<()> {
+    let dirs = ["pushed_lib", "pulled_lib"];
+    let project = IncludePathProject::new(&dirs)?;
+    let (mut client, _superseded) = start_with_folders(&[&project])?;
+    let mut id = 402;
+
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({"settings": {"perl": include_paths(&["pushed_lib"])}}),
+    )?;
+    let pull = client.receive_server_request("workspace/configuration", PROCESS_TIMEOUT)?;
+    project.wait_for_missing(&mut client, &mut id, &["pulled_lib"])?;
+    client.respond(pull["id"].clone(), json!([null, null]))?;
+    // The response is applied before the next request on the same stream is served.
+    project.wait_for_missing(&mut client, &mut id, &["pulled_lib"])?;
+
+    // An explicit answer still wins over the pushed value.
+    client.notify("workspace/didChangeConfiguration", json!({"settings": null}))?;
+    let pull = client.receive_server_request("workspace/configuration", PROCESS_TIMEOUT)?;
+    client.respond(pull["id"].clone(), json!([null, include_paths(&["pulled_lib"])]))?;
+    project.wait_for_missing(&mut client, &mut id, &["pushed_lib"])?;
+
+    clean_shutdown(&mut client)
+}
+
+/// Checked-in folder settings must not reach outside the folder.
+#[test]
+fn folder_include_paths_outside_the_folder_are_refused() -> Result<()> {
+    let outside = IncludePathProject::new(&["stolen_lib"])?;
+    let dirs = ["folder_lib"];
+    let project = IncludePathProject::new(&dirs)?;
+    std::fs::write(
+        project.root.path().join("main.pl"),
+        "use strict;\nuse warnings;\nuse NeverThere;\nuse Onlyfolderlib;\nuse Onlystolenlib;\n",
+    )?;
+    let absolute = outside.root.path().join("stolen_lib").display().to_string();
+    let name = outside.root.path().file_name().context("fixture name")?.to_string_lossy();
+    let escaping = format!("../{name}/stolen_lib");
+    let (mut client, pull) = start_with_folders(&[&project])?;
+    let mut id = 402;
+
+    client.respond(
+        pull["id"].clone(),
+        json!([{}, {"workspace": {
+            "includePaths": [absolute, escaping, "folder_lib"],
+            "externalIncludePaths": [absolute]
+        }}]),
+    )?;
+    project.wait_for_missing(&mut client, &mut id, &["stolen_lib"])?;
+
+    clean_shutdown(&mut client)
+}
