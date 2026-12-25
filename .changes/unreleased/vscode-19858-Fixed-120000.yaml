@@ -1,0 +1,9 @@
+project: vscode
+component: Editor behavior
+kind: Fixed
+body: A downloaded server that fails its health check is no longer selected, so the next start keeps using the server that worked. Show Workspace Status no longer reports the active document as ready when the server is not running.
+time: 2026-12-25T12:00:00Z
+custom:
+  PR: "0"
+  Issue: "19858"
+  Breaking: "no"
