@@ -325,6 +325,18 @@ def facade_scope(paths, base):
     return any(p.startswith(tuple(f"crates/{name}/" for name in names)) for p in paths)
 
 
+# The offline semver fixture checks the driver, both guard version inputs
+# and the failure handling of the workflow that calls it.
+SEMVER_PR_INPUTS = {
+    "scripts/ci/test_semver_pr_check.py",
+    "scripts/ci/semver_pr_check.sh",
+    "scripts/lib/cargo-toolchain-guard.sh",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    ".github/workflows/ci.yml",
+}
+
+
 DAP_TESTS = {
     "test_dap_" + name
     for name in (
@@ -551,6 +563,8 @@ def run_control(check, packet, output):
             raise ValueError("missing native suite")
         if native_public_api.PRESENCE.intersection(packet["paths"]):
             suites.append("test_candidate_proof_presence")
+        if SEMVER_PR_INPUTS.intersection(packet["paths"]):
+            suites.append("test_semver_pr_check")
         tests(suites, output / "native-suites.json")
         # Initial installation includes a real broad fixture in test_queue_product.
         # Also project the complete portfolio of the actual repository without building it.
