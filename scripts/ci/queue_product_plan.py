@@ -153,8 +153,6 @@ SMOKE_CASES = {
 SMOKE = {
     "perl-parser": ("parser_accuracy_e2e", "parser_accuracy_nodekind_vocabulary"),
     "perl-parser-core": ("postfix_hash_slice_tests",),
-    # Zero-ERROR corpus: parser and scope-analyzer changes are what break it (#19811).
-    "perl-lsp-rs-core": ("idiomatic_perl_zero_errors",),
     "perl-lsp-rs": ("lsp_smoke", "lsp_features_snapshot_test", *SMOKE_CASES),
     "perllsp": ("lsp_critic_native_only_process",),
     "perl-lsp-ux-tests": ("ux_process_lifecycle_e2e",),
@@ -691,28 +689,6 @@ def plan(ws, scope, portfolio, covered=frozenset()):
                 "clippy::unwrap_used",
                 "-D",
                 "clippy::expect_used",
-            ],
-        )
-
-    if "perl-parser" in owners:
-        # Live-site half of collapsible_if_occupancy (#12732). The suite scans
-        # for allow attributes, so every remaining site reaches this denial.
-        add(
-            "lint:collapsible-if",
-            "lint",
-            [
-                "clippy",
-                "--locked",
-                "--all-targets",
-                "--no-deps",
-                "-p",
-                "perl-parser",
-                "--features",
-                "incremental",
-                "--",
-                *(arg for group in ("warnings", "clippy::all", "clippy::restriction") for arg in ("-A", group)),
-                "-D",
-                "clippy::collapsible_if",
             ],
         )
 

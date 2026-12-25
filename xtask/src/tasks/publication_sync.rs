@@ -17,7 +17,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use xtask::git_ancestry::{is_ancestor, is_ancestor_verdict};
 
 const INPUT_SCHEMA_VERSION: &str = "publication_sync_input.v1";
 const DEFAULT_PACKET_SCHEMA_VERSION: &str = "v0.18_publication_sync.v2";
@@ -445,11 +444,13 @@ fn canonical_ledger(
                             "native ledger entry {commit} must name a full source_commit"
                         ));
                     }
-                    require_ancestor(repo, named, source, || {
-                        format!(
+                    let reachable =
+                        git(repo, &["merge-base", "--is-ancestor", named, source], None, None);
+                    if reachable.is_err() {
+                        return Err(eyre!(
                             "native ledger entry {commit} source_commit is not reachable from S"
-                        )
-                    })?;
+                        ));
+                    }
                 }
                 Some("superseded_by_newer_architecture") => {
                     if entry.get("owner").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
@@ -1190,22 +1191,6 @@ pub struct VerifyLandedConfig {
     pub working_directory: Option<PathBuf>,
 }
 
-/// Refuse unless `ancestor` is proven to be in the history of `head`. Missing
-/// history is reported as undecided, never as a negative verdict (#10304).
-fn require_ancestor(
-    repo: &Path,
-    ancestor: &str,
-    head: &str,
-    refusal: impl FnOnce() -> String,
-) -> Result<()> {
-    let receipt = is_ancestor(repo, ancestor, head);
-    match is_ancestor_verdict(&receipt) {
-        Some(true) => Ok(()),
-        Some(false) => Err(eyre!(refusal())),
-        None => Err(eyre!("{}: ancestry is undecided\n{}", refusal(), receipt.render_human())),
-    }
-}
-
 /// Verify landed `M`: `J`/`R`/`S` ancestry, `tree(M) == tree(J)`, head == `M`.
 pub fn verify_landed(config: VerifyLandedConfig) -> Result<()> {
     let repo = config.working_directory.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -1215,7 +1200,10 @@ pub fn verify_landed(config: VerifyLandedConfig) -> Result<()> {
     let merge = resolve_commit(&repo, &config.merge, "merge (M)")?;
     let master = resolve_commit(&repo, &config.master, "master")?;
     for (label, ancestor) in [("J", &join), ("R", &base), ("S", &source)] {
-        require_ancestor(&repo, ancestor, &merge, || format!("{label} is not an ancestor of M"))?;
+        let ok = git(&repo, &["merge-base", "--is-ancestor", ancestor, &merge], None, None);
+        if ok.is_err() {
+            return Err(eyre!("{label} is not an ancestor of M"));
+        }
     }
     let tree_m = git(&repo, &["rev-parse", &format!("{merge}^{{tree}}")], None, None)?;
     let tree_j = git(&repo, &["rev-parse", &format!("{join}^{{tree}}")], None, None)?;
@@ -2001,14 +1989,6 @@ mod tests {
         .err()
         .ok_or_else(|| eyre!("non-ancestor join must fail"))?;
         assert_eq!(err.to_string(), "J is not an ancestor of M");
-
-        // A commit this checkout does not hold proves nothing either way.
-        let refusal = || "J is not an ancestor of M".to_string();
-        let err = require_ancestor(&fixture.repo, &"1".repeat(40), &fixture.source, refusal)
-            .err()
-            .ok_or_else(|| eyre!("missing history must fail"))?
-            .to_string();
-        assert!(err.starts_with("J is not an ancestor of M: ancestry is undecided"), "{err}");
         Ok(())
     }
 

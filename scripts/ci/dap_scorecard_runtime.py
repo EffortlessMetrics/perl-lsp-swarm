@@ -21,6 +21,7 @@ from dap_scorecard_model import (  # noqa: E402
     REQUIRED_PROCESS_INVOCATIONS,
     SCHEMA_VERSION,
     ScorecardError,
+    metric_failure,
     parse_fixture,
     percentile,
     rate,
@@ -30,12 +31,7 @@ from dap_scorecard_model import (  # noqa: E402
     validate_runtime_inputs,
     write_json_atomic,
 )
-from dap_scorecard_probes import (  # noqa: E402
-    SessionProbeError,
-    probe_attach,
-    probe_launch,
-    probe_session_metrics,
-)
+from dap_scorecard_probes import probe_attach, probe_launch, probe_session_metrics  # noqa: E402
 from dap_scorecard_transport import (  # noqa: E402
     InvocationCounter,
     frame_message,
@@ -108,8 +104,12 @@ def build_scorecard(
         variables, evaluate, deep_pagination, memory = probe_session_metrics(
             binary, timeout_seconds, invocations, trusted_root
         )
-    except SessionProbeError as exc:
-        variables, evaluate, deep_pagination, memory = exc.metric_failures()
+    except ScorecardError as exc:
+        detail = f"exact-binary stdio session setup/teardown failed: {exc}"
+        variables = metric_failure(detail)
+        evaluate = metric_failure(detail)
+        deep_pagination = metric_failure(detail)
+        memory = metric_failure(detail)
 
     ended_monotonic_ns = time.monotonic_ns()
     ended_unix_ms = time.time_ns() // 1_000_000

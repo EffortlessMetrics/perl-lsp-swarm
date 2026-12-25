@@ -1071,12 +1071,6 @@ impl LspServer {
                 data: None,
             })?;
 
-            // A Full-sync violation leaves only predecessor text, whose ranges
-            // no longer describe the editor's buffer (#9382).
-            let Some(text) = doc.text_for_user_answers() else {
-                return Ok(Some(Value::Null));
-            };
-
             // Use the text-based provider so selection expansion still works for
             // hash access, strings, and function signatures even when the AST
             // hierarchy does not expose those intermediate ranges directly.
@@ -1091,8 +1085,10 @@ impl LspServer {
                 })
                 .collect();
 
-            let out =
-                crate::features::lsp_selection_range::selection_ranges(text, &requested_positions);
+            let out = crate::features::lsp_selection_range::selection_ranges(
+                &doc.text,
+                &requested_positions,
+            );
             Ok(Some(json!(out)))
         } else {
             Ok(Some(json!([])))
@@ -1722,11 +1718,7 @@ impl LspServer {
 
                 let mut inline_values = Vec::new();
 
-                // Predecessor text cannot place values in a desynchronized
-                // buffer (#9382).
-                let Some(source_text) = doc.text_for_user_answers() else {
-                    return Ok(Some(json!([])));
-                };
+                let source_text = doc.text.as_str();
                 // Build the AST-aware source-region index once for the entire
                 // document so we can classify each match's byte range and skip
                 // matches inside string literals, quote-like bodies, and
@@ -2441,30 +2433,14 @@ impl LspServer {
             // the workspace_config lock below) so `perl.runCritic` (engine Native)
             // reports the same rule set as the editor's on-type native pull
             // diagnostics.
-            let (
-                critic_engine,
-                native_profile,
-                native_include,
-                native_exclude,
-                native_severity,
-                accepted_critic_config,
-            ) = {
+            let (critic_engine, native_profile, native_include, native_exclude, native_severity) = {
                 let config = self.config.lock();
-                // #6969: clone the live config in the same single read so
-                // the provider can capture the accepted critic snapshot at
-                // request time, for the workspace root that owns the
-                // target file. The unopened-file `perl.runCritic` route
-                // then evaluates through `NativeCriticService` under the
-                // #8253 accepted state (including `Disabled` and per-root
-                // policy) instead of rebuilding policy from raw siblings.
-                let accepted_critic_config = config.clone();
                 (
                     config.critic_engine,
                     config.native_critic_profile.clone(),
                     config.native_critic_include.clone(),
                     config.native_critic_exclude.clone(),
                     config.perlcritic_severity,
-                    accepted_critic_config,
                 )
             };
             let provider = ExecuteCommandProvider::with_workspace_roots(workspace_roots)
@@ -2475,8 +2451,7 @@ impl LspServer {
                     native_include,
                     native_exclude,
                     native_severity,
-                )
-                .with_accepted_critic_config(accepted_critic_config);
+                );
 
             match command {
                 // Keep existing test commands for backward compatibility
@@ -3393,33 +3368,6 @@ mod tests {
              {stale_title}"
         );
 
-        Ok(())
-    }
-
-    #[cfg(feature = "workspace")]
-    #[test]
-    fn code_lens_does_not_count_references_in_a_desynchronized_document()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let server = LspServer::default();
-        let source_uri = "file:///workspace/desync_code_lens_source.pl";
-        let caller_uri = "file:///workspace/desync_code_lens_caller.pl";
-        server.test_apply_did_open(source_uri, "sub count_me { return 1; }\n1;\n", 1)?;
-        let alone = resolve_code_lens_reference_title(&server, source_uri, "count_me")?;
-
-        let caller = "sub a { count_me(); count_me(); }\n1;\n";
-        server.test_apply_did_open(caller_uri, caller, 1)?;
-        let with_caller = resolve_code_lens_reference_title(&server, source_uri, "count_me")?;
-        assert_ne!(with_caller, alone, "vacuous baseline: caller must add to the count");
-
-        server.handle_did_change(Some(json!({
-            "textDocument": { "uri": caller_uri, "version": 2 },
-            "contentChanges": [{ "text": "x", "rangeLength": 1 }]
-        })))?;
-        assert_eq!(
-            resolve_code_lens_reference_title(&server, source_uri, "count_me")?,
-            alone,
-            "the count included text the editor no longer has"
-        );
         Ok(())
     }
 

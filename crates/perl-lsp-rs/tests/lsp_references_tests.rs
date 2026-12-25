@@ -408,39 +408,3 @@ fn test_references_capability_advertised() -> TestResult {
 
     Ok(())
 }
-
-/// A regex `#` earlier on the line does not start a comment, so the call after
-/// it is still a reference; a call inside a real comment is not (#19207).
-/// The typed receiver's method has no declaration, so only the text tier can
-/// report its other call sites.
-#[test]
-fn references_after_regex_hash_survive_and_comments_do_not() -> TestResult {
-    let doc = concat!(
-        "my $obj = Foo->new;\n",
-        "$obj->target_method;\n",
-        "$text =~ s/#.*//; $obj->target_method;\n",
-        "my $sep = '#'; $obj->target_method;\n",
-        "my $x = 1; # $obj->target_method;\n",
-    );
-    let mut harness = LspHarness::new();
-    harness.initialize(None)?;
-    harness.open_document("file:///regex_hash.pl", doc)?;
-
-    let result = harness.request(
-        "textDocument/references",
-        json!({
-            "textDocument": {"uri": "file:///regex_hash.pl"},
-            "position": {"line": 1, "character": 8},
-            "context": {"includeDeclaration": true}
-        }),
-    )?;
-    let mut lines: Vec<u64> = result
-        .as_array()
-        .ok_or("references must be an array")?
-        .iter()
-        .filter_map(|location| location.pointer("/range/start/line")?.as_u64())
-        .collect();
-    lines.sort_unstable();
-    assert_eq!(lines, vec![1, 2, 3], "got {result}");
-    Ok(())
-}

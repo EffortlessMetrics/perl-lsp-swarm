@@ -1173,9 +1173,7 @@
       "disposition": "retain",
       "owner": "#11373",
       "target_owner": "perl-parser",
-      "required_features": [
-        "crash-repros"
-      ],
+      "required_features": [],
       "exit_condition": "Inventory row for a test-only target."
     },
     {
@@ -1575,9 +1573,7 @@
       "disposition": "retain",
       "owner": "#11373",
       "target_owner": "perl-parser",
-      "required_features": [
-        "incremental"
-      ],
+      "required_features": [],
       "exit_condition": "Inventory row for a test-only target."
     },
     {

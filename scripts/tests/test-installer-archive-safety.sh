@@ -585,26 +585,5 @@ else
         "expected=$EXPECT_EXTRACTOR status=$LAST_STATUS output=$LAST_OUTPUT"
 fi
 
-# The header rules are byte ranges. macOS awk compares strings by the caller's
-# locale, where letters sort after `~`, so under a Terminal's UTF-8 locale every
-# release archive was refused. Linux awks compare bytes and hide that, so check
-# the locale the decoder is given rather than its verdict.
-mkdir -p "$TMP/locale-awk"
-cat > "$TMP/locale-awk/awk" <<'AWK'
-#!/bin/sh
-cat > /dev/null
-printf 'awk locale=%s\n' "${LC_ALL:-unset}"
-AWK
-chmod +x "$TMP/locale-awk/awk"
-DECODER_LOCALE="$(PATH="$TMP/locale-awk:$PATH" LC_ALL=en_US.UTF-8 PERL_LSP_INSTALLER_LIBRARY_ONLY=1 \
-    DECODER="$INSTALLER" SUBJECT="$TMP/valid_posix.tar.gz" \
-    bash -c 'source "$DECODER"; read_tar_header "$SUBJECT" 0' 2>/dev/null)" || true
-if [ "$DECODER_LOCALE" = "awk locale=C" ]; then
-    pass "archive headers are decoded in byte order under a UTF-8 locale"
-else
-    fail_case "archive headers are decoded in byte order under a UTF-8 locale" \
-        "output=$DECODER_LOCALE"
-fi
-
 printf '\n=== Results: %d passed, %d failed ===\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

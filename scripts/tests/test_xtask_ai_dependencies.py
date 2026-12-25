@@ -9,13 +9,11 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
-# Not --offline: a queue runner holds only the crates it built, and Cargo needs
-# the manifest of every selected crate. The lockfile fixes what it may fetch.
 def graph(package, *options, edges="normal,build"):
     env = dict(os.environ, RUSTUP_AUTO_INSTALL="0")
     command = [
         "cargo", "tree", "--manifest-path", str(ROOT / "Cargo.toml"),
-        "-p", package, "--locked", "--edges", edges,
+        "-p", package, "--locked", "--offline", "--edges", edges,
         "--prefix", "none", "--format", "{p} [{f}]", *options,
     ]
     result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, check=True)
@@ -48,7 +46,7 @@ class AiDependencyBoundary(unittest.TestCase):
     def test_every_other_consumer_retains_core_defaults(self):
         for package, edges in (
             ("perl-dap", "normal,build"),
-            ("perllsp", "normal,build"),
+            ("perl-lsp-rs", "normal,build"),
             ("perl-parser", "normal,build,dev"),
         ):
             with self.subTest(package=package):
@@ -63,25 +61,7 @@ class AiDependencyBoundary(unittest.TestCase):
 
     def test_core_and_server_defaults_remain_ai_capable(self):
         self.assert_ai_enabled(graph("perl-lsp-rs-core"))
-        self.assert_ai_enabled(graph("perllsp"))
-        # The library opts in without core's other defaults.
-        resolved = graph("perl-lsp-rs", "--features", "ai-provider")
-        self.assertIn("ai-provider", resolved["perl-lsp-rs-core"])
-        for name in ("ureq", "rustls", "ring"):
-            self.assertIn(name, resolved)
-
-    def test_slim_server_and_its_library_omit_the_ai_transport(self):
-        # #19427 made the backend opt-in for the library and the slim server.
-        for package, options in (
-            ("perllsp", ["--no-default-features"]),
-            ("perl-lsp-rs", []),
-            ("perl-lsp-rs", ["--no-default-features"]),
-        ):
-            with self.subTest(package=package, options=options):
-                resolved = graph(package, *options)
-                self.assertNotIn("ai-provider", resolved["perl-lsp-rs-core"])
-                for name in ("ureq", "rustls", "ring"):
-                    self.assertNotIn(name, resolved)
+        self.assert_ai_enabled(graph("perl-lsp-rs", "--no-default-features"))
 
     def test_tooling_can_explicitly_activate_the_existing_ai_feature(self):
         resolved = graph("xtask", "--features", "perl-lsp-rs-core/ai-provider")

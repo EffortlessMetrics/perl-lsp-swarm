@@ -526,20 +526,14 @@ fn extra_catalog_rule_outside_pilot_fails_check() -> TestResult {
 #[test]
 fn advisory_lane_covers_execute_live_owners() -> TestResult {
     let root = repo_root();
-    // The queue cutover (#19776) made the workflow an operator diagnostic, so it
-    // has no path filter to join. The lane keeps the owner-path inventory.
-    let workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(&std::fs::read_to_string(
-        root.join(".github/workflows/critic-rule-proof.yml"),
-    )?)?;
-    let events = must_some_with(
-        workflow.get("on").and_then(serde_yaml_ng::Value::as_mapping),
-        "critic-rule-proof triggers",
-    );
-    let events: Vec<_> = events.keys().filter_map(serde_yaml_ng::Value::as_str).collect();
-    assert_eq!(events, ["workflow_dispatch"], "a new trigger must restore its path coverage");
+    let workflow = std::fs::read_to_string(root.join(".github/workflows/critic-rule-proof.yml"))?;
     let lanes = std::fs::read_to_string(root.join("policy/ci-lanes.toml"))?;
     assert!(lanes.contains("[lane.critic_rule_proof]"), "missing critic_rule_proof lane");
     for path in EXECUTE_LIVE_OWNER_PATHS {
+        assert!(
+            workflow.contains(path),
+            "workflow path filter missing execute live owner `{path}`:\n{workflow}"
+        );
         assert!(
             lanes.contains(path),
             "ci-lanes critic_rule_proof paths missing execute live owner `{path}`:\n{lanes}"

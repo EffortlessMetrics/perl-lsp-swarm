@@ -3232,7 +3232,6 @@ fn pragma_state_fact(
         strict_refs: state.strict_refs,
         warnings: state.warnings,
         disabled_warning_categories: state.disabled_warning_categories.clone(),
-        enabled_warning_categories: state.enabled_warning_categories.clone(),
         features: state.features.iter().map(|feature| (*feature).to_string()).collect(),
         provenance: CompileProvenance::ExactAst,
         confidence: CompileConfidence::High,

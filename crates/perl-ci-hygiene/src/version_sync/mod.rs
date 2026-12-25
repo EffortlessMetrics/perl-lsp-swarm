@@ -254,8 +254,8 @@ pub fn bump(repo_root: &Path, new_version: &str) -> Result<BumpReport> {
 ///
 /// The scaffold frontmatter mirrors the shape of existing release note files
 /// (see `docs/releases/v0.15.1.md` for a canonical example). Fields not yet
-/// known at bump time (including the publication date and `channels.*`) are
-/// left as `pending`; release orchestration backfills them after publication.
+/// known at bump time (e.g. `channels.*`) are left as `pending`; the
+/// release-orchestration workflow backfills them.
 fn ensure_release_notes_scaffold(repo_root: &Path, new_version: &str) -> Result<bool> {
     let releases_dir = repo_root.join("docs").join("releases");
     if !releases_dir.is_dir() {
@@ -265,11 +265,12 @@ fn ensure_release_notes_scaffold(repo_root: &Path, new_version: &str) -> Result<
     if scaffold_path.exists() {
         return Ok(false); // idempotent: file already present
     }
+    let today = today_iso_date();
     let content = format!(
         "---\n\
          version: \"{new_version}\"\n\
          tag: \"v{new_version}\"\n\
-         release_date_utc: pending\n\
+         release_date_utc: \"{today}\"\n\
          notes_status: draft\n\
          release_track: public-beta\n\
          release_kind: minor\n\
@@ -436,6 +437,48 @@ fn find_topmost_ledger_version(content: &str) -> Option<String> {
     None
 }
 
+/// Today's date as `YYYY-MM-DD` in UTC. Best-effort — release-orchestration
+/// can backfill the actual publish date if needed.
+fn today_iso_date() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    iso_date_from_system_time(SystemTime::now().duration_since(UNIX_EPOCH))
+}
+
+fn iso_date_from_system_time(
+    result: Result<std::time::Duration, std::time::SystemTimeError>,
+) -> String {
+    // On a clock-skew (pre-epoch system time), log a warning instead of
+    // silently falling back to 1970-01-01 via unwrap_or_default() (#2136).
+    let now = match result {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => {
+            eprintln!(
+                "warning: system clock is before UNIX epoch ({}s); \
+                 version-sync date check may produce incorrect results",
+                e.duration().as_secs()
+            );
+            // Best effort: use the absolute duration to compute a plausible date.
+            -(e.duration().as_secs() as i64)
+        }
+    };
+    iso_date_from_unix_days(now.div_euclid(86_400))
+}
+
+fn iso_date_from_unix_days(days_since_epoch: i64) -> String {
+    // Ymd from unix epoch: standard civil-from-days conversion (Howard Hinnant).
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 // ---------------------------------------------------------------------------
 // Line rewriter
 // ---------------------------------------------------------------------------
@@ -489,8 +532,6 @@ static WORKSPACE_DEP_WITH_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
         r#"\{{\s*path\s*=\s*["']crates/[^"']+["'][^}}]*version\s*=\s*"({VERSION_FRAGMENT})""#
     ))
 });
-static WORKSPACE_DEP_PATH_RE: LazyLock<Regex> =
-    LazyLock::new(|| compile_regex(r#"path\s*=\s*["'](crates/[^"']+)["']"#));
 static CRATE_DEP_WITH_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
     compile_regex(&format!(
         r#"\{{\s*path\s*=\s*["']\.\.?/[^"']+["'][^}}]*version\s*=\s*"({VERSION_FRAGMENT})""#
@@ -566,12 +607,6 @@ fn collect_root_cargo_toml_sites(repo_root: &Path, sites: &mut Vec<VersionSite>)
         if in_workspace_dependencies
             && let Some(caps) = WORKSPACE_DEP_WITH_VERSION_RE.captures(line)
         {
-            if WORKSPACE_DEP_PATH_RE
-                .captures(line)
-                .is_some_and(|path| has_private_version(&repo_root.join(&path[1])))
-            {
-                continue;
-            }
             // Name is everything before the first `=` on the line.
             let name = line.split_once('=').map(|(n, _)| n.trim()).unwrap_or("<unknown>");
             let v = caps[1].to_string();
@@ -591,24 +626,6 @@ fn collect_root_cargo_toml_sites(repo_root: &Path, sites: &mut Vec<VersionSite>)
 /// track the workspace version. They are listed in `[workspace.exclude]`
 /// in the root `Cargo.toml` and may drift to their own version cadence.
 const EXCLUDED_CRATE_DIRS: &[&str] = &["tree-sitter-perl-c"];
-
-/// Whether `crate_dir` is an unpublished crate that sets its own version.
-///
-/// Its version is not a release identity: no channel ships it, and the release
-/// topology checker reports a change to it as a product change (#4347).
-fn has_private_version(crate_dir: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(crate_dir.join("Cargo.toml")) else {
-        return false;
-    };
-    let Ok(manifest) = toml::from_str::<toml::Table>(&raw) else {
-        return false;
-    };
-    let Some(package) = manifest.get("package") else {
-        return false;
-    };
-    package.get("version").is_some_and(toml::Value::is_str)
-        && package.get("publish").and_then(toml::Value::as_bool) == Some(false)
-}
 
 fn collect_crate_cargo_toml_sites(repo_root: &Path, sites: &mut Vec<VersionSite>) -> Result<()> {
     let crates_dir = repo_root.join("crates");
@@ -632,7 +649,7 @@ fn collect_crate_cargo_toml_sites(repo_root: &Path, sites: &mut Vec<VersionSite>
 
     for crate_dir in entries {
         let manifest = crate_dir.join("Cargo.toml");
-        if !manifest.is_file() || has_private_version(&crate_dir) {
+        if !manifest.is_file() {
             continue;
         }
         let rel = manifest
@@ -912,7 +929,7 @@ mod tests {
         reason = "tracked conversion debt: https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/3021"
     )]
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn unique_temp_repo_dir(label: &str) -> Result<PathBuf> {
         let nanos = SystemTime::now()
@@ -1352,36 +1369,40 @@ perl-token = { path = "../perl-token", version = "0.42.0" }
     }
 
     #[test]
-    fn bump_leaves_an_unpublished_crate_with_its_own_version_alone() -> Result<()> {
-        let repo_root = unique_temp_repo_dir("bump-private-version")?;
-        for (name, publish) in
-            [("perl-private", "publish = false # internal\n"), ("perl-public", "")]
-        {
-            let dir = repo_root.join("crates").join(name);
-            fs::create_dir_all(&dir)?;
-            fs::write(
-                dir.join("Cargo.toml"),
-                format!("[package] # {name}\nname = \"{name}\"\nversion = \"0.13.3\"\n{publish}"),
-            )?;
+    fn today_iso_date_is_well_formed() {
+        let today = today_iso_date();
+        assert_eq!(today.len(), 10);
+        assert!(
+            today.chars().nth(4) == Some('-') && today.chars().nth(7) == Some('-'),
+            "expected YYYY-MM-DD, got {today}"
+        );
+        let parts: Vec<&str> = today.split('-').collect();
+        assert_eq!(parts.len(), 3);
+        let year: i32 = parts[0].parse().unwrap();
+        let month: u32 = parts[1].parse().unwrap();
+        let day: u32 = parts[2].parse().unwrap();
+        assert!((2025..=2100).contains(&year), "year {year} out of expected range");
+        assert!((1..=12).contains(&month), "month {month} invalid");
+        assert!((1..=31).contains(&day), "day {day} invalid");
+    }
+
+    #[test]
+    fn pre_epoch_clock_is_converted_instead_of_defaulting_to_epoch() {
+        let before_epoch = UNIX_EPOCH.duration_since(UNIX_EPOCH + Duration::from_secs(1));
+
+        assert_eq!(iso_date_from_system_time(before_epoch), "1969-12-31");
+    }
+
+    #[test]
+    fn iso_date_from_unix_days_boundary_discriminator() -> Result<()> {
+        let january = iso_date_from_unix_days(0);
+        if january != "1970-01-01" {
+            bail!("unix epoch should map to 1970-01-01, got {january}");
         }
-        fs::write(
-            repo_root.join("Cargo.toml"),
-            "[workspace.package]\nversion = \"0.13.3\"\n\n[workspace.dependencies]\n\
-             perl-private = { path = \"crates/perl-private\", version = \"0.13.3\" }\n\
-             perl-public = { path = \"crates/perl-public\", version = \"0.13.3\" }\n",
-        )?;
-
-        bump(&repo_root, "0.42.0")?;
-
-        let root = fs::read_to_string(repo_root.join("Cargo.toml"))?;
-        assert!(root.contains("crates/perl-private\", version = \"0.13.3\""), "{root}");
-        assert!(root.contains("crates/perl-public\", version = \"0.42.0\""), "{root}");
-        let read =
-            |name: &str| fs::read_to_string(repo_root.join("crates").join(name).join("Cargo.toml"));
-        assert!(read("perl-private")?.contains("version = \"0.13.3\""));
-        assert!(read("perl-public")?.contains("version = \"0.42.0\""));
-        check(&repo_root)?;
-        fs::remove_dir_all(repo_root)?;
+        let march = iso_date_from_unix_days(59);
+        if march != "1970-03-01" {
+            bail!("day 59 after the unix epoch should map to 1970-03-01, got {march}");
+        }
         Ok(())
     }
 
@@ -1606,84 +1627,6 @@ perl-token = { path = "../perl-token", version = "0.42.0" }
     // -----------------------------------------------------------------------
     // ensure_release_notes_scaffold tests (issue #3155)
     // -----------------------------------------------------------------------
-
-    fn assert_bump_keeps_publication_pending(version: &str) -> Result<()> {
-        let repo_root = unique_temp_repo_dir("bump-pending-publication")?;
-        fs::write(repo_root.join("Cargo.toml"), "[workspace.package]\nversion = \"0.13.3\"\n")?;
-        fs::write(repo_root.join("RELEASE_HISTORY.md"), ledger_fixture())?;
-        fs::create_dir_all(repo_root.join("docs/releases"))?;
-
-        let report = bump(&repo_root, version)?;
-        let notes_path = PathBuf::from(format!("docs/releases/v{version}.md"));
-        assert!(report.touched_files.contains(&notes_path), "bump must create the notes scaffold");
-        let notes = fs::read_to_string(repo_root.join(&notes_path))?;
-        assert_eq!(
-            notes.lines().find(|line| line.starts_with("release_date_utc:")),
-            Some("release_date_utc: pending"),
-            "preparation cannot claim a publication date for {version}"
-        );
-        assert!(notes.contains("notes_status: draft"), "preparation must leave notes in draft");
-        for channel in ["github_release", "crates_io", "vscode_marketplace", "open_vsx", "docker"] {
-            assert!(
-                notes.lines().any(|line| line.trim() == format!("{channel}: pending")),
-                "preparation must leave {channel} pending for {version}"
-            );
-        }
-        let ledger = fs::read_to_string(repo_root.join("RELEASE_HISTORY.md"))?;
-        let row = ledger
-            .lines()
-            .find(|line| line.starts_with(&format!("| [{version}]")))
-            .ok_or_else(|| eyre!("bump did not add the release ledger row for {version}"))?;
-        assert_eq!(
-            row.split('|').nth(4).map(str::trim),
-            Some("pending"),
-            "the ledger and new notes must agree that publication is pending"
-        );
-
-        let second = bump(&repo_root, version)?;
-        assert_eq!(second.files_updated, 0, "repeat preparation must not change any file");
-        assert_eq!(fs::read_to_string(repo_root.join(notes_path))?, notes);
-        assert_eq!(fs::read_to_string(repo_root.join("RELEASE_HISTORY.md"))?, ledger);
-        fs::remove_dir_all(repo_root)?;
-        Ok(())
-    }
-
-    #[test]
-    fn bump_stable_form_keeps_publication_pending() -> Result<()> {
-        assert_bump_keeps_publication_pending("0.42.0")
-    }
-
-    #[test]
-    fn bump_rc_form_keeps_publication_pending() -> Result<()> {
-        assert_bump_keeps_publication_pending("0.42.0-rc.1")
-    }
-
-    #[test]
-    fn bump_preserves_existing_verified_release_notes() -> Result<()> {
-        for version in ["0.42.0", "0.42.0-rc.1"] {
-            let repo_root = unique_temp_repo_dir("bump-preserves-verified-notes")?;
-            fs::write(repo_root.join("Cargo.toml"), "[workspace.package]\nversion = \"0.13.3\"\n")?;
-            fs::create_dir_all(repo_root.join("docs/releases"))?;
-            let notes_path = repo_root.join(format!("docs/releases/v{version}.md"));
-            let verified = format!(
-                "---\nversion: \"{version}\"\nrelease_date_utc: \"2026-05-03\"\n\
-                 notes_status: published\nchannels:\n  github_release: published\n---\n\n\
-                 # Verified release notes\n\nPreserve this historical record.\n"
-            );
-            fs::write(&notes_path, &verified)?;
-
-            let report = bump(&repo_root, version)?;
-            assert!(
-                !report
-                    .touched_files
-                    .contains(&PathBuf::from(format!("docs/releases/v{version}.md"))),
-                "bump must not rewrite existing notes"
-            );
-            assert_eq!(fs::read_to_string(notes_path)?, verified);
-            fs::remove_dir_all(repo_root)?;
-        }
-        Ok(())
-    }
 
     #[test]
     fn ensure_release_notes_scaffold_creates_file_when_absent() -> Result<()> {

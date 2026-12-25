@@ -70,11 +70,6 @@ impl LspServer {
                 self.get_document(&documents, uri).cloned()
             };
             if let Some(doc) = doc {
-                // The call context below is scanned from raw text, so refuse
-                // retained predecessor text explicitly (#9382).
-                if doc.full_sync_required() {
-                    return Ok(Some(Value::Null));
-                }
                 let offset = self.pos16_to_offset(&doc, line, character);
 
                 // Find the function call context at this position

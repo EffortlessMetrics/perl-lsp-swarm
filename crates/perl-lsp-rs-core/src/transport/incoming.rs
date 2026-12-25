@@ -283,15 +283,11 @@ fn decode_jsonrpc_object(
     // internal pseudo-notification so the runtime can route it (#7626 owns
     // first-class response direction).
     if let Some(id) = value.get("id") {
-        let mut params = json!({
+        let params = json!({
             "id": id,
             "result": value.get("result").cloned().unwrap_or(Value::Null),
+            "error": value.get("error").cloned(),
         });
-        // Consumers read the presence of `error` as failure, so a success must not
-        // carry the key, not even as null (#17338).
-        if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-            params["error"] = error.clone();
-        }
         return Ok(JsonRpcRequest {
             _jsonrpc: JSONRPC_VERSION.to_string(),
             id: None,

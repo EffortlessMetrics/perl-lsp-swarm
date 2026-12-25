@@ -170,15 +170,6 @@ class SelectionTests(unittest.TestCase):
         ):
             self.assertFalse(selector.requires_vim([path]))
 
-    def test_parser_source_selects_the_lint_its_occupancy_suite_used_to_nest(self):
-        rows = {r["id"]: r for r in self.selected("crates/perl-parser/src/lib.rs")["obligations"]}
-        argv = rows["lint:collapsible-if"]["argv"]
-        self.assertIn("--all-targets", argv)
-        self.assertEqual(argv[-2:], ["-D", "clippy::collapsible_if"])
-        self.assertNotIn("lint:collapsible-if", {
-            r["id"] for r in self.selected("crates/perl-dap/src/lib.rs")["obligations"]
-        })
-
     def test_rename_delete_and_mixed_helper_widen_the_same_package(self):
         exact = "crates/perl-dap/tests/eval_ref_cache_miss_resume_tests.rs"
         direct = self.selected(exact)
@@ -216,12 +207,6 @@ class SelectionTests(unittest.TestCase):
             self.assertIn(expected, cases)
         shared = self.selected("crates/perl-workspace/src/lib.rs")
         self.assertTrue({"perllsp", "perl-dap"} <= set(shared["runtime_packages"]))
-        # The zero-ERROR corpus must gate the crates that can break it, not only its own (#19811).
-        for changed in ("perl-semantic-analyzer", "perl-parser-core"):
-            self.assertIn(
-                ("perl-lsp-rs-core", "test", "idiomatic_perl_zero_errors", ()),
-                self.cases(self.selected(f"crates/{changed}/src/lib.rs")),
-            )
         self.assertIn("xtask", self.ws.affected({"perl-parser"}))
 
     def test_lsp_smoke_requires_the_actual_cases_including_registry_only_edits(self):

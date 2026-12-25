@@ -223,50 +223,12 @@ describe('extractVersionSection', () => {
   });
 });
 
-/**
- * Test-local oracle for the heading What's New should open for `version` in the
- * shipped CHANGELOG, whatever its release state (#19381): the exact `## [version]`
- * section, else the pre-release's release core, else `## [Unreleased]`, taking
- * the first that has a body. Returns '' when none does. It uses its own line
- * matching rather than the extractor under test, and the fixture cases below
- * pin it to hand-written headings. It accepts final (`## [0.18.0]`),
- * release-candidate (`## [0.18.0-rc.1]`) and unreleased layouts alike.
- */
-function expectedReleaseHeading(changelog: string, version: string): string {
-  const candidates = [version];
-  const hyphen = version.indexOf('-');
-  if (hyphen > 0) {
-    candidates.push(version.slice(0, hyphen));
-  }
-  candidates.push('Unreleased');
-  const lines = changelog.split('\n');
-  for (const candidate of candidates) {
-    const headings = [`## [${candidate}]`, `## ${candidate}`];
-    const start = lines.findIndex((line) =>
-      headings.some(
-        (heading) =>
-          line === heading || line.startsWith(`${heading} `) || line.startsWith(`${heading}\t`),
-      ),
-    );
-    if (start < 0) {
-      continue;
-    }
-    const rest = lines.slice(start + 1);
-    const next = rest.findIndex((line) => line.startsWith('## '));
-    const body = (next < 0 ? rest : rest.slice(0, next)).join('\n');
-    if (body.trim().length > 0) {
-      return lines[start] ?? '';
-    }
-  }
-  return '';
-}
-
-// A release-candidate cut has notes for the candidate and none for the final version yet.
-function versionsWithShippedNotes(changelog: string): string[] {
-  const finalIsPending =
-    /^## \[?0\.18\.0-/m.test(changelog) && !/^## \[?0\.18\.0\]?(?:\s|$)/m.test(changelog);
-  return finalIsPending ? ['0.18.0-rc.1'] : ['0.18.0', '0.18.0-rc.1'];
-}
+// #19381 keeps the 0.18.0 notes under Unreleased until the release cut.
+const shippedChangelog = fs.readFileSync(path.join(__dirname, '..', '..', 'CHANGELOG.md'), 'utf8');
+const shippedHeading = /^## \[0\.18\.0\]/m.test(shippedChangelog)
+  ? '## [0.18.0]'
+  : '## [Unreleased]';
+const releasedChangelog = '## [Unreleased]\n\n- Later\n\n## [0.18.0]\n\n- Released notes\n';
 
 describe('resolveVersionSection', () => {
   const UNRELEASED_CHANGELOG = `# Change Log
@@ -311,76 +273,17 @@ describe('resolveVersionSection', () => {
     expect(resolveVersionSection(changelog, '0.18.0-rc.1')).toBe('');
   });
 
-  test('resolves the expected 0.18.0 and pre-release notes from the shipped CHANGELOG', () => {
-    const shipped = fs.readFileSync(path.join(__dirname, '..', '..', 'CHANGELOG.md'), 'utf8');
-    for (const version of versionsWithShippedNotes(shipped)) {
-      const expected = expectedReleaseHeading(shipped, version);
-      const section = resolveVersionSection(shipped, version);
-      expect(expected).not.toBe('');
-      expect(section.startsWith(expected)).toBe(true);
+  test('resolves non-empty notes for 0.18.0 and its pre-releases from the shipped CHANGELOG', () => {
+    for (const version of ['0.18.0', '0.18.0-rc.1']) {
+      const section = resolveVersionSection(shippedChangelog, version);
+      expect(section.startsWith(shippedHeading)).toBe(true);
       expect(hasSectionBody(section)).toBe(true);
+      const released = resolveVersionSection(releasedChangelog, version);
+      expect(released.startsWith('## [0.18.0]')).toBe(true);
+      expect(released).toContain('Released notes');
+      expect(released).not.toContain('Later');
     }
   });
-
-  // Each layout carries hand-written expected headings, so a resolver bug that
-  // the oracle shares cannot pass; the oracle is then checked against them.
-  test.each([
-    [
-      'unreleased',
-      '## [Unreleased]\n\n### Fixed\n- Pending\n\n## [0.17.0] - 2026-06-28\n\n- Old\n',
-      '## [Unreleased]',
-      '## [Unreleased]',
-    ],
-    [
-      'final cut',
-      '## [Unreleased]\n\n## [0.18.0] - 2026-11-20\n\n### Fixed\n- Shipped\n\n## [0.17.0]\n\n- Old\n',
-      '## [0.18.0] - 2026-11-20',
-      '## [0.18.0] - 2026-11-20',
-    ],
-    [
-      'final cut with later unreleased work',
-      '## [Unreleased]\n\n- Later\n\n## [0.18.0]\n\n- Released notes\n',
-      '## [0.18.0]',
-      '## [0.18.0]',
-    ],
-    [
-      'unbracketed final cut',
-      '## [Unreleased]\n\n## 0.18.0 - 2026-11-20\n\n### Fixed\n- Shipped\n',
-      '## 0.18.0 - 2026-11-20',
-      '## 0.18.0 - 2026-11-20',
-    ],
-    [
-      'release-candidate cut',
-      '## [Unreleased]\n\n## [0.18.0-rc.1] - 2026-11-05\n\n### Fixed\n- Candidate\n\n## [0.17.0]\n\n- Old\n',
-      '',
-      '## [0.18.0-rc.1] - 2026-11-05',
-    ],
-  ])(
-    'resolver opens the expected heading for a %s changelog',
-    (_state, body, finalHeading, rcHeading) => {
-      const changelog = `# Change Log\n\n${body}`;
-      for (const [version, heading] of [
-        ['0.18.0', finalHeading],
-        ['0.18.0-rc.1', rcHeading],
-      ] as const) {
-        const section = resolveVersionSection(changelog, version);
-        if (heading === '') {
-          expect(section).toBe('');
-        } else {
-          expect(section.split('\n')[0]).toBe(heading);
-          expect(hasSectionBody(section)).toBe(true);
-          // The section stops at the next heading: no Unreleased or older notes leak in.
-          expect(
-            section
-              .split('\n')
-              .slice(1)
-              .some((line) => line.startsWith('## ')),
-          ).toBe(false);
-        }
-        expect(expectedReleaseHeading(changelog, version)).toBe(heading);
-      }
-    },
-  );
 
   test('prefers an exact version match over Unreleased', () => {
     const section = resolveVersionSection(UNRELEASED_CHANGELOG, '0.17.0');
@@ -391,9 +294,6 @@ describe('resolveVersionSection', () => {
 });
 
 describe('WhatsNewManager.hasReleaseNotesContent', () => {
-  const shippedChangelog = (): string =>
-    fs.readFileSync(path.join(__dirname, '..', '..', 'CHANGELOG.md'), 'utf8');
-
   function packagedExtension(version: string, changelog: string): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wn-installed-'));
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ version }));
@@ -401,17 +301,20 @@ describe('WhatsNewManager.hasReleaseNotesContent', () => {
     return dir;
   }
 
-  test.each(versionsWithShippedNotes(shippedChangelog()))(
-    'installed %s with the shipped changelog has nonempty release notes',
-    (version) => {
-      const dir = packagedExtension(version, shippedChangelog());
+  test.each([
+    ['0.18.0', 'shipped', shippedChangelog, shippedHeading],
+    ['0.18.0-rc.1', 'shipped', shippedChangelog, shippedHeading],
+    ['0.18.0', 'released', releasedChangelog, '## [0.18.0]'],
+    ['0.18.0-rc.1', 'released', releasedChangelog, '## [0.18.0]'],
+  ])(
+    'installed %s with the %s changelog has release notes to auto-open',
+    (version, _state, changelog, heading) => {
+      const dir = packagedExtension(version, changelog);
       try {
         const mgr = new WhatsNewManager(makeContext({ extensionPath: dir }), makeOutputChannel());
         expect(mgr.currentVersion()).toBe(version);
-        const expected = expectedReleaseHeading(shippedChangelog(), version);
-        expect(expected).not.toBe('');
         expect(mgr.hasReleaseNotesContent()).toBe(true);
-        expect(mgr.extractChangelogSection(version).startsWith(expected)).toBe(true);
+        expect(mgr.extractChangelogSection(version).startsWith(heading)).toBe(true);
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }

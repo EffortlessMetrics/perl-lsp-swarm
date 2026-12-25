@@ -10,6 +10,41 @@ use crate::value_format::ValueFormatPolicy;
 #[cfg(test)]
 use perl_tdd_support::must_some;
 
+/// Perl helpers shared by every scope command: `$agg->($s, $rt)` renders a
+/// small, untied array or hash as a one-line literal (`[1, 'a']`,
+/// `{'k' => 2}`) so the Variables view can open it (#9399), or returns
+/// `undef` and the row keeps its unexpanded marker.
+///
+/// Everything is read through `B`: no FETCH/FIRSTKEY/NEXTKEY (tied
+/// aggregates, `P` magic, are refused before any read), no overloading
+/// (references show their `overload::StrVal` text), no get-magic (an element
+/// with get-magic refuses the whole aggregate). A hash in the middle of an
+/// `each` loop (`RITER` set) is refused, so inspection never resets the
+/// program's iterator. Any magic aggregate is refused (`B::AV::ARRAY` on the
+/// regex array `@-` crashes perl), and so is an array that does not own its
+/// elements (`@_`, `@DB::args`: SVpav_REAL, 0x40000000, unset), whose slots
+/// may hold freed values. An element that is not a plain scalar (a glob, an
+/// IO handle) refuses the aggregate rather than showing as `undef`.
+///
+/// Only complete aggregates are expanded: at most [`AGGREGATE_MAX_ITEMS`]
+/// items and [`AGGREGATE_MAX_BYTES`] bytes, one level deep (nested references
+/// stay as their address text), so a count is never invented. One snapshot
+/// reads at most [`SNAPSHOT_MAX_WORK`] elements; past that, later aggregates
+/// stay markers. Without that limit a frame with many full arrays took longer
+/// than the query is allowed to, and the whole scope showed up empty.
+const AGGREGATE_SUBS_PERL: &str = r#"my $left=__MAX_WORK__; my $nrm=sub{ my $t=shift; if (!utf8::is_utf8($t)) { my $c=$t; if (utf8::decode($c)) { $t=$c } else { utf8::upgrade($t) } } $t=~s/[\x{D800}-\x{DFFF}]|[^\x{0}-\x{10FFFF}]/\x{FFFD}/g; utf8::encode($t); $t }; my $qt=sub{ my $t=shift; if (length($t)>__ELEM_CHARS__) { $t=substr($t,0,__ELEM_CHARS__); $t=~s/[\xC0-\xFF][\x80-\xBF]*\z// unless utf8::is_utf8($t); $t.='...' } $t=$nrm->($t); $t=~s/([\\'])/\\$1/g; $t=~s/\n/\\n/g; $t=~s/\r/\\r/g; $t=~s/\t/\\t/g; $t=~s/([\x00-\x1f\x7f])/sprintf('\\x{%02x}',ord($1))/ge; "'$t'" }; my $el=sub{ my $e=shift; return undef if --$left<0; return 'undef' unless defined $e; if (ref($e) eq 'B::SPECIAL') { return $$e<=1 ? 'undef' : undef } return undef unless ref($e)=~/\AB::(?:NULL|IV|NV|PV|PVIV|PVNV|PVMG)\z/; my $f=eval{$e->FLAGS}//0; return undef if $f & B::SVs_GMG(); if ($f & B::SVf_ROK()) { my $r=eval{$e->RV->object_2svref}; return undef unless defined $r; my $t=$nrm->(overload::StrVal($r)); return $t=~/\A(?:[\w:]+=)?[A-Z]+\(0x[0-9a-f]+\)\z/ ? $t : $qt->($t) } if ($f & B::SVf_POK()) { $left-=int((eval{$e->CUR}//0)/__WORK_BYTES__); return undef if $left<0; my $p=eval{$e->PV}; return undef unless defined $p; if (($f & (B::SVf_IOK()|B::SVf_NOK())) && $p=~/\A-?(?:0|[1-9]\d*)(?:\.\d+)?\z/) { my $c=$p; no warnings; return $p if $c eq 0+$c } return $qt->($p) } if ($f & B::SVf_IOK()) { my $n=eval{($f & B::SVf_IVisUV()) ? $e->UVX : $e->IVX}; return defined $n ? "$n" : undef } if ($f & B::SVf_NOK()) { my $n=eval{$e->NVX}; return undef unless defined $n; return "$n"=~/\A-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\z/ ? "$n" : $qt->("$n") } 'undef' }; my $agg=sub{ my ($s,$rt)=@_; my $f=eval{$s->FLAGS}//0; return undef if $f & (B::SVs_GMG()|B::SVs_RMG()|B::SVs_SMG()); my @p; my $r; my $len=0; if ($rt eq 'B::AV') { return undef unless $f & 0x40000000; my $n=eval{$s->FILL}; return undef unless defined $n; $n++; return undef if $n>__MAX_ITEMS__; my @e=eval{$s->ARRAY}; return undef if @e!=$n; for my $x (@e) { my $t=$el->($x); return undef unless defined $t; $len+=length($t); return undef if $len>__MAX_BYTES__; push @p,$t } $r='['.join(', ',@p).']' } else { return undef if (eval{$s->RITER}//-1)!=-1; my $n=eval{$s->KEYS}; return undef if !defined $n || $n>__MAX_ITEMS__; my @kv=eval{$s->ARRAY}; return undef if @kv!=2*$n; my %m=@kv; for my $k (sort keys %m) { my $t=$el->($m{$k}); return undef unless defined $t; $t=$qt->($k).' => '.$t; $len+=length($t); return undef if $len>__MAX_BYTES__; push @p,$t } $r='{'.join(', ',@p).'}' } return undef if length($r)>__MAX_BYTES__; $r }; "#;
+
+/// Most items an expanded array or hash may hold.
+const AGGREGATE_MAX_ITEMS: usize = 100;
+/// Most bytes one expanded literal may take.
+const AGGREGATE_MAX_BYTES: usize = 4096;
+/// Most characters kept from one element string before `...`.
+const AGGREGATE_ELEM_CHARS: usize = 200;
+/// Most elements one Locals, Package or Globals query reads in total.
+const SNAPSHOT_MAX_WORK: usize = 4000;
+/// Copying this many bytes of an element's string counts as one more element.
+const SNAPSHOT_WORK_BYTES: usize = 16 * 1024;
+
 /// Most rows one Package or Globals query emits; matches the 256-row cap in
 /// `parse_assignments`, and keeps the frame far below the reader's line limit.
 const PACKAGE_SCOPE_MAX_ROWS: usize = 256;
@@ -487,8 +522,11 @@ impl DebugAdapter {
     pub(super) fn build_locals_b_eval_cmd() -> String {
         format!(
             concat!(
-                "p eval {{ require B; require overload; ",
-                "my $cv=$DB::sub?B::svref_2object(\\&{{$DB::sub}}):B::main_cv(); ",
+                // Looking at variables must not change the program's `$!`.
+                "p eval {{ local ($!, $^E); require B; require overload; {subs}",
+                // At an exception stop the launch prelude keeps the sub's name.
+                "my $in=($DB::sub//'') eq 'DB::DB'?$DB::dap_raised_in:$DB::sub; ",
+                "my $cv=$in?B::svref_2object(\\&{{$in}}):B::main_cv(); ",
                 "my $pl=$cv->PADLIST; ",
                 "my @nm=$pl->NAMES->ARRAY; ",
                 "my @va=$pl->ARRAY; ",
@@ -500,14 +538,30 @@ impl DebugAdapter {
                 "  next if ref($n) eq 'B::SPECIAL'; ",
                 "  my $pv=eval{{$n->PVX}}//''; ",
                 "  next unless $pv=~/^[\\$\\@%]/; ",
+                // An `our` name's pad slot is a placeholder, not the package
+                // variable: listing it showed `undef` or an empty array. The
+                // real value is in the Package scope when it belongs to the
+                // stopped package; an `our` of another package is not shown.
+                "  next if (eval{{$n->FLAGS & B::PADNAMEf_OUR()}} // eval{{$n->FLAGS & B::SVpad_OUR()}} // 0); ",
                 "  my $s=$i<@pds?$pds[$i]:undef; ",
                 "  next unless defined $s; ",
                 "{value}",
                 "}} $o }}",
             ),
             frame = 0,
-            value = Self::scope_value_row_perl(false),
+            subs = Self::aggregate_subs_perl(),
+            value = Self::scope_value_row_perl(),
         )
+    }
+
+    /// [`AGGREGATE_SUBS_PERL`] with its limits filled in.
+    fn aggregate_subs_perl() -> String {
+        AGGREGATE_SUBS_PERL
+            .replace("__ELEM_CHARS__", &AGGREGATE_ELEM_CHARS.to_string())
+            .replace("__MAX_ITEMS__", &AGGREGATE_MAX_ITEMS.to_string())
+            .replace("__MAX_BYTES__", &AGGREGATE_MAX_BYTES.to_string())
+            .replace("__MAX_WORK__", &SNAPSHOT_MAX_WORK.to_string())
+            .replace("__WORK_BYTES__", &SNAPSHOT_WORK_BYTES.to_string())
     }
 
     /// Perl that renders one scope row from `$pv` (the sigil-qualified name)
@@ -519,28 +573,27 @@ impl DebugAdapter {
     /// under the #7358 snapshot budget, and emit exactly one line per
     /// variable. Aggregates render as `ARRAY(0x0)` / `HASH(0x0)` markers.
     ///
-    /// `ref_text` renders a reference as its `overload::StrVal` text
-    /// (`My::Obj=HASH(0x...)`), keeping type and class; otherwise as the
-    /// referent address in decimal, the pre-#9590 Locals display.
-    fn scope_value_row_perl(ref_text: bool) -> String {
+    /// A reference renders as its `overload::StrVal` text
+    /// (`My::Obj=HASH(0x...)`), so it shows its type and class and cannot be
+    /// taken for a number.
+    fn scope_value_row_perl() -> String {
         let budget = crate::variables::lexical_snapshot::SnapshotBudget::defaults();
         format!(
             concat!(
                 "  my $rt=ref($s); ",
                 "  my $v; my $str=0; ",
-                "  if ($rt eq 'B::AV') {{ $v='ARRAY(0x0)' }} ",
-                "  elsif ($rt eq 'B::HV') {{ $v='HASH(0x0)' }} ",
+                "  if ($rt eq 'B::AV') {{ $v=$agg->($s,$rt)//'ARRAY(0x0)' }} ",
+                "  elsif ($rt eq 'B::HV') {{ $v=$agg->($s,$rt)//'HASH(0x0)' }} ",
                 "  else {{ ",
                 "    my $f=eval{{$s->FLAGS}}//0; ",
                 "    my $tq=($f & B::SVs_GMG()) && grep {{ $_->TYPE eq 'q' }} eval{{$s->MAGIC}}; ",
                 "    if ($f & B::SVf_ROK()) {{ ",
                 // Read the RV's referent, not the pad slot: `$a = \$x; $b = $a`
                 // share one referent but sit in distinct slots, so stringifying
-                // the slot would give aliases different addresses. The referent
-                // address also matches the pre-#9590 IV display exactly.
+                // the slot would give aliases different addresses.
                 "      my $qr=eval{{$s->RV->object_2svref}}; ",
                 "      my $sv=defined $qr?overload::StrVal($qr):''; ",
-                "      if ($sv=~/0x([0-9a-fA-F]+)/) {{ if ({ref_text}) {{ $v=$sv }} else {{ no warnings 'portable'; $v=hex($1) }} }} ",
+                "      if ($sv=~/0x[0-9a-fA-F]+/) {{ $v=$sv }} ",
                 "      else {{ $v='REF' }} ",
                 "    }} ",
                 // A number that was also used as a string (before Perl 5.36,
@@ -600,14 +653,20 @@ impl DebugAdapter {
                 // distinct from the text "undef" or "42".
                 "  if ($str) {{ $v=~s/([\\\\'])/\\\\$1/g; $v=~s/\\n/\\\\n/g; $v=~s/\\r/\\\\r/g; $v=~s/\\t/\\\\t/g }} ",
                 "  $v=~s/([\\x00-\\x1f\\x7f])/sprintf('\\\\x{{%02x}}',ord($1))/ge if defined $v; ",
+                // Escaping can grow a value (a control byte becomes six), so
+                // clip again in bytes, never inside a UTF-8 sequence or an
+                // escape, so one value stays within `max_scalar_bytes` + 3.
+                "  if (defined $v && length($v)>{max_bytes}) {{ $v=substr($v,0,{max_bytes}); ",
+                "    $v=~s/[\\xC0-\\xFF][\\x80-\\xBF]*\\z//; ",
+                "    $v=~s/(?<!\\\\)((?:\\\\\\\\)*)\\\\(?:x(?:\\{{[0-9a-f]*)?)?\\z/$1/; $v.='...' }} ",
                 "  $v=\"'$v'\" if $str; ",
-                "  if (length($v)>{max_kept} && length($o)+length($v)>{max_total}) {{ $v='...' }} ",
+                "  if (length($v)>{max_kept} && length($o)+length($v)>{max_total}) {{ $v=$rt eq 'B::AV' ? 'ARRAY(0x0)' : $rt eq 'B::HV' ? 'HASH(0x0)' : '...' }} ",
                 "  $o.=\"$pv = $v\\n\" ",
             ),
             max_chars = budget.max_scalar_bytes / 4,
+            max_bytes = budget.max_scalar_bytes,
             max_total = budget.max_total_bytes,
             max_kept = 64,
-            ref_text = u8::from(ref_text),
         )
     }
 
@@ -669,7 +728,8 @@ impl DebugAdapter {
     fn stash_walk_cmd(prelude: &str, stash: &str) -> String {
         format!(
             concat!(
-                "p eval {{ require B; require overload; {prelude}",
+                // Looking at variables must not change the program's `$!`.
+                "p eval {{ local ($!, $^E); require B; require overload; {subs}{prelude}",
                 "my $st=\\%{{\"{stash}\"}}; my $o=''; my $rows=0; ",
                 "for my $k (sort keys %$st) {{ ",
                 "  last if $rows>={max_rows}; ",
@@ -699,7 +759,8 @@ impl DebugAdapter {
             prelude = prelude,
             stash = stash,
             max_rows = PACKAGE_SCOPE_MAX_ROWS,
-            value = Self::scope_value_row_perl(true),
+            subs = Self::aggregate_subs_perl(),
+            value = Self::scope_value_row_perl(),
         )
     }
 
@@ -1339,8 +1400,8 @@ mod hazard_invariant_tests {
         );
         for line in [
             "$pkg = 'hello'",
-            "@plist = ARRAY(0x0)",
-            "%ph = HASH(0x0)",
+            "@plist = [1, 2, 3]",
+            "%ph = {'a' => 1}",
             "$num = 42",
             "$latin = 'café'",
             "%th = HASH(0x0)",
@@ -1391,6 +1452,177 @@ mod hazard_invariant_tests {
                 line,
             );
             assert!(parser.parse_assignment_originated(input).is_ok(), "unparsed row `{line}`");
+        }
+        Ok(())
+    }
+
+    /// #9399: a small untied array or hash expands one level, read through
+    /// `B` element slots: no tie method or overload runs, an active `each`
+    /// keeps its place, and anything tied, too big or mid-iteration stays an
+    /// opaque marker rather than a guess.
+    #[test]
+    fn small_aggregates_expand_one_level_without_running_user_code_under_perl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if std::process::Command::new("perl").arg("-e").arg("1").output().is_err() {
+            return Ok(());
+        }
+        let cmd = must_some(DebugAdapter::build_package_scope_cmd("Agg"));
+        let body = cmd.strip_prefix("p ").ok_or("package command must be a perl5db p command")?;
+        let script = r#"
+            package Spy; our %hit;
+            for my $m (qw(FETCH STORE FIRSTKEY NEXTKEY FETCHSIZE EXISTS SCALAR)) {
+                no strict 'refs'; *{"Spy::$m"} = sub { $hit{$m}++; return };
+            }
+            sub TIESCALAR { bless {}, shift }
+            package Ov; use overload '""' => sub { $Spy::hit{OVERLOAD}++; 'x' }, fallback => 1;
+            package Agg;
+            our @a = (1, 'two', undef, [1]); our %h = (k => 'v', n => 2);
+            our @big = (1 .. 101); our @sp; $sp[2] = 1;
+            our @dn = ("42"); my $z = $dn[0] + 0; our @sq = ("a'b\n");
+            our @ov = (bless {}, 'Ov');
+            our @te = (1); tie $te[0], 'Spy'; our @gl = (*STDOUT);
+            our %it = (a => 1, b => 2); my ($k1) = each %it;
+            package main;
+            my $out = eval $ENV{PKG_CMD}; die $@ if $@;
+            my ($k2) = each %Agg::it;
+            print join(',', map { "$_=$Spy::hit{$_}" } sort keys %Spy::hit), "\n",
+                (defined $k2 && $k2 ne $k1 ? "kept" : "reset"), "\n", $out;
+        "#;
+        let output = std::process::Command::new("perl")
+            .arg("-e")
+            .arg(script)
+            .env("PKG_CMD", body)
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8(output.stdout)?.replace("\r\n", "\n");
+        let mut parts = stdout.splitn(3, '\n');
+        let hits = parts.next().ok_or("missing hit line")?;
+        let iter = parts.next().ok_or("missing iterator line")?;
+        let dump = parts.next().ok_or("missing dump")?;
+        assert_eq!(hits, "", "no tie method or overload may run: {hits}");
+        assert_eq!(iter, "kept", "an active each must keep its place");
+        for line in [
+            "@a = [1, 'two', undef, ARRAY(0x",
+            "%h = {'k' => 'v', 'n' => 2}",
+            "@big = ARRAY(0x0)",
+            "@sp = [undef, undef, 1]",
+            "@dn = [42]",
+            r"@sq = ['a\'b\n']",
+            "@ov = [Ov=HASH(0x",
+            "@te = ARRAY(0x0)",
+            "%it = HASH(0x0)",
+            "@gl = ARRAY(0x0)",
+        ] {
+            assert!(dump.lines().any(|l| l.starts_with(line)), "missing `{line}` in:\n{dump}");
+        }
+        let parser = crate::variables::VariableParser::new();
+        for line in dump.lines() {
+            assert!(parser.parse_assignment(line).is_ok(), "unparsed row `{line}`");
+        }
+        let h = dump.lines().find(|l| l.starts_with("%h = ")).ok_or("%h must be listed")?;
+        match parser.parse_assignment(h)?.1 {
+            crate::value::PerlValue::Hash(pairs) => assert_eq!(pairs.len(), 2, "{h}"),
+            other => return Err(format!("%h must parse as a hash: {other:?}").into()),
+        }
+        let sq = dump.lines().find(|l| l.starts_with("@sq = ")).ok_or("@sq must be listed")?;
+        match parser.parse_assignment(sq)?.1 {
+            crate::value::PerlValue::Array(items) => assert_eq!(
+                items,
+                vec![crate::value::PerlValue::Scalar("a'b\n".to_string())],
+                "{sq}"
+            ),
+            other => return Err(format!("@sq must parse as an array: {other:?}").into()),
+        }
+        // Any magic aggregate stays a marker: `B::AV::ARRAY` on the regex
+        // array `@-` crashes perl (SEGV), and `%ENV` or `%SIG` are not plain.
+        let globals = must_some(DebugAdapter::build_globals_scope_cmd());
+        let gbody = globals.strip_prefix("p ").ok_or("globals command must be a p command")?;
+        let output = std::process::Command::new("perl")
+            .arg("-e")
+            .arg(r#"'x' =~ /(x)/; my $out = eval $ENV{CMD}; die $@ if $@; print $out;"#)
+            .env("CMD", gbody)
+            .output()?;
+        assert!(output.status.success(), "globals after a match: {output:?}");
+        let gdump = String::from_utf8(output.stdout)?.replace("\r\n", "\n");
+        assert!(gdump.lines().any(|l| l == "%ENV = HASH(0x0)"), "{gdump}");
+        // Inside a sub, `@_` is not reference-counted: its slots can hold
+        // freed values, and reading them twice crashed perl. It stays a marker.
+        let output = std::process::Command::new("perl")
+            .arg("-e")
+            .arg(
+                r#"our @queue = (1, 2); my $o = '';
+                sub work { @queue = (); $o .= eval $ENV{CMD} for 1 .. 3; die $@ if $@ }
+                work(@queue); print $o;"#,
+            )
+            .env("CMD", gbody)
+            .output()?;
+        assert!(output.status.success(), "globals inside a sub: {output:?}");
+        let gdump = String::from_utf8(output.stdout)?.replace("\r\n", "\n");
+        assert!(gdump.lines().any(|l| l == "@_ = ARRAY(0x0)"), "{gdump}");
+        Ok(())
+    }
+
+    /// Editors load the scopes at every stop, so a program stopped between a
+    /// failed `open` and its message must still find the reason in `$!`.
+    #[test]
+    fn scope_commands_leave_the_programs_errno_alone_under_perl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if std::process::Command::new("perl").arg("-e").arg("1").output().is_err() {
+            return Ok(());
+        }
+        for cmd in [
+            DebugAdapter::build_locals_b_eval_cmd(),
+            must_some(DebugAdapter::build_package_scope_cmd("main")),
+            must_some(DebugAdapter::build_globals_scope_cmd()),
+        ] {
+            let body = cmd.strip_prefix("p ").ok_or("must be a perl5db p command")?;
+            let output = std::process::Command::new("perl")
+                .arg("-e")
+                // perl5db restores `$!` inside the text it evaluates, so
+                // after compiling the command.
+                .arg("my @l = (1); my $o = eval '$! = 2;' . $ENV{CMD}; print $! + 0; die $@ if $@;")
+                .env("CMD", body)
+                .output()?;
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(String::from_utf8(output.stdout)?, "2", "{cmd:.60}");
+        }
+        Ok(())
+    }
+
+    /// One snapshot reads a bounded number of elements. A frame with hundreds
+    /// of full arrays used to take longer than the query may, and showed no
+    /// variables at all.
+    #[test]
+    fn aggregate_expansion_stops_at_the_snapshot_work_limit_under_perl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if std::process::Command::new("perl").arg("-e").arg("1").output().is_err() {
+            return Ok(());
+        }
+        let cmd = must_some(DebugAdapter::build_package_scope_cmd("Work"));
+        let body = cmd.strip_prefix("p ").ok_or("package command must be a perl5db p command")?;
+        // 60 arrays of 100 elements fit the item and byte limits one by one.
+        // The last row holds one string that alone uses up the limit.
+        let script = r#"
+            package Work; no strict 'refs';
+            @{sprintf 'n%02d', $_} = (1 .. 100) for 0 .. 59; @z = (1);
+            package Long; @a = ('x' x 70_000_000); @b = (1);
+            package main; my $c = $ENV{PKG_CMD}; print eval $c; die $@ if $@;
+            $c =~ s/\bWork\b/Long/g; print eval $c; die $@ if $@;
+        "#;
+        let output = std::process::Command::new("perl")
+            .arg("-e")
+            .arg(script)
+            .env("PKG_CMD", body)
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let dump = String::from_utf8(output.stdout)?.replace("\r\n", "\n");
+        let rows: Vec<&str> = dump.lines().filter(|l| l.starts_with("@n")).collect();
+        let open = SNAPSHOT_MAX_WORK / AGGREGATE_MAX_ITEMS;
+        assert_eq!(rows.len(), 60, "every array is still listed: {dump}");
+        assert!(rows[..open].iter().all(|l| l.ends_with(", 100]")), "{dump}");
+        assert!(rows[open..].iter().all(|l| l.ends_with(" = ARRAY(0x0)")), "{dump}");
+        for line in ["@z = ARRAY(0x0)", "@a = ARRAY(0x0)", "@b = ARRAY(0x0)"] {
+            assert!(dump.lines().any(|l| l == line), "missing `{line}` in:\n{dump}");
         }
         Ok(())
     }
@@ -1658,7 +1890,9 @@ mod hazard_invariant_tests {
     /// reference is handed straight to `overload::StrVal` — the documented
     /// hook-free stringifier — to read the address without invoking overloaded
     /// `""` (which the raw `->IV` numification path executes on AMG-carrying
-    /// references). It must never feed a traversal.
+    /// references). It must never feed a traversal. Small untied aggregates
+    /// are expanded one level by reading their `B` element slots (#9399), never
+    /// through `keys %$` or `@$r` on the live value.
     #[test]
     fn build_locals_b_eval_cmd_does_not_enumerate_live_collections() {
         let cmd = DebugAdapter::build_locals_b_eval_cmd();
@@ -1669,10 +1903,19 @@ mod hazard_invariant_tests {
                  (unbudgeted traversal / debuggee side effects, see #7358): {cmd}"
             );
         }
+        // The second admitted use (#9399) is the element reader of a small
+        // array or hash: also gated on SVf_ROK and handed only to StrVal.
         assert_eq!(
             cmd.matches("object_2svref").count(),
-            1,
-            "object_2svref may only appear in the ROK scalar branch: {cmd}"
+            2,
+            "object_2svref may only appear in the two ROK branches: {cmd}"
+        );
+        assert!(
+            cmd.contains(
+                "if ($f & B::SVf_ROK()) { my $r=eval{$e->RV->object_2svref}; \
+                 return undef unless defined $r; my $t=$nrm->(overload::StrVal($r));"
+            ),
+            "the element reference must be consumed only by overload::StrVal: {cmd}"
         );
         assert!(
             cmd.contains("B::SVf_ROK()"),
@@ -1682,9 +1925,11 @@ mod hazard_invariant_tests {
             cmd.contains("overload::StrVal($qr)"),
             "the obtained reference must be consumed only by overload::StrVal: {cmd}"
         );
+        // The scalar row's ROK branch is the last one; the aggregate element
+        // reader's comes earlier, in the shared subs.
         let rok_branch = cmd
-            .split("B::SVf_ROK()")
-            .nth(1)
+            .rsplit("B::SVf_ROK()")
+            .next()
             .unwrap_or_default()
             .split("elsif")
             .next()
@@ -1694,7 +1939,7 @@ mod hazard_invariant_tests {
             "object_2svref must stay inside the ROK branch and address the referent, not the pad slot: {cmd}"
         );
         assert!(
-            cmd.contains("$v='ARRAY(0x0)'") && cmd.contains("$v='HASH(0x0)'"),
+            cmd.contains("//'ARRAY(0x0)'") && cmd.contains("//'HASH(0x0)'"),
             "aggregate pad entries must keep their opaque non-enumerated markers: {cmd}"
         );
     }
@@ -1760,7 +2005,8 @@ mod hazard_invariant_tests {
             my $tied_scalar; tie $tied_scalar, 'Spy';
             # Stored once, so its IV slot is set: reading it must still not FETCH.
             my $tied_num; tie $tied_num, 'Spy'; $tied_num = 7;
-            my @cycle; push @cycle, \@cycle;
+            my @cycle; push @cycle, \@cycle; our @our_list = (1, 2); our $our_scalar = 5;
+            my @small_list = (1, 'b'); my %small_map = (k => 'v');
             my @nested = map { [ map { { k => $_ } } 1 .. 100 ] } 1 .. 1024;
             my $huge = 'x' x 10_000_000;
             my $wide = "\x{263A}" x 1_000_000;
@@ -1776,8 +2022,19 @@ mod hazard_invariant_tests {
             my $surrogate_bytes = "\xed\xa0\x80";
             my $above_range = "\xf4\x90\x80\x80";
             my $surrogate_char = "\x{D800}";
+            # Escaping grows these past the byte limit after the first clip.
+            my $controls = "\x00" x 10_000;
+            my $slashes = '\\' x 10_000;
+            my $nul_mid = "a\x00b";
+            # Cut offsets 0..5 into a six-byte escape, one string each.
+            my $cut0 = "\x00" x 4096; my $cut1 = 'a' . $cut0; my $cut2 = 'aa' . $cut0;
+            my $cut3 = 'aaa' . $cut0; my $cut4 = 'aaaa' . $cut0; my $cut5 = 'aaaaa' . $cut0;
             __MANY__
             my $last_number = 424242;
+            # Five 3,000-byte strings leave under 3,000 bytes of total budget, so
+            # the 3,876-byte literal below cannot fit.
+            my ($f1, $f2, $f3, $f4, $f5) = (('f' x 3000) x 5);
+            my @late_list = (('y' x 200) x 19);
             my $out = eval $ENV{LOCALS_CMD}; die $@ if $@;
             print join(',', map { "$_=$Spy::hit{$_}" } sort keys %Spy::hit), "\n", $out;
         "#;
@@ -1816,6 +2073,50 @@ mod hazard_invariant_tests {
             .ok_or("the wide string must still be listed")?;
         assert!(wide.ends_with("...'"));
         assert!(wide.len() <= budget.max_scalar_bytes + 16, "wide clip is bounded in bytes");
+        for name in ["$controls", "$slashes"] {
+            let row = dump
+                .lines()
+                .find(|line| line.starts_with(&format!("{name} = ")))
+                .ok_or("an escaped string must still be listed")?;
+            assert!(row.ends_with("...'"), "{name} must carry the truncation marker");
+            assert!(
+                row.len() <= budget.max_scalar_bytes + 16,
+                "{name} stays inside the byte limit after escaping, got {}",
+                row.len()
+            );
+        }
+        assert!(dump.lines().any(|line| line == r"$nul_mid = 'a\x{00}b'"), "{dump:.400}");
+        // The clip never cuts inside an escape: the rows still decode to
+        // whole characters followed by the marker.
+        for (name, ch) in [("$controls", '\0'), ("$slashes", '\\')] {
+            let row =
+                dump.lines().find(|line| line.starts_with(&format!("{name} = "))).ok_or(name)?;
+            let (_, parsed) = crate::variables::VariableParser::new().parse_assignment(row)?;
+            let crate::value::PerlValue::Scalar(text) = parsed else {
+                return Err(format!("{name} must parse as a string").into());
+            };
+            let body = text.strip_suffix("...").ok_or("marker")?;
+            assert!(!body.is_empty() && body.chars().all(|c| c == ch), "{name}: {row:.80}");
+        }
+        for cut in 0..6 {
+            let name = format!("$cut{cut}");
+            let row = dump
+                .lines()
+                .find(|line| line.starts_with(&format!("{name} = ")))
+                .ok_or("every cut row must be listed")?;
+            let (_, parsed) = crate::variables::VariableParser::new().parse_assignment(row)?;
+            let crate::value::PerlValue::Scalar(text) = parsed else {
+                return Err(format!("{name} must parse as a string").into());
+            };
+            let body = text.strip_suffix("...").ok_or("marker")?;
+            let nuls = body.strip_prefix(&"a".repeat(cut)).ok_or("prefix")?;
+            assert!(
+                !nuls.is_empty() && nuls.chars().all(|c| c == '\0'),
+                "{name}: ...{}",
+                &row[row.len().saturating_sub(40)..]
+            );
+            assert!(row.len() <= budget.max_scalar_bytes + 16, "{name}: {}", row.len());
+        }
         let many_rows: Vec<&str> = dump.lines().filter(|l| l.starts_with("$many")).collect();
         assert_eq!(many_rows.len(), 80, "an exhausted total budget must not drop locals");
         assert!(
@@ -1825,8 +2126,21 @@ mod hazard_invariant_tests {
         for line in ["%tied_hash = HASH(0x0)", "@tied_array = ARRAY(0x0)", "$tied_scalar = undef"] {
             assert!(dump.lines().any(|l| l == line), "missing {line:?} in {dump}");
         }
-        assert!(dump.lines().any(|l| l == "@cycle = ARRAY(0x0)"));
+        assert!(
+            dump.lines().any(|l| l.starts_with("@cycle = [ARRAY(0x")),
+            "a cycle is one level deep"
+        );
         assert!(dump.lines().any(|l| l == "@nested = ARRAY(0x0)"));
+        assert!(dump.lines().any(|l| l == "@small_list = [1, 'b']"), "{dump}");
+        assert!(
+            dump.lines().any(|l| l == "@late_list = ARRAY(0x0)"),
+            "past the total budget an array keeps its marker, not `...`: {dump}"
+        );
+        assert!(dump.lines().any(|l| l == "%small_map = {'k' => 'v'}"), "{dump}");
+        assert!(
+            !dump.contains("our_list") && !dump.contains("our_scalar"),
+            "`our` pad slots are placeholders: {dump}"
+        );
         assert!(dump.lines().any(|l| l == "$small = 'ok'"));
         for name in ["$bytes2 = ", "$bytes3 = "] {
             let row = dump

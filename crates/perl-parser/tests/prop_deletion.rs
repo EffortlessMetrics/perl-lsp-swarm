@@ -14,7 +14,6 @@ pub fn delete_on_breakable(src: &str) -> String {
     }
 
     let mut result = String::new();
-    let mut starts = Vec::with_capacity(toks.len());
     let mut prev_end = 0;
 
     for (i, tok) in toks.iter().enumerate() {
@@ -22,14 +21,23 @@ pub fn delete_on_breakable(src: &str) -> String {
         if tok.start > prev_end {
             let gap = &src[prev_end..tok.start];
 
-            // Leading whitespace stays, and so does a gap that keeps tokens apart.
-            if i == 0 || !gap_edit_safe(src, &toks, i - 1, &result, &starts, gap, "") {
+            // Check if we should delete this whitespace
+            if i > 0 {
+                let prev_tok = &toks[i - 1];
+                if pair_breakable(prev_tok, tok) {
+                    // These tokens can be safely joined, delete the whitespace
+                    // (don't add it)
+                } else {
+                    // These tokens would merge if joined, keep the whitespace
+                    result.push_str(gap);
+                }
+            } else {
+                // Keep leading whitespace
                 result.push_str(gap);
             }
         }
 
         // Add the token itself
-        starts.push(result.len());
         result.push_str(&tok.text);
         prev_end = tok.end;
     }
@@ -40,20 +48,6 @@ pub fn delete_on_breakable(src: &str) -> String {
     }
 
     result
-}
-
-/// Inputs the random cases have failed on: one literal spans three tokens.
-#[test]
-fn literals_that_span_several_tokens_keep_their_gaps() {
-    let texts = |s: &str| -> Vec<_> { lex_core_spans(s).into_iter().map(|t| t.text).collect() };
-    for src in ["0 e-0", "0e-\t0", "a=0E+ 0", "v0\t.0", "A::: 0"] {
-        assert_eq!(texts(src), texts(&delete_on_breakable(src)), "{src:?}");
-    }
-    for src in ["v0.0C", "a.0.a", "].0._", "$0{v0]"] {
-        assert_eq!(texts(src), texts(&respace_preserving(src, " ")), "{src:?}");
-    }
-    assert_eq!(delete_on_breakable("( a + b )"), "(a+b)");
-    assert_eq!(respace_preserving("(a+b)", " "), "( a + b )");
 }
 
 proptest! {

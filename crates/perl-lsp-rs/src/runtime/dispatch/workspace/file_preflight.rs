@@ -183,10 +183,7 @@ fn read_workspace_text(server: &LspServer, uri: &str) -> Option<String> {
     {
         let documents = server.documents.lock();
         if let Some(document) = documents.get(uri).or_else(|| documents.get(&normalized_uri)) {
-            // An open buffer outranks the index and disk even when it is
-            // desynchronized: planning from any retained text would aim edits
-            // at a buffer the server no longer knows (#9382).
-            return document.text_for_user_answers().map(str::to_string);
+            return Some(document.text_arc.to_string());
         }
     }
 
@@ -216,9 +213,7 @@ fn warn_unhandled_open_document_references(
     let documents = server.documents.lock();
     let unhandled = documents.iter().any(|(uri, document)| {
         let uri_key = server.normalize_uri_key(uri);
-        // The renamed file normally gets its own edits; a desynchronized one
-        // gets none, so its references are reported as unhandled too.
-        (uri_key != renamed_key || document.full_sync_required())
+        uri_key != renamed_key
             && !updated_uris.contains(&uri_key)
             && module_name_appears_in_text(&document.text, old_module)
     });

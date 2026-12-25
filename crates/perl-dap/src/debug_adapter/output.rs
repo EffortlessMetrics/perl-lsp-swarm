@@ -118,7 +118,7 @@ impl DebugAdapter {
             }
         };
 
-        let content = match std::fs::read_to_string(&validated_path) {
+        let content = match crate::source_text::read_source_text(&validated_path) {
             Ok(content) => content,
             Err(e) => {
                 return DapMessage::Response {
@@ -368,7 +368,7 @@ impl DebugAdapter {
             }
         };
 
-        match std::fs::read_to_string(&validated_path) {
+        match crate::source_text::read_source_text(&validated_path) {
             Ok(content) => {
                 let body =
                     SourceResponseBody { content, mime_type: Some("text/x-perl".to_string()) };

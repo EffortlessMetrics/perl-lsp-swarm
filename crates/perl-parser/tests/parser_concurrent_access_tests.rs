@@ -17,14 +17,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Scale a wall-clock limit for the build under test. The limits here were set
-/// for the repository's opt-level 1 profile; the merge queue exports opt-level 0,
-/// which runs the parser several times slower.
-fn time_limit(limit: Duration) -> Duration {
-    let unoptimized = std::env::var("CARGO_PROFILE_TEST_OPT_LEVEL").is_ok_and(|level| level == "0");
-    if unoptimized { limit * 5 } else { limit }
-}
-
 /// Test basic thread safety of parser instances
 #[test]
 fn test_parser_thread_safety() {
@@ -181,7 +173,7 @@ fn test_concurrent_parsing_requests() {
 
         // Individual requests should complete quickly
         assert!(
-            *parse_time < time_limit(Duration::from_millis(100)),
+            *parse_time < Duration::from_millis(100),
             "Thread {} request {} (code {}) took too long: {:?}",
             thread_id,
             request,
@@ -290,7 +282,7 @@ print "Result: $result\n";
 
         // Incremental parsing should be fast
         assert!(
-            *parse_time < time_limit(Duration::from_millis(50)),
+            *parse_time < Duration::from_millis(50),
             "Thread {} modification {} took too long: {:?}",
             thread_id,
             modification,
@@ -402,7 +394,7 @@ fn test_concurrent_workspace_indexing() {
 
         // Workspace indexing should be reasonably fast
         assert!(
-            *parse_time < time_limit(Duration::from_millis(100)),
+            *parse_time < Duration::from_millis(100),
             "Thread {} file {} took too long: {:?}",
             thread_id,
             file_index,
@@ -507,7 +499,7 @@ fn test_high_contention_scenarios() {
         // This is a contention test, not a microbenchmark. Keep a coarse budget
         // that tolerates llvm-cov overhead while still catching real stalls.
         assert!(
-            *parse_time < time_limit(Duration::from_millis(500)),
+            *parse_time < Duration::from_millis(500),
             "Thread {} operation {} took too long under contention: {:?}",
             thread_id,
             operation,
@@ -625,7 +617,7 @@ fn test_mixed_concurrent_operations() {
 
         // All operations should complete reasonably
         assert!(
-            *parse_time < time_limit(Duration::from_millis(500)),
+            *parse_time < Duration::from_millis(500),
             "Thread {} operation {} ({}) took too long: {:?}",
             thread_id,
             operation,

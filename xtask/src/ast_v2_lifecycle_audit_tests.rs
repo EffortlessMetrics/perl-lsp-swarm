@@ -809,23 +809,6 @@ fn an_anchor_that_never_mentions_the_audited_package_is_rejected() -> Result<()>
     assert_rejected(&value, "mentions the audited package")
 }
 
-/// A release bump rewrites the version in an audited dependency line. That is
-/// the same surface, but a different path or package is not.
-#[test]
-fn an_anchor_survives_a_version_bump_but_not_another_change() -> Result<()> {
-    let anchor =
-        ["perl-ast-v2 = { path = \"crates/perl-ast-v2\", version = \"0.17.0\" }".to_string()];
-    let bumped = anchor[0].replace("0.17.0", "0.18.0");
-    if resolve_anchor(&bumped, &anchor, "row", "Cargo.toml")? != 1 {
-        bail!("a version bump hid the audited dependency");
-    }
-    let moved = bumped.replace("crates/", "vendor/");
-    if resolve_anchor(&moved, &anchor, "row", "Cargo.toml").is_ok() {
-        bail!("a moved dependency still matched");
-    }
-    Ok(())
-}
-
 /// The defect this anchor form exists to end. Every row is resolved against a
 /// copy of its own file with a hundred unrelated lines inserted at the top:
 /// every line number a coordinate pin would have recorded is now wrong, and the

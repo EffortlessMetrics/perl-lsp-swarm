@@ -17,7 +17,7 @@
 
 use crate::breakpoint::{AstBreakpointValidator, BreakpointValidator};
 use crate::protocol::{Breakpoint, SetBreakpointsArguments};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 // ============= AST Validation Utilities (AC7) =============
@@ -108,6 +108,12 @@ pub struct BreakpointRecord {
 }
 
 impl BreakpointRecord {
+    /// Whether the debugger has to decide, each time the line is reached, if
+    /// this breakpoint applies.
+    pub(crate) fn is_decided_by_engine(&self) -> bool {
+        self.condition.is_some() || self.hit_condition.is_some() || self.log_message.is_some()
+    }
+
     /// Convert to DAP protocol Breakpoint type
     pub fn to_protocol(&self) -> Breakpoint {
         Breakpoint {
@@ -134,8 +140,6 @@ pub struct BreakpointHitOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EngineBreakpointHitOutcome {
     pub(crate) matched: bool,
-    pub(crate) should_stop: bool,
-    pub(crate) log_messages: Vec<String>,
     pub(crate) hit_breakpoint_ids: Vec<i64>,
 }
 
@@ -145,10 +149,38 @@ struct EngineInstallation {
     session_generation: u64,
     source_digest: String,
     line: i64,
+    /// Names under which the debugger loaded the source. Perl may use a
+    /// relative name or a symlink that the source path does not show (#1742).
+    engine_files: Vec<String>,
 }
 
-fn parse_hit_condition_operand(raw: &str) -> Option<u64> {
-    raw.trim().parse::<u64>().ok()
+/// What the debugger said about breakpoints it has not (yet) set.
+#[derive(Debug, Default)]
+struct EngineReports {
+    refusals: HashMap<i64, String>,
+    /// Breakpoints the client was told are not verified, so a change needs an event.
+    awaited: HashSet<i64>,
+}
+
+/// What a debugger report means for the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EngineReportOutcome {
+    NothingNew,
+    Installed,
+    Refused(String),
+}
+
+/// The operator and count of a hit condition such as `10`, `>= 5` or `%2`.
+/// `None` when it is not one.
+pub(crate) fn parse_hit_condition(raw: &str) -> Option<(&'static str, u64)> {
+    let expr = raw.trim();
+    let (operator, count) = [">=", "<=", "==", "=", ">", "<", "%"]
+        .into_iter()
+        .find_map(|operator| Some((operator, expr.strip_prefix(operator)?)))
+        .unwrap_or(("==", expr));
+    let operator = if operator == "=" { "==" } else { operator };
+    let count = count.trim().parse().ok()?;
+    (operator != "%" || count != 0).then_some((operator, count))
 }
 
 fn is_valid_hit_condition(raw: &str) -> bool {
@@ -156,39 +188,47 @@ fn is_valid_hit_condition(raw: &str) -> bool {
 }
 
 fn evaluate_hit_condition(raw: Option<&str>, hit_count: u64) -> Option<bool> {
-    let Some(raw) = raw else {
+    let Some(raw) = raw.filter(|raw| !raw.trim().is_empty()) else {
         return Some(true);
     };
+    let (operator, count) = parse_hit_condition(raw)?;
+    Some(match operator {
+        ">=" => hit_count >= count,
+        "<=" => hit_count <= count,
+        ">" => hit_count > count,
+        "<" => hit_count < count,
+        "%" => hit_count.is_multiple_of(count),
+        _ => hit_count == count,
+    })
+}
 
-    let expr = raw.trim();
-    if expr.is_empty() {
-        return Some(true);
+/// Splits a log message at its `{expression}` parts. Text and expressions
+/// alternate, starting with text. Braces inside an expression have to match,
+/// as in `{$h{key}}`. An empty or unfinished pair of braces is text.
+pub(crate) fn log_message_parts(message: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut text_start = 0;
+    let mut open = None;
+    let mut depth = 0_usize;
+    for (at, character) in message.char_indices() {
+        match (character, open) {
+            ('{', None) => open = Some(at),
+            ('{', Some(_)) => depth += 1,
+            ('}', Some(_)) if depth > 0 => depth -= 1,
+            ('}', Some(start)) => {
+                open = None;
+                let expression = message.get(start + 1..at).unwrap_or_default().trim();
+                if !expression.is_empty() {
+                    parts.push(message.get(text_start..start).unwrap_or_default());
+                    parts.push(expression);
+                    text_start = at + 1;
+                }
+            }
+            _ => {}
+        }
     }
-
-    if let Some(rest) = expr.strip_prefix(">=") {
-        return parse_hit_condition_operand(rest).map(|n| hit_count >= n);
-    }
-    if let Some(rest) = expr.strip_prefix("<=") {
-        return parse_hit_condition_operand(rest).map(|n| hit_count <= n);
-    }
-    if let Some(rest) = expr.strip_prefix("==") {
-        return parse_hit_condition_operand(rest).map(|n| hit_count == n);
-    }
-    if let Some(rest) = expr.strip_prefix('=') {
-        return parse_hit_condition_operand(rest).map(|n| hit_count == n);
-    }
-    if let Some(rest) = expr.strip_prefix('>') {
-        return parse_hit_condition_operand(rest).map(|n| hit_count > n);
-    }
-    if let Some(rest) = expr.strip_prefix('<') {
-        return parse_hit_condition_operand(rest).map(|n| hit_count < n);
-    }
-    if let Some(rest) = expr.strip_prefix('%') {
-        return parse_hit_condition_operand(rest)
-            .and_then(|n| if n == 0 { None } else { Some(hit_count.is_multiple_of(n)) });
-    }
-
-    parse_hit_condition_operand(expr).map(|n| hit_count == n)
+    parts.push(message.get(text_start..).unwrap_or_default());
+    parts
 }
 
 /// Returns true if `haystack` ends with `suffix` and the match starts at a path-component
@@ -355,6 +395,8 @@ pub struct BreakpointStore {
     /// Engine acknowledgements are owned by the same store as static records,
     /// so replacement and runtime attribution cannot observe split state.
     engine_installations: Arc<Mutex<HashMap<i64, EngineInstallation>>>,
+    /// Locked after `engine_installations`.
+    engine_reports: Arc<Mutex<EngineReports>>,
     /// Counts visits to the source read boundary, shared by clones of this store.
     #[cfg(test)]
     source_read_attempts: Arc<std::sync::atomic::AtomicUsize>,
@@ -375,6 +417,7 @@ impl BreakpointStore {
             breakpoints: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(Mutex::new(1)),
             engine_installations: Arc::new(Mutex::new(HashMap::new())),
+            engine_reports: Arc::new(Mutex::new(EngineReports::default())),
             #[cfg(test)]
             source_read_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -406,9 +449,122 @@ impl BreakpointStore {
                 session_generation,
                 source_digest,
                 line,
+                engine_files: Vec::new(),
             },
         );
         true
+    }
+
+    /// All sources with their breakpoints.
+    pub(crate) fn sources(&self) -> Vec<String> {
+        self.breakpoints.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect()
+    }
+
+    /// Forget what an earlier debugger said. Returns the breakpoints the client
+    /// still believes are verified.
+    pub(crate) fn start_engine_session(&self) -> Vec<i64> {
+        let breakpoints_map = self.breakpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let mut installations = self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reports = self.engine_reports.lock().unwrap_or_else(|e| e.into_inner());
+        reports.refusals.clear();
+        reports.awaited = breakpoints_map.values().flatten().map(|record| record.id).collect();
+        let mut verified: Vec<i64> = installations.drain().map(|(id, _)| id).collect();
+        verified.sort_unstable();
+        verified
+    }
+
+    /// Record that the debugger set or refused one breakpoint in `engine_file`.
+    /// `read_digest` is called with the source path of a breakpoint that was set.
+    pub(crate) fn record_engine_report(
+        &self,
+        id: i64,
+        line: i64,
+        refusal: Option<String>,
+        engine_file: &str,
+        session_generation: u64,
+        read_digest: impl FnOnce(&str) -> Option<String>,
+    ) -> EngineReportOutcome {
+        let mut breakpoints_map = self.breakpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((source_path, record)) = breakpoints_map.iter_mut().find_map(|(path, records)| {
+            let record = records.iter_mut().find(|record| record.id == id && record.line == line);
+            record.map(|record| (path, record))
+        }) else {
+            // Replaced since the debugger was asked.
+            return EngineReportOutcome::NothingNew;
+        };
+        let mut installations = self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reports = self.engine_reports.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(message) = refusal {
+            // Another copy of the file may have taken it.
+            if installations.contains_key(&id)
+                || reports.refusals.insert(id, message.clone()).as_ref() == Some(&message)
+                || !reports.awaited.contains(&id)
+            {
+                return EngineReportOutcome::NothingNew;
+            }
+            return EngineReportOutcome::Refused(message);
+        }
+        let Some(source_digest) = read_digest(source_path) else {
+            return EngineReportOutcome::NothingNew;
+        };
+        if !record.verified {
+            // Unset by a module reload; the debugger has set it again.
+            record.verified = true;
+            record.message = None;
+        }
+        let mut engine_files =
+            installations.remove(&id).map(|known| known.engine_files).unwrap_or_default();
+        if !engine_files.iter().any(|known| known == engine_file) {
+            engine_files.push(engine_file.to_string());
+        }
+        installations.insert(
+            id,
+            EngineInstallation {
+                source_path: source_path.clone(),
+                session_generation,
+                source_digest,
+                line,
+                engine_files,
+            },
+        );
+        reports.refusals.remove(&id);
+        if reports.awaited.remove(&id) {
+            EngineReportOutcome::Installed
+        } else {
+            EngineReportOutcome::NothingNew
+        }
+    }
+
+    /// The answer for the client about one breakpoint: `Some(None)` when the
+    /// debugger set it, `Some(reason)` when it refused, `None` when it has said
+    /// nothing. After anything but the first, a later change needs an event.
+    pub(crate) fn engine_answer(&self, id: i64, session_generation: u64) -> Option<Option<String>> {
+        let installations = self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reports = self.engine_reports.lock().unwrap_or_else(|e| e.into_inner());
+        if installations
+            .get(&id)
+            .is_some_and(|known| known.session_generation == session_generation)
+        {
+            return Some(None);
+        }
+        reports.awaited.insert(id);
+        reports.refusals.get(&id).cloned().map(Some)
+    }
+
+    /// The source path of a file that the debugger knows as `engine_file`.
+    pub(crate) fn source_for_engine_file(
+        &self,
+        engine_file: &str,
+        session_generation: u64,
+    ) -> Option<String> {
+        let installations = self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
+        installations
+            .values()
+            .find(|known| {
+                known.session_generation == session_generation
+                    && known.engine_files.iter().any(|file| file == engine_file)
+            })
+            .map(|known| known.source_path.clone())
     }
 
     #[cfg(test)]
@@ -484,7 +640,7 @@ impl BreakpointStore {
         // Read source file and parse once for AST validation (AC7).
         #[cfg(test)]
         self.source_read_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let source_content = std::fs::read_to_string(&source_path).ok();
+        let source_content = crate::source_text::read_source_text(&source_path);
         let validator = source_content
             .as_ref()
             .map(|content| AstBreakpointValidator::new(content).map_err(|e| e.to_string()));
@@ -502,8 +658,11 @@ impl BreakpointStore {
             let old_ids = old_records.iter().map(|record| record.id).collect::<Vec<_>>();
             let mut installations =
                 self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
+            let mut reports = self.engine_reports.lock().unwrap_or_else(|e| e.into_inner());
             for id in old_ids {
                 installations.remove(&id);
+                reports.refusals.remove(&id);
+                reports.awaited.remove(&id);
             }
         }
         breakpoints_map.remove(&source_path);
@@ -592,14 +751,14 @@ impl BreakpointStore {
                     cached.clone()
                 } else {
                     let computed = match &validator {
-                        Some(Ok(v)) => {
+                        Ok(Ok(v)) => {
                             let result = v.validate_with_column(bp.line, bp.column);
                             (result.verified, result.line, result.message)
                         }
-                        Some(Err(error)) => (false, bp.line, Some(error.clone())),
-                        None => {
-                            // Can't read file - mark as unverified but still create breakpoint.
-                            (false, bp.line, Some("Unable to read source file".to_string()))
+                        Ok(Err(error)) => (false, bp.line, Some(error.clone())),
+                        // Can't read file - mark as unverified but still create breakpoint.
+                        Err(error) => {
+                            (false, bp.line, Some(format!("Unable to read source file: {error}")))
                         }
                     };
                     validation_cache.insert((bp.line, bp.column), computed.clone());
@@ -609,7 +768,7 @@ impl BreakpointStore {
             let mut verified = verified;
             let message = if verified
                 && bp.condition.is_some()
-                && let Some(Ok(v)) = &validator
+                && let Ok(Ok(v)) = &validator
                 && let Some(condition) = bp.condition.as_deref()
             {
                 let condition_validation = v.validate_condition(resolved_line, condition);
@@ -621,6 +780,20 @@ impl BreakpointStore {
                 }
             } else {
                 message
+            };
+            let invalid_log_expression = bp.log_message.as_deref().and_then(|text| {
+                let Ok(Ok(v)) = &validator else { return None };
+                let expressions = log_message_parts(text).into_iter().skip(1).step_by(2);
+                expressions
+                    .into_iter()
+                    .find(|expr| !v.validate_condition(resolved_line, expr).verified)
+            });
+            let message = match invalid_log_expression.filter(|_| verified) {
+                Some(expression) => {
+                    verified = false;
+                    Some(format!("Log message expression `{expression}` is invalid"))
+                }
+                None => message,
             };
 
             let record = BreakpointRecord {
@@ -724,13 +897,31 @@ impl BreakpointStore {
         self.register_breakpoint_hit_with_variables(source_path, line, None)
     }
 
+    /// Whether the debugger decides, for any breakpoint, if the program stops.
+    pub(crate) fn has_breakpoint_decided_by_engine(&self) -> bool {
+        let breakpoints_map = self.breakpoints.lock().unwrap_or_else(|e| e.into_inner());
+        breakpoints_map.values().flatten().any(BreakpointRecord::is_decided_by_engine)
+    }
+
+    /// Source path and line of a breakpoint.
+    pub(crate) fn place_of(&self, id: i64) -> Option<(String, i64)> {
+        let breakpoints_map = self.breakpoints.lock().unwrap_or_else(|e| e.into_inner());
+        breakpoints_map.iter().find_map(|(path, records)| {
+            let record = records.iter().find(|record| record.id == id)?;
+            Some((path.clone(), record.line))
+        })
+    }
+
     /// Register a runtime hit while requiring a current engine acknowledgement.
+    /// A breakpoint that the debugger decides about also has to be among
+    /// `reported_hits`.
     pub(crate) fn register_engine_breakpoint_hit(
         &self,
         source_path: &str,
         line: i64,
         session_generation: u64,
         source_digest: &str,
+        reported_hits: &[i64],
     ) -> EngineBreakpointHitOutcome {
         let mut breakpoints_map = self.breakpoints.lock().unwrap_or_else(|e| e.into_inner());
         let installations = self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
@@ -747,22 +938,13 @@ impl BreakpointStore {
                     || installation.source_digest != source_digest
                     || record.line != line
                     || !record.verified
+                    || (record.is_decided_by_engine() && !reported_hits.contains(&record.id))
                 {
                     continue;
                 }
                 outcome.matched = true;
                 record.hit_count = record.hit_count.saturating_add(1);
-                if !evaluate_hit_condition(record.hit_condition.as_deref(), record.hit_count)
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                if let Some(message) = record.log_message.clone() {
-                    outcome.log_messages.push(message);
-                } else {
-                    outcome.should_stop = true;
-                    outcome.hit_breakpoint_ids.push(record.id);
-                }
+                outcome.hit_breakpoint_ids.push(record.id);
             }
         }
         outcome
@@ -899,11 +1081,14 @@ impl BreakpointStore {
         // Lock order is breakpoints, then engine_installations — the same
         // order `adjust_breakpoints_for_edit` and `set_breakpoints` use.
         let mut installations = self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reports = self.engine_reports.lock().unwrap_or_else(|e| e.into_inner());
         let mut affected = Vec::new();
         for key in matching {
             if let Some(records) = breakpoints_map.get_mut(&key) {
                 for record in records.iter_mut() {
                     installations.remove(&record.id);
+                    // The client hears when the debugger sets it again.
+                    reports.awaited.insert(record.id);
                     record.verified = false;
                     record.message = Some("Pending reconciliation after module reload".to_string());
                 }
@@ -1414,6 +1599,21 @@ print "result: $final\n";
     }
 
     #[test]
+    fn log_messages_split_at_their_expressions() {
+        for (message, parts) in [
+            ("", vec![""]),
+            ("plain", vec!["plain"]),
+            ("a {$x} b", vec!["a ", "$x", " b"]),
+            ("{$h{key}{$i}}{ $y }", vec!["", "$h{key}{$i}", "", "$y", ""]),
+            ("\u{e9}{$x}\u{e9}", vec!["\u{e9}", "$x", "\u{e9}"]),
+            ("{} { } }", vec!["{} { } }"]),
+            ("open {$x", vec!["open {$x"]),
+        ] {
+            assert_eq!(log_message_parts(message), parts, "{message}");
+        }
+    }
+
+    #[test]
     fn test_hit_condition_parser_variants() {
         assert_eq!(evaluate_hit_condition(None, 1), Some(true));
         assert_eq!(evaluate_hit_condition(Some(""), 1), Some(true));
@@ -1842,8 +2042,8 @@ EOF
         if !store.has_engine_breakpoint_candidate(&observed_spelling, 5, 7) {
             return Err("stop under the launch spelling was not admitted as a hit candidate".into());
         }
-        let outcome = store.register_engine_breakpoint_hit(&observed_spelling, 5, 7, &digest);
-        if !outcome.should_stop || outcome.hit_breakpoint_ids != vec![id] {
+        let outcome = store.register_engine_breakpoint_hit(&observed_spelling, 5, 7, &digest, &[]);
+        if !outcome.matched || outcome.hit_breakpoint_ids != vec![id] {
             return Err(format!(
                 "stop under the launch spelling did not correlate with the installation: {outcome:?}"
             )
@@ -2125,6 +2325,13 @@ EOF
                 && record.message.as_deref() == Some("Pending reconciliation after module reload")),
             "affected records are explicitly pending: {after:?}"
         );
+        let report = || {
+            store.record_engine_report(after[0].id, after[0].line, None, &source_path, 1, |_| {
+                Some("digest".to_string())
+            })
+        };
+        assert_eq!(report(), EngineReportOutcome::Installed, "the client is told once");
+        assert_eq!(report(), EngineReportOutcome::NothingNew);
 
         // An unbound source reconciles nothing and clears nothing.
         assert!(store.mark_breakpoints_pending_reconciliation("never_registered.pl").is_empty());
@@ -2300,20 +2507,34 @@ EOF
         {
             return Err("wrong line or generation was admitted as a hit candidate".into());
         }
-        if store.register_engine_breakpoint_hit(&source_path, 5, 8, &digest).matched {
+        if store.register_engine_breakpoint_hit(&source_path, 5, 8, &digest, &[]).matched {
             return Err("stale session generation matched an engine breakpoint".into());
         }
-        if store.register_engine_breakpoint_hit(&source_path, 5, 7, "changed").matched {
+        if store.register_engine_breakpoint_hit(&source_path, 5, 7, "changed", &[]).matched {
             return Err("changed source digest matched an engine breakpoint".into());
         }
-        let outcome = store.register_engine_breakpoint_hit(&source_path, 5, 7, &digest);
-        if !outcome.should_stop || outcome.hit_breakpoint_ids != vec![id] {
+        let outcome = store.register_engine_breakpoint_hit(&source_path, 5, 7, &digest, &[]);
+        if !outcome.matched || outcome.hit_breakpoint_ids != vec![id] {
             return Err(
                 format!("current installation did not produce its sole ID: {outcome:?}").into()
             );
         }
+        if store
+            .breakpoints
+            .lock()
+            .map(|mut stored| {
+                for record in stored.values_mut().flatten() {
+                    record.condition = Some("$x".to_string());
+                }
+            })
+            .is_err()
+            || store.register_engine_breakpoint_hit(&source_path, 5, 7, &digest, &[id + 1]).matched
+            || !store.register_engine_breakpoint_hit(&source_path, 5, 7, &digest, &[id]).matched
+        {
+            return Err("a conditional breakpoint matched without the debugger's report".into());
+        }
         store.clear_engine_installations_for_source(&source_path);
-        if store.register_engine_breakpoint_hit(&source_path, 5, 7, &digest).matched {
+        if store.register_engine_breakpoint_hit(&source_path, 5, 7, &digest, &[id]).matched {
             return Err("replaced source retained the old engine installation".into());
         }
         Ok(())

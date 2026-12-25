@@ -8,7 +8,6 @@ mod data_breakpoints;
 mod evaluation;
 mod execution;
 mod frames;
-mod logpoint;
 mod operation_broker;
 mod output;
 mod patterns;
@@ -158,6 +157,8 @@ pub struct DebugAdapter {
     tcp_session: Arc<Mutex<Option<TcpAttachSession>>>,
     /// Breakpoints store
     breakpoints: BreakpointStore,
+    /// Keeps the debugger's breakpoints in line with the store.
+    engine_breakpoints: breakpoints::EngineBreakpointSync,
     /// Thread ID counter
     ///
     /// Atomic rather than lock-based: a poisoned-mutex fallback that returned
@@ -179,6 +180,8 @@ pub struct DebugAdapter {
     exception_break_on_die: Arc<Mutex<bool>>,
     /// Exception breakpoint policy: break on `warn`/carp/cluck output.
     exception_break_on_warn: Arc<Mutex<bool>>,
+    /// The same policy where the running program can read it (#9081).
+    exception_filters: Arc<Mutex<Option<process::exception_stops::ExceptionFilterFile>>>,
     /// Unique marker IDs used to frame debugger output per command.
     debugger_output_marker: Arc<AtomicU64>,
     /// Test-observable count of framed debugger query writes.
@@ -329,6 +332,7 @@ impl DebugAdapter {
             attached_pid: Arc::new(Mutex::new(None)),
             tcp_session: Arc::new(Mutex::new(None)),
             breakpoints: BreakpointStore::new(),
+            engine_breakpoints: breakpoints::EngineBreakpointSync::default(),
             thread_counter: Arc::new(AtomicI32::new(0)),
             event_sender: None,
             termination_state: Arc::new(Mutex::new(TerminationState::default())),
@@ -337,6 +341,7 @@ impl DebugAdapter {
             next_function_breakpoint_id: Arc::new(Mutex::new(1)),
             exception_break_on_die: Arc::new(Mutex::new(false)),
             exception_break_on_warn: Arc::new(Mutex::new(false)),
+            exception_filters: Arc::new(Mutex::new(None)),
             debugger_output_marker: Arc::new(AtomicU64::new(1)),
             debugger_query_count: Arc::new(AtomicU64::new(0)),
             data_breakpoints: Arc::new(Mutex::new(Vec::new())),
@@ -543,22 +548,16 @@ impl DebugAdapter {
     ///   a reservation still outstanding at delivery time via
     ///   `terminated_delivery_is_current` (an old session's terminal event must
     ///   not leak into a newer client conversation), and
-    /// - latches the emission gate for the closed terminal generation so a
-    ///   repeated client `terminate`/`disconnect` is idempotent and cannot
-    ///   publish a second `terminated` event (#9765 / #2321 / #8691).
+    /// - re-arms the gate so the *next* client terminal request is acknowledged
+    ///   with its own `terminated` event (#383 terminate-idempotency matrix,
+    ///   re-established by #12082 after the gate landed without moving the
+    ///   matrix).
     ///
-    /// A genuinely new debug session reopens the gate through
-    /// `admit_terminal_lifecycle` after launch or attach. Other generation
-    /// advances (`begin_session_generation_with_reason`,
-    /// `invalidate_session_generation_if_current`) also clear `emitted` while
-    /// `terminal_committed` stays set; that pre-existing path is not closed
-    /// here.
+    /// Without this close, a second successful `terminate` could never emit:
+    /// the first request left `emitted` latched with no live session left to
+    /// reset it (`clear_active_session_state` does not touch the gate).
     pub(super) fn close_terminal_session_generation(&self, reason: &'static str) {
         self.begin_session_generation_with_reason(reason);
-        let mut state = lock_or_recover(&self.termination_state, "debug_adapter.termination_state");
-        if state.terminal_committed {
-            state.emitted = true;
-        }
     }
 
     pub(super) fn retire_pending_terminal_before_request(&self, command: &str) {
@@ -573,9 +572,7 @@ impl DebugAdapter {
     }
 
     fn admit_terminal_lifecycle(&self) {
-        let mut state = lock_or_recover(&self.termination_state, "terminal_lifecycle");
-        state.terminal_committed = false;
-        state.emitted = false;
+        lock_or_recover(&self.termination_state, "terminal_lifecycle").terminal_committed = false;
     }
 
     /// Return the current session generation for event-handler threads.
@@ -699,10 +696,12 @@ impl DebugAdapter {
         workspace_root: Option<&Path>,
         debuggee_cwd: &Path,
         session_generation: u64,
+        reported_hits: &[i64],
     ) -> EngineBreakpointHitOutcome {
+        let known_source = breakpoints.source_for_engine_file(source_path, session_generation);
         Self::register_observed_engine_breakpoint_hit_with_digest_reader(
             breakpoints,
-            source_path,
+            known_source.as_deref().unwrap_or(source_path),
             line,
             workspace_root,
             debuggee_cwd,
@@ -712,6 +711,7 @@ impl DebugAdapter {
                     .map(|bytes| ContentDigest::of_bytes(&bytes).to_string())
                     .unwrap_or_default()
             },
+            reported_hits,
         )
     }
 
@@ -723,6 +723,7 @@ impl DebugAdapter {
         debuggee_cwd: &Path,
         session_generation: u64,
         read_digest: impl FnOnce(&str) -> String,
+        reported_hits: &[i64],
     ) -> EngineBreakpointHitOutcome {
         let observed = Path::new(source_path);
         let resolved = if observed.is_absolute() {
@@ -742,7 +743,13 @@ impl DebugAdapter {
                     return EngineBreakpointHitOutcome::default();
                 }
                 let digest = read_digest(path);
-                breakpoints.register_engine_breakpoint_hit(path, line, session_generation, &digest)
+                breakpoints.register_engine_breakpoint_hit(
+                    path,
+                    line,
+                    session_generation,
+                    &digest,
+                    reported_hits,
+                )
             })
             .unwrap_or_default()
     }
@@ -775,41 +782,7 @@ impl DebugAdapter {
         timeout: Duration,
     ) -> Result<(), EngineBreakpointAcknowledgeError> {
         let command = Self::engine_breakpoint_probe_command(source_path, line);
-        let captured_generation = self.current_session_generation();
-        let (operation, begin, end, prior_state, prior_stop_epoch) = {
-            let mut guard = lock_or_recover(&self.session, "debug_adapter.session");
-            let session = guard.as_mut().ok_or_else(|| {
-                EngineBreakpointAcknowledgeError::Rejected("no active debugger session".to_string())
-            })?;
-            let stdin = session.process.stdin.as_mut().ok_or_else(|| {
-                EngineBreakpointAcknowledgeError::Rejected(
-                    "debugger stdin is unavailable".to_string(),
-                )
-            })?;
-            // The query is an adapter-internal inspection while perl5db is at a
-            // prompt. Mark that interval stopped so the reader does not expose
-            // the query's context echo as a user step stop. configurationDone
-            // will establish the real running mode afterward.
-            let prior_state = session.state.clone();
-            let prior_stop_epoch = session.reader_stop_epoch;
-            session.state = DebugState::Stopped;
-            let timeout_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
-            let (operation, begin, end) =
-                match self.send_framed_debugger_query(stdin, &[command], timeout_ms) {
-                    Ok(query) => query,
-                    Err(error) => {
-                        session.state = prior_state;
-                        return Err(if error.starts_with("framed query not submitted") {
-                            EngineBreakpointAcknowledgeError::Rejected(error)
-                        } else {
-                            EngineBreakpointAcknowledgeError::Ambiguous(error)
-                        });
-                    }
-                };
-            (operation, begin, end, prior_state, prior_stop_epoch)
-        };
-        let result = match self.await_framed_debugger_output_for_operation(&operation, &begin, &end)
-        {
+        match self.query_at_prompt(&[command], timeout)? {
             operation_broker::BrokerTerminal::Completed(lines) => {
                 if engine_breakpoint_acknowledged(&lines) {
                     Ok(())
@@ -832,9 +805,52 @@ impl DebugAdapter {
                 "engine breakpoint acknowledgement settled as {}",
                 terminal.as_str()
             ))),
+        }
+    }
+
+    /// Run debugger commands while perl5db is at, or on its way to, a prompt,
+    /// without showing the client a stop.
+    fn query_at_prompt(
+        &self,
+        commands: &[String],
+        timeout: Duration,
+    ) -> Result<operation_broker::BrokerTerminal, EngineBreakpointAcknowledgeError> {
+        let captured_generation = self.current_session_generation();
+        let (operation, begin, end, prior_state, prior_stop_epoch) = {
+            let mut guard = lock_or_recover(&self.session, "debug_adapter.session");
+            let session = guard.as_mut().ok_or_else(|| {
+                EngineBreakpointAcknowledgeError::Rejected("no active debugger session".to_string())
+            })?;
+            let stdin = session.process.stdin.as_mut().ok_or_else(|| {
+                EngineBreakpointAcknowledgeError::Rejected(
+                    "debugger stdin is unavailable".to_string(),
+                )
+            })?;
+            // The query is an adapter-internal inspection while perl5db is at a
+            // prompt. Mark that interval stopped so the reader does not expose
+            // the query's context echo as a user step stop. configurationDone
+            // will establish the real running mode afterward.
+            let prior_state = session.state.clone();
+            let prior_stop_epoch = session.reader_stop_epoch;
+            session.state = DebugState::Stopped;
+            let timeout_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+            let (operation, begin, end) =
+                match self.send_framed_debugger_query(stdin, commands, timeout_ms) {
+                    Ok(query) => query,
+                    Err(error) => {
+                        session.state = prior_state;
+                        return Err(if error.starts_with("framed query not submitted") {
+                            EngineBreakpointAcknowledgeError::Rejected(error)
+                        } else {
+                            EngineBreakpointAcknowledgeError::Ambiguous(error)
+                        });
+                    }
+                };
+            (operation, begin, end, prior_state, prior_stop_epoch)
         };
+        let terminal = self.await_framed_debugger_output_for_operation(&operation, &begin, &end);
         if self.current_session_generation() == captured_generation {
-            let mut guard = lock_or_recover(&self.session, "acknowledge_engine_breakpoint.restore");
+            let mut guard = lock_or_recover(&self.session, "query_at_prompt.restore");
             if let Some(session) = guard.as_mut() {
                 // Restore the masked state only when the reader published no
                 // suspension while the query was in flight (#18491). The
@@ -846,9 +862,17 @@ impl DebugAdapter {
                 if session.reader_stop_epoch == prior_stop_epoch {
                     session.state = prior_state;
                 }
+                // An answer means that the startup stop is behind us. The reader
+                // did not count it if it came while the state was masked, and
+                // Pause would then be refused until the first breakpoint.
+                if session.reader_stop_epoch == 0
+                    && matches!(terminal, operation_broker::BrokerTerminal::Completed(_))
+                {
+                    session.reader_stop_epoch = 1;
+                }
             }
         }
-        result
+        Ok(terminal)
     }
 
     pub(super) fn launch_source_revision_matches(&self, source_path: &str, digest: &str) -> bool {
@@ -1546,6 +1570,7 @@ mod tests {
                 reads += 1;
                 "unused".to_string()
             },
+            &[],
         );
         if wrong_line.matched || reads != 0 {
             return Err("wrong-line engine stop performed attribution I/O".into());
@@ -1563,6 +1588,7 @@ mod tests {
                     reads += 1;
                     "unused".to_string()
                 },
+                &[],
             );
         if stale_generation.matched || reads != 0 {
             return Err("stale-generation engine stop performed attribution I/O".into());
@@ -1580,6 +1606,7 @@ mod tests {
                 reads += 1;
                 expected_digest.clone()
             },
+            &[],
         );
         if !current.matched || reads != 1 {
             return Err("current engine stop did not perform one fresh attribution read".into());
@@ -1741,172 +1768,60 @@ print "result: $final\n";
         Ok(())
     }
 
+    /// A request replaces the file's breakpoints, whatever they carry, and each
+    /// one keeps its condition, hit count and message for the debugger.
     #[test]
-    fn test_set_breakpoints_all_optional_entries_do_not_touch_store()
-    -> Result<(), Box<dyn std::error::Error>> {
-        // #9578: a request whose entries all carry floored optional fields
-        // must not replace desired state, so pre-existing breakpoints for the
-        // file survive untouched and no function re-apply pass runs.
+    fn test_set_breakpoints_stores_every_optional_field() -> Result<(), Box<dyn std::error::Error>>
+    {
         let (_keep, source_path) = create_breakpoint_test_perl_file()?;
         let mut adapter = DebugAdapter::new();
-
-        let first = adapter.handle_request(
+        let mut set = |breakpoints: Value| match adapter.handle_request(
             1,
             "setBreakpoints",
-            Some(json!({
-                "source": { "path": source_path },
-                "breakpoints": [{ "line": 10 }],
-            })),
-        );
-        match first {
-            DapMessage::Response { success: true, .. } => {}
-            other => return Err(format!("expected successful plain request, got {other:?}").into()),
-        }
-        let before = adapter.breakpoints.get_breakpoints(&source_path);
-        assert_eq!(before.len(), 1, "precondition: the plain request stored one breakpoint");
-
-        let rejected = adapter.handle_request(
-            2,
-            "setBreakpoints",
-            Some(json!({
-                "source": { "path": source_path },
-                "breakpoints": [
-                    { "line": 3, "condition": "$x > 0" },
-                    { "line": 4, "logMessage": "loop" },
-                ],
-            })),
-        );
-        match rejected {
+            Some(json!({ "source": { "path": source_path }, "breakpoints": breakpoints })),
+        ) {
             DapMessage::Response { success: true, body: Some(body), .. } => {
-                let breakpoints =
-                    body.get("breakpoints").and_then(Value::as_array).ok_or("missing array")?;
-                assert_eq!(breakpoints.len(), 2, "one response per input");
-                assert!(
-                    breakpoints
-                        .iter()
-                        .all(|bp| bp.get("verified").and_then(Value::as_bool) == Some(false)),
-                    "every optional-field entry must reject"
-                );
+                let answers = body["breakpoints"].as_array().ok_or("missing array")?.clone();
+                Ok((answers, adapter.breakpoints.get_breakpoints(&source_path)))
             }
-            other => return Err(format!("expected per-item rejections, got {other:?}").into()),
-        }
+            other => Err(format!("expected a response, got {other:?}")),
+        };
 
-        let after = adapter.breakpoints.get_breakpoints(&source_path);
+        assert_eq!(set(json!([{ "line": 10 }]))?.1.len(), 1);
+        let (answers, stored) = set(json!([
+            { "line": 10 },
+            { "line": 9, "condition": "$y == 2" },
+            { "line": 13, "hitCondition": ">= 5" },
+            { "line": 7, "condition": "$x == 1", "hitCondition": "% 2", "logMessage": "x={$x}" },
+        ]))?;
+
+        assert_eq!(answers.len(), 4, "one response per input");
+        for answer in &answers {
+            // Only the debugger can say that a breakpoint is set.
+            assert_eq!(answer["verified"], false, "{answer}");
+            assert_eq!(answer["message"], "Breakpoint is pending debugger launch", "{answer}");
+        }
+        let mut stored: Vec<_> = stored
+            .iter()
+            .map(|record| {
+                (
+                    record.line,
+                    record.condition.as_deref(),
+                    record.hit_condition.as_deref(),
+                    record.log_message.as_deref(),
+                )
+            })
+            .collect();
+        stored.sort_unstable();
         assert_eq!(
-            after.iter().map(|bp| bp.line).collect::<Vec<_>>(),
-            before.iter().map(|bp| bp.line).collect::<Vec<_>>(),
-            "a fully-rejected request must not clear or replace stored breakpoints"
+            stored,
+            [
+                (7, Some("$x == 1"), Some("% 2"), Some("x={$x}")),
+                (9, Some("$y == 2"), None, None),
+                (10, None, None, None),
+                (13, None, Some(">= 5"), None),
+            ]
         );
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_set_breakpoints_combined_entry_rejects_every_still_floored_field()
-    -> Result<(), Box<dyn std::error::Error>> {
-        // #9578 review: one entry carrying all three optional fields rejects
-        // on EVERY still-floored capability — the reasons are cumulative, not
-        // first-match — so promoting one capability can never admit an entry
-        // whose other fields remain floored.
-        let (_keep, source_path) = create_breakpoint_test_perl_file()?;
-        let mut adapter = DebugAdapter::new();
-
-        let combined = adapter.handle_request(
-            1,
-            "setBreakpoints",
-            Some(json!({
-                "source": { "path": source_path },
-                "breakpoints": [{
-                    "line": 7,
-                    "condition": "$x == 1",
-                    "hitCondition": ">= 2",
-                    "logMessage": "combined",
-                }],
-            })),
-        );
-        match combined {
-            DapMessage::Response { success: true, body: Some(body), .. } => {
-                let breakpoints =
-                    body.get("breakpoints").and_then(Value::as_array).ok_or("missing array")?;
-                assert_eq!(breakpoints.len(), 1, "one response per input");
-                let entry = &breakpoints[0];
-                assert_eq!(
-                    entry.get("verified").and_then(Value::as_bool),
-                    Some(false),
-                    "a combined entry with every field floored must reject"
-                );
-                let message = entry
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .ok_or("rejected entry must carry its refusal reasons")?;
-                assert!(
-                    message.contains(crate::backend::capabilities::CONDITION_UNSUPPORTED_MESSAGE),
-                    "the condition refusal must be present, got: {message}"
-                );
-                assert!(
-                    message
-                        .contains(crate::backend::capabilities::HIT_CONDITION_UNSUPPORTED_MESSAGE),
-                    "the hitCondition refusal must be present, got: {message}"
-                );
-                assert!(
-                    message.contains(crate::backend::capabilities::LOG_MESSAGE_UNSUPPORTED_MESSAGE),
-                    "the logMessage refusal must be present, got: {message}"
-                );
-            }
-            other => return Err(format!("expected per-item rejection, got {other:?}").into()),
-        }
-
-        assert!(
-            adapter.breakpoints.get_breakpoints(&source_path).is_empty(),
-            "a combined rejected entry must not mutate the store"
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_set_breakpoints_mixed_request_stores_only_plain_entries()
-    -> Result<(), Box<dyn std::error::Error>> {
-        // #9578: replace semantics run over the plain subset only; the
-        // rejected optional-field entry must not leak into the store in any
-        // form (unconditional, counted, or simulated-output).
-        let (_keep, source_path) = create_breakpoint_test_perl_file()?;
-        let mut adapter = DebugAdapter::new();
-
-        let mixed = adapter.handle_request(
-            1,
-            "setBreakpoints",
-            Some(json!({
-                "source": { "path": source_path },
-                "breakpoints": [
-                    { "line": 10 },
-                    { "line": 11, "condition": "$y == 2" },
-                    { "line": 12, "hitCondition": ">= 5" },
-                ],
-            })),
-        );
-        match mixed {
-            DapMessage::Response { success: true, body: Some(body), .. } => {
-                let breakpoints =
-                    body.get("breakpoints").and_then(Value::as_array).ok_or("missing array")?;
-                assert_eq!(breakpoints.len(), 3, "one response per input");
-                // Pre-launch AST validity is pending engine acknowledgement.
-                assert_eq!(breakpoints[0].get("verified").and_then(Value::as_bool), Some(false));
-                assert_eq!(breakpoints[1].get("verified").and_then(Value::as_bool), Some(false));
-                assert_eq!(breakpoints[2].get("verified").and_then(Value::as_bool), Some(false));
-            }
-            other => return Err(format!("expected mixed response, got {other:?}").into()),
-        }
-
-        let stored = adapter.breakpoints.get_breakpoints(&source_path);
-        assert_eq!(stored.len(), 1, "only the plain entry may be stored");
-        assert_eq!(stored[0].line, 10);
-        assert!(stored[0].condition.is_none(), "no condition may reach the store while floored");
-        assert!(
-            stored[0].hit_condition.is_none() && stored[0].log_message.is_none(),
-            "no optional metadata may reach the store while floored"
-        );
-
         Ok(())
     }
 
@@ -3610,6 +3525,10 @@ print "result: $final\n";
         let adapter = DebugAdapter::new();
         adapter.seed_session_for_test()?;
         adapter.inject_stack_frames_for_test(vec![make_test_frame(1), make_test_frame(2)]);
+        lock_or_recover(&adapter.session, "test.pause_windows")
+            .as_mut()
+            .ok_or("test session was not seeded")?
+            .state = DebugState::Running;
 
         let refused = adapter.handle_pause(1, 1, Some(json!({"threadId": 1})));
         let DapMessage::Response { success: false, message: Some(message), .. } = refused else {
@@ -3627,12 +3546,22 @@ print "result: $final\n";
         adapter.seed_session_for_test()?;
         adapter.inject_stack_frames_for_test(vec![make_test_frame(1), make_test_frame(2)]);
 
-        assert_eq!(adapter.stack_frames_snapshot_for_test().len(), 2);
+        // The stop is still current, so its frames are too (#19898).
         let _response = adapter.handle_pause(1, 1, Some(json!({"threadId": 1})));
+        assert_eq!(adapter.stack_frames_snapshot_for_test().len(), 2);
+
+        {
+            let mut guard = lock_or_recover(&adapter.session, "test.pause_clears");
+            let session = guard.as_mut().ok_or("test session was not seeded")?;
+            session.state = DebugState::Running;
+            session.last_resume_mode = ResumeMode::Continue;
+            session.reader_stop_epoch = 1;
+        }
+        let _response = adapter.handle_pause(2, 2, Some(json!({"threadId": 1})));
         assert_eq!(
             adapter.stack_frames_snapshot_for_test().len(),
             0,
-            "handle_pause must clear stack_frames after pause"
+            "pausing a running program must clear stack_frames"
         );
         Ok(())
     }
@@ -3822,41 +3751,5 @@ print "result: $final\n";
     fn test_u32_to_i32_saturating_above_max() {
         assert_eq!(DebugAdapter::u32_to_i32_saturating(i32::MAX as u32 + 1), i32::MAX);
         assert_eq!(DebugAdapter::u32_to_i32_saturating(u32::MAX), i32::MAX);
-    }
-
-    /// #9765 in the required `--lib` lane: one terminal transition per session
-    /// generation emits at most one `terminated` event, however many terminal
-    /// requests follow. A latch that re-arms on close (the pre-#9765 matrix)
-    /// emits a second event here.
-    #[test]
-    fn repeated_terminal_requests_emit_one_terminated_event() -> Result<(), Box<dyn Error>> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(64);
-        let mut adapter = DebugAdapter::new();
-        adapter.set_event_sender(tx);
-        let count_terminated = |rx: &std::sync::mpsc::Receiver<DapMessageWithEpoch>| {
-            let mut n = 0;
-            while let Ok((message, _)) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                if matches!(&message, DapMessage::Event { event, .. } if event == "terminated") {
-                    n += 1;
-                }
-            }
-            n
-        };
-
-        let responses = [
-            adapter.handle_request(1, "terminate", Some(serde_json::json!({ "restart": false }))),
-            adapter.handle_request(2, "terminate", Some(serde_json::json!({ "restart": true }))),
-            adapter.handle_request(3, "disconnect", None),
-        ];
-        for response in &responses {
-            if !matches!(response, DapMessage::Response { success: true, .. }) {
-                return Err(format!("terminal request must still succeed: {response:?}").into());
-            }
-        }
-        let emitted = count_terminated(&rx);
-        if emitted != 1 {
-            return Err(format!("expected exactly one terminated event, got {emitted}").into());
-        }
-        Ok(())
     }
 }

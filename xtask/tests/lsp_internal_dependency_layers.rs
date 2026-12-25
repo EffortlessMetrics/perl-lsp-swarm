@@ -57,7 +57,6 @@ const LAYERS: &[LayerRow] = &[
     layer!("open_buffer_authority_tests", ObservabilityTest),
     layer!("outbound", RuntimeProtocol),
     layer!("parse_effect_contract", ApplicationServices),
-    layer!("partial_result", ApplicationServices),
     layer!("parse_worker", ApplicationServices),
     layer!("readiness", ApplicationServices),
     layer!("refresh", AdapterPolicy),

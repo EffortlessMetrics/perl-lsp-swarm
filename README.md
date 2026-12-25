@@ -12,9 +12,8 @@
 
 <p align="center">
   <a href="https://github.com/EffortlessMetrics/perl-lsp/releases"><img src="https://img.shields.io/github/v/release/EffortlessMetrics/perl-lsp?sort=semver&label=release" alt="GitHub release" /></a>
-  <a href="https://crates.io/crates/perllsp"><img src="https://img.shields.io/crates/v/perllsp.svg?label=perllsp" alt="perllsp on crates.io" /></a>
-  <a href="https://crates.io/crates/perl-lsp-rs"><img src="https://img.shields.io/crates/d/perl-lsp-rs.svg?label=perl-lsp-rs%20downloads" alt="perl-lsp-rs downloads" /></a>
-  <a href="https://docs.rs/perllsp"><img src="https://docs.rs/perllsp/badge.svg" alt="docs.rs" /></a>
+  <a href="https://crates.io/crates/perl-lsp-rs"><img src="https://img.shields.io/crates/d/perl-lsp-rs.svg?label=crates.io%20downloads" alt="crates.io downloads" /></a>
+  <a href="https://docs.rs/perl-lsp-rs"><img src="https://docs.rs/perl-lsp-rs/badge.svg" alt="docs.rs" /></a>
 </p>
 
 <p align="center">
@@ -189,8 +188,8 @@ The current architecture collapsed the old microcrate graph into a smaller publi
 
 | Need | Crate |
 |---|---|
-| Binary language server | [`perllsp`](https://docs.rs/perllsp) |
-| LSP library facade | [`perl-lsp-rs`](https://docs.rs/perl-lsp-rs) |
+| Binary language server | `perllsp` |
+| LSP library facade | `perl-lsp-rs` |
 | LSP implementation core | `perl-lsp-rs-core` |
 | Parser facade | `perl-parser` |
 | Parser engine | `perl-parser-core` |

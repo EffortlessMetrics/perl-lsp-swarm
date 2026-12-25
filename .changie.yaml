@@ -9,20 +9,18 @@
 #
 # Model: each merged PR adds a file-based fragment under `.changes/unreleased/`
 # (`changie new`) OR carries an evidenced "no changelog needed" exemption. At
-# release time `changie batch <version> --project <p>` renders the fragments into
-# `.changes/<project>/<version>.md`, which the cut owner copies into the
-# project's changelog (docs/CHANGELOG_WORKFLOW.md). Version selection stays a manual product
+# release time `changie batch <version> --project <p>` folds the fragments into
+# the project's Keep-a-Changelog file. Version selection stays a manual product
 # decision in 0.x — there is deliberately NO `auto:` version-bump mapping here.
 
 changesDir: .changes
 unreleasedDir: unreleased
 headerPath: header.tpl.md
 # Extension for the version files `changie batch` writes under
-# `.changes/<project>/` (e.g. `.changes/product/v0.18.0.md`). Required by
-# changie; without it batch writes extensionless files.
-#
-# Do not run `changie merge` here: it rewrites each changelog from the version
-# files alone, and the releases before Changie have none, so it deletes them.
+# `.changes/<project>/` (e.g. `.changes/product/v0.18.0.md`) before
+# `changie merge` folds them into each project's changelog. Required by
+# changie; without it batch writes extensionless files that `changie merge`
+# cannot re-open (found by the first real batch, v0.18.0).
 versionExt: md
 
 # Two projects share this repo. Each project's batched notes flow into its own
@@ -87,17 +85,6 @@ custom:
 # "yes".
 changeFormat: '- {{if eq .Custom.Breaking "yes"}}**Breaking:** {{end}}{{.Body}} ([#{{.Custom.PR}}](https://github.com/EffortlessMetrics/perl-lsp-swarm/pull/{{.Custom.PR}}))'
 
-# Version-file layout: group by component, then kind. The heading says
-# Unreleased because batching happens before publication; the date is written
-# only once the release ledger records one (#19651).
-versionFormat: '## [{{.VersionNoPrefix}}] - Unreleased'
+# Version-file layout: group by component, then kind.
 componentFormat: '### {{.Component}}'
 kindFormat: '#### {{.Kind}}'
-
-# Blank lines around every heading and a final newline. The extension checks its
-# changelog with `oxfmt --check`, which rejects headings without them.
-newlines:
-  beforeComponent: 1
-  beforeKind: 1
-  afterKind: 1
-  endOfVersion: 1

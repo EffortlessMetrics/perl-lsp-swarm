@@ -380,7 +380,7 @@ fn discover_linked_git_directories(
             }
             candidates.push(linked_entry.path().to_path_buf());
         }
-        let ignored = git_ignored_paths(root, &relative_path, &candidates);
+        let ignored = git_ignored_paths(root, &candidates);
         for linked_path in candidates {
             let relative = linked_path.strip_prefix(root).unwrap_or(&linked_path);
             if ignored.contains(relative) {
@@ -531,14 +531,7 @@ fn cached_git_paths(root: &Path) -> std::io::Result<HashSet<PathBuf>> {
         .collect())
 }
 
-/// Return which of these paths below a directory symlink are ignored.
-///
-/// `git check-ignore` refuses every path beyond a symlink of its work tree, and
-/// one such path ends the whole batch. Point Git at a work tree without the
-/// link, its own Git directory, so that it only matches names. The first query
-/// applies `info/exclude` and the user's excludes file; the second applies the
-/// workspace root's `.gitignore`. A `.gitignore` further down is not consulted.
-fn git_ignored_paths(root: &Path, link: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
+fn git_ignored_paths(root: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
     let relative_paths: Vec<PathBuf> = paths
         .iter()
         .filter_map(|path| path.strip_prefix(root).ok().map(Path::to_path_buf))
@@ -546,52 +539,10 @@ fn git_ignored_paths(root: &Path, link: &Path, paths: &[PathBuf]) -> HashSet<Pat
     if relative_paths.is_empty() {
         return HashSet::new();
     }
-    let Some(git_dir) = absolute_git_dir(root) else {
-        return HashSet::new();
-    };
 
-    let mut ignored = matching_exclude_rules(&git_dir, None, link, &relative_paths);
-    let root_rules = root.canonicalize().unwrap_or_else(|_| root.to_path_buf()).join(".gitignore");
-    if root_rules.is_file() {
-        ignored.extend(matching_exclude_rules(&git_dir, Some(&root_rules), link, &relative_paths));
-    }
-    ignored
-}
-
-fn absolute_git_dir(root: &Path) -> Option<PathBuf> {
-    let output = std::process::Command::new("git")
-        .args(["rev-parse", "--absolute-git-dir"])
+    let mut child = match std::process::Command::new("git")
+        .args(["check-ignore", "-z", "--stdin", "--no-index"])
         .current_dir(root)
-        .output()
-        .ok()?;
-    let path = output.stdout.strip_suffix(b"\n")?;
-    output.status.success().then(|| PathBuf::from(bytes_to_os_string(path)))
-}
-
-/// Return the paths that one set of exclude rules ignores.
-///
-/// Rules that cover the whole tracked `link` hide nothing. Git keeps a tracked
-/// link whatever they say, and `vendor/` does not even match a link of that name,
-/// but by name alone it would match every file behind the link. The link is asked
-/// about in two forms: `vendor` meets the rules for any path, and `vendor/` those
-/// for directories. The second form also meets `vendor/*`, which covers only the
-/// contents, so there the rule itself must be for directories.
-fn matching_exclude_rules(
-    git_dir: &Path,
-    excludes_file: Option<&Path>,
-    link: &Path,
-    relative_paths: &[PathBuf],
-) -> HashSet<PathBuf> {
-    let mut command = std::process::Command::new("git");
-    command.arg("--git-dir").arg(git_dir).arg("--work-tree").arg(git_dir);
-    if let Some(excludes_file) = excludes_file {
-        let mut setting = OsString::from("core.excludesFile=");
-        setting.push(excludes_file);
-        command.arg("-c").arg(setting);
-    }
-    let mut child = match command
-        .args(["check-ignore", "-z", "--stdin", "--no-index", "--verbose"])
-        .current_dir(git_dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -600,49 +551,23 @@ fn matching_exclude_rules(
         Ok(child) => child,
         Err(_) => return HashSet::new(),
     };
-    let Some(mut stdin) = child.stdin.take() else {
-        return HashSet::new();
-    };
-    let link_as_directory = link.join("");
-    let queries = [link, link_as_directory.as_path()]
-        .into_iter()
-        .chain(relative_paths.iter().map(PathBuf::as_path));
-    // Feed from a thread: Git answers while it reads, and a large linked tree
-    // would otherwise fill both pipes and block each side.
-    let output = std::thread::scope(|scope| {
-        scope.spawn(move || {
-            for path in queries {
-                let sent = stdin
-                    .write_all(path.to_string_lossy().as_bytes())
-                    .and_then(|()| stdin.write_all(&[0]));
-                if sent.is_err() {
-                    break;
-                }
-            }
-        });
-        child.wait_with_output()
-    });
-    let Ok(output) = output else {
-        return HashSet::new();
-    };
-
-    // Each match is four fields: the rule's file, its line, the rule and the path.
-    let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == b'\0').collect();
-    let mut ignored = HashSet::new();
-    for [_, _, rule, path] in fields.as_chunks::<4>().0 {
-        let path = bytes_to_os_string(path);
-        // A rule that re-includes the path is reported too.
-        if rule.starts_with(b"!") {
-            continue;
+    if let Some(mut stdin) = child.stdin.take() {
+        for path in &relative_paths {
+            let _ = stdin.write_all(path.to_string_lossy().as_bytes());
+            let _ = stdin.write_all(&[0]);
         }
-        let covers_link = path == link.as_os_str()
-            || (path == link_as_directory.as_os_str() && rule.ends_with(b"/"));
-        if covers_link {
-            return HashSet::new();
-        }
-        ignored.insert(PathBuf::from(path));
     }
-    ignored
+    let output = match child.wait_with_output() {
+        Ok(output) => output,
+        Err(_) => return HashSet::new(),
+    };
+    output
+        .stdout
+        .split(|byte| *byte == b'\0')
+        .filter(|entry| !entry.is_empty())
+        .map(bytes_to_os_string)
+        .map(PathBuf::from)
+        .collect()
 }
 
 fn is_allowed_link_target(root: &Path, link: &Path, allowlist: &DiscoveryIncludeAllowlist) -> bool {
@@ -1101,55 +1026,6 @@ mod tests {
             other => panic!("expected a complete git discovery, got {other:?}"),
         }
 
-        Ok(())
-    }
-
-    /// Git keeps a tracked link whatever its rules say, so a rule for the link as a
-    /// whole must not hide the library behind it. Rules for its contents still do.
-    #[cfg(unix)]
-    #[test]
-    fn rules_covering_a_whole_tracked_link_keep_its_library_visible() -> TestResult {
-        if !git_on_path() {
-            return Ok(());
-        }
-        let tmp = tempfile::tempdir()?;
-        let root = tmp.path();
-        create_file(root, "shared/Module.pm")?;
-        create_file(root, "shared/ignored/Hidden.pm")?;
-        fs::create_dir(root.join("libs"))?;
-        std::os::unix::fs::symlink(root.join("shared"), root.join("libs/linked"))?;
-        for args in [&["init", "--quiet"][..], &["add", "libs/linked"][..]] {
-            let status = std::process::Command::new("git").args(args).current_dir(root).status()?;
-            assert!(status.success(), "git {args:?} must succeed for the fixture");
-        }
-
-        for (rules, module, hidden) in [
-            ("", true, true),
-            ("libs/linked/", true, true),
-            ("linked/", true, true),
-            ("linked", true, true),
-            ("libs/", true, true),
-            ("libs/linked/ignored/", true, false),
-            ("ignored/", true, false),
-            ("libs/linked/Module.pm/", true, true),
-            ("libs/linked/*", false, false),
-            ("libs/linked/**", false, false),
-            ("libs/linked/*\n!libs/linked/Module.pm", true, false),
-        ] {
-            for rules_file in [".gitignore", ".git/info/exclude"] {
-                fs::write(root.join(".gitignore"), "")?;
-                fs::write(root.join(".git/info/exclude"), "")?;
-                fs::write(root.join(rules_file), format!("{rules}\n"))?;
-                let result = super::discover_perl_files(root);
-                assert_eq!(result.method, DiscoveryMethod::Git);
-                let found = |name: &str| result.files.contains(&root.join(name));
-                assert_eq!(
-                    (found("libs/linked/Module.pm"), found("libs/linked/ignored/Hidden.pm")),
-                    (module, hidden),
-                    "{rules:?} in {rules_file}"
-                );
-            }
-        }
         Ok(())
     }
 

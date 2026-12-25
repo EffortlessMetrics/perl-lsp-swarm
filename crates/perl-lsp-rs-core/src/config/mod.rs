@@ -9,7 +9,6 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use crate::platform::resolve_perl_path_with_toolchain;
 use perl_parser_core::path_security::{WorkspacePathError, validate_workspace_path};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Output, Stdio};
@@ -126,12 +125,6 @@ pub struct ServerConfig {
 
     /// Native critic rule IDs to exclude from the selected profile.
     pub native_critic_exclude: Vec<String>,
-
-    /// Accepted critic policies of workspace folders whose own
-    /// `.perl-lsp.toml` resolves differently from the shared fields above
-    /// (#6969). Read only through [`ServerConfig::effective_critic_state`].
-    #[serde(skip)]
-    pub(crate) folder_critic_policies: BTreeMap<PathBuf, critic_state::CriticPolicy>,
 
     /// Whether LSP formatting is enabled.
     ///
@@ -425,7 +418,6 @@ impl Default for ServerConfig {
             native_critic_profile: "recommended".to_string(),
             native_critic_include: Vec::new(),
             native_critic_exclude: Vec::new(),
-            folder_critic_policies: BTreeMap::new(),
             perltidy_enabled: true,
             formatting_engine: FormatterMode::Native,
             format_on_save: true,
@@ -533,11 +525,6 @@ impl ServerConfig {
         match CriticSettingsCandidate::parse_lsp_update(settings) {
             Ok(candidate) => {
                 if !candidate.is_empty() {
-                    // Client settings outrank every folder's project file, so
-                    // the same accepted patch advances each folder policy.
-                    for policy in self.folder_critic_policies.values_mut() {
-                        candidate.apply_to_policy(policy);
-                    }
                     candidate.apply_to(self);
                 }
             }

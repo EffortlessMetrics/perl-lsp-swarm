@@ -204,17 +204,14 @@ const HOVER_EVALUATE_CONTEXT: &str = "hover";
 pub(crate) const HOVER_UNSUPPORTED_MESSAGE: &str = "evaluate with context 'hover' is not supported: supportsEvaluateForHovers is advertised \
      false because perl-dap has no pure selected-frame inspection path yet (#9573)";
 
-/// The optional breakpoint capabilities fail closed (#9578).
+/// Each optional breakpoint capability has its own proof gate (#9578).
 ///
 /// `supportsFunctionBreakpoints`, `supportsConditionalBreakpoints`,
 /// `supportsHitConditionalBreakpoints`, and `supportsLogPoints` name runtime
-/// contracts — engine-installed function resolution, condition enforcement,
-/// attributed hit counting with serialized auto-continue, and correlated
-/// logpoint output — that the native `perl5db` seam has not proven. The
-/// repository has parsers, stores, and handler registration for parts of these
-/// features, but a syntactically valid name is not runtime resolution, a
-/// locally accepted condition is not proof the engine installed and enforced
-/// it, and a hit counter is not trustworthy before exact hit attribution.
+/// contracts. Conditions, hit counts and log messages are decided by the
+/// debugger itself, in the program's own context, and are proven against a real
+/// `perl -d` by `tests/dap_conditional_breakpoints_e2e.rs`. Function breakpoints
+/// are not proven: a syntactically valid name is not runtime resolution.
 ///
 /// These gates deliberately consume no catalog flag (`dap.core`,
 /// `dap.breakpoints.*`), no backend capability, no maturity row, and no
@@ -226,9 +223,9 @@ pub(crate) const HOVER_UNSUPPORTED_MESSAGE: &str = "evaluate with context 'hover
 /// single component — each authority below is bound to exactly one accessor
 /// (`optional_breakpoint_authority_binding_is_per_capability` pins this).
 pub(crate) const OPTIONAL_FUNCTION_BREAKPOINTS_PROVEN: bool = false;
-pub(crate) const OPTIONAL_CONDITIONAL_BREAKPOINTS_PROVEN: bool = false;
-pub(crate) const OPTIONAL_HIT_CONDITIONAL_BREAKPOINTS_PROVEN: bool = false;
-pub(crate) const OPTIONAL_LOG_POINTS_PROVEN: bool = false;
+pub(crate) const OPTIONAL_CONDITIONAL_BREAKPOINTS_PROVEN: bool = true;
+pub(crate) const OPTIONAL_HIT_CONDITIONAL_BREAKPOINTS_PROVEN: bool = true;
+pub(crate) const OPTIONAL_LOG_POINTS_PROVEN: bool = true;
 
 /// The single authority for the advertised `supportsFunctionBreakpoints` value.
 ///
@@ -280,21 +277,21 @@ pub(crate) const FUNCTION_BREAKPOINTS_UNSUPPORTED_MESSAGE: &str = "setFunctionBr
      false until exact runtime resolution and engine install/hit proof exists (#9578; re-enable gate #8645)";
 
 /// Deterministic per-item refusal for a `setBreakpoints` entry carrying a
-/// `condition` while conditional support is floored (#9578). The condition is
+/// `condition` when conditional support is not advertised (#9578). The condition is
 /// never silently stripped and an unconditional breakpoint is never installed
 /// in its place.
 pub(crate) const CONDITION_UNSUPPORTED_MESSAGE: &str = "condition is not supported: supportsConditionalBreakpoints is advertised \
      false until exact condition installation and enforcement proof exists (#9578; re-enable gate #8988)";
 
 /// Deterministic per-item refusal for a `setBreakpoints` entry carrying a
-/// `hitCondition` while hit-condition support is floored (#9578). The entry is
+/// `hitCondition` when hit-condition support is not advertised (#9578). The entry is
 /// never installed as an unconditional breakpoint and the expression is never
 /// counted locally.
 pub(crate) const HIT_CONDITION_UNSUPPORTED_MESSAGE: &str = "hitCondition is not supported: supportsHitConditionalBreakpoints is advertised \
      false until exact attributed-hit counting and serialized auto-continue proof exists (#9578; re-enable gate #8994)";
 
 /// Deterministic per-item refusal for a `setBreakpoints` entry carrying a
-/// `logMessage` while logpoint support is floored (#9578). The entry is never
+/// `logMessage` when logpoint support is not advertised (#9578). The entry is never
 /// converted into an ordinary stopping breakpoint and no output is simulated.
 pub(crate) const LOG_MESSAGE_UNSUPPORTED_MESSAGE: &str = "logMessage is not supported: supportsLogPoints is advertised \
      false until exact install/hit/output/continue proof exists (#9578; re-enable gate #9000)";
@@ -867,28 +864,29 @@ mod tests {
         );
     }
 
-    /// Floor pin (#9578): every per-capability authority floors at `false`.
+    /// Pin (#9578) of what each per-capability authority says.
     /// A promotion flips exactly one constant AND updates this pin together
     /// with its own #9578 receipt, so a receipt can never silently widen a
     /// sibling.
     #[test]
-    fn every_optional_breakpoint_authority_floors_at_false() {
+    fn every_optional_breakpoint_authority_is_pinned() {
         let source =
             include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/backend/capabilities.rs"));
         let source = must_some_with(
             source.split("#[cfg(test)]").next(),
             "module source always has a production half",
         );
-        for authority in [
-            "OPTIONAL_FUNCTION_BREAKPOINTS_PROVEN",
-            "OPTIONAL_CONDITIONAL_BREAKPOINTS_PROVEN",
-            "OPTIONAL_HIT_CONDITIONAL_BREAKPOINTS_PROVEN",
-            "OPTIONAL_LOG_POINTS_PROVEN",
+        for (authority, proven) in [
+            ("OPTIONAL_FUNCTION_BREAKPOINTS_PROVEN", false),
+            ("OPTIONAL_CONDITIONAL_BREAKPOINTS_PROVEN", true),
+            ("OPTIONAL_HIT_CONDITIONAL_BREAKPOINTS_PROVEN", true),
+            ("OPTIONAL_LOG_POINTS_PROVEN", true),
         ] {
-            let declaration = format!("pub(crate) const {authority}: bool = false;");
+            let declaration = format!("pub(crate) const {authority}: bool = {proven};");
             assert!(
                 source.contains(&declaration),
-                "{authority} must floor at false until its own re-enable receipt lands;                  update this pin in the same commit as the promotion"
+                "{authority} must stay {proven} until its own receipt changes; \
+                 update this pin in the same commit"
             );
         }
     }

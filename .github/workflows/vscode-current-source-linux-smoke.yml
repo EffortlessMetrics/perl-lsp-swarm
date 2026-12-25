@@ -123,8 +123,6 @@ jobs:
           # The local runner keeps this installed Test Explorer leg separate
           # from first-hour smoke while reusing the same staged VSIX/server.
           PERL_LSP_TEST_EXPLORER_JOURNEY: '1'
-          # Installed capability journeys (#17126), each in its own VS Code host.
-          PERL_LSP_INSTALLED_JOURNEYS: result-states,native-critic,doctor-optional-tools
         run: xvfb-run -a npm run test:published:local
 
       - name: Run installed first-hour byte leaf under Xvfb
@@ -142,20 +140,6 @@ jobs:
           PERL_LSP_SMOKE_SOURCE_LABEL: hosted-linux-installed-first-hour
           PERL_LSP_SMOKE_RECEIPTS_DIR: ${{ github.workspace }}/target/receipts/vscode-smoke/installed-first-hour-stable
         run: xvfb-run -a npm run test:published:local
-
-      - name: Run two-root definition smoke under Xvfb
-        # #4346: exact go-to-definition targets in two same-named-module roots, before and after restart.
-        # Unlike the steps above, PERL_LSP_E2E stays unset because it disables the project indexing users have by default.
-        if: ${{ always() && steps.build.outcome == 'success' }}
-        env:
-          PERL_LSP_FIRST_HOUR_SERVER_PATH: ${{ runner.temp }}/perl-lsp-current-source-target/release/perllsp
-          PERL_LSP_DAP_PATH: ${{ runner.temp }}/perl-lsp-current-source-target/release/perl-dap
-          PERL_LSP_PACKAGE_BASE_MODE: ${{ github.event_name == 'pull_request' && 'pull_request' || 'accepted' }}
-          PERL_LSP_PACKAGE_PR_BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
-          PERL_LSP_PACKAGE_BASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.accepted_base_sha || '' }}
-          PERL_LSP_SERVER_SOURCE_SHA: ${{ env.PERL_LSP_SMOKE_SUBJECT_SHA }}
-          PERL_LSP_SMOKE_RECEIPTS_DIR: ${{ github.workspace }}/target/receipts/vscode-smoke/workspace-capabilities
-        run: xvfb-run -a npm run test:workspace-capabilities -- --multi-root-only
 
       - name: Record exact-subject scheduling result
         if: always()

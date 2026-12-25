@@ -74,7 +74,6 @@ use class_grammar::{ClassGrammarContext, ClassGrammarForm};
 
 mod operation;
 use operation::{NestedCoreUsage, ParserOperationContext};
-/// Configuration and per-parse operation identities carried by every [`Parser`].
 pub use operation::{ParserConfigIdentity, ParserOperationId};
 
 /// Upper bound on retained test-only decision events, so a large source cannot
@@ -224,63 +223,16 @@ impl<'a> Parser<'a> {
     ///
     /// [`Parser::new`] and [`Parser::new_with_recovery_config`] select
     /// [`ParserConfigIdentity::production_default`] through this same path.
-    ///
-    /// # Arguments
-    ///
-    /// * `input` - Perl source code to parse.
-    /// * `config` - Budget and nesting limits applied to every parse operation.
-    ///
-    /// # Returns
-    ///
-    /// A parser ready to parse `input` under `config`.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use perl_parser_core::{Parser, ParserConfigIdentity};
-    ///
-    /// let config = ParserConfigIdentity::production_default();
-    /// let mut parser = Parser::with_production_config("my $x = 1;", config);
-    /// assert!(parser.parse().is_ok());
-    /// ```
     pub fn with_production_config(input: &'a str, config: ParserConfigIdentity) -> Self {
         Self::assemble(TokenStream::new(input), input, config, None)
     }
 
     /// Immutable configuration identity selected for this parser.
-    ///
-    /// # Returns
-    ///
-    /// The configuration passed at construction. Parsing never changes it.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use perl_parser_core::{Parser, ParserConfigIdentity};
-    ///
-    /// let parser = Parser::new("my $x = 1;");
-    /// assert_eq!(parser.config_identity(), ParserConfigIdentity::production_default());
-    /// ```
     pub fn config_identity(&self) -> ParserConfigIdentity {
         self.operation.config()
     }
 
     /// Identity of the current (or last-started) parse operation.
-    ///
-    /// # Returns
-    ///
-    /// An identity that changes each time a parse starts on this parser.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use perl_parser_core::Parser;
-    ///
-    /// let mut parser = Parser::new("my $x = 1;");
-    /// let before = parser.operation_id();
-    /// let _ = parser.parse();
-    /// assert_ne!(parser.operation_id(), before);
-    /// ```
     pub fn operation_id(&self) -> ParserOperationId {
         self.operation.operation_id()
     }
@@ -368,29 +320,6 @@ impl<'a> Parser<'a> {
     }
 
     /// Like [`Self::new_with_cancellation`], but uses the supplied production config.
-    ///
-    /// # Arguments
-    ///
-    /// * `input` - Perl source code to parse.
-    /// * `config` - Budget and nesting limits applied to every parse operation.
-    /// * `cancellation_flag` - Shared flag; set it to `true` to request cancellation.
-    ///
-    /// # Returns
-    ///
-    /// A parser configured with `config` and cooperative cancellation checks.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use perl_parser_core::{Parser, ParserConfigIdentity};
-    /// use std::sync::{Arc, atomic::AtomicBool};
-    ///
-    /// let flag = Arc::new(AtomicBool::new(false));
-    /// let config = ParserConfigIdentity::production_default();
-    /// let mut parser =
-    ///     Parser::with_production_config_and_cancellation("my $x = 1;", config, flag);
-    /// assert!(parser.parse().is_ok());
-    /// ```
     pub fn with_production_config_and_cancellation(
         input: &'a str,
         config: ParserConfigIdentity,
@@ -654,9 +583,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Reclassify the head lookahead token as a term-context token (issue #8128).
-    ///
-    /// Used where the parser knows a `/` classified as division must
+    /// Reclassify the head lookahead token as a term-context token (issue
+    /// #8128). Used where the parser knows a `/` classified as division must
     /// become a regex delimiter; on a buffered stream that refuses the
     /// operation an advisory records the conservative continuation.
     fn reclassify_head_as_term(&mut self) -> ParseResult<()> {

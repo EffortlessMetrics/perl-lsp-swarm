@@ -22,6 +22,6 @@ fn raw_exit(code: i32) -> u32 {
 compile_error!("Add raw_exit() mapping for this platform.");
 
 #[inline]
-pub(crate) fn mock_status(code: i32) -> std::process::ExitStatus {
+pub(super) fn mock_status(code: i32) -> std::process::ExitStatus {
     std::process::ExitStatus::from_raw(raw_exit(code))
 }

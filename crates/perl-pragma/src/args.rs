@@ -1,6 +1,6 @@
 use crate::PragmaState;
 
-const MAX_WARNING_CATEGORIES: usize = 256;
+const MAX_DISABLED_WARNING_CATEGORIES: usize = 256;
 
 pub(crate) fn builtin_import_names(arg: &str) -> Vec<String> {
     let trimmed = normalized_pragma_token(arg);
@@ -31,28 +31,26 @@ pub(crate) fn apply_builtin_imports_if_changed(state: &mut PragmaState, args: &[
     state.builtin_imports.len() != before
 }
 
-pub(crate) fn add_enabled_warning_category(state: &mut PragmaState, category: &str) {
-    add_warning_category(&mut state.enabled_warning_categories, category);
-}
-
-pub(crate) fn add_disabled_warning_category(state: &mut PragmaState, category: &str) {
-    add_warning_category(&mut state.disabled_warning_categories, category);
-}
-
-/// Insert `category` if it is not already present and within the hard cap of
-/// [`MAX_WARNING_CATEGORIES`].
+/// Insert `category` into `state.disabled_warning_categories` if not already present and
+/// within the hard cap of [`MAX_DISABLED_WARNING_CATEGORIES`].
 ///
 /// Categories beyond the cap are silently dropped. In valid Perl code this is never reached
 /// (Perl's own warning hierarchy has ~30 leaf categories); the cap is a safety guard against
 /// pathological or adversarial AST input that would otherwise cause O(n²) clone cost.
-fn add_warning_category(categories: &mut Vec<String>, category: &str) {
-    if category.is_empty()
-        || categories.len() >= MAX_WARNING_CATEGORIES
-        || categories.iter().any(|known| known == category)
-    {
+pub(crate) fn add_disabled_warning_category(state: &mut PragmaState, category: &str) {
+    if category.is_empty() {
         return;
     }
-    categories.push(category.to_string());
+
+    if state.disabled_warning_categories.iter().any(|c| c == category) {
+        return;
+    }
+
+    if state.disabled_warning_categories.len() >= MAX_DISABLED_WARNING_CATEGORIES {
+        return;
+    }
+
+    state.disabled_warning_categories.push(category.to_string());
 }
 
 pub(crate) fn pragma_arg_items(arg: &str) -> Vec<String> {
