@@ -20,6 +20,7 @@ else:
 WORKFLOW = ".github/workflows/native-queue.yml"
 RESULT = "Perl LSP CI Result"
 BUDGET = 20 * 60
+ADMISSION = ["configuration", "conflicts", "formatting"]
 
 
 class Mismatch(ValueError):
@@ -95,15 +96,19 @@ def native_readers():
             sys.path.remove(local)
 
 
+def verify_step(directory, plan, step, retained):
+    require(
+        step["reports"] == retained.reports(step["id"], plan, directory),
+        "wrong selected reports",
+    )
+
+
 def verify_reports(directory, plan, steps, reports):
     """Use the same trusted readers as the producer, including conditional evidence."""
     with native_readers() as (queue, retained, _):
         for phase in ("admission", "qualification"):
             for step in steps[phase]["results"]:
-                require(
-                    step["reports"] == retained.reports(step["id"], plan, directory),
-                    "wrong selected reports",
-                )
+                verify_step(directory, plan, step, retained)
         queue.validate_editors(plan, reports["product-run.json"], directory)
 
 
@@ -361,7 +366,7 @@ def native(report, row, evidence, read):
         )
         if phase == "admission":
             require(
-                [s["id"] for s in items["results"]] == ["configuration", "conflicts", "formatting"],
+                [s["id"] for s in items["results"]] == ADMISSION,
                 "wrong admission sequence",
             )
         for step in items["results"]:
@@ -601,6 +606,43 @@ def prior_admission(row, current, read):
     )
 
 
+def verify_rejection_steps(directory, plan):
+    """Match perform()'s complete checkpoint, including work stopped by the failure."""
+    digest = hashlib.sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    require(plan["obligations"][:len(ADMISSION)] == ADMISSION, "wrong rejected admission")
+    selected = plan["obligations"][len(ADMISSION):]
+    passed = []
+    stopped = False
+    for phase, expected in (("admission", ADMISSION), ("qualification", selected)):
+        data = receipt(directory, phase + ".json")
+        steps = data["results"]
+        require(
+            data["phase"] == phase and data["plan_sha256"] == digest
+            and isinstance(steps, list) and len(steps) == len(expected),
+            "incomplete rejection phase",
+        )
+        for name, step in zip(expected, steps, strict=True):
+            if stopped:
+                require(step == {"id": name, "status": "unattempted"}, "work after rejection")
+                continue
+            seconds = step["seconds"]
+            require(
+                step["id"] == name and type(seconds) in (int, float) and 0 <= seconds < float("inf"),
+                "wrong or untimed rejection step",
+            )
+            if step["status"] == "failed":
+                require(
+                    phase == "qualification" and set(step) == {"id", "status", "seconds"},
+                    "invalid failed check",
+                )
+                stopped = True
+            else:
+                require(step["status"] == "passed", "unverified work before rejection")
+                passed.append(step)
+    require(stopped, "missing qualification failure")
+    return passed
+
+
 def rejected_singleton(report, row, landing, rows, earlier, read, evidence):
     """Bind a paid refusal to a subsequent singleton. No passing receipt exists."""
     head = row["head"]
@@ -625,21 +667,12 @@ def rejected_singleton(report, row, landing, rows, earlier, read, evidence):
         and plan["policy"] == landing["policy"] == read(f"contents/{WORKFLOW}?ref={head}")["sha"],
         "different failed attempt",
     )
-    digest = hashlib.sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest()
-    executed = []
-    for phase in ("admission", "qualification"):
-        data = receipt(directory, phase + ".json")
-        require(data["phase"] == phase and data["plan_sha256"] == digest and data["results"],
-                "missing rejection phase")
-        executed.extend(data["results"])
-        if phase == "admission":
-            require([r["id"] for r in executed] == ["configuration", "conflicts", "formatting"],
-                    "wrong rejected admission")
-    require(
-        executed[-1]["status"] == "failed" and all(r["status"] == "passed" for r in executed[:-1])
-        and [r["id"] for r in executed] == plan["obligations"][:len(executed)],
-        "unverified failure boundary",
-    )
+    passed = verify_rejection_steps(directory, plan)
+    reports = {}
+    with native_readers() as (_, retained, _):
+        for step in passed:
+            retain_reports(directory, step, reports)
+            verify_step(directory, plan, step, retained)
     attempt = dict(row, base=subject["base"], tree=sha(subject["tree"]))
     _, _, links = group(attempt, [member], rows, read)
     link, = links
