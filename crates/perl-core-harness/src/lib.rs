@@ -3603,9 +3603,12 @@ pub fn smoke(config: SmokeConfig) -> Result<()> {
     let mut parse_report = None;
     let mut compile_report = None;
     for mode in &modes {
-        let report_path = match mode {
-            HarnessMode::Parse => parse_path.clone(),
-            HarnessMode::Compile => compile_path.clone(),
+        // Pick the report path and the slot it fills in one match, so the
+        // execute rejection is the only arm without a slot and no later match
+        // needs an unreachable arm for it.
+        let (report_path, report_slot) = match mode {
+            HarnessMode::Parse => (parse_path.clone(), &mut parse_report),
+            HarnessMode::Compile => (compile_path.clone(), &mut compile_report),
             HarnessMode::Execute => {
                 bail!("perl-core-harness smoke does not support execute mode");
             }
@@ -3635,12 +3638,7 @@ pub fn smoke(config: SmokeConfig) -> Result<()> {
             );
         }
 
-        let report = read_run_report(&report_path)?;
-        match mode {
-            HarnessMode::Parse => parse_report = Some(report),
-            HarnessMode::Compile => compile_report = Some(report),
-            HarnessMode::Execute => unreachable!("execute mode is rejected above"),
-        }
+        *report_slot = Some(read_run_report(&report_path)?);
     }
 
     let gap_map =
@@ -9961,6 +9959,48 @@ mod tests {
             Some(&1)
         );
         assert!(output_dir.join("compile.json").is_file());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn smoke_fills_only_the_report_slot_of_each_selected_mode() -> TestResult {
+        // Each selected mode fills its own slot: `*report_slot =
+        // Some(read_run_report(&report_path)?)` must land the parse run in the
+        // parse fields and the compile run in the compile fields, never swapped
+        // and never both.
+        for (modes, expect_parse, expect_compile) in [
+            (vec![HarnessMode::Parse], true, false),
+            (vec![HarnessMode::Compile], false, true),
+            (vec![HarnessMode::Parse, HarnessMode::Compile], true, true),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let perl_tree = write_fake_perl_tree(temp.path())?;
+            let runner = write_fake_runner_with_bucket(temp.path(), RunnerStatus::Pass, None)?;
+            let output_dir = temp.path().join("smoke");
+
+            smoke(SmokeConfig {
+                perl_tree,
+                host_perl: Some(PathBuf::from("/bin/sh")),
+                runner: HarnessRunner::Test,
+                profile: HarnessProfile::Base,
+                modes: modes.clone(),
+                output_dir: Some(output_dir.clone()),
+                runner_binary: Some(runner),
+                perl_ref: Some("fake-ref".into()),
+            })?;
+
+            let raw = fs::read_to_string(output_dir.join("smoke.json"))?;
+            let report: SmokeReport = serde_json::from_str(&raw)?;
+            let parse_path = path_to_string(&output_dir.join("parse.json"));
+            let compile_path = path_to_string(&output_dir.join("compile.json"));
+            assert_eq!(report.parse_report, expect_parse.then_some(parse_path), "{modes:?}");
+            assert_eq!(report.compile_report, expect_compile.then_some(compile_path), "{modes:?}");
+            assert_eq!(report.parse_files_total.is_some(), expect_parse, "{modes:?}");
+            assert_eq!(report.compile_files_total.is_some(), expect_compile, "{modes:?}");
+            assert_eq!(report.parse_files_failed, expect_parse.then_some(0), "{modes:?}");
+            assert_eq!(report.compile_files_failed, expect_compile.then_some(0), "{modes:?}");
+        }
         Ok(())
     }
 
