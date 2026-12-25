@@ -38,6 +38,12 @@ const {
   validateCrashRecoveryChildReceipts,
   writeJsonAtomic,
 } = require('./run-local-vsix-smoke');
+const {
+  INSTALLED_JOURNEYS,
+  installedJourneyEnv,
+  requestedInstalledJourneys,
+  runInstalledJourneys,
+} = require('./installed-journeys');
 
 void test('preserves source-bound and ordinary child VS Code runtime identity', () => {
   assert.equal(
@@ -3823,4 +3829,179 @@ void test('same-prefix installed profile and unavailable selected file refuse', 
   const absent = childReceipt();
   absent.installed_byte_identity.before_provider.path = path.join(installedExtensionRoot, 'absent');
   assert.equal(validateChild(absent).ok, false);
+});
+
+const installedSubject = {
+  revision: 'a'.repeat(40),
+  serverSourceRevision: 'a'.repeat(40),
+  serverSha256: 'b'.repeat(64),
+  vsixPath: 'candidate.vsix',
+  vsixSha256: 'c'.repeat(64),
+  sourceLabel: 'local',
+};
+const installedRegistry = { first: { suite: 'firstJourney' }, second: { suite: 'secondJourney' } };
+
+function installedReceipt(env, overrides = {}) {
+  return {
+    schema_version: 'installed_journey.v1',
+    journey: env.PERL_LSP_INSTALLED_JOURNEY,
+    run_id: env.PERL_LSP_INSTALLED_JOURNEY_RUN_ID,
+    outcome: 'completed',
+    source_revision: env.PERL_LSP_CURRENT_SOURCE_SHA,
+    server_source_revision: env.PERL_LSP_SERVER_SOURCE_SHA,
+    vsix_sha256: env.PERL_LSP_VSIX_SHA256,
+    installed_server_sha256: env.PERL_LSP_SERVER_ARTIFACT_SHA256,
+    binary_resolution_source: 'bundled',
+    binary_resolution_status: 'ok',
+    observations: [{ phase: 'opened' }],
+    ...overrides,
+  };
+}
+
+function runInstalledForTest(run, names = ['first']) {
+  const receiptsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-installed-journeys-'));
+  try {
+    return runInstalledJourneys({
+      names,
+      baseEnv: {},
+      subject: installedSubject,
+      receiptsDir,
+      run,
+      interpretFailure: (result) => ({ status: 'failed', exit_code: result.status, reason: 'x' }),
+      registry: installedRegistry,
+    });
+  } finally {
+    fs.rmSync(receiptsDir, { recursive: true, force: true });
+  }
+}
+
+void test('installed journey requests reject unknown and repeated names', () => {
+  assert.deepEqual(requestedInstalledJourneys('', installedRegistry), []);
+  assert.deepEqual(requestedInstalledJourneys('second, first', installedRegistry), [
+    'second',
+    'first',
+  ]);
+  for (const value of ['missing', 'first,', 'toString']) {
+    assert.throws(() => requestedInstalledJourneys(value, installedRegistry), /unknown journey/);
+  }
+  assert.throws(() => requestedInstalledJourneys('first,first', installedRegistry), /repeats/);
+});
+
+void test('every registered installed journey names an existing test file', () => {
+  for (const { suite } of Object.values(INSTALLED_JOURNEYS)) {
+    assert.ok(
+      fs.existsSync(path.join(__dirname, '..', 'src/test/published', `${suite}.test.ts`)),
+      suite,
+    );
+  }
+});
+
+void test('installed journeys run alone with the indexing defaults users get', () => {
+  const env = installedJourneyEnv(
+    {
+      PATH: '/bin',
+      PERL_LSP_E2E: '1',
+      PERL_LSP_EAGER_WORKSPACE_INDEXING: '0',
+      PERL_LSP_DIAGNOSTIC_MODE: 'normal',
+      PERL_LSP_PACKAGED_BUNDLE_SMOKE: '1',
+      PERL_LSP_CURRENT_SOURCE_SMOKE: '1',
+      PERL_LSP_TEST_EXPLORER_JOURNEY: '1',
+      PERL_LSP_INSTALLED_JOURNEYS: 'first',
+      PERL_LSP_CRASH_RECOVERY_LEG: 'breaker',
+      PERL_LSP_FIRST_HOUR_SERVER_PATH: 'server',
+      PERL_LSP_VSCODE_VERSION: '1.125.0',
+    },
+    'first',
+    { ...installedSubject, receiptFile: 'receipt.json', runId: 'run' },
+    {
+      suite: 'firstJourney',
+      env: (base) => ({ PATH: `/shim:${base.PATH}` }),
+      settings: { 'perl-lsp.critic.enabled': true },
+    },
+  );
+  assert.deepEqual(env, {
+    PATH: '/shim:/bin',
+    PERL_LSP_VSCODE_VERSION: '1.125.0',
+    PERL_LSP_INSTALLED_JOURNEY: 'firstJourney',
+    PERL_LSP_INSTALLED_JOURNEY_SETTINGS: '{"perl-lsp.critic.enabled":true}',
+    PERL_LSP_INSTALLED_JOURNEY_RECEIPT: 'receipt.json',
+    PERL_LSP_INSTALLED_JOURNEY_RUN_ID: 'run',
+    PERL_LSP_CURRENT_SOURCE_SHA: 'a'.repeat(40),
+    PERL_LSP_SERVER_SOURCE_SHA: 'a'.repeat(40),
+    PERL_LSP_SERVER_ARTIFACT_SHA256: 'b'.repeat(64),
+    PERL_LSP_PUBLISHED_EXTENSION_SOURCE: 'vsix',
+    PERL_LSP_PUBLISHED_VSIX_PATH: 'candidate.vsix',
+    PERL_LSP_VSIX_SHA256: 'c'.repeat(64),
+    PERL_LSP_SMOKE_SOURCE_LABEL: 'local-first',
+  });
+});
+
+void test('installed journeys pass only with a receipt bound to this run', () => {
+  const write = (overrides) => (env) => {
+    fs.mkdirSync(path.dirname(env.PERL_LSP_INSTALLED_JOURNEY_RECEIPT), { recursive: true });
+    fs.writeFileSync(
+      env.PERL_LSP_INSTALLED_JOURNEY_RECEIPT,
+      JSON.stringify(installedReceipt(env, overrides)),
+    );
+    return { phase: 'child', result: { status: 0 } };
+  };
+  assert.equal(runInstalledForTest(write({})).status, 'pass');
+  for (const overrides of [
+    { run_id: 'earlier-run' },
+    { journey: 'secondJourney' },
+    { outcome: 'failed' },
+    { source_revision: 'f'.repeat(40) },
+    { server_source_revision: 'f'.repeat(40) },
+    { vsix_sha256: 'f'.repeat(64) },
+    { installed_server_sha256: 'f'.repeat(64) },
+    { binary_resolution_source: 'path' },
+    { binary_resolution_status: 'error' },
+    { schema_version: 'other' },
+    { observations: [] },
+  ]) {
+    assert.equal(
+      runInstalledForTest(write(overrides)).status,
+      'not_proven',
+      JSON.stringify(overrides),
+    );
+  }
+  assert.equal(
+    runInstalledForTest(() => ({ phase: 'child', result: { status: 0 } })).status,
+    'not_proven',
+  );
+});
+
+void test('a failed installed journey fails the run without hiding later journeys', () => {
+  /** @type {(string | undefined)[]} */
+  const ran = [];
+  const result = runInstalledForTest(
+    (env) => {
+      ran.push(env.PERL_LSP_INSTALLED_JOURNEY);
+      if (env.PERL_LSP_INSTALLED_JOURNEY === 'firstJourney') {
+        return { phase: 'child', result: { status: 1 } };
+      }
+      fs.mkdirSync(path.dirname(env.PERL_LSP_INSTALLED_JOURNEY_RECEIPT ?? ''), { recursive: true });
+      fs.writeFileSync(
+        env.PERL_LSP_INSTALLED_JOURNEY_RECEIPT ?? '',
+        JSON.stringify(installedReceipt(env)),
+      );
+      return { phase: 'child', result: { status: 0 } };
+    },
+    ['first', 'second'],
+  );
+  assert.deepEqual(ran, ['firstJourney', 'secondJourney']);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.reason, 'first failed: x');
+  assert.equal(result.journeys.second?.status, 'pass');
+  const base = {
+    package_creation: { status: 'pass' },
+    package_inventory: { status: 'pass' },
+    behavioral_smoke: { status: 'pass' },
+  };
+  assert.equal(computeOverallStatus({ ...base, installed_journeys: result }), 'failed');
+  assert.equal(
+    computeOverallStatus({ ...base, installed_journeys: { status: 'not_proven' } }),
+    'not_proven',
+  );
+  assert.equal(computeOverallStatus({ ...base, installed_journeys: { status: 'pass' } }), 'pass');
 });
