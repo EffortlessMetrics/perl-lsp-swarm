@@ -6092,6 +6092,22 @@ impl IndexVisitor {
                 _ => decl.container.clone(),
             };
 
+            // An explicitly package-qualified variable (`local $Other::Pkg::x` inside
+            // `package A`) names its own package: the enclosing package is not its
+            // container, and `A::Other::Pkg::x` is not its qualified name (#19816).
+            // The symbol name keeps the source spelling, which reference and
+            // completion lookups key on.
+            let (qualified_name, container_name) =
+                if matches!(decl.kind, SymbolKind::Variable(_)) && decl.name.contains("::") {
+                    let spelled = decl
+                        .name
+                        .strip_prefix("::")
+                        .map_or_else(|| decl.name.clone(), |rest| format!("main::{rest}"));
+                    (qualified_name.map(|_| spelled), None)
+                } else {
+                    (qualified_name, container_name)
+                };
+
             // Lexical declarators (my/state) produce scope-local variables that cannot be
             // correctly analysed by a bare-name unused-symbol check.  Flag them so that
             // `find_unused_symbols` can skip the whole class.
