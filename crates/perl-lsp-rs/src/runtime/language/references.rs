@@ -539,15 +539,15 @@ struct FileLocalLexicalScope {
 impl FileLocalLexicalScope {
     /// Resolve the binding named at `offset` in `source` to its extent.
     ///
-    /// Every same-named binding gets a visibility extent: from its declaration
-    /// to the end of the scope that owns it, walking through statement-form
-    /// `package` frames. A declaration in an `if`/`elsif`/`unless`/`while`/
-    /// C-style `for` header is visible only to the end of that construct,
-    /// which HIR does not model (it records the binding in the enclosing
-    /// scope). The cursor names the binding whose declaration token it sits
-    /// on, or else the latest-visible binding whose extent contains it, as
-    /// Perl resolves it. Returns `None` unless that binding is a `my` or
-    /// `state`, so `our`, `local` and globals keep the cascade's answer.
+    /// A binding is visible from its declaration to the end of its owning
+    /// scope (walking through statement-form `package` frames), and no further
+    /// than the end of the construct whose `if`/`elsif`/`unless`/`while`/
+    /// C-style `for` header declares it, which HIR does not model. The cursor
+    /// takes HIR's binding unless that extent does not reach it; then, and
+    /// for positions HIR records nothing at (such as `$x++`), it takes the
+    /// latest-visible same-named binding whose extent reaches it. Returns
+    /// `None` unless that binding is a `my` or `state`, so `our`, `local` and
+    /// globals keep the cascade's answer.
     fn resolve(
         source: &str,
         offset: usize,
@@ -595,16 +595,7 @@ impl FileLocalLexicalScope {
         collect_headers(&output.ast, &mut headers);
         let sigil = sigil.to_string();
 
-        let extent_end = |binding: &perl_parser_core::hir::Binding| -> Option<usize> {
-            let declaration = binding.range.start;
-            if let Some(construct_end) = headers
-                .iter()
-                .filter(|(start, end, _)| declaration >= *start && declaration < *end)
-                .map(|(_, _, construct_end)| *construct_end)
-                .min()
-            {
-                return Some(construct_end);
-            }
+        let scope_end = |binding: &perl_parser_core::hir::Binding| -> Option<usize> {
             let mut scope = graph.scopes.iter().find(|scope| scope.id == binding.scope_id)?;
             while scope.kind == ScopeKind::Package {
                 let Some(parent) = scope.parent else { break };
@@ -612,26 +603,63 @@ impl FileLocalLexicalScope {
             }
             Some(scope.range.end)
         };
+        let extent_end = |binding: &perl_parser_core::hir::Binding| -> Option<usize> {
+            let scope_end = scope_end(binding)?;
+            let declaration = binding.range.start;
+            let construct_end = headers
+                .iter()
+                .filter(|(start, end, _)| declaration >= *start && declaration < *end)
+                .map(|(_, _, construct_end)| *construct_end)
+                .min();
+            Some(construct_end.map_or(scope_end, |construct_end| construct_end.min(scope_end)))
+        };
+        let reaches = |binding: &perl_parser_core::hir::Binding| {
+            extent_end(binding).is_some_and(|end| offset >= binding.range.start && offset < end)
+        };
 
-        let candidates: Vec<_> = graph
+        // HIR's own answer comes first: the declaration token under the
+        // cursor, else the reference's resolved binding. That keeps HIR's
+        // handling of `foreach` lists and of `$h{k}` / `$a[0]` naming `%h` /
+        // `@a`. It is overridden only when the binding's extent does not
+        // reach the cursor, which is HIR resolving a later use to a binding
+        // declared in an earlier construct's header.
+        let hir_binding = graph
             .bindings
             .iter()
-            .filter(|binding| binding.sigil == sigil && binding.name == name)
-            .filter_map(|binding| Some((binding, extent_end(binding)?)))
-            .collect();
-        let (binding, end) = candidates
-            .iter()
-            .find(|(binding, _)| offset >= binding.range.start && offset < binding.range.end)
+            .find(|binding| {
+                binding.name == name && offset >= binding.range.start && offset < binding.range.end
+            })
             .or_else(|| {
-                candidates
+                graph
+                    .references
                     .iter()
-                    .filter(|(binding, end)| binding.visible_from <= offset && offset < *end)
-                    .max_by_key(|(binding, _)| binding.visible_from)
-            })?;
+                    .find(|reference| {
+                        reference.name == name
+                            && offset >= reference.range.start
+                            && offset < reference.range.end
+                    })
+                    .and_then(|reference| reference.resolved_binding)
+                    .and_then(|id| graph.bindings.iter().find(|binding| binding.id == id))
+            });
+        let sigil = hir_binding.map_or(sigil, |binding| binding.sigil.clone());
+        let binding = match hir_binding {
+            Some(binding) if reaches(binding) => binding,
+            _ => graph
+                .bindings
+                .iter()
+                .filter(|binding| {
+                    binding.sigil == sigil
+                        && binding.name == name
+                        && binding.visible_from <= offset
+                        && reaches(binding)
+                })
+                .max_by_key(|binding| binding.visible_from)?,
+        };
+        let end = extent_end(binding)?;
         if !matches!(binding.storage, StorageClass::LexicalMy | StorageClass::LexicalState) {
             return None;
         }
-        Some((binding.range.start, binding.range.end, *end))
+        Some((binding.range.start, binding.range.end, end))
     }
 
     /// Whether a reference location may name the cursor's lexical.
@@ -5864,6 +5892,52 @@ mod tests {
             server.file_local_lexical_scope(&params).is_none(),
             "a use after the loop names the `our`, not the loop's `my`"
         );
+        Ok(())
+    }
+
+    /// #18368: the cursor keeps HIR's binding where HIR is right: a
+    /// `foreach` list names the outer variable, `$h{k}` names `%h`, and a
+    /// `my` inside a block within an `if` header ends with that block.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn references_on_file_local_lexical_resolve_matches_perl_binding() -> Result<(), Box<dyn Error>>
+    {
+        let server = crate::runtime::LspServer::default();
+        let cases: [(&str, &str, u32, u32, &str); 4] = [
+            (
+                "foreach_list.pl",
+                "my $node = root();\nfor my $node ($node->children) { }\n",
+                1,
+                15,
+                "my $node = root",
+            ),
+            ("hash_only.pl", "my %h = (k => 1);\nprint $h{k};\n", 1, 7, "my %h"),
+            ("hash_and_scalar.pl", "my %seen;\nmy $seen = 0;\n$seen{x}++;\n", 2, 1, "my %seen"),
+            (
+                "block_in_header.pl",
+                "my $t = 1;\nif (grep { my $t = $_; $t } @list) {\n    print $t;\n}\n",
+                2,
+                11,
+                "my $t = 1",
+            ),
+        ];
+        for (file, text, line, character, declaration) in cases {
+            let uri = format!("file:///F:/refs18368/{file}");
+            server.test_apply_did_open(&uri, text, 1)?;
+            let params = json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": line, "character": character},
+                "context": {"includeDeclaration": true}
+            });
+            let scope = server
+                .file_local_lexical_scope(&params)
+                .ok_or_else(|| format!("{file}: cursor must resolve to a file-local lexical"))?;
+            let expected = text.find(declaration).ok_or("fixture declaration")? + 3;
+            assert_eq!(
+                scope.start, expected,
+                "{file}: cursor must resolve to the binding Perl uses ({declaration})"
+            );
+        }
         Ok(())
     }
 
