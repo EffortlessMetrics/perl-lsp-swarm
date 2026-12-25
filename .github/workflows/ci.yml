@@ -2434,9 +2434,7 @@ jobs:
     # A required dependent job must always start: a skipped job is treated as
     # successful by GitHub protection. The classifier emits explicit scoped
     # no-ops for draft/superseded routes and fails closed otherwise.
-    # The one exception is a Windows-only dispatch (#19867): it asked for none
-    # of these jobs, so there is nothing to aggregate.
-    if: always() && inputs.windows_crates == ''
+    if: always()
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -2547,8 +2545,14 @@ jobs:
             echo "::notice::No replacement run for the live head; the gate stays red."
           fi
 
+      # A Windows-only dispatch (#19867) asked for none of the jobs above, so
+      # there is nothing to aggregate. The Windows jobs report for themselves.
+      - name: Windows-only dispatch has no Linux lanes to aggregate
+        if: inputs.windows_crates != ''
+        run: echo "::notice::Windows-only dispatch; see the Windows jobs for the result."
+
       - name: Gate summary
-        if: always()
+        if: always() && inputs.windows_crates == ''
         shell: bash
         env:
           NEEDS_JSON: ${{ toJson(needs) }}
