@@ -1,0 +1,12 @@
+project: product
+component: Editor behavior
+kind: Fixed
+body: >-
+  The native formatter now formats lines that read or assign hash and array
+  elements (`$h{a}`, `$r->{x}[0]`), call methods (`$self->run($x)`), or chain
+  several operators (`$x + $y * 2`). It used to leave them unchanged.
+time: 2026-12-24T23:40:00Z
+custom:
+  PR: "19815"
+  Slug: native-formatter-element-access
+  Breaking: "no"

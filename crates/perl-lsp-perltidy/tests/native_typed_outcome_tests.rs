@@ -340,12 +340,12 @@ fn typed_document_result_refuses_a_tail_with_an_inline_body() {
 #[test]
 fn typed_document_result_refuses_a_header_condition_the_renderer_cannot_format() {
     // #16708: header admission checked only the line's endpoints, so a
-    // multi-operator condition (which `format_simple_condition_tokens`
+    // ternary condition (which `format_simple_condition_tokens`
     // refuses) endpoint-admitted as `NoChange` despite never passing a
     // renderer. The interior must be validated with the renderer's own
     // condition formatter.
     let formatter = NativeFormatter::new();
-    let source = "if ($a && $b && $c) {
+    let source = "if ($a ? $b : $c) {
     my $x = 1;
 }
 ";
@@ -1008,6 +1008,8 @@ fn typed_outcome_accepts_its_own_unterminated_hash_reference() {
         ("sub f{return {}}\n", "sub f {\n    return {}\n}\n"),
         ("sub f{return {a=>1}}\n", "sub f {\n    return {a => 1}\n}\n"),
         ("sub f{my $h={a=>1}}\n", "sub f {\n    my $h = {a => 1}\n}\n"),
+        ("sub f{return $h{a}}\n", "sub f {\n    return $h{a}\n}\n"),
+        ("sub f{return $r->{a}[0]{b}{c}}\n", "sub f {\n    return $r->{a}[0]{b}{c}\n}\n"),
     ] {
         let format = |text: &str| {
             formatter.format_document_typed(
