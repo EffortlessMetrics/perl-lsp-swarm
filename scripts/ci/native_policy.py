@@ -348,6 +348,8 @@ def changed_tests(paths):
             chosen.add(match[1])
         if path == "justfile":
             chosen.update(("test_just_doctor", "test_just_doc_paths", "test_just_agent_nextest"))
+        if path in ("justfile", "scripts/ci/public_api_filter.awk"):
+            chosen.add("test_public_api_canonical_isolation")
         if path == "hooks/pre-push":
             chosen.add("test_pre_push_validation_child")
         if path.startswith("scripts/") and not path.startswith("scripts/tests/"):

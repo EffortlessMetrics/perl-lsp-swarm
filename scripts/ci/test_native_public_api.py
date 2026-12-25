@@ -66,6 +66,18 @@ class ProofRoutes(FixtureTest):
         for check in (LABEL, RATCHET, "python:test_just_agent_nextest"):
             self.assertEqual(group.count(check), 1, check)
 
+    def test_canonical_isolation_follows_recipe_filter_and_fixture_once(self):
+        check = "python:test_public_api_canonical_isolation"
+        owners = ["justfile", "scripts/ci/public_api_filter.awk"]
+        fixture = "scripts/tests/test_public_api_canonical_isolation.py"
+        for path in (*owners, fixture):
+            with self.subTest(path=path):
+                self.assertEqual(policy.group_checks([path], "HEAD").count(check), 1)
+        overlap = [*owners, fixture, *owners, "scripts/ci/native_policy.py"]
+        self.assertEqual(policy.reviewed_checks(overlap, "HEAD").count(check), 1)
+        unrelated = ["docs/justfile", owners[1] + ".old", fixture + ".old", RATCHET_PATH]
+        self.assertNotIn(check, policy.group_checks(unrelated, "HEAD"))
+
     def test_protected_selector_cannot_lose_a_fixture(self):
         # Include the new selector module when projecting the protected base.
         with tempfile.TemporaryDirectory() as tmp:
