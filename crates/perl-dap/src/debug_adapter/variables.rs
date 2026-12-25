@@ -287,9 +287,10 @@ impl DebugAdapter {
                             .and_then(|frame| {
                                 Self::observed_package_identity_from_frame_name(&frame.name)
                             })
-                            .map(|package| vec![Self::build_package_scope_v_command(&package)]),
+                            .and_then(|package| Self::build_package_scope_cmd(&package))
+                            .map(|cmd| vec![cmd]),
                         Some(ScopeKind::Globals) => {
-                            Some(vec![Self::build_globals_scope_v_command()])
+                            Self::build_globals_scope_cmd().map(|cmd| vec![cmd])
                         }
                         Some(ScopeKind::Arguments) | None => None,
                     };
@@ -479,7 +480,6 @@ impl DebugAdapter {
     ///
     /// [`SnapshotBudget::defaults`]: crate::variables::lexical_snapshot::SnapshotBudget::defaults
     pub(super) fn build_locals_b_eval_cmd() -> String {
-        let budget = crate::variables::lexical_snapshot::SnapshotBudget::defaults();
         format!(
             concat!(
                 "p eval {{ require B; require overload; ",
@@ -497,6 +497,26 @@ impl DebugAdapter {
                 "  next unless $pv=~/^[\\$\\@%]/; ",
                 "  my $s=$i<@pds?$pds[$i]:undef; ",
                 "  next unless defined $s; ",
+                "{value}",
+                "}} $o }}",
+            ),
+            frame = 0,
+            value = Self::scope_value_row_perl(),
+        )
+    }
+
+    /// Perl that renders one scope row from `$pv` (the sigil-qualified name)
+    /// and `$s` (a `B` object for the variable's SV, AV, or HV), appending
+    /// `"$pv = $v\n"` to `$o`.
+    ///
+    /// Shared by the Locals and Package/Globals commands so both read values
+    /// through `B` (no `FETCH`, no overloading), clip and encode scalar text
+    /// under the #7358 snapshot budget, and emit exactly one line per
+    /// variable. Aggregates render as `ARRAY(0x0)` / `HASH(0x0)` markers.
+    fn scope_value_row_perl() -> String {
+        let budget = crate::variables::lexical_snapshot::SnapshotBudget::defaults();
+        format!(
+            concat!(
                 "  my $rt=ref($s); ",
                 "  my $v; ",
                 "  if ($rt eq 'B::AV') {{ $v='ARRAY(0x0)' }} ",
@@ -554,9 +574,7 @@ impl DebugAdapter {
                 // their real value instead of turning into a `...` string.
                 "  if (length($v)>{max_kept} && length($o)+length($v)>{max_total}) {{ $v='...' }} ",
                 "  $o.=\"$pv = $v\\n\" ",
-                "}} $o }}",
             ),
-            frame = 0,
             max_chars = budget.max_scalar_bytes / 4,
             max_total = budget.max_total_bytes,
             max_kept = 64,
@@ -578,14 +596,54 @@ impl DebugAdapter {
         }
     }
 
-    /// Build the perl5db `V` command for package-scoped variables in `package`.
-    pub(super) fn build_package_scope_v_command(package: &str) -> String {
-        format!("V {package}")
+    /// Build the command that lists the package variables of `package`.
+    ///
+    /// perl5db's `V` dumps aggregates over several lines (`@a = (`, one line
+    /// per element, `)`), but scope rows are parsed one line per variable, so
+    /// every array or hash showed as `(` (#19879). This walks the package
+    /// stash through `B` instead and emits one row per defined scalar, array,
+    /// and hash, using the same value rendering and #7358 budget as Locals.
+    /// Nested stashes (`Foo::`) are skipped; a leading control character in a
+    /// name is shown in `^X` form; other names with control bytes are skipped.
+    ///
+    /// Returns `None` when `package` is not a plain Perl package name, so a
+    /// frame label can never inject code into the debugger eval.
+    pub(super) fn build_package_scope_cmd(package: &str) -> Option<String> {
+        let valid = !package.is_empty()
+            && package.split("::").all(|part| {
+                !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+        if !valid {
+            return None;
+        }
+        Some(format!(
+            concat!(
+                "p eval {{ require B; require overload; ",
+                "my $st=\\%{{\"{package}::\"}}; my $o=''; ",
+                "for my $k (sort keys %$st) {{ ",
+                "  next if $k=~/::\\z/; ",
+                "  my $g=\\$st->{{$k}}; next unless ref($g) eq 'GLOB'; ",
+                "  my $gv=B::svref_2object($g); my $nm=$k; ",
+                "  $nm=~s/^([\\x00-\\x1f])/'^'.chr(ord($1)+64)/e; ",
+                "  next if $nm=~/[\\x00-\\x1f\\x7f]/; ",
+                "  if (!utf8::is_utf8($nm)) {{ my $t=$nm; if (utf8::decode($t)) {{ $nm=$t }} else {{ utf8::upgrade($nm) }} }} ",
+                "  utf8::encode($nm); ",
+                "  for my $sl (['$',eval{{$gv->SV}}],['@',eval{{$gv->AV}}],['%',eval{{$gv->HV}}]) {{ ",
+                "    my ($sg,$s)=@$sl; next unless defined $s && ref($s) ne 'B::SPECIAL'; ",
+                "    next if $sg eq '$' && !((eval{{$s->FLAGS}}//0) & (B::SVf_POK()|B::SVf_IOK()|B::SVf_NOK()|B::SVf_ROK())); ",
+                "    my $pv=$sg.$nm; ",
+                "{value}",
+                "  }} ",
+                "}} $o }}",
+            ),
+            package = package,
+            value = Self::scope_value_row_perl(),
+        ))
     }
 
-    /// Build the perl5db `V` command for globals rooted at `main`.
-    pub(super) fn build_globals_scope_v_command() -> String {
-        "V main".to_string()
+    /// Build the command that lists globals, rooted at `main`.
+    pub(super) fn build_globals_scope_cmd() -> Option<String> {
+        Self::build_package_scope_cmd("main")
     }
 
     /// Handle setVariable request
@@ -1116,7 +1174,7 @@ mod hazard_invariant_tests {
         );
         assert!(
             a.debugger_query_count_for_test() > before_queries,
-            "current-frame Package/Globals must issue framed V queries bound to package identity"
+            "current-frame Package/Globals must issue framed queries bound to package identity"
         );
         Ok(())
     }
@@ -1145,21 +1203,90 @@ mod hazard_invariant_tests {
     }
 
     #[test]
-    fn package_and_globals_v_commands_never_use_dap_frame_integers_as_package_names() {
+    fn package_scope_commands_never_use_dap_frame_integers_or_unsafe_names() {
         let frame_id = 7_i32;
-        let package_cmd = DebugAdapter::build_package_scope_v_command("Foo::Bar");
-        assert_eq!(package_cmd, "V Foo::Bar");
+        let package_cmd = must_some(DebugAdapter::build_package_scope_cmd("Foo::Bar"));
+        assert!(package_cmd.contains(r#"%{"Foo::Bar::"}"#), "{package_cmd}");
         assert!(
-            !package_cmd.contains(&format!("V {frame_id}")),
+            !package_cmd.contains(&format!("{frame_id}::")),
             "package query must not embed the DAP frame id: {package_cmd}"
         );
+        let globals_cmd = must_some(DebugAdapter::build_globals_scope_cmd());
+        assert!(globals_cmd.contains(r#"%{"main::"}"#), "{globals_cmd}");
+        // A frame label is debugger output; it must never become eval code.
+        for bad in ["", "Foo::", "::Foo", "Foo;system('x')", "Foo\"}", "Foo Bar", "Foo::::Bar"] {
+            assert_eq!(DebugAdapter::build_package_scope_cmd(bad), None, "{bad:?}");
+        }
+    }
 
-        let globals_cmd = DebugAdapter::build_globals_scope_v_command();
-        assert_eq!(globals_cmd, "V main");
-        assert!(
-            !globals_cmd.contains(&format!("V {frame_id}")),
-            "globals query must not embed the DAP frame id: {globals_cmd}"
-        );
+    /// #19879: perl5db's `V` dumped `@a`/`%h` over several lines and the
+    /// one-line-per-row parser kept only `(`. The stash walk must give one
+    /// parseable row per package variable, read nothing through ties, and
+    /// skip nested stashes.
+    #[test]
+    fn package_scope_cmd_lists_one_row_per_variable_under_perl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if std::process::Command::new("perl").arg("-e").arg("1").output().is_err() {
+            return Ok(());
+        }
+        let cmd = must_some(DebugAdapter::build_package_scope_cmd("Probe"));
+        let body = cmd.strip_prefix("p ").ok_or("package command must be a perl5db p command")?;
+        let script = r#"
+            package Spy; our %hit;
+            for my $m (qw(FETCH STORE FIRSTKEY NEXTKEY FETCHSIZE EXISTS SCALAR)) {
+                no strict 'refs'; *{"Spy::$m"} = sub { $hit{$m}++; return };
+            }
+            sub TIEHASH { bless {}, shift } sub TIEARRAY { bless {}, shift }
+            sub TIESCALAR { bless {}, shift }
+            package Probe;
+            our $pkg = 'hello'; our @plist = (1, 2, 3); our %ph = (a => 1);
+            our $num = 42; our $huge = 'x' x 10_000_000; our $latin = "caf\xe9";
+            our %th; tie %th, 'Spy'; our @ta; tie @ta, 'Spy';
+            our $undef_scalar; sub only_a_sub { 1 }
+            package Probe::Inner; our $hidden = 1;
+            package main;
+            my $out = eval $ENV{PKG_CMD}; die $@ if $@;
+            print join(',', map { "$_=$Spy::hit{$_}" } sort keys %Spy::hit), "\n", $out;
+        "#;
+        let output = std::process::Command::new("perl")
+            .arg("-e")
+            .arg(script)
+            .env("PKG_CMD", body)
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8(output.stdout)?;
+        let (hits, dump) = stdout.split_once('\n').ok_or("missing hit line")?;
+        assert_eq!(hits, "", "a read-only package dump must call no tie method");
+        for line in [
+            "$pkg = hello",
+            "@plist = ARRAY(0x0)",
+            "%ph = HASH(0x0)",
+            "$num = 42",
+            "$latin = café",
+            "%th = HASH(0x0)",
+            "@ta = ARRAY(0x0)",
+        ] {
+            assert!(dump.lines().any(|l| l == line), "missing `{line}` in:\n{dump}");
+        }
+        assert!(!dump.lines().any(|l| l.trim() == "(" || l.trim() == ")"), "{dump}");
+        assert!(!dump.contains("hidden"), "nested stashes are not listed: {dump}");
+        assert!(!dump.contains("$undef_scalar"), "unset scalar slots are skipped: {dump}");
+        assert!(!dump.contains("only_a_sub"), "code-only globs have no rows: {dump}");
+        let budget = crate::variables::lexical_snapshot::SnapshotBudget::defaults();
+        let huge = dump.lines().find(|l| l.starts_with("$huge = ")).ok_or("huge must be listed")?;
+        assert!(huge.ends_with("...") && huge.len() <= budget.max_scalar_bytes + 16);
+
+        // Every row is what the scope parser accepts, so none can collapse.
+        let parser = crate::variables::VariableParser::new();
+        for line in dump.lines() {
+            let input = crate::parse_origin::OriginatedParseInput::new(
+                crate::parse_origin::DebuggerOutputOrigin::DebuggerControlPayload,
+                crate::parse_origin::ParseIdentity::new(),
+                line,
+            );
+            assert!(parser.parse_assignment_originated(input).is_ok(), "unparsed row `{line}`");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1189,7 +1316,7 @@ mod hazard_invariant_tests {
         assert_eq!(
             a.debugger_query_count_for_test(),
             before,
-            "unknown package identity must not issue a perl5db V command"
+            "unknown package identity must not issue a package query"
         );
         Ok(())
     }
