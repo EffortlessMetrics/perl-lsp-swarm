@@ -33,7 +33,10 @@ our %EXPORT_TAGS = (levels => [grep { /LOW/ } @EXPORT_OK]);
 const IMG: &str = "package Img;\nuse strict; use warnings;\n\
                    use vars qw($evalWarning %allTables);\nour $lexical = 1;\n\
                    require './lib/Img/Writer.pl';\n\
-                   package Img::Other;\nuse vars qw($other);\n1;\n";
+                   package Img::Other;\nuse vars qw($other);\n\
+                   package Img::Block { our $x = 1; use vars qw($inner); }\n\
+                   sub scoped { package Img::Sub; 1 }\n{ package Img::Bare; }\n\
+                   use vars qw($late);\n1;\n";
 
 /// PL103 names in `code`, saved as `path` in a workspace with the modules above.
 fn undeclared(path: &str, code: &str) -> Vec<String> {
@@ -89,6 +92,7 @@ fn variables_of_an_imported_tag_are_declared() {
         "use Levels qw(:DEFAULT $LOW);\nprint $DEFAULT, $LOW;",
         "BEGIN { require Levels; Levels->import(':levels') }\nprint $LOW;",
         "BEGIN { require Levels; Levels->import('$OTHER', qw($LOW)) }\nprint $LOW, $OTHER;",
+        "use if $] > 5, Levels => ':levels';\nprint $LOW;",
         "use Levels ':levels';\nprint %$LOW{a}, %$LOW[0], @$LOW{a}, $$LOW[0], $LOW->{a};",
     ] {
         assert_eq!(in_script(body), [""; 0], "{body}");
@@ -131,6 +135,8 @@ fn unknown_tag_members_are_not_reported() {
         "my @list; BEGIN { @list = ('$LOW') }\nuse Computed @list;\nprint $LOW;",
         "use if 1, 'Not::Indexed' => ':all';\nprint $LOW;",
         "use vars map { \"\\$$_\" } qw(LOW);\nprint $LOW;",
+        "use Not::Indexed title => 'Hello World', ':all';\nprint $LOW;",
+        "use if (1, 'Not::Indexed' => 'Some::Class');\nprint $CLASS;",
     ] {
         assert_eq!(in_script(body), [""; 0], "{body}");
     }
@@ -151,6 +157,14 @@ fn a_misspelled_variable_is_reported_when_no_import_can_declare_it() {
         "use Not::Indexed (new => 1, rw => [qw(a)]);\nprint $LOWW;",
         "use Sub::Exporter -setup => { exports => ['x'] };\nprint $LOWW;",
         "use if $] > 5, 'Not::Indexed';\nprint $LOWW;",
+        "use if $] > 5, feature => ':5.10';\nprint $LOWW;",
+        "use if $^O eq 'MSWin32', feature => ':5.10';\nprint $LOWW;",
+        "use if $] > 5, 'Levels' => ':levels';\nprint $LOWW;",
+        "use if index('a', 'b') < 0, 'Fcntl', ':flock';\nprint $LOWW;",
+        "use Not::Indexed title => 'Hello World';\nprint $LOWW;",
+        "use Not::Indexed ('File', '/tmp/x.log');\nprint $LOWW;",
+        "use Not::Indexed appname => 'My::App';\nprint $LOWW;",
+        "use Not::Indexed (appname => 'My::App', debug => $ENV{DEBUG});\nprint $LOWW;",
     ] {
         assert_eq!(in_script(body), ["$LOWW"], "{body}");
     }
@@ -183,6 +197,12 @@ fn use_vars_holds_in_every_file_of_the_package() {
     assert_eq!(in_script("package Img::Other;\nprint $other;"), [""; 0]);
     assert_eq!(in_script("package Img::Other;\nprint $evalWarning;"), ["$evalWarning"]);
     assert_eq!(in_script("package Img;\nprint $other;"), ["$other"]);
+    // A package that ends with its block does not own a later `use vars`.
+    assert_eq!(in_script("package Img::Block;\nprint $inner;"), [""; 0]);
+    assert_eq!(in_script("package Img::Other;\nprint $late;"), [""; 0]);
+    for package in ["Img::Block", "Img::Sub", "Img::Bare"] {
+        assert_eq!(in_script(&format!("package {package};\nprint $late;")), ["$late"]);
+    }
     // Other packages of the same file.
     assert_eq!(in_script("package A; use vars qw($av);\npackage B; print $av;"), ["$av"]);
 }

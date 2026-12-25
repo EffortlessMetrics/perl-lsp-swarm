@@ -885,33 +885,7 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
     }
 
     fn package_variables(&self, package: &str, except: FileId) -> HashSet<String> {
-        // The package in effect at `offset`: the one declared last before it.
-        let is_in_package = |shard: &FileFactShard, offset: u32| {
-            shard
-                .entities
-                .iter()
-                .filter(|entity| entity.kind == EntityKind::Package)
-                .filter_map(|entity| {
-                    let anchor = shard.anchors.iter().find(|a| Some(a.id) == entity.anchor_id)?;
-                    Some((anchor.span_start_byte, entity.canonical_name.as_str()))
-                })
-                .filter(|(start, _)| *start < offset)
-                .max()
-                .is_some_and(|(_, name)| name == package)
-        };
-        let mut variables = HashSet::new();
-        for shard in self.fact_shards.values().filter(|shard| shard.file_id != except) {
-            for import in self.import_export_index.get_imports_for_file(shard.file_id) {
-                if let ImportSymbols::Explicit(names) | ImportSymbols::Mixed { names, .. } =
-                    &import.symbols
-                    && import.module == "vars"
-                    && import.span_start_byte.is_some_and(|offset| is_in_package(shard, offset))
-                {
-                    variables.extend(names.iter().cloned());
-                }
-            }
-        }
-        variables
+        self.import_export_index.package_variables(package, except).map(str::to_string).collect()
     }
 
     fn transitive_role_methods(&self, role_package: &str) -> Vec<(String, String)> {

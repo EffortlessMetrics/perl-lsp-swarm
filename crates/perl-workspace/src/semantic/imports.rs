@@ -46,6 +46,17 @@ pub struct ImportExportIndex {
     /// Reverse mapping from file URI to `FileId` for use-lib entries,
     /// enabling [`remove_file_use_lib`](Self::remove_file_use_lib) by URI.
     use_lib_uri_to_id: HashMap<String, FileId>,
+
+    /// Source URI → the `use vars` names of that file, by package.
+    package_variables_by_uri: HashMap<String, FilePackageVariables>,
+}
+
+/// The variables that one file declares with `use vars`.
+#[derive(Debug)]
+struct FilePackageVariables {
+    file_id: FileId,
+    /// Each `use vars`: its package and its names, with sigils.
+    declarations: Vec<(String, Vec<String>)>,
 }
 
 impl ImportExportIndex {
@@ -112,6 +123,42 @@ impl ImportExportIndex {
     /// Look up all `use lib`/`no lib` path facts for a given file, in source order.
     pub fn get_use_lib_for_file(&self, file_id: FileId) -> &[UseLibFact] {
         self.use_lib_by_file.get(&file_id).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    // ── Package variable methods ──
+
+    /// Index what a file declares with `use vars`, replacing its earlier entry.
+    /// Each declaration is a package with the names, which keep their sigils.
+    pub fn set_file_package_variables(
+        &mut self,
+        source_uri: &str,
+        file_id: FileId,
+        declarations: Vec<(String, Vec<String>)>,
+    ) {
+        self.remove_file_package_variables(source_uri);
+        if !declarations.is_empty() {
+            self.package_variables_by_uri
+                .insert(source_uri.to_string(), FilePackageVariables { file_id, declarations });
+        }
+    }
+
+    /// Forget what a file declares with `use vars`. Idempotent.
+    pub fn remove_file_package_variables(&mut self, source_uri: &str) {
+        self.package_variables_by_uri.remove(source_uri);
+    }
+
+    /// The names that files other than `except` declare in `package`.
+    pub fn package_variables<'a>(
+        &'a self,
+        package: &'a str,
+        except: FileId,
+    ) -> impl Iterator<Item = &'a str> {
+        self.package_variables_by_uri
+            .values()
+            .filter(move |file| file.file_id != except)
+            .flat_map(|file| &file.declarations)
+            .filter(move |(declared_in, _)| declared_in == package)
+            .flat_map(|(_, names)| names.iter().map(String::as_str))
     }
 
     // ── Export methods ──

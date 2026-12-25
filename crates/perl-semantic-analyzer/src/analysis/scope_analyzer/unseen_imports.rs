@@ -165,26 +165,26 @@ fn visit<'a>(
         }
         NodeKind::Use { module, args, .. } => {
             if !(args.is_empty() && has_empty_import_list(code, node)) {
-                let request = if module == "if" {
-                    // `use if COND, Module => ':tag'` imports from another module.
-                    let has_tag = |arg: &String| arg.contains([':']) && !arg.contains("::");
-                    args.iter().any(has_tag).then_some(ImportRequest::Unknown)
-                } else {
-                    requested_exports(args)
-                };
-                record(module, request);
+                let source = code.get(node.location.start..node.location.end).unwrap_or_default();
+                if module != "if" {
+                    let list = source.split_once(module_name(module)).map_or(source, |(_, l)| l);
+                    record(module, requested_exports(args, list));
+                } else if let Some((module, args, list)) = conditional_import(args, source) {
+                    record(module, requested_exports(args, list));
+                }
             }
         }
         NodeKind::PhaseBlock { phase, .. } if phase == "BEGIN" => in_begin = true,
         // Outside `BEGIN` the import runs after the file has been compiled.
         NodeKind::MethodCall { object, method, args } if in_begin && method == "import" => {
             if let NodeKind::Identifier { name } = &object.kind {
+                let source = code.get(object.location.end..node.location.end).unwrap_or_default();
                 let args: Vec<String> = args
                     .iter()
                     .filter_map(|arg| code.get(arg.location.start..arg.location.end))
                     .map(str::to_string)
                     .collect();
-                record(name, requested_exports(&args));
+                record(name, requested_exports(&args, source));
                 let names: Vec<String> = literal_words(&args)
                     .filter(|word| word.starts_with(['$', '@', '%']))
                     .map(str::to_string)
@@ -197,33 +197,88 @@ fn visit<'a>(
     node.for_each_child(|child| visit(child, package, in_begin, code, out));
 }
 
+/// The module of `use if COND, Module => LIST`, the arguments for `LIST`, and the
+/// source text that holds them. The parser keeps every `=>` here, but no comma.
+fn conditional_import<'a>(
+    args: &'a [String],
+    source: &'a str,
+) -> Option<(&'a str, &'a [String], &'a str)> {
+    let mut depth = 0;
+    let mut rest = source.split_once("if")?.1;
+    let mut args = args;
+    if let Some(list) = args.strip_prefix(&["(".to_string()]) {
+        rest = rest.split_once('(')?.1;
+        args = list;
+    }
+    for (index, arg) in args.iter().enumerate() {
+        let (before, after) = rest.split_once(arg.as_str())?;
+        rest = after;
+        let follows_separator = before.trim_end().ends_with(',')
+            || index.checked_sub(1).is_some_and(|previous| args[previous] == "=>");
+        match arg.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            _ if depth == 0 && follows_separator => {
+                // The module's own `=>` does not make an option of it.
+                let list = &args[index + 1..];
+                return Some(match list.strip_prefix(&["=>".to_string()]) {
+                    Some(list) => (unquoted(arg), list, rest.split_once("=>")?.1),
+                    None => (unquoted(arg), list, rest),
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn unquoted(arg: &str) -> &str {
+    arg.trim_matches(['\'', '"'])
+}
+
 /// What the arguments of a `use` ask for beyond the names they spell out, or
-/// `None` when every argument is a plain name.
-fn requested_exports(args: &[String]) -> Option<ImportRequest> {
+/// `None` when they ask for nothing else. `source` is the text that holds them:
+/// the parser drops some `=>`, and `title => 'Some::Text'` is only an option.
+fn requested_exports(args: &[String], source: &str) -> Option<ImportRequest> {
     if args.is_empty() {
         return Some(ImportRequest::Defaults);
     }
+    let mut rest = source;
+    let mut follows_arrow = false;
     let mut tags = Vec::new();
     let mut excludes_names = false;
     for arg in args.iter().map(|arg| arg.trim()) {
         let quoted = arg.starts_with(['\'', '"']);
-        let words: Vec<&str> = match qw_words(arg) {
-            Some(words) => words.collect(),
-            None if quoted => vec![arg.trim_matches(['\'', '"'])],
+        let list: Option<Vec<&str>> = qw_words(arg).map(Iterator::collect);
+        let is_option_value = match rest.split_once(arg) {
+            Some((before, after)) => {
+                rest = after;
+                follows_arrow || before.trim_end().ends_with("=>")
+            }
+            None => follows_arrow,
+        };
+        follows_arrow = arg == "=>";
+        let is_computed = if quoted {
+            arg.starts_with('"') && arg.contains(['$', '@'])
+        } else {
+            arg.starts_with(['$', '@', '%', '&', '\\'])
+        };
+        let (words, is_text) = match list {
+            Some(words) => (words, true),
             // `{ into => ... }` and `rw => [ ... ]` are settings, not names.
             None if arg.starts_with(['{', '[', '}', ']']) => continue,
-            // An unquoted `$x` or `@list` is computed.
-            None if arg.starts_with(['$', '@', '%', '&', '\\']) => {
-                return Some(ImportRequest::Unknown);
-            }
-            None => vec![arg],
+            None if is_computed && is_option_value => continue,
+            None if is_computed => return Some(ImportRequest::Unknown),
+            None => (vec![unquoted(arg)], quoted),
         };
         for word in words {
             if let Some(tag) = word.strip_prefix([':', '-']).filter(|tag| is_word(tag)) {
                 tags.push(tag.to_string());
+            } else if is_option_value {
+                // `title => 'Some::Text'` configures the module.
             } else if word.strip_prefix('!').is_some_and(is_word) {
                 excludes_names = true;
-            } else if !is_plain_argument(word) {
+            } else if !is_plain_argument(word) && !(is_text && is_free_text(word)) {
                 return Some(ImportRequest::Unknown);
             }
         }
@@ -233,6 +288,14 @@ fn requested_exports(args: &[String]) -> Option<ImportRequest> {
         return excludes_names.then_some(ImportRequest::Defaults);
     }
     Some(ImportRequest::Tags(tags))
+}
+
+/// Text that selects no exports, such as a title or a path. A tag, a negation, a
+/// `/pattern/` and a `Some::Class` may each select some.
+fn is_free_text(word: &str) -> bool {
+    let is_pattern = word.len() > 1 && word.starts_with('/') && word.ends_with('/');
+    let is_qualified = word.split("::").count() > 1 && !word.contains(char::is_whitespace);
+    !is_pattern && !is_qualified && !word.starts_with([':', '-', '!'])
 }
 
 fn is_word(text: &str) -> bool {

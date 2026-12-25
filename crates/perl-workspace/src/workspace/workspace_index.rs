@@ -1390,6 +1390,8 @@ struct PreparedFile {
     inherited: Option<(u64, ReferenceInputs)>,
     package_edges: Vec<PackageEdge>,
     module_export_sets: Vec<perl_semantic_facts::ExportSet>,
+    /// `use vars` names by package.
+    package_variables: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -2498,11 +2500,13 @@ impl WorkspaceIndex {
             bundle.canonical_shard =
                 Self::build_fact_shard(uri, content_hash, &bundle.legacy_index);
         }
+        let package_variables = use_vars_declarations(&hir, &bundle.import_specs);
         Ok(PreparedFile {
             bundle,
             inherited: revision.map(|rev| (rev, inputs)),
             package_edges,
             module_export_sets: hir.stash_graph.export_sets(),
+            package_variables,
         })
     }
 
@@ -2608,7 +2612,13 @@ impl WorkspaceIndex {
         }
 
         let doc_version = (generation as i32).max(1);
-        let PreparedFile { bundle, inherited, package_edges, module_export_sets } = match prepared {
+        let PreparedFile {
+            bundle,
+            inherited,
+            package_edges,
+            module_export_sets,
+            package_variables,
+        } = match prepared {
             Some(candidate) => candidate.file?,
             None => self.prepare_file(&uri_str, &text, generation, content_hash)?,
         };
@@ -2814,6 +2824,7 @@ impl WorkspaceIndex {
                 ie_idx.add_file_imports(&uri_str, file_id, import_specs);
                 ie_idx.remove_file_use_lib(&uri_str);
                 ie_idx.add_file_use_lib(&uri_str, file_id, use_lib_facts);
+                ie_idx.set_file_package_variables(&uri_str, file_id, package_variables);
                 // Bridge this file's exporter facts (@EXPORT/@EXPORT_OK/%EXPORT_TAGS)
                 // so an importing file's `use M` resolves M's exported symbols
                 // (#2587). Export sets without a module name (no enclosing
@@ -2882,6 +2893,7 @@ impl WorkspaceIndex {
                     ie_idx.remove_file_imports(&uri_str);
                     ie_idx.remove_module_exports(&uri_str);
                     ie_idx.remove_file_use_lib(&uri_str);
+                    ie_idx.remove_file_package_variables(&uri_str);
                 }
                 self.semantic_package_graph_index.write().remove_edges_for_file(&uri_str);
 
@@ -5936,6 +5948,33 @@ impl FileExtractionBundle {
 
 fn package_graph_edges_from_hir(ast: &Node) -> Vec<PackageEdge> {
     package_edges_from_stash_graph(&perl_parser_core::hir::lower_ast(ast).stash_graph)
+}
+
+/// Each `use vars` of a file: the package that contains it, and its names.
+fn use_vars_declarations(
+    hir: &perl_parser_core::hir::HirFile,
+    imports: &[perl_semantic_facts::ImportSpec],
+) -> Vec<(String, Vec<String>)> {
+    use perl_semantic_facts::ImportSymbols;
+
+    let vars = hir
+        .compile_environment
+        .directives
+        .iter()
+        .filter(|directive| directive.module.as_deref() == Some("vars"));
+    vars.filter_map(|directive| {
+        let start = u32::try_from(directive.range.start).ok()?;
+        let import = imports
+            .iter()
+            .find(|import| import.module == "vars" && import.span_start_byte == Some(start))?;
+        let (ImportSymbols::Explicit(names) | ImportSymbols::Mixed { names, .. }) = &import.symbols
+        else {
+            return None;
+        };
+        let package = directive.package_context.as_deref().unwrap_or("main");
+        Some((package.to_string(), names.clone()))
+    })
+    .collect()
 }
 
 /// Project a lowered HIR stash graph's inheritance edges into package-graph
