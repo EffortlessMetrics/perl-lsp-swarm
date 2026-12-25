@@ -50,6 +50,7 @@ import {
   classifyLegacyManagedCandidate,
   legacyManagedBaseDir,
   managedNamespaceDir,
+  managedUpdateCheckExtensionVersionStateKey,
   managedUpdateCheckStateKey,
   probeBinaryIdentity,
   LEGACY_UPDATE_CHECK_STATE_KEY,
@@ -261,6 +262,9 @@ let activeManagedInstall: ActiveManagedInstall | undefined;
 export function __resetManagedInstallSingleflightForTesting(): void {
   activeManagedInstall = undefined;
 }
+
+/** How long one failed or premature post-upgrade check holds back the next (#9098). */
+const EXTENSION_UPDATE_CHECK_RETRY_MS = 60 * 60 * 1000;
 
 /** Progress label for a first-run (or repair) managed download. */
 const DOWNLOAD_PROGRESS_TITLE = 'Downloading Perl Language Server';
@@ -876,6 +880,8 @@ export class BinaryDownloader {
    * arrangement, not a rule. Gating the write on the owned run makes it one.
    */
   private ownedDownloadRunActive = false;
+  /** The server version that stays in use if the update being installed fails. */
+  private keptServerVersion: string | undefined;
   /** Background output dedupe for identical update outcomes (#16804). */
   private readonly updateOutcomeDedupe = getSessionManagedUpdateOutcomeDedupe();
 
@@ -1136,6 +1142,12 @@ export class BinaryDownloader {
         message =
           `perl-lsp: Binary download failed — ${errorMsg.split('\n')[0]}. ` + manualInstallNote;
         buttons = ['Install Manually', 'View Logs'];
+      }
+
+      if (this.keptServerVersion !== undefined) {
+        const kept = `perllsp ${this.keptServerVersion} is still installed and in use.`;
+        this.outputChannel.appendLine(`[update-check] ${kept}`);
+        message = `${message} ${kept}`;
       }
 
       vscode.window.showErrorMessage(message, ...buttons).then((choice: string | undefined) => {
@@ -2353,8 +2365,12 @@ export class BinaryDownloader {
    *
    * Background errors stay in the output channel; a manual check reports skips
    * and failures so the command never silently appears to do nothing.
+   *
+   * `runningServerPath` is the server this window actually started. A bundled
+   * or `PATH` server wins over an older managed copy left on disk, so updating
+   * that copy would change nothing and must not be offered.
    */
-  async checkForUpdateSilent(force = false): Promise<void> {
+  async checkForUpdateSilent(force = false, runningServerPath?: string | null): Promise<void> {
     const config = vscode.workspace.getConfiguration('perl-lsp');
     const intent: ManagedUpdateCheckIntent = force ? 'manual_force' : 'activation_background';
 
@@ -2396,6 +2412,18 @@ export class BinaryDownloader {
 
     const binaryPath = this.getLocalBinaryPath();
     const storagePath = this.context.globalStorageUri.fsPath;
+    const extensionVersion = this.installedExtensionVersion();
+    const extensionVersionKey = managedUpdateCheckExtensionVersionStateKey(hostKey);
+    const checkedExtensionVersion =
+      extensionVersionKey === null
+        ? undefined
+        : this.context.globalState.get<string | undefined>(extensionVersionKey, undefined);
+
+    // Someone who turned downloads off keeps the ordinary cadence.
+    const extensionVersionUnchecked =
+      extensionVersion !== undefined &&
+      extensionVersion !== checkedExtensionVersion &&
+      config.get<boolean>('autoDownload', true);
 
     const decision = decideManagedUpdateCheck({
       intent,
@@ -2407,15 +2435,29 @@ export class BinaryDownloader {
       promptSuppressed,
       configuredServerPath: config.get<string>('serverPath', ''),
       hostCompatibilityProven: scopedStateKey !== null,
-      managedBinaryPath: binaryPath.startsWith(storagePath),
+      managedBinaryPath:
+        binaryPath.startsWith(storagePath) &&
+        (!runningServerPath || runningServerPath.startsWith(storagePath)),
       localBinaryPresent: fs.existsSync(binaryPath),
       scopedStateKey: scopedStateKey ?? '',
       lastCheckMs: scopedCheck > 0 ? scopedCheck : legacyCheck,
+      extensionVersionUnchecked,
       nowMs: Date.now(),
     });
 
     if (decision.kind !== 'run') {
       this.reportUpdateCheckRefusal(decision);
+      return;
+    }
+
+    if (
+      !force &&
+      extensionVersionUnchecked &&
+      !this.claimExtensionCheck(hostKey, extensionVersion)
+    ) {
+      this.outputChannel.appendLine(
+        `[update-check] The check for extension ${extensionVersion} already ran, here or in another window, less than an hour ago.`,
+      );
       return;
     }
 
@@ -2427,8 +2469,9 @@ export class BinaryDownloader {
       await this.context.globalState.update(decision.stateKey, Date.now());
     }
 
+    let localVersion: string | null = null;
     try {
-      const localVersion = await this.getLocalVersion(binaryPath);
+      localVersion = await this.getLocalVersion(binaryPath);
       if (!localVersion) {
         this.outputChannel.appendLine('[update-check] Could not read local version — skipping');
         if (force) {
@@ -2449,6 +2492,16 @@ export class BinaryDownloader {
       if (force) {
         await this.context.globalState.update(decision.stateKey, Date.now());
       }
+      // Recorded only once a matching server exists, so an extension upgraded
+      // while offline, or published before its server, looks again within hours
+      // instead of waiting out the interval.
+      if (
+        extensionVersionKey !== null &&
+        extensionVersion !== undefined &&
+        compareVersions(remoteVersion, extensionVersion) >= 0
+      ) {
+        await this.context.globalState.update(extensionVersionKey, extensionVersion);
+      }
 
       if (compareVersions(localVersion, remoteVersion) >= 0) {
         this.renderManagedUpdateOutcome(composeUpToDateOutcome(localVersion, force));
@@ -2465,23 +2518,26 @@ export class BinaryDownloader {
       // check still owes the user an offer even when prompts are suppressed,
       // so the manual rule survives this fallback instead of collapsing
       // into a log-only suppression.
+      // "Don't ask again" may likewise have been chosen in another window.
+      const suppressedNow =
+        promptSuppressed ||
+        (scopedPromptKey !== null && this.context.globalState.get<boolean>(scopedPromptKey, false));
       const action =
         decision.action === 'auto_update'
           ? vscode.workspace.getConfiguration('perl-lsp').get<boolean>('autoUpdate', false)
             ? 'auto_update'
             : decision.reason === 'manual_forced'
               ? 'prompt'
-              : promptSuppressed
+              : suppressedNow
                 ? 'prompt_suppressed'
                 : 'prompt'
-          : decision.action;
+          : decision.action === 'prompt' && !force && suppressedNow
+            ? 'prompt_suppressed'
+            : decision.action;
 
       if (action === 'auto_update') {
         this.outputChannel.appendLine(`[update-check] Auto-updating to ${remoteVersion}`);
-        const installed = await this.ensureBinary(true, UPDATE_PROGRESS_TITLE);
-        if (installed) {
-          await this.confirmStagedUpdate(installed);
-        }
+        await this.installUpdate(localVersion);
         return;
       }
 
@@ -2494,18 +2550,20 @@ export class BinaryDownloader {
         return;
       }
 
+      const behindExtension =
+        extensionVersion !== undefined && compareVersions(localVersion, extensionVersion) < 0;
       const choice = await vscode.window.showInformationMessage(
-        `perllsp ${remoteVersion} is available (installed: ${localVersion})`,
+        behindExtension
+          ? `The Perl extension is version ${extensionVersion}, but its language server is still ${localVersion}. ` +
+              `Update to perllsp ${remoteVersion} to get the latest fixes.`
+          : `perllsp ${remoteVersion} is available (installed: ${localVersion})`,
         'Update',
         'Dismiss',
         "Don't ask again",
       );
 
       if (choice === 'Update') {
-        const installed = await this.ensureBinary(true, UPDATE_PROGRESS_TITLE);
-        if (installed) {
-          await this.confirmStagedUpdate(installed);
-        }
+        await this.installUpdate(localVersion);
       } else if (choice === "Don't ask again") {
         // Suppress the prompt for this compatibility target only (#16536,
         // #9847, #16803). Writing `updateCheckInterval: 0` here would also
@@ -2515,7 +2573,11 @@ export class BinaryDownloader {
       // 'Dismiss' is a no-op — will check again next interval
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.outputChannel.appendLine(`[update-check] Skipping: ${msg}`);
+      this.outputChannel.appendLine(
+        localVersion === null
+          ? `[update-check] Skipping: ${msg}`
+          : `[update-check] Skipping: ${msg} (perllsp ${localVersion} is still in use)`,
+      );
       if (force) {
         void vscode.window
           .showWarningMessage(
@@ -2526,6 +2588,56 @@ export class BinaryDownloader {
             if (choice === 'View Logs') this.outputChannel.show();
           });
       }
+    }
+  }
+
+  /** This extension's own version, when the host reports a usable one. */
+  private installedExtensionVersion(): string | undefined {
+    const version: unknown = this.context.extension?.packageJSON?.version;
+    return typeof version === 'string' && /^\d+\.\d+\.\d+/.test(version) ? version : undefined;
+  }
+
+  /**
+   * Take the one post-upgrade check for this extension version (#9098).
+   *
+   * Windows restored together all start at once and share `globalState` only
+   * after a delay, so an exclusively created file decides which one checks. Its
+   * age also spaces out retries. If the file cannot be written, the check runs.
+   */
+  private claimExtensionCheck(hostKey: string, extensionVersion: string): boolean {
+    const claim = path.join(this.context.globalStorageUri.fsPath, `extension-check-${hostKey}`);
+    try {
+      const age = Date.now() - fs.statSync(claim).mtimeMs;
+      const sameVersion = [extensionVersion, ''].includes(fs.readFileSync(claim, 'utf8'));
+      if (sameVersion && age >= 0 && age < EXTENSION_UPDATE_CHECK_RETRY_MS) {
+        return false;
+      }
+      fs.rmSync(claim, { force: true });
+    } catch {
+      // No claim yet.
+    }
+    try {
+      fs.writeFileSync(claim, extensionVersion, { flag: 'wx' });
+      return true;
+    } catch (error: unknown) {
+      return (error as NodeJS.ErrnoException).code !== 'EEXIST';
+    }
+  }
+
+  /**
+   * Install an update over a working server. A failed or cancelled install
+   * leaves that server selected, and a failure message says so.
+   */
+  private async installUpdate(currentVersion: string): Promise<void> {
+    this.keptServerVersion = currentVersion;
+    let installed: string | null;
+    try {
+      installed = await this.ensureBinary(true, UPDATE_PROGRESS_TITLE);
+    } finally {
+      this.keptServerVersion = undefined;
+    }
+    if (installed) {
+      await this.confirmStagedUpdate(installed);
     }
   }
 

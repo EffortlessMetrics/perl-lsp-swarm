@@ -33,6 +33,7 @@ function facts(overrides: Partial<ManagedUpdateCheckFacts> = {}): ManagedUpdateC
     localBinaryPresent: true,
     scopedStateKey: STATE_KEY,
     lastCheckMs: NOW - 48 * HOUR,
+    extensionVersionUnchecked: false,
     nowMs: NOW,
     ...overrides,
   };
@@ -58,6 +59,37 @@ describe('managed update-check admission', () => {
       // key here would re-establish the unscoped row as a current authority.
       expect(decision.kind === 'run' && decision.stateKey).toBe(STATE_KEY);
       expect(decision.kind === 'run' && decision.stateKey).not.toBe('perl-lsp.lastUpdateCheck');
+    });
+  });
+
+  describe('an upgraded extension checks its server at once (#9098)', () => {
+    const upgraded = { extensionVersionUnchecked: true, lastCheckMs: NOW - 1_000 };
+
+    test('the interval no longer holds the check back', () => {
+      expect(decideManagedUpdateCheck(facts(upgraded))).toEqual({
+        kind: 'run',
+        reason: 'extension_updated',
+        action: 'prompt',
+        stateKey: STATE_KEY,
+      });
+    });
+
+    test.each([
+      ['checks turned off', { updateCheckIntervalHours: 0 }, 'background_checking_disabled'],
+      ['a chosen server path', { configuredServerPath: '/opt/p' }, 'explicit_user_binary_selected'],
+      ['a pinned release', { channel: 'tag', versionTag: 'v0.17.0' }, 'pinned_exact_tag'],
+      ['a server we do not manage', { managedBinaryPath: false }, 'binary_not_managed'],
+    ])('%s still wins', (_name, overrides, reason) => {
+      expect(decideManagedUpdateCheck(facts({ ...upgraded, ...overrides }))).toMatchObject({
+        kind: 'skip',
+        reason,
+      });
+    });
+
+    test('"Don\'t ask again" still suppresses the prompt', () => {
+      expect(
+        decideManagedUpdateCheck(facts({ ...upgraded, promptSuppressed: true })),
+      ).toMatchObject({ kind: 'run', action: 'prompt_suppressed' });
     });
   });
 

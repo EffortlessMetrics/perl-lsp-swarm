@@ -110,11 +110,18 @@ export interface ManagedUpdateCheckFacts {
    * the unscoped legacy seed. Callers must not resolve this precedence twice.
    */
   readonly lastCheckMs: number;
+  /**
+   * True when this extension version has not yet checked the managed server
+   * (#9098). It makes a background check due before the interval elapses, and
+   * changes nothing else: a disabled interval, a pinned tag, a user-owned
+   * binary, and a suppressed prompt all still hold.
+   */
+  readonly extensionVersionUnchecked: boolean;
   readonly nowMs: number;
 }
 
 /** Why a check actually ran. */
-export type ManagedUpdateCheckRunReason = 'manual_forced' | 'scheduled_due';
+export type ManagedUpdateCheckRunReason = 'manual_forced' | 'extension_updated' | 'scheduled_due';
 
 /**
  * What to do once an admitted check finds an update.
@@ -204,7 +211,8 @@ function trimmed(value: string): string {
  *    the refusals above, because a pinned tag or a broken config is an answer
  *    the user asked for.
  * 6. **Background cadence** — `updateCheckInterval = 0` disables scheduled
- *    checks only, and an unelapsed interval is its own reason.
+ *    checks only, and an unelapsed interval is its own reason. An extension
+ *    version that has not checked yet does not wait for the interval.
  */
 export function decideManagedUpdateCheck(
   facts: ManagedUpdateCheckFacts,
@@ -295,7 +303,8 @@ export function decideManagedUpdateCheck(
     Number.isFinite(facts.lastCheckMs) && facts.lastCheckMs > 0 && facts.lastCheckMs <= facts.nowMs
       ? facts.lastCheckMs
       : 0;
-  if (facts.nowMs - lastCheckMs < facts.updateCheckIntervalHours * HOUR_MS) {
+  const intervalElapsed = facts.nowMs - lastCheckMs >= facts.updateCheckIntervalHours * HOUR_MS;
+  if (!intervalElapsed && !facts.extensionVersionUnchecked) {
     return {
       kind: 'skip',
       reason: 'interval_not_elapsed',
@@ -306,7 +315,7 @@ export function decideManagedUpdateCheck(
 
   return {
     kind: 'run',
-    reason: 'scheduled_due',
+    reason: intervalElapsed ? 'scheduled_due' : 'extension_updated',
     action: facts.autoUpdate
       ? 'auto_update'
       : facts.promptSuppressed

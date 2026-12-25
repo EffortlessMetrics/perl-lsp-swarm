@@ -1,0 +1,9 @@
+project: vscode
+component: Editor behavior
+kind: Fixed
+body: After the extension is upgraded, it offers the matching server at the next start instead of up to a day later, and says the current server is older. If the update fails, the message says the old server is still in use.
+time: 2026-12-25T12:00:00Z
+custom:
+  PR: "19884"
+  Issue: "9098"
+  Breaking: "no"
