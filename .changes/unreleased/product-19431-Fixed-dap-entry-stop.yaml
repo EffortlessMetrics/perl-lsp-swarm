@@ -1,0 +1,12 @@
+project: product
+component: Editor behavior
+kind: Fixed
+body: >-
+  Debugging with stopOnEntry now reports the entry stop when breakpoints are
+  set right after launch. Previously the stop could go missing, leaving an
+  empty call stack and a first breakpoint reported as the entry stop.
+time: 2026-12-25T00:00:00Z
+custom:
+  PR: "{"message":"You have exceeded a secondary rate limit and have been temporarily blocked from content creation. Please retry your request again later. For more on scraping GitHub and how it may affect your rights, please review our Terms of Service (https://docs.github.com/en/site-policy/github-terms/github-terms-of-service) If you reach out to GitHub Support for help, please include the request ID 4D3F:3A7002:A4D22D0:1DC663F1:6B2DBF71 and timestamp 2026-12-25 00:57:22 UTC.","documentation_url":"/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits","status":"403"}"
+  Slug: dap-entry-stop
+  Breaking: "no"
