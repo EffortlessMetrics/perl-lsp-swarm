@@ -543,7 +543,11 @@ impl DebugAdapter {
     ///   publish a second `terminated` event (#9765 / #2321 / #8691).
     ///
     /// A genuinely new debug session reopens the gate through
-    /// `admit_terminal_lifecycle` after launch or attach.
+    /// `admit_terminal_lifecycle` after launch or attach. Other generation
+    /// advances (`begin_session_generation_with_reason`,
+    /// `invalidate_session_generation_if_current`) also clear `emitted` while
+    /// `terminal_committed` stays set; that pre-existing path is not closed
+    /// here.
     pub(super) fn close_terminal_session_generation(&self, reason: &'static str) {
         self.begin_session_generation_with_reason(reason);
         let mut state = lock_or_recover(&self.termination_state, "debug_adapter.termination_state");
