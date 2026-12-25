@@ -121,6 +121,41 @@ fn canonical_module_cache_name(module_name: &str) -> String {
     perl_module::module_path_to_name(&relative_path)
 }
 
+/// Spell a module found outside the caller's folder under whichever other
+/// workspace folder holds it, as the client opened that folder (#19930).
+///
+/// Only an absolute include root leads out of the caller's folder. The first one
+/// that has the module is the same with every folder in view, so asking again
+/// names the same file and changes its spelling only.
+fn spelled_under_any_folder(
+    module_name: &str,
+    uri: String,
+    own_folder_uri: &str,
+    workspace_folder_uris: &[String],
+    effective_roots: &[perl_module::IncRoot],
+    timeout: Duration,
+) -> String {
+    let path = crate::runtime::source_path_from_uri(&uri);
+    let own_folder = crate::runtime::source_path_from_uri(own_folder_uri);
+    let in_own_folder =
+        path.zip(own_folder).is_some_and(|(path, own_folder)| path.starts_with(own_folder));
+    if in_own_folder || workspace_folder_uris.iter().all(|folder| folder == own_folder_uri) {
+        return uri;
+    }
+    let absolute_roots: Vec<_> =
+        effective_roots.iter().filter(|root| root.path.is_absolute()).cloned().collect();
+    match resolve_module_uri_with_effective_inc(
+        module_name,
+        &[],
+        workspace_folder_uris,
+        &absolute_roots,
+        timeout,
+    ) {
+        ModuleUriResolution::Resolved(spelled) => spelled,
+        ModuleUriResolution::NotFound | ModuleUriResolution::TimedOut => uri,
+    }
+}
+
 /// Resolve `module_name` as Perl would for a document in `own_folder_uri`,
 /// then widen to the rest of the editor session (#19838).
 ///
@@ -147,6 +182,14 @@ fn resolve_module_uri_for_folder(
     );
     match own {
         ModuleUriResolution::Resolved(uri) => {
+            let uri = spelled_under_any_folder(
+                module_name,
+                uri,
+                own_folder_uri,
+                workspace_folder_uris,
+                effective_roots,
+                timeout,
+            );
             // Keep the client's spelling when it already has this file open, also
             // when the project was opened through a symlink. Only documents named
             // like the module touch the filesystem.
@@ -3237,6 +3280,41 @@ use Overlay::OpenDoc;
             assert!(results.borrow().is_empty(), "both injected outcomes must be consumed");
         });
 
+        Ok(())
+    }
+
+    /// A trusted absolute root (`PERL5LIB`) can lead into another workspace
+    /// folder. The answer uses the path that folder was opened with (#19930).
+    #[cfg(unix)]
+    #[test]
+    fn absolute_root_into_another_linked_folder_keeps_the_opened_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        std::fs::create_dir_all(base.join("own"))?;
+        std::fs::create_dir_all(base.join("real/lib/Foo"))?;
+        std::fs::write(base.join("real/lib/Foo/Util.pm"), "package Foo::Util;\n1;\n")?;
+        std::os::unix::fs::symlink(base.join("real"), base.join("linked"))?;
+        let own = perl_uri::fs_path_to_uri(base.join("own"))?;
+        let linked = perl_uri::fs_path_to_uri(base.join("linked"))?;
+        let root = perl_module::IncRoot {
+            kind: perl_module::IncRootKind::Perl5LibEnv,
+            path: base.join("real/lib"),
+            precedence: 0,
+            source: "test".to_string(),
+        };
+        let expected = perl_uri::fs_path_to_uri(base.join("linked/lib/Foo/Util.pm"))?;
+        assert_eq!(
+            resolve_module_uri_for_folder(
+                "Foo::Util",
+                &own,
+                &[],
+                &[own.clone(), linked],
+                &[root],
+                Duration::from_secs(5),
+            ),
+            ModuleUriResolution::Resolved(expected)
+        );
         Ok(())
     }
 }
