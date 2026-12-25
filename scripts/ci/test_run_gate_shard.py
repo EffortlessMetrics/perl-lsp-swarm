@@ -369,6 +369,15 @@ def source_commit_api_rollback_errors(workflow_text: str) -> list[str]:
         "      head_sha:",
         "        required: true",
         "        type: string",
+        # Optional and off by default: a by-hand Windows-only run (#19867).
+        "      windows_all_tests:",
+        "        required: false",
+        "        default: false",
+        "        type: boolean",
+        "      windows_crates:",
+        "        required: false",
+        "        default: ''",
+        "        type: string",
     ]:
         errors.append("legacy CI must require a manual base and head only")
     try:
