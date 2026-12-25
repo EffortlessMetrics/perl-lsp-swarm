@@ -341,6 +341,18 @@ fn duration_us(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
+impl LspServer {
+    /// Whether [`IndexReadinessPolicy::WaitBriefly`] would wait now: a scan is
+    /// running and the index is still building.
+    pub(crate) fn index_wait_pending(&self) -> bool {
+        self.indexing_in_progress.load(Ordering::Acquire)
+            && matches!(
+                route_index_access(self.coordinator()),
+                IndexAccessMode::Partial(reason) if reason.starts_with("index building")
+            )
+    }
+}
+
 /// Policy determining how a provider handles index-not-ready states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IndexReadinessPolicy {
@@ -500,19 +512,6 @@ fn check_wait_briefly(
             IndexAccessMode::None => return IndexReadinessOutcome::Partial("no workspace index"),
         }
     }
-}
-
-/// Whether `WaitBriefly` would wait now: the first scan is running and the
-/// index is still building.
-pub(crate) fn index_wait_pending(
-    coordinator: Option<&Arc<IndexCoordinator>>,
-    indexing_in_progress: &AtomicBool,
-) -> bool {
-    indexing_in_progress.load(Ordering::Acquire)
-        && matches!(
-            route_index_access(coordinator),
-            IndexAccessMode::Partial(reason) if reason.starts_with("index building")
-        )
 }
 
 fn access_mode_to_readiness(access_mode: IndexAccessMode<'_>) -> IndexReadinessOutcome {

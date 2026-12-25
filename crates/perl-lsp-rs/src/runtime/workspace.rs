@@ -17,7 +17,6 @@ use super::{
 #[cfg(feature = "workspace")]
 use crate::runtime::readiness::{
     IndexReadinessOutcome, IndexReadinessPolicy, ReadinessMilestone, check_readiness,
-    index_wait_pending,
 };
 #[cfg(feature = "workspace")]
 use crate::runtime::routing::{IndexAccessMode, route_index_access};
@@ -873,12 +872,6 @@ impl LspServer {
             "index readiness evaluated"
         );
         outcome
-    }
-
-    /// Whether `WaitBriefly` would wait now, because the first scan is running.
-    #[cfg(feature = "workspace")]
-    pub(in crate::runtime) fn index_wait_pending(&self) -> bool {
-        index_wait_pending(self.coordinator(), &self.indexing_in_progress)
     }
 
     /// Resolve the best-matching workspace folder URI for a given file URI.
