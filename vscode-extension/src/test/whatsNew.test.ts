@@ -268,6 +268,8 @@ function versionsWithShippedNotes(changelog: string): string[] {
   return finalIsPending ? ['0.18.0-rc.1'] : ['0.18.0', '0.18.0-rc.1'];
 }
 
+const RELEASED_WITH_LATER_WORK = '## [Unreleased]\n\n- Later\n\n## [0.18.0]\n\n- Released notes\n';
+
 describe('resolveVersionSection', () => {
   const UNRELEASED_CHANGELOG = `# Change Log
 
@@ -339,7 +341,7 @@ describe('resolveVersionSection', () => {
     ],
     [
       'final cut with later unreleased work',
-      '## [Unreleased]\n\n- Later\n\n## [0.18.0]\n\n- Released notes\n',
+      RELEASED_WITH_LATER_WORK,
       '## [0.18.0]',
       '## [0.18.0]',
     ],
@@ -412,6 +414,21 @@ describe('WhatsNewManager.hasReleaseNotesContent', () => {
         expect(expected).not.toBe('');
         expect(mgr.hasReleaseNotesContent()).toBe(true);
         expect(mgr.extractChangelogSection(version).startsWith(expected)).toBe(true);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.each(['0.18.0', '0.18.0-rc.1'])(
+    'installed %s opens released notes before later Unreleased work',
+    (version) => {
+      const dir = packagedExtension(version, RELEASED_WITH_LATER_WORK);
+      try {
+        const mgr = new WhatsNewManager(makeContext({ extensionPath: dir }), makeOutputChannel());
+        expect(mgr.currentVersion()).toBe(version);
+        expect(mgr.hasReleaseNotesContent()).toBe(true);
+        expect(mgr.extractChangelogSection(version)).toBe('## [0.18.0]\n\n- Released notes');
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
