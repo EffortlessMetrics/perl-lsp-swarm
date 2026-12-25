@@ -45,7 +45,7 @@ class PrebuiltPayloadAdapterTests(unittest.TestCase):
         if windows:
             with zipfile.ZipFile(archive, "w") as bundle:
                 for name in payloads:
-                    bundle.write(package / f"{name}{suffix}", arcname=f"{name}{suffix}")
+                    bundle.write(package / f"{name}{suffix}", arcname=f"{package_name}/{name}{suffix}")
         else:
             with tarfile.open(archive, "w:gz") as bundle:
                 bundle.add(package, arcname=package_name)
@@ -69,7 +69,7 @@ class PrebuiltPayloadAdapterTests(unittest.TestCase):
             binaries.append({"role": role, "executable": name, "path_role": f"target/{target}/release/{name}{suffix}", "file_sha256": digest(b"build-" + name.encode()), "packet_sha256": digest(json.dumps(packet, sort_keys=True, separators=(",", ":")).encode() + b"\n"), "packet": packet})
         receipt = {"schema_version": "perl_lsp.release_build_identity_receipt.v1", "status": "pass", "input_sha256": digest(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode() + b"\n"), "input": identity, "runner": "cargo", "build_execution": "external_release_workflow", "build_commands": [["cargo", "build", "--locked", "--release", "--target", target, "-p", "perllsp", "--bin", "perllsp"], ["cargo", "build", "--locked", "--release", "--target", target, "-p", "perl-dap", "--bin", "perl-dap"]], "binaries": binaries, "claim_boundary": "test"}
         receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
-        evidence = {"schema_version": "perl_lsp.release_package_evidence.v1", "status": "pass", "source_revision": SOURCE, "release_version": version, "target": target, "archive": {"name": archive.name, "sha256": digest(archive.read_bytes())}, "binaries": [{"executable": name, "member_path": f"{name}{suffix}" if windows else f"{package_name}/{name}", "pre_strip_sha256": row["file_sha256"], "post_strip_sha256": digest(payloads[name])} for name, row in zip(payloads, binaries, strict=True)]}
+        evidence = {"schema_version": "perl_lsp.release_package_evidence.v1", "status": "pass", "source_revision": SOURCE, "release_version": version, "target": target, "archive": {"name": archive.name, "sha256": digest(archive.read_bytes())}, "binaries": [{"executable": name, "member_path": f"{package_name}/{name}{suffix}", "pre_strip_sha256": row["file_sha256"], "post_strip_sha256": digest(payloads[name])} for name, row in zip(payloads, binaries, strict=True)]}
         evidence_path = root / "evidence.json"
         evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
         projection_path = root / "projection.json"
@@ -191,9 +191,8 @@ class PrebuiltPayloadAdapterTests(unittest.TestCase):
                 self.assertEqual(evidence["archive"]["sha256"], digest(paths["archive"].read_bytes()))
                 self.assertEqual(
                     {row["member_path"]: row["post_strip_sha256"] for row in evidence["binaries"]},
-                    {member: digest(value) for member, value in expected_members.items()}
-                    if "windows" in target
-                    else {
+                    # Both formats keep the versioned package directory (#19679).
+                    {
                         f"{paths['archive'].stem.removesuffix('.tar')}/{member}": digest(value)
                         for member, value in expected_members.items()
                     },

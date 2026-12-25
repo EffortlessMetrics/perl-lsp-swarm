@@ -27,6 +27,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
+# With a downloaded release ZIP, check a concrete manifest against its payload.
+if (( $# )); then
+    if [[ $# != 3 || $1 != --scoop-archive ]]; then
+        echo "Usage: $0 [--scoop-archive RENDERED_MANIFEST RELEASE_ZIP]" >&2
+        exit 2
+    fi
+    exec python3 "$ROOT/scripts/check-scoop-archive.py" "$2" "$3"
+fi
+
 SCOOP="$ROOT/distribution/scoop/perl-lsp.json"
 WINGET="$ROOT/distribution/winget/perl-lsp.yaml"
 NUSPEC="$ROOT/distribution/chocolatey/perl-lsp.nuspec"
@@ -273,8 +282,8 @@ test_every_channel_ships_dap() {
     local label="every install channel installs perl-dap alongside perllsp"
     local missing=""
 
-    if ! jq -e '.bin | index("perl-dap.exe")' "$SCOOP" >/dev/null; then
-        missing+="  distribution/scoop/perl-lsp.json .bin
+    if ! python3 "$ROOT/scripts/check-scoop-archive.py" "$SCOOP"; then
+        missing+="  distribution/scoop/perl-lsp.json effective 64bit bin
 "
     fi
     if ! grep -q '^      - perl-dap$' "$WINGET"; then
@@ -497,6 +506,16 @@ for f in "$SCOOP" "$WINGET" "$NUSPEC" "$LINUX_META" "$FORMULA" "$INSTALL_PS1" "$
 done
 
 if [[ "$FAIL" -eq 0 ]]; then
+    if python3 "$SCRIPT_DIR/test-scoop-archive.py"; then
+        pass "Scoop archive validation controls"
+    else
+        fail "Scoop archive validation controls" "see fixture output above"
+    fi
+    if python3 "$SCRIPT_DIR/test-windows-package-scripts.py"; then
+        pass "Windows package scripts use the versioned ZIP directory"
+    else
+        fail "Windows package scripts use the versioned ZIP directory" "see test output above"
+    fi
     test_manifests_parse
     test_no_stale_posture
     test_posture_is_stated

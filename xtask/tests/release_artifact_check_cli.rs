@@ -6,7 +6,12 @@
 
 use assert_cmd::Command;
 use color_eyre::eyre::Result;
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 fn fixture(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/release-artifacts").join(rel)
@@ -81,4 +86,61 @@ fn version_mismatch_fails() -> Result<()> {
     let stderr = String::from_utf8(output.stderr)?;
     assert!(stderr.contains("version"), "failure should mention version; got: {stderr}");
     Ok(())
+}
+
+fn write_windows_dist(dist: &Path, stem: &str, prefix: &str) -> Result<()> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for binary in ["perllsp.exe", "perl-dap.exe"] {
+        zip.start_file(format!("{prefix}{binary}"), options)?;
+        zip.write_all(binary.as_bytes())?;
+    }
+    let bytes = zip.finish()?.into_inner();
+    let name = format!("{stem}.zip");
+    let digest = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    fs::write(dist.join(&name), bytes)?;
+    fs::write(dist.join("SHA256SUMS"), format!("{digest}  {name}\n"))?;
+    Ok(())
+}
+
+fn check_windows_dist(dist: &Path, allow_partial: bool) -> Result<Output> {
+    let mut cmd = Command::cargo_bin("xtask")?;
+    cmd.args(["release", "artifact-check", "--version", "9.9.9"]);
+    if allow_partial {
+        cmd.arg("--allow-partial");
+    }
+    Ok(cmd.arg("--dist").arg(dist).output()?)
+}
+
+fn check_windows_server_member(target: &str) -> Result<()> {
+    let dist = tempfile::tempdir()?;
+    let stem = format!("perllsp-9.9.9-{target}");
+    write_windows_dist(dist.path(), &stem, &format!("{stem}/"))?;
+
+    let nested = check_windows_dist(dist.path(), true)?;
+    assert!(nested.status.success(), "{target}: {}", String::from_utf8_lossy(&nested.stderr));
+
+    let incomplete = check_windows_dist(dist.path(), false)?;
+    let stderr = String::from_utf8(incomplete.stderr)?;
+    assert!(!incomplete.status.success(), "{target}: a one-target dist is incomplete");
+    assert!(stderr.contains("no archive found for target `x86_64-unknown-linux-gnu`"), "{stderr}");
+
+    // Same archive name and binary payloads. Rewrite the checksum for the flat layout.
+    write_windows_dist(dist.path(), &stem, "")?;
+    let flat = check_windows_dist(dist.path(), true)?;
+    let stderr = String::from_utf8(flat.stderr)?.replace('\\', "/");
+    let expected = format!("{stem}/perllsp.exe");
+    assert!(!flat.status.success(), "{target}: flat ZIP passed with --allow-partial");
+    assert!(stderr.contains(&expected), "{target}: expected missing member {expected}: {stderr}");
+    Ok(())
+}
+
+#[test]
+fn windows_server_member_x64() -> Result<()> {
+    check_windows_server_member("x86_64-pc-windows-msvc")
+}
+
+#[test]
+fn windows_server_member_arm64() -> Result<()> {
+    check_windows_server_member("aarch64-pc-windows-msvc")
 }
