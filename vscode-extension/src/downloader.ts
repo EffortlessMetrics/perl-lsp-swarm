@@ -8,6 +8,7 @@ import * as os from 'os';
 import * as child_process from 'child_process';
 import { BoundedJsonStatusError, fetchBoundedJson } from './boundedHttpJson';
 import { downloadBoundedFile, unlinkPartialDownloadDest } from './boundedFileDownload';
+import { runLanguageServerHealthCheck } from './languageServerHealth';
 import { extractManagedArchive } from './managedArchiveExtract';
 import {
   createManagedHttpRequest,
@@ -824,6 +825,16 @@ export function isDownloadCancellationMessage(message: string): boolean {
 }
 
 /**
+ * A verified archive whose server cannot run. It is refused before it is
+ * selected, so the previous selection stays in place (#19858).
+ */
+const MANAGED_HEALTH_CHECK_FAILURE = 'The downloaded server failed its health check';
+
+export function isManagedHealthCheckFailureMessage(message: string): boolean {
+  return message.startsWith(MANAGED_HEALTH_CHECK_FAILURE);
+}
+
+/**
  * Transport-level failure signatures routed to network guidance (#16534).
  *
  * Beyond the original connection-refused/timeout set, this covers DNS
@@ -1046,7 +1057,13 @@ export class BinaryDownloader {
       let message: string;
       let buttons: string[];
 
-      if (
+      if (isManagedHealthCheckFailureMessage(errorMsg)) {
+        message =
+          `perl-lsp: ${errorMsg} ` +
+          'It may be corrupted or incompatible with your platform. ' +
+          manualInstallNote;
+        buttons = ['Retry Download', 'View Logs', 'Report Issue'];
+      } else if (
         errorMsg.includes('Managed binary was downloaded and verified, but selecting it failed')
       ) {
         message = `perl-lsp: ${errorMsg} Check the Perl Language Server output and retry the update.`;
@@ -1146,9 +1163,13 @@ export class BinaryDownloader {
         } else if (choice === 'View Logs') {
           this.outputChannel.show();
         } else if (choice === 'Retry Download') {
-          // Reinstall owns the health check and lifecycle restart. A detached
+          // Reinstall owns the lifecycle stop and restart. A detached
           // ensureBinary call can install bytes after its caller has stopped.
           void vscode.commands.executeCommand('perl-lsp.reinstall');
+        } else if (choice === 'Report Issue') {
+          void vscode.env.openExternal(
+            vscode.Uri.parse('https://github.com/EffortlessMetrics/perl-lsp/issues'),
+          );
         }
       });
 
@@ -1382,6 +1403,20 @@ export class BinaryDownloader {
             // Make executable on Unix
             if (process.platform !== 'win32') {
               fs.chmodSync(finalPath, 0o755);
+            }
+
+            // A server that cannot run must never become the selection: the
+            // next start would pick it again (#19858). Check it before its
+            // manifest exists, and remove it, so host selection and retention
+            // cannot mistake it for the previous known-good candidate.
+            progress.report({ message: 'Checking server health...' });
+            if (!(await runLanguageServerHealthCheck(finalPath, this.outputChannel))) {
+              this.removeRefusedInstall(installDir);
+              throw new Error(`${MANAGED_HEALTH_CHECK_FAILURE}, so it was not installed.`);
+            }
+            if (token.isCancellationRequested) {
+              this.removeRefusedInstall(installDir);
+              throw new Error('Download cancelled');
             }
 
             // Best-effort: copy perl-dap when the archive carried exactly one.
@@ -2175,6 +2210,18 @@ export class BinaryDownloader {
       );
     } catch (e) {
       this.outputChannel.appendLine(`Note: could not record managed install target: ${e}`);
+    }
+  }
+
+  /**
+   * Best effort: a leftover dir has no candidate manifest, so it can never be
+   * selected. Windows can hold the executable briefly after its process exits.
+   */
+  private removeRefusedInstall(installDir: string): void {
+    try {
+      fs.rmSync(installDir, { recursive: true, force: true, maxRetries: 3 });
+    } catch (e) {
+      this.outputChannel.appendLine(`Note: could not remove the refused install: ${e}`);
     }
   }
 

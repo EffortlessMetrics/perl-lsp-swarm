@@ -125,7 +125,9 @@ export async function showWorkspaceStatusCommand(dependencies: {
     lines.push('Workspace index: legacy server (enhanced readiness unavailable)');
   }
   if (status.activeDocumentReady !== undefined) {
-    lines.push(`Active document: ${status.activeDocumentReady ? 'ready' : 'not ready'}`);
+    // Readiness recorded before the server stopped says nothing about now (#19861).
+    const ready = hasLiveServer && status.activeDocumentReady;
+    lines.push(`Active document: ${ready ? 'ready' : 'not ready'}`);
   }
   if (status.readinessReason) {
     lines.push(`Coverage: ${status.readinessReason}`);

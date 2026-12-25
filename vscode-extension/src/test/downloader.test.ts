@@ -5,6 +5,7 @@
  * access. We rely on the vscode mock in __mocks__/vscode.ts.
  */
 
+import { execFileSync } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
@@ -28,6 +29,7 @@ import {
   WINDOWS_X64_TARGET,
   isTransientManagedInstallError,
   isDownloadCancellationMessage,
+  isManagedHealthCheckFailureMessage,
   isNetworkErrorMessage,
   parseLocalVersion,
   hostManagedCompatibilityKeys,
@@ -3713,6 +3715,128 @@ describe('update install progress labeling', () => {
     } finally {
       cleanup();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A download is selected only after its server passes the health check (#19858)
+// ---------------------------------------------------------------------------
+// The fake servers are shell scripts, which Windows cannot run as perllsp.exe.
+const describeOnPosix = process.platform === 'win32' ? describe.skip : describe;
+describeOnPosix('Managed install health check', () => {
+  const HEALTHY = '#!/bin/sh\necho "ok 1.0.0"\n';
+  const BROKEN = 'this is not a program';
+  let root: string;
+  let downloader: TestDownloader;
+  let offered: string;
+
+  beforeEach(() => {
+    __resetManagedInstallSingleflightForTesting();
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'dl-health-'));
+    downloader = newWindow();
+    // A mock without an answer returns undefined, but VS Code always returns a promise.
+    require('vscode').window.showErrorMessage.mockReset().mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  /** A downloader with real archives and extraction; only the network is replaced. */
+  function newWindow(): TestDownloader {
+    const created = new BinaryDownloader(
+      makeContext(path.join(root, 'storage')),
+      makeOutputChannel(),
+    ) as unknown as TestDownloader;
+    const asset = `perl-lsp-v1.0.0-${created.getPlatformTarget()}.tar.gz`;
+    jest.spyOn(created, 'getLatestRelease').mockResolvedValue({
+      tag_name: 'v1.0.0',
+      assets: [asset, 'SHA256SUMS'].map((name) => ({ name, browser_download_url: name })),
+    });
+    jest.spyOn(created, 'downloadFile').mockImplementation(async (url, dest) => {
+      const archive = path.join(root, 'release.tar.gz');
+      if (url === 'SHA256SUMS') {
+        const digest = crypto.createHash('sha256').update(fs.readFileSync(archive)).digest('hex');
+        fs.writeFileSync(dest, `${digest}  ${asset}\n`);
+        return;
+      }
+      fs.writeFileSync(path.join(root, 'perllsp'), offered, { mode: 0o755 });
+      execFileSync('tar', ['-czf', archive, '-C', root, 'perllsp']);
+      fs.copyFileSync(archive, dest);
+    });
+    return created;
+  }
+
+  function installs(): string[] {
+    return fs
+      .readdirSync(hostNamespaceDir(path.join(root, 'storage')))
+      .filter((name) => name.startsWith('v1.0.0-'));
+  }
+
+  function shownErrors(): string[] {
+    return require('vscode').window.showErrorMessage.mock.calls.map((call: string[]) => call[0]);
+  }
+
+  test('a server that cannot run is not selected and the working one stays', async () => {
+    offered = HEALTHY;
+    const working = await downloader.ensureBinary(true);
+    expect(working).not.toBeNull();
+    const baseDir = hostNamespaceDir(path.join(root, 'storage'));
+    const selection = readManagedCurrentSelection(baseDir);
+    expect(selection).not.toBeNull();
+
+    offered = BROKEN;
+    // Twice: a refused download must not push the working one out of retention.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect(await downloader.ensureBinary(true)).toBeNull();
+      expect(isManagedHealthCheckFailureMessage(downloader.getLastErrorMessage() ?? '')).toBe(true);
+    }
+
+    expect(readManagedCurrentSelection(baseDir)).toEqual(selection);
+    expect(installs()).toEqual([path.basename(path.dirname(working!))]);
+    expect(shownErrors()).toEqual([
+      expect.stringContaining('failed its health check, so it was not installed'),
+      expect.stringContaining('failed its health check, so it was not installed'),
+    ]);
+    // The next start resolves and reuses the working server.
+    expect(await newWindow().ensureBinary(false)).toBe(working);
+  });
+
+  test('a download cancelled during its health check is not selected', async () => {
+    offered = HEALTHY;
+    const working = await downloader.ensureBinary(true);
+    const baseDir = hostNamespaceDir(path.join(root, 'storage'));
+    const selection = readManagedCurrentSelection(baseDir);
+
+    const token = {
+      isCancellationRequested: false,
+      onCancellationRequested: jest.fn(() => ({ dispose: jest.fn() })),
+    };
+    const report = ({ message }: { message?: string }): void => {
+      token.isCancellationRequested ||= message === 'Checking server health...';
+    };
+    require('vscode').window.withProgress.mockImplementationOnce(
+      (_options: unknown, task: (progress: unknown, token: unknown) => Promise<unknown>) =>
+        task({ report }, token),
+    );
+
+    expect(await downloader.ensureBinary(true)).toBeNull();
+    expect(token.isCancellationRequested).toBe(true);
+    expect(downloader.getLastErrorMessage()).toBe('Download cancelled');
+    expect(shownErrors()).toEqual([]);
+    expect(readManagedCurrentSelection(baseDir)).toEqual(selection);
+    expect(installs()).toEqual([path.basename(path.dirname(working!))]);
+  });
+
+  test('a broken first download is refused, so the next start can download again', async () => {
+    offered = BROKEN;
+    expect(await downloader.ensureBinary(false)).toBeNull();
+    expect(installs()).toEqual([]);
+
+    offered = HEALTHY;
+    const installed = await newWindow().ensureBinary(false);
+    expect(installed).not.toBeNull();
+    expect(fs.readFileSync(installed!, 'utf8')).toBe(HEALTHY);
   });
 });
 

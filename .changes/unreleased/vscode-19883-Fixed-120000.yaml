@@ -1,0 +1,9 @@
+project: vscode
+component: Editor behavior
+kind: Fixed
+body: The outline, breadcrumbs, code folding and other editor features no longer stay empty after the language server starts or restarts. Requests made while the server is starting now wait for it.
+time: 2026-12-25T12:00:00Z
+custom:
+  PR: "19863"
+  Issue: "19883"
+  Breaking: "no"

@@ -19,7 +19,12 @@ import type {
 } from 'vscode-languageclient/node';
 import { PerlTestAdapter } from './testAdapter';
 import { activateDebugger, rewriteTestLensCommand } from './debugAdapter';
-import { BinaryDownloader, isDownloadCancellationMessage, parseLocalVersion } from './downloader';
+import {
+  BinaryDownloader,
+  isDownloadCancellationMessage,
+  isManagedHealthCheckFailureMessage,
+  parseLocalVersion,
+} from './downloader';
 import {
   isPerlLanguageId,
   isSupportedPerlUriScheme,
@@ -33,9 +38,9 @@ import {
   readInstalledManagedCandidateManifest,
   releaseManagedCandidateSessionReferences,
 } from './managedCandidateRuntime';
-import { runLanguageServerHealthCheck } from './languageServerHealth';
 import { OnboardingManager } from './onboarding';
 import { ProcessBoundLanguageClient } from './processBoundLanguageClient';
+import { ServerStartGate } from './serverStartGate';
 import {
   openDemoProjectCommand,
   registerIncludePathGuidanceWorkspaceListener,
@@ -539,6 +544,8 @@ export function serverNotRunningMessage(): string {
   }
   return 'Perl Language Server is not running. Run the Health Check (Command Palette: "Perl: Run Health Check") to diagnose the issue.';
 }
+
+const serverStartGate = new ServerStartGate(() => languageClientLifecycle?.snapshot);
 
 function syncLifecycleProjection(): void {
   client = languageClientLifecycle?.client;
@@ -2325,6 +2332,7 @@ function createLanguageClientLifecycle(
     onStateChange: (snapshot) => {
       languageClientStartupMetrics.setLifecycleState(snapshot.state);
       syncLifecycleProjection();
+      serverStartGate.onStateChange();
       healthWidget?.onStateChange(clientStateForLifecycle(snapshot.state));
       if (snapshot.state === 'running') {
         // A language client can emit Running before onStarted finishes. The
@@ -2648,7 +2656,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         configuration: perlConfigurationMiddleware(),
       },
       provideCompletionItem: async (document, position, context, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleMiddlewareProviderCall(
@@ -2662,8 +2670,8 @@ export function createLanguageClient(serverPath: string): LanguageClient {
       // Installing the owner as middleware keeps it on the language client's
       // own provider registration, so no second provider competes for the same
       // document selector.
-      provideInlineCompletionItems: (document, position, context, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+      provideInlineCompletionItems: async (document, position, context, token, next) => {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return inlineCompletionOwner.provideInlineCompletionItems(
@@ -2675,7 +2683,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideDefinition: async (document, position, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleMiddlewareProviderCall(
@@ -2686,7 +2694,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideHover: async (document, position, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleMiddlewareProviderCall(
@@ -2697,7 +2705,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideReferences: async (document, position, options, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleMiddlewareProviderCall(
@@ -2708,7 +2716,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideDocumentSymbols: async (document, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleMiddlewareProviderCall(
@@ -2719,7 +2727,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideRenameEdits: async (document, position, newName, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleMiddlewareProviderCall(
@@ -2731,7 +2739,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideCodeLenses: async (document, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return [];
         }
         try {
@@ -2769,13 +2777,13 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideDocumentFormattingEdits: async (document, options, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleFormattingProviderCall(async () => next(document, options, token), null);
       },
       provideDocumentRangeFormattingEdits: async (document, range, options, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleFormattingProviderCall(
@@ -2785,7 +2793,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideFoldingRanges: async (document, context, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return [];
         }
         try {
@@ -2804,7 +2812,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideInlayHints: async (document, range, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return [];
         }
         try {
@@ -2823,7 +2831,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideDocumentSemanticTokens: async (document, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         try {
@@ -2841,7 +2849,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideDocumentRangeSemanticTokens: async (document, range, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         try {
@@ -2859,7 +2867,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideDocumentSemanticTokensEdits: async (document, previousResultId, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         try {
@@ -2877,7 +2885,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideCodeActions: async (document, range, context, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return [];
         }
         try {
@@ -2914,7 +2922,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideDocumentLinks: async (document, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return [];
         }
         try {
@@ -3453,6 +3461,13 @@ function shouldFormatOnSave(document: vscode.TextDocument): boolean {
     return false;
   }
 
+  // Formatting would wait for the start. VS Code allows a save listener 1.5
+  // seconds, and stops calling one that overruns repeatedly until reload.
+  if (serverStartGate.starting) {
+    outputChannel.debug('[formatOnSave] Server is still starting; saved without formatting');
+    return false;
+  }
+
   // Warn if formatting is attempted while server is still indexing. (UX_GAP_2.4)
   // The format will likely fail silently — log it so users see why.
   if (healthWidget?.mode === 'indexing') {
@@ -3586,8 +3601,11 @@ async function reinstallServerBinary(
   const downloadedPath = await downloader.ensureBinary(true);
 
   if (!downloadedPath) {
-    const cancelled = isDownloadCancellationMessage(downloader.getLastErrorMessage() ?? '');
-    if (!cancelled) {
+    const failure = downloader.getLastErrorMessage() ?? '';
+    // The downloader has already reported a failed health check; connection
+    // advice would be wrong for a download that arrived intact.
+    const healthCheckFailed = isManagedHealthCheckFailureMessage(failure);
+    if (!healthCheckFailed && !isDownloadCancellationMessage(failure)) {
       vscode.window
         .showErrorMessage(
           'Could not reinstall perl-lsp. Check your internet connection and proxy settings, then try again.',
@@ -3604,7 +3622,7 @@ async function reinstallServerBinary(
         });
     }
     if (wasRunning && previousServerPath) {
-      outputChannel.info('[reinstall] restoring previous binary after incomplete download');
+      outputChannel.info('[reinstall] restoring previous binary after failed install');
       languageClientLifecycle?.setServerPathOverride(previousServerPath);
       try {
         await restartServer(context);
@@ -3617,49 +3635,13 @@ async function reinstallServerBinary(
       serverPath: previousServerPath ?? '',
       target,
       source,
+      ...(healthCheckFailed ? { checksumVerified: true } : {}),
       error: downloader.getLastErrorMessage() ?? 'download failed',
     };
   }
 
-  const healthOk = await runLanguageServerHealthCheck(downloadedPath, outputChannel);
+  // ensureBinary selects a server only after it passes its health check.
   const version = await readInstalledServerVersion(downloadedPath);
-  if (!healthOk) {
-    vscode.window
-      .showErrorMessage(
-        'The downloaded perl-lsp binary failed its health check — it may be corrupted or incompatible with your platform.',
-        'Show Output',
-        'Report Issue',
-      )
-      .then((selection) => {
-        if (selection === 'Show Output') {
-          outputChannel.show();
-        }
-        if (selection === 'Report Issue') {
-          void vscode.env.openExternal(
-            vscode.Uri.parse('https://github.com/EffortlessMetrics/perl-lsp/issues'),
-          );
-        }
-      });
-    if (wasRunning && previousServerPath) {
-      outputChannel.error('[reinstall] restoring previous binary after failed health check');
-      languageClientLifecycle?.setServerPathOverride(previousServerPath);
-      try {
-        await restartServer(context);
-      } catch {
-        // restartServer surfaces its own dialog/log.
-      }
-    }
-    return {
-      ok: false,
-      serverPath: downloadedPath,
-      target,
-      source,
-      version,
-      checksumVerified: true,
-      error: 'health check failed',
-    };
-  }
-
   languageClientLifecycle?.setServerPathOverride(downloadedPath);
 
   if (wasRunning) {
