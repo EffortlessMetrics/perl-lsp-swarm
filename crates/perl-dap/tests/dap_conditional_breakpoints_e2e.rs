@@ -33,6 +33,8 @@ struct Session {
     events: Receiver<DapMessageWithEpoch>,
     /// Output that is not the program's own, by line.
     console: Vec<String>,
+    /// All output in the order it was sent.
+    output: String,
     /// Bodies of `breakpoint` events seen so far.
     changes: Vec<Value>,
     root: PathBuf,
@@ -60,6 +62,7 @@ impl Session {
             adapter,
             events,
             console: Vec::new(),
+            output: String::new(),
             changes: Vec::new(),
             root,
             _workspace: workspace,
@@ -121,9 +124,12 @@ impl Session {
             let body = body.unwrap_or_default();
             match event.as_str() {
                 "breakpoint" => self.changes.push(body),
-                "output" if body["category"] != "stdout" => {
+                "output" => {
                     let text = body["output"].as_str().ok_or("no output")?;
-                    self.console.extend(text.lines().map(str::to_string));
+                    self.output.push_str(text);
+                    if body["category"] != "stdout" {
+                        self.console.extend(text.lines().map(str::to_string));
+                    }
                 }
                 "stopped" => break body,
                 "terminated" => return Ok(None),
@@ -223,6 +229,23 @@ fn conditions_counts_and_messages_combine() -> TestResult {
     let Some((session, stops)) = run(LOOP, breakpoints, "$i")? else { return Ok(()) };
     assert_eq!(stops, at(4, &["3"]));
     assert_eq!(session.console, ["i=3 3 1-2-3 {} {", "i=5 3 1-2-3-4-5 {} {"]);
+    session.disconnect()
+}
+
+/// They reach the client through different pipes.
+#[test]
+fn messages_and_program_output_keep_their_order() -> TestResult {
+    let main = "\
+$| = 1;
+for my $i (1 .. 100) {
+    print \"before $i\\n\";
+    print \"after $i\\n\";
+}
+";
+    let breakpoints = json!([{ "line": 4, "logMessage": "at {$i}" }]);
+    let Some((session, _)) = run(main, breakpoints, "1")? else { return Ok(()) };
+    let expected: String = (1..=100).map(|i| format!("before {i}\nat {i}\nafter {i}\n")).collect();
+    assert_eq!(session.output, expected);
     session.disconnect()
 }
 

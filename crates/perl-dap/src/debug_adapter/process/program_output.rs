@@ -747,11 +747,14 @@ struct StdoutState {
     /// Waiting for the client to take output. Not a stall: the program and
     /// everything else that reports to the client is waiting as well.
     sending: bool,
+    /// The last debugger print that the stderr reader is done with.
+    handled_print: u64,
     /// The stdout reader stopped, or was given up on.
     finished: bool,
 }
 
-/// How far the stdout reader has got, for the stderr reader to wait on.
+/// How far each reader has got, for the other to wait on. The debugger marks
+/// stdout before each of its prints, which gives the two pipes one order.
 #[derive(Clone, Default)]
 pub(super) struct StdoutProgress(Arc<(Mutex<StdoutState>, Condvar)>);
 
@@ -797,9 +800,29 @@ impl StdoutProgress {
         }
     }
 
+    /// The stderr reader has passed on everything up to this debugger print.
+    fn set_handled_print(&self, print: u64) {
+        let mut state = lock_or_recover(&self.0.0, "stdout_progress");
+        if state.handled_print < print {
+            state.handled_print = print;
+            self.0.1.notify_all();
+        }
+    }
+
+    /// Wait before sending output that the program wrote after this debugger
+    /// print, such as a log message. When the client is slow, give up.
+    fn wait_for_print(&self, print: u64) {
+        let state = lock_or_recover(&self.0.0, "stdout_progress");
+        // Keep the lock no longer than the wait itself.
+        drop(self.0.1.wait_timeout_while(state, STDOUT_STALL_LIMIT, |state| {
+            !state.finished && state.handled_print < print
+        }));
+    }
+
     /// stderr has ended. Take what stdout still holds, but don't wait on a
     /// background process that inherited the pipe and stays silent.
     pub(super) fn wait_for_end(&self) {
+        self.set_handled_print(u64::MAX);
         self.wait_until(|_| false);
         self.finish();
     }
@@ -815,6 +838,7 @@ pub(super) fn forward_stdout(
     let mut scanner = LabelScanner::new(label);
     let mut pieces = VecDeque::new();
     let mut chunk = vec![0_u8; READ_CHUNK_BYTES];
+    let mut print_before = 0;
     'read: loop {
         let length = match stdout.read(&mut chunk) {
             Ok(length) => length,
@@ -835,6 +859,7 @@ pub(super) fn forward_stdout(
                     if progress.is_finished() {
                         break 'read;
                     }
+                    progress.wait_for_print(std::mem::take(&mut print_before));
                     progress.update(|state| state.sending = true);
                     let sent = forwarder.send(&bytes);
                     progress.update(|state| state.sending = false);
@@ -843,6 +868,7 @@ pub(super) fn forward_stdout(
                     }
                 }
                 Piece::StdoutMark(mark) => {
+                    print_before = mark;
                     progress.update(|state| state.mark = state.mark.max(mark));
                 }
                 Piece::FrameStart(_) | Piece::FrameEnd => {}
@@ -880,7 +906,15 @@ pub(super) struct LabelledStderr {
     /// Everything in `debugger_text` came from complete prints, so an
     /// unterminated prompt there is not the start of a longer line.
     at_frame_end: bool,
+    /// The number of the latest debugger print.
+    print: u64,
     ended: bool,
+}
+
+impl Drop for LabelledStderr {
+    fn drop(&mut self) {
+        self.stdout.set_handled_print(u64::MAX);
+    }
 }
 
 impl LabelledStderr {
@@ -899,6 +933,7 @@ impl LabelledStderr {
             chunk: vec![0_u8; READ_CHUNK_BYTES],
             debugger_text: Vec::new(),
             at_frame_end: false,
+            print: 0,
             ended: false,
         }
     }
@@ -970,10 +1005,15 @@ impl LabelledStderr {
             }
             Piece::FrameStart(count) => {
                 if count > 0 {
+                    self.print = count;
                     self.stdout.wait_for_mark(count);
                 }
             }
-            Piece::FrameEnd => self.at_frame_end = true,
+            Piece::FrameEnd => {
+                self.at_frame_end = true;
+                // The caller got every line of it before this piece was taken.
+                self.stdout.set_handled_print(self.print);
+            }
             Piece::StdoutMark(_) => {}
         }
         true
@@ -1062,6 +1102,29 @@ mod tests {
         let text = label().perl5db_env();
         assert!(!text.contains('\n') && !text.contains('#'), "{text}");
         assert!(text.contains("\"\\x1e0123abcd\""), "{text}");
+    }
+
+    #[test]
+    fn output_after_a_debugger_print_waits_until_it_is_handled() {
+        let progress = StdoutProgress::default();
+        std::thread::scope(|scope| {
+            let handled = scope.spawn(|| {
+                progress.wait_for_print(2);
+                lock_or_recover(&progress.0.0, "stdout_progress").handled_print
+            });
+            progress.set_handled_print(1);
+            progress.set_handled_print(2);
+            assert!(handled.join().is_ok_and(|print| print >= 2));
+        });
+
+        // A slow client delays the output but cannot stop it.
+        let start = Instant::now();
+        progress.wait_for_print(3);
+        assert!(start.elapsed() >= STDOUT_STALL_LIMIT / 2);
+        progress.finish();
+        let start = Instant::now();
+        progress.wait_for_print(4);
+        assert!(start.elapsed() < STDOUT_STALL_LIMIT);
     }
 
     #[test]
