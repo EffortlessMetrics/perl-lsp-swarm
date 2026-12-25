@@ -2228,6 +2228,7 @@ impl LspServer {
         let Some(coordinator) = self.coordinator() else {
             return;
         };
+        let mut descendants = Vec::new();
         for document in coordinator.index().document_store().all_documents() {
             let Some(document_path) = uri_to_fs_path(&document.uri) else {
                 continue;
@@ -2246,7 +2247,7 @@ impl LspServer {
                                     "Could not remap open descendant under renamed directory; \
                                      leaving handoff to a later lifecycle event"
                                 );
-                                coordinator.index().clear_file(&document.uri);
+                                descendants.push(document.uri);
                                 continue;
                             };
                             BackingFileTransition::RenamedOrMoved { new_uri }
@@ -2260,14 +2261,17 @@ impl LspServer {
                          renamed directory (#8041)"
                     );
                 }
-                coordinator.index().clear_file(&document.uri);
                 tracing::debug!(
                     uri = %document.uri,
                     parent = %uri,
-                    "Evicted indexed descendant of deleted or renamed directory"
+                    "Evicting indexed descendant of deleted or renamed directory"
                 );
+                descendants.push(document.uri);
             }
         }
+        // One removal for all of them: this runs on the thread that applies
+        // edits, and removing a large folder file by file takes seconds.
+        coordinator.index().remove_files(&descendants);
         self.clear_module_resolution_negative_cache();
     }
 

@@ -70,13 +70,19 @@ impl LspServer {
 
         // Clients merge a delete and a create of the same folder into one
         // change, so files indexed below it may be gone.
-        for document in index.document_store().all_documents() {
-            if let Some(path) = uri_to_fs_path(&document.uri)
-                && path.ancestors().any(|ancestor| folders.contains_key(ancestor))
-            {
-                self.clear_index_if_gone(&document.uri, &path);
-            }
-        }
+        let gone: Vec<String> = index
+            .document_store()
+            .all_documents()
+            .into_iter()
+            .filter(|document| {
+                uri_to_fs_path(&document.uri).is_some_and(|path| {
+                    path.ancestors().any(|ancestor| folders.contains_key(ancestor))
+                        && self.is_gone(&path)
+                })
+            })
+            .map(|document| document.uri)
+            .collect();
+        self.clear_closed_files(gone);
 
         let workspace_folders = self.workspace_folders.lock().clone();
         let mut files = BTreeSet::new();
@@ -143,7 +149,10 @@ impl LspServer {
             // The folder can be moved again, or its workspace folder removed,
             // while this runs. That event clears what is indexed by then, so
             // take back a file that was indexed after it.
-            self.clear_index_if_gone(&uri, &path);
+            if self.is_gone(&path) {
+                self.clear_closed_files(vec![uri]);
+                continue;
+            }
             if !self.document_is_open(&uri) && index.document_store().is_open(&uri) {
                 updated_folders
                     .extend(path.ancestors().filter_map(|ancestor| folders.get(ancestor)));
@@ -163,20 +172,20 @@ impl LspServer {
         }
     }
 
-    /// Drop a closed file's facts when the file, or the workspace folder that
-    /// held it, is gone.
-    fn clear_index_if_gone(&self, uri: &str, path: &Path) {
+    /// Whether the file, or the workspace folder that held it, is gone.
+    fn is_gone(&self, path: &Path) -> bool {
+        matches!(path.try_exists(), Ok(false))
+            || !path_is_in_current_workspace(path, &self.workspace_folders.lock())
+    }
+
+    /// Drop the facts of files that no editor buffer owns.
+    fn clear_closed_files(&self, mut uris: Vec<String>) {
         let Some(coordinator) = self.coordinator() else {
             return;
         };
-        let gone = matches!(path.try_exists(), Ok(false))
-            || !path_is_in_current_workspace(path, &self.workspace_folders.lock());
-        if gone {
-            let _transition = self.indexing_transition_lock.lock();
-            if !self.document_is_open(uri) {
-                coordinator.index().clear_file(uri);
-            }
-        }
+        let _transition = self.indexing_transition_lock.lock();
+        uris.retain(|uri| !self.document_is_open(uri));
+        coordinator.index().remove_files(&uris);
     }
 }
 

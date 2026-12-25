@@ -14,7 +14,7 @@
 //! [`ImportExportIndex::add_module_exports`] to insert fresh ones.
 
 use perl_semantic_facts::{ExportSet, FileId, ImportSpec, UseLibFact};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Cross-file import/export index backed by two `HashMap`s.
 ///
@@ -129,18 +129,19 @@ impl ImportExportIndex {
     ///
     /// This is the "remove" half of incremental re-indexing for exports.
     pub fn remove_module_exports(&mut self, source_uri: &str) {
-        // Find which module name(s) came from this URI and remove them.
-        let modules_to_remove: Vec<String> = self
-            .module_to_source_uri
-            .iter()
-            .filter(|(_, uri)| uri.as_str() == source_uri)
-            .map(|(module, _)| module.clone())
-            .collect();
+        self.remove_exports_from(&HashSet::from([source_uri]));
+    }
 
-        for module in &modules_to_remove {
-            self.exports_by_module.remove(module);
-            self.module_to_source_uri.remove(module);
-        }
+    /// Remove the export sets of several files in one pass over the index.
+    pub(crate) fn remove_exports_from(&mut self, source_uris: &HashSet<&str>) {
+        let exports_by_module = &mut self.exports_by_module;
+        self.module_to_source_uri.retain(|module, uri| {
+            let removed = source_uris.contains(uri.as_str());
+            if removed {
+                exports_by_module.remove(module);
+            }
+            !removed
+        });
     }
 
     /// Look up the export set for a given module name.

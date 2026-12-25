@@ -74,7 +74,7 @@ use perl_semantic_facts::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -2861,10 +2861,44 @@ impl WorkspaceIndex {
     /// index.remove_file("file:///example.pl");
     /// ```
     pub fn remove_file(&self, uri: &str) {
+        self.remove_files(std::slice::from_ref(&uri));
+    }
+
+    /// Remove several files from the index at once
+    ///
+    /// Has the same result as calling [`Self::remove_file`] for each URI. The
+    /// maps shared by all files are swept once instead of once per file, which
+    /// keeps the removal of a large folder short (#19932).
+    ///
+    /// # Arguments
+    ///
+    /// * `uris` - File URI strings; files that are not indexed are ignored
+    ///
+    /// # Returns
+    ///
+    /// Nothing. The index is updated in-place.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// use perl_workspace::workspace_index::WorkspaceIndex;
+    ///
+    /// let index = WorkspaceIndex::new();
+    /// index.remove_files(&["file:///lib/A.pm", "file:///lib/B.pm"]);
+    /// ```
+    pub fn remove_files<S: AsRef<str>>(&self, uris: &[S]) {
         let _write_version = WriteVersionGuard::new(self);
-        let uri_str = Self::normalize_uri(uri);
-        let key = DocumentStore::uri_key(&uri_str);
-        let _lifecycle = self.lifecycle_guard(&key);
+        // Keyed and sorted, so that overlapping removals take the per-URI
+        // guards in one order and take each only once.
+        let uris_by_key: BTreeMap<String, String> = uris
+            .iter()
+            .map(|uri| {
+                let uri = Self::normalize_uri(uri.as_ref());
+                (DocumentStore::uri_key(&uri), uri)
+            })
+            .collect();
+        let _lifecycles: Vec<LifecycleGuard> =
+            uris_by_key.keys().map(|key| self.lifecycle_guard(key)).collect();
 
         // Remove file/projection state before closing the document. Indexing
         // and batch publication acquire `files` before touching the
@@ -2872,70 +2906,74 @@ impl WorkspaceIndex {
         // inversion.
         {
             let mut files = self.files.write();
-            if let Some(file_index) = files.remove(&key) {
-                self.fact_shards.write().remove(&key);
-
-                // Clean up semantic cross-file indexes for this file.
-                self.semantic_reference_index.write().remove_file(&uri_str);
+            let removed: Vec<(&String, &String, FileIndex)> = uris_by_key
+                .iter()
+                .filter_map(|(key, uri)| Some((key, uri, files.remove(key)?)))
+                .collect();
+            if !removed.is_empty() {
                 {
-                    let mut ie_idx = self.semantic_import_export_index.write();
-                    ie_idx.remove_file_imports(&uri_str);
-                    ie_idx.remove_module_exports(&uri_str);
-                    ie_idx.remove_file_use_lib(&uri_str);
-                }
-                self.semantic_package_graph_index.write().remove_edges_for_file(&uri_str);
-
-                // Incrementally remove symbols and re-insert any shadowed names.
-                let mut symbols = self.symbols.write();
-                let mut search_idx = self.search_index.write();
-                Self::incremental_remove_symbols(&mut symbols, &file_index);
-                Self::incremental_remove_search(&mut search_idx, &file_index);
-
-                // Defensive sweep: purge any remaining cache entries whose value
-                // points to this file's URI.  incremental_remove_symbols already
-                // handles known symbol names; this sweep guarantees no stale
-                // candidates survive even when:
-                //   * the file had zero symbols (nothing for incremental_remove
-                //     to walk), or
-                //   * a symbol's stored uri differs from the canonical normalize_uri
-                //     output (URI normalization edge cases).
-                // Match against every URI spelling observed in this file index plus
-                // the canonical uri_str so raw/normalized variants are all caught.
-                let mut removed_uris = vec![uri_str.as_str()];
-                for observed_uri in file_index.symbols.iter().map(|s| s.uri.as_str()).chain(
-                    file_index
-                        .references
-                        .values()
-                        .flat_map(|refs| refs.iter().map(|r| r.uri.as_str())),
-                ) {
-                    if !removed_uris.contains(&observed_uri) {
-                        removed_uris.push(observed_uri);
+                    let mut fact_shards = self.fact_shards.write();
+                    for (key, _, _) in &removed {
+                        fact_shards.remove(*key);
                     }
                 }
+
+                // Clean up semantic cross-file indexes for these files.
+                let removed_sources: HashSet<&str> =
+                    removed.iter().map(|(_, uri, _)| uri.as_str()).collect();
+                self.semantic_reference_index.write().remove_files(&removed_sources);
+                {
+                    let mut ie_idx = self.semantic_import_export_index.write();
+                    for uri in &removed_sources {
+                        ie_idx.remove_file_imports(uri);
+                        ie_idx.remove_file_use_lib(uri);
+                    }
+                    ie_idx.remove_exports_from(&removed_sources);
+                }
+                {
+                    let mut package_graph = self.semantic_package_graph_index.write();
+                    for uri in &removed_sources {
+                        package_graph.remove_edges_for_file(uri);
+                    }
+                }
+
+                // Sweep the shared maps by URI. Match every spelling observed
+                // in the removed files plus the canonical one, so entries stored
+                // under names that a file no longer lists, or under a URI that
+                // differs from the `normalize_uri` output, are caught too.
+                let mut removed_uris = removed_sources;
+                for (_, _, file_index) in &removed {
+                    removed_uris.extend(file_index.symbols.iter().map(|s| s.uri.as_str()));
+                    removed_uris.extend(
+                        file_index
+                            .references
+                            .values()
+                            .flat_map(|refs| refs.iter().map(|r| r.uri.as_str())),
+                    );
+                }
+                // One file is the common case, and comparing is cheaper than
+                // hashing every entry's URI.
+                let only_uri = match removed_uris.len() {
+                    1 => removed_uris.iter().next().copied(),
+                    _ => None,
+                };
+                let is_removed = |uri: &str| match only_uri {
+                    Some(only) => uri == only,
+                    None => removed_uris.contains(uri),
+                };
+
+                let mut symbols = self.symbols.write();
+                let mut search_idx = self.search_index.write();
                 symbols.retain(|_, candidates| {
-                    candidates.retain(|candidate| {
-                        let cand_uri = candidate.location.uri.as_str();
-                        !removed_uris.contains(&cand_uri)
-                    });
+                    candidates.retain(|candidate| !is_removed(&candidate.location.uri));
                     !candidates.is_empty()
                 });
-                // Defensive sweep for search_index: remove any remaining entries
-                // pointing to the removed URI (mirrors the symbols sweep above).
                 search_idx.retain(|_, syms| {
-                    syms.retain(|sym| !removed_uris.contains(&sym.uri.as_str()));
+                    syms.retain(|sym| !is_removed(&sym.uri));
                     !syms.is_empty()
                 });
-
-                // Remove from global reference index. Two-phase cleanup: first
-                // remove names this file was known to reference (cheap path), then
-                // a defensive sweep over all remaining entries to catch any that
-                // were inserted under names not present in this file's
-                // FileIndex::references map (e.g. via aggregated/global insertion
-                // paths). Empty buckets are dropped.
-                let mut global_refs = self.global_references.write();
-                Self::remove_file_global_refs(&mut global_refs, &file_index, &uri_str);
-                global_refs.retain(|_, locs| {
-                    locs.retain(|loc| !removed_uris.contains(&loc.uri.as_str()));
+                self.global_references.write().retain(|_, locs| {
+                    locs.retain(|loc| !is_removed(&loc.uri));
                     !locs.is_empty()
                 });
             }
@@ -2943,7 +2981,9 @@ impl WorkspaceIndex {
 
         // Close only after all file/projection locks have been released. This
         // preserves the files-then-DocumentStore ordering used by indexers.
-        self.document_store.close(&uri_str);
+        for uri in uris_by_key.values() {
+            self.document_store.close(uri);
+        }
     }
 
     /// Remove a file from the index (URL variant for compatibility)
@@ -3053,11 +3093,9 @@ impl WorkspaceIndex {
         }
         drop(files);
 
-        // Remove each file through the full removal path to keep
-        // symbol/reference caches and document store in sync.
-        for uri in uris_to_remove {
-            self.remove_file(&uri);
-        }
+        // Remove them through the full removal path to keep symbol/reference
+        // caches and document store in sync.
+        self.remove_files(&uris_to_remove);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -12752,6 +12790,82 @@ sub other_sub {
             Some("file:///project/lib".to_string()),
             "Nested workspace folders should attribute files to the most specific folder"
         );
+    }
+
+    #[test]
+    fn removing_files_together_equals_removing_them_one_by_one() {
+        // Every file shares names with the others, so a removal that takes too
+        // much or too little shows in what is left.
+        let build =
+            || {
+                let index = WorkspaceIndex::new();
+                for name in ["A", "B", "C", "D"] {
+                    let source = format!(
+                        "package {name};\nuse parent 'Base';\nuse Exporter 'import';\n\
+                     our @EXPORT_OK = qw(shared);\nsub shared {{ only_{name}() }}\n\
+                     sub only_{name} {{ A::shared(); D::shared(); $x->unknown }}\n1;\n"
+                    );
+                    must(index.index_file(
+                        must(url::Url::parse(&format!("file:///lib/{name}.pm"))),
+                        source,
+                    ));
+                }
+                index
+            };
+        let uris = ["file:///lib/A.pm", "file:///lib/B.pm", "file:///lib/B.pm", "file:///no.pm"];
+        let together = build();
+        together.remove_files(&uris);
+        let one_by_one = build();
+        for uri in uris {
+            one_by_one.remove_file(uri);
+        }
+        let never_there = WorkspaceIndex::new();
+        never_there.remove_files(&uris);
+        assert_eq!(never_there.file_count(), 0);
+
+        let sorted = |mut lines: Vec<String>| {
+            lines.sort();
+            lines
+        };
+        let summary = |index: &WorkspaceIndex| {
+            let mut summary = vec![format!(
+                "{} files, {} symbols, documents {:?}",
+                index.file_count(),
+                index.symbol_count(),
+                sorted(index.document_store().all_documents().into_iter().map(|d| d.uri).collect()),
+            )];
+            for name in ["shared", "A::shared", "B::shared", "C::shared", "only_B", "only_D"] {
+                let found = index.search_symbols(name);
+                let references = index.find_references(name);
+                summary.push(format!(
+                    "{name}: {:?} {:?} {:?}",
+                    index.find_definition(name).map(|location| location.uri),
+                    sorted(found.iter().map(|symbol| format!("{symbol:?}")).collect()),
+                    sorted(references.iter().map(|location| format!("{location:?}")).collect()),
+                ));
+            }
+            summary.push(format!("{:?}", {
+                let references = index.semantic_reference_index.read();
+                sorted(
+                    references
+                        .get_by_name("shared")
+                        .iter()
+                        .map(|edge| format!("{edge:?}"))
+                        .collect(),
+                )
+            }));
+            let exports = index.semantic_import_export_index.read();
+            for module in ["A", "B", "C", "D"] {
+                summary.push(format!("{module}: {:?}", exports.get_exports_for_module(module)));
+            }
+            summary.push(format!("{}", index.semantic_package_graph_index.read().edge_count()));
+            summary
+        };
+        let left = summary(&together);
+        assert_eq!(left, summary(&one_by_one));
+        assert!(left[0].starts_with("2 files"), "{}", left[0]);
+        assert!(!left.concat().contains("lib/B.pm"), "{left:?}");
+        assert!(left.concat().contains("lib/D.pm"), "{left:?}");
     }
 
     #[test]
