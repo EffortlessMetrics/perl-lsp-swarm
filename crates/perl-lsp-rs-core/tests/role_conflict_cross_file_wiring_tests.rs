@@ -441,3 +441,41 @@ sub render { 'mine' }
     );
     Ok(())
 }
+
+// ── Same-named roles in unrelated files ──
+//
+// Test suites define `Foo::Role` again and again. The definition in the open
+// file decides what the role provides, not the ones the index found elsewhere.
+
+#[test]
+fn role_defined_in_open_file_ignores_same_named_roles_elsewhere() -> Result<()> {
+    let index = WorkspaceIndex::new();
+    let elsewhere = r#"
+package Foo::Role;
+use Moose::Role;
+sub foo { 'other Foo' }
+
+package Bar::Role;
+use Moose::Role;
+sub foo { 'other Bar' }
+1;
+"#;
+    let open_file = r#"
+package Foo::Role;
+use Moose::Role;
+
+package Bar::Role;
+use Moose::Role;
+
+package FooBar;
+use Moose;
+with 'Foo::Role', 'Bar::Role';
+1;
+"#;
+    index_file(&index, "file:///test/elsewhere.t", elsewhere)?;
+    index_file(&index, "file:///test/open.t", open_file)?;
+
+    let diags = pl303_diags_cross_file(&index, "file:///test/open.t", open_file);
+    assert!(diags.is_empty(), "both roles are empty in the open file: {diags:?}");
+    Ok(())
+}
