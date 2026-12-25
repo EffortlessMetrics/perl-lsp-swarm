@@ -9,6 +9,6 @@ body: >-
   text of an open file in such a project.
 time: 2026-12-25T00:00:00Z
 custom:
-  Issue: "19930"
+  PR: "19955"
   Slug: symlinked-project
   Breaking: "no"
