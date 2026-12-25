@@ -22,9 +22,9 @@ use crate::runtime::readiness::{
 use crate::runtime::routing::{IndexAccessMode, route_index_access};
 use crate::runtime::window::RequestProgressGuard;
 use crate::runtime::workspace_progress::{
-    WORKSPACE_INDEX_PROGRESS_TOKEN, send_index_budget_exceeded_notification,
-    send_index_ready_notification, send_progress_begin, send_progress_create, send_progress_end,
-    send_progress_report,
+    WORKSPACE_INDEX_PROGRESS_TOKEN, send_diagnostic_refresh,
+    send_index_budget_exceeded_notification, send_index_ready_notification, send_progress_begin,
+    send_progress_create, send_progress_end, send_progress_report,
 };
 use crate::state::workspace_symbol_cap;
 use perl_lsp_rs_core::config::{
@@ -262,6 +262,9 @@ struct IndexingGuard {
     indexing_in_progress: Arc<AtomicBool>,
     indexing_rescan_pending: Arc<AtomicBool>,
     indexing_transition_lock: Arc<Mutex<()>>,
+    diagnostics_pulled_during_scan: Arc<AtomicBool>,
+    next_request_id: Arc<AtomicI32>,
+    outbound: outbound::OutboundSender,
     restart: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -273,8 +276,15 @@ impl Drop for IndexingGuard {
             &self.indexing_rescan_pending,
             &self.indexing_transition_lock,
         );
-        if should_restart && let Some(restart) = self.restart.take() {
-            restart();
+        if should_restart {
+            if let Some(restart) = self.restart.take() {
+                restart();
+            }
+        } else if self.diagnostics_pulled_during_scan.swap(false, Ordering::AcqRel) {
+            send_diagnostic_refresh(
+                &self.outbound,
+                next_indexing_progress_request_id(&self.next_request_id),
+            );
         }
     }
 }
@@ -353,6 +363,7 @@ unsafe impl Sync for OpenDocumentsHandle {}
 #[cfg(feature = "workspace")]
 #[derive(Clone)]
 struct IndexingResources {
+    diagnostics_pulled_during_scan: Arc<AtomicBool>,
     coordinator: Arc<IndexCoordinator>,
     workspace_folders: Arc<Mutex<Vec<WorkspaceFolderState>>>,
     /// Open-document handle for the seam's open-buffer authority: the
@@ -2956,6 +2967,7 @@ impl LspServer {
         };
 
         Self::start_workspace_indexing_with_resources(IndexingResources {
+            diagnostics_pulled_during_scan: Arc::clone(&self.diagnostics_pulled_during_scan),
             coordinator,
             workspace_folders: Arc::clone(&self.workspace_folders),
             documents: OpenDocumentsHandle { documents: Arc::clone(&self.documents) },
@@ -3023,6 +3035,9 @@ impl LspServer {
             indexing_in_progress: Arc::clone(&resources.indexing_in_progress),
             indexing_rescan_pending: Arc::clone(&resources.indexing_rescan_pending),
             indexing_transition_lock: Arc::clone(&resources.indexing_transition_lock),
+            diagnostics_pulled_during_scan: Arc::clone(&resources.diagnostics_pulled_during_scan),
+            next_request_id: Arc::clone(&resources.next_request_id),
+            outbound: resources.outbound.clone(),
             restart: Some(Box::new(move || {
                 Self::start_workspace_indexing_with_resources(restart_resources);
             })),
@@ -7124,6 +7139,120 @@ mod tests {
         if coordinator.index().find_definition("Control::control_symbol").is_none() {
             return Err("rescan lost the control file's symbols".into());
         }
+        Ok(())
+    }
+
+    /// A server whose project scan is held at its start, with one file open.
+    /// Returns the open file's URI and the sender that lets the scan go on.
+    #[cfg(feature = "workspace")]
+    fn server_held_in_first_scan(
+        dir: &tempfile::TempDir,
+        diagnostic_refresh_support: bool,
+    ) -> Result<
+        (Arc<LspServer>, OutputCapture, String, std::sync::mpsc::Sender<()>),
+        Box<dyn std::error::Error>,
+    > {
+        let text = "package Shop;\nuse strict;\nuse warnings;\nprint $undeclared;\n1;\n";
+        std::fs::write(dir.path().join("Shop.pm"), text)?;
+        std::fs::write(dir.path().join("Other.pm"), "package Other;\nsub helper { 1 }\n1;\n")?;
+        let (mut server, output) = server_with_output_capture();
+        // The time held at the start counts toward the scan's budget.
+        server.index_coordinator = Some(Arc::new(IndexCoordinator::with_limits_and_caps(
+            IndexResourceLimits::default(),
+            IndexPerformanceCaps { initial_scan_budget_ms: 30_000, ..Default::default() },
+        )));
+        let folder = url::Url::from_directory_path(dir.path()).map_err(|_| "invalid folder")?;
+        server.workspace_folders.lock().push(
+            crate::runtime::workspace_folder::WorkspaceFolderState::new(folder.to_string())
+                .with_path(dir.path().to_path_buf()),
+        );
+        server.publish_position_encoding_session_context();
+        server.client_capabilities.lock().diagnostic_refresh_support = diagnostic_refresh_support;
+        server.client_supports_pull_diags.store(true, Ordering::Release);
+        server.advertised_features.lock().diagnostic_provider = true;
+        let uri = url::Url::from_file_path(dir.path().join("Shop.pm"))
+            .map_err(|_| "invalid file")?
+            .to_string();
+        server.test_handle_did_open(Some(json!({"textDocument": {
+            "uri": uri, "languageId": "perl", "version": 1,
+            "text": text
+        }})))?;
+        let (started, scan_started) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        server.test_gate_workspace_indexing_start(started, released);
+        server.start_workspace_indexing();
+        scan_started.recv_timeout(std::time::Duration::from_secs(30))?;
+        Ok((Arc::new(server), output, uri, release))
+    }
+
+    #[cfg(feature = "workspace")]
+    fn diagnostic_refresh_count(
+        output: &OutputCapture,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        Ok(output
+            .messages()?
+            .iter()
+            .filter(|message| message["method"] == "workspace/diagnostic/refresh")
+            .count())
+    }
+
+    /// #19988: the open file's problems don't wait for the first scan. When the scan
+    /// ends the client is asked, once, to pull the rest.
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn pull_diagnostics_answer_during_the_scan_and_refresh_after_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (server, output, uri, release) = server_held_in_first_scan(&dir, true)?;
+
+        // The scan can't end before `release`, so an answer here did not wait for it.
+        let start = std::time::Instant::now();
+        let early = server
+            .test_handle_document_diagnostic(Some(json!({"textDocument": {"uri": uri}})))?
+            .ok_or("no early report")?;
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "waited for the scan");
+        assert!(early["items"].to_string().contains("$undeclared"), "{early}");
+        assert_eq!(diagnostic_refresh_count(&output)?, 0);
+
+        release.send(())?;
+        wait_for_indexing_completion(&server)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while diagnostic_refresh_count(&output)? == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(diagnostic_refresh_count(&output)?, 1);
+
+        // The early result ID must not make the second pull answer "unchanged".
+        let late = server
+            .test_handle_document_diagnostic(Some(json!({
+                "textDocument": {"uri": uri}, "previousResultId": early["resultId"]
+            })))?
+            .ok_or("no late report")?;
+        assert_eq!(late["kind"], "full", "{late}");
+        Ok(())
+    }
+
+    /// Without `refreshSupport` nothing would replace an early report, so that
+    /// client's pull waits for the scan.
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn pull_diagnostics_wait_for_the_scan_without_refresh_support()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::runtime::readiness::readiness_wait_path_test_lock();
+        let dir = tempfile::tempdir()?;
+        let (server, output, uri, release) = server_held_in_first_scan(&dir, false)?;
+        let (waiting, heard) = std::sync::mpsc::channel();
+        server.test_notify_index_ready_wait_entered(waiting);
+        let asked = Arc::clone(&server);
+        let request = std::thread::spawn(move || {
+            asked.test_handle_document_diagnostic(Some(json!({"textDocument": {"uri": uri}})))
+        });
+        heard.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "did not wait")?;
+        release.send(())?;
+        let report = request.join().map_err(|_| "request panicked")??.ok_or("no report")?;
+        assert!(report["items"].to_string().contains("$undeclared"), "{report}");
+        wait_for_indexing_completion(&server)?;
+        assert_eq!(diagnostic_refresh_count(&output)?, 0);
         Ok(())
     }
 

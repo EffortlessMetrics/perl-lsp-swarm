@@ -468,6 +468,10 @@ pub struct LspServer {
     /// exit paths including panics).
     #[cfg(feature = "workspace")]
     indexing_in_progress: Arc<AtomicBool>,
+    /// A pull-diagnostics request was answered while a workspace scan was running.
+    /// The scan's end asks the client to pull again and clears this.
+    #[cfg(feature = "workspace")]
+    diagnostics_pulled_during_scan: Arc<AtomicBool>,
     /// Set when a workspace-folder change arrives during an active scan.
     #[cfg(feature = "workspace")]
     indexing_rescan_pending: Arc<AtomicBool>,
