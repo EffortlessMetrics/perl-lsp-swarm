@@ -15,7 +15,11 @@ const path = require('path');
  */
 
 /** @type {Record<string, InstalledJourney>} */
-const INSTALLED_JOURNEYS = {};
+const INSTALLED_JOURNEYS = {
+  'result-states': { suite: 'resultStatesJourney' },
+  'native-critic': { suite: 'nativeCriticJourney' },
+  'doctor-optional-tools': { suite: 'doctorOptionalToolsJourney' },
+};
 
 const SHA256 = /^[0-9a-f]{64}$/i;
 

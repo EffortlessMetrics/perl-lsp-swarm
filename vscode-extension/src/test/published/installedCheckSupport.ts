@@ -3,15 +3,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import {
-  bundledBinaryPath,
-  pathsEquivalent,
-  receiptsDir,
-  sha256,
-  waitForStartupMetrics,
-  withTimeout,
-  type ReceiptValue,
-} from './journeySupport';
+import { bundledBinaryPath, receiptsDir, withTimeout, type ReceiptValue } from './journeySupport';
+import { startInstalledExtension, writeInstalledJourneyReceipt } from './installedJourneySupport';
 
 /**
  * Shared steps for the installed checks that #17126 lists as `result_state_distinctions`,
@@ -39,6 +32,8 @@ export interface InstalledExtension {
   readonly extension: vscode.Extension<InstalledApi>;
   readonly api: InstalledApi;
   readonly serverPath: string;
+  /** The running packaged server, once a document has started it. */
+  identity: ReceiptValue;
 }
 
 export async function waitUntil(
@@ -68,7 +63,7 @@ export async function activateInstalledExtension(): Promise<InstalledExtension> 
   await config.update('serverPath', undefined, vscode.ConfigurationTarget.Global);
   await config.update('critic.enabled', undefined, vscode.ConfigurationTarget.Global);
   const api = await withTimeout('extension activation', extension.activate(), 90_000);
-  return { extension, api, serverPath: bundledBinaryPath(extension.extensionPath) };
+  return { extension, api, serverPath: bundledBinaryPath(extension.extensionPath), identity: {} };
 }
 
 /** Open a document and return once the packaged server is the one that is running. */
@@ -78,20 +73,7 @@ export async function openWithPackagedServer(
 ): Promise<vscode.TextDocument> {
   const document = await vscode.workspace.openTextDocument(file);
   await vscode.window.showTextDocument(document, { preview: false });
-  await waitUntil(
-    'language server start',
-    60_000,
-    () => installed.api.getLanguageClientStartupMetrics().lifecycle_state === 'running',
-  );
-  const metrics = await waitForStartupMetrics(
-    () => installed.api.getLanguageClientStartupMetrics(),
-    60_000,
-  );
-  assert.equal(metrics.binary_resolution_source, 'bundled', JSON.stringify(metrics));
-  assert.ok(
-    pathsEquivalent(metrics.binary_resolution_path, installed.serverPath),
-    `the running server must be the packaged one: ${JSON.stringify(metrics)}`,
-  );
+  installed.identity = (await startInstalledExtension(document)).identity;
   return document;
 }
 
@@ -158,28 +140,32 @@ export function replaceDocument(document: vscode.TextDocument, text: string): Th
   return vscode.workspace.applyEdit(edit);
 }
 
-/** Record what this check saw, bound to the exact package and server that produced it. */
+/**
+ * Record what this check saw. A completed check writes the receipt the runner binds to this run. A
+ * failed one writes only its observations, which the runner never accepts as proof.
+ */
 export function writeCheckReceipt(
   check: string,
   installed: InstalledExtension,
   outcome: 'completed' | 'failed',
   observations: ReceiptValue,
 ): void {
-  const receipt = {
-    schema_version: 'installed_check.v1',
+  if (outcome === 'completed') {
+    writeInstalledJourneyReceipt(installed.identity, [{ check, ...observations }]);
+    return;
+  }
+  const failure = {
+    schema_version: 'installed_check_failure.v1',
     check,
     outcome,
     vscode_version: vscode.version,
-    platform: process.platform,
-    architecture: process.arch,
-    extension_version: (installed.extension.packageJSON as { version?: unknown }).version,
     vsix_sha256: process.env.PERL_LSP_VSIX_SHA256 ?? null,
-    server_sha256: sha256(installed.serverPath),
+    ...installed.identity,
     observations,
   };
   fs.writeFileSync(
-    path.join(receiptsDir(), `${check}_receipt.json`),
-    `${JSON.stringify(receipt, null, 2)}\n`,
+    path.join(receiptsDir(), `${check}_failure.json`),
+    `${JSON.stringify(failure, null, 2)}\n`,
   );
 }
 
