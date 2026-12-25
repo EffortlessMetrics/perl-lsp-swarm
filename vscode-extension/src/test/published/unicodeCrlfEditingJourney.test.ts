@@ -154,7 +154,7 @@ suite('Installed Unicode and CRLF editing', function () {
         change.replace(uri, new vscode.Range(5, declared, 5, declared + '$count'.length), '$tally');
       });
       const orphan = await definitionTargets(uri, inside(6, '$count'));
-      assert.ok(!orphan.includes(stale), `the removed declaration was still returned: ${stale}`);
+      assert.deepEqual(orphan, [], `an undeclared name was resolved; removed: ${stale}`);
       await eventually(
         'undeclared variable definition',
         () => definitionTargets(uri, inside(6, '$count')),
