@@ -840,9 +840,12 @@ impl SymbolExtractor {
             }
 
             NodeKind::Block { statements } => {
+                // `package Foo;` lasts until the end of the enclosing block.
+                let enclosing_package = self.table.current_package.clone();
                 self.table.push_scope(ScopeKind::Block, node.location);
                 self.visit_statement_list(statements);
                 self.table.pop_scope();
+                self.table.current_package = enclosing_package;
             }
 
             NodeKind::If { condition, then_branch, elsif_branches, else_branch, .. } => {
