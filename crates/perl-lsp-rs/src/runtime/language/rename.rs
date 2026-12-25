@@ -552,16 +552,16 @@ impl LspServer {
             return None;
         }
         let byte_offset = u32::try_from(byte_offset).ok()?;
-        workspace_index
+        // Take the plan out of the callback before resolving it: resolving reads
+        // the facts again, which must not happen while the callback holds them
+        // (#15644, #19925).
+        let plan = workspace_index
             .with_semantic_queries_for_uri(uri, |file_id, queries| {
                 let entity_id =
                     Self::package_rename_pilot_entity_id(&queries, file_id, byte_offset, symbol)?;
                 let outcome = rename_package_pilot_proof(true, &queries, entity_id, new_name_bare);
                 match outcome.result {
-                    RenamePackagePilotResult::Eligible { edits } => {
-                        Self::package_rename_pilot_edits_to_workspace_edit(workspace_index, edits)
-                            .map(Ok)
-                    }
+                    RenamePackagePilotResult::Eligible { edits } => Some(Ok(edits)),
                     RenamePackagePilotResult::Ineligible {
                         reason: RenamePackagePilotIneligibleReason::EmptyPlan,
                         ..
@@ -581,7 +581,13 @@ impl LspServer {
                     _ => None,
                 }
             })
-            .flatten()
+            .flatten()?;
+        match plan {
+            Ok(edits) => {
+                Self::package_rename_pilot_edits_to_workspace_edit(workspace_index, edits).map(Ok)
+            }
+            Err(blocker) => Some(Err(blocker)),
+        }
     }
 
     fn record_rename_provider_decision_trace(
@@ -3135,6 +3141,42 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// Regression (#19925): the rename plan was resolved while the semantic
+    /// facts were still locked for reading. An index update queued in between
+    /// left both waiting for each other.
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn package_rename_live_pilot_finishes_while_files_are_reindexed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::runtime::index_update_test_support::{
+            RepeatedRequest, assert_answers_during_index_updates,
+        };
+
+        let server = std::sync::Arc::new(LspServer::default());
+        let uri = "file:///workspace/lib/Pilot/Pkg.pm";
+        let source = "package Pilot::Pkg;\nsub target { 1 }\n1;\n";
+        server.test_apply_did_open(uri, source, 1)?;
+        let coordinator = server.coordinator().ok_or("missing workspace index coordinator")?;
+        coordinator
+            .index()
+            .index_initial_file(url::Url::parse(uri)?, source.to_string())
+            .map_err(std::io::Error::other)?;
+        let offset = source.find("target").ok_or("missing rename target")?;
+        let request: RepeatedRequest = Box::new(move |server| {
+            server.coordinator().is_some_and(|coordinator| {
+                let plan = server.package_rename_live_pilot_workspace_edit(
+                    coordinator.index(),
+                    uri,
+                    offset,
+                    "target",
+                    "renamed",
+                );
+                matches!(plan, Some(Ok(_)))
+            })
+        });
+        assert_answers_during_index_updates(&server, 2_000, vec![request])
     }
 
     #[cfg(feature = "workspace")]
