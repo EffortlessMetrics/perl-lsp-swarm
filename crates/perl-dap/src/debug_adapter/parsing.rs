@@ -24,12 +24,16 @@ struct TReportCall {
 /// Split a `T` report into its calls, innermost first.
 ///
 /// The text of an `eval "..."` may span several lines, so a call ends at its
-/// ` called from ` tail rather than at the end of a line.
+/// ` called from ` tail rather than at the end of a line. Until then, a line of
+/// that text may look like the start of a call.
 fn t_report_calls(report: &str) -> Vec<TReportCall> {
     let mut calls = Vec::new();
     let mut open: Option<String> = None;
     for line in report.lines() {
-        let start = ["$ = ", "@ = ", ". = "].iter().find_map(|mark| line.trim().strip_prefix(mark));
+        let start = ["$ = ", "@ = ", ". = "]
+            .iter()
+            .find_map(|mark| line.trim().strip_prefix(mark))
+            .filter(|_| open.as_ref().is_none_or(|text| text.contains(" called from ")));
         let what = match (start, open.take()) {
             (Some(start), _) => start.to_string(),
             (None, Some(previous)) => format!("{previous}\n{line}"),
@@ -1527,6 +1531,26 @@ mod tests {
                  . = eval 'inner(5);\n1' called from file 'm.pl' line 11\n\
                  . = main::mid() called from file 'm.pl' line 16\n\
                  $ = eval {...} called from file 'm.pl' line 15"
+            ),
+            expected(&[
+                ("main::inner", "m.pl", 2),
+                ("main::mid", "m.pl", 11),
+                ("main", "m.pl", 16),
+            ])
+        );
+    }
+
+    /// A line of the evaluated text can look like the start of a call. A call
+    /// whose position cannot be read must still not hide the ones after it.
+    #[test]
+    fn t_report_starts_a_call_only_after_the_previous_one_ended() {
+        assert_eq!(
+            call_stack(
+                "@ = DB::DB called from file 'm.pl' line 2\n\
+                 . = main::inner(5) called from file '(eval 9)[m.pl:11]' line 4\n\
+                 $ = eval 'my $t = q(\n$ = payload\n);\ninner(5)' called from file 'm.pl' line 11\n\
+                 . = main::odd() called from file 'm.pl' line 0\n\
+                 . = main::mid() called from file 'm.pl' line 16"
             ),
             expected(&[
                 ("main::inner", "m.pl", 2),
