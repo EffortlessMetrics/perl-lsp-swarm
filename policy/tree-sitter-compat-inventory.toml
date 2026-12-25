@@ -91,7 +91,12 @@ removal_owner = "#8890"
 # `book/src/reference/status/quality.md` copy of the generated quality status
 # table, so one consumer row is added below. That drift was masked by the stale
 # digest, which failed the task before the reference population was reconciled.
-source_digest = "sha256:b4975ae548e47a851a4a4df43fe4ef49a94f7f7a4f8e1f57390aa9a357db21ec"
+#
+# Re-audited for #18537: `convert.rs` names one more parser error,
+# `TreeDepthExceeded`, as `tree_depth_exceeded` instead of letting it fall to the
+# `unknown:` arm. No declaration, visibility, dependency, or reference changed,
+# so every disposition stands.
+source_digest = "sha256:b5becf450569dbba22b85e7279464cbddbf341527586d76a997ab6105dbb341f"
 
 # Digest of the external documents that ADJUDICATE these dispositions, as
 # distinct from the crate source they describe. `docs/explanation/
@@ -229,7 +234,7 @@ canonical_owner = "#8708"
 fixture = "crates/perl-tree-sitter-compat/tests/adapter.rs::sexp_round_trips_a_realistic_snippet"
 migration_dependency = "#8889"
 removal_condition = "The implementation must not be carried across — a name transform cannot be the node-kind authority — but the naming behaviour is load-bearing and must not be dropped with it. #8708's generated registry has to produce the kind names first; only then may #8889 repoint to_ts_node at it and #8890 delete this function."
-note = "Derives tree-sitter node-kind names from native NodeKind spelling. The crate's own CLAUDE.md flags this as the seam most likely to silently diverge from real grammars when upstream variants are added, which is precisely why #8708 supersedes the heuristic rather than adopting it. Obsolete as an authority, but not free-standing: convert.rs:92 sets TsNode.kind from it, so the snake_case names pinned by sexp_round_trips_a_realistic_snippet are this function's output. It therefore carries a migration dependency despite being obsolete — deleting it without the registry replacement would silently change required to_ts_node behaviour."
+note = "Derives tree-sitter node-kind names from native NodeKind spelling. The crate's own CLAUDE.md flags this as the seam most likely to silently diverge from real grammars when upstream variants are added, which is precisely why #8708 supersedes the heuristic rather than adopting it. Obsolete as an authority, but not free-standing: convert.rs:93 sets TsNode.kind from it, so the snake_case names pinned by sexp_round_trips_a_realistic_snippet are this function's output. It therefore carries a migration dependency despite being obsolete — deleting it without the registry replacement would silently change required to_ts_node behaviour."
 
 [[symbols]]
 name = "to_sexp"
