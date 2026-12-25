@@ -183,7 +183,10 @@ impl TypeHierarchyProvider {
                         for parent in
                             self.normalize_parent_arg_with_cancellation(arg, is_cancelled)?
                         {
-                            index.add_inheritance(current_package, &parent);
+                            // `-norequire` is an option of `parent`, not a class.
+                            if parent != "-norequire" {
+                                index.add_inheritance(current_package, &parent);
+                            }
                         }
                     }
                 }
