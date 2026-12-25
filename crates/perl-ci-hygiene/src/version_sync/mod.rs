@@ -489,6 +489,8 @@ static WORKSPACE_DEP_WITH_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
         r#"\{{\s*path\s*=\s*["']crates/[^"']+["'][^}}]*version\s*=\s*"({VERSION_FRAGMENT})""#
     ))
 });
+static WORKSPACE_DEP_PATH_RE: LazyLock<Regex> =
+    LazyLock::new(|| compile_regex(r#"path\s*=\s*["'](crates/[^"']+)["']"#));
 static CRATE_DEP_WITH_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
     compile_regex(&format!(
         r#"\{{\s*path\s*=\s*["']\.\.?/[^"']+["'][^}}]*version\s*=\s*"({VERSION_FRAGMENT})""#
@@ -564,6 +566,12 @@ fn collect_root_cargo_toml_sites(repo_root: &Path, sites: &mut Vec<VersionSite>)
         if in_workspace_dependencies
             && let Some(caps) = WORKSPACE_DEP_WITH_VERSION_RE.captures(line)
         {
+            if WORKSPACE_DEP_PATH_RE
+                .captures(line)
+                .is_some_and(|path| has_private_version(&repo_root.join(&path[1])))
+            {
+                continue;
+            }
             // Name is everything before the first `=` on the line.
             let name = line.split_once('=').map(|(n, _)| n.trim()).unwrap_or("<unknown>");
             let v = caps[1].to_string();
@@ -583,6 +591,25 @@ fn collect_root_cargo_toml_sites(repo_root: &Path, sites: &mut Vec<VersionSite>)
 /// track the workspace version. They are listed in `[workspace.exclude]`
 /// in the root `Cargo.toml` and may drift to their own version cadence.
 const EXCLUDED_CRATE_DIRS: &[&str] = &["tree-sitter-perl-c"];
+
+/// Whether `crate_dir` is an unpublished crate that sets its own version.
+///
+/// Its version is not a release identity: no channel ships it, and the release
+/// topology checker reports a change to it as a product change (#4347).
+fn has_private_version(crate_dir: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(crate_dir.join("Cargo.toml")) else {
+        return false;
+    };
+    let package: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "[package]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .collect();
+    package.iter().any(|line| BARE_VERSION_RE.is_match(line))
+        && package.iter().any(|line| line.split_whitespace().collect::<String>() == "publish=false")
+}
 
 fn collect_crate_cargo_toml_sites(repo_root: &Path, sites: &mut Vec<VersionSite>) -> Result<()> {
     let crates_dir = repo_root.join("crates");
@@ -606,7 +633,7 @@ fn collect_crate_cargo_toml_sites(repo_root: &Path, sites: &mut Vec<VersionSite>
 
     for crate_dir in entries {
         let manifest = crate_dir.join("Cargo.toml");
-        if !manifest.is_file() {
+        if !manifest.is_file() || has_private_version(&crate_dir) {
             continue;
         }
         let rel = manifest
@@ -1323,6 +1350,38 @@ perl-token = { path = "../perl-token", version = "0.42.0" }
     fn find_topmost_ledger_version_handles_pre_release() {
         let content = "## Release ledger\n\n| [0.14.0-rc1] | `v0.14.0-rc1` | ... |\n";
         assert_eq!(find_topmost_ledger_version(content).as_deref(), Some("0.14.0-rc1"));
+    }
+
+    #[test]
+    fn bump_leaves_an_unpublished_crate_with_its_own_version_alone() -> Result<()> {
+        let repo_root = unique_temp_repo_dir("bump-private-version")?;
+        for (name, publish) in [("perl-private", "publish = false\n"), ("perl-public", "")] {
+            let dir = repo_root.join("crates").join(name);
+            fs::create_dir_all(&dir)?;
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.13.3\"\n{publish}"),
+            )?;
+        }
+        fs::write(
+            repo_root.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"0.13.3\"\n\n[workspace.dependencies]\n\
+             perl-private = { path = \"crates/perl-private\", version = \"0.13.3\" }\n\
+             perl-public = { path = \"crates/perl-public\", version = \"0.13.3\" }\n",
+        )?;
+
+        bump(&repo_root, "0.42.0")?;
+
+        let root = fs::read_to_string(repo_root.join("Cargo.toml"))?;
+        assert!(root.contains("crates/perl-private\", version = \"0.13.3\""), "{root}");
+        assert!(root.contains("crates/perl-public\", version = \"0.42.0\""), "{root}");
+        let read =
+            |name: &str| fs::read_to_string(repo_root.join("crates").join(name).join("Cargo.toml"));
+        assert!(read("perl-private")?.contains("version = \"0.13.3\""));
+        assert!(read("perl-public")?.contains("version = \"0.42.0\""));
+        check(&repo_root)?;
+        fs::remove_dir_all(repo_root)?;
+        Ok(())
     }
 
     #[test]
