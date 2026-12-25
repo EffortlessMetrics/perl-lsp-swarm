@@ -8,11 +8,18 @@
 //! refuses it prints one report, which the output reader handles here. So a
 //! module breakpoint starts out pending and becomes verified when it is real.
 //!
+//! The debugger also decides about conditions, hit counts and log messages
+//! (#8988, #8994, #9000): the program runs on inside it, without a stop here,
+//! until a breakpoint applies. Its `hit` report names the breakpoints that the
+//! stop after it belongs to.
+//!
 //! The debugger only reads commands while the program is stopped. A change made
 //! while the program runs is sent at its next stop.
 
 use super::{DebugAdapter, DebugState, HashMap, ResumeMode, Value, Write, json, lock_or_recover};
-use crate::breakpoints::{BreakpointStore, EngineReportOutcome};
+use crate::breakpoints::{
+    BreakpointRecord, BreakpointStore, EngineReportOutcome, log_message_parts, parse_hit_condition,
+};
 use crate::debug_adapter::session::DebugSession;
 use crate::types::StackFrame;
 use perl_source_identity::ContentDigest;
@@ -24,6 +31,7 @@ use std::time::Duration;
 
 const REPORT_PREFIX: &str = "DAP_BREAKPOINT ";
 const NOT_LOADED: &str = "Perl has not loaded this file yet. The breakpoint is set when it does.";
+pub(super) const NO_ENGINE: &str = "Conditions, hit counts and log messages do not work when the launch configuration sets PERL5DB";
 /// A slower debugger still reports later, so this only bounds how long the
 /// client waits for an answer.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -80,19 +88,48 @@ fn breakpoints_command(source: &str, breakpoints: &BreakpointStore) -> String {
     );
     #[cfg(not(windows))]
     let source_for_perl = source;
-    let path: String = source_for_perl.bytes().map(|byte| format!("{byte:02x}")).collect();
+    let path = encode_hex(&source_for_perl);
     let wanted: String = breakpoints
         .get_breakpoints(source)
         .iter()
-        .filter(|record| {
-            record.verified
-                && record.condition.is_none()
-                && record.hit_condition.is_none()
-                && record.log_message.is_none()
-        })
-        .map(|record| format!(",{},{}", record.id, record.line))
+        .filter(|record| record.verified)
+        .map(wanted_breakpoint)
         .collect();
     format!("DB::dap_breakpoints('{path}'{wanted})")
+}
+
+/// One breakpoint as `DB::dap_breakpoints` takes it: `,[ID,LINE]`, followed by
+/// the condition, the hit count and the log message if it has any of them.
+fn wanted_breakpoint(record: &BreakpointRecord) -> String {
+    let BreakpointRecord { id, line, .. } = record;
+    if !record.is_decided_by_engine() {
+        return format!(",[{id},{line}]");
+    }
+    // Free text goes over as digits, so it can never be read as a command.
+    let quoted = |text: &str| format!("'{}'", encode_hex(text));
+    let condition = record.condition.as_deref().map_or("undef".to_string(), quoted);
+    let count = record
+        .hit_condition
+        .as_deref()
+        .and_then(parse_hit_condition)
+        .map_or("undef".to_string(), |(operator, count)| format!("['{operator}',{count}]"));
+    let message = record.log_message.as_deref().map_or("undef".to_string(), |message| {
+        let parts: Vec<_> = log_message_parts(message).into_iter().map(quoted).collect();
+        format!("[{}]", parts.join(","))
+    });
+    format!(",[{id},{line},{condition},{count},{message}]")
+}
+
+fn encode_hex(text: &str) -> String {
+    text.bytes().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn decode_hex(digits: &str) -> Option<String> {
+    let bytes: Vec<u8> = (0..digits.len())
+        .step_by(2)
+        .map(|at| digits.get(at..at + 2).and_then(|byte| u8::from_str_radix(byte, 16).ok()))
+        .collect::<Option<_>>()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// One line printed by `DB::dap_breakpoints`.
@@ -101,7 +138,14 @@ pub(in crate::debug_adapter) enum EngineReport {
     /// A command has been carried out; the debugger's next prompt belongs to it.
     Done,
     /// `refusal` is `None` when the breakpoint is set.
-    Breakpoint { id: i64, line: i64, refusal: Option<&'static str>, file: String },
+    Breakpoint { id: i64, line: i64, refusal: Option<String>, file: String },
+    /// The next stop is at these breakpoints.
+    Hit(Vec<i64>),
+    /// A log message to show. The program runs on.
+    Log { id: i64, text: String },
+    /// A condition could not be evaluated, so it did not stop the program.
+    /// Reported once for each breakpoint.
+    ConditionFailed { id: i64, reason: String, can_run: bool },
 }
 
 impl EngineReport {
@@ -110,33 +154,80 @@ impl EngineReport {
         if report == "done" {
             return Some(Self::Done);
         }
+        if let Some(ids) = report.strip_prefix("hit ") {
+            return ids.split(' ').map(|id| id.parse().ok()).collect::<Option<_>>().map(Self::Hit);
+        }
         let mut fields = report.split(' ');
-        let id = fields.next()?.parse().ok()?;
+        let first = fields.next()?;
+        if matches!(first, "log" | "failed" | "rejected") {
+            let id = fields.next()?.parse().ok()?;
+            let text = decode_hex(fields.next()?)?;
+            return match (first, fields.next()) {
+                ("log", None) => Some(Self::Log { id, text }),
+                (_, None) => {
+                    Some(Self::ConditionFailed { id, reason: text, can_run: first == "failed" })
+                }
+                _ => None,
+            };
+        }
+        let id = first.parse().ok()?;
         let line = fields.next()?.parse().ok()?;
-        let refusal = match fields.next()? {
+        let state = fields.next()?;
+        let file = decode_hex(fields.next()?)?;
+        let refusal = match state {
             "set" => None,
             "changed" => Some(
-                "This line has changed since the program loaded the file. Restart to use the new version.",
+                "This line has changed since the program loaded the file. Restart to use the new version."
+                    .to_string(),
             ),
-            "unbreakable" => Some("Perl cannot stop on this line"),
+            "unbreakable" => Some("Perl cannot stop on this line".to_string()),
+            "invalid" => Some(format!("Perl rejects this expression: {}", decode_hex(fields.next()?)?)),
             _ => return None,
         };
-        let digits = fields.next()?;
-        let bytes: Vec<u8> = (0..digits.len())
-            .step_by(2)
-            .map(|at| digits.get(at..at + 2).and_then(|byte| u8::from_str_radix(byte, 16).ok()))
-            .collect::<Option<_>>()?;
-        let file = String::from_utf8_lossy(&bytes).into_owned();
         fields.next().is_none().then_some(Self::Breakpoint { id, line, refusal, file })
     }
 
-    /// Record the report. Returns the `breakpoint` event body for a breakpoint
-    /// that the client was told is not verified.
-    pub(in crate::debug_adapter) fn record(
+    /// Act on a report that does not concern a prompt or a stop. Returns the
+    /// events to send.
+    pub(in crate::debug_adapter) fn events(
         self,
         breakpoints: &BreakpointStore,
         session_generation: u64,
-    ) -> Option<Value> {
+    ) -> Vec<(&'static str, Value)> {
+        let output = |category: &str, text: String, place: Option<(String, i64)>| {
+            let mut body = json!({ "category": category, "output": format!("{text}\n") });
+            if let Some((path, line)) = place {
+                body["source"] = json!({ "path": path });
+                body["line"] = json!(line);
+            }
+            ("output", body)
+        };
+        match self {
+            Self::Done | Self::Hit(_) => Vec::new(),
+            Self::Log { id, text } => vec![output("console", text, breakpoints.place_of(id))],
+            Self::ConditionFailed { id, reason, can_run } => {
+                let Some(record) = breakpoints.get_breakpoint_by_id(id) else { return Vec::new() };
+                let condition = record.condition.unwrap_or_default();
+                let message = format!(
+                    "Could not check the breakpoint condition `{condition}` on line {}, so the program did not stop: {reason}. Further failures of this breakpoint are not shown.",
+                    record.line
+                );
+                let changed = json!({
+                    "reason": "changed",
+                    "breakpoint": { "id": id, "verified": can_run, "line": record.line, "message": message },
+                });
+                vec![output("stderr", message, breakpoints.place_of(id)), ("breakpoint", changed)]
+            }
+            Self::Breakpoint { .. } => {
+                let event = self.record(breakpoints, session_generation);
+                event.map(|body| ("breakpoint", body)).into_iter().collect()
+            }
+        }
+    }
+
+    /// Record whether a breakpoint is set. Returns the `breakpoint` event body
+    /// for one that the client was told is not verified.
+    fn record(self, breakpoints: &BreakpointStore, session_generation: u64) -> Option<Value> {
         let Self::Breakpoint { id, line, refusal, file } = self else { return None };
         let outcome = breakpoints.record_engine_report(
             id,
@@ -176,6 +267,22 @@ impl DebugAdapter {
             self.send_event("breakpoint", Some(body));
         }
         self.sync_engine_breakpoints(self.breakpoints.sources());
+    }
+
+    /// A program started with its own `PERL5DB` has no `DB::dap_breakpoints`.
+    /// Tell the client about stored breakpoints that would need it.
+    pub(in crate::debug_adapter) fn report_undecidable_breakpoints(&self) {
+        for source in self.breakpoints.sources() {
+            for record in self.breakpoints.get_breakpoints(&source) {
+                if record.verified && record.is_decided_by_engine() {
+                    let body = json!({
+                        "reason": "changed",
+                        "breakpoint": { "id": record.id, "verified": false, "message": NO_ENGINE },
+                    });
+                    self.send_event("breakpoint", Some(body));
+                }
+            }
+        }
     }
 
     /// Bring the debugger's breakpoints for `sources` in line with the store.
@@ -299,6 +406,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reports_of_checks_are_parsed_completely() {
+        assert_eq!(
+            EngineReport::parse("DAP_BREAKPOINT hit 7 12\n"),
+            Some(EngineReport::Hit(vec![7, 12]))
+        );
+        assert_eq!(
+            EngineReport::parse("DAP_BREAKPOINT log 7 78c3a90a"),
+            Some(EngineReport::Log { id: 7, text: "x\u{e9}\n".to_string() })
+        );
+        for (word, can_run) in [("failed", true), ("rejected", false)] {
+            assert_eq!(
+                EngineReport::parse(&format!("DAP_BREAKPOINT {word} 7 6e6f")),
+                Some(EngineReport::ConditionFailed { id: 7, reason: "no".to_string(), can_run })
+            );
+        }
+        assert_eq!(
+            EngineReport::parse("DAP_BREAKPOINT 7 3 invalid 41 6e6f"),
+            Some(EngineReport::Breakpoint {
+                id: 7,
+                line: 3,
+                refusal: Some("Perl rejects this expression: no".to_string()),
+                file: "A".to_string()
+            })
+        );
+        for line in ["hit", "hit x", "log 7", "log 7 6", "log 7 61 61", "failed x 61"] {
+            assert_eq!(EngineReport::parse(&format!("DAP_BREAKPOINT {line}")), None, "{line}");
+        }
+    }
+
+    /// What the user typed reaches the debugger as digits, never as Perl code.
+    #[test]
+    fn expressions_are_sent_as_digits() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("a.pl");
+        std::fs::write(&path, "my $x = 1;\n$x++;\n")?;
+        let store = BreakpointStore::new();
+        let breakpoint = |condition: &str, hits: &str, message: &str| SourceBreakpoint {
+            line: 2,
+            column: None,
+            condition: (!condition.is_empty()).then(|| condition.to_string()),
+            hit_condition: (!hits.is_empty()).then(|| hits.to_string()),
+            log_message: (!message.is_empty()).then(|| message.to_string()),
+        };
+        store.set_breakpoints(&SetBreakpointsArguments {
+            source: Source { path: path.to_str().map(str::to_string), name: None },
+            breakpoints: Some(vec![
+                breakpoint("", "", ""),
+                breakpoint("'\u{e9}'", "", ""),
+                breakpoint("", " % 2", "a{$x}'"),
+            ]),
+            source_modified: None,
+        });
+        let records = store.get_breakpoints(path.to_str().ok_or("non-UTF-8 path")?);
+        let sent: Vec<_> = records.iter().map(wanted_breakpoint).collect();
+        let ids: Vec<_> = records.iter().map(|record| record.id).collect();
+        assert_eq!(
+            sent,
+            [
+                format!(",[{},2]", ids[0]),
+                format!(",[{},2,'27c3a927',undef,undef]", ids[1]),
+                format!(",[{},2,undef,['%',2],['61','2478','27']]", ids[2]),
+            ]
+        );
+        Ok(())
+    }
+
     /// The client hears about a breakpoint only when its last answer is out of date.
     #[test]
     fn events_follow_what_the_client_was_told() -> Result<(), Box<dyn std::error::Error>> {
@@ -319,7 +493,8 @@ mod tests {
             source_modified: None,
         });
         let id = set.first().ok_or("no breakpoint")?.id;
-        let send = |refusal, line, generation| {
+        let send = |refusal: Option<&str>, line, generation| {
+            let refusal = refusal.map(str::to_string);
             EngineReport::Breakpoint { id, line, refusal, file: "lib/A.pm".to_string() }
                 .record(&store, generation)
         };

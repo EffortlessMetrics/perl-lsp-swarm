@@ -1,0 +1,9 @@
+project: product
+component: Editor behavior
+kind: Added
+body: "Breakpoint conditions now work. Perl checks them with the program's own variables, in the main program and in modules, and a condition that fails is explained in the debug console."
+time: 2026-12-25T06:00:00Z
+custom:
+  PR: "PRNUM"
+  Slug: conditional-breakpoints
+  Breaking: "no"

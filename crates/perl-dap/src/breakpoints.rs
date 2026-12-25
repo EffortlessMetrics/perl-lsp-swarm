@@ -108,6 +108,12 @@ pub struct BreakpointRecord {
 }
 
 impl BreakpointRecord {
+    /// Whether the debugger has to decide, each time the line is reached, if
+    /// this breakpoint applies.
+    pub(crate) fn is_decided_by_engine(&self) -> bool {
+        self.condition.is_some() || self.hit_condition.is_some() || self.log_message.is_some()
+    }
+
     /// Convert to DAP protocol Breakpoint type
     pub fn to_protocol(&self) -> Breakpoint {
         Breakpoint {
@@ -134,8 +140,6 @@ pub struct BreakpointHitOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EngineBreakpointHitOutcome {
     pub(crate) matched: bool,
-    pub(crate) should_stop: bool,
-    pub(crate) log_messages: Vec<String>,
     pub(crate) hit_breakpoint_ids: Vec<i64>,
 }
 
@@ -163,11 +167,20 @@ struct EngineReports {
 pub(crate) enum EngineReportOutcome {
     NothingNew,
     Installed,
-    Refused(&'static str),
+    Refused(String),
 }
 
-fn parse_hit_condition_operand(raw: &str) -> Option<u64> {
-    raw.trim().parse::<u64>().ok()
+/// The operator and count of a hit condition such as `10`, `>= 5` or `%2`.
+/// `None` when it is not one.
+pub(crate) fn parse_hit_condition(raw: &str) -> Option<(&'static str, u64)> {
+    let expr = raw.trim();
+    let (operator, count) = [">=", "<=", "==", "=", ">", "<", "%"]
+        .into_iter()
+        .find_map(|operator| Some((operator, expr.strip_prefix(operator)?)))
+        .unwrap_or(("==", expr));
+    let operator = if operator == "=" { "==" } else { operator };
+    let count = count.trim().parse().ok()?;
+    (operator != "%" || count != 0).then_some((operator, count))
 }
 
 fn is_valid_hit_condition(raw: &str) -> bool {
@@ -175,39 +188,47 @@ fn is_valid_hit_condition(raw: &str) -> bool {
 }
 
 fn evaluate_hit_condition(raw: Option<&str>, hit_count: u64) -> Option<bool> {
-    let Some(raw) = raw else {
+    let Some(raw) = raw.filter(|raw| !raw.trim().is_empty()) else {
         return Some(true);
     };
+    let (operator, count) = parse_hit_condition(raw)?;
+    Some(match operator {
+        ">=" => hit_count >= count,
+        "<=" => hit_count <= count,
+        ">" => hit_count > count,
+        "<" => hit_count < count,
+        "%" => hit_count.is_multiple_of(count),
+        _ => hit_count == count,
+    })
+}
 
-    let expr = raw.trim();
-    if expr.is_empty() {
-        return Some(true);
+/// Splits a log message at its `{expression}` parts. Text and expressions
+/// alternate, starting with text. Braces inside an expression have to match,
+/// as in `{$h{key}}`. An empty or unfinished pair of braces is text.
+pub(crate) fn log_message_parts(message: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut text_start = 0;
+    let mut open = None;
+    let mut depth = 0_usize;
+    for (at, character) in message.char_indices() {
+        match (character, open) {
+            ('{', None) => open = Some(at),
+            ('{', Some(_)) => depth += 1,
+            ('}', Some(_)) if depth > 0 => depth -= 1,
+            ('}', Some(start)) => {
+                open = None;
+                let expression = message.get(start + 1..at).unwrap_or_default().trim();
+                if !expression.is_empty() {
+                    parts.push(message.get(text_start..start).unwrap_or_default());
+                    parts.push(expression);
+                    text_start = at + 1;
+                }
+            }
+            _ => {}
+        }
     }
-
-    if let Some(rest) = expr.strip_prefix(">=") {
-        return parse_hit_condition_operand(rest).map(|n| hit_count >= n);
-    }
-    if let Some(rest) = expr.strip_prefix("<=") {
-        return parse_hit_condition_operand(rest).map(|n| hit_count <= n);
-    }
-    if let Some(rest) = expr.strip_prefix("==") {
-        return parse_hit_condition_operand(rest).map(|n| hit_count == n);
-    }
-    if let Some(rest) = expr.strip_prefix('=') {
-        return parse_hit_condition_operand(rest).map(|n| hit_count == n);
-    }
-    if let Some(rest) = expr.strip_prefix('>') {
-        return parse_hit_condition_operand(rest).map(|n| hit_count > n);
-    }
-    if let Some(rest) = expr.strip_prefix('<') {
-        return parse_hit_condition_operand(rest).map(|n| hit_count < n);
-    }
-    if let Some(rest) = expr.strip_prefix('%') {
-        return parse_hit_condition_operand(rest)
-            .and_then(|n| if n == 0 { None } else { Some(hit_count.is_multiple_of(n)) });
-    }
-
-    parse_hit_condition_operand(expr).map(|n| hit_count == n)
+    parts.push(message.get(text_start..).unwrap_or_default());
+    parts
 }
 
 /// Returns true if `haystack` ends with `suffix` and the match starts at a path-component
@@ -458,7 +479,7 @@ impl BreakpointStore {
         &self,
         id: i64,
         line: i64,
-        refusal: Option<&'static str>,
+        refusal: Option<String>,
         engine_file: &str,
         session_generation: u64,
         read_digest: impl FnOnce(&str) -> Option<String>,
@@ -476,7 +497,7 @@ impl BreakpointStore {
         if let Some(message) = refusal {
             // Another copy of the file may have taken it.
             if installations.contains_key(&id)
-                || reports.refusals.insert(id, message.to_string()).as_deref() == Some(message)
+                || reports.refusals.insert(id, message.clone()).as_ref() == Some(&message)
                 || !reports.awaited.contains(&id)
             {
                 return EngineReportOutcome::NothingNew;
@@ -760,6 +781,20 @@ impl BreakpointStore {
             } else {
                 message
             };
+            let invalid_log_expression = bp.log_message.as_deref().and_then(|text| {
+                let Some(Ok(v)) = &validator else { return None };
+                let expressions = log_message_parts(text).into_iter().skip(1).step_by(2);
+                expressions
+                    .into_iter()
+                    .find(|expr| !v.validate_condition(resolved_line, expr).verified)
+            });
+            let message = match invalid_log_expression.filter(|_| verified) {
+                Some(expression) => {
+                    verified = false;
+                    Some(format!("Log message expression `{expression}` is invalid"))
+                }
+                None => message,
+            };
 
             let record = BreakpointRecord {
                 id,
@@ -862,13 +897,31 @@ impl BreakpointStore {
         self.register_breakpoint_hit_with_variables(source_path, line, None)
     }
 
+    /// Whether the debugger decides, for any breakpoint, if the program stops.
+    pub(crate) fn has_breakpoint_decided_by_engine(&self) -> bool {
+        let breakpoints_map = self.breakpoints.lock().unwrap_or_else(|e| e.into_inner());
+        breakpoints_map.values().flatten().any(BreakpointRecord::is_decided_by_engine)
+    }
+
+    /// Source path and line of a breakpoint.
+    pub(crate) fn place_of(&self, id: i64) -> Option<(String, i64)> {
+        let breakpoints_map = self.breakpoints.lock().unwrap_or_else(|e| e.into_inner());
+        breakpoints_map.iter().find_map(|(path, records)| {
+            let record = records.iter().find(|record| record.id == id)?;
+            Some((path.clone(), record.line))
+        })
+    }
+
     /// Register a runtime hit while requiring a current engine acknowledgement.
+    /// A breakpoint that the debugger decides about also has to be among
+    /// `reported_hits`.
     pub(crate) fn register_engine_breakpoint_hit(
         &self,
         source_path: &str,
         line: i64,
         session_generation: u64,
         source_digest: &str,
+        reported_hits: &[i64],
     ) -> EngineBreakpointHitOutcome {
         let mut breakpoints_map = self.breakpoints.lock().unwrap_or_else(|e| e.into_inner());
         let installations = self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
@@ -885,22 +938,13 @@ impl BreakpointStore {
                     || installation.source_digest != source_digest
                     || record.line != line
                     || !record.verified
+                    || (record.is_decided_by_engine() && !reported_hits.contains(&record.id))
                 {
                     continue;
                 }
                 outcome.matched = true;
                 record.hit_count = record.hit_count.saturating_add(1);
-                if !evaluate_hit_condition(record.hit_condition.as_deref(), record.hit_count)
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                if let Some(message) = record.log_message.clone() {
-                    outcome.log_messages.push(message);
-                } else {
-                    outcome.should_stop = true;
-                    outcome.hit_breakpoint_ids.push(record.id);
-                }
+                outcome.hit_breakpoint_ids.push(record.id);
             }
         }
         outcome
@@ -1552,6 +1596,21 @@ print "result: $final\n";
     }
 
     #[test]
+    fn log_messages_split_at_their_expressions() {
+        for (message, parts) in [
+            ("", vec![""]),
+            ("plain", vec!["plain"]),
+            ("a {$x} b", vec!["a ", "$x", " b"]),
+            ("{$h{key}{$i}}{ $y }", vec!["", "$h{key}{$i}", "", "$y", ""]),
+            ("\u{e9}{$x}\u{e9}", vec!["\u{e9}", "$x", "\u{e9}"]),
+            ("{} { } }", vec!["{} { } }"]),
+            ("open {$x", vec!["open {$x"]),
+        ] {
+            assert_eq!(log_message_parts(message), parts, "{message}");
+        }
+    }
+
+    #[test]
     fn test_hit_condition_parser_variants() {
         assert_eq!(evaluate_hit_condition(None, 1), Some(true));
         assert_eq!(evaluate_hit_condition(Some(""), 1), Some(true));
@@ -1981,7 +2040,7 @@ EOF
             return Err("stop under the launch spelling was not admitted as a hit candidate".into());
         }
         let outcome = store.register_engine_breakpoint_hit(&observed_spelling, 5, 7, &digest);
-        if !outcome.should_stop || outcome.hit_breakpoint_ids != vec![id] {
+        if !outcome.matched || outcome.hit_breakpoint_ids != vec![id] {
             return Err(format!(
                 "stop under the launch spelling did not correlate with the installation: {outcome:?}"
             )
@@ -2438,20 +2497,34 @@ EOF
         {
             return Err("wrong line or generation was admitted as a hit candidate".into());
         }
-        if store.register_engine_breakpoint_hit(&source_path, 5, 8, &digest).matched {
+        if store.register_engine_breakpoint_hit(&source_path, 5, 8, &digest, &[]).matched {
             return Err("stale session generation matched an engine breakpoint".into());
         }
-        if store.register_engine_breakpoint_hit(&source_path, 5, 7, "changed").matched {
+        if store.register_engine_breakpoint_hit(&source_path, 5, 7, "changed", &[]).matched {
             return Err("changed source digest matched an engine breakpoint".into());
         }
-        let outcome = store.register_engine_breakpoint_hit(&source_path, 5, 7, &digest);
-        if !outcome.should_stop || outcome.hit_breakpoint_ids != vec![id] {
+        let outcome = store.register_engine_breakpoint_hit(&source_path, 5, 7, &digest, &[]);
+        if !outcome.matched || outcome.hit_breakpoint_ids != vec![id] {
             return Err(
                 format!("current installation did not produce its sole ID: {outcome:?}").into()
             );
         }
+        if store
+            .breakpoints
+            .lock()
+            .map(|mut stored| {
+                for record in stored.values_mut().flatten() {
+                    record.condition = Some("$x".to_string());
+                }
+            })
+            .is_err()
+            || store.register_engine_breakpoint_hit(&source_path, 5, 7, &digest, &[id + 1]).matched
+            || !store.register_engine_breakpoint_hit(&source_path, 5, 7, &digest, &[id]).matched
+        {
+            return Err("a conditional breakpoint matched without the debugger's report".into());
+        }
         store.clear_engine_installations_for_source(&source_path);
-        if store.register_engine_breakpoint_hit(&source_path, 5, 7, &digest).matched {
+        if store.register_engine_breakpoint_hit(&source_path, 5, 7, &digest, &[id]).matched {
             return Err("replaced source retained the old engine installation".into());
         }
         Ok(())

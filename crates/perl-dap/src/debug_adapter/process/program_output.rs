@@ -152,10 +152,152 @@ const PRELUDE: &str = r#"BEGIN {
     # Compiled after perl5db's END, so it runs before that one.
     eval 'END { $tell->($death) if defined $death && $$ == $process }';
 
+    my %reached = (
+        '==' => sub { $_[0] == $_[1] },
+        '>=' => sub { $_[0] >= $_[1] },
+        '<=' => sub { $_[0] <= $_[1] },
+        '>'  => sub { $_[0] > $_[1] },
+        '<'  => sub { $_[0] < $_[1] },
+        '%'  => sub { $_[0] % $_[1] == 0 },
+    );
+
+    # Perl only warns when code names a variable that the current sub cannot
+    # see, and then uses an empty one.
+    require warnings;
+    my $closure_warnings = $warnings::Bits{closure};
+
     # Breakpoints the client wants, by source path, loaded or not (#1742).
     # `use`, `require` and `eval "require ..."` announce each file to
     # DB::postponed once it is compiled and before it runs.
     my (%wanted, %installed, %loaded_from);
+
+    # A wanted breakpoint is [ID, LINE, CONDITION, [OPERATOR, COUNT], [TEXT,
+    # CODE, TEXT, ...], hits so far]. All but the first two are optional, and
+    # the debugger decides here whether such a breakpoint stops the program
+    # (#8988, #8994, #9000). This maps a loaded file and line to its breakpoints.
+    my %armed;
+    my $decides = sub { grep { defined } @{ $_[0] }[2 .. 4] };
+
+    # What Perl says about code that cannot run, without the place it ran in.
+    my $explain = sub {
+        my ($error) = @_;
+        $error = eval { "$error" };
+        $error = 'unknown error' unless defined $error && length $error;
+        $error =~ s/ at \(eval \d+\).*? line \d+(?:, <[^>]*> (?:line|chunk) \d+)?//g;
+        $error =~ s/\s*Execution of \(eval \d+\).* aborted due to compilation errors\.//s;
+        $error =~ s/\s+/ /g;
+        $error =~ s/^ | ?\.? $//g;
+        utf8::encode($error) if utf8::is_utf8($error);
+        substr $error, 0, 1000;
+    };
+
+    # Why this code does not compile, if so. Names that depend on the place in
+    # the program are checked when the line is reached. Code can need a function
+    # imported by its package or a newer feature, so any combination will do.
+    my $refusal = sub {
+        my ($code, @packages) = @_;
+        my $error;
+        local ($^P, $^W) = (0, 0);
+        local $SIG{__WARN__} = sub { };
+        for my $package (@packages) {
+            for my $feature ('', q{use feature ':all';}) {
+                eval qq{no strict; no warnings; $feature package $package; 0 and do {\n$code\n}; 1}
+                    and return;
+                $error = $@ unless defined $error;
+            }
+        }
+        $explain->($error);
+    };
+
+    # Runs code as the current statement would: with its variables, `use strict`
+    # and features. The program's own handlers don't see what goes wrong here.
+    # An eval inside package DB uses the scope of the code being debugged.
+    our (@dap_scope, $dap_code, $dap_ran);
+    my $scope = q{BEGIN {
+        ($^H, ${^WARNING_BITS}) = @DB::dap_scope[0, 1];
+        %^H = %{ $DB::dap_scope[2] || {} };
+    }};
+    my $evaluate = sub { undef $dap_ran; eval "$usercontext $scope \$DB::dap_ran = 1; $dap_code" };
+
+    # Decides about the breakpoints on the current line. Returns whether to stop.
+    *dap_hit = sub {
+        my $breakpoints = $armed{$filename}{$line} or return 0;
+
+        # The program must not notice that this ran. DB::eval saves these
+        # variables again afterwards.
+        my @program = @saved;
+        my $status  = $?;
+        local $_ = $_;
+        local $.;
+        my $unavailable;
+        local $SIG{__DIE__};
+        local $SIG{__WARN__} = sub { $unavailable = $_[0] if $_[0] =~ /^Variable "[^"]+" is not available/ };
+
+        # Don't stop inside functions that a condition calls.
+        $^D &= ~$db_stop;
+        my $depth = 0;
+        {
+            package DB::Caller;
+            my @frame;
+            while (@frame = caller $depth++) { last if $frame[3] eq 'DB::DB' }
+            @DB::dap_scope = ($frame[8] | 0x100, $closure_warnings, $frame[10]);
+        }
+        my @hits;
+        for my $breakpoint (@$breakpoints) {
+            my ($id, undef, $condition, $count, $message) = @$breakpoint;
+            if (defined $condition) {
+                undef $unavailable;
+                $dap_code = qq{(do {\n$condition\n}) ? 1 : 0};
+                my $holds = $evaluate->(@_);
+                my $error = $holds ? undef : $@ || $unavailable;
+                $tell->("DAP_BREAKPOINT ", $dap_ran ? 'failed' : 'rejected', " $id ", unpack('H*', $explain->($error)), "\n")
+                    if $error && !$breakpoint->[6]++;
+                next unless $holds;
+            }
+            my $hits = ++$breakpoint->[5];
+            next if $count && !$reached{ $count->[0] }->($hits, $count->[1]);
+            if (!$message) {
+                push @hits, $id;
+                next;
+            }
+            my $text = '';
+            for my $part (0 .. @$message - 1) {
+                if ($part % 2 == 0) {
+                    $text .= $message->[$part];
+                    next;
+                }
+                $dap_code = qq{join ' ', map { defined \$_ ? "\$_" : 'undef' } do {\n$message->[$part]\n}};
+                undef $unavailable;
+                my $value = $evaluate->(@_);
+                my $error = defined $value ? $unavailable : $@;
+                if ($error) {
+                    $text .= '<error: ' . $explain->($error) . '>';
+                    next;
+                }
+
+                # Text the program did not decode is usually UTF-8 already.
+                utf8::encode($value) if utf8::is_utf8($value) || !utf8::decode(my $copy = $value);
+                $text .= $value;
+            }
+            $tell->("DAP_BREAKPOINT log $id ", unpack('H*', substr $text, 0, 65536), "\n");
+        }
+        $tell->("DAP_BREAKPOINT hit @hits\n") if @hits;
+        $? = $status;
+        ($@, $!, $^E, $,, $/, $\, $^W) = @program;
+        scalar @hits;
+    };
+
+    # Perl stops at the first statement before it looks at breakpoints. Decide
+    # about those now, then stop here as usual or run on.
+    *dap_start = sub {
+        if (&dap_hit) {
+            (my $text = "$dbline[$line]") =~ s/[\r\n]*\z//;
+            $tell->("${package}::($filename:$line):\t$text\n");
+        }
+        else {
+            unshift @typeahead, 'c';
+        }
+    };
     my $is_source = sub {
         my ($file, $path) = @_;
         $file = "$loaded_from{$file}/$file" if exists $loaded_from{$file};
@@ -174,7 +316,7 @@ const PRELUDE: &str = r#"BEGIN {
         return $one eq $two;
     };
     my $install = sub {
-        my ($file, $path) = @_;
+        my ($file, $path, $is_loading) = @_;
         my @text;
 
         # The program's last-read handle, which its warnings also name.
@@ -184,8 +326,8 @@ const PRELUDE: &str = r#"BEGIN {
             @text = ('', <$source>);
         }
         local *dbline = $main::{"_<$file"};
-        for (@{ $wanted{$path} }) {
-            my ($id, $line) = @$_;
+        for my $breakpoint (@{ $wanted{$path} }) {
+            my ($id, $line, $condition, undef, $message) = @$breakpoint;
 
             # The program may have loaded an older version of the file.
             my ($loaded, $now) = map {
@@ -196,11 +338,27 @@ const PRELUDE: &str = r#"BEGIN {
                 $text;
             } $dbline[$line], $text[$line];
             my $state = $loaded ne $now ? 'changed' : $dbline[$line] == 0 ? 'unbreakable' : 'set';
-            if ($state eq 'set') {
-                break_on_filename_line($file, $line);
-                push @{ $installed{$path} }, [$file, $line];
+            my $reason = '';
+            my @code   = $message ? @$message[grep { $_ % 2 } 0 .. @$message - 1] : ();
+            push @code, $condition if defined $condition;
+
+            # Perl can crash when `eval` runs here while it still loads a file.
+            if ($state eq 'set' && @code && !$is_loading) {
+                my %seen;
+                my @packages = grep { !$seen{$_}++ } 'main',
+                    map { defined $_ && /^\s*(?:package|class)\s+([A-Za-z_][\w:]*)/ ? $1 : () } @dbline;
+                for (@code) {
+                    my $error = $refusal->($_, @packages);
+                    ($state, $reason) = ('invalid', ' ' . unpack 'H*', $error) if defined $error;
+                }
             }
-            print OUT "DAP_BREAKPOINT $id $line $state ", unpack('H*', $file), "\n";
+            if ($state eq 'set') {
+                my $here = $armed{$file}{$line} ||= [];
+                @$here = ((grep { $_ != $breakpoint } @$here), $breakpoint);
+                break_on_filename_line($file, $line, (grep { $decides->($_) } @$here) ? 'package DB; &dap_hit' : 1);
+                push @{ $installed{$path} }, [$file, $line, $breakpoint];
+            }
+            print OUT "DAP_BREAKPOINT $id $line $state ", unpack('H*', $file), "$reason\n";
         }
     };
     # Replaces all breakpoints of one source.
@@ -210,14 +368,29 @@ const PRELUDE: &str = r#"BEGIN {
         local ($@, $!, $_, $,, $\);
         local $SIG{__DIE__};
         for (@{ delete $installed{$path} || [] }) {
-            my ($file, $line) = @$_;
+            my ($file, $line, $breakpoint) = @$_;
+            my $here = $armed{$file}{$line};
+            @$here = grep { $_ != $breakpoint } @$here;
+            next if @$here;
             local *dbline     = $main::{"_<$file"};
             local $filename   = $file;
             delete_breakpoint($line) if $dbline[$line] != 0 && defined $dbline{$line};
         }
-        delete $wanted{$path};
-        push @{ $wanted{$path} }, [splice @breakpoints, 0, 2] while @breakpoints;
-        if ($wanted{$path}) {
+
+        # The client sends all breakpoints of a source to change one of them.
+        # The others keep their hit counts.
+        my $same = sub {
+            my (undef, $line, $condition, $count, $message) = @{ $_[0] };
+            join "\0", $line, map { defined $_ ? "=$_" : '' } $condition, map { $_ ? join("\0", @$_) : undef } $count, $message;
+        };
+        my %hits;
+        push @{ $hits{ $same->($_) } }, $_->[5] for @{ delete $wanted{$path} || [] };
+        if (@breakpoints) {
+            for my $breakpoint (@breakpoints) {
+                $_ = pack 'H*', $_ for grep { defined } $breakpoint->[2], @{ $breakpoint->[4] || [] };
+                $breakpoint->[5] = shift @{ $hits{ $same->($breakpoint) } || [] };
+            }
+            $wanted{$path} = \@breakpoints;
             for my $file (map { substr $_, 2 } grep { /^_</ } keys %main::) {
                 $install->($file, $path) if $is_source->($file, $path);
             }
@@ -236,7 +409,7 @@ const PRELUDE: &str = r#"BEGIN {
             # The program may change directory later.
             $loaded_from{$file} = Cwd::getcwd() unless $file =~ m{^(?:[/\\]|[A-Za-z]:)};
             for my $path (keys %wanted) {
-                $install->($file, $path) if $is_source->($file, $path);
+                $install->($file, $path, 1) if $is_source->($file, $path);
             }
         }
         goto &$postponed;

@@ -54,7 +54,7 @@ Canonical policy: `docs/reference/NATIVE_STACK_POLICY.md`.
 | `server/` | `DapServer`, `DapConfig`, `DapMode` | native server lifecycle |
 | `debug_adapter/` | `DebugAdapter`, `DapMessage` | native request routing, process lifecycle, stepping, frames, variables, evaluate |
 | `protocol.rs` | DAP request/response/event types | DAP wire contracts |
-| `breakpoints.rs` | `BreakpointStore`, `BreakpointRecord` | breakpoint replacement, hit counting, and logpoints |
+| `breakpoints.rs` | `BreakpointStore`, `BreakpointRecord` | breakpoint replacement, and what the debugger said about each one |
 | `breakpoint/` | `AstBreakpointValidator`, `BreakpointValidator` | parser-backed breakpoint truth |
 | `platform/` | Perl/path/environment helpers | cross-platform process setup |
 | `security/` | validation types and functions | path, expression, and timeout boundaries |

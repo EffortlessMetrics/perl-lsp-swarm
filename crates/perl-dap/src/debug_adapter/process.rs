@@ -1,7 +1,6 @@
 //! Process lifecycle management: initialize, launch, attach, disconnect, terminate, restart.
 
 use super::breakpoints::EngineReport;
-use super::logpoint::{DrainStep, LogpointDrain, LogpointStep, PendingLogpoint};
 use super::{
     Arc, BufRead, BufReader, Child, DapEvent, DapMessage, DebugAdapter, DebugSession, DebugState,
     DisconnectArguments, Duration, EngineBreakpointHitOutcome, Instant,
@@ -510,15 +509,10 @@ impl DebugAdapter {
 
         let capabilities = json!({
             "supportsConfigurationDoneRequest": supports_core,
-            // #9578: the four optional breakpoint capability rows fail closed
-            // from the single `backend::capabilities` authority. They are not
+            // #9578: the four optional breakpoint capability rows come from
+            // the single `backend::capabilities` authority. They are not
             // derived from `supports_core`, `dap.breakpoints.*` catalog rows,
-            // maturity, handler presence, or backend method existence: the
-            // runtime contracts (engine resolution/install, condition
-            // enforcement, attributed hit counting, correlated logpoint
-            // output) are unproven on this seam. Per-capability re-enable
-            // gates: #8645 (function), #8988 (conditional), #8994 (hit),
-            // #9000 (logpoint).
+            // maturity, handler presence, or backend method existence.
             "supportsFunctionBreakpoints":
                 crate::backend::capabilities::advertises_function_breakpoints(),
             "supportsConditionalBreakpoints":
@@ -1389,6 +1383,9 @@ impl DebugAdapter {
                         self.install_stored_source_breakpoints(&source_key, &records)
                     })
                     .unwrap_or_default();
+                if !self.has_engine_breakpoint_sync() {
+                    self.report_undecidable_breakpoints();
+                }
                 if installed_source_breakpoints.ambiguous {
                     return Err(if installed_source_breakpoints.cleanup_succeeded {
                         "Debugger session was invalidated because a source breakpoint acknowledgement was ambiguous"
@@ -1954,14 +1951,8 @@ impl DebugAdapter {
             // perl5db-handler suffix line; the suffix is the detection signal,
             // but the message line is the text `exceptionInfo` should serve.
             let mut last_error_message = String::new();
-            // In-flight logpoint value query, if any. A logpoint hit queues a framed
-            // `p` query for the scalars its template mentions; the replies stream back
-            // through this same loop and are folded into the message here (#5045).
-            let mut pending_logpoint: Option<PendingLogpoint> = None;
-            let mut logpoint_marker_id: u64 = 0;
-            // Residual frame lines to filter after a capture is abandoned mid-frame:
-            // (end marker, remaining budget).
-            let mut logpoint_drain: Option<LogpointDrain> = None;
+            // Breakpoints that the debugger says it is about to stop at.
+            let mut reported_hits: Vec<i64> = Vec::new();
             let mut framed_reader_marker: Option<(String, usize)> = None;
             let mut suppress_prompt_after_frame = false;
             // A context line published a stop whose own prompt is still to come.
@@ -1986,11 +1977,6 @@ impl DebugAdapter {
                         // review).
                         operation_broker
                             .settle_all_if_current("debugger_eof", broker_session_generation);
-                        // The debuggee exited mid-query: emit the logpoint with
-                        // whatever values arrived rather than dropping it.
-                        if let Some(pending) = pending_logpoint.take() {
-                            emit_logpoint_messages(sender.as_ref(), &seq, pending.into_messages());
-                        }
                         if let Some(ref sender) = sender {
                             emit_terminated_event(
                                 sender,
@@ -2091,20 +2077,25 @@ impl DebugAdapter {
                         let native_prefix = native_context_pending_prompt
                             && !suppress_prompt_after_frame
                             && prompt_suffix.is_some()
-                            && framed_reader_marker.is_none()
-                            && logpoint_drain.is_none()
-                            && pending_logpoint.is_none();
+                            && framed_reader_marker.is_none();
                         let record_body = prompt_suffix.unwrap_or(trimmed);
                         startup_stop_over |= labelled && prompt_suffix.is_some();
                         if labelled && let Some(report) = EngineReport::parse(record_body) {
-                            if report == EngineReport::Done {
-                                suppress_prompt_after_frame = framed_reader_marker.is_none();
-                            } else if let Some(body) =
-                                report.record(&breakpoints, session_generation)
-                                && let Some(ref sender) = sender
-                                && !emit_event_safe(sender, &seq, "breakpoint", Some(body))
-                            {
-                                break;
+                            match report {
+                                EngineReport::Done => {
+                                    suppress_prompt_after_frame = framed_reader_marker.is_none();
+                                }
+                                EngineReport::Hit(ids) => reported_hits = ids,
+                                report => {
+                                    let events = report.events(&breakpoints, session_generation);
+                                    if let Some(ref sender) = sender
+                                        && !events.into_iter().all(|(event, body)| {
+                                            emit_event_safe(sender, &seq, event, Some(body))
+                                        })
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                             native_context_pending_prompt &= prompt_suffix.is_none();
                             continue;
@@ -2126,74 +2117,6 @@ impl DebugAdapter {
                             normalized_text
                         };
                         tracing::trace!(output = %text, "Debugger output");
-
-                        // Fold logpoint value replies before the line reaches the
-                        // client or the recent-output buffer: those lines are adapter
-                        // framing, not debuggee output.
-                        // A capture abandoned mid-frame leaves the rest of its frame
-                        // still coming. Those lines are adapter framing — late
-                        // `DAPLPV:` replies and the end marker — so keep filtering
-                        // them instead of forwarding protocol noise to the client.
-                        // Bounded so a marker that never arrives cannot swallow real
-                        // debuggee output indefinitely.
-                        if let Some(drain) = logpoint_drain.as_mut() {
-                            // Every line reaching an open drain is swallowed — the
-                            // closing line is the end marker itself, which is adapter
-                            // framing and must not reach the client either. The one
-                            // exception is `Superseded`: that line opens the *next*
-                            // capture's frame, so the drain retires and the line falls
-                            // through to that capture below instead of being eaten.
-                            match drain.observe_line(&capture_text) {
-                                DrainStep::Swallow => continue,
-                                DrainStep::Done => {
-                                    logpoint_drain = None;
-                                    continue;
-                                }
-                                DrainStep::Superseded => {
-                                    logpoint_drain = None;
-                                }
-                            }
-                        }
-
-                        if let Some(pending) = pending_logpoint.as_mut() {
-                            // Deliberately `capture_text`, not `analysis_text` and not
-                            // `sanitized_text`. `normalize_debugger_output_line`
-                            // truncates the line to whatever follows the *last*
-                            // `DB<...>` token, so a value whose own text contains
-                            // `DB<4>` would lose its `DAPLPV:` prefix and be mistaken
-                            // for framing noise. `sanitized_text` is built from the
-                            // `trim_end()`-ed line and would eat trailing spaces or
-                            // tabs that belong to the value itself — the regression
-                            // `test_logpoint_preserves_trailing_whitespace_in_values`
-                            // guards. The capture only needs ANSI stripped; its own
-                            // markers frame it.
-                            let step = pending.observe_line(&capture_text);
-                            if matches!(
-                                step,
-                                LogpointStep::Finished
-                                    | LogpointStep::Abandoned
-                                    | LogpointStep::AbandonedInFrame
-                            ) && let Some(pending) = pending_logpoint.take()
-                            {
-                                if matches!(step, LogpointStep::AbandonedInFrame) {
-                                    logpoint_drain =
-                                        Some(LogpointDrain::new(pending.end_marker().to_string()));
-                                }
-                                emit_logpoint_messages(
-                                    sender.as_ref(),
-                                    &seq,
-                                    pending.into_messages(),
-                                );
-                            }
-                            if matches!(
-                                step,
-                                LogpointStep::Consumed
-                                    | LogpointStep::Finished
-                                    | LogpointStep::AbandonedInFrame
-                            ) {
-                                continue;
-                            }
-                        }
 
                         {
                             let mut output = lock_or_recover(
@@ -2364,6 +2287,11 @@ impl DebugAdapter {
                                 && current_line > 0;
                         }
 
+                        let hits = if native_context_updated {
+                            std::mem::take(&mut reported_hits)
+                        } else {
+                            Vec::new()
+                        };
                         if native_context_updated {
                             if native_context_has_source {
                                 native_context_file = current_file.clone();
@@ -2490,7 +2418,6 @@ impl DebugAdapter {
                             let mut should_emit_stopped = false;
                             let mut should_auto_continue = false;
                             let mut stop_reason = "step".to_string();
-                            let mut logpoint_messages: Vec<String> = Vec::new();
                             let mut hit_breakpoint_ids = Vec::new();
 
                             // Snapshot source authority before acquiring the session lock.
@@ -2600,6 +2527,7 @@ impl DebugAdapter {
                                                 observed_workspace_root.as_deref(),
                                                 &debuggee_cwd,
                                                 session_generation,
+                                                &hits,
                                             )
                                         } else {
                                             EngineBreakpointHitOutcome::default()
@@ -2623,106 +2551,10 @@ impl DebugAdapter {
                                             s.reader_stop_epoch =
                                                 s.reader_stop_epoch.saturating_add(1);
                                         } else if breakpoint_outcome.matched {
-                                            logpoint_messages = breakpoint_outcome.log_messages;
-
-                                            // The debugger is at a prompt right now, so
-                                            // this is the one moment the referenced
-                                            // scalars can be read. Queue the framed
-                                            // query ahead of any resume command; the
-                                            // replies are folded in at the top of this
-                                            // loop and the message is emitted then
-                                            // instead of below (#5045).
-                                            // Every branch below either hands the messages
-                                            // back to `logpoint_messages` for immediate
-                                            // emission or moves them into the capture that
-                                            // will emit them; none may drop them.
-                                            logpoint_messages = match PendingLogpoint::new(
-                                                logpoint_marker_id,
-                                                std::mem::take(&mut logpoint_messages),
-                                            ) {
-                                                // Nothing to resolve: the templates are
-                                                // already their own final text.
-                                                Err(templates) => templates,
-                                                Ok(pending) => {
-                                                    logpoint_marker_id =
-                                                        logpoint_marker_id.saturating_add(1);
-                                                    match s.process.stdin.as_mut() {
-                                                        Some(stdin) => {
-                                                            for command in pending.query_commands()
-                                                            {
-                                                                let _ = stdin
-                                                                    .write_all(command.as_bytes());
-                                                            }
-                                                            let _ = stdin.flush();
-                                                            let new_begin =
-                                                                pending.begin_marker().to_string();
-                                                            // A drain already open is
-                                                            // filtering an even earlier
-                                                            // capture's residue. Tell it
-                                                            // where this frame starts so it
-                                                            // retires instead of eating it.
-                                                            if let Some(drain) =
-                                                                logpoint_drain.as_mut()
-                                                            {
-                                                                drain.supersede_with(&new_begin);
-                                                            }
-                                                            // A hit seen while an earlier
-                                                            // capture is still open would
-                                                            // otherwise drop that capture's
-                                                            // messages on the floor. Emit
-                                                            // what it resolved so far
-                                                            // instead of losing it, and keep
-                                                            // filtering its residual frame:
-                                                            // its late `DAPLPV:` replies and
-                                                            // its end marker are still in
-                                                            // flight and would otherwise
-                                                            // reach the client as debuggee
-                                                            // stdout.
-                                                            match pending_logpoint.replace(pending)
-                                                            {
-                                                                Some(previous) => {
-                                                                    let mut drain =
-                                                                        LogpointDrain::new(
-                                                                            previous
-                                                                                .end_marker()
-                                                                                .to_string(),
-                                                                        );
-                                                                    drain
-                                                                        .supersede_with(&new_begin);
-                                                                    logpoint_drain = Some(drain);
-                                                                    previous.into_messages()
-                                                                }
-                                                                None => Vec::new(),
-                                                            }
-                                                        }
-                                                        // No stdin to ask on: emit the raw
-                                                        // templates rather than nothing.
-                                                        None => pending.into_messages(),
-                                                    }
-                                                }
-                                            };
-
-                                            if breakpoint_outcome.should_stop {
-                                                stop_reason = "breakpoint".to_string();
-                                                s.state = DebugState::Stopped;
-                                                s.reader_stop_epoch =
-                                                    s.reader_stop_epoch.saturating_add(1);
-                                            } else if resume_mode == ResumeMode::Pause {
-                                                // The interrupt wins over a breakpoint
-                                                // that would only have logged.
-                                                stop_reason = "pause".to_string();
-                                                s.state = DebugState::Stopped;
-                                                s.reader_stop_epoch =
-                                                    s.reader_stop_epoch.saturating_add(1);
-                                            } else {
-                                                if let Some(stdin) = s.process.stdin.as_mut() {
-                                                    let _ = stdin.write_all(b"c\n");
-                                                    let _ = stdin.flush();
-                                                }
-                                                s.state = DebugState::Running;
-                                                s.last_resume_mode = ResumeMode::Continue;
-                                                should_auto_continue = true;
-                                            }
+                                            stop_reason = "breakpoint".to_string();
+                                            s.state = DebugState::Stopped;
+                                            s.reader_stop_epoch =
+                                                s.reader_stop_epoch.saturating_add(1);
                                         } else if matches!(resume_mode, ResumeMode::RunToBreakpoint)
                                             // Perl stops nowhere without a reason after its
                                             // first prompt, for example at `$DB::single = 1`
@@ -2786,10 +2618,6 @@ impl DebugAdapter {
                                     continue;
                                 }
                             };
-
-                            // Empty when a value query was queued instead: those messages
-                            // are emitted once the framed replies arrive.
-                            emit_logpoint_messages(sender.as_ref(), &seq, logpoint_messages);
 
                             if should_auto_continue {
                                 continue;
@@ -3040,12 +2868,6 @@ impl DebugAdapter {
                         // stale-reader reason.
                         operation_broker
                             .settle_all_if_current("read_error", broker_session_generation);
-                        // Same contract as the EOF arm above: a read failure during a
-                        // framed value query must still surface the logpoint with
-                        // whatever values arrived, not swallow it.
-                        if let Some(pending) = pending_logpoint.take() {
-                            emit_logpoint_messages(sender.as_ref(), &seq, pending.into_messages());
-                        }
                         // Send termination event before exiting
                         if let Some(ref sender) = sender {
                             emit_terminated_event(
@@ -3979,6 +3801,10 @@ impl DebugAdapter {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
+        // The debugger decides whether a conditional breakpoint on the first
+        // statement stops there.
+        let engine_decides = self.has_engine_breakpoint_sync()
+            && self.breakpoints.has_breakpoint_decided_by_engine();
         let mut startup_breakpoint_ids = Vec::new();
         let mut startup_thread_id = None;
         let startup_generation = self.current_session_generation();
@@ -3988,6 +3814,7 @@ impl DebugAdapter {
             && let Some(stdin) = session.process.stdin.as_mut()
         {
             if !stop_on_entry
+                && !engine_decides
                 && session.initial_stop_pending
                 && let Some(frame) = session.stack_frames.first().cloned()
             {
@@ -3998,8 +3825,9 @@ impl DebugAdapter {
                     startup_workspace.as_deref(),
                     &session.debuggee_cwd,
                     startup_generation,
+                    &[],
                 );
-                if outcome.should_stop {
+                if outcome.matched {
                     startup_breakpoint_ids = outcome.hit_breakpoint_ids;
                     startup_thread_id = Some(session.thread_id);
                     session.state = DebugState::Stopped;
@@ -4032,7 +3860,8 @@ impl DebugAdapter {
                 session.last_resume_mode = ResumeMode::RunToBreakpoint;
                 *lock_or_recover(&self.resumed_at, "debug_adapter.resumed_at") =
                     Some(Instant::now());
-                let _ = stdin.write_all(b"c\n");
+                let run: &[u8] = if engine_decides { b"package DB; &dap_start\n" } else { b"c\n" };
+                let _ = stdin.write_all(run);
                 let _ = stdin.flush();
             }
         }
@@ -4344,23 +4173,6 @@ fn terminated_delivery_is_current(
     let Some(expected) = expected_generation else { return true };
     let state = lock_or_recover(termination_state, "debug_adapter.termination_state");
     state.generation == expected
-}
-
-/// Emit interpolated logpoint text on the debug console.
-fn emit_logpoint_messages(sender: Option<&EventSender>, seq: &Mutex<i64>, messages: Vec<String>) {
-    let Some(sender) = sender else {
-        return;
-    };
-    for message in messages {
-        let _ = sender.send_event(
-            seq,
-            "output",
-            Some(json!({
-                "category": "console",
-                "output": format!("{message}\n")
-            })),
-        );
-    }
 }
 
 pub(super) fn emit_terminated_event(
