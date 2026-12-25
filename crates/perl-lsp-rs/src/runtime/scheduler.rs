@@ -54,6 +54,11 @@ use std::sync::{
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
+#[cfg(feature = "workspace")]
+use crate::runtime::readiness::references_index_readiness_policy;
+#[cfg(feature = "workspace")]
+use crate::runtime::readiness::set_references_warmup_already_waited;
+
 use super::{LspServer, outbound::OutboundSender};
 
 // =========================================================================
@@ -329,6 +334,7 @@ const QUEUE_CAPACITY: usize = 64;
 
 /// Number of concurrent read-pool workers.
 const READ_WORKERS: usize = 4;
+const REFERENCES_METHOD: &str = "textDocument/references";
 
 /// Mutation/lifecycle request tagged with its ingress-order sequence number.
 struct QueuedMutation {
@@ -337,6 +343,14 @@ struct QueuedMutation {
     /// Wall-clock instant the request was enqueued, used only to measure
     /// `scheduler.mutation_wait` (queue latency) when `PERL_LSP_TIMING` is on.
     enqueued: std::time::Instant,
+}
+
+/// The references warm-up lane `dispatch_one` may hand a read to: the set
+/// that owns warm-up waits, and the channel that returns a warmed read to the
+/// dispatch queue. Grouped so `dispatch_one` stays within the argument limit.
+struct ReferencesWarmup<'a> {
+    warming: &'a mut JoinSet<()>,
+    requeue_tx: &'a tokio::sync::mpsc::Sender<QueuedRead>,
 }
 
 /// Read-only request with priority metadata for ordered dispatch.
@@ -360,6 +374,9 @@ struct QueuedRead {
     /// generation observed at ingress so the dispatcher can detect that
     /// the document moved on before this read had a chance to run.
     freshness: Option<ReadFreshness>,
+    /// When true, reference-index warm-up already ran outside read-worker
+    /// capacity (#16700).
+    references_warmup_precompleted: bool,
 }
 
 /// Re-capture freshness after prior mutations when ingress could not see the
@@ -576,6 +593,7 @@ impl Scheduler {
             arrival_seq,
             dedup_key,
             freshness,
+            references_warmup_precompleted: false,
         });
         admission.armed = false;
         Ok(())
@@ -708,8 +726,13 @@ impl Scheduler {
         mutation_seq_done: Arc<AtomicU64>,
         mutation_notify: Arc<Notify>,
     ) {
+        let (requeue_tx, mut requeue_rx) = tokio::sync::mpsc::channel(QUEUE_CAPACITY);
         let permits = Arc::new(Semaphore::new(READ_WORKERS));
         let mut in_flight = JoinSet::new();
+        // References warm-up waits run off the read permits (#16700) but are
+        // still dispatcher-owned, so shutdown drains them instead of dropping
+        // the requeue receiver under a request that has not been answered.
+        let mut warming: JoinSet<()> = JoinSet::new();
 
         // Priority queue: highest-priority (lowest value) requests pop first.
         let mut pending: BinaryHeap<QueuedRead> = BinaryHeap::new();
@@ -721,50 +744,57 @@ impl Scheduler {
         const DEDUP_MAP_CAP: usize = 4096;
         let mut latest_seq: HashMap<RequestDedupKey, u64> = HashMap::new();
 
+        let mut ingress_closed = false;
+
+        let track_and_enqueue = |pending: &mut BinaryHeap<QueuedRead>,
+                                 latest_seq: &mut HashMap<RequestDedupKey, u64>,
+                                 queued: QueuedRead| {
+            if let Some(ref key) = queued.dedup_key {
+                if latest_seq.len() >= DEDUP_MAP_CAP {
+                    latest_seq.clear();
+                }
+                latest_seq
+                    .entry(key.clone())
+                    .and_modify(|seq| {
+                        if queued.arrival_seq > *seq {
+                            *seq = queued.arrival_seq;
+                        }
+                    })
+                    .or_insert(queued.arrival_seq);
+            }
+            pending.push(queued);
+        };
+
         loop {
-            // Drain all currently available messages into the priority heap
+            // Drain all currently available ingress and warm-up requeue messages
             // before committing to one, giving priority re-ordering a chance
             // to work even under burst traffic.
-            loop {
-                match rx.try_recv() {
-                    Ok(queued) => {
-                        // Track latest arrival_seq for dedup keys.
-                        if let Some(ref key) = queued.dedup_key {
-                            // Evict the entire map when it exceeds the cap to
-                            // prevent unbounded growth (#5032 item 1).
-                            if latest_seq.len() >= DEDUP_MAP_CAP {
-                                latest_seq.clear();
-                            }
-                            latest_seq
-                                .entry(key.clone())
-                                .and_modify(|seq| {
-                                    if queued.arrival_seq > *seq {
-                                        *seq = queued.arrival_seq;
-                                    }
-                                })
-                                .or_insert(queued.arrival_seq);
+            if !ingress_closed {
+                loop {
+                    match rx.try_recv() {
+                        Ok(queued) => track_and_enqueue(&mut pending, &mut latest_seq, queued),
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                            ingress_closed = true;
+                            break;
                         }
-                        pending.push(queued);
-                    }
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        // Channel closed — drain whatever is left in pending.
-                        while let Some(queued) = pending.pop() {
-                            Self::dispatch_one(
-                                queued,
-                                &latest_seq,
-                                &permits,
-                                &mut in_flight,
-                                &server,
-                                &mutation_seq_done,
-                                &mutation_notify,
-                            )
-                            .await;
-                        }
-                        while in_flight.join_next().await.is_some() {}
-                        return;
                     }
                 }
+            }
+            while let Ok(queued) = requeue_rx.try_recv() {
+                track_and_enqueue(&mut pending, &mut latest_seq, queued);
+            }
+
+            // Reap finished warm-ups so the set does not grow over a session.
+            while warming.try_join_next().is_some() {}
+
+            if ingress_closed
+                && pending.is_empty()
+                && requeue_rx.is_empty()
+                && in_flight.is_empty()
+                && warming.is_empty()
+            {
+                return;
             }
 
             if let Some(queued) = pending.pop() {
@@ -773,6 +803,7 @@ impl Scheduler {
                     &latest_seq,
                     &permits,
                     &mut in_flight,
+                    ReferencesWarmup { warming: &mut warming, requeue_tx: &requeue_tx },
                     &server,
                     &mutation_seq_done,
                     &mutation_notify,
@@ -784,29 +815,36 @@ impl Scheduler {
                         break;
                     }
                 }
-            } else {
-                // Heap is empty — block until a new message arrives.
-                match rx.recv().await {
-                    Some(queued) => {
-                        if let Some(ref key) = queued.dedup_key {
-                            if latest_seq.len() >= DEDUP_MAP_CAP {
-                                latest_seq.clear();
-                            }
-                            latest_seq
-                                .entry(key.clone())
-                                .and_modify(|seq| {
-                                    if queued.arrival_seq > *seq {
-                                        *seq = queued.arrival_seq;
-                                    }
-                                })
-                                .or_insert(queued.arrival_seq);
+            } else if ingress_closed {
+                // Shutdown with nothing pending: wait for in-flight work or a
+                // warm-up to finish, and keep receiving requeues meanwhile. A
+                // warm-up requeues before its task finishes, so joining warm-ups
+                // without receiving would deadlock once more holds than the
+                // requeue channel's capacity are waiting to send. The dispatcher
+                // keeps its own `requeue_tx`, so `recv` cannot return `None`, and
+                // the exit check above returns once all three are empty.
+                tokio::select! {
+                    _ = in_flight.join_next(), if !in_flight.is_empty() => {}
+                    _ = warming.join_next(), if !warming.is_empty() => {}
+                    requeued = requeue_rx.recv() => {
+                        if let Some(queued) = requeued {
+                            track_and_enqueue(&mut pending, &mut latest_seq, queued);
                         }
-                        pending.push(queued);
                     }
-                    None => {
-                        // Channel closed.
-                        while in_flight.join_next().await.is_some() {}
-                        return;
+                }
+            } else {
+                // Heap is empty — block until ingress or warm-up requeue delivers work.
+                tokio::select! {
+                    ingress = rx.recv(), if !ingress_closed => {
+                        match ingress {
+                            Some(queued) => track_and_enqueue(&mut pending, &mut latest_seq, queued),
+                            None => ingress_closed = true,
+                        }
+                    }
+                    requeued = requeue_rx.recv() => {
+                        if let Some(queued) = requeued {
+                            track_and_enqueue(&mut pending, &mut latest_seq, queued);
+                        }
                     }
                 }
             }
@@ -1007,6 +1045,44 @@ impl Scheduler {
         Self::send_response(&server.outbound, cancelled_response);
     }
 
+    fn send_client_cancelled(
+        server: &Arc<LspServer>,
+        id: Option<JsonRpcId>,
+        method: &str,
+        message: &str,
+    ) {
+        let cancelled_response = JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: REQUEST_CANCELLED,
+                message: format!("{message} ({method})"),
+                data: None,
+            }),
+        };
+        Self::send_response(&server.outbound, cancelled_response);
+    }
+
+    async fn wait_for_mutation_barrier(
+        wait_for_seq: u64,
+        mutation_seq_done: &Arc<AtomicU64>,
+        mutation_notify: &Arc<Notify>,
+    ) {
+        if wait_for_seq == 0 {
+            return;
+        }
+        let notified = mutation_notify.notified();
+        tokio::pin!(notified);
+        loop {
+            if mutation_seq_done.load(Ordering::SeqCst) >= wait_for_seq {
+                break;
+            }
+            notified.as_mut().await;
+            notified.set(mutation_notify.notified());
+        }
+    }
+
     /// Dispatch a single read request, cancelling it if it becomes stale
     /// before execution or before its response is delivered.
     async fn dispatch_one(
@@ -1014,10 +1090,14 @@ impl Scheduler {
         latest_seq: &HashMap<RequestDedupKey, u64>,
         permits: &Arc<Semaphore>,
         in_flight: &mut JoinSet<()>,
+        warmup: ReferencesWarmup<'_>,
         server: &Arc<LspServer>,
         mutation_seq_done: &Arc<AtomicU64>,
         mutation_notify: &Arc<Notify>,
     ) {
+        let ReferencesWarmup { warming, requeue_tx } = warmup;
+        #[cfg(not(feature = "workspace"))]
+        let _ = (warming, requeue_tx);
         let refresh_after_barrier = refresh_after_mutation_barrier(&queued);
 
         // Stale check 1: position dedupe — newer same-position request supersedes.
@@ -1050,6 +1130,86 @@ impl Scheduler {
             return;
         }
 
+        #[cfg(feature = "workspace")]
+        if queued.request.method == REFERENCES_METHOD && !queued.references_warmup_precompleted {
+            Self::wait_for_mutation_barrier(
+                queued.wait_for_seq,
+                mutation_seq_done,
+                mutation_notify,
+            )
+            .await;
+
+            let refresh = refresh_after_mutation_barrier(&queued);
+            let mut warm_queued = queued;
+            if refresh {
+                warm_queued.freshness =
+                    Self::refresh_read_freshness(server, warm_queued.freshness.as_ref());
+            }
+            if let Some(reason) = Self::stale_read_reason(server, warm_queued.freshness.as_ref()) {
+                if let Some(id) = warm_queued.request.id.as_ref() {
+                    server.clear_request_pending(id);
+                }
+                Self::send_cancellation(
+                    server,
+                    warm_queued.request.id,
+                    &warm_queued.request.method,
+                    reason,
+                );
+                return;
+            }
+
+            let server = Arc::clone(server);
+            let requeue_tx = requeue_tx.clone();
+            warming.spawn(async move {
+                let request_id = warm_queued.request.id.clone();
+                let method = warm_queued.request.method.clone();
+                let warm = tokio::task::spawn_blocking({
+                    let server = Arc::clone(&server);
+                    let request_id = request_id.clone();
+                    move || {
+                        let cancelled =
+                            || request_id.as_ref().is_some_and(|id| server.is_cancelled(id));
+                        server.check_index_readiness_with_cancellation(
+                            references_index_readiness_policy(),
+                            Some(&cancelled),
+                        )
+                    }
+                })
+                .await;
+
+                let warm_cancelled = match warm {
+                    Ok(outcome) => {
+                        request_id.as_ref().is_some_and(|id| server.is_cancelled(id))
+                            || outcome.reason() == "request cancelled during readiness wait"
+                    }
+                    Err(_) => true,
+                };
+
+                if warm_cancelled {
+                    if let Some(id) = request_id.as_ref() {
+                        server.clear_request_pending(id);
+                        server.cancel_clear(id);
+                    }
+                    Self::send_client_cancelled(
+                        &server,
+                        request_id,
+                        &method,
+                        "Request cancelled during references warm-up wait",
+                    );
+                    return;
+                }
+
+                let mut requeued = warm_queued;
+                requeued.references_warmup_precompleted = true;
+                if requeue_tx.send(requeued).await.is_err()
+                    && let Some(id) = request_id.as_ref()
+                {
+                    server.clear_request_pending(id);
+                }
+            });
+            return;
+        }
+
         let permit = match Arc::clone(permits).acquire_owned().await {
             Ok(permit) => permit,
             Err(_) => {
@@ -1072,6 +1232,7 @@ impl Scheduler {
         let mut freshness = queued.freshness.clone();
         let method = queued.request.method.clone();
         let id = queued.request.id.clone();
+        let references_warmup_precompleted = queued.references_warmup_precompleted;
 
         in_flight.spawn(async move {
             let _permit = permit;
@@ -1124,6 +1285,24 @@ impl Scheduler {
                     let handler_server = Arc::clone(&srv);
                     move || {
                         let _pending_guard = pending_guard;
+                        // The flag is thread-local on a reused blocking-pool
+                        // thread: set it for exactly this request and clear it
+                        // after, so no later request on the thread skips its wait.
+                        // A drop guard also clears it if the handler panics.
+                        #[cfg(feature = "workspace")]
+                        struct ClearWarmupFlag;
+                        #[cfg(feature = "workspace")]
+                        impl Drop for ClearWarmupFlag {
+                            fn drop(&mut self) {
+                                set_references_warmup_already_waited(false);
+                            }
+                        }
+                        #[cfg(feature = "workspace")]
+                        set_references_warmup_already_waited(references_warmup_precompleted);
+                        #[cfg(feature = "workspace")]
+                        let _clear = ClearWarmupFlag;
+                        #[cfg(not(feature = "workspace"))]
+                        let _ = references_warmup_precompleted;
                         handler_server.handle_request(queued.request)
                     }
                 },
@@ -1496,6 +1675,7 @@ mod tests {
             arrival_seq,
             dedup_key: None,
             freshness: None,
+            references_warmup_precompleted: false,
         }
     }
 
@@ -1669,6 +1849,7 @@ mod tests {
             arrival_seq,
             dedup_key,
             freshness,
+            references_warmup_precompleted: false,
         }
     }
 
@@ -1695,6 +1876,7 @@ mod tests {
             arrival_seq,
             dedup_key,
             freshness,
+            references_warmup_precompleted: false,
         }
     }
 
@@ -1884,6 +2066,7 @@ mod tests {
             arrival_seq: 1,
             dedup_key: extract_dedup_key("textDocument/hover", Some(&params), priority),
             freshness: extract_freshness(&server, "textDocument/hover", Some(&params), priority),
+            references_warmup_precompleted: false,
         };
 
         assert!(refresh_after_mutation_barrier(&queued));
@@ -2080,12 +2263,14 @@ mod tests {
         let mutation_seq_done = Arc::new(AtomicU64::new(0));
         let mutation_notify = Arc::new(Notify::new());
         let latest_seq = HashMap::new();
+        let (read_tx, _read_rx) = tokio::sync::mpsc::channel(8);
 
         Scheduler::dispatch_one(
             queued,
             &latest_seq,
             &one_permit,
             &mut in_flight,
+            ReferencesWarmup { warming: &mut JoinSet::new(), requeue_tx: &read_tx },
             &server,
             &mutation_seq_done,
             &mutation_notify,
@@ -2226,12 +2411,14 @@ mod tests {
         let mutation_seq_done = Arc::new(AtomicU64::new(0));
         let mutation_notify = Arc::new(Notify::new());
         let latest_seq = HashMap::new();
+        let (read_tx, _read_rx) = tokio::sync::mpsc::channel(8);
 
         Scheduler::dispatch_one(
             queued,
             &latest_seq,
             &one_permit,
             &mut in_flight,
+            ReferencesWarmup { warming: &mut JoinSet::new(), requeue_tx: &read_tx },
             &server,
             &mutation_seq_done,
             &mutation_notify,
@@ -2281,12 +2468,14 @@ mod tests {
         let mutation_seq_done = Arc::new(AtomicU64::new(0));
         let mutation_notify = Arc::new(Notify::new());
         let latest_seq = HashMap::new();
+        let (read_tx, _read_rx) = tokio::sync::mpsc::channel(8);
 
         Scheduler::dispatch_one(
             queued,
             &latest_seq,
             &one_permit,
             &mut in_flight,
+            ReferencesWarmup { warming: &mut JoinSet::new(), requeue_tx: &read_tx },
             &server,
             &mutation_seq_done,
             &mutation_notify,
@@ -2335,12 +2524,14 @@ mod tests {
         let mutation_seq_done = Arc::new(AtomicU64::new(0));
         let mutation_notify = Arc::new(Notify::new());
         let latest_seq = HashMap::new();
+        let (read_tx, _read_rx) = tokio::sync::mpsc::channel(8);
 
         Scheduler::dispatch_one(
             queued,
             &latest_seq,
             &one_permit,
             &mut in_flight,
+            ReferencesWarmup { warming: &mut JoinSet::new(), requeue_tx: &read_tx },
             &server,
             &mutation_seq_done,
             &mutation_notify,
@@ -2360,6 +2551,151 @@ mod tests {
         }
         if response.pointer("/error/code").is_some() {
             return Err(format!("fresh inline completion must not be cancelled: {response}").into());
+        }
+        Ok(())
+    }
+
+    /// #16700: a references request held in warm-up honors `$/cancelRequest`
+    /// while the index is still building, and one still held when ingress
+    /// closes is drained by shutdown and answered exactly once.
+    #[cfg(feature = "workspace")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // Serializes the process-global readiness wait observer (#15016).
+    #[allow(clippy::await_holding_lock)]
+    async fn references_warmup_honors_cancel_and_is_drained_on_shutdown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::runtime::readiness::readiness_wait_path_test_lock();
+        let (server, output, writes) = server_with_signalled_output();
+        initialize_scheduler_test_server(&server)?;
+        let uri = "file:///refs-warmup-shutdown.pl";
+        let text = "sub probe { 1 }\nprobe();\n";
+        server.test_apply_did_open(uri, text, 1)?;
+        server.test_index_file_in_building_state(uri, text)?;
+        server.test_simulate_indexing_start();
+        output.lock().clear();
+
+        let references = |id: i64| JsonRpcRequest {
+            _jsonrpc: "2.0".to_string(),
+            id: Some(JsonRpcId::Integer(id)),
+            method: "textDocument/references".to_string(),
+            params: Some(serde_json::json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 1, "character": 1 },
+                "context": { "includeDeclaration": true }
+            })),
+        };
+        let scheduler = Scheduler::new(Arc::clone(&server));
+
+        // Cancel while held: the answer is REQUEST_CANCELLED, before release.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        server.test_notify_index_ready_wait_entered(entered_tx);
+        scheduler.send_read(references(41)).await.map_err(|()| "send_read 41")?;
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await??;
+        server.cancel_mark(&JsonRpcId::Integer(41));
+        let cancelled = wait_for_response_id(&output, &writes, 41)?;
+        if cancelled.pointer("/error/code").and_then(serde_json::Value::as_i64)
+            != Some(i64::from(REQUEST_CANCELLED))
+        {
+            return Err(format!("cancel during warm-up must answer cancelled: {cancelled}").into());
+        }
+
+        // Still held when ingress closes: shutdown must wait and answer it.
+        scheduler.send_read(references(42)).await.map_err(|()| "send_read 42")?;
+        let release_server = Arc::clone(&server);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            release_server.test_simulate_indexing_complete();
+        });
+        scheduler.shutdown().await;
+        release.join().map_err(|_| "release thread panicked")?;
+        let answered = wait_for_response_id(&output, &writes, 42)?;
+        if answered.get("error").is_some() || answered.get("result").is_none() {
+            return Err(format!("held references must be answered at shutdown: {answered}").into());
+        }
+        let bytes = String::from_utf8_lossy(&output.lock()).into_owned();
+        if bytes.matches("\"id\":42").count() != 1 {
+            return Err(format!("held references must be answered exactly once: {bytes}").into());
+        }
+        Ok(())
+    }
+
+    /// More warm-up holds than the requeue channel holds must not deadlock
+    /// shutdown: the dispatcher keeps receiving requeues while it waits for
+    /// warm-ups, and every held request is answered once.
+    #[cfg(feature = "workspace")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // Serializes the process-global readiness wait observer (#15016).
+    #[allow(clippy::await_holding_lock)]
+    async fn references_warmup_shutdown_drains_more_holds_than_requeue_capacity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::runtime::readiness::readiness_wait_path_test_lock();
+        let (server, output, _writes) = server_with_signalled_output();
+        initialize_scheduler_test_server(&server)?;
+        let uri = "file:///refs-warmup-many.pl";
+        let text = "sub probe { 1 }\nprobe();\n";
+        server.test_apply_did_open(uri, text, 1)?;
+        server.test_index_file_in_building_state(uri, text)?;
+        server.test_simulate_indexing_start();
+        output.lock().clear();
+
+        let holds = QUEUE_CAPACITY + 16;
+        let scheduler = Scheduler::new(Arc::clone(&server));
+        for n in 0..holds {
+            let id = 1000 + i64::try_from(n)?;
+            scheduler
+                .send_read(JsonRpcRequest {
+                    _jsonrpc: "2.0".to_string(),
+                    id: Some(JsonRpcId::Integer(id)),
+                    method: "textDocument/references".to_string(),
+                    params: Some(serde_json::json!({
+                        "textDocument": { "uri": uri },
+                        // Distinct positions, so position dedupe keeps every hold.
+                        "position": { "line": n, "character": 0 },
+                        "context": { "includeDeclaration": true }
+                    })),
+                })
+                .await
+                .map_err(|()| "send_read")?;
+        }
+
+        let release_server = Arc::clone(&server);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            release_server.test_simulate_indexing_complete();
+        });
+        let drained =
+            tokio::time::timeout(std::time::Duration::from_secs(20), scheduler.shutdown()).await;
+        release.join().map_err(|_| "release thread panicked")?;
+        if drained.is_err() {
+            return Err(format!("shutdown deadlocked with {holds} warm-up holds").into());
+        }
+
+        // Responses go through the outbound writer; give it time to flush.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let bytes = loop {
+            let bytes = String::from_utf8_lossy(&output.lock()).into_owned();
+            let all_present = (0..holds).all(|n| bytes.contains(&format!("\"id\":{}", 1000 + n)));
+            if all_present || std::time::Instant::now() >= deadline {
+                break bytes;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        // The outbound queue holds OUTBOUND_CAPACITY responses; a burst past
+        // it while the writer lags is refused as a delivery failure (the
+        // existing backpressure teardown), not silently dropped. So a missing
+        // answer is acceptable only together with that recorded failure.
+        for n in 0..holds {
+            let id = 1000 + n;
+            let count = bytes.matches(&format!("\"id\":{id}")).count();
+            if count > 1 {
+                return Err(format!("request {id} answered {count} times after shutdown").into());
+            }
+            if count == 0 && !server.response_delivery_failed() {
+                return Err(format!("request {id} unanswered with no delivery failure").into());
+            }
         }
         Ok(())
     }
@@ -2400,6 +2736,7 @@ mod tests {
         let mutation_seq_done = Arc::new(AtomicU64::new(0));
         let mutation_notify = Arc::new(Notify::new());
         let latest_seq = HashMap::new();
+        let (read_tx, _read_rx) = tokio::sync::mpsc::channel(8);
         let stale_count = stale_reads.len();
 
         for queued in stale_reads {
@@ -2410,6 +2747,7 @@ mod tests {
                     &latest_seq,
                     &zero_permits,
                     &mut in_flight,
+                    ReferencesWarmup { warming: &mut JoinSet::new(), requeue_tx: &read_tx },
                     &server,
                     &mutation_seq_done,
                     &mutation_notify,
@@ -2429,6 +2767,7 @@ mod tests {
             &latest_seq,
             &one_permit,
             &mut in_flight,
+            ReferencesWarmup { warming: &mut JoinSet::new(), requeue_tx: &read_tx },
             &server,
             &mutation_seq_done,
             &mutation_notify,
