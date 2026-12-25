@@ -5,6 +5,7 @@ use crate::perl_critic::{
     NativeCriticRegistry,
 };
 use crate::perl_remediation::PERL_REMEDIATION;
+use crate::util::command_timeout::{CommandFailure, run_command_once};
 #[cfg(not(target_arch = "wasm32"))]
 use perl_lsp_rs_core::config::PerlOracleEnv;
 use perl_lsp_rs_core::config::{CriticEngine, WorkspaceConfig};
@@ -521,7 +522,19 @@ impl ExecuteCommandProvider {
         }
     }
 
+    /// Run `ext_path` with one runner. `Err` means the runner never started, so the
+    /// caller may try the next one. A run that started and was then stopped is a
+    /// result: trying another runner would execute the test a second time (#19869).
     pub(crate) fn run_test_command(&self, command: &str, ext_path: &Path) -> Result<Value, String> {
+        self.run_test_command_within(command, ext_path, 30)
+    }
+
+    pub(crate) fn run_test_command_within(
+        &self,
+        command: &str,
+        ext_path: &Path,
+        timeout_secs: u64,
+    ) -> Result<Value, String> {
         // Resolve the bare program name to an absolute PATH-searched path before
         // passing it to Command::new.  On Windows, Command::new(bare_name)
         // triggers CreateProcess's CWD-first search — a planted perl.exe/yath.exe/
@@ -535,15 +548,20 @@ impl ExecuteCommandProvider {
         let resolved_command = command.to_string();
 
         let mut cmd = Command::new(&resolved_command);
-        if command == "perl" {
-            cmd.arg("--").arg(ext_path.as_os_str());
-        } else {
-            cmd.arg("-v").arg("--").arg(ext_path.as_os_str());
-        }
+        match command {
+            "perl" => cmd.arg("--").arg(ext_path.as_os_str()),
+            // prove has no `--` separator: it looks for a test named `--` and runs nothing.
+            "prove" => cmd.arg("-v").arg(prove_file_argument(ext_path).as_ref()),
+            _ => cmd.arg("-v").arg("--").arg(ext_path.as_os_str()),
+        };
 
-        crate::util::run_command_with_timeout(cmd, 30)
-            .map(|result| self.format_test_command_result(result, command))
-            .map_err(|error| error.to_string())
+        match run_command_once(cmd, timeout_secs) {
+            Ok(result) => Ok(self.format_test_command_result(result, command)),
+            Err(CommandFailure::NotStarted(error)) => Err(error),
+            Err(CommandFailure::Interrupted(error)) => {
+                Ok(self.format_command_launch_failure(command, error))
+            }
+        }
     }
 
     /// Format a test-runner process result, enriching the raw command output
@@ -563,6 +581,11 @@ impl ExecuteCommandProvider {
         let success = result.status.success();
         let exit_code = result.status.code();
         let report = parse_tap(&stdout);
+        let skip_all = report.plan.as_ref().and_then(|plan| plan.skip_all.clone()).or_else(|| {
+            (command == "prove" && report.summary.total == 0)
+                .then(|| prove_skip_reason(&stdout))
+                .flatten()
+        });
 
         let failures: Vec<Value> = report
             .failures()
@@ -593,7 +616,7 @@ impl ExecuteCommandProvider {
             "exitCode": exit_code,
             "tap": {
                 "planned": report.plan.as_ref().map(|plan| plan.count),
-                "skipAll": report.plan.as_ref().and_then(|plan| plan.skip_all.clone()),
+                "skipAll": skip_all,
                 "total": report.summary.total,
                 "passed": report.summary.passed,
                 "failed": report.summary.failed,
@@ -1805,6 +1828,24 @@ fn workspace_root_hash(workspace_roots: &[PathBuf]) -> Option<String> {
 
 fn provider_support_tier_link(_provider: ProviderDecisionProvider) -> &'static str {
     "docs/project/status/SUPPORT_TIERS.md#claim-rows"
+}
+
+/// The reason in prove's `file.t .. skipped: reason` line, which replaces the
+/// `1..0 # SKIP` plan that the test itself printed.
+fn prove_skip_reason(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .find_map(|line| line.split_once(".. skipped: "))
+        .map(|(_, reason)| reason.trim().to_string())
+}
+
+/// The form of `path` that `prove` cannot read as an option or as standard input.
+pub(crate) fn prove_file_argument(path: &Path) -> Cow<'_, Path> {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Cow::Owned(Path::new(".").join(path))
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 pub(crate) fn select_test_runner(

@@ -9,12 +9,14 @@
 )]
 
 use super::get_supported_commands;
-use super::provider::{ExecuteCommandProvider, TestRunner, select_test_runner};
+use super::provider::{
+    ExecuteCommandProvider, TestRunner, prove_file_argument, select_test_runner,
+};
 use super::test_support::mock_status;
 use perl_lsp_rs_core::config::{CriticEngine, WorkspaceConfig};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
 // ============= GO-TO-TEST / GO-TO-IMPLEMENTATION TESTS =============
@@ -1920,6 +1922,83 @@ fn test_run_subtest_reports_whole_file_focused_mode() -> Result<(), Box<dyn std:
     // Raw runner fields are preserved from the whole-file run.
     assert!(result["output"].is_string(), "raw output preserved");
     Ok(())
+}
+
+#[test]
+fn test_prove_runs_the_requested_file() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempdir()?;
+    let test_file = temp_dir.path().join("prove run.t");
+    fs::write(
+        &test_file,
+        "use Test::More;\nsubtest 'alpha' => sub { ok(1, 'fine') };\ndone_testing;\n",
+    )?;
+    let provider = provider_with_execute_perl(vec![temp_dir.path().to_path_buf()]);
+    if !provider.command_exists("prove") {
+        return Ok(());
+    }
+
+    // `run_test_command` rather than `run_tests`, which would hide a failing prove behind yath.
+    let result = provider.run_test_command("prove", &test_file)?;
+
+    assert_eq!(result["success"], true, "prove must run the file: {result}");
+    assert_eq!(result["tap"]["failed"], 0, "{result}");
+    assert!(result["output"].as_str().unwrap_or("").contains("# Subtest: alpha"), "{result}");
+    Ok(())
+}
+
+#[test]
+fn test_prove_reports_a_skipped_file_as_skipped() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempdir()?;
+    let provider = provider_with_execute_perl(vec![temp_dir.path().to_path_buf()]);
+    if !provider.command_exists("prove") {
+        return Ok(());
+    }
+    let run = |name: &str, body: &str| -> Result<Value, Box<dyn std::error::Error>> {
+        let file = temp_dir.path().join(name);
+        fs::write(&file, body)?;
+        Ok(provider.run_test_command("prove", &file)?)
+    };
+
+    let skipped = run("skip.t", "use Test::More skip_all => 'needs a database';\n")?;
+    assert_eq!(skipped["success"], true, "{skipped}");
+    assert_eq!(skipped["tap"]["total"], 0, "{skipped}");
+    assert_eq!(skipped["tap"]["skipAll"], "needs a database", "{skipped}");
+
+    // A test may print the same words itself.
+    let ran = run("ran.t", "print qq(1..1\\n# x .. skipped: no\\nok 1\\n);\n")?;
+    assert_eq!(ran["success"], true, "{ran}");
+    assert!(ran["tap"]["skipAll"].is_null(), "{ran}");
+    Ok(())
+}
+
+#[test]
+fn test_stopped_test_run_is_a_result_not_a_reason_to_run_again()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempdir()?;
+    let test_file = temp_dir.path().join("slow.t");
+    fs::write(&test_file, "sleep 5;\n")?;
+    let provider = provider_with_execute_perl(vec![temp_dir.path().to_path_buf()]);
+    if !provider.command_exists("perl") {
+        return Ok(());
+    }
+
+    // The runner fallbacks move on to the next runner only on `Err`.
+    let result = provider.run_test_command_within("perl", &test_file, 1)?;
+
+    assert_eq!(result["success"], false, "{result}");
+    assert!(result["error"].as_str().unwrap_or("").contains("timed out"), "{result}");
+    assert!(provider.run_test_command_within("no-such-runner", &test_file, 1).is_err());
+    Ok(())
+}
+
+#[test]
+fn test_prove_file_argument_is_never_an_option() {
+    assert_eq!(prove_file_argument(Path::new("/w/t/a.t")), Path::new("/w/t/a.t"));
+    assert_eq!(prove_file_argument(Path::new("t/a.t")), Path::new("t/a.t"));
+    for hostile in ["-e.t", "--", "-"] {
+        let argument = prove_file_argument(Path::new(hostile));
+        assert_eq!(argument.as_os_str(), Path::new(".").join(hostile).as_os_str());
+    }
 }
 
 // ============= ADDITIONAL MUTATION KILLER TESTS =============

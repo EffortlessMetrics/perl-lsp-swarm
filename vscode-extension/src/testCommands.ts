@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import type { LanguageClient } from 'vscode-languageclient/node';
 import { parseDebugTestLaunchTarget } from './debugAdapter';
 import type { PerlTestAdapter } from './testAdapter';
-import { selectTestCommandAtPosition } from './runTestAtCursor';
+import { describeTestCommandResult, selectTestCommandAtPosition } from './runTestAtCursor';
 import { isPerlLanguageId } from './languageIdentity';
 
 type TestLanguageClient = Pick<LanguageClient, 'sendRequest'>;
@@ -106,7 +106,17 @@ export async function runTestAtCursorCommand(dependencies: TestCommandDependenci
     return;
   }
 
-  await vscode.commands.executeCommand(command.command, ...(command.arguments ?? []));
+  const result = await vscode.commands.executeCommand<unknown>(
+    command.command,
+    ...(command.arguments ?? []),
+  );
+  // Not awaited: the message only settles once the user closes it.
+  const summary = describeTestCommandResult(result);
+  if (summary?.ok === true) {
+    void vscode.window.showInformationMessage(summary.message);
+  } else if (summary !== undefined) {
+    void vscode.window.showErrorMessage(summary.message);
+  }
 }
 
 async function runProveTask(name: string, args: string[], cwd?: string): Promise<void> {
