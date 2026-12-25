@@ -36,3 +36,17 @@ fn main() -> Result<()> {
     writeln!(stdout, "{name}").context("failed to write the resolved package name")?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_exactly_one_crate_directory() -> Result<()> {
+        let args = Args::try_parse_from(["resolve-package-name", "crates/perl-token"])?;
+        assert_eq!(args.crate_dir, "crates/perl-token");
+        assert!(Args::try_parse_from(["resolve-package-name"]).is_err());
+        assert!(Args::try_parse_from(["resolve-package-name", "a", "b"]).is_err());
+        Ok(())
+    }
+}
