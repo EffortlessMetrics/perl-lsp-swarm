@@ -529,6 +529,43 @@ impl ExecuteCommandProvider {
         self.run_test_command_within(command, ext_path, 30)
     }
 
+    /// The configured include directories that exist, for a test run with `-I`.
+    ///
+    /// Module lookup in the editor already searches these, so a test must too:
+    /// without them a project with the usual `lib/` and `t/` layout stops at
+    /// "Can't locate ... in @INC". The workspace root itself (`.`) is left out,
+    /// because Perl no longer searches the current directory by default.
+    pub(crate) fn project_include_dirs(&self, test_file: &Path) -> Vec<PathBuf> {
+        let Some(config) = self.workspace_config.as_ref() else {
+            return Vec::new();
+        };
+        let root = self
+            .workspace_roots
+            .iter()
+            .filter_map(|root| {
+                let canonical = root.canonicalize().ok()?;
+                Some(normalize_path_for_external_command(&canonical))
+            })
+            .filter(|root| test_file.starts_with(root))
+            .max_by_key(|root| root.components().count());
+
+        config
+            .effective_include_paths(&[])
+            .iter()
+            .filter_map(|entry| {
+                let entry = Path::new(entry);
+                if entry.is_absolute() {
+                    Some(entry.to_path_buf())
+                } else {
+                    let root = root.as_ref()?;
+                    let directory: PathBuf = root.join(entry).components().collect();
+                    (directory != *root).then_some(directory)
+                }
+            })
+            .filter(|directory| directory.is_dir())
+            .collect()
+    }
+
     pub(crate) fn run_test_command_within(
         &self,
         command: &str,
@@ -548,6 +585,9 @@ impl ExecuteCommandProvider {
         let resolved_command = command.to_string();
 
         let mut cmd = Command::new(&resolved_command);
+        for directory in self.project_include_dirs(ext_path) {
+            cmd.arg("-I").arg(directory);
+        }
         match command {
             "perl" => cmd.arg("--").arg(ext_path.as_os_str()),
             // prove has no `--` separator: it looks for a test named `--` and runs nothing.

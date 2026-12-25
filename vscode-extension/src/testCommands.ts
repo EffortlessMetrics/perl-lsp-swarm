@@ -4,6 +4,7 @@ import { parseDebugTestLaunchTarget } from './debugAdapter';
 import type { PerlTestAdapter } from './testAdapter';
 import { describeTestCommandResult, selectTestCommandAtPosition } from './runTestAtCursor';
 import { isPerlLanguageId } from './languageIdentity';
+import { projectIncludeArgs } from './projectIncludePaths';
 
 type TestLanguageClient = Pick<LanguageClient, 'sendRequest'>;
 type TestAdapter = Pick<PerlTestAdapter, 'runFileTests'>;
@@ -148,7 +149,11 @@ export async function runCurrentTestWithProve(): Promise<void> {
 
   const filePath = editor.document.uri.fsPath;
   const workspaceFolder = vscode.workspace.getWorkspaceFolder(editor.document.uri);
-  await runProveTask('Perl Tests: Current File', ['-v', filePath], workspaceFolder?.uri.fsPath);
+  await runProveTask(
+    'Perl Tests: Current File',
+    ['-v', ...projectIncludeArgs(editor.document.uri), filePath],
+    workspaceFolder?.uri.fsPath,
+  );
 }
 
 /** Run prove recursively against the first workspace folder. */
@@ -160,5 +165,9 @@ export async function runAllTestsWithProve(): Promise<void> {
     return;
   }
 
-  await runProveTask('Perl Tests: All', ['-r', 't/'], firstFolder.uri.fsPath);
+  await runProveTask(
+    'Perl Tests: All',
+    ['-r', ...projectIncludeArgs(firstFolder.uri), 't/'],
+    firstFolder.uri.fsPath,
+  );
 }

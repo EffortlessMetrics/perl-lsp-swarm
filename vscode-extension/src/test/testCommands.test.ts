@@ -1,3 +1,6 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   runAllTestsWithProve,
@@ -214,5 +217,27 @@ describe('test command implementations', () => {
     expect(task?.name).toBe('Perl Tests: All');
     expect(task?.execution.args).toEqual(['-r', 't/']);
     expect(task?.execution.options).toEqual({ cwd: '/workspace' });
+  });
+
+  test("puts the project's lib folder in reach of the tests it runs", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-prove-lib-'));
+    try {
+      const lib = path.join(root, 'lib');
+      fs.mkdirSync(lib);
+      const folder = { uri: { fsPath: root } };
+      const file = path.join(root, 't', 'cart.t');
+      Object.assign(vscode.workspace, { workspaceFolders: [folder] });
+      (vscode.workspace.getWorkspaceFolder as jest.Mock).mockReturnValue(folder);
+      setActiveEditor(makeEditor({ uri: { fsPath: file, toString: () => file } }));
+
+      await runCurrentTestWithProve();
+      await runAllTestsWithProve();
+
+      const [current, all] = (vscode.tasks.executeTask as jest.Mock).mock.calls;
+      expect(current?.[0]?.execution.args).toEqual(['-v', '-I', lib, file]);
+      expect(all?.[0]?.execution.args).toEqual(['-r', '-I', lib, 't/']);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

@@ -1947,6 +1947,35 @@ fn test_prove_runs_the_requested_file() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
+fn test_runs_find_modules_in_the_configured_include_paths() -> Result<(), Box<dyn std::error::Error>>
+{
+    let temp_dir = tempdir()?;
+    let root = temp_dir.path().canonicalize()?;
+    fs::create_dir_all(root.join("lib/My"))?;
+    fs::create_dir_all(root.join("t"))?;
+    fs::write(root.join("lib/My/Mod.pm"), "package My::Mod;\nsub answer { 42 }\n1;\n")?;
+    let test_file = root.join("t/mod.t");
+    fs::write(
+        &test_file,
+        "use Test::More;\nuse My::Mod;\nis(My::Mod::answer(), 42);\ndone_testing;\n",
+    )?;
+
+    let provider = provider_with_execute_perl(vec![root.clone()]);
+    // `local/lib/perl5` does not exist here, and `.` is the workspace root.
+    assert_eq!(provider.project_include_dirs(&test_file), vec![root.join("lib")]);
+    // A file outside every workspace root gets no project directories.
+    assert!(provider.project_include_dirs(Path::new("/elsewhere/t/a.t")).is_empty());
+
+    for runner in ["perl", "prove"] {
+        if provider.command_exists(runner) {
+            let result = provider.run_test_command(runner, &test_file)?;
+            assert_eq!(result["success"], true, "{runner} must find My::Mod: {result}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_prove_reports_a_skipped_file_as_skipped() -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempdir()?;
     let provider = provider_with_execute_perl(vec![temp_dir.path().to_path_buf()]);

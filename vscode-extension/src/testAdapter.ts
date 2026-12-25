@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { spawn, type ChildProcess, type SpawnOptions } from 'child_process';
 import { StringDecoder } from 'string_decoder';
+import { projectIncludeArgs } from './projectIncludePaths';
 
 const WINDOWS_TREE_KILL_TIMEOUT_MS = 5_000;
 
@@ -590,6 +591,14 @@ export function resolveProveCommand(
   return { command: 'prove', args: extraArgs, shell: false };
 }
 
+/**
+ * The `prove` arguments that run one test file with the project's modules in
+ * reach. On Windows `-` makes `prove` read the file name from standard input.
+ */
+export function proveArguments(testFile: vscode.Uri, isWindows: boolean): string[] {
+  return ['-v', '--nocolor', ...projectIncludeArgs(testFile), isWindows ? '-' : testFile.fsPath];
+}
+
 export interface SubtestInfo {
   name: string;
   line: number;
@@ -784,9 +793,7 @@ export class PerlTestAdapter implements vscode.Disposable {
     const cwd = workspaceFolder?.uri.fsPath ?? path.dirname(filePath);
     const startTime = Date.now();
     const isWindows = process.platform === 'win32';
-    const resolution = resolveProveCommand(
-      isWindows ? ['-v', '--nocolor', '-'] : ['-v', '--nocolor', filePath],
-    );
+    const resolution = resolveProveCommand(proveArguments(fileItem.uri!, isWindows));
     if (resolution.error !== undefined) {
       const message = new vscode.TestMessage(resolution.error);
       if (fileItem.uri) {
