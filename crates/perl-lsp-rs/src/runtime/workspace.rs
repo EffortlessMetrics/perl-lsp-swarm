@@ -3185,6 +3185,13 @@ impl LspServer {
                 #[cfg(any(test, feature = "expose_lsp_test_api"))]
                 receipt.set_test_observer_id(readiness_observer_id);
             }
+            coordinator.transition_to_scanning();
+            #[cfg(any(test, feature = "expose_lsp_test_api"))]
+            crate::runtime::readiness::notify_workspace_indexing_started(&readiness_start_gate);
+            // Hold only after the index has entered Scanning: while it is still
+            // Building/Idle, the first didOpen commit legitimately promotes the
+            // coordinator to Ready, so a hold there would prove nothing about
+            // the cold workspace-discovery window (#16650).
             #[cfg(feature = "expose_lsp_test_api")]
             let budget_start = if hold_index_discovery_for_stdio_proof() {
                 // The injected wait is outside the real discovery time budget.
@@ -3194,9 +3201,6 @@ impl LspServer {
             } else {
                 budget_start
             };
-            coordinator.transition_to_scanning();
-            #[cfg(any(test, feature = "expose_lsp_test_api"))]
-            crate::runtime::readiness::notify_workspace_indexing_started(&readiness_start_gate);
 
             // Send progress begin if client supports work done progress.
             if work_done_progress {

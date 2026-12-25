@@ -802,9 +802,11 @@ fn every_test_api_row_records_which_signal_classified_it() -> TestResult {
     // signal note as an error, and a split that drifted is the same kind of
     // finding about the same inventory. A panic here would report it through a
     // different channel than the row-level failure it sits beside.
-    if (by_name, by_usage) != (14, 13) {
+    // 14/13 -> 14/14: `perl-lsp-ux-tests/cold-index-proof` (#16650) is
+    // usage-classified: every cfg site is under tests/.
+    if (by_name, by_usage) != (14, 14) {
         return Err(format!(
-            "test_api signal split drifted: expected 14 by name and 13 by usage, \
+            "test_api signal split drifted: expected 14 by name and 14 by usage, \
              read {by_name} by name and {by_usage} by usage"
         )
         .into());

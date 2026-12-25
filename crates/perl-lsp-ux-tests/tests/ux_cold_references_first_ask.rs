@@ -238,13 +238,19 @@ fn four_reference_warm_waits_do_not_starve_interactive_reads() -> Result<()> {
 
         wait_for_marker(&gate.path().join("references-wait-four-entered"), Duration::from_secs(5))?;
 
+        // Hover, completion and definition each hold their own bounded
+        // `WaitBriefly` readiness wait (2s) while the index is still building,
+        // so a 2s client deadline would race that policy rather than test
+        // starvation. Starved reads never answer while the gate is held, so a
+        // deadline past the 2s cap still discriminates.
+        let interactive_deadline = Duration::from_secs(5);
         let hover = harness.client.request(
             "textDocument/hover",
             json!({
                 "textDocument": { "uri": consumer_uri },
                 "position": { "line": 0, "character": 8 }
             }),
-            Duration::from_secs(2),
+            interactive_deadline,
         )?;
         ensure!(
             hover.get("error").is_none() && hover.get("result").map(Value::is_null) == Some(false),
@@ -257,7 +263,7 @@ fn four_reference_warm_waits_do_not_starve_interactive_reads() -> Result<()> {
                 "textDocument": { "uri": consumer_uri },
                 "position": { "line": 4, "character": 16 }
             }),
-            Duration::from_secs(2),
+            interactive_deadline,
         )?;
         ensure!(
             completion.get("error").is_none(),
@@ -280,7 +286,7 @@ fn four_reference_warm_waits_do_not_starve_interactive_reads() -> Result<()> {
                 "textDocument": { "uri": consumer_uri },
                 "position": { "line": 1, "character": reference_positions[1].1 }
             }),
-            Duration::from_secs(2),
+            interactive_deadline,
         )?;
         ensure!(
             definition.get("error").is_none()
@@ -303,12 +309,22 @@ fn four_reference_warm_waits_do_not_starve_interactive_reads() -> Result<()> {
         }
 
         std::fs::write(gate.path().join("release"), b"")?;
-        for receiver in senders {
+        // Queries 1 and 3 name `Glob::Alias::real_impl`, declared only in the
+        // closed file; queries 0 and 2 name the local `local_probe`, whose
+        // references all live in the open consumer.
+        for (index, receiver) in senders.into_iter().enumerate() {
             let response = receiver.recv_timeout(Duration::from_secs(8))??;
-            ensure!(
-                contains_uri(&response, &glob_uri)?,
-                "references missed closed-file declaration after warm-up: {response}"
-            );
+            if index % 2 == 1 {
+                ensure!(
+                    contains_uri(&response, &glob_uri)?,
+                    "references missed closed-file declaration after warm-up: {response}"
+                );
+            } else {
+                ensure!(
+                    contains_uri(&response, &consumer_uri)?,
+                    "local references answered empty after warm-up: {response}"
+                );
+            }
         }
         Ok(())
     })?;
