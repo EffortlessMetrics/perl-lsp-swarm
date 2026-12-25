@@ -356,6 +356,35 @@ fn lsp_location_count(value: Option<&Value>) -> usize {
     }
 }
 
+/// Whether a definition answer comes from the requested file and can't change once
+/// the project scan is done.
+///
+/// An answer that spans the cursor's line and others is the surrounding sub or
+/// package: the last resort when nothing better is known, so the scan may still
+/// find the real definition.
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+fn definition_is_settled_by_requested_file(params: Option<&Value>, result: Option<&Value>) -> bool {
+    let (Some(uri), Some(line)) = (
+        params.and_then(|params| params.pointer("/textDocument/uri")),
+        params.and_then(|params| params.pointer("/position/line")).and_then(Value::as_u64),
+    ) else {
+        return false;
+    };
+    let line_of = |location: &Value, end: &str| location.pointer(end).and_then(Value::as_u64);
+    result.and_then(Value::as_array).is_some_and(|locations| {
+        !locations.is_empty()
+            && locations.iter().all(|location| {
+                let (Some(first), Some(last)) =
+                    (line_of(location, "/range/start/line"), line_of(location, "/range/end/line"))
+                else {
+                    return false;
+                };
+                let surrounds_cursor = first < last && (first..=last).contains(&line);
+                location.get("uri") == Some(uri) && !surrounds_cursor
+            })
+    })
+}
+
 /// Naive comment-only heuristic (#5066/#5408/#5411): `true` when a `#`
 /// appears earlier on the same line.
 ///
@@ -1952,6 +1981,20 @@ impl LspServer {
             "textDocument/definition",
             None,
         )?;
+        // The receipt below waits for the first project scan, so that a definition
+        // in another file isn't missed. One settled by the open file needs no wait.
+        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+        if self.index_wait_pending() && !self.cursor_names_another_package(params.as_ref()) {
+            let result = self.handle_definition_inner(params.clone())?;
+            if definition_is_settled_by_requested_file(params.as_ref(), result.as_ref()) {
+                self.record_navigation_provider_decision_trace(
+                    trace_context.as_ref(),
+                    result.as_ref(),
+                    None,
+                );
+                return Ok(result);
+            }
+        }
         #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
         let semantic_shadow_receipt =
             params.as_ref().and_then(|params| self.definition_semantic_shadow_receipt(params));
@@ -3409,6 +3452,35 @@ impl LspServer {
                 }
             })))
         }
+    }
+
+    /// Whether the name under the cursor may belong to another package: a
+    /// qualified name, or a method called on anything but `$self`. The open file
+    /// may have a sub of the same name that isn't the one meant.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn cursor_names_another_package(&self, params: Option<&Value>) -> bool {
+        let Some((uri, (line, character))) =
+            params.and_then(|params| Some((req_uri(params).ok()?, req_position(params).ok()?)))
+        else {
+            return false;
+        };
+        let documents = self.documents_guard();
+        let Some(doc) = self.get_document(&documents, uri) else {
+            return false;
+        };
+        let offset = self.pos16_to_offset(doc, line, character);
+        let Some((before, after)) = doc.text.split_at_checked(offset) else {
+            return false;
+        };
+        let in_name = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
+        let receiver = before.trim_end_matches(in_name);
+        let name_end = after.find(|c| !in_name(c)).unwrap_or(after.len());
+        before[receiver.len()..].contains("::")
+            || after[..name_end].contains("::")
+            || receiver
+                .trim_end()
+                .strip_suffix("->")
+                .is_some_and(|receiver| !receiver.trim_end().ends_with("$self"))
     }
 
     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]

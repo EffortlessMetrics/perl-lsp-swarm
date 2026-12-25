@@ -502,6 +502,19 @@ fn check_wait_briefly(
     }
 }
 
+/// Whether `WaitBriefly` would wait now: the first scan is running and the
+/// index is still building.
+pub(crate) fn index_wait_pending(
+    coordinator: Option<&Arc<IndexCoordinator>>,
+    indexing_in_progress: &AtomicBool,
+) -> bool {
+    indexing_in_progress.load(Ordering::Acquire)
+        && matches!(
+            route_index_access(coordinator),
+            IndexAccessMode::Partial(reason) if reason.starts_with("index building")
+        )
+}
+
 fn access_mode_to_readiness(access_mode: IndexAccessMode<'_>) -> IndexReadinessOutcome {
     match access_mode {
         IndexAccessMode::Full(_) => IndexReadinessOutcome::Ready,
