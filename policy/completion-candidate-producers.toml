@@ -215,7 +215,12 @@ outcome_owner = "#10230"
 # The later request-dispatch and Dancer2 edits are behavior-preserving Rust 1.100
 # lint repairs. The same 41 files, 60 producers, 18 classes, and existing evidence,
 # identity, completeness, and migration ceilings remain current.
-source_digest = "sha256:21e0f9b8d51e0b5c955651f6e6b54fab424dbf58c8307c34c8b5c23345108094"
+# Re-anchor 2026-12-25 (#18438): callable function/method emitters (functions.rs,
+# methods.rs, workspace.rs) build insert text through `callable_insert_text`,
+# which omits the synthetic `()` when an argument list already follows the
+# replacement range. Insert text only; no candidate append, route, class or
+# finalizer change. The same 41 files, 60 producers and 18 classes remain current.
+source_digest = "sha256:91b5aec6d40d6b113823a97de6a91c56a654ebdbf72009229e7b93545f1d219b"
 
 [[delegations]]
 module = "dancer2"
