@@ -408,10 +408,11 @@ fn extract_shape_rec(node: &Node, out: &mut Vec<String>) {
 ///    - `print` and `FOO` would merge into `printFOO` (single identifier)
 ///    - `$x` and `++` remain separate (variable and operator)
 ///
-/// 2. **3-Token Window**: For insertion decisions, we check a window of 3 tokens
-///    (prev, current, next) to understand the local context. This catches cases like:
+/// 2. **Local Window**: A pair alone is not enough, because one literal can span
+///    several tokens. Both directions compare a window that reaches `WINDOW_REACH`
+///    tokens past the boundary on each side. This catches cases like:
 ///    - `0.a` where we can't insert space after `.` (would break the float)
-///    - `print FOO` where we must preserve the space (would become identifier)
+///    - `0 e-0` where we can't delete the space (would become one exponent literal)
 ///
 /// 3. **Conservative Approach**: When in doubt, we don't insert. This ensures
 ///    the tests remain deterministic and don't introduce parse errors.
@@ -420,6 +421,7 @@ fn extract_shape_rec(node: &Node, out: &mut Vec<String>) {
 ///
 /// - `pair_breakable()`: Tests if two tokens would merge without whitespace
 /// - `insertion_safe()`: Checks if whitespace can be inserted at a position
+/// - `gap_edit_safe()`: The shared window check behind insertion and deletion
 /// - `respace_preserving()`: Reinserts whitespace while preserving lexical structure
 use perl_lexer::{PerlLexer, TokenType};
 
@@ -522,36 +524,52 @@ pub fn pair_breakable(left: &CoreTok, right: &CoreTok) -> bool {
         && re.get(1).is_some_and(|t| t.kind == right.kind && t.text == right.text)
 }
 
-/// Neighbor-aware: would inserting `ws` between toks[i] and toks[i+1]
-/// change the tokenization in the *local 3-token window*?
-pub fn insertion_safe(original: &str, toks: &[CoreTok], i: usize, ws: &str) -> bool {
-    debug_assert!(i + 1 < toks.len());
+/// Tokens on each side of a boundary that can still change how it is lexed.
+/// `0e` `-` `0` and `v0` `.` `0` are the shapes that need more than one.
+const WINDOW_REACH: usize = 3;
+
+/// Neighbor-aware: can the gap after toks[i] change from `old` to `new` without
+/// changing the tokenization in the local window?
+///
+/// `done` is the text up to that gap and `starts` holds where its tokens begin,
+/// so a caller that rebuilds the text has its earlier edits taken into account.
+/// Both versions must yield the original tokens. A window that lexes differently
+/// from the full text proves nothing, so its gap is left alone.
+fn gap_edit_safe(
+    original: &str,
+    toks: &[CoreTok],
+    i: usize,
+    done: &str,
+    starts: &[usize],
+    old: &str,
+    new: &str,
+) -> bool {
+    debug_assert!(i + 1 < toks.len() && starts.len() > i);
 
     if !pair_breakable(&toks[i], &toks[i + 1]) {
         return false;
     }
 
-    // Build a local window [start..end) spanning the neighbor on the left and right if they exist.
-    let start = if i > 0 { toks[i - 1].start } else { toks[i].start };
-    let end = if i + 2 < toks.len() { toks[i + 2].end } else { toks[i + 1].end };
-
-    let window_orig = &original[start..end];
-
-    // Rebuild that same window but with `ws` inserted at the target boundary.
-    let mut window_with = String::new();
-    window_with.push_str(&original[start..toks[i].end]); // up to boundary
-    window_with.push_str(ws); // inserted ws
-    window_with.push_str(&original[toks[i + 1].start..end]); // rest
-
-    let orig_pairs: Vec<_> =
-        lex_core_spans(window_orig).into_iter().map(|t| (t.kind, t.text)).collect();
-    let with_pairs: Vec<_> =
-        lex_core_spans(&window_with).into_iter().map(|t| (t.kind, t.text)).collect();
-
-    orig_pairs == with_pairs
+    let first = (i + 1).saturating_sub(WINDOW_REACH);
+    let last = (i + WINDOW_REACH).min(toks.len() - 1);
+    let left = &done[starts[first]..];
+    let right = &original[toks[i + 1].start..toks[last].end];
+    [old, new].iter().all(|gap| {
+        let window = lex_core_spans(&format!("{left}{gap}{right}"));
+        window.len() == last - first + 1
+            && window.iter().zip(&toks[first..]).all(|(w, t)| w.kind == t.kind && w.text == t.text)
+    })
 }
 
-/// Insert `ws` only where `insertion_safe` says it won't change tokenization.
+/// Would inserting `ws` between toks[i] and toks[i+1] keep the tokenization?
+pub fn insertion_safe(original: &str, toks: &[CoreTok], i: usize, ws: &str) -> bool {
+    let starts: Vec<_> = toks.iter().map(|t| t.start).collect();
+    let gap = &original[toks[i].end..toks[i + 1].start];
+    let widened = format!("{ws}{gap}");
+    gap_edit_safe(original, toks, i, &original[..toks[i].end], &starts, gap, &widened)
+}
+
+/// Insert `ws` only where `gap_edit_safe` says it won't change tokenization.
 /// Preserve any original boundary text verbatim elsewhere.
 pub fn respace_preserving(original: &str, ws: &str) -> String {
     let toks = lex_core_spans(original);
@@ -560,6 +578,7 @@ pub fn respace_preserving(original: &str, ws: &str) -> String {
     }
 
     let mut out = String::new();
+    let mut starts = Vec::with_capacity(toks.len());
 
     // Text before first token
     out.push_str(&original[..toks[0].start]);
@@ -567,6 +586,7 @@ pub fn respace_preserving(original: &str, ws: &str) -> String {
     // For each token boundary
     for i in 0..toks.len() {
         let t = &toks[i];
+        starts.push(out.len());
 
         // For Error tokens, use the original source span instead of token text
         // because Error tokens may have mismatched text vs span
@@ -587,7 +607,7 @@ pub fn respace_preserving(original: &str, ws: &str) -> String {
 
             if boundary.is_empty() {
                 // No boundary in source: only add whitespace if safe
-                if insertion_safe(original, &toks, i, ws) {
+                if gap_edit_safe(original, &toks, i, &out, &starts, "", ws) {
                     out.push_str(ws);
                 }
             } else {
