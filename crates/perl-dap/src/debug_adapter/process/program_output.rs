@@ -78,10 +78,12 @@ const PRELUDE: &str = r#"BEGIN {
         $| = $autoflush;
         select($selected);
 
+        # A forked child is not being debugged, so it has nothing to report.
+        return 1 if $$ != $pid;
+
         # Mark this point in STDOUT too, so the adapter can keep the order.
-        # A forked child shares the count, so only the first process marks.
         my $count = 0;
-        if ($$ == $pid && print $mark $label, 'S', $self->[4] + 1, ';') {
+        if (print $mark $label, 'S', $self->[4] + 1, ';') {
             $count = ++$self->[4];
         }
         print $control "${label}B$count;$text${label}E0;";
@@ -293,6 +295,46 @@ const PRELUDE: &str = r#"BEGIN {
         }
         goto &$postponed;
     };
+
+    # A forked child inherits the debugger and its command input. Left alone it
+    # takes commands meant for the program being debugged, and at its exit it
+    # reports that program as ended and waits for a command that never comes.
+    # So a child stops debugging the first time the debugger would act in it.
+    my $left  = 0;
+    my $leave = sub {
+        $single = $signal = $trace = 0;
+        return if $left++;
+        $inhibit_exit = 0;    # perl5db's END then lets the child exit.
+        @to_watch = ();
+        %postponed = %postponed_file = %break_on_load = %wanted = ();
+        for my $file (grep { /^_</ } keys %main::) {
+            my $breaks = *{$main::{$file}}{HASH} or next;
+
+            # Perl disarms a line when 0 is stored, not when it is deleted.
+            $_ = 0 for values %$breaks;
+        }
+    };
+
+    # DB::DB, which runs before each stop, calls DB::save before it decides.
+    my $save = \&save;
+    {
+        local $^W = 0;
+        *save = sub {
+            &$save;
+            $leave->() if $$ != $process;
+        };
+    }
+
+    # Compiled after perl5db's END, so it runs first.
+    eval 'END { $leave->() if $$ != $process }';
+
+    # The interrupt that pauses the program must still end a child.
+    my $catch = \&catch;
+    $SIG{INT} = sub {
+        goto &$catch if $$ == $process;
+        $SIG{INT} = 'DEFAULT';
+        kill 'INT', $$;
+    } if ref $SIG{INT} && $SIG{INT} == $catch;
 }
 "#;
 const LABEL_LEAD: u8 = 0x1e;

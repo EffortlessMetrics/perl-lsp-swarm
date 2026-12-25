@@ -434,3 +434,197 @@ fn a_slow_client_holds_the_program_and_loses_nothing() -> Result<()> {
     assert!(lines.iter().zip(1..).all(|(line, n)| line.parse() == Ok(n)), "lines out of order");
     Ok(())
 }
+
+/// A forked child inherits the debugger. It must run and exit as it would
+/// without one, while the parent stays the program being debugged.
+mod forked_children {
+    use super::*;
+
+    /// Run `source` without breakpoints and return its STDOUT and STDERR.
+    fn run_to_end(source: &str) -> Result<(String, String)> {
+        let mut client = Client::start(source)?;
+        client.run(&[])?;
+        client.wait_event("terminated")?;
+        Ok((client.text("stdout"), client.text("stderr")))
+    }
+
+    #[test]
+    fn the_parent_goes_on_after_a_child_ends() -> Result<()> {
+        if skip_without_perl("the_parent_goes_on_after_a_child_ends") {
+            return Ok(());
+        }
+        let programs = [
+            (
+                "exit",
+                "my $p = fork; if (!$p) { print \"child\\n\"; exit 3 }\n\
+                 waitpid $p, 0; print 'status ', $? >> 8, \"\\n\";\n",
+                "child\nstatus 3\n",
+            ),
+            (
+                "end of file",
+                "my $p = fork; waitpid $p, 0 if $p;\n\
+                 END { print $p ? 'parent' : 'child', \"\\n\" }\n",
+                "child\nparent\n",
+            ),
+            (
+                "nested",
+                "my $p = fork;\n\
+                 if (!$p) { my $q = fork; exit 4 if !$q; waitpid $q, 0; exit 1 + ($? >> 8) }\n\
+                 waitpid $p, 0; print 'status ', $? >> 8, \"\\n\";\n",
+                "status 5\n",
+            ),
+            (
+                "read from child",
+                "my $p = open(my $f, '-|'); if (!$p) { print \"hi\\n\"; exit 0 }\n\
+                 print 'got ', <$f>; close $f; print \"end\\n\";\n",
+                "got hi\nend\n",
+            ),
+            (
+                "write to child",
+                "my $p = open(my $f, '|-'); if (!$p) { print 'child got ', <STDIN>; exit 0 }\n\
+                 print $f \"hi\\n\"; close $f; print \"end\\n\";\n",
+                "child got hi\nend\n",
+            ),
+            (
+                "worker pool",
+                "my @p; for my $n (1 .. 3) { my $p = fork; exit $n if !$p; push @p, $p }\n\
+                 my $sum = 0; for (@p) { waitpid $_, 0; $sum += $? >> 8 } print \"sum $sum\\n\";\n",
+                "sum 6\n",
+            ),
+            (
+                "system",
+                "system 'echo child'; system $^X, '-e', 'exit 2';\n\
+                 print 'status ', $? >> 8, \"\\n\";\n",
+                "child\nstatus 2\n",
+            ),
+        ];
+        for (name, source, stdout) in programs {
+            // Windows perl emulates fork with threads, but not through `open`.
+            if cfg!(windows) && source.contains("open(") {
+                continue;
+            }
+            let output = run_to_end(source).context(name)?;
+            assert_eq!(output, (stdout.to_string(), String::new()), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn breakpoints_and_steps_stop_the_parent_only() -> Result<()> {
+        if skip_without_perl("breakpoints_and_steps_stop_the_parent_only") {
+            return Ok(());
+        }
+        let mut client = Client::start(
+            "my $x = 1;\nmy $p = fork;\nif (!$p) {\n  for my $n (1 .. 2) {\n    \
+             print \"child $n\\n\";\n  }\n  exit 0;\n}\nwaitpid $p, 0;\nprint \"parent\\n\";\n",
+        )?;
+        client.run(&[2, 5, 10])?;
+        let mut lines = Vec::new();
+        for command in ["next", "next", "continue", "continue"] {
+            let thread = client.wait_event("stopped")?["threadId"].clone();
+            let stack = client.request("stackTrace", json!({ "threadId": thread }))?;
+            lines.push(stack["stackFrames"][0]["line"].as_u64());
+            client.request(command, json!({ "threadId": thread }))?;
+        }
+        client.wait_event("terminated")?;
+
+        assert_eq!(lines, [Some(2), Some(3), Some(9), Some(10)]);
+        assert_eq!(client.text("stdout"), "child 1\nchild 2\nparent\n");
+        Ok(())
+    }
+
+    /// A file loaded after the child left the debugger must not arm its
+    /// breakpoints there.
+    #[test]
+    fn a_breakpoint_in_a_module_only_the_child_loads_does_not_stop() -> Result<()> {
+        if skip_without_perl("a_breakpoint_in_a_module_only_the_child_loads_does_not_stop") {
+            return Ok(());
+        }
+        let mut client = Client::start(
+            "my $p = fork;\nif (!$p) {\n  $DB::single = 1;\n  print \"child\\n\";\n  \
+             require './Mod.pm';\n  exit 3;\n}\nwaitpid $p, 0;\nprint 'status ', $? >> 8, \"\\n\";\n",
+        )?;
+        let module = client.directory.path().join("Mod.pm");
+        fs::write(&module, "package Mod;\nprint \"loaded\\n\";\n1;\n")?;
+        client.request(
+            "setBreakpoints",
+            json!({ "source": { "path": module }, "breakpoints": [{ "line": 2 }] }),
+        )?;
+        client.run(&[])?;
+        client.wait_event("terminated")?;
+
+        assert!(client.output_at_stops.is_empty(), "stopped for a child: {:?}", client.output);
+        assert_eq!(client.text("stdout"), "child\nloaded\nstatus 3\n");
+        Ok(())
+    }
+
+    /// The session follows the launched program, so it ends with that program
+    /// and reports its exit code, not the child's.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_outlives_the_parent_does_not_hold_the_session() -> Result<()> {
+        if skip_without_perl("a_child_that_outlives_the_parent_does_not_hold_the_session") {
+            return Ok(());
+        }
+        let mut client = Client::start(
+            "my $p = fork; if ($p) { print \"parent\\n\"; exit 3 }\n\
+             sleep 1 until -e 'go'; open my $f, '>', 'done'; exit 5;\n",
+        )?;
+        let directory = client.directory.path().to_path_buf();
+        client.run(&[])?;
+        assert_eq!(client.wait_event("exited")?["exitCode"], 3);
+        client.wait_event("terminated")?;
+        assert_eq!(client.text("stdout"), "parent\n");
+
+        // The child has been waiting all along, and still runs to its end.
+        assert!(!directory.join("done").exists());
+        fs::write(directory.join("go"), "")?;
+        let deadline = std::time::Instant::now() + MESSAGE_TIMEOUT;
+        while !directory.join("done").exists() {
+            assert!(std::time::Instant::now() < deadline, "the child did not go on");
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    /// A child's `die` ends the child, so it is not a stop in the program.
+    #[test]
+    fn a_child_that_dies_only_ends_itself() -> Result<()> {
+        if skip_without_perl("a_child_that_dies_only_ends_itself") {
+            return Ok(());
+        }
+        let mut client = Client::start(
+            "my $p = fork; if (!$p) { warn \"careful\\n\"; die \"bad\\n\" }\n\
+             waitpid $p, 0; print 'status ', $? >> 8, \"\\n\";\n",
+        )?;
+        client.request("setExceptionBreakpoints", json!({ "filters": ["die", "warn"] }))?;
+        client.run(&[])?;
+        client.wait_event("terminated")?;
+
+        assert!(client.output_at_stops.is_empty(), "stopped for a child: {:?}", client.output);
+        assert_eq!(client.text("stdout"), "status 255\n");
+        assert_eq!(client.text("stderr"), "careful\nbad\n");
+        Ok(())
+    }
+
+    /// The adapter pauses the program with SIGINT; in a child it is only a
+    /// signal.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupt_still_ends_a_child() -> Result<()> {
+        if skip_without_perl("an_interrupt_still_ends_a_child") {
+            return Ok(());
+        }
+        let mut client = Client::start(
+            "pipe my $r, my $w; my $p = fork;\n\
+             if (!$p) { syswrite $w, 'x'; sleep 20; print \"survived\\n\"; exit 0 }\n\
+             sysread $r, my $ready, 1; kill 'INT', $p;\n\
+             waitpid $p, 0; print 'signal ', $? & 127, \"\\n\";\n",
+        )?;
+        client.run(&[])?;
+        client.wait_event("terminated")?;
+
+        assert_eq!(client.text("stdout"), "signal 2\n");
+        Ok(())
+    }
+}

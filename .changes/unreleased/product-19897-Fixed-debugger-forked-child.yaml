@@ -1,0 +1,9 @@
+project: product
+component: Editor behavior
+kind: Fixed
+body: "Debugging a program that forks now continues in the parent after a child exits, instead of ending the session."
+time: 2026-12-25T07:00:00Z
+custom:
+  PR: "TODO"
+  Slug: debugger-forked-child
+  Breaking: "no"
