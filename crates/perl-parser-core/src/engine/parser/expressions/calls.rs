@@ -5,8 +5,10 @@ impl<'a> Parser<'a> {
     /// The block may hold any expression: `print { @errors ? *STDERR : *STDOUT }
     /// "x"`, `print { get_fh() } "x"`. This follows Perl's own tokenizer: the
     /// brace opens a block unless it is empty or its first word or string is
-    /// followed by `,` or `=>`. The separator is read from the source because it
-    /// lies one token past the stream's three-token lookahead.
+    /// followed by `=>` or `,`. A comma after a lowercase word does not count,
+    /// since the word is probably a call: `print { get_fh, 1 } "x"`. The
+    /// separator is read from the source because it lies one token past the
+    /// stream's three-token lookahead.
     fn first_token_opens_filehandle_block(source: &[u8], first: &Token) -> bool {
         if matches!(first.kind(), TokenKind::RightBrace | TokenKind::Eof) {
             return false;
@@ -16,7 +18,9 @@ impl<'a> Parser<'a> {
         }
 
         let rest = source.get(first.end()..).unwrap_or_default().trim_ascii_start();
-        !(rest.starts_with(b",") || rest.starts_with(b"=>"))
+        let is_lowercase_word = first.text.starts_with(|c: char| c.is_ascii_lowercase())
+            && first.text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        !(rest.starts_with(b"=>") || (rest.starts_with(b",") && !is_lowercase_word))
     }
 
     /// Check if this might be an indirect call pattern
@@ -858,7 +862,11 @@ impl<'a> Parser<'a> {
     /// would fail when `EXPR` is not preceded by a comma.  This function
     /// detects the pattern and falls back to `parse_args` when the first
     /// argument is not a scalar filehandle.
-    fn parse_print_parens_args(&mut self) -> ParseResult<Vec<Node>> {
+    ///
+    /// Only `print`/`printf`/`say` take a filehandle block. `send` also uses
+    /// this route, but its braces are an ordinary term that operators may
+    /// follow: `send({ %opts }->{sock}, $msg, 0)`.
+    fn parse_print_parens_args(&mut self, name: &str) -> ParseResult<Vec<Node>> {
         self.with_recursion_guard(|s| {
             s.expect(TokenKind::LeftParen)?;
 
@@ -873,8 +881,8 @@ impl<'a> Parser<'a> {
             let first_is_scalar =
                 s.tokens.peek().is_ok_and(|t| t.text.starts_with('$') && t.text.len() > 1);
             let src_bytes = s.src_bytes;
-            let first_is_filehandle_block =
-                s.tokens.peek().is_ok_and(|t| t.kind() == TokenKind::LeftBrace)
+            let first_is_filehandle_block = matches!(name, "print" | "printf" | "say")
+                && s.tokens.peek().is_ok_and(|t| t.kind() == TokenKind::LeftBrace)
                     && s.tokens
                         .peek_second()
                         .is_ok_and(|t| Self::first_token_opens_filehandle_block(src_bytes, t));

@@ -123,3 +123,31 @@ fn leading_key_and_separator_still_make_a_hash() {
         assert!(rest.is_empty(), "{source}");
     }
 }
+
+#[test]
+fn separator_inside_a_handle_block_keeps_the_message() {
+    for source in [
+        "print { $a, $b } \"x\";",
+        "print { $a => 1 } \"x\";",
+        "print { get_fh, 1 } \"x\";",
+        "print({ get_fh, 1 } \"x\");",
+    ] {
+        let statement = sole_statement(source);
+        let (_, args) = must_some_with(output_call(&statement), source);
+        assert_eq!(args.len(), 1, "{source}\n{}", statement.to_sexp());
+    }
+}
+
+#[test]
+fn send_braces_stay_an_ordinary_term() {
+    for source in [
+        "send({ %opts }->{sock}, $msg, 0);",
+        "send({ $h }->{sock}, $msg, 0);",
+        "send({ get_s() }->{sock}, $msg, 0);",
+        "send({ %a } || {}, $msg, 0);",
+        "send({ get_s() } ? $a : $b, $msg, 0);",
+        "my $sent = send({ %opts }->{sock}, $msg, 0);",
+    ] {
+        sole_statement(source);
+    }
+}
