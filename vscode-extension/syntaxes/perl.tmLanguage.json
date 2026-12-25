@@ -560,7 +560,7 @@
                 {
                     "comment": "A bare /pattern/ where Perl expects a value: after these words, an opening bracket, a comma or an operator that needs an operand. Elsewhere a slash is division.",
                     "name": "string.regexp.perl",
-                    "begin": "(?<=^split|[^$@%&*>\\w-]split|^grep|[^$@%&*>\\w-]grep|^if|[^$@%&*>\\w-]if|^unless|[^$@%&*>\\w-]unless|^elsif|[^$@%&*>\\w-]elsif|^while|[^$@%&*>\\w-]while|^until|[^$@%&*>\\w-]until|^and|[^$@%&*>\\w-]and|^or|[^$@%&*>\\w-]or|^not|[^$@%&*>\\w-]not|^xor|[^$@%&*>\\w-]xor|^return|[^$@%&*>\\w-]return|^when|[^$@%&*>\\w-]when|=>|[(,!&|=;{?])\\s*(/)(?!/)",
+                    "begin": "(?<=^split|[^$@%&*>\\w-]split|^grep|[^$@%&*>\\w-]grep|^if|[^$@%&*>\\w-]if|^unless|[^$@%&*>\\w-]unless|^elsif|[^$@%&*>\\w-]elsif|^while|[^$@%&*>\\w-]while|^until|[^$@%&*>\\w-]until|^and|[^$@%&*>\\w-]and|^or|[^$@%&*>\\w-]or|^not|[^$@%&*>\\w-]not|^xor|[^$@%&*>\\w-]xor|^return|[^$@%&*>\\w-]return|^when|[^$@%&*>\\w-]when|=>|[(,!&|=;{?])\\s*(/)(?=(?:[^/\\\\]|\\\\.)+/)",
                     "end": "/[cgimosxpodualn]*",
                     "patterns": [
                         {

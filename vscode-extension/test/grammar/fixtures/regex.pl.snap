@@ -432,4 +432,43 @@
 #               ^ source.perl
 #                ^^ source.perl variable.other.scalar.perl
 #                  ^^ source.perl
+>print <<"USAGE"; my $after = 1;
+#^^^^^ source.perl support.function.builtin.perl
+#     ^ source.perl
+#      ^ source.perl keyword.operator.comparison.perl
+#       ^ source.perl
+#        ^ source.perl string.quoted.double.perl
+#         ^^^^^ source.perl string.quoted.double.perl
+#              ^ source.perl string.quoted.double.perl
+#               ^^ source.perl
+#                 ^^ source.perl keyword.other.perl
+#                   ^ source.perl
+#                    ^^^^^^ source.perl variable.other.scalar.perl
+#                          ^ source.perl
+#                           ^ source.perl keyword.operator.assignment.perl
+#                            ^ source.perl
+#                             ^ source.perl constant.numeric.integer.perl
+#                              ^^ source.perl
+>Copy it with: cp a, /tmp
+#^^^^^^^^^^^^^^^^^^^^ source.perl
+#                    ^ source.perl keyword.operator.arithmetic.perl
+#                     ^^^^ source.perl
+>or look below (/usr
+#^^ source.perl keyword.operator.logical.perl
+#  ^^^^^^^^^^^^^ source.perl
+#               ^ source.perl keyword.operator.arithmetic.perl
+#                ^^^^ source.perl
+>USAGE
+#^^^^^^ source.perl
+>my $still_code = "text";
+#^^ source.perl keyword.other.perl
+#  ^ source.perl
+#   ^^^^^^^^^^^ source.perl variable.other.scalar.perl
+#              ^ source.perl
+#               ^ source.perl keyword.operator.assignment.perl
+#                ^ source.perl
+#                 ^ source.perl string.quoted.double.perl
+#                  ^^^^ source.perl string.quoted.double.perl
+#                      ^ source.perl string.quoted.double.perl
+#                       ^^ source.perl
 >

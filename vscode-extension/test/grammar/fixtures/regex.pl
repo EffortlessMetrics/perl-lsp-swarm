@@ -35,3 +35,8 @@ my $half = $total / 2; my $third = $total / 3;
 my $odd = $if / 2 + $h{split} / 3;
 $total /= 2;
 my $any = $x // $y;
+print <<"USAGE"; my $after = 1;
+Copy it with: cp a, /tmp
+or look below (/usr
+USAGE
+my $still_code = "text";
