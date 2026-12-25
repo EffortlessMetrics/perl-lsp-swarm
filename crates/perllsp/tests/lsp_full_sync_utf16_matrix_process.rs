@@ -217,6 +217,25 @@ fn assert_providers_agree(client: &mut RealProcessClient, text: &str) -> Result<
         "call hierarchy: {hierarchy}"
     );
 
+    let call = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .split('\n')
+        .position(|line| line.contains("sub caller"))
+        .context("fixture has no caller")?;
+    let incoming = request(client, "callHierarchy/incomingCalls", json!({ "item": hierarchy[0] }))?;
+    let from = incoming
+        .as_array()
+        .and_then(|calls| calls.iter().find(|call| call["from"]["name"] == "caller"))
+        .with_context(|| format!("no incoming call from `caller`: {incoming}"))?;
+    let expected_call = expected.iter().find(|site| site.0 == call as u64);
+    let (line, character) = *expected_call.context("caller row has no call")?;
+    ensure!(
+        from["from"]["selectionRange"]["start"]["line"] == json!(line)
+            && from["fromRanges"][0]["start"] == json!({ "line": line, "character": character }),
+        "incoming call: {incoming}"
+    );
+
     let package = text
         .strip_prefix('\u{feff}')
         .unwrap_or(text)
@@ -241,10 +260,10 @@ fn assert_providers_agree(client: &mut RealProcessClient, text: &str) -> Result<
 /// each occurrence of the name.
 fn program(separator: &str, filler: &str) -> String {
     [
-        "use strict;".to_owned(),
         format!("my $a = \"{filler}\"; sub target {{ return 1; }}"),
         "package Kid;".to_owned(),
         "package main;".to_owned(),
+        "sub caller { target(); }".to_owned(),
         "target();".to_owned(),
         format!("print \"{filler}\"; target();"),
     ]
@@ -264,8 +283,8 @@ fn providers_agree_with_literal_text_for_every_separator_and_width() -> Result<(
         ("mixed LF and CRLF", lf.replacen('\n', "\r\n", 2)),
         ("CR CR LF", program("\r\r\n", mixed_width)),
         ("BOM", format!("\u{feff}{lf}")),
-        ("bare CR in a row", lf.replace("; target", ";\r target")),
-        ("form feed on its own row", lf.replacen('\n', "\n\u{c}\n", 1)),
+        ("bare CR in a row", lf.replace("; sub target", ";\r sub target")),
+        ("form feed on its own row", format!("\u{c}\n{lf}")),
         ("vertical tab", program("\n\u{b}", mixed_width)),
         ("NEL, LS and PS in a string", program("\n", "\u{85}\u{2028}\u{2029}\u{1f600}")),
     ];
@@ -316,14 +335,18 @@ fn empty_replacement_and_reopen_leave_no_earlier_answer() -> Result<()> {
     assert_providers_agree(&mut client, &first)?;
 
     replace(&mut client, 2, "")?;
+    // A result ID proves the empty text itself was parsed. Before that, the
+    // queries below would only exercise the pending-parse path.
     let deadline = Instant::now() + timeout();
     loop {
-        let symbols = request(&mut client, "textDocument/documentSymbol", document())?;
-        if symbols.is_null() || symbols == json!([]) {
+        let tokens = request(&mut client, "textDocument/semanticTokens/full", document())?;
+        if tokens["resultId"].is_string() && tokens["data"] == json!([]) {
             break;
         }
-        ensure!(Instant::now() < deadline, "empty document kept symbols: {symbols}");
+        ensure!(Instant::now() < deadline, "empty document never became current: {tokens}");
     }
+    let symbols = request(&mut client, "textDocument/documentSymbol", document())?;
+    ensure!(symbols.is_null() || symbols == json!([]), "empty document kept symbols: {symbols}");
     let mut references = at((1, 0));
     references["context"] = json!({ "includeDeclaration": true });
     let references = request(&mut client, "textDocument/references", references)?;
