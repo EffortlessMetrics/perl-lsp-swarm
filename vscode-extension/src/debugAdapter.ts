@@ -105,7 +105,6 @@ export function buildLaunchJsonContent(template: DebugConfigTemplate | string): 
     stopOnEntry: true,
     args: [],
     perlPath: 'perl',
-    includePaths: [],
   };
 
   const attachProcess = {
@@ -393,6 +392,47 @@ export function resetDebugConfigPromptFlag(): void {
 }
 
 export const VSCODE_RUN_TEST_COMMAND = 'perl-lsp.runTests';
+
+/**
+ * Give a launch the module path it needs, through the `PERL5LIB` entry of its
+ * `env`. perl-dap honours that entry and nothing else: it keeps `includePaths`
+ * as report data only (PLSP-SPEC-0022).
+ *
+ * `includePaths` in the launch configuration is the person's own list, even
+ * when empty. Without one, and without their own `PERL5LIB`, the launch finds
+ * modules where the editor does.
+ */
+export function addModulePathToLaunch(
+  config: vscode.DebugConfiguration,
+  folder: vscode.WorkspaceFolder | undefined,
+): void {
+  const env: unknown = config.env ?? {};
+  if (typeof env !== 'object' || env === null || Array.isArray(env)) {
+    return; // perl-dap explains what is wrong with it.
+  }
+  const own = (env as Record<string, unknown>).PERL5LIB;
+  const ownEntries = typeof own === 'string' && own !== '' ? own.split(path.delimiter) : [];
+
+  let directories: string[] = [];
+  if (Array.isArray(config.includePaths)) {
+    directories = (config.includePaths as unknown[])
+      .filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')
+      .map((entry) =>
+        // VS Code replaces `${workspaceFolder}` and the like after this step.
+        path.isAbsolute(entry) || entry.startsWith('${') || !folder
+          ? entry
+          : path.resolve(folder.uri.fsPath, entry),
+      );
+  } else if (own === undefined && folder) {
+    directories = projectIncludePaths(folder.uri);
+  }
+  if (directories.length === 0) {
+    return;
+  }
+
+  const entries = [...new Set([...directories, ...ownEntries])];
+  config.env = { ...env, PERL5LIB: entries.join(path.delimiter) };
+}
 
 export function parseDebugTestLaunchTarget(test: unknown): DebugTestLaunchTarget | undefined {
   if (typeof test === 'string') {
@@ -1024,14 +1064,7 @@ export class PerlDebugConfigurationProvider implements vscode.DebugConfiguration
       });
     }
 
-    // Without a choice of its own, a launch finds modules where the editor
-    // does. An explicit list, even an empty one, is the person's choice.
-    if (config.includePaths === undefined && folder) {
-      const includePaths = projectIncludePaths(folder.uri);
-      if (includePaths.length > 0) {
-        config.includePaths = includePaths;
-      }
-    }
+    addModulePathToLaunch(config, folder);
 
     return config;
   }

@@ -181,16 +181,33 @@ describe('PerlDebugConfigurationProvider', () => {
       getWorkspaceFolder.mockReturnValue(folder);
       try {
         fs.mkdirSync(path.join(root, 'lib'));
-        const launch = { type: 'perl', request: 'launch', name: 'Launch', program: 'a.pl' };
-        const resolve = (config: Record<string, unknown>) =>
-          provider.resolveDebugConfiguration(
-            folder,
-            asDebugConfiguration(config),
-          ) as vscode.DebugConfiguration;
+        const lib = path.join(root, 'lib');
+        const env = (settings: Record<string, unknown>) => {
+          const config = asDebugConfiguration({
+            type: 'perl',
+            request: 'launch',
+            name: 'Launch',
+            program: 'a.pl',
+            ...settings,
+          });
+          provider.resolveDebugConfiguration(folder, config);
+          // VS Code may resolve a configuration again when it restarts.
+          provider.resolveDebugConfiguration(folder, config);
+          return config.env as unknown;
+        };
+        const joined = (...entries: string[]) => entries.join(path.delimiter);
 
-        expect(resolve({ ...launch }).includePaths).toEqual([path.join(root, 'lib')]);
-        expect(resolve({ ...launch, includePaths: [] }).includePaths).toEqual([]);
-        expect(resolve({ ...launch, includePaths: ['inc'] }).includePaths).toEqual(['inc']);
+        expect(env({})).toEqual({ PERL5LIB: lib });
+        expect(env({ env: { A: '1' } })).toEqual({ A: '1', PERL5LIB: lib });
+        expect(env({ env: { PERL5LIB: '/mine' } })).toEqual({ PERL5LIB: '/mine' });
+        expect(env({ includePaths: [] })).toBeUndefined();
+        expect(env({ includePaths: ['inc', '${workspaceFolder}/x'] })).toEqual({
+          PERL5LIB: joined(path.join(root, 'inc'), '${workspaceFolder}/x'),
+        });
+        expect(env({ includePaths: ['inc'], env: { PERL5LIB: '/mine' } })).toEqual({
+          PERL5LIB: joined(path.join(root, 'inc'), '/mine'),
+        });
+        expect(env({ env: ['A=1'] })).toEqual(['A=1']);
       } finally {
         getWorkspaceFolder.mockReturnValue(undefined);
         fs.rmSync(root, { recursive: true, force: true });
