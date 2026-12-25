@@ -43,4 +43,17 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn native_class_is_not_reported_as_unused_package() -> TestResult {
+        let hints = package_hints(
+            "file:///lib/Point.pm",
+            "use v5.38;\nuse experimental 'class';\nclass Point { field $x :param = 0; }\nmy $p = Point->new;\n",
+        )?;
+        assert!(
+            hints.is_empty(),
+            "native classes keep main's behaviour (no package hint): {hints:?}"
+        );
+        Ok(())
+    }
 }

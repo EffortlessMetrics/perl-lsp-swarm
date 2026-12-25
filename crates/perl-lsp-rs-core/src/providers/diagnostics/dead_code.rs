@@ -85,7 +85,8 @@ pub fn detect_dead_code(
             SymbolKind::Variable(_) => &VARIABLE_IDENTITY,
             SymbolKind::Constant => &CONSTANT_IDENTITY,
             // Framework packages index as Class/Role (#18342); keep reporting
-            // them as packages, like plain `package` declarations.
+            // them as packages, like plain `package` declarations. A native
+            // `class` (also Class) is checked against its source below.
             SymbolKind::Package | SymbolKind::Class | SymbolKind::Role => &PACKAGE_IDENTITY,
             _ => continue, // Skip other symbol kinds
         };
@@ -103,6 +104,16 @@ pub fn detect_dead_code(
             symbol.range.end.line,
             symbol.range.end.column,
         );
+
+        // Native `class` declarations were never reported, and `Class->new`
+        // records no reference to the class name, so reporting them would
+        // flag used classes. Only a `package` statement reclassified as a
+        // framework Class keeps the package hint.
+        if symbol.kind == SymbolKind::Class
+            && !source_text.get(start_byte..).is_some_and(|text| text.starts_with("package"))
+        {
+            continue;
+        }
 
         diagnostics.push(Diagnostic {
             range: (start_byte, end_byte),
