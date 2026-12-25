@@ -4,6 +4,6 @@ kind: Added
 body: "Breakpoints with a log message now write it to the debug console, with the values of its `{expressions}`, without stopping the program."
 time: 2026-12-25T06:00:00Z
 custom:
-  PR: "PRNUM"
+  PR: "19906"
   Slug: logpoints
   Breaking: "no"
