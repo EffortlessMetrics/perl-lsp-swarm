@@ -6,6 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/EffortlessMetrics/perl-lsp/releases/download/v__RELEASE_VERSION__/perllsp-__RELEASE_VERSION__-x86_64-pc-windows-msvc.zip",
+      "extract_dir": "perllsp-__RELEASE_VERSION__-x86_64-pc-windows-msvc",
       "hash": "__RELEASE_HASH__"
     }
   },
@@ -14,6 +15,7 @@
   "autoupdate": {
     "architecture": {
       "64bit": {
+        "extract_dir": "perllsp-$version-x86_64-pc-windows-msvc",
         "url": "https://github.com/EffortlessMetrics/perl-lsp/releases/download/v$version/perllsp-$version-x86_64-pc-windows-msvc.zip"
       }
     },
