@@ -19,8 +19,8 @@ import {
   PERL_ALIAS_LANGUAGE_ID,
   isPerlLanguageId,
 } from './languageIdentity';
+import { projectIncludePaths } from './projectIncludePaths';
 
-const SERVER_DEBUG_TEST_COMMAND = 'perl.debugTest';
 export const VSCODE_DEBUG_TEST_COMMAND = 'perl-lsp.debugTest';
 const DEBUGGING_GUIDE_URL =
   'https://github.com/EffortlessMetrics/perl-lsp/blob/master/docs/tutorials/DAP_USER_GUIDE.md';
@@ -105,7 +105,6 @@ export function buildLaunchJsonContent(template: DebugConfigTemplate | string): 
     stopOnEntry: true,
     args: [],
     perlPath: 'perl',
-    includePaths: [],
   };
 
   const attachProcess = {
@@ -392,35 +391,48 @@ export function resetDebugConfigPromptFlag(): void {
   _debugConfigPromptShown = false;
 }
 
-const SERVER_RUN_TEST_COMMAND = 'perl.runTest';
 export const VSCODE_RUN_TEST_COMMAND = 'perl-lsp.runTests';
 
-export function rewriteTestLensCommand<T extends { command?: { command?: string } }>(lens: T): T {
-  if (!lens.command) {
-    return lens;
+/**
+ * Give a launch the module path it needs, through the `PERL5LIB` entry of its
+ * `env`. perl-dap honours that entry and nothing else: it keeps `includePaths`
+ * as report data only (PLSP-SPEC-0022).
+ *
+ * `includePaths` in the launch configuration is the person's own list, even
+ * when empty. Without one, and without their own `PERL5LIB`, the launch finds
+ * modules where the editor does.
+ */
+export function addModulePathToLaunch(
+  config: vscode.DebugConfiguration,
+  folder: vscode.WorkspaceFolder | undefined,
+): void {
+  const env: unknown = config.env ?? {};
+  if (typeof env !== 'object' || env === null || Array.isArray(env)) {
+    return; // perl-dap explains what is wrong with it.
+  }
+  const own = (env as Record<string, unknown>).PERL5LIB;
+  const ownEntries = typeof own === 'string' && own !== '' ? own.split(path.delimiter) : [];
+
+  let directories: string[] = [];
+  // Launch files that this extension wrote before contain an empty list.
+  if (Array.isArray(config.includePaths) && config.includePaths.length > 0) {
+    directories = (config.includePaths as unknown[])
+      .filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')
+      .map((entry) =>
+        // VS Code replaces `${workspaceFolder}` and the like after this step.
+        path.isAbsolute(entry) || entry.startsWith('${') || !folder
+          ? entry
+          : path.resolve(folder.uri.fsPath, entry),
+      );
+  } else if (own === undefined && folder) {
+    directories = projectIncludePaths(folder.uri);
+  }
+  if (directories.length === 0) {
+    return;
   }
 
-  if (lens.command.command === SERVER_DEBUG_TEST_COMMAND) {
-    return {
-      ...lens,
-      command: {
-        ...lens.command,
-        command: VSCODE_DEBUG_TEST_COMMAND,
-      },
-    };
-  }
-
-  if (lens.command.command === SERVER_RUN_TEST_COMMAND) {
-    return {
-      ...lens,
-      command: {
-        ...lens.command,
-        command: VSCODE_RUN_TEST_COMMAND,
-      },
-    };
-  }
-
-  return lens;
+  const entries = [...new Set([...directories, ...ownEntries])];
+  config.env = { ...env, PERL5LIB: entries.join(path.delimiter) };
 }
 
 export function parseDebugTestLaunchTarget(test: unknown): DebugTestLaunchTarget | undefined {
@@ -1052,6 +1064,8 @@ export class PerlDebugConfigurationProvider implements vscode.DebugConfiguration
         return undefined;
       });
     }
+
+    addModulePathToLaunch(config, folder);
 
     return config;
   }

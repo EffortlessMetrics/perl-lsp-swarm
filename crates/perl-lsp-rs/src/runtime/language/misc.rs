@@ -1130,7 +1130,11 @@ impl LspServer {
                     let mut lenses = provider.extract(ast);
 
                     // Add shebang lens if applicable
-                    if let Some(shebang_lens) = get_shebang_lens(&doc.text) {
+                    if let Some(mut shebang_lens) = get_shebang_lens(&doc.text) {
+                        // `perl.runScript` refuses to run without a file.
+                        if let Some(command) = shebang_lens.command.as_mut() {
+                            command.arguments = Some(vec![json!(uri)]);
+                        }
                         lenses.insert(0, shebang_lens);
                     }
 
@@ -2437,8 +2441,16 @@ impl LspServer {
                     config.perlcritic_severity,
                 )
             };
+            // The file's own folder may set include paths in its `.perl-lsp.toml`.
+            let target_config = arguments
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|target| command_target_uri(command, target))
+                .and_then(|uri| self.config_for_doc(&uri));
+            let workspace_config =
+                target_config.unwrap_or_else(|| self.workspace_config.lock().clone());
             let provider = ExecuteCommandProvider::with_workspace_roots(workspace_roots)
-                .with_workspace_config(self.workspace_config.lock().clone())
+                .with_workspace_config(workspace_config)
                 .with_critic_engine(critic_engine)
                 .with_native_critic_config(
                     native_profile,
@@ -2453,13 +2465,15 @@ impl LspServer {
                     let test_id = arguments.first().and_then(Value::as_str).ok_or_else(|| {
                         invalid_params("perl.runTest: arguments[0] must be a test ID string; retry with arguments: [\"file:///path/to/test.t::test name\"].")
                     })?;
-                    return self.run_test(test_id);
+                    let uri = command_target_uri(command, test_id).unwrap_or_default();
+                    return self.run_test(test_id, provider.project_include_dirs_for_uri(&uri));
                 }
                 "perl.runTestFile" => {
                     let file_uri = arguments.first().and_then(Value::as_str).ok_or_else(|| {
                         invalid_params("perl.runTestFile: arguments[0] must be a file URI string; retry with arguments: [\"file:///path/to/test.t\"].")
                     })?;
-                    return self.run_test_file(file_uri);
+                    return self
+                        .run_test_file(file_uri, provider.project_include_dirs_for_uri(file_uri));
                 }
                 "perl.runSubtest" => {
                     // Two argument forms:
@@ -2771,6 +2785,18 @@ impl LspServer {
     }
 }
 
+/// The URI of the file a command's first argument names: a URI, a path, or for
+/// `perl.runTest` a test ID that starts with the URI.
+fn command_target_uri(command: &str, target: &str) -> Option<String> {
+    if !target.starts_with("file:") {
+        return url::Url::from_file_path(target).ok().map(String::from);
+    }
+    match target.split_once("::") {
+        Some((uri, _)) if command == "perl.runTest" => Some(uri.to_string()),
+        _ => Some(target.to_string()),
+    }
+}
+
 fn filter_workspace_root_from_inline_module_scan_roots(
     workspace_root: &Path,
     include_paths: Vec<PathBuf>,
@@ -2832,6 +2858,66 @@ mod tests {
 
         assert_eq!(err.code, crate::protocol::INVALID_PARAMS);
         assert_eq!(err.message, "codeLens/resolve: parameter 'params' must be a code lens object");
+    }
+
+    #[test]
+    fn command_target_is_the_file_the_first_argument_names() {
+        let uri = "file:///work/t/a.t";
+        let target = |command, argument| super::command_target_uri(command, argument);
+
+        assert_eq!(target("perl.runTestFile", uri).as_deref(), Some(uri));
+        assert_eq!(target("perl.runTest", "file:///work/t/a.t::test_x").as_deref(), Some(uri));
+        assert_eq!(target("perl.runSubtest", "adds an item"), None);
+        #[cfg(not(windows))]
+        assert_eq!(target("perl.runFile", "/work/t/a.t").as_deref(), Some(uri));
+    }
+
+    /// Every command that runs a test finds the modules in the include paths of
+    /// the folder the test is in, not in those of the whole session.
+    #[cfg(feature = "legacy-runner")]
+    #[test]
+    fn test_commands_use_the_include_paths_of_the_folder() -> Result<(), Box<dyn std::error::Error>>
+    {
+        if !crate::execute_command::command_exists("prove") {
+            return Ok(());
+        }
+        let temp_dir = tempfile::tempdir()?;
+        let root = temp_dir.path().canonicalize()?.join("my project");
+        std::fs::create_dir_all(root.join("inc/My"))?;
+        std::fs::create_dir_all(root.join("t"))?;
+        std::fs::write(root.join("inc/My/Mod.pm"), "package My::Mod;\nsub answer { 42 }\n1;\n")?;
+        let source = "use Test::More;\nuse My::Mod;\n\
+            subtest 'answer' => sub { is(My::Mod::answer(), 42) };\ndone_testing;\n";
+        std::fs::write(root.join("t/mod.t"), source)?;
+        let root_uri = url::Url::from_directory_path(&root).map_err(|()| "root")?.to_string();
+        let uri = format!("{root_uri}t/mod.t");
+
+        let server = LspServer::new();
+        let mut folder =
+            crate::runtime::workspace_folder::WorkspaceFolderState::new(root_uri).with_path(root);
+        folder.effective_workspace_config.include_paths = vec!["inc".to_string()];
+        server.workspace_folders.lock().push(folder);
+        server.test_apply_did_open(&uri, source, 1)?;
+
+        for (command, arguments) in [
+            ("perl.runTest", json!([format!("{uri}::test_answer")])),
+            ("perl.runTestFile", json!([uri])),
+            ("perl.runSubtest", json!([uri, "answer"])),
+            ("perl.runTests", json!([uri])),
+        ] {
+            let result = server
+                .handle_execute_command(Some(json!({ "command": command, "arguments": arguments })))
+                .map_err(|error| format!("{command}: {}", error.message))?
+                .ok_or("no result")?;
+            let passed = match result["results"].as_array() {
+                Some(tests) => {
+                    !tests.is_empty() && tests.iter().all(|test| test["status"] == "passed")
+                }
+                None => result["success"] == true,
+            };
+            assert!(passed, "{command} must find My::Mod: {result}");
+        }
+        Ok(())
     }
 
     #[test]

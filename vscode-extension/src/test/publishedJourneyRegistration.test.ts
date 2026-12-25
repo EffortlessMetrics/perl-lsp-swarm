@@ -488,6 +488,18 @@ function loadRegisteredJourney(
     serverVersionSourcePath,
   );
   fs.copyFileSync(path.resolve(__dirname, '../../src/testAdapter.ts'), adapterSourcePath);
+  // The adapter finds the project's modules through these.
+  const adapterDependencies = [
+    'projectIncludePaths.ts',
+    'languageClientConfiguration.ts',
+    'coexistenceAdvisory.ts',
+    'coexistenceDetector.ts',
+    'coexistenceRegistry.ts',
+  ].map((name) => {
+    const copy = path.join(sourceRoot, name);
+    fs.copyFileSync(path.resolve(__dirname, '../../src', name), copy);
+    return copy;
+  });
   fs.writeFileSync(sourcePath, source, 'utf8');
   const outputRoot = path.join(directory, 'out');
   try {
@@ -500,6 +512,7 @@ function loadRegisteredJourney(
         suspensionSourcePath,
         serverVersionSourcePath,
         adapterSourcePath,
+        ...adapterDependencies,
         '--rootDir',
         sourceRoot,
         '--target',

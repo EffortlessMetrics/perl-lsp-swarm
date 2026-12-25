@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { spawn, type ChildProcess, type SpawnOptions } from 'child_process';
 import { StringDecoder } from 'string_decoder';
+import { projectIncludeArgs } from './projectIncludePaths';
 
 const WINDOWS_TREE_KILL_TIMEOUT_MS = 5_000;
 
@@ -126,6 +127,9 @@ export interface BoundedProcessOptions extends Omit<SpawnOptions, 'signal' | 'st
  */
 const DEFAULT_TERMINATION_WATCHDOG_MS = 5_000;
 
+/** How often to check whether a cancelled process group has ended. */
+const PROCESS_GROUP_POLL_MS = 25;
+
 export function runBoundedProcess(
   command: string,
   args: readonly string[],
@@ -144,10 +148,22 @@ export function runBoundedProcess(
       spawnProcess,
       ...spawnOptions
     } = options;
+    // `prove` starts each test as its own child, so ending only the direct child
+    // leaves the test running (#19857). On POSIX the child leads a new process
+    // group, which holds everything it starts and nothing else. Windows ends the
+    // tree with taskkill instead, and `detached` would open a console there.
+    const leadsProcessGroup = process.platform !== 'win32' && spawnProcess === undefined;
+    if (leadsProcessGroup) {
+      spawnOptions.detached = true;
+    }
     const proc: ChildProcess = (spawnProcess ?? spawn)(command, [...args], {
       ...spawnOptions,
       stdio: 'pipe',
     });
+    // Never 0 or 1: `kill(-0)` is this process's own group and `kill(-1)` is every process.
+    let processGroup =
+      leadsProcessGroup && proc.pid !== undefined && proc.pid > 1 ? proc.pid : undefined;
+    let forcedKill = false;
     const stdoutDecoder = new StringDecoder('utf8');
     const stderrDecoder = new StringDecoder('utf8');
     let stdout = '';
@@ -182,9 +198,27 @@ export function runBoundedProcess(
       treeKill = cleanupPromise;
     };
 
+    /** Signal the group, or probe it with 0. Returns false once the group has ended. */
+    const signalProcessGroup = (groupSignal: NodeJS.Signals | 0): boolean => {
+      if (processGroup === undefined) {
+        return false;
+      }
+      try {
+        process.kill(-processGroup, groupSignal);
+        return true;
+      } catch {
+        // The system may now give this number to an unrelated process.
+        processGroup = undefined;
+        return false;
+      }
+    };
+
     const deliverKill = (killSignal: NodeJS.Signals): boolean => {
       if (killProcess) {
         return killProcess(proc, killSignal);
+      }
+      if (signalProcessGroup(killSignal)) {
+        return true;
       }
       try {
         return proc.kill(killSignal);
@@ -260,9 +294,8 @@ export function runBoundedProcess(
       }
       deliverKill('SIGTERM');
       graceTimer = setTimeout(() => {
-        if (closed) {
-          return;
-        }
+        // Runs after `close` too, when part of the group outlived the child.
+        forcedKill = true;
         deliverKill('SIGKILL');
         armTerminationWatchdog();
       }, terminationGraceMs);
@@ -287,6 +320,15 @@ export function runBoundedProcess(
         }
         finish(outcome, exitCode, signal, detail);
       });
+    };
+
+    /** Wait for the rest of the group, which can outlive the child that led it. */
+    const finishAfterGroupEnds = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
+      if (forcedKill || !signalProcessGroup(0)) {
+        finishAfterTreeKill(exitCode, signal);
+        return;
+      }
+      setTimeout(() => finishAfterGroupEnds(exitCode, signal), PROCESS_GROUP_POLL_MS);
     };
 
     const appendDecodedOutput = (target: 'stdout' | 'stderr', text: string): void => {
@@ -357,6 +399,8 @@ export function runBoundedProcess(
     });
     proc.on('exit', () => {
       parentExited = true;
+      // `close` can come much later. Forget the group now if it ended with its leader.
+      signalProcessGroup(0);
     });
     if (stdin !== undefined && proc.stdin !== null) {
       proc.stdin.once('error', (error: Error) => {
@@ -374,7 +418,7 @@ export function runBoundedProcess(
         finish('completed', exitCode, signal);
         return;
       }
-      finishAfterTreeKill(exitCode, signal);
+      finishAfterGroupEnds(exitCode, signal);
     });
   });
 }
@@ -547,6 +591,63 @@ export function resolveProveCommand(
   return { command: 'prove', args: extraArgs, shell: false };
 }
 
+/**
+ * The `prove` arguments that run one test file with the project's modules in
+ * reach. On Windows `-` makes `prove` read the file name from standard input.
+ */
+export function proveArguments(testFile: vscode.Uri, isWindows: boolean): string[] {
+  return ['-v', '--nocolor', ...projectIncludeArgs(testFile), isWindows ? '-' : testFile.fsPath];
+}
+
+/** The zero-based line that an "at FILE line N" in `text` gives for `testFile`. */
+function lineReportedIn(text: string, testFile: string, cwd: string): number | undefined {
+  // The look-ahead lets a message that itself contains "at" be tried again further on.
+  for (const match of text.matchAll(/\bat (?=(.+?) line (\d+)\b)/g)) {
+    const [, file, line] = match;
+    if (file && line && path.resolve(cwd, file) === path.resolve(testFile)) {
+      return Math.max(0, Number(line) - 1);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The zero-based line in `testFile` to mark for a failed run, or the first line
+ * when the output names none: the first failed check, else the error that ended
+ * the test. Warnings use the same "at FILE line N." and come before both.
+ */
+export function failureLine(stderr: string, testFile: string, cwd: string): number {
+  const lines = stderr.split(/\r?\n/);
+
+  for (const [index, text] of lines.entries()) {
+    if (!/^\s*#\s+Failed test\b/.test(text)) {
+      continue;
+    }
+    // A named check has its location on a line of its own, after the name.
+    const location = /Failed test at /.test(text)
+      ? text
+      : lines.slice(index + 1).find((next) => /^\s*#\s+at .+ line \d+/.test(next));
+    const line = lineReportedIn(location ?? '', testFile, cwd);
+    if (line !== undefined) {
+      return line;
+    }
+  }
+
+  // A stack trace continues its message on indented lines.
+  const messages = stderr.split(/\r?\n(?=\S)/);
+  // `die` ends the output; a file that does not compile starts with its first error.
+  if (!/compilation errors/.test(stderr)) {
+    messages.reverse();
+  }
+  for (const message of messages) {
+    const line = lineReportedIn(message, testFile, cwd);
+    if (line !== undefined) {
+      return line;
+    }
+  }
+  return 0;
+}
+
 export interface SubtestInfo {
   name: string;
   line: number;
@@ -560,6 +661,8 @@ export class PerlTestAdapter implements vscode.Disposable {
   private testController: vscode.TestController;
   private disposables: vscode.Disposable[] = [];
   private fileItems = new Map<string, vscode.TestItem>();
+  private readonly activeRuns = new Set<AbortController>();
+  private disposed = false;
 
   constructor() {
     this.testController = vscode.tests.createTestController('perlTestController', 'Perl Tests');
@@ -705,7 +808,7 @@ export class PerlTestAdapter implements vscode.Disposable {
     }
 
     for (const [filePath, { fileItem, subtests }] of byFile) {
-      if (token.isCancellationRequested) {
+      if (token.isCancellationRequested || this.disposed) {
         break;
       }
 
@@ -739,9 +842,7 @@ export class PerlTestAdapter implements vscode.Disposable {
     const cwd = workspaceFolder?.uri.fsPath ?? path.dirname(filePath);
     const startTime = Date.now();
     const isWindows = process.platform === 'win32';
-    const resolution = resolveProveCommand(
-      isWindows ? ['-v', '--nocolor', '-'] : ['-v', '--nocolor', filePath],
-    );
+    const resolution = resolveProveCommand(proveArguments(fileItem.uri!, isWindows));
     if (resolution.error !== undefined) {
       const message = new vscode.TestMessage(resolution.error);
       if (fileItem.uri) {
@@ -759,6 +860,7 @@ export class PerlTestAdapter implements vscode.Disposable {
     if (token.isCancellationRequested) {
       cancellation.abort();
     }
+    this.activeRuns.add(cancellation);
 
     const result = await runBoundedProcess(proveCmd, proveArgs, {
       cwd,
@@ -769,6 +871,14 @@ export class PerlTestAdapter implements vscode.Disposable {
       ...configuredProveLimits(fileItem.uri),
     });
     killOnCancel.dispose();
+    this.activeRuns.delete(cancellation);
+
+    // What the test printed, for the Test Results panel. It is a terminal, so
+    // each line also needs a carriage return.
+    const output = [result.stdout, result.stderr].filter((text) => text !== '').join('\n');
+    if (output !== '') {
+      run.appendOutput(output.replace(/\r?\n/g, '\r\n'), undefined, fileItem);
+    }
 
     if (result.outcome !== 'completed') {
       const message = new vscode.TestMessage(
@@ -835,7 +945,8 @@ export class PerlTestAdapter implements vscode.Disposable {
         result.stderr.trim() || describeFileFailure(result.exitCode, tapResults),
       );
       if (fileItem.uri) {
-        message.location = new vscode.Location(fileItem.uri, new vscode.Position(0, 0));
+        const line = failureLine(result.stderr, filePath, cwd);
+        message.location = new vscode.Location(fileItem.uri, new vscode.Position(line, 0));
       }
       run.failed(fileItem, message, duration);
     }
@@ -863,6 +974,11 @@ export class PerlTestAdapter implements vscode.Disposable {
   }
 
   dispose(): void {
+    // Running tests lead their own process groups, so closing the editor does not end them.
+    this.disposed = true;
+    for (const run of this.activeRuns) {
+      run.abort();
+    }
     this.testController.dispose();
     for (const d of this.disposables) {
       d.dispose();

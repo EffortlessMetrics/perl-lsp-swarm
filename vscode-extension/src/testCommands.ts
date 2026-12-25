@@ -2,8 +2,9 @@ import * as vscode from 'vscode';
 import type { LanguageClient } from 'vscode-languageclient/node';
 import { parseDebugTestLaunchTarget } from './debugAdapter';
 import type { PerlTestAdapter } from './testAdapter';
-import { selectTestCommandAtPosition } from './runTestAtCursor';
+import { describeTestCommandResult, selectTestCommandAtPosition } from './runTestAtCursor';
 import { isPerlLanguageId } from './languageIdentity';
+import { projectIncludeArgs } from './projectIncludePaths';
 
 type TestLanguageClient = Pick<LanguageClient, 'sendRequest'>;
 type TestAdapter = Pick<PerlTestAdapter, 'runFileTests'>;
@@ -106,7 +107,17 @@ export async function runTestAtCursorCommand(dependencies: TestCommandDependenci
     return;
   }
 
-  await vscode.commands.executeCommand(command.command, ...(command.arguments ?? []));
+  const result = await vscode.commands.executeCommand<unknown>(
+    command.command,
+    ...(command.arguments ?? []),
+  );
+  // Not awaited: the message only settles once the user closes it.
+  const summary = describeTestCommandResult(result);
+  if (summary?.ok === true) {
+    void vscode.window.showInformationMessage(summary.message);
+  } else if (summary !== undefined) {
+    void vscode.window.showErrorMessage(summary.message);
+  }
 }
 
 async function runProveTask(name: string, args: string[], cwd?: string): Promise<void> {
@@ -138,7 +149,11 @@ export async function runCurrentTestWithProve(): Promise<void> {
 
   const filePath = editor.document.uri.fsPath;
   const workspaceFolder = vscode.workspace.getWorkspaceFolder(editor.document.uri);
-  await runProveTask('Perl Tests: Current File', ['-v', filePath], workspaceFolder?.uri.fsPath);
+  await runProveTask(
+    'Perl Tests: Current File',
+    ['-v', ...projectIncludeArgs(editor.document.uri), filePath],
+    workspaceFolder?.uri.fsPath,
+  );
 }
 
 /** Run prove recursively against the first workspace folder. */
@@ -150,5 +165,9 @@ export async function runAllTestsWithProve(): Promise<void> {
     return;
   }
 
-  await runProveTask('Perl Tests: All', ['-r', 't/'], firstFolder.uri.fsPath);
+  await runProveTask(
+    'Perl Tests: All',
+    ['-r', ...projectIncludeArgs(firstFolder.uri), 't/'],
+    firstFolder.uri.fsPath,
+  );
 }

@@ -18,7 +18,14 @@ import type {
   StateChangeEvent,
 } from 'vscode-languageclient/node';
 import { PerlTestAdapter } from './testAdapter';
-import { activateDebugger, rewriteTestLensCommand } from './debugAdapter';
+import { activateDebugger } from './debugAdapter';
+import {
+  CodeLensActions,
+  VSCODE_RUN_SCRIPT_COMMAND,
+  VSCODE_SHOW_REFERENCES_COMMAND,
+  runScriptCommand,
+  showReferencesCommand,
+} from './codeLensActions';
 import { BinaryDownloader, isDownloadCancellationMessage, parseLocalVersion } from './downloader';
 import {
   isPerlLanguageId,
@@ -35,6 +42,7 @@ import {
 } from './managedCandidateRuntime';
 import { runLanguageServerHealthCheck } from './languageServerHealth';
 import { OnboardingManager } from './onboarding';
+import { presentServerNotFound } from './serverNotFound';
 import { ProcessBoundLanguageClient } from './processBoundLanguageClient';
 import {
   openDemoProjectCommand,
@@ -221,6 +229,8 @@ let serverPathMissingWarningShown = false;
 // Why the configured path was rejected ("does not exist", "is not a file",
 // "is not executable"); paired with configuredServerPathMissing.
 let configuredServerPathProblemDetail: string | null = null;
+/** The last search for a server ended in a download that already told the user why it failed. */
+let serverDownloadFailureReported = false;
 let statusBarItem: vscode.StatusBarItem | undefined;
 let healthWidget: HealthWidget | undefined;
 let healthWidgetDataSource: HealthWidgetDataSource | undefined;
@@ -233,6 +243,7 @@ let streamingController: StreamingCompletionController | undefined;
  * it, so a controller disposed by configuration change, restart, or extension
  * disposal stops being routed to without rebuilding the owner.
  */
+const codeLensActions = new CodeLensActions();
 const inlineCompletionOwner = new InlineCompletionOwner(() => streamingController);
 let languageClientLifecycle:
   | ExtensionLanguageClientLifecycle<LanguageClient, StateChangeEvent>
@@ -1249,6 +1260,13 @@ async function runExtensionActivation(
   });
   activation.ownDisposables('commands', 'mandatory_for_activation', testCommandDisposables);
 
+  // Reached only by clicking a link above the code, so neither is contributed
+  // to the command palette.
+  activation.ownDisposables('commands', 'mandatory_for_activation', [
+    vscode.commands.registerCommand(VSCODE_RUN_SCRIPT_COMMAND, runScriptCommand),
+    vscode.commands.registerCommand(VSCODE_SHOW_REFERENCES_COMMAND, showReferencesCommand),
+  ]);
+
   const navigationCommandDisposables = registerNavigationCommandGroup({
     openDemoProject,
     showVersion: async () => {
@@ -2127,6 +2145,7 @@ export function _resetServerPathMissingWarningForTest(): void {
 async function getServerPath(
   context: vscode.ExtensionContext,
 ): Promise<{ path: string | null; source: BinaryResolutionSource }> {
+  serverDownloadFailureReported = false;
   // First check user settings
   const config = vscode.workspace.getConfiguration('perl-lsp');
   const configuredPath = config.get<string>('serverPath');
@@ -2244,6 +2263,7 @@ async function getServerPath(
       outputChannel.info(`Downloaded Perl LSP binary to: ${downloadedPath}`);
       return { path: downloadedPath, source: 'downloaded' };
     }
+    serverDownloadFailureReported = downloader.getLastErrorMessage() !== undefined;
   } else {
     outputChannel.warn('Perl LSP binary not found and auto-download is disabled');
   }
@@ -2497,23 +2517,11 @@ async function initializeLanguageClient(context: vscode.ExtensionContext): Promi
 
     if (!lifecycle.serverPath) {
       healthWidget?.onStateChange(ClientState.Stopped);
-      const notFoundMessage = configuredServerPathMissing
-        ? `Perl Language Server not found: your perl-lsp.serverPath points to "${configuredServerPathMissing}", which ${configuredServerPathProblemDetail ?? 'does not exist'}. Fix the path or clear the setting to auto-download.`
-        : 'Perl Language Server (perllsp) not found.';
-      void vscode.window
-        .showErrorMessage(notFoundMessage, 'Install (cargo install perllsp)', 'Open Settings')
-        .then((choice) => {
-          if (choice === 'Install (cargo install perllsp)') {
-            void vscode.window.showInformationMessage(
-              'Run in your terminal: cargo install perllsp\nThen reload VS Code.',
-            );
-          } else if (choice === 'Open Settings') {
-            void vscode.commands.executeCommand(
-              'workbench.action.openSettings',
-              'perl-lsp.serverPath',
-            );
-          }
-        });
+      presentServerNotFound({
+        configuredPath: configuredServerPathMissing,
+        configuredPathProblem: configuredServerPathProblemDetail,
+        downloadFailureReported: serverDownloadFailureReported,
+      });
       return false;
     }
 
@@ -2736,7 +2744,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
         try {
           const lenses = await next(document, token);
-          return lenses?.map(rewriteTestLensCommand);
+          return lenses ? codeLensActions.fromDocument(lenses, document) : lenses;
         } catch (error: unknown) {
           if (isRequestCancellation(error)) {
             return [];
@@ -2751,21 +2759,21 @@ export function createLanguageClient(serverPath: string): LanguageClient {
       },
       resolveCodeLens: async (codeLens, token, next) => {
         if (languageClientLifecycle?.snapshot.state !== 'running') {
-          return rewriteTestLensCommand(codeLens);
+          return codeLensActions.resolved(codeLens, codeLens);
         }
         try {
           const resolved = await next(codeLens, token);
-          return rewriteTestLensCommand(resolved ?? codeLens);
+          return codeLensActions.resolved(resolved ?? codeLens, codeLens);
         } catch (error: unknown) {
           if (isRequestCancellation(error)) {
-            return rewriteTestLensCommand(codeLens);
+            return codeLensActions.resolved(codeLens, codeLens);
           }
           const message = error instanceof Error ? error.message : String(error);
           if (message.includes('Client got disposed')) {
-            return rewriteTestLensCommand(codeLens);
+            return codeLensActions.resolved(codeLens, codeLens);
           }
           outputChannel?.warn(`[provider] CodeLens resolve failed: ${message}`);
-          return rewriteTestLensCommand(codeLens);
+          return codeLensActions.resolved(codeLens, codeLens);
         }
       },
       provideDocumentFormattingEdits: async (document, options, token, next) => {
