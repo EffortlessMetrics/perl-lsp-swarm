@@ -1,0 +1,9 @@
+project: product
+component: Language intelligence
+kind: Fixed
+body: "Go to definition with the cursor on a variable declaration such as `my $self` now stays on that declaration instead of listing every variable of that name in the project (#19958)."
+time: 2026-12-25T08:45:00Z
+custom:
+  PR: "19960"
+  Slug: declaration-definition
+  Breaking: "no"
