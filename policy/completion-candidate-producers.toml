@@ -232,7 +232,7 @@ outcome_owner = "#10230"
 # filter by it, local ones regain their sigil, and a dereferenced name replaces
 # only itself. 41 files, 61 producers and 18 classes; no route
 # or finalizer change.
-source_digest = "sha256:29b8fcdc9e0669310e4e125120f95d2f7a143db9e03989241271457d56352204"
+source_digest = "sha256:4438ec1c255a25e291e86c6421b1fa11d24a9eb6bdaf604776bafd341d45c87d"
 
 [[delegations]]
 module = "dancer2"
