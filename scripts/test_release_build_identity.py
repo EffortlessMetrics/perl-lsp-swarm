@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest import mock
 
@@ -340,6 +341,10 @@ development_repository = "EffortlessMetrics/perl-lsp-swarm"
                 runner="cargo",
                 output=output,
                 github_env=None,
+                vsix_mapping=None,
+                frozen_root=None,
+                frozen_topology=None,
+                frozen_topology_sha256=None,
             )
             with (
                 mock.patch.object(subject, "tracked_tree_is_clean"),
@@ -1087,6 +1092,178 @@ development_repository = "EffortlessMetrics/perl-lsp-swarm"
             path = Path(directory) / "nested" / "receipt.json"
             subject.write_atomic(path, b'{"ok":true}\n')
             self.assertEqual(path.read_bytes(), b'{"ok":true}\n')
+
+
+class MappedBuildIdentityTests(unittest.TestCase):
+    """Use the generator's checkout fixture and real v3 -> v4 validation."""
+
+    def setUp(self) -> None:
+        import shutil
+        import generate_release_topology as generator
+        from test_generate_release_topology import MODULE, ReleaseTopologyTests
+
+        fixture = ReleaseTopologyTests()
+        root, before, frozen_sha = self.enterContext(fixture.valid_manifest_fixture(3))
+        for name in (generator.schema_relative_path(4), "scripts/release_vsix_mapping.py"):
+            shutil.copyfile(REPO_ROOT / name, root / name)
+        package_path = root / "vscode-extension/package.json"
+        package = json.loads(package_path.read_bytes())
+        package["publisher"] = "fixture"
+        package_path.write_bytes(json.dumps(package).encode())
+        before["sources"]["vscode-extension/package.json"]["sha256"] = generator.sha256(package_path)
+        frozen = shutil.copytree(root, root.parent / "frozen")
+        authority = root.parent / "authority.json"
+        authority.write_bytes(json.dumps(before).encode())
+        digest = generator.sha256(authority)
+
+        release, source = "0.18.0-rc.7", "b" * 40
+        for name in ("Cargo.toml", "Cargo.lock", "fixture/Cargo.toml"):
+            path = root / name
+            path.write_bytes(path.read_bytes().replace(b"0.18.0", release.encode()))
+        package["version"] = "0.19.7"
+        package_path.write_bytes(json.dumps(package).encode())
+        mapping = {
+            "candidate": {"id": "synthetic", "release": release, "sourceSha": source},
+            "extension": {"id": "fixture.perl-lsp-rs", "version": "0.19.7", "sourceSha": source},
+            "preRelease": True,
+        }
+        mapping_path = root.parent / "mapping.json"
+        mapping_path.write_bytes(json.dumps(mapping).encode())
+        metadata = deepcopy(MODULE.cargo_metadata(root))
+        metadata["packages"][0]["version"] = release
+
+        def head(path):
+            return frozen_sha if path == frozen else source
+
+        self.enterContext(mock.patch.object(generator, "git_head", side_effect=head))
+        self.enterContext(mock.patch.object(generator, "ensure_committed_topology_inputs"))
+        self.enterContext(mock.patch.object(
+            generator, "cargo_metadata", side_effect=fixture.metadata_for_transition(frozen, metadata)
+        ))
+        self.enterContext(mock.patch.object(subject, "current_revision", side_effect=head))
+        self.enterContext(mock.patch.object(subject, "tracked_tree_is_clean"))
+        self.enterContext(mock.patch.object(subject, "canonical_tree_digest", return_value="a" * 64))
+        self.enterContext(mock.patch.object(subject, "run", return_value=mock.Mock(stdout=b"version")))
+        prepared = generator.build_manifest(
+            root, release, frozen_sha, source, before, digest, authority, frozen,
+            schema_version=4, vsix_mapping=mapping,
+        )
+        topology = root / "topology.json"
+        topology.write_bytes(json.dumps(prepared, indent=2).encode() + b"\r\n")
+        product = root / "product.toml"
+        shutil.copyfile(REPO_ROOT / "policy/product-identity.toml", product)
+        self.args = subject.parser().parse_args([
+            "prepare", "--workspace-root", str(root), "--source-revision", source,
+            "--repository", "EffortlessMetrics/perl-lsp-swarm", "--release-version", release,
+            "--runner", "cargo", "--target", "x86_64-unknown-linux-gnu",
+            "--candidate-identity", "synthetic", "--artifact-role", "archive",
+            "--output", str(root / "identity.json"), "--product-identity", str(product),
+            "--release-topology", str(topology), "--vsix-mapping", str(mapping_path),
+            "--frozen-topology", str(authority), "--frozen-topology-sha256", digest,
+            "--frozen-root", str(frozen),
+        ])
+
+    def test_prepare_requires_the_whole_opt_in_and_retains_exact_bytes(self) -> None:
+        args = self.args
+        keys = ("frozen_root", "frozen_topology", "frozen_topology_sha256", "vsix_mapping")
+        for missing in (keys, *((key,) for key in keys)):
+            with self.subTest(missing=missing), mock.patch.multiple(
+                args, **dict.fromkeys(missing)
+            ), self.assertRaises(subject.BuildIdentityError):
+                subject.prepare_identity(args)
+        self.assertFalse(args.output.exists())
+        identity = subject.prepare_identity(args)
+        self.assertEqual(identity.candidate_identity, "synthetic")
+        self.assertEqual(identity.release_topology_digest, subject.sha256_file(args.release_topology))
+        self.assertEqual(subject.load_identity(args.output), identity)
+
+    def test_crossed_or_incomplete_inputs_leave_existing_files_intact(self) -> None:
+        args = self.args
+        env = args.workspace_root / "github.env"
+        for field, value in (
+            ("candidate_identity", "another"),
+            ("frozen_topology_sha256", "0" * 64),
+            ("frozen_root", args.workspace_root),
+            ("github_env", env),
+            ("output", args.frozen_topology),
+            ("output", args.product_identity),
+            ("output", args.release_topology),
+            ("output", args.vsix_mapping),
+            ("output", args.workspace_root / "Cargo.lock"),
+            ("output", args.frozen_root / "Cargo.toml"),
+            ("output", args.frozen_root / "schemas/release_topology.v4.schema.json"),
+            ("output", args.workspace_root / "schemas/release_topology.v3.schema.json"),
+            ("output", args.frozen_root / "scripts/release_vsix_mapping.py"),
+        ):
+            with self.subTest(field=field, value=value), mock.patch.object(args, field, value):
+                old = args.output.read_bytes() if args.output.exists() else None
+                with self.assertRaises(subject.BuildIdentityError):
+                    subject.prepare_identity(args)
+                self.assertEqual(args.output.read_bytes() if args.output.exists() else None, old)
+        self.assertFalse(env.exists())
+
+    def test_mapping_and_frozen_evidence_must_be_unambiguous(self) -> None:
+        args = self.args
+        raw = args.vsix_mapping.read_bytes()
+        for altered in (
+            raw.replace(b"true", b"1"),
+            raw.replace(b"synthetic", b"another"),
+            b'{"preRele\\u0061se": false,' + raw[1:],
+            raw.decode().encode("utf-16"),
+        ):
+            with self.subTest(altered=altered), self.assertRaises(subject.BuildIdentityError):
+                args.vsix_mapping.write_bytes(altered)
+                subject.prepare_identity(args)
+        args.vsix_mapping.write_bytes(raw)
+        before = args.frozen_topology.read_bytes()
+        args.frozen_topology.write_bytes(b'{"relea\\u0073e": "other",' + before[1:])
+        args.frozen_topology_sha256 = subject.sha256_file(args.frozen_topology)
+        with self.assertRaisesRegex(subject.BuildIdentityError, "duplicate"):
+            subject.prepare_identity(args)
+        self.assertFalse(args.output.exists())
+
+    def test_protect_the_cross_runner_configuration(self) -> None:
+        args = self.args
+        args.runner = "cross"
+        pin = f"{subject.CROSS_IMAGE_REGISTRY}/{args.target}@sha256:{'d' * 64}"
+        config = write_cross_config(args.workspace_root, {args.target: pin})
+        original = config.read_bytes()
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        subject.prepare_identity(args)
+        with mock.patch.object(args, "output", config):
+            with self.assertRaisesRegex(subject.BuildIdentityError, "overwrite"):
+                subject.prepare_identity(args)
+        self.assertEqual(config.read_bytes(), original)
+
+        toolchain = subject.toolchain_digest
+
+        def change_pin(*params):
+            digest = toolchain(*params)
+            config.write_bytes(original.replace(b"d" * 64, b"e" * 64))
+            return digest
+
+        with mock.patch.object(subject, "toolchain_digest", side_effect=change_pin):
+            with self.assertRaisesRegex(subject.BuildIdentityError, "changed"):
+                subject.prepare_identity(args)
+
+    def test_check_both_inventories_and_refuse_changes_during_preparation(self) -> None:
+        args = self.args
+        for root in (args.frozen_root, args.workspace_root):
+            path = root / "scripts/inject-sha-assets.sh"
+            raw = path.read_bytes()
+            with self.subTest(root=root), self.assertRaises(subject.BuildIdentityError):
+                path.write_bytes(raw + b"# changed\n")
+                subject.prepare_identity(args)
+            path.write_bytes(raw)
+
+        def change_after_validation(*_):
+            args.release_topology.write_bytes(b"{}")
+            return "c" * 64
+
+        with mock.patch.object(subject, "toolchain_digest", side_effect=change_after_validation):
+            with self.assertRaisesRegex(subject.BuildIdentityError, "changed"):
+                subject.prepare_identity(args)
+        self.assertFalse(args.output.exists())
 
 
 if __name__ == "__main__":
