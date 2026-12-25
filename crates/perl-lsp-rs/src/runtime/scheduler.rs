@@ -721,6 +721,10 @@ impl Scheduler {
         let (requeue_tx, mut requeue_rx) = tokio::sync::mpsc::channel(QUEUE_CAPACITY);
         let permits = Arc::new(Semaphore::new(READ_WORKERS));
         let mut in_flight = JoinSet::new();
+        // References warm-up waits run off the read permits (#16700) but are
+        // still dispatcher-owned, so shutdown drains them instead of dropping
+        // the requeue receiver under a request that has not been answered.
+        let mut warming: JoinSet<()> = JoinSet::new();
 
         // Priority queue: highest-priority (lowest value) requests pop first.
         let mut pending: BinaryHeap<QueuedRead> = BinaryHeap::new();
@@ -773,7 +777,14 @@ impl Scheduler {
                 track_and_enqueue(&mut pending, &mut latest_seq, queued);
             }
 
-            if ingress_closed && pending.is_empty() && requeue_rx.is_empty() && in_flight.is_empty()
+            // Reap finished warm-ups so the set does not grow over a session.
+            while warming.try_join_next().is_some() {}
+
+            if ingress_closed
+                && pending.is_empty()
+                && requeue_rx.is_empty()
+                && in_flight.is_empty()
+                && warming.is_empty()
             {
                 return;
             }
@@ -784,6 +795,7 @@ impl Scheduler {
                     &latest_seq,
                     &permits,
                     &mut in_flight,
+                    &mut warming,
                     &requeue_tx,
                     &server,
                     &mutation_seq_done,
@@ -798,10 +810,17 @@ impl Scheduler {
                 }
             } else if ingress_closed {
                 while in_flight.join_next().await.is_some() {}
+                // A warm-up requeues before its task finishes, so after the join
+                // its request is already in the requeue channel.
+                while warming.join_next().await.is_some() {}
                 while let Ok(queued) = requeue_rx.try_recv() {
                     track_and_enqueue(&mut pending, &mut latest_seq, queued);
                 }
-                if pending.is_empty() && requeue_rx.is_empty() && in_flight.is_empty() {
+                if pending.is_empty()
+                    && requeue_rx.is_empty()
+                    && in_flight.is_empty()
+                    && warming.is_empty()
+                {
                     return;
                 }
             } else {
@@ -1062,11 +1081,14 @@ impl Scheduler {
         latest_seq: &HashMap<RequestDedupKey, u64>,
         permits: &Arc<Semaphore>,
         in_flight: &mut JoinSet<()>,
+        warming: &mut JoinSet<()>,
         requeue_tx: &tokio::sync::mpsc::Sender<QueuedRead>,
         server: &Arc<LspServer>,
         mutation_seq_done: &Arc<AtomicU64>,
         mutation_notify: &Arc<Notify>,
     ) {
+        #[cfg(not(feature = "workspace"))]
+        let _ = &warming;
         let refresh_after_barrier = refresh_after_mutation_barrier(&queued);
 
         // Stale check 1: position dedupe — newer same-position request supersedes.
@@ -1129,7 +1151,7 @@ impl Scheduler {
 
             let server = Arc::clone(server);
             let requeue_tx = requeue_tx.clone();
-            tokio::spawn(async move {
+            warming.spawn(async move {
                 let request_id = warm_queued.request.id.clone();
                 let method = warm_queued.request.method.clone();
                 let warm = tokio::task::spawn_blocking({
@@ -1254,9 +1276,18 @@ impl Scheduler {
                     let handler_server = Arc::clone(&srv);
                     move || {
                         let _pending_guard = pending_guard;
-                        if references_warmup_precompleted {
-                            set_references_warmup_already_waited(true);
+                        // The flag is thread-local on a reused blocking-pool
+                        // thread: set it for exactly this request and clear it
+                        // after, so no later request on the thread skips its wait.
+                        // A drop guard also clears it if the handler panics.
+                        struct ClearWarmupFlag;
+                        impl Drop for ClearWarmupFlag {
+                            fn drop(&mut self) {
+                                set_references_warmup_already_waited(false);
+                            }
                         }
+                        set_references_warmup_already_waited(references_warmup_precompleted);
+                        let _clear = ClearWarmupFlag;
                         handler_server.handle_request(queued.request)
                     }
                 },
@@ -2224,6 +2255,7 @@ mod tests {
             &latest_seq,
             &one_permit,
             &mut in_flight,
+            &mut JoinSet::new(),
             &read_tx,
             &server,
             &mutation_seq_done,
@@ -2372,6 +2404,7 @@ mod tests {
             &latest_seq,
             &one_permit,
             &mut in_flight,
+            &mut JoinSet::new(),
             &read_tx,
             &server,
             &mutation_seq_done,
@@ -2429,6 +2462,7 @@ mod tests {
             &latest_seq,
             &one_permit,
             &mut in_flight,
+            &mut JoinSet::new(),
             &read_tx,
             &server,
             &mutation_seq_done,
@@ -2485,6 +2519,7 @@ mod tests {
             &latest_seq,
             &one_permit,
             &mut in_flight,
+            &mut JoinSet::new(),
             &read_tx,
             &server,
             &mutation_seq_done,
@@ -2505,6 +2540,70 @@ mod tests {
         }
         if response.pointer("/error/code").is_some() {
             return Err(format!("fresh inline completion must not be cancelled: {response}").into());
+        }
+        Ok(())
+    }
+
+    /// #16700: a references request held in warm-up honors `$/cancelRequest`
+    /// while the index is still building, and one still held when ingress
+    /// closes is drained by shutdown and answered exactly once.
+    #[cfg(feature = "workspace")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn references_warmup_honors_cancel_and_is_drained_on_shutdown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (server, output, writes) = server_with_signalled_output();
+        initialize_scheduler_test_server(&server)?;
+        let uri = "file:///refs-warmup-shutdown.pl";
+        let text = "sub probe { 1 }\nprobe();\n";
+        server.test_apply_did_open(uri, text, 1)?;
+        server.test_index_file_in_building_state(uri, text)?;
+        server.test_simulate_indexing_start();
+        output.lock().clear();
+
+        let references = |id: i64| JsonRpcRequest {
+            _jsonrpc: "2.0".to_string(),
+            id: Some(JsonRpcId::Integer(id)),
+            method: "textDocument/references".to_string(),
+            params: Some(serde_json::json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 1, "character": 1 },
+                "context": { "includeDeclaration": true }
+            })),
+        };
+        let scheduler = Scheduler::new(Arc::clone(&server));
+
+        // Cancel while held: the answer is REQUEST_CANCELLED, before release.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        server.test_notify_index_ready_wait_entered(entered_tx);
+        scheduler.send_read(references(41)).await.map_err(|()| "send_read 41")?;
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await??;
+        server.cancel_mark(&JsonRpcId::Integer(41));
+        let cancelled = wait_for_response_id(&output, &writes, 41)?;
+        if cancelled.pointer("/error/code").and_then(serde_json::Value::as_i64)
+            != Some(i64::from(REQUEST_CANCELLED))
+        {
+            return Err(format!("cancel during warm-up must answer cancelled: {cancelled}").into());
+        }
+
+        // Still held when ingress closes: shutdown must wait and answer it.
+        scheduler.send_read(references(42)).await.map_err(|()| "send_read 42")?;
+        let release_server = Arc::clone(&server);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            release_server.test_simulate_indexing_complete();
+        });
+        scheduler.shutdown().await;
+        release.join().map_err(|_| "release thread panicked")?;
+        let answered = wait_for_response_id(&output, &writes, 42)?;
+        if answered.get("error").is_some() || answered.get("result").is_none() {
+            return Err(format!("held references must be answered at shutdown: {answered}").into());
+        }
+        let bytes = String::from_utf8_lossy(&output.lock()).into_owned();
+        if bytes.matches("\"id\":42").count() != 1 {
+            return Err(format!("held references must be answered exactly once: {bytes}").into());
         }
         Ok(())
     }
@@ -2556,6 +2655,7 @@ mod tests {
                     &latest_seq,
                     &zero_permits,
                     &mut in_flight,
+                    &mut JoinSet::new(),
                     &read_tx,
                     &server,
                     &mutation_seq_done,
@@ -2576,6 +2676,7 @@ mod tests {
             &latest_seq,
             &one_permit,
             &mut in_flight,
+            &mut JoinSet::new(),
             &read_tx,
             &server,
             &mutation_seq_done,
