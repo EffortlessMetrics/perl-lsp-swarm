@@ -21,6 +21,7 @@ import native_trusted
 import queue_product
 import queue_product_run
 import rustfmt_check
+import verify_rustfmt_receipt
 from native_policy import group_checks
 
 
@@ -341,6 +342,18 @@ class NativeSelection(unittest.TestCase):
             self.assertNotIn("--rustc", call.args[0])
             self.assertEqual(call.kwargs["env"]["RUSTUP_AUTO_INSTALL"], "0")
             self.assertEqual(call.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
+
+    def test_formatter_verifier_checks_the_producer_process_record(self):
+        command = ["cargo", "fmt", "--manifest-path", "pkg/Cargo.toml", "--", "--check"]
+        process = rustfmt_check.ProcessResult(tuple(command), 0, None, False, "", "", False, False)
+        record = rustfmt_check.command_record(process)
+        verify_rustfmt_receipt.verify_command(record, command, "formatter")
+        for change in (
+            {"command": command[:-1]}, {"exit_code": False}, {"timed_out": True},
+            {"signal": 9}, {"stdout_truncated": True}, {"spawn_error": "missing"},
+        ):
+            with self.subTest(change=change), self.assertRaises(verify_rustfmt_receipt.VerificationError):
+                verify_rustfmt_receipt.verify_command({**record, **change}, command, "formatter")
 
     def test_formatter_overlaps_large_tail_without_unbounded_buffering(self):
         manifests = [{"package": f"p{i}", "manifest": f"p{i}/Cargo.toml"} for i in range(12)]
