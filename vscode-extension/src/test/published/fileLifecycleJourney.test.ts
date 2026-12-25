@@ -114,13 +114,18 @@ suite('Installed module create, rename and delete', function () {
 
         if (route === 'editor') {
           await applyEdit((change) => change.renameFile(beforeUri, afterUri));
-          // Renaming in the editor also updates the package and the caller.
-          await eventually('caller updated', () => document.getText(), callerText(after));
+          // The rename also updates the package and the caller, as unsaved edits.
+          const module = (): vscode.TextDocument | undefined =>
+            vscode.workspace.textDocuments.find((open) => open.uri.fsPath === afterUri.fsPath);
           await eventually(
-            'package updated',
-            () => fs.readFileSync(afterUri.fsPath, 'utf8'),
-            moduleText(after),
+            'caller and package updated',
+            () => [document.getText(), module()?.getText()],
+            [callerText(after), moduleText(after)],
           );
+          for (const edited of [document, module()]) {
+            assert.ok(await edited?.save(), 'a file changed by the rename did not save');
+          }
+          assert.equal(fs.readFileSync(afterUri.fsPath, 'utf8'), moduleText(after));
         } else {
           fs.renameSync(beforeUri.fsPath, afterUri.fsPath);
           fs.writeFileSync(afterUri.fsPath, moduleText(after));
