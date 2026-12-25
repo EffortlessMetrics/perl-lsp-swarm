@@ -522,7 +522,8 @@ impl DebugAdapter {
     pub(super) fn build_locals_b_eval_cmd() -> String {
         format!(
             concat!(
-                "p eval {{ require B; require overload; {subs}",
+                // Looking at variables must not change the program's `$!`.
+                "p eval {{ local ($!, $^E); require B; require overload; {subs}",
                 // At an exception stop the launch prelude keeps the sub's name.
                 "my $in=($DB::sub//'') eq 'DB::DB'?$DB::dap_raised_in:$DB::sub; ",
                 "my $cv=$in?B::svref_2object(\\&{{$in}}):B::main_cv(); ",
@@ -549,7 +550,7 @@ impl DebugAdapter {
             ),
             frame = 0,
             subs = Self::aggregate_subs_perl(),
-            value = Self::scope_value_row_perl(false),
+            value = Self::scope_value_row_perl(),
         )
     }
 
@@ -572,10 +573,10 @@ impl DebugAdapter {
     /// under the #7358 snapshot budget, and emit exactly one line per
     /// variable. Aggregates render as `ARRAY(0x0)` / `HASH(0x0)` markers.
     ///
-    /// `ref_text` renders a reference as its `overload::StrVal` text
-    /// (`My::Obj=HASH(0x...)`), keeping type and class; otherwise as the
-    /// referent address in decimal, the pre-#9590 Locals display.
-    fn scope_value_row_perl(ref_text: bool) -> String {
+    /// A reference renders as its `overload::StrVal` text
+    /// (`My::Obj=HASH(0x...)`), so it shows its type and class and cannot be
+    /// taken for a number.
+    fn scope_value_row_perl() -> String {
         let budget = crate::variables::lexical_snapshot::SnapshotBudget::defaults();
         format!(
             concat!(
@@ -589,11 +590,10 @@ impl DebugAdapter {
                 "    if ($f & B::SVf_ROK()) {{ ",
                 // Read the RV's referent, not the pad slot: `$a = \$x; $b = $a`
                 // share one referent but sit in distinct slots, so stringifying
-                // the slot would give aliases different addresses. The referent
-                // address also matches the pre-#9590 IV display exactly.
+                // the slot would give aliases different addresses.
                 "      my $qr=eval{{$s->RV->object_2svref}}; ",
                 "      my $sv=defined $qr?overload::StrVal($qr):''; ",
-                "      if ($sv=~/0x([0-9a-fA-F]+)/) {{ if ({ref_text}) {{ $v=$sv }} else {{ no warnings 'portable'; $v=hex($1) }} }} ",
+                "      if ($sv=~/0x[0-9a-fA-F]+/) {{ $v=$sv }} ",
                 "      else {{ $v='REF' }} ",
                 "    }} ",
                 // A number that was also used as a string (before Perl 5.36,
@@ -667,7 +667,6 @@ impl DebugAdapter {
             max_bytes = budget.max_scalar_bytes,
             max_total = budget.max_total_bytes,
             max_kept = 64,
-            ref_text = u8::from(ref_text),
         )
     }
 
@@ -729,7 +728,8 @@ impl DebugAdapter {
     fn stash_walk_cmd(prelude: &str, stash: &str) -> String {
         format!(
             concat!(
-                "p eval {{ require B; require overload; {subs}{prelude}",
+                // Looking at variables must not change the program's `$!`.
+                "p eval {{ local ($!, $^E); require B; require overload; {subs}{prelude}",
                 "my $st=\\%{{\"{stash}\"}}; my $o=''; my $rows=0; ",
                 "for my $k (sort keys %$st) {{ ",
                 "  last if $rows>={max_rows}; ",
@@ -760,7 +760,7 @@ impl DebugAdapter {
             stash = stash,
             max_rows = PACKAGE_SCOPE_MAX_ROWS,
             subs = Self::aggregate_subs_perl(),
-            value = Self::scope_value_row_perl(true),
+            value = Self::scope_value_row_perl(),
         )
     }
 
@@ -1559,6 +1559,33 @@ mod hazard_invariant_tests {
         assert!(output.status.success(), "globals inside a sub: {output:?}");
         let gdump = String::from_utf8(output.stdout)?.replace("\r\n", "\n");
         assert!(gdump.lines().any(|l| l == "@_ = ARRAY(0x0)"), "{gdump}");
+        Ok(())
+    }
+
+    /// Editors load the scopes at every stop, so a program stopped between a
+    /// failed `open` and its message must still find the reason in `$!`.
+    #[test]
+    fn scope_commands_leave_the_programs_errno_alone_under_perl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if std::process::Command::new("perl").arg("-e").arg("1").output().is_err() {
+            return Ok(());
+        }
+        for cmd in [
+            DebugAdapter::build_locals_b_eval_cmd(),
+            must_some(DebugAdapter::build_package_scope_cmd("main")),
+            must_some(DebugAdapter::build_globals_scope_cmd()),
+        ] {
+            let body = cmd.strip_prefix("p ").ok_or("must be a perl5db p command")?;
+            let output = std::process::Command::new("perl")
+                .arg("-e")
+                // perl5db restores `$!` inside the text it evaluates, so
+                // after compiling the command.
+                .arg("my @l = (1); my $o = eval '$! = 2;' . $ENV{CMD}; print $! + 0; die $@ if $@;")
+                .env("CMD", body)
+                .output()?;
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(String::from_utf8(output.stdout)?, "2", "{cmd:.60}");
+        }
         Ok(())
     }
 

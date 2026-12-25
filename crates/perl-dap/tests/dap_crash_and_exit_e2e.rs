@@ -196,7 +196,7 @@ fn local_arrays_and_hashes_can_be_opened() -> TestResult {
 sub f {
     my @list = @_;
     my %map = (k => \"v\\n\", n => undef);
-    my $ready = 1;
+    my $object = bless {}, 'Foo';
     die \"d\\n\";
 }
 f(10, 'a, b', [1]);
@@ -204,13 +204,36 @@ f(10, 'a, b', [1]);
     let Some(mut program) = Program::run(source, &["die"], &[4])? else { return Ok(()) };
     for reason in ["breakpoint", "exception"] {
         assert_eq!(program.events()?, [reason]);
-        program.locals()?;
+        let locals = program.locals()?;
+        // Not the bare address, which reads as a number.
+        let object = locals.iter().find(|local| local.starts_with("$object="));
+        if reason == "exception" {
+            assert!(object.is_some_and(|o| o.contains("Foo=HASH(0x")), "{locals:?}");
+        }
         let list = program.children(Some("@list"))?;
         assert_eq!(list[..2], ["[0]=10", "[1]=\"a, b\""], "{reason}");
         assert!(list.len() == 3 && list[2].starts_with("[2]=\"ARRAY(0x"), "{list:?}");
         assert_eq!(program.children(Some("%map"))?, ["k=\"v\\n\"", "n=undef"], "{reason}");
         program.control("continue")?;
     }
+    Ok(())
+}
+
+/// Editors load the Locals at every stop.
+#[test]
+fn viewing_variables_keeps_the_programs_errno() -> TestResult {
+    let source = "\
+my $ok = open my $file, '<', '/no/such/file';
+my $reason = $! + 0;
+my $end = 1;
+";
+    let Some(mut program) = Program::run(source, &[], &[2, 3])? else { return Ok(()) };
+    assert_eq!(program.events()?, ["breakpoint"]);
+    program.locals()?;
+    program.control("continue")?;
+    assert_eq!(program.events()?, ["breakpoint"]);
+    // ENOENT on every platform Perl runs on.
+    assert_eq!(program.watch("$reason")?, "2");
     Ok(())
 }
 
