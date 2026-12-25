@@ -172,24 +172,13 @@ fn test_feature_gate_dap_breakpoints_basic() {
     );
 }
 
-/// Capability test: initialize keeps conditional breakpoint support false.
-///
-/// #9578: the four optional breakpoint capability rows fail closed from the
-/// single breakpoint authority. Even while `dap.breakpoints.basic` is
-/// registered AND advertised in the catalog, the runtime contract (exact
-/// condition installation and enforcement, #8988) is unproven, so the catalog
-/// row cannot widen the wire value.
+/// Capability test: initialize advertises conditional support (#8988).
 #[test]
 fn test_capability_dap_breakpoints_basic_initialize_response() -> TestResult {
     let body = get_initialize_body()?;
 
     if has_feature("dap.breakpoints.basic") {
-        let supports_conditional =
-            body.get("supportsConditionalBreakpoints").and_then(|v| v.as_bool()).unwrap_or(true);
-        assert!(
-            !supports_conditional,
-            "supportsConditionalBreakpoints must stay false while the catalog row is advertised (#9578)"
-        );
+        assert_eq!(body.get("supportsConditionalBreakpoints"), Some(&json!(true)), "#8988");
     }
     Ok(())
 }
@@ -263,22 +252,13 @@ fn test_feature_gate_dap_breakpoints_hit_condition() {
     );
 }
 
-/// Capability test: initialize keeps hit-conditional breakpoint support false.
-///
-/// #9578: attributed hit counting with serialized auto-continue is unproven,
-/// so `dap.breakpoints.hit_condition` being registered and advertised cannot
-/// widen the wire value.
+/// Capability test: initialize advertises hit-conditional support (#8994).
 #[test]
 fn test_capability_dap_breakpoints_hit_condition_initialize_response() -> TestResult {
     let body = get_initialize_body()?;
 
     if has_feature("dap.breakpoints.hit_condition") {
-        let supports_hit_conditional =
-            body.get("supportsHitConditionalBreakpoints").and_then(|v| v.as_bool()).unwrap_or(true);
-        assert!(
-            !supports_hit_conditional,
-            "supportsHitConditionalBreakpoints must stay false while the catalog row is advertised (#9578)"
-        );
+        assert_eq!(body.get("supportsHitConditionalBreakpoints"), Some(&json!(true)), "#8994");
     }
     Ok(())
 }
@@ -545,22 +525,13 @@ fn test_feature_gate_dap_breakpoints_logpoints() {
     );
 }
 
-/// Capability test: initialize keeps logpoint support false.
-///
-/// #9578: install → hit → correlated lookup → output → continue is unproven
-/// (#9000 re-enable gate), so `dap.breakpoints.logpoints` being registered and
-/// advertised cannot widen the wire value.
+/// Capability test: initialize advertises logpoint support (#9000).
 #[test]
 fn test_capability_dap_breakpoints_logpoints_initialize_response() -> TestResult {
     let body = get_initialize_body()?;
 
     if has_feature("dap.breakpoints.logpoints") {
-        let supports_log_points =
-            body.get("supportsLogPoints").and_then(|v| v.as_bool()).unwrap_or(true);
-        assert!(
-            !supports_log_points,
-            "supportsLogPoints must stay false while the catalog row is advertised (#9578)"
-        );
+        assert_eq!(body.get("supportsLogPoints"), Some(&json!(true)), "#9000");
     }
     Ok(())
 }
@@ -1318,15 +1289,15 @@ fn test_initialize_does_not_advertise_disabled_features() -> TestResult {
     // the `dap.inline_values` row, and is pinned against the authority in
     // `test_capability_dap_inline_values_initialize_response`.
     //   #9578: supportsConditionalBreakpoints / supportsHitConditionalBreakpoints /
-    //   supportsLogPoints no longer mirror catalog rows at all (they are pinned
-    //   false by the breakpoint authority and pinned again below), and
+    //   supportsLogPoints no longer mirror catalog rows at all (the breakpoint
+    //   authority decides them, and they are pinned again below), and
     //   supportsFunctionBreakpoints never mirrored `dap.breakpoints.basic`.
     let feature_to_cap = [
         // #9578/#9581: supportsConditionalBreakpoints, supportsHitConditional
         // Breakpoints, supportsLogPoints, supportsBreakpointLocationsRequest,
-        // supportsCompletionsRequest, and supportsModulesRequest are floored
-        // rows now (pinned false below regardless of catalog state), so they
-        // are excluded from the mirror contract.
+        // supportsCompletionsRequest, and supportsModulesRequest have their own
+        // authorities (pinned below regardless of catalog state), so they are
+        // excluded from the mirror contract.
         ("dap.watchpoints", "supportsDataBreakpoints"),
         // #9064: goto capability mirrors its own catalog row, not broad core
         // state; while the row is unadvertised the flag must stay false.
@@ -1355,21 +1326,15 @@ fn test_initialize_does_not_advertise_disabled_features() -> TestResult {
             "Capability `{capability}` must stay false under the #9581 secondary-capability floor"
         );
     }
-    // #9578: the four optional breakpoint capability rows must stay false even
-    // while their catalog rows are registered and advertised — a catalog or
-    // core flag change cannot make the fields true.
-    let floored_rows = [
-        "supportsFunctionBreakpoints",
-        "supportsConditionalBreakpoints",
-        "supportsHitConditionalBreakpoints",
-        "supportsLogPoints",
-    ];
-    for capability in floored_rows {
-        let advertised = body.get(capability).and_then(|v| v.as_bool()).unwrap_or(true);
-        assert!(
-            !advertised,
-            "Capability `{capability}` must stay false despite its advertised catalog row (#9578)"
-        );
+    // #9578: only a proven optional breakpoint capability is advertised, whatever
+    // the catalog says.
+    for (capability, proven) in [
+        ("supportsFunctionBreakpoints", false),
+        ("supportsConditionalBreakpoints", true),
+        ("supportsHitConditionalBreakpoints", true),
+        ("supportsLogPoints", true),
+    ] {
+        assert_eq!(body.get(capability), Some(&json!(proven)), "{capability} (#9578)");
     }
     Ok(())
 }
