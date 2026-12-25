@@ -335,12 +335,17 @@ fn a_death_or_warning_stops_and_shows_only_its_own_message() -> Result<()> {
             let info = client.request("exceptionInfo", json!({ "threadId": thread }))?;
             assert_eq!(info["description"], message.trim_end(), "{source}");
             let stack = client.request("stackTrace", json!({ "threadId": thread }))?;
-            assert_eq!(stack["stackFrames"][0]["line"], line, "{source}");
+            // `croak` dies in Carp, below the program's own call.
+            let frames = stack["stackFrames"].as_array().context("no stackFrames")?;
+            let own = frames.iter().find(|frame| frame["source"]["name"] != "Carp.pm");
+            assert_eq!(own.context("no program frame")?["line"], line, "{source}");
             client.request("continue", json!({ "threadId": thread }))?;
         }
         client.wait_event("terminated")?;
         assert_eq!(client.text("stderr"), message, "{source}");
-        let stops: Vec<_> = line.iter().map(|_| message.clone()).collect();
+        // Perl prints the message of a `die` once the program goes on dying.
+        let shown = if filter == "die" { String::new() } else { message.clone() };
+        let stops: Vec<_> = line.iter().map(|_| shown.clone()).collect();
         assert_eq!(client.output_at_stops, stops, "{source}");
     }
     Ok(())

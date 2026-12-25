@@ -1,0 +1,15 @@
+project: product
+component: Editor behavior
+kind: Fixed
+body: >-
+  With the `die` exception breakpoint on, the debugger now stops where the
+  program dies, while its variables and call stack can still be read, instead
+  of after the program has ended. The `warn` breakpoint stops at the warning in
+  the same way. An exception that the program catches with `eval` does not
+  stop. The program's exit code is reported when it ends, and Pause no longer
+  empties the call stack of a program that is already stopped.
+time: 2026-12-25T05:00:00Z
+custom:
+  PR: "PRNUM"
+  Slug: debugger-crash-stop-and-exit-code
+  Breaking: "no"

@@ -226,6 +226,15 @@ impl DebugAdapter {
         // "totalFrames: The total number of frames available in the stack").
         let total_frames = stack_frames.len();
         let stack_frames = Self::paginate_stack_frames(stack_frames, start_frame, requested_count);
+        let mut stack_frames = json!(stack_frames);
+        for frame in stack_frames.as_array_mut().into_iter().flatten() {
+            // `croak` dies inside Carp. An editor opens the first frame that is
+            // not de-emphasized, which is then the program's call to `croak`.
+            let source = &mut frame["source"];
+            if source["name"] == "Carp.pm" {
+                source["presentationHint"] = json!("deemphasize");
+            }
+        }
 
         DapMessage::Response {
             seq,

@@ -457,7 +457,18 @@ impl DebugAdapter {
         // interrupt; the program or a later prompt would read them as input.
         let (signal_sent, failure_message) = {
             let mut session_guard = lock_or_recover(&self.session, "debug_adapter.session");
-            if let Some(ref mut session) = *session_guard {
+            if let Some(session) =
+                session_guard.as_ref().filter(|session| session.state == DebugState::Stopped)
+            {
+                // The client knows about this stop, unless it is perl's own
+                // pause before `configurationDone`. An interrupt would only be
+                // left over for the next resume, and the saved frame is the
+                // only record of a stop outside any sub (#19898).
+                (
+                    !session.initial_stop_pending,
+                    "The program is still starting; pause again in a moment",
+                )
+            } else if let Some(ref mut session) = *session_guard {
                 #[cfg(windows)]
                 {
                     let _ = session;

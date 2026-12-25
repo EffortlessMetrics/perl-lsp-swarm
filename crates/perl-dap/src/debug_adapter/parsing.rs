@@ -358,7 +358,7 @@ impl DebugAdapter {
         input: OriginatedParseInput<'_>,
     ) -> Option<(Vec<StackFrame>, HashMap<i32, Vec<String>>)> {
         let mut calls = t_report_calls(input.text()).into_iter();
-        let suspension = calls.next().filter(|call| call.what == "DB::DB")?;
+        let suspension = calls.next().filter(|call| split_called_sub(&call.what).0 == "DB::DB")?;
         let mut position = (suspension.file, suspension.line);
         // A leading frame inside the debugger's own source carries shim
         // positions, not the user's suspension point.
