@@ -1037,11 +1037,14 @@ impl BreakpointStore {
         // Lock order is breakpoints, then engine_installations — the same
         // order `adjust_breakpoints_for_edit` and `set_breakpoints` use.
         let mut installations = self.engine_installations.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reports = self.engine_reports.lock().unwrap_or_else(|e| e.into_inner());
         let mut affected = Vec::new();
         for key in matching {
             if let Some(records) = breakpoints_map.get_mut(&key) {
                 for record in records.iter_mut() {
                     installations.remove(&record.id);
+                    // The client hears when the debugger sets it again.
+                    reports.awaited.insert(record.id);
                     record.verified = false;
                     record.message = Some("Pending reconciliation after module reload".to_string());
                 }
@@ -2263,6 +2266,13 @@ EOF
                 && record.message.as_deref() == Some("Pending reconciliation after module reload")),
             "affected records are explicitly pending: {after:?}"
         );
+        let report = || {
+            store.record_engine_report(after[0].id, after[0].line, None, &source_path, 1, |_| {
+                Some("digest".to_string())
+            })
+        };
+        assert_eq!(report(), EngineReportOutcome::Installed, "the client is told once");
+        assert_eq!(report(), EngineReportOutcome::NothingNew);
 
         // An unbound source reconciles nothing and clears nothing.
         assert!(store.mark_breakpoints_pending_reconciliation("never_registered.pl").is_empty());

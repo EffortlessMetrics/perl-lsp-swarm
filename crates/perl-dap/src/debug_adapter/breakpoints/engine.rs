@@ -13,6 +13,8 @@
 
 use super::{DebugAdapter, DebugState, HashMap, ResumeMode, Value, Write, json, lock_or_recover};
 use crate::breakpoints::{BreakpointStore, EngineReportOutcome};
+use crate::debug_adapter::EngineBreakpointAcknowledgeError;
+use crate::debug_adapter::operation_broker::BrokerTerminal;
 use crate::debug_adapter::session::DebugSession;
 use crate::types::StackFrame;
 use perl_source_identity::ContentDigest;
@@ -27,6 +29,9 @@ const NOT_LOADED: &str = "Perl has not loaded this file yet. The breakpoint is s
 /// A slower debugger still reports later, so this only bounds how long the
 /// client waits for an answer.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Most text sent to the debugger before it has answered. It has to fit in the
+/// pipe: while the debugger waits for its reports to be read, it reads nothing.
+const BATCH_BYTES: usize = 16 * 1024;
 
 /// What the output reader and the request handlers share about `DB::dap_breakpoints`.
 #[derive(Clone, Default)]
@@ -43,11 +48,22 @@ impl EngineBreakpointSync {
         lock_or_recover(&self.unsent, "engine_breakpoints.unsent").clear();
     }
 
-    fn take_commands(&self, breakpoints: &BreakpointStore) -> Vec<String> {
-        std::mem::take(&mut *lock_or_recover(&self.unsent, "engine_breakpoints.unsent"))
-            .iter()
-            .map(|source| breakpoints_command(source, breakpoints))
-            .collect()
+    /// Take unsent sources until their commands fill `bytes`, but at least one.
+    fn take_batch(&self, breakpoints: &BreakpointStore, bytes: usize) -> Batch {
+        let mut unsent = lock_or_recover(&self.unsent, "engine_breakpoints.unsent");
+        let mut batch = Batch::default();
+        let mut taken = 0;
+        while let Some(source) = unsent.pop_first() {
+            let command = breakpoints_command(&source, breakpoints);
+            taken += command.len();
+            if taken > bytes && !batch.sources.is_empty() {
+                unsent.insert(source);
+                break;
+            }
+            batch.sources.push(source);
+            batch.commands.push(command);
+        }
+        batch
     }
 
     /// The program has just stopped, so the debugger reads commands again.
@@ -56,7 +72,21 @@ impl EngineBreakpointSync {
         session: &mut DebugSession,
         breakpoints: &BreakpointStore,
     ) {
-        let commands = self.take_commands(breakpoints);
+        self.send(session, self.take_batch(breakpoints, BATCH_BYTES).commands);
+    }
+
+    /// The debugger has carried out one command, so there is room for another.
+    pub(in crate::debug_adapter) fn send_next(
+        &self,
+        session: &mut DebugSession,
+        breakpoints: &BreakpointStore,
+    ) {
+        if session.state == DebugState::Stopped {
+            self.send(session, self.take_batch(breakpoints, 0).commands);
+        }
+    }
+
+    fn send(&self, session: &mut DebugSession, commands: Vec<String>) {
         if let Some(stdin) = session.process.stdin.as_mut()
             && !commands.is_empty()
         {
@@ -68,6 +98,12 @@ impl EngineBreakpointSync {
             }
         }
     }
+}
+
+#[derive(Default)]
+struct Batch {
+    sources: Vec<String>,
+    commands: Vec<String>,
 }
 
 /// Replace all breakpoints of one source in the debugger.
@@ -198,12 +234,25 @@ impl DebugAdapter {
         if running {
             return;
         }
-        let commands = self.engine_breakpoints.take_commands(&self.breakpoints);
-        if commands.is_empty() {
-            return;
-        }
-        if let Err(error) = self.query_at_prompt(&commands, SYNC_TIMEOUT) {
-            tracing::debug!(?error, "The debugger has not confirmed its breakpoints yet");
+        loop {
+            let batch = self.engine_breakpoints.take_batch(&self.breakpoints, BATCH_BYTES);
+            if batch.commands.is_empty() {
+                return;
+            }
+            match self.query_at_prompt(&batch.commands, SYNC_TIMEOUT) {
+                Ok(BrokerTerminal::Completed(_)) => {}
+                Err(EngineBreakpointAcknowledgeError::Rejected(error)) => {
+                    // Nothing was written, so these still have to be sent.
+                    tracing::warn!(%error, "Could not send breakpoints to the debugger");
+                    lock_or_recover(&self.engine_breakpoints.unsent, "engine_breakpoints.unsent")
+                        .extend(batch.sources);
+                    return;
+                }
+                other => {
+                    tracing::debug!(?other, "The debugger has not confirmed its breakpoints yet");
+                    return;
+                }
+            }
         }
     }
 
