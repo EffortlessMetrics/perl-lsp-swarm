@@ -60,7 +60,8 @@ perl-ast = { workspace = true }
 perl-parser = { workspace = true }
 perl-parser-core = { workspace = true }
 thiserror.workspace = true
-ropey.workspace = true
+# Canonical LF-only source rows for breakpoint lines (#10524, ADR-0048)
+perl-position-tracking = { workspace = true }
 
 perl-module = { workspace = true }
 # Wave Final PR B: perl-content-length-framing absorbed into perl-lsp-rs-core::transport::framing
