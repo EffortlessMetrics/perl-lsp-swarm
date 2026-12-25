@@ -3754,4 +3754,40 @@ print "result: $final\n";
         assert_eq!(DebugAdapter::u32_to_i32_saturating(i32::MAX as u32 + 1), i32::MAX);
         assert_eq!(DebugAdapter::u32_to_i32_saturating(u32::MAX), i32::MAX);
     }
+
+    /// #9765 in the required `--lib` lane: one terminal transition per session
+    /// generation emits at most one `terminated` event, however many terminal
+    /// requests follow. A latch that re-arms on close (the pre-#9765 matrix)
+    /// emits a second event here.
+    #[test]
+    fn repeated_terminal_requests_emit_one_terminated_event() -> Result<(), Box<dyn Error>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let mut adapter = DebugAdapter::new();
+        adapter.set_event_sender(tx);
+        let count_terminated = |rx: &std::sync::mpsc::Receiver<DapMessageWithEpoch>| {
+            let mut n = 0;
+            while let Ok((message, _)) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                if matches!(&message, DapMessage::Event { event, .. } if event == "terminated") {
+                    n += 1;
+                }
+            }
+            n
+        };
+
+        let responses = [
+            adapter.handle_request(1, "terminate", Some(serde_json::json!({ "restart": false }))),
+            adapter.handle_request(2, "terminate", Some(serde_json::json!({ "restart": true }))),
+            adapter.handle_request(3, "disconnect", None),
+        ];
+        for response in &responses {
+            if !matches!(response, DapMessage::Response { success: true, .. }) {
+                return Err(format!("terminal request must still succeed: {response:?}").into());
+            }
+        }
+        let emitted = count_terminated(&rx);
+        if emitted != 1 {
+            return Err(format!("expected exactly one terminated event, got {emitted}").into());
+        }
+        Ok(())
+    }
 }
