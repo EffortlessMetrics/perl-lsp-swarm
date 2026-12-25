@@ -95,6 +95,83 @@ fn assert_opens(item: &Value, uri: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// `lib/Zed/Base.pm` is where Perl loads the class from. Other files reopen or
+/// mock it, and sort before it or are open.
+#[test]
+fn a_parent_opens_its_module_file_and_follows_unsaved_edits() -> Result<()> {
+    const BASE: &str = "# real\n\npackage Zed::Base;\nuse parent -norequire, 'Old';\n1;\n";
+    const PATCH: &str = "package Zed::Base;\nsub patched { 1 }\n1;\n";
+    const CHILD: &str = "package Child;\nuse lib 'lib';\nuse parent 'Zed::Base';\n1;\n";
+
+    let mut client = RealProcessClient::spawn_exact()?;
+    // `@` has two valid URI spellings.
+    let root = client.workspace_path().canonicalize()?.join("a@b");
+    for dir in ["lib/Zed", "bin", "inc", "t"] {
+        std::fs::create_dir_all(root.join(dir))?;
+    }
+    std::fs::write(root.join("lib/Zed/Base.pm"), BASE)?;
+    for patch in ["bin/patch.pm", "inc/patch.pm", "lib/Aaa.pm", "t/mock.t"] {
+        std::fs::write(root.join(patch), PATCH)?;
+    }
+    let root_uri = file_uri(&root)?;
+    let base_uri = file_uri(&root.join("lib/Zed/Base.pm"))?;
+    let child_uri = file_uri(&root.join("child.pl"))?;
+    request(
+        &mut client,
+        "initialize",
+        json!({
+            "processId": null, "rootUri": root_uri, "capabilities": {},
+            "workspaceFolders": [{ "uri": root_uri, "name": "fixture" }]
+        }),
+    )?;
+    client.notify("initialized", json!({}))?;
+    open(&mut client, &file_uri(&root.join("t/mock.t"))?, PATCH)?;
+    open(&mut client, &child_uri, CHILD)?;
+
+    let deadline = Instant::now() + timeout();
+    let base = loop {
+        let prepared = request(
+            &mut client,
+            "textDocument/prepareTypeHierarchy",
+            json!({
+                "textDocument": { "uri": child_uri }, "position": { "line": 0, "character": 9 }
+            }),
+        )?;
+        let child = named(prepared.as_array().map_or(&[], Vec::as_slice), "Child")?;
+        let base = named(&related(&mut client, "supertypes", &child)?, "Zed::Base")?;
+        if base["uri"] == base_uri.as_str() {
+            break base;
+        }
+        ensure!(Instant::now() < deadline, "module file never chosen: {base}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_opens(&base, &base_uri, BASE)?;
+    named(&related(&mut client, "supertypes", &base)?, "Old")?;
+
+    // The same file opened under the other spelling, with an unsaved change.
+    let respelled = if base_uri.contains("a@b") {
+        base_uri.replace("a@b", "a%40b")
+    } else {
+        base_uri.replace("a%40b", "a@b")
+    };
+    ensure!(respelled != base_uri, "fixture path has one spelling: {base_uri}");
+    open(&mut client, &respelled, &BASE.replace("'Old'", "'New'"))?;
+    let deadline = Instant::now() + timeout();
+    loop {
+        let parents = related(&mut client, "supertypes", &base)?;
+        if named(&parents, "New").is_ok() {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "saved text still answers: {parents:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    ensure!(request(&mut client, "shutdown", Value::Null)?.is_null());
+    client.notify("exit", Value::Null)?;
+    ensure!(client.wait_for_exit(timeout())?.success(), "server did not exit cleanly");
+    client.assert_transport_clean()
+}
+
 #[test]
 fn related_types_open_their_own_package_declaration() -> Result<()> {
     let mut client = RealProcessClient::spawn_exact()?;

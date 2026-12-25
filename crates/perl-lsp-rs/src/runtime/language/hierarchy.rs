@@ -483,7 +483,8 @@ impl LspServer {
             return Ok(Some(json!([])));
         };
         let raw_uri = item["data"]["uri"].as_str().unwrap_or("");
-        let home = self.normalize_uri_key(raw_uri);
+        let home =
+            self.open_document_key(raw_uri).unwrap_or_else(|| self.normalize_uri_key(raw_uri));
         let range = |field: &str| {
             serde_json::from_value::<WireRange>(item[field].clone()).unwrap_or_default()
         };
@@ -533,7 +534,9 @@ impl LspServer {
                 // The protocol requires a location. The type that led here is
                 // a true one; the top of an unrelated file is not.
                 None => {
-                    let reason = if index_ready.get() == Some(&false) {
+                    let reason = if self.open_parse_pending() {
+                        "open files still being read"
+                    } else if index_ready.get() == Some(&false) {
                         "workspace files not searched"
                     } else {
                         "declaration not found"
@@ -577,6 +580,29 @@ impl LspServer {
         documents
     }
 
+    /// The key `uri` is open under, whichever equivalent spelling the client used.
+    fn open_document_key(&self, uri: &str) -> Option<String> {
+        let documents = self.documents_guard();
+        if let Some(key) =
+            Self::uri_key_variants(uri).into_iter().find(|key| documents.contains_key(key))
+        {
+            return Some(key);
+        }
+        // The variants lead to the usual spelling, not back from it, so a file
+        // opened as `a%40b` is only found by comparing paths.
+        let same_file = |uri: &str| {
+            let path = crate::runtime::source_path_from_uri(uri)?;
+            Some(self.normalize_uri_key(url::Url::from_file_path(path).ok()?.as_str()))
+        };
+        let wanted = same_file(uri)?;
+        documents.keys().find(|key| same_file(key).as_ref() == Some(&wanted)).cloned()
+    }
+
+    /// Whether an open document has no parse of its current text yet.
+    fn open_parse_pending(&self) -> bool {
+        self.documents_guard().values().any(|document| document.current_parsed().is_none())
+    }
+
     /// Whether closed workspace files can be consulted, after a brief wait.
     #[cfg(feature = "workspace")]
     fn type_index_ready(&self) -> bool {
@@ -593,12 +619,13 @@ impl LspServer {
         uri: &str,
         index_ready: &OnceCell<bool>,
     ) -> Option<TypeDocument> {
-        if self.get_document(&self.documents_guard(), uri).is_some()
+        if self.open_document_key(uri).is_some()
             || !*index_ready.get_or_init(|| self.type_index_ready())
         {
             return None;
         }
-        let text = self.coordinator()?.index().document_store().get_text(uri)?;
+        let store = self.coordinator()?.index().document_store();
+        let text = Self::uri_key_variants(uri).iter().find_map(|key| store.get_text(key))?;
         let ast = perl_parser::Parser::new(&text).parse().ok()?;
         Some(TypeDocument { uri: uri.to_string(), text: text.into(), ast: ast.into() })
     }
@@ -608,8 +635,9 @@ impl LspServer {
         None
     }
 
-    /// Where `name` is declared: the document that names it, then other open
-    /// documents, then closed workspace files.
+    /// Where `name` is declared: the document that names it, then the module
+    /// file Perl would load for it, then other open documents, then closed
+    /// workspace files.
     fn type_declaration(
         &self,
         name: &str,
@@ -621,9 +649,25 @@ impl LspServer {
             documents.iter().partition(|document| document.uri == named_in);
         // A `package main` in one file does not declare another file's `main`.
         let others = others.into_iter().filter(|_| name != "main");
-        if let Some(found) =
-            own.into_iter().chain(others).find_map(|document| document.declaration(name))
-        {
+        if let Some(found) = own.iter().find_map(|document| document.declaration(name)) {
+            return Some(found);
+        }
+
+        // Another file may reopen or mock the package; its module file wins.
+        if name != "main" {
+            let text = own.first().map(|document| &*document.text);
+            let module = self.resolve_module_to_path_with_doc(name, text, Some(named_in));
+            if let Some(found) = module.and_then(|uri| match self.open_document_key(&uri) {
+                Some(key) => {
+                    documents.iter().find(|document| document.uri == key)?.declaration(name)
+                }
+                None => self.closed_type_document(&uri, index_ready)?.declaration(name),
+            }) {
+                return Some(found);
+            }
+        }
+
+        if let Some(found) = others.into_iter().find_map(|document| document.declaration(name)) {
             return Some(found);
         }
 
