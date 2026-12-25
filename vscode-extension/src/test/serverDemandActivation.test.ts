@@ -139,7 +139,7 @@ function makeContext(extensionPath: string): vscode.ExtensionContext {
   } as unknown as vscode.ExtensionContext;
 }
 
-function mockConfig(serverPath: string): void {
+function mockConfig(serverPath: string, formatOnSave = false): void {
   (vscode.workspace.getConfiguration as jest.Mock).mockImplementation(() => ({
     get: jest.fn((key: string, defaultValue?: unknown) => {
       if (key === 'serverPath') {
@@ -147,6 +147,9 @@ function mockConfig(serverPath: string): void {
       }
       if (key === 'autoDownload') {
         return false;
+      }
+      if (key === 'formatOnSave') {
+        return formatOnSave;
       }
       return defaultValue;
     }),
@@ -360,6 +363,46 @@ describe('deferred language-server startup (#8180)', () => {
       for (const [name, result] of await Promise.all(answers)) {
         expect(result).toEqual([expect.objectContaining({ name })]);
       }
+    } finally {
+      release();
+      mockLanguageClientSendNotification.mockImplementation(async () => undefined);
+    }
+  });
+
+  test('a save during a restart does not wait for the server to format', async () => {
+    mockConfig(process.execPath, true);
+    setOpenDocuments([fakeDocument('perl')]);
+    await activate(makeContext(path.resolve(__dirname, '../..')));
+    await waitForStarts(1);
+    await settle();
+    const save = (): jest.Mock => {
+      const waitUntilSaved = jest.fn();
+      for (const [listener] of jest.mocked(vscode.workspace.onWillSaveTextDocument).mock.calls) {
+        listener({
+          document: fakeDocument('perl'),
+          waitUntil: waitUntilSaved,
+        } as unknown as vscode.TextDocumentWillSaveEvent);
+      }
+      return waitUntilSaved;
+    };
+    expect(save()).toHaveBeenCalledTimes(1);
+
+    let release!: () => void;
+    let held = false;
+    const barrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mockLanguageClientSendNotification.mockImplementation(async () => {
+      held = true;
+      await barrier;
+    });
+    const restart = vscode.commands.executeCommand('perl-lsp.restart');
+    try {
+      await waitUntil(() => held);
+      expect(save()).not.toHaveBeenCalled();
+      release();
+      await restart;
+      expect(save()).toHaveBeenCalledTimes(1);
     } finally {
       release();
       mockLanguageClientSendNotification.mockImplementation(async () => undefined);

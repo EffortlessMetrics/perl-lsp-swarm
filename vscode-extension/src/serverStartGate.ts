@@ -1,6 +1,9 @@
 import type * as vscode from 'vscode';
 import type { LifecycleSnapshot } from './languageClientLifecycle';
 
+/** Longer than the lifecycle's 30 second start limit, so only a stuck start reaches it. */
+const MAX_WAIT_MS = 60_000;
+
 /**
  * Holds editor requests that arrive while the language server is starting.
  *
@@ -22,30 +25,41 @@ export class ServerStartGate {
     }
   }
 
+  /** Whether a start is under way, so a request would have to wait. */
+  public get starting(): boolean {
+    const state = this.snapshot()?.state;
+    return state === 'resolving' || state === 'starting';
+  }
+
   /**
    * Whether the server can answer now, waiting while the current start is still
    * under way. A stopped, failed or replaced server, or a cancelled request,
-   * answers false. The lifecycle bounds how long the client may take to start.
+   * answers false. So does a start that never settles, because callers of
+   * `vscode.execute*Provider` commands cannot cancel.
    */
   public async ready(token: vscode.CancellationToken): Promise<boolean> {
     const generation = this.snapshot()?.generation;
     const pending = (): boolean => {
-      const current = this.snapshot();
       return (
         !token.isCancellationRequested &&
-        current?.generation === generation &&
-        (current?.state === 'resolving' || current?.state === 'starting')
+        this.snapshot()?.generation === generation &&
+        this.starting
       );
     };
     if (pending()) {
       await new Promise<void>((resolve) => {
+        const release = (): void => {
+          clearTimeout(limit);
+          this.waiters.delete(recheck);
+          cancellation.dispose();
+          resolve();
+        };
         const recheck = (): void => {
           if (!pending()) {
-            this.waiters.delete(recheck);
-            cancellation.dispose();
-            resolve();
+            release();
           }
         };
+        const limit = setTimeout(release, MAX_WAIT_MS);
         this.waiters.add(recheck);
         const cancellation = token.onCancellationRequested(recheck);
       });

@@ -3461,6 +3461,13 @@ function shouldFormatOnSave(document: vscode.TextDocument): boolean {
     return false;
   }
 
+  // Formatting would wait for the start. VS Code allows a save listener 1.5
+  // seconds, and stops calling one that overruns repeatedly until reload.
+  if (serverStartGate.starting) {
+    outputChannel.debug('[formatOnSave] Server is still starting; saved without formatting');
+    return false;
+  }
+
   // Warn if formatting is attempted while server is still indexing. (UX_GAP_2.4)
   // The format will likely fail silently — log it so users see why.
   if (healthWidget?.mode === 'indexing') {

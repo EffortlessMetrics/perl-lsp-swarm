@@ -81,4 +81,19 @@ describe('ServerStartGate (#19883)', () => {
     cancelled.cancel();
     expect(await answerSoFar(request)).toBe(false);
   });
+
+  test('a start that never settles releases the request after a minute', async () => {
+    jest.useFakeTimers();
+    try {
+      const answered = jest.fn();
+      const request = gate.ready(token().value).then(answered);
+      await jest.advanceTimersByTimeAsync(59_000);
+      expect(answered).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1_000);
+      await request;
+      expect(answered).toHaveBeenCalledWith(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
