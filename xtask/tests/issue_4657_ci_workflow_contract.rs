@@ -666,47 +666,78 @@ fn compile_all_targets_is_owned_by_the_dedicated_job_not_a_shard()
     Ok(())
 }
 
+fn windows_smoke_job(workflow: &Value) -> Result<&Value, Box<dyn std::error::Error>> {
+    workflow
+        .get("jobs")
+        .and_then(|jobs| jobs.get("windows-platform-smoke"))
+        .ok_or_else(|| "ci.yml has no windows-platform-smoke job".into())
+}
+
 /// #14355: the Windows portability lane must admit integration targets.
 ///
 /// The release-artifact smoke target is intentionally Unix-only at runtime,
-/// but its crate-root cfg must still be compiled on Windows. The Windows lane
-/// therefore retains its library execution and adds a narrow compile-only
-/// command for this integration target.
+/// but its crate-root cfg must still be compiled on Windows. That compile is
+/// its own job, because xtask is the longest Windows build and running it
+/// after every crate's tests used up their time limit (#19867).
 #[test]
-fn windows_platform_smoke_compiles_integration_targets_without_running_them()
+fn windows_lane_compiles_integration_targets_without_running_them()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = project_root()?;
-    let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))?.replace("\r\n", "\n");
+    let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))?;
     let workflow: Value = serde_yaml_ng::from_str(&ci)?;
-    let run = workflow
+    let steps = workflow
         .get("jobs")
-        .and_then(|jobs| jobs.get("windows-platform-smoke"))
+        .and_then(|jobs| jobs.get("windows-xtask-compile"))
         .and_then(|job| job.get("steps"))
         .and_then(Value::as_sequence)
-        .and_then(|steps| {
-            steps.iter().find_map(|step| {
-                let name = step.get("name")?.as_str()?;
-                (name == "Run Windows portability smoke")
-                    .then(|| step.get("run")?.as_str().map(str::to_owned))
-                    .flatten()
-            })
-        })
-        .ok_or("windows platform smoke has no named run command")?;
+        .ok_or("ci.yml has no windows-xtask-compile steps")?;
     assert!(
-        !run.contains("Conflict-marker guard"),
-        "run extraction must stop at the end of the YAML block scalar; command: {run}"
+        steps.iter().filter_map(|step| step.get("run")?.as_str()).any(|run| run.trim()
+            == "cargo test -p xtask --test release_artifact_size_smoke_script --locked --no-run"),
+        "the Windows lane must compile the Unix-only integration target without running it"
+    );
+    Ok(())
+}
+
+/// #19867: the server and debugger crates never reported a Windows result,
+/// because one job built them all with full debuginfo and was cancelled
+/// at its limit, which also discards the log.
+#[test]
+fn windows_platform_smoke_can_finish_and_keep_its_log() -> Result<(), Box<dyn std::error::Error>> {
+    let root = project_root()?;
+    let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))?;
+    let workflow: Value = serde_yaml_ng::from_str(&ci)?;
+    let job = windows_smoke_job(&workflow)?;
+
+    let strategy = job.get("strategy").ok_or("the Windows smoke must be a matrix")?;
+    assert_eq!(strategy.get("fail-fast").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        strategy.get("matrix").and_then(|matrix| matrix.get("crate")).and_then(Value::as_str),
+        Some("${{ fromJSON(needs.platform-overrides.outputs.windows_test_crates) }}"),
+        "each selected crate must get its own job"
     );
 
-    assert!(
-        run.contains("cargo test $WINDOWS_TEST_CRATES --locked --lib"),
-        "Windows portability smoke must retain its library execution; command: {run}"
+    let env = job.get("env").ok_or("the Windows smoke must set its build profile")?;
+    assert_eq!(
+        env.get("WINDOWS_TEST_CRATES").and_then(Value::as_str),
+        Some("-p ${{ matrix.crate }}")
     );
-    assert!(
-        run.contains(
-            "cargo test -p xtask --test release_artifact_size_smoke_script --locked --no-run"
-        ),
-        "Windows portability smoke must compile the Unix-only integration target without running it; command: {run}"
-    );
+    for name in ["CARGO_PROFILE_TEST_DEBUG", "CARGO_INCREMENTAL"] {
+        assert_eq!(env.get(name).and_then(Value::as_str), Some("0"), "{name}");
+    }
+
+    let job_limit = job.get("timeout-minutes").and_then(Value::as_u64).ok_or("no job limit")?;
+    let steps = job.get("steps").and_then(Value::as_sequence).ok_or("no steps")?;
+    let mut step_limits = 0;
+    for name in ["Run Windows portability smoke", "Run every other test of the crate"] {
+        step_limits += steps
+            .iter()
+            .find(|step| step.get("name").and_then(Value::as_str) == Some(name))
+            .and_then(|step| step.get("timeout-minutes"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{name} needs its own limit"))?;
+    }
+    assert!(step_limits < job_limit, "a timed-out step keeps its log; a timed-out job does not");
     Ok(())
 }
 
@@ -719,10 +750,8 @@ fn windows_platform_smoke_executes_public_powershell_completion_before_library_s
     let root = project_root()?;
     let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))?;
     let workflow: Value = serde_yaml_ng::from_str(&ci)?;
-    let run = workflow
-        .get("jobs")
-        .and_then(|jobs| jobs.get("windows-platform-smoke"))
-        .and_then(|job| job.get("steps"))
+    let run = windows_smoke_job(&workflow)?
+        .get("steps")
         .and_then(Value::as_sequence)
         .and_then(|steps| {
             steps.iter().find_map(|step| {
