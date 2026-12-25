@@ -309,37 +309,31 @@ def _require_run(run_texts: list[str], token: str, message: str) -> None:
     )
 
 
-def _require_candidate_exports_inside_windows_guard(run: Any) -> None:
-    lines = _executable_lines(run)
-    guard = 'if [ "$PLATFORM" = "windows" ]; then'
-    start = [index for index, line in enumerate(lines) if line.strip() == guard]
-    _require(
-        len(start) == 1,
-        "candidate construction exports must have one exact Windows platform guard",
-    )
-    guard_start = start[0]
-    guard_end = next(
-        (index for index in range(guard_start + 1, len(lines)) if lines[index].strip() == "fi"),
-        None,
-    )
-    _require(
-        guard_end is not None,
-        "candidate construction Windows platform guard must be closed",
-    )
-    if guard_end is None:
-        return
-    exports = (
-        "PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=1",
-        "PERL_LSP_PACKAGED_DAP_BREAKPOINT=1",
-        "PERL_LSP_CANDIDATE_ID=",
-        "PERL_LSP_ARTIFACT_SET_ID=",
-    )
-    for export in exports:
-        occurrences = [index for index, line in enumerate(lines) if export in line]
+CANDIDATE_EXPORTS = (
+    "PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=1",
+    "PERL_LSP_PACKAGED_DAP_BREAKPOINT=1",
+    "PERL_LSP_CANDIDATE_ID=",
+    "PERL_LSP_ARTIFACT_SET_ID=",
+)
+
+
+def _require_candidate_exports_on_every_row(run: Any) -> None:
+    depth = 0
+    placements: dict[str, list[int]] = {export: [] for export in CANDIDATE_EXPORTS}
+    for line in _executable_lines(run):
+        stripped = line.strip()
+        if stripped == "fi":
+            depth -= 1
+        for export in CANDIDATE_EXPORTS:
+            if export in line:
+                placements[export].append(depth)
+        if stripped.startswith("if "):
+            depth += 1
+    for export, depths in placements.items():
         _require(
-            occurrences
-            and all(guard_start < index < guard_end for index in occurrences),
-            f"candidate construction export {export} must remain inside the Windows guard",
+            depths == [0],
+            f"candidate construction export {export} must appear once, "
+            "unconditionally, so every platform row runs the packaged journey",
         )
 
 
@@ -485,18 +479,7 @@ def validate(document: dict[str, Any]) -> None:
         "both packaged journeys must receive the exact built debugger path "
         "from the shared configuration step",
     )
-    configure_runs = "\n".join(configure_lines)
-    for export in (
-        "PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=1",
-        "PERL_LSP_PACKAGED_DAP_BREAKPOINT=1",
-        "PERL_LSP_CANDIDATE_ID=",
-        "PERL_LSP_ARTIFACT_SET_ID=",
-    ):
-        _require(
-            export in configure_runs,
-            f"packaged journey must export {export} for candidate construction",
-        )
-    _require_candidate_exports_inside_windows_guard(configure.get("run"))
+    _require_candidate_exports_on_every_row(configure.get("run"))
     assemble = _step_named(
         row, "installed-row", "Assemble exact row without cross-surface inference"
     )
@@ -660,34 +643,17 @@ def expect_failure(text: str, mutation: str) -> None:
             "REMOVED_DAP_BREAKPOINT=1",
             mutation,
         )
-    elif mutation == "lift_candidate_exports":
-        guard = '          if [ "$PLATFORM" = "windows" ]; then\n'
-        start = text.find(guard)
-        if start < 0:
-            raise WorkflowError(f"negative-control setup {mutation} found no Windows guard")
-        end = text.find("          fi\n", start)
-        if end < 0:
-            raise WorkflowError(f"negative-control setup {mutation} found no guard terminator")
-        end += len("          fi\n")
-        block = text[start:end]
-        exports = [line for line in block.splitlines() if "printf 'PERL_LSP_" in line]
-        if len(exports) != 5:
-            raise WorkflowError(
-                f"negative-control setup {mutation} expected five candidate exports, found {len(exports)}"
-            )
-        retained = [line for line in block.splitlines() if line not in exports]
-        mutated = text[:start] + "\n".join(exports + retained) + "\n" + text[end:]
-    elif mutation == "duplicate_candidate_exports_outside_guard":
-        guard = '          if [ "$PLATFORM" = "windows" ]; then\n'
-        start = text.find(guard)
-        if start < 0:
-            raise WorkflowError(f"negative-control setup {mutation} found no Windows guard")
-        exports = [
-            "          printf 'PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=1\\n' >> \"$GITHUB_ENV\"",
-            "          printf 'PERL_LSP_CANDIDATE_ID=outside\\n' >> \"$GITHUB_ENV\"",
-            "          printf 'PERL_LSP_ARTIFACT_SET_ID=outside\\n' >> \"$GITHUB_ENV\"",
-        ]
-        mutated = text[:start] + "\n".join(exports) + "\n" + text[start:]
+    elif mutation == "windows_only_candidate_exports":
+        export = "          printf 'PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=1\\n' >> \"$GITHUB_ENV\"\n"
+        mutated = replace_once(
+            text,
+            export,
+            f'          if [ "$RUNNER_OS" = "Windows" ]; then\n  {export}          fi\n',
+            mutation,
+        )
+    elif mutation == "duplicate_candidate_exports":
+        export = "          printf 'PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST=1\\n' >> \"$GITHUB_ENV\"\n"
+        mutated = replace_once(text, export, export + export, mutation)
     elif mutation == "drop_candidate_cli_identity":
         mutated = replace_once(
             text,
@@ -764,8 +730,8 @@ def main() -> int:
             "wrong_debugger_source",
             "drop_candidate_construction",
             "drop_breakpoint_requirement",
-            "lift_candidate_exports",
-            "duplicate_candidate_exports_outside_guard",
+            "windows_only_candidate_exports",
+            "duplicate_candidate_exports",
             "drop_candidate_cli_identity",
             "drop_artifact_cli_identity",
             "needs_contract_drift",

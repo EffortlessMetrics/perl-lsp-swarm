@@ -513,7 +513,7 @@ def find_verified_candidate_receipt(
         or not expected_artifact_set_id.strip()
     ):
         return None, None, [
-            "Windows candidate rows require non-empty candidate and artifact-set IDs"
+            "candidate rows require non-empty candidate and artifact-set IDs"
         ]
     for path in sorted(root.rglob("verified_child_receipt.json")):
         try:
@@ -626,6 +626,56 @@ def find_verified_candidate_receipt(
             "no exact verified child receipt bound the row source and artifacts"
         ]
     return matches[0][0], matches[0][1], findings
+
+
+def installed_debugger_verdict(
+    journey: Any,
+    *,
+    dap_hash: str | None,
+    source_sha: str,
+    candidate_id: str | None,
+    artifact_set_id: str | None,
+) -> str:
+    """Report the installed debugger only from its own observed session.
+
+    ``journey`` is the packaged source receipt already bound by digest to the
+    verified child. The smoke runner checks the fixture bytes and stop line
+    before it marks the stage candidate-bound; this checks that the session ran
+    this row's built debugger, stopped on a verified breakpoint and cleaned up.
+    Absent or partial evidence is not a product defect.
+    """
+
+    def positive(value: Any) -> bool:
+        return type(value) is int and value > 0
+
+    session = journey.get("dap_startup") if isinstance(journey, dict) else None
+    hashes = journey.get("artifact_hashes") if isinstance(journey, dict) else None
+    if not isinstance(session, dict) or not isinstance(hashes, dict):
+        return "not_proven"
+    breakpoint_hit = session.get("breakpoint")
+    process_exit = session.get("exit")
+    if (
+        dap_hash is None
+        or hashes.get("dap_sha256") != dap_hash
+        or session.get("frozen_product_sha") != source_sha
+        or not candidate_id
+        or session.get("candidate_id") != candidate_id
+        or not artifact_set_id
+        or session.get("artifact_set_id") != artifact_set_id
+        or session.get("initialize_then_launch") is not True
+        or session.get("correlated_disconnect") is not True
+        or session.get("owned_process_cleanup") != "pass"
+        or not isinstance(process_exit, dict)
+        or type(process_exit.get("code")) is not int
+        or process_exit["code"] != 0
+        or process_exit.get("signal") is not None
+        or not isinstance(breakpoint_hit, dict)
+        or type(breakpoint_hit.get("breakpoint_id")) is not int
+        or not positive(breakpoint_hit.get("thread_id"))
+        or not positive(breakpoint_hit.get("line"))
+    ):
+        return "not_proven"
+    return "pass"
 
 
 def stage_verdict(stage: Any) -> str:
@@ -785,19 +835,18 @@ def build_row(args: argparse.Namespace) -> int:
 
     verified_child_path: pathlib.Path | None = None
     verified_child: Mapping[str, Any] | None = None
-    if args.platform == "windows":
-        verified_child_path, verified_child, verified_findings = (
-            find_verified_candidate_receipt(
-                pathlib.Path(args.receipts_root),
-                source_sha=source_sha,
-                expected_platform=expected_receipt_platform,
-                expected_vsix_hash=vsix_hash,
-                expected_server_hash=server_hash,
-                expected_candidate_id=args.candidate_id,
-                expected_artifact_set_id=args.artifact_set_id,
-            )
+    verified_child_path, verified_child, verified_findings = (
+        find_verified_candidate_receipt(
+            pathlib.Path(args.receipts_root),
+            source_sha=source_sha,
+            expected_platform=expected_receipt_platform,
+            expected_vsix_hash=vsix_hash,
+            expected_server_hash=server_hash,
+            expected_candidate_id=args.candidate_id,
+            expected_artifact_set_id=args.artifact_set_id,
         )
-        findings.extend(verified_findings)
+    )
+    findings.extend(verified_findings)
 
     cells: dict[str, str] = {
         "artifact_identity": (
@@ -850,20 +899,35 @@ def build_row(args: argparse.Namespace) -> int:
         if isinstance(behavioral_stage, dict)
         else None
     )
-    if (
-        args.platform == "windows"
-        and behavioral_status == "pass"
-        and not (
-            isinstance(behavioral_stage, dict)
-            and behavioral_stage.get("candidate_bound") is True
-            and verified_child_path is not None
-            and verified_child is not None
-        )
-    ):
+    candidate_journey_bound = (
+        isinstance(behavioral_stage, dict)
+        and behavioral_stage.get("candidate_bound") is True
+        and verified_child_path is not None
+        and verified_child is not None
+    )
+    if behavioral_status == "pass" and not candidate_journey_bound:
         findings.append(
-            "Windows behavioral pass lacks a verified child receipt bound to this source and artifacts"
+            "behavioral pass lacks a verified child receipt bound to this source and artifacts"
         )
         cells["packaged_provider_edit_journey"] = "not_proven"
+    if (
+        candidate_journey_bound
+        and verified_child_path is not None
+        and cells["packaged_provider_edit_journey"] == "pass"
+    ):
+        cells["dap_preview_installed"] = installed_debugger_verdict(
+            read_json(
+                verified_child_path.with_name("packaged_bundle_journey_receipt.json")
+            ),
+            dap_hash=dap_hash,
+            source_sha=source_sha,
+            candidate_id=args.candidate_id,
+            artifact_set_id=args.artifact_set_id,
+        )
+        if cells["dap_preview_installed"] != "pass":
+            findings.append(
+                "packaged journey does not bind a complete installed debugger session"
+            )
 
     # An absent cleanup_failure key is unobserved evidence, never proof of
     # clean cleanup; only an explicitly null observed value can pass.
