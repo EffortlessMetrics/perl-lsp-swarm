@@ -103,12 +103,14 @@ describe('ExtensionLanguageClientLifecycle', () => {
     await pendingStart;
     await lifecycle.stop();
 
-    lifecycle.setServerPathOverride('reinstalled-perllsp');
+    lifecycle.setServerPathOverride({ path: 'reinstalled-perllsp', reason: 'reinstall' });
     expect(lifecycle.hasPendingServerPathOverride).toBe(true);
     await lifecycle.start();
 
     expect(createdPaths).toEqual(['configured-perllsp', 'reinstalled-perllsp']);
     expect(lifecycle.hasPendingServerPathOverride).toBe(false);
+    expect(lifecycle.isRunningAt('reinstalled-perllsp')).toBe(true);
+    expect(lifecycle.isRunningAt('configured-perllsp')).toBe(false);
   });
 
   test('fires onServerPathOverrideConsumed only when an override bypasses the resolver', async () => {
@@ -124,12 +126,49 @@ describe('ExtensionLanguageClientLifecycle', () => {
     expect(onServerPathOverrideConsumed).not.toHaveBeenCalled();
     await lifecycle.stop();
 
-    lifecycle.setServerPathOverride('reinstalled-perllsp');
+    lifecycle.setServerPathOverride({ path: 'reinstalled-perllsp', reason: 'reinstall' });
     await lifecycle.start();
 
     expect(resolveServerPath).toHaveBeenCalledTimes(1);
     expect(onServerPathOverrideConsumed).toHaveBeenCalledTimes(1);
-    expect(onServerPathOverrideConsumed).toHaveBeenCalledWith('reinstalled-perllsp');
+    expect(onServerPathOverrideConsumed).toHaveBeenCalledWith({
+      path: 'reinstalled-perllsp',
+      reason: 'reinstall',
+    });
+    await lifecycle.stop();
+    lifecycle.setServerPathOverride({ path: 'configured-perllsp', reason: 'restore' });
+    await lifecycle.start();
+    expect(onServerPathOverrideConsumed).toHaveBeenLastCalledWith({
+      path: 'configured-perllsp',
+      reason: 'restore',
+    });
+    expect(lifecycle.serverPath).toBe('configured-perllsp');
+  });
+
+  test('a failed or superseded restart cannot confirm the requested reinstall', async () => {
+    const lifecycle = new ExtensionLanguageClientLifecycle<FakeClient, TestEvent>({
+      resolveServerPath: async () => 'configured-perllsp',
+      createClient: (serverPath) => {
+        const client = new FakeClient();
+        if (serverPath === 'broken-perllsp') {
+          client.start.mockRejectedValueOnce(new Error('failed to initialize'));
+        }
+        return client;
+      },
+    });
+
+    await lifecycle.start();
+    lifecycle.setServerPathOverride({ path: 'broken-perllsp', reason: 'reinstall' });
+    await expect(lifecycle.restart()).rejects.toThrow('failed to initialize');
+    expect(lifecycle.isRunningAt('broken-perllsp')).toBe(false);
+
+    lifecycle.setServerPathOverride({ path: 'requested-perllsp', reason: 'reinstall' });
+    lifecycle.setServerPathOverride({ path: 'other-perllsp', reason: 'reinstall' });
+    await lifecycle.restart();
+    expect(lifecycle.isRunningAt('requested-perllsp')).toBe(false);
+    expect(lifecycle.isRunningAt('other-perllsp')).toBe(true);
+    lifecycle.setServerPathOverride({ path: 'other-perllsp', reason: 'reinstall' });
+    expect(lifecycle.isRunningAt('other-perllsp')).toBe(false);
   });
 
   test('reports a failed generation separately from an unavailable client', async () => {

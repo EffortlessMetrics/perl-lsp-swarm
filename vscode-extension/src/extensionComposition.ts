@@ -5,6 +5,7 @@ import {
   type LifecycleHooks,
   type LifecycleSnapshot,
   type LifecycleState,
+  type ServerPathOverride,
 } from './languageClientLifecycle';
 
 export type ExtensionClientAvailability<TClient> =
@@ -46,7 +47,7 @@ export class ExtensionLanguageClientLifecycle<
   readonly controller: LanguageClientLifecycle<TClient, TEvent>;
 
   private projectedClient: TClient | undefined;
-  private nextServerPath: string | undefined;
+  private nextServerPath: ServerPathOverride | undefined;
 
   constructor(
     hooks: LifecycleHooks<TClient, TEvent>,
@@ -57,12 +58,12 @@ export class ExtensionLanguageClientLifecycle<
         ...hooks,
         resolveServerPath: async () => {
           if (this.nextServerPath !== undefined) {
-            const serverPath = this.nextServerPath;
+            const override = this.nextServerPath;
             this.nextServerPath = undefined;
             // The override bypasses hooks.resolveServerPath, so per-attempt
             // resets that live there must fire here instead (#15592).
-            await hooks.onServerPathOverrideConsumed?.(serverPath);
-            return serverPath;
+            await hooks.onServerPathOverrideConsumed?.(override);
+            return override.path;
           }
           return hooks.resolveServerPath();
         },
@@ -132,8 +133,17 @@ export class ExtensionLanguageClientLifecycle<
     return { kind: 'unavailable', state: snapshot.state, snapshot };
   }
 
-  setServerPathOverride(serverPath: string): void {
-    this.nextServerPath = serverPath;
+  isRunningAt(serverPath: string): boolean {
+    const active = this.availability;
+    return (
+      active.kind === 'ready' &&
+      active.serverPath === serverPath &&
+      !this.hasPendingServerPathOverride
+    );
+  }
+
+  setServerPathOverride(override: ServerPathOverride): void {
+    this.nextServerPath = override;
   }
 
   start(): Promise<TClient | undefined> {

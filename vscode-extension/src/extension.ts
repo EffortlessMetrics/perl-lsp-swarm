@@ -2311,11 +2311,8 @@ function createLanguageClientLifecycle(
       }
       await finalizeStartedLanguageClient(context, startedClient, generation);
     },
-    onServerPathOverrideConsumed: () => {
-      // A queued reinstall path bypasses resolveServerPath (and its
-      // beginBinaryResolution clearing), so drop the previous generation's
-      // failure here or a healthy replacement reports a stale error (#15592).
-      languageClientStartupMetrics.recordStartupError(null);
+    onServerPathOverrideConsumed: (override) => {
+      languageClientStartupMetrics.recordServerPathOverride(override);
     },
     onFailed: (snapshot) => {
       // Carry the settling error on the metrics surface so a terminal failed
@@ -3623,7 +3620,10 @@ async function reinstallServerBinary(
     }
     if (wasRunning && previousServerPath) {
       outputChannel.info('[reinstall] restoring previous binary after failed install');
-      languageClientLifecycle?.setServerPathOverride(previousServerPath);
+      languageClientLifecycle?.setServerPathOverride({
+        path: previousServerPath,
+        reason: 'restore',
+      });
       try {
         await restartServer(context);
       } catch {
@@ -3642,30 +3642,24 @@ async function reinstallServerBinary(
 
   // ensureBinary selects a server only after it passes its health check.
   const version = await readInstalledServerVersion(downloadedPath);
-  languageClientLifecycle?.setServerPathOverride(downloadedPath);
+  languageClientLifecycle?.setServerPathOverride({ path: downloadedPath, reason: 'reinstall' });
 
   if (wasRunning) {
     outputChannel.info('[reinstall] restarting language client with the freshly installed binary');
-    try {
-      await restartServer(context);
-    } catch {
-      // restartServer surfaces its own dialog/log.
-    }
-  } else {
-    // A retry after first-install failure has no running client to restart,
-    // but still must resume the dormant lifecycle after health verification.
-    await restartServer(context);
-    if (languageClientLifecycle?.snapshot.state !== 'running') {
-      return {
-        ok: false,
-        serverPath: downloadedPath,
-        target,
-        source,
-        version,
-        checksumVerified: true,
-        error: 'server did not start after reinstall',
-      };
-    }
+  }
+  // restartServer also starts a dormant client and handles startup failures
+  // internally. Its return value describes cleanup, not a successful launch.
+  await restartServer(context);
+  if (!languageClientLifecycle?.isRunningAt(downloadedPath)) {
+    return {
+      ok: false,
+      serverPath: downloadedPath,
+      target,
+      source,
+      version,
+      checksumVerified: true,
+      error: 'server did not start after reinstall',
+    };
   }
 
   return {

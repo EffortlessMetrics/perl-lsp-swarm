@@ -20,7 +20,10 @@ import {
   MANAGED_ARCHIVE_MAX_COMPRESSED_BYTES,
   MANAGED_CHECKSUM_FILE_MAX_BYTES,
 } from './managedArchiveSafetyPolicy';
-import type { ManagedCandidateManifest } from './managedCacheProtocol';
+import {
+  validateManagedCandidateManifest,
+  type ManagedCandidateManifest,
+} from './managedCacheProtocol';
 import {
   acquireManagedCacheMutationLock,
   buildManagedCacheMutationAttempt,
@@ -56,6 +59,7 @@ import {
   LEGACY_UPDATE_CHECK_STATE_KEY,
   managedUpdatePromptSuppressionStateKey,
   UPDATE_PROMPT_SUPPRESSION_STATE_KEY,
+  parseManagedCompatibilityKey,
   type ManagedEmulation,
 } from './managedStorageIdentity';
 import {
@@ -252,9 +256,12 @@ export function selectWindowsArm64Target(
 // race the same destination path. Multiple BinaryDownloader instances are
 // constructed across call sites, so this state lives at module scope.
 type ManagedInstallReason = 'force' | 'ensure';
+type ManagedInstallPin = { readonly tag: string; readonly target: string } | null;
+
 interface ActiveManagedInstall {
   promise: Promise<string | null>;
   reason: ManagedInstallReason;
+  pin: ManagedInstallPin;
   owner: BinaryDownloader;
 }
 let activeManagedInstall: ActiveManagedInstall | undefined;
@@ -936,6 +943,20 @@ export class BinaryDownloader {
     );
   }
 
+  // The mirror honors versionTag even outside the tag channel. An empty
+  // tag channel still needs the selector's error, even on a warm cache.
+  private requestedManagedPin(): ManagedInstallPin {
+    const config = vscode.workspace.getConfiguration('perl-lsp');
+    const tag = config.get<string>('versionTag', '') ?? '';
+    if (
+      config.get<string>('channel', 'latest') === 'tag' ||
+      (tag && config.get<string>('downloadBaseUrl', ''))
+    ) {
+      return { tag, target: this.getPlatformTarget() };
+    }
+    return null;
+  }
+
   async ensureBinary(
     forceDownload = false,
     progressTitle: string = DOWNLOAD_PROGRESS_TITLE,
@@ -943,25 +964,25 @@ export class BinaryDownloader {
     this.lastErrorMessage = undefined;
     const myReason: ManagedInstallReason = forceDownload ? 'force' : 'ensure';
 
-    // Singleflight: if an install is already running, decide whether to
-    // join it or run our own afterward. A pending force install always
-    // satisfies all callers; an ensure call always joins; a force call
-    // that arrives while an ensure is in flight waits for it then runs
-    // its own to honor the explicit reinstall intent.
-    if (activeManagedInstall) {
+    const pin = this.requestedManagedPin();
+    // A tag can have distinct GNU and musl assets. Serialize different
+    // requests, but only join a pinned install in the same host namespace.
+    while (activeManagedInstall) {
       const active = activeManagedInstall;
-      const activeReason = active.reason;
       this.outputChannel.appendLine(
-        `Managed install already in progress (${activeReason}); ${myReason} call will join.`,
+        `Managed install already in progress (${active.reason}); ${myReason} call will wait.`,
       );
       const joined = await active.promise.catch(() => null);
-      if (!forceDownload || activeReason === 'force') {
+      if (
+        active.pin?.tag === pin?.tag &&
+        active.pin?.target === pin?.target &&
+        (!pin ||
+          active.owner.context.globalStorageUri.fsPath === this.context.globalStorageUri.fsPath) &&
+        (!forceDownload || active.reason === 'force')
+      ) {
         this.lastErrorMessage = active.owner.getLastErrorMessage();
         return joined;
       }
-      this.outputChannel.appendLine(
-        'Joined ensure-install completed; running explicit force-reinstall now.',
-      );
     }
 
     // Clear the 403 record here rather than on entry: a force call that joins
@@ -969,8 +990,8 @@ export class BinaryDownloader {
     // its own metadata disposition. Resetting on entry would both leak that
     // value into this run's remedy and wipe the in-flight run's own record.
     this.releaseMetadata403Disposition = undefined;
-    const promise = this.runEnsureBinary(forceDownload, progressTitle);
-    activeManagedInstall = { promise, reason: myReason, owner: this };
+    const promise = this.runEnsureBinary(forceDownload, progressTitle, pin);
+    activeManagedInstall = { promise, reason: myReason, pin, owner: this };
     try {
       return await promise;
     } finally {
@@ -982,32 +1003,76 @@ export class BinaryDownloader {
 
   private async runEnsureBinary(
     forceDownload: boolean,
-    progressTitle: string = DOWNLOAD_PROGRESS_TITLE,
+    progressTitle: string,
+    pin: ManagedInstallPin,
   ): Promise<string | null> {
     this.ownedDownloadRunActive = true;
     try {
-      return await this.runEnsureBinaryInner(forceDownload, progressTitle);
+      return await this.runEnsureBinaryInner(forceDownload, progressTitle, pin);
     } finally {
       this.ownedDownloadRunActive = false;
     }
   }
 
+  // Both the initial read and the read under the cache lock must establish
+  // the same pin. A pre-manifest install can prove its architecture but not
+  // its release. Never promote a versioned directory name to that evidence.
+  private async canReuseBinary(server: string, pin: ManagedInstallPin): Promise<boolean> {
+    if (!fs.existsSync(server)) {
+      return false;
+    }
+    if (pin === null) {
+      return true;
+    }
+    const dir = path.dirname(server);
+    try {
+      const manifest = readInstalledManagedCandidateManifest(dir);
+      if (!pin.tag.trim() || !manifest || validateManagedCandidateManifest(manifest).length) {
+        return false;
+      }
+      const { subject } = manifest;
+      const host = parseManagedCompatibilityKey(path.basename(path.dirname(dir)));
+      if (
+        subject.release !== pin.tag ||
+        subject.version !== pin.tag ||
+        host?.target !== subject.target ||
+        this.getPlatformTarget() !== pin.target
+      ) {
+        return false;
+      }
+      const matches = async (file: string, digest: string) => {
+        if (!fs.lstatSync(file).isFile()) {
+          return false;
+        }
+        if (process.platform !== 'win32') {
+          fs.accessSync(file, fs.constants.X_OK);
+        }
+        return `sha256:${await this.calculateSHA256(file)}` === digest;
+      };
+      if (!(await matches(server, subject.perllsp_digest))) {
+        return false;
+      }
+      const dap = path.join(dir, process.platform === 'win32' ? 'perl-dap.exe' : 'perl-dap');
+      return subject.perl_dap_digest === null
+        ? !fs.existsSync(dap)
+        : await matches(dap, subject.perl_dap_digest);
+    } catch {
+      // Missing, malformed or unreadable evidence cannot establish the pin.
+      return false;
+    }
+  }
+
   private async runEnsureBinaryInner(
     forceDownload: boolean,
-    progressTitle: string = DOWNLOAD_PROGRESS_TITLE,
+    progressTitle: string,
+    pin: ManagedInstallPin,
   ): Promise<string | null> {
-    const config = vscode.workspace.getConfiguration('perl-lsp');
-    const channel = config.get<string>('channel', 'latest');
-    const versionTag = config.get<string>('versionTag', '');
-
-    // If channel is 'tag' and versionTag is specified, use that specific version
-    if (channel === 'tag' && versionTag) {
-      this.outputChannel.appendLine(`Using specific version: ${versionTag}`);
+    if (pin) {
+      this.outputChannel.appendLine(`Using specific version: ${pin.tag}`);
     }
 
-    // Check if binary already exists
     const existingPath = this.getLocalBinaryPath();
-    if (!forceDownload && existingPath && fs.existsSync(existingPath)) {
+    if (!forceDownload && (await this.canReuseBinary(existingPath, pin))) {
       this.outputChannel.appendLine(`Using existing binary: ${existingPath}`);
       return existingPath;
     }
@@ -1029,7 +1094,7 @@ export class BinaryDownloader {
       // needed depends on whether the target release carries a native ARM64
       // asset, which is not known until the release is fetched; rejecting up
       // front refused installs that would have succeeded natively (#6196).
-      return await this.downloadWithProgress(progressTitle, forceDownload);
+      return await this.downloadWithProgress(progressTitle, forceDownload, pin);
     } catch (error: unknown) {
       const errorMsg = error instanceof Error ? error.message : String(error);
       this.lastErrorMessage = errorMsg;
@@ -1182,6 +1247,7 @@ export class BinaryDownloader {
   private async downloadWithProgress(
     progressTitle: string = DOWNLOAD_PROGRESS_TITLE,
     forceDownload = false,
+    pin: ManagedInstallPin = this.requestedManagedPin(),
   ): Promise<string> {
     return vscode.window.withProgress(
       {
@@ -1195,13 +1261,19 @@ export class BinaryDownloader {
         // Pass the progress token so a cancel during the metadata request is
         // observed while it is in flight, not only after it returns.
         const release = await this.getLatestRelease(30000, token);
+        if (pin !== null && (!pin.tag.trim() || release.tag_name !== pin.tag)) {
+          throw new Error(
+            'The selected release does not match perl-lsp.versionTag. Check the pin and retry.',
+          );
+        }
 
         if (token.isCancellationRequested) {
           throw new Error('Download cancelled');
         }
 
-        // Determine platform and architecture
-        let target = this.getPlatformTarget();
+        // Keep the target requested before awaiting metadata. A concurrent
+        // window or configuration change can request a different Linux libc.
+        let target = pin?.target ?? this.getPlatformTarget();
         // Non-null only when the selected target needs a host compatibility
         // shim to run. It is part of the candidate's storage identity, because
         // an emulated candidate is not interchangeable with a native one.
@@ -1279,7 +1351,7 @@ export class BinaryDownloader {
         try {
           if (!forceDownload) {
             const reused = this.getLocalBinaryPath();
-            if (reused && fs.existsSync(reused)) {
+            if (await this.canReuseBinary(reused, pin)) {
               this.outputChannel.appendLine(
                 `Using existing managed binary after cross-process cache lock: ${reused}`,
               );

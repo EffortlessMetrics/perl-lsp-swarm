@@ -123,4 +123,23 @@ describe('LanguageClientStartupMetrics', function () {
       now.mockRestore();
     }
   });
+
+  test('reinstall replaces a stale path while restoration preserves configured provenance', () => {
+    const metrics = new LanguageClientStartupMetrics();
+    metrics.beginBinaryResolution();
+    metrics.finishBinaryResolution('ok', 'configured', 'previous');
+    metrics.recordStartupError(new Error('previous attempt'));
+    metrics.recordServerPathOverride({ path: 'previous', reason: 'restore' });
+    assert.equal(metrics.snapshot().binary_resolution_source, 'configured');
+    assert.equal(metrics.snapshot().startup_error, null);
+
+    metrics.recordServerPathOverride({ path: 'replacement', reason: 'reinstall' });
+    const active = metrics.snapshot();
+    assert.equal(active.binary_resolution_source, 'downloaded');
+    assert.equal(active.binary_resolution_path, 'replacement');
+    assert.equal(active.binary_resolution_status, 'ok');
+    assert.equal(active.startup_error, null);
+    metrics.recordServerPathOverride({ path: 'other', reason: 'restore' });
+    assert.equal(metrics.snapshot().binary_resolution_source, 'unknown');
+  });
 });
