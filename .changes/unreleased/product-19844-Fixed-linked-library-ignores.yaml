@@ -1,0 +1,11 @@
+project: product
+component: Editor behavior
+kind: Fixed
+body: >-
+  Files covered by the workspace's `.gitignore` are no longer indexed when they
+  sit inside a symlinked library folder.
+time: 2026-12-25T00:00:00Z
+custom:
+  PR: "REPLACE_WITH_PR"
+  Slug: linked-library-ignores
+  Breaking: "no"

@@ -531,6 +531,13 @@ fn cached_git_paths(root: &Path) -> std::io::Result<HashSet<PathBuf>> {
         .collect())
 }
 
+/// Return which of these paths below a directory symlink are ignored.
+///
+/// `git check-ignore` refuses every path beyond a symlink of its work tree, and
+/// one such path ends the whole batch. Point Git at a work tree without the
+/// link, its own Git directory, so that it only matches names. The first query
+/// applies `info/exclude` and the user's excludes file; the second applies the
+/// workspace root's `.gitignore`. A `.gitignore` further down is not consulted.
 fn git_ignored_paths(root: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
     let relative_paths: Vec<PathBuf> = paths
         .iter()
@@ -539,10 +546,43 @@ fn git_ignored_paths(root: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
     if relative_paths.is_empty() {
         return HashSet::new();
     }
+    let Some(git_dir) = absolute_git_dir(root) else {
+        return HashSet::new();
+    };
 
-    let mut child = match std::process::Command::new("git")
-        .args(["check-ignore", "-z", "--stdin", "--no-index"])
+    let mut ignored = matching_exclude_rules(&git_dir, None, &relative_paths);
+    let root_rules = root.canonicalize().unwrap_or_else(|_| root.to_path_buf()).join(".gitignore");
+    if root_rules.is_file() {
+        ignored.extend(matching_exclude_rules(&git_dir, Some(&root_rules), &relative_paths));
+    }
+    ignored
+}
+
+fn absolute_git_dir(root: &Path) -> Option<PathBuf> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--absolute-git-dir"])
         .current_dir(root)
+        .output()
+        .ok()?;
+    let path = output.stdout.strip_suffix(b"\n")?;
+    output.status.success().then(|| PathBuf::from(bytes_to_os_string(path)))
+}
+
+fn matching_exclude_rules(
+    git_dir: &Path,
+    excludes_file: Option<&Path>,
+    relative_paths: &[PathBuf],
+) -> HashSet<PathBuf> {
+    let mut command = std::process::Command::new("git");
+    command.arg("--git-dir").arg(git_dir).arg("--work-tree").arg(git_dir);
+    if let Some(excludes_file) = excludes_file {
+        let mut setting = OsString::from("core.excludesFile=");
+        setting.push(excludes_file);
+        command.arg("-c").arg(setting);
+    }
+    let mut child = match command
+        .args(["check-ignore", "-z", "--stdin", "--no-index"])
+        .current_dir(git_dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -551,15 +591,26 @@ fn git_ignored_paths(root: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
         Ok(child) => child,
         Err(_) => return HashSet::new(),
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        for path in &relative_paths {
-            let _ = stdin.write_all(path.to_string_lossy().as_bytes());
-            let _ = stdin.write_all(&[0]);
-        }
-    }
-    let output = match child.wait_with_output() {
-        Ok(output) => output,
-        Err(_) => return HashSet::new(),
+    let Some(mut stdin) = child.stdin.take() else {
+        return HashSet::new();
+    };
+    // Feed from a thread: Git answers while it reads, and a large linked tree
+    // would otherwise fill both pipes and block each side.
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for path in relative_paths {
+                let sent = stdin
+                    .write_all(path.to_string_lossy().as_bytes())
+                    .and_then(|()| stdin.write_all(&[0]));
+                if sent.is_err() {
+                    break;
+                }
+            }
+        });
+        child.wait_with_output()
+    });
+    let Ok(output) = output else {
+        return HashSet::new();
     };
     output
         .stdout
