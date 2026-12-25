@@ -158,7 +158,7 @@ impl LspServer {
         let was_in_workspace = path_is_in_current_workspace(&path, &workspace_folders.lock());
         let uri = uri.to_string();
         let reload = move || {
-            for _ in 0..MAX_ATTEMPTS {
+            for attempt in 1..=MAX_ATTEMPTS {
                 if documents.is_open(&uri) {
                     return;
                 }
@@ -181,7 +181,10 @@ impl LspServer {
                 let Ok(latest) = read_closed_file(&path, &admission) else {
                     return;
                 };
-                if latest.as_ref().is_some_and(|text| index.is_indexed_text(&uri, text)) {
+                // The text of the last attempt is more use than nothing.
+                if latest.as_ref().is_some_and(|text| {
+                    attempt == MAX_ATTEMPTS || index.is_indexed_text(&uri, text)
+                }) {
                     return;
                 }
                 let _transition = transition_lock.lock();

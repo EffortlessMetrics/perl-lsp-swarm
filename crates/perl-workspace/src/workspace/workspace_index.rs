@@ -12819,22 +12819,21 @@ sub other_sub {
     fn removing_files_equals_never_having_indexed_them() {
         // Every file shares names with the others, so a removal that takes too
         // much or too little shows in what is left.
-        let build =
-            |names: &[&str]| {
-                let index = WorkspaceIndex::new();
-                for name in names {
-                    let source = format!(
-                        "package {name};\nuse parent 'Base';\nuse Exporter 'import';\n\
+        let build = |names: &[&str]| {
+            let index = WorkspaceIndex::new();
+            for name in names {
+                let source = format!(
+                    "package {name};\nuse parent 'Base';\nuse Exporter 'import';\n\
                      our @EXPORT_OK = qw(shared);\nsub shared {{ only_{name}() }}\n\
                      sub only_{name} {{ A::shared(); D::shared(); $x->unknown }}\n1;\n"
-                    );
-                    must(index.index_initial_file(
-                        must(url::Url::parse(&format!("file:///lib/{name}.pm"))),
-                        source,
-                    ));
-                }
-                index
-            };
+                );
+                must(index.index_initial_file(
+                    must(url::Url::parse(&format!("file:///lib/{name}.pm"))),
+                    source,
+                ));
+            }
+            index
+        };
         let uris = ["file:///lib/A.pm", "file:///lib/B.pm", "file:///lib/B.pm", "file:///no.pm"];
         let all = ["A", "B", "C", "D"];
         let together = build(&all);
