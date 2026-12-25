@@ -14,6 +14,11 @@ on:
         description: Exact head commit SHA; must equal the GitHub dispatch SHA
         required: true
         type: string
+      windows_all_tests:
+        description: With windows_crates, also run each crate's integration tests.
+        required: false
+        default: false
+        type: boolean
       windows_crates:
         description: Optional crate names (space separated). When set, run only the Windows library tests of these crates and skip the rest of CI.
         required: false
@@ -388,10 +393,9 @@ jobs:
   windows-platform-smoke:
     name: Windows platform smoke (${{ matrix.crate }})
     runs-on: windows-2025
-    # Cold windows-2025 cargo build exceeds 20m — job 108830411767 killed during
-    # compilation ("The job has exceeded the maximum execution time of 20m0s");
-    # same signature on #16624's job 108862152161 at 20m15s.
-    timeout-minutes: 45
+    # Each test step has its own, tighter limit; this only has to exceed their
+    # sum, so that a slow step fails with its log instead of being cancelled.
+    timeout-minutes: 90
     needs: [platform-overrides]
     # !cancelled(): a Windows-only dispatch leaves a skipped job (preflight)
     # upstream, and the implicit success() would skip this one with it.
@@ -404,10 +408,12 @@ jobs:
         crate: ${{ fromJSON(needs.platform-overrides.outputs.windows_test_crates) }}
     env:
       WINDOWS_TEST_CRATES: -p ${{ matrix.crate }}
-      # The same cheap test profile native-queue.yml uses.
+      # Per-harness limits, matching scripts/ci/queue_product_run.py.
+      RUST_TEST_THREADS: ${{ contains(fromJSON('["perl-dap", "perl-lsp-ux-tests", "xtask"]'), matrix.crate) && '1' || '2' }}
+      # Skip debuginfo and incremental state, as native-queue.yml does. Keep
+      # the workspace opt-level: at 0, four crates' deep-nesting tests overflow
+      # the 2 MiB test-thread stack on Windows, which released builds do not.
       CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_OPT_LEVEL: '0'
-      CARGO_PROFILE_TEST_OPT_LEVEL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
@@ -463,11 +469,6 @@ jobs:
             export PATH="/c/Strawberry/perl/bin:$PATH"
           fi
           perl -v | sed -n 2p
-          # Per-harness limits, matching scripts/ci/queue_product_run.py.
-          case "$WINDOWS_TEST_CRATES" in
-            "-p perl-lsp-rs") export RUST_MIN_STACK=16777216 RUST_TEST_THREADS=2 ;;
-            "-p perl-dap" | "-p perl-lsp-ux-tests" | "-p xtask") export RUST_TEST_THREADS=1 ;;
-          esac
           # Execute the public completion target before library smoke so a
           # separate library failure cannot suppress this Windows regression.
           if [[ " $WINDOWS_TEST_CRATES " == *" -p perllsp "* ]]; then
@@ -483,6 +484,13 @@ jobs:
             cargo test -p perl-ci-hygiene --locked --bin perl-ci-hygiene process::tests:: -- --format pretty --color never | tee "$process_log"
             "$python_bin" scripts/ci/check_hygiene_process_tests.py "$process_log"
           fi
+      # PowerShell, so the tests see the PATH a Windows user has rather than
+      # Git Bash's. Runs even when a library test failed.
+      - name: Run every other test of the crate
+        if: ${{ !cancelled() && inputs.windows_all_tests }}
+        shell: pwsh
+        timeout-minutes: 45
+        run: cargo test -p ${{ matrix.crate }} --locked --bins --tests --no-fail-fast
 
   # Compile the Unix-only integration target on Windows so its cfg boundary
   # cannot silently bit-rot. Unix remains the execution authority for the
@@ -2399,7 +2407,9 @@ jobs:
     # A required dependent job must always start: a skipped job is treated as
     # successful by GitHub protection. The classifier emits explicit scoped
     # no-ops for draft/superseded routes and fails closed otherwise.
-    if: always()
+    # The one exception is a Windows-only dispatch (#19867): it asked for none
+    # of these jobs, so there is nothing to aggregate.
+    if: always() && inputs.windows_crates == ''
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 

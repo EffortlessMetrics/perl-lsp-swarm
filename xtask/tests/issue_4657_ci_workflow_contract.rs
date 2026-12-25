@@ -700,7 +700,7 @@ fn windows_lane_compiles_integration_targets_without_running_them()
 }
 
 /// #19867: the server and debugger crates never reported a Windows result,
-/// because one job built them all with the optimized profile and was cancelled
+/// because one job built them all with full debuginfo and was cancelled
 /// at its limit, which also discards the log.
 #[test]
 fn windows_platform_smoke_can_finish_and_keep_its_log() -> Result<(), Box<dyn std::error::Error>> {
@@ -722,23 +722,22 @@ fn windows_platform_smoke_can_finish_and_keep_its_log() -> Result<(), Box<dyn st
         env.get("WINDOWS_TEST_CRATES").and_then(Value::as_str),
         Some("-p ${{ matrix.crate }}")
     );
-    for name in ["CARGO_PROFILE_TEST_OPT_LEVEL", "CARGO_PROFILE_TEST_DEBUG", "CARGO_INCREMENTAL"] {
+    for name in ["CARGO_PROFILE_TEST_DEBUG", "CARGO_INCREMENTAL"] {
         assert_eq!(env.get(name).and_then(Value::as_str), Some("0"), "{name}");
     }
 
     let job_limit = job.get("timeout-minutes").and_then(Value::as_u64).ok_or("no job limit")?;
-    let step_limit = job
-        .get("steps")
-        .and_then(Value::as_sequence)
-        .and_then(|steps| {
-            steps.iter().find(|step| {
-                step.get("name").and_then(Value::as_str) == Some("Run Windows portability smoke")
-            })
-        })
-        .and_then(|step| step.get("timeout-minutes"))
-        .and_then(Value::as_u64)
-        .ok_or("the Windows test step needs its own limit")?;
-    assert!(step_limit < job_limit, "a timed-out step keeps its log; a timed-out job does not");
+    let steps = job.get("steps").and_then(Value::as_sequence).ok_or("no steps")?;
+    let mut step_limits = 0;
+    for name in ["Run Windows portability smoke", "Run every other test of the crate"] {
+        step_limits += steps
+            .iter()
+            .find(|step| step.get("name").and_then(Value::as_str) == Some(name))
+            .and_then(|step| step.get("timeout-minutes"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{name} needs its own limit"))?;
+    }
+    assert!(step_limits < job_limit, "a timed-out step keeps its log; a timed-out job does not");
     Ok(())
 }
 
