@@ -9,9 +9,11 @@
 //!   (`null`);
 //! - if no partial was sent, the final response may carry the full result, so a
 //!   non-array payload or a first-chunk send failure falls back to one-shot;
-//! - a send failure after partials were delivered, or a cancellation observed
-//!   while streaming, ends the request with an error so the client discards the
-//!   incomplete partial set rather than treating it as complete.
+//! - a send failure after partials were delivered ends the request with an
+//!   error, so the client must not use the incomplete partial set;
+//! - a cancellation observed between chunks stops streaming and ends the request
+//!   with `RequestCancelled`, for which LSP lets the client keep the partials it
+//!   already has, marked as possibly incomplete.
 
 use super::{JsonRpcError, LspServer, Value, json};
 use crate::cancellation::GLOBAL_CANCELLATION_REGISTRY;
@@ -85,12 +87,26 @@ fn request_is_cancelled(id: &JsonRpcId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cancellation::PerlLspCancellationToken;
+    use parking_lot::Mutex;
     use serde_json::json;
+    use std::io::Write;
+    use std::sync::Arc;
+
+    fn server_with_discarded_output() -> LspServer {
+        LspServer::with_output(Arc::new(Mutex::new(
+            Box::new(std::io::sink()) as Box<dyn Write + Send>
+        )))
+    }
+
+    fn rows(count: usize) -> Value {
+        Value::Array((0..count).map(|i| json!({ "name": format!("sym{i}"), "kind": 12 })).collect())
+    }
 
     #[test]
     fn without_partial_result_token_preserves_one_shot_response()
     -> Result<(), Box<dyn std::error::Error>> {
-        let server = LspServer::new();
+        let server = server_with_discarded_output();
         let payload = Some(json!([{ "name": "test", "kind": 12 }]));
         let response = server.finish_lsp_partial_result_array(None, None, payload.clone())?;
         assert_eq!(response, payload);
@@ -100,7 +116,7 @@ mod tests {
     #[test]
     fn non_array_result_with_token_is_returned_unchanged() -> Result<(), Box<dyn std::error::Error>>
     {
-        let server = LspServer::new();
+        let server = server_with_discarded_output();
         let params = json!({ "partialResultToken": "t" });
         let payload = Some(json!({ "a": 1 }));
         let response =
@@ -117,5 +133,50 @@ mod tests {
         assert_eq!(LspServer::partial_result_token_from_params(Some(&null)), None);
         let object = json!({ "partialResultToken": {} });
         assert_eq!(LspServer::partial_result_token_from_params(Some(&object)), None);
+    }
+
+    #[test]
+    fn first_chunk_send_failure_falls_back_to_one_shot_result()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut server = server_with_discarded_output();
+        let live =
+            std::mem::replace(&mut server.outbound, crate::runtime::outbound::closed_sender());
+        drop(live);
+        if let Some(handle) = server.outbound_writer_handle.take() {
+            let _ = handle.join();
+        }
+        let params = json!({ "partialResultToken": "t" });
+        let payload = rows(PARTIAL_RESULT_CHUNK_SIZE + 1);
+        let response =
+            server.finish_lsp_partial_result_array(Some(&params), None, Some(payload.clone()))?;
+        assert_eq!(
+            response,
+            Some(payload),
+            "nothing was streamed, so the final response carries every row"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_request_stops_streaming_with_request_cancelled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = server_with_discarded_output();
+        let request_id = json!(918_930_001_i64);
+        let typed_id = JsonRpcId::from_value(&request_id).ok_or("integer request id converts")?;
+        let token = PerlLspCancellationToken::new(typed_id.clone(), "workspace/symbol".to_string());
+        assert!(GLOBAL_CANCELLATION_REGISTRY.register_token(token.clone()).is_ok());
+        token.cancel();
+
+        let params = json!({ "partialResultToken": "t" });
+        let result = server.finish_lsp_partial_result_array(
+            Some(&params),
+            Some(&request_id),
+            Some(rows(PARTIAL_RESULT_CHUNK_SIZE * 2)),
+        );
+        GLOBAL_CANCELLATION_REGISTRY.remove_request(&typed_id);
+
+        let error = result.err().ok_or("a cancelled request must not complete")?;
+        assert_eq!(error.code, REQUEST_CANCELLED);
+        Ok(())
     }
 }

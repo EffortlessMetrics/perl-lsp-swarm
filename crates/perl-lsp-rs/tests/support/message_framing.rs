@@ -46,11 +46,9 @@ pub(super) struct TestWriter {
 
 impl Write for TestWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        {
-            let mut buffer = self.buffer.lock();
-            buffer.extend_from_slice(buf);
-        }
-
+        // Classify before exposing the raw bytes: a reader that takes a
+        // response from `buffer` must already find every notification and
+        // server request written in the same batch in its queue.
         // Parse and classify ALL framed messages in this batch.
         // Using a ContentLengthFramer ensures that when the outbound writer
         // coalesces multiple messages into one write() call, every message
@@ -77,6 +75,11 @@ impl Write for TestWriter {
                 Ok(None) => break, // No more complete frames in this batch
                 Err(_) => break,   // Framing error — stop parsing this batch
             }
+        }
+
+        {
+            let mut buffer = self.buffer.lock();
+            buffer.extend_from_slice(buf);
         }
 
         self.signal.notify_all();
