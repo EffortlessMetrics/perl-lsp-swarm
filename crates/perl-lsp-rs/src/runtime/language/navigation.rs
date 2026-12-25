@@ -2932,8 +2932,12 @@ impl LspServer {
                             if let Some(symbol_key) = cursor_symbol_key {
                                 let workspace_symbol_key =
                                     super::to_workspace_symbol_key(&symbol_key);
-                                let import_source =
-                                    self.find_import_source(ast, &workspace_symbol_key.name);
+                                let import_source = self.find_import_source_at(
+                                    uri,
+                                    ast,
+                                    offset,
+                                    &workspace_symbol_key.name,
+                                );
                                 let semantic_symbol = semantic_definition_query_symbol(
                                     &workspace_symbol_key,
                                     current_package,
@@ -3140,8 +3144,12 @@ impl LspServer {
 
                             if workspace_symbol_key.kind == crate::workspace_index::SymKind::Sub
                                 && workspace_symbol_key.sigil.is_none()
-                                && let Some(import_source) =
-                                    self.find_import_source(ast, &workspace_symbol_key.name)
+                                && let Some(import_source) = self.find_import_source_at(
+                                    uri,
+                                    ast,
+                                    offset,
+                                    &workspace_symbol_key.name,
+                                )
                                 && let Some(def_location) = find_workspace_definition_location(
                                     workspace_index,
                                     &import_source,
@@ -3282,6 +3290,33 @@ impl LspServer {
                                     enclosing = %definition.name,
                                     "Suppressing same-file enclosing-sub fallback for an \
                                      unresolvable method call (#18110)"
+                                );
+                                return Ok(Some(json!([])));
+                            }
+                            // The same artifact for a bare function call: an
+                            // unresolved `helper()` (an unexported import, a
+                            // sub defined nowhere in the workspace) is not
+                            // declared by the sub that happens to contain it.
+                            // Same-name recursion still navigates.
+                            if ast_selector.is_none()
+                                && let Some(call_key) =
+                                    crate::declaration::resolved_symbol_at_cursor_with_source(
+                                        ast,
+                                        offset,
+                                        crate::declaration::current_package_at(ast, offset),
+                                        &doc.text,
+                                    )
+                                && call_key.kind
+                                    == perl_semantic_analyzer::workspace_index::SymKind::Sub
+                                && call_key.sigil.is_none()
+                                && call_key.name.as_ref() != definition.name.as_str()
+                            {
+                                tracing::debug!(
+                                    offset,
+                                    call = %call_key.name,
+                                    enclosing = %definition.name,
+                                    "Suppressing same-file enclosing-sub fallback for an \
+                                     unresolved function call"
                                 );
                                 return Ok(Some(json!([])));
                             }
