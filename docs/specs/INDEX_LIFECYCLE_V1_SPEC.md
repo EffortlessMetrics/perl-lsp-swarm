@@ -122,7 +122,7 @@ Idle → Scanning → Indexing → Ready
 | `Ready` | `Building` | Workspace folder change, `didChangeWatchedFiles` |
 | `Ready` | `Degraded` | Parse storm (>10 pending), IO error |
 | `Degraded` | `Building` | Recovery attempt (manual or after cooldown) |
-| `Degraded` | `Ready` | Successful re-scan after recovery |
+| `Degraded` | `Ready` | Successful re-scan after recovery, or the end of a parse storm that began in `Ready` |
 
 ---
 
@@ -135,7 +135,7 @@ Idle → Scanning → Indexing → Ready
 
 ## Failure Modes and Recovery
 
-- **Parse storm**: Enter `Degraded(ParseStorm)` while updates churn; recover once pending parses drain and a re-scan succeeds.
+- **Parse storm**: Enter `Degraded(ParseStorm)` while updates churn; once pending parses drain, return to the state the storm interrupted: `Ready` when the index was complete, or the scan that was still running.
 - **IO error**: Enter `Degraded(IoError)`; serve cached results and recover on the next successful scan.
 - **Scan timeout / budget exhaustion**: Enter `Degraded(ScanTimeout)`; partial results may be served with a warning.
 - **Resource limits exceeded**: Enter `Degraded(ResourceLimit)`; eviction can reduce pressure and allow recovery.
@@ -330,7 +330,7 @@ impl IndexCoordinator {
             if let IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. }
                 = self.state()
             {
-                self.attempt_recovery();
+                self.settle_parse_storm();
             }
         }
     }

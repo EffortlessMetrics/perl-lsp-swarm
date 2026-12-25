@@ -4032,3 +4032,103 @@ fn open_save_source_generation_zero_never_crosses_live_commit()
 
     Ok(())
 }
+
+/// Regression (#10332): when many open files change at once, the index must be
+/// usable again as soon as every one of them is indexed, and not before.
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+#[test]
+fn a_burst_of_fifty_open_files_ends_with_a_complete_index() -> Result<(), Box<dyn std::error::Error>>
+{
+    use crate::workspace_index::{DegradationReason, IndexPhase, IndexState};
+
+    let uri = |file: usize| format!("file:///burst/File{file}.pm");
+    let source = |file: usize, version: i32| {
+        format!("package File{file};\nsub added_{file}_in_{version} {{ 1 }}\n1;\n")
+    };
+    let is_storm = |state: IndexState| {
+        matches!(state, IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. })
+    };
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Before {
+        /// The first scan of the workspace has finished.
+        Ready,
+        /// The first scan of the workspace is still running.
+        Scanning,
+        /// No workspace folder, so nothing will ever scan.
+        NoScan,
+    }
+
+    for before in [Before::Ready, Before::Scanning, Before::NoScan] {
+        let server = LspServer::new();
+        let coordinator = server.coordinator().ok_or("workspace index")?;
+        match before {
+            Before::Ready => coordinator.transition_to_ready(0, 0),
+            Before::Scanning => {
+                server.indexing_in_progress.store(true, Ordering::SeqCst);
+                coordinator.transition_to_scanning();
+            }
+            Before::NoScan => {}
+        }
+        // One background thread, held back, so that all index updates queue up.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()?;
+        let _entered = runtime.enter();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || held.recv());
+
+        for file in 0..50 {
+            server.did_open(json!({ "textDocument": {
+                "uri": uri(file), "languageId": "perl", "version": 1, "text": source(file, 1)
+            }}))?;
+        }
+        assert!(is_storm(coordinator.state()), "fifty waiting files are a parse storm");
+        let last_version = if before == Before::NoScan { 1 } else { 2 };
+        if last_version == 2 {
+            // A second burst starts before the first one is indexed.
+            for file in 0..50 {
+                server.handle_did_change(Some(json!({
+                    "textDocument": { "uri": uri(file), "version": 2 },
+                    "contentChanges": [{ "text": source(file, 2) }]
+                })))?;
+            }
+            assert!(is_storm(coordinator.state()), "the second burst keeps the storm open");
+        }
+
+        release.send(())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while is_storm(coordinator.state()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        for file in 0..50 {
+            assert!(
+                coordinator
+                    .index()
+                    .file_symbols(&uri(file))
+                    .iter()
+                    .any(|symbol| symbol.name == format!("added_{file}_in_{last_version}")),
+                "file {file} must be indexed before the index leaves the storm"
+            );
+        }
+        let state = coordinator.state();
+        if before == Before::Scanning {
+            assert!(
+                matches!(state, IndexState::Building { phase: IndexPhase::Scanning, .. }),
+                "only the scan may declare the index complete; got {state:?}"
+            );
+        } else {
+            // Without a scan, the last file marks the index Ready just after
+            // it ends the storm.
+            while !matches!(coordinator.state(), IndexState::Ready { .. })
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(matches!(coordinator.state(), IndexState::Ready { .. }));
+        }
+    }
+    Ok(())
+}

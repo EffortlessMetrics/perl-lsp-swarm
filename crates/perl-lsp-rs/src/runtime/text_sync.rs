@@ -584,6 +584,10 @@ impl LspServer {
                         } else {
                             None
                         };
+                        // Report completion before the readiness check below. The
+                        // last open of a burst ends the parse storm here, and only
+                        // then can that check see an index nobody is building.
+                        coordinator_clone.notify_parse_complete(&uri_owned);
                         match committed {
                             Some(SourceCommitOutcome::Accepted | SourceCommitOutcome::NoOp) => {
                                 // Active-document readiness is minted by the
@@ -626,7 +630,6 @@ impl LspServer {
                                 );
                             }
                         }
-                        coordinator_clone.notify_parse_complete(&uri_owned);
                         task_counter.fetch_sub(1, Ordering::SeqCst);
                     };
 
