@@ -23,10 +23,11 @@
 //! wait so that increment is visible. The writer thread never takes that gate.
 //! The writer thread holds the `output` lock (for `spawn_writer_shared`) only
 //! while performing the actual write, and it reads from the channel via the
-//! bounded poll of `recv_bounded` (`try_recv` with a short sleep while empty)
-//! with no other lock held. Therefore there is no circular lock+channel
-//! dependency. The bounded poll also guarantees egress progress even when a
-//! channel wakeup is lost (#17347).
+//! bounded wait of `recv_bounded` (`try_recv`, then a wait on [`EgressWake`]
+//! while empty) with no other lock held. Producers take the wake lock only to
+//! set its flag, never while waiting. Therefore there is no circular
+//! lock+channel dependency. The wait's time limit also guarantees egress
+//! progress even when a wakeup is lost (#17347).
 
 #[cfg(test)]
 use crate::protocol::JsonRpcId;
@@ -129,6 +130,58 @@ impl OutboundSink for RecordingSink {
     }
 }
 
+/// Tells an idle writer thread that the channel changed.
+///
+/// The flag is set under the lock after the channel changed, so a writer that
+/// saw an empty channel just before a send does not go to sleep on it.
+#[derive(Default)]
+struct EgressWake {
+    pending: parking_lot::Mutex<bool>,
+    changed: parking_lot::Condvar,
+}
+
+impl EgressWake {
+    fn signal(&self) {
+        *self.pending.lock() = true;
+        self.changed.notify_one();
+    }
+
+    /// Wait until signalled, or for at most `limit`.
+    fn wait(&self, limit: Duration) {
+        let mut pending = self.pending.lock();
+        if !*pending {
+            self.changed.wait_for(&mut pending, limit);
+        }
+        *pending = false;
+    }
+}
+
+/// Wakes the writer when dropped, so channel close is noticed at once.
+struct WakeOnDrop(Arc<EgressWake>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.signal();
+    }
+}
+
+/// The channel's one sender together with the writer's wake signal.
+///
+/// Field order matters: `tx` drops first, so the writer wakes to a channel
+/// that is already closed.
+struct AdmittedSender {
+    tx: tokio::sync::mpsc::Sender<OutboundMessage>,
+    wake: WakeOnDrop,
+}
+
+impl AdmittedSender {
+    fn try_send(&self, message: OutboundMessage) -> io::Result<()> {
+        self.tx.try_send(message).map_err(map_try_send_error)?;
+        self.wake.0.signal();
+        Ok(())
+    }
+}
+
 /// Cloneable handle for sending outbound messages.
 ///
 /// Multiple tasks/threads can hold a clone and send concurrently;
@@ -137,14 +190,14 @@ impl OutboundSink for RecordingSink {
 pub(crate) struct OutboundSender {
     /// The only sender admitted to the writer channel. Clones share this gate
     /// so shutdown can close admission for every producer at once.
-    gate: Arc<parking_lot::Mutex<Option<tokio::sync::mpsc::Sender<OutboundMessage>>>>,
+    gate: Arc<parking_lot::Mutex<Option<AdmittedSender>>>,
     completion: Arc<WriterCompletion>,
 }
 
 /// A background observer may publish a notification while the session lives,
 /// without keeping the outbound writer alive during server shutdown.
 pub(crate) struct WeakOutboundSender {
-    gate: std::sync::Weak<parking_lot::Mutex<Option<tokio::sync::mpsc::Sender<OutboundMessage>>>>,
+    gate: std::sync::Weak<parking_lot::Mutex<Option<AdmittedSender>>>,
 }
 
 impl WeakOutboundSender {
@@ -164,7 +217,6 @@ impl WeakOutboundSender {
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "outbound channel closed"))?;
         tx.try_send(OutboundMessage::Notification { method: method.to_string(), params })
-            .map_err(map_try_send_error)
     }
 }
 
@@ -269,13 +321,15 @@ impl OutboundSender {
     fn from_parts(
         tx: tokio::sync::mpsc::Sender<OutboundMessage>,
         completion: Arc<WriterCompletion>,
+        wake: Arc<EgressWake>,
     ) -> Self {
-        Self { gate: Arc::new(parking_lot::Mutex::new(Some(tx))), completion }
+        let sender = AdmittedSender { tx, wake: WakeOnDrop(wake) };
+        Self { gate: Arc::new(parking_lot::Mutex::new(Some(sender))), completion }
     }
 
     #[cfg(test)]
     fn from_tx(tx: tokio::sync::mpsc::Sender<OutboundMessage>) -> Self {
-        Self::from_parts(tx, Arc::new(WriterCompletion::default()))
+        Self::from_parts(tx, Arc::default(), Arc::default())
     }
 
     fn try_send(&self, message: OutboundMessage) -> io::Result<()> {
@@ -283,7 +337,7 @@ impl OutboundSender {
         let tx = gate
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "outbound channel closed"))?;
-        tx.try_send(message).map_err(map_try_send_error)
+        tx.try_send(message)
     }
 
     /// Close admission for every clone and wait briefly for admitted output.
@@ -341,7 +395,7 @@ impl OutboundSender {
             self.completion.signal_failure();
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "outbound channel closed"));
         };
-        let result = tx.try_send(OutboundMessage::Response(response)).map_err(map_try_send_error);
+        let result = tx.try_send(OutboundMessage::Response(response));
         if result.is_err() {
             gate.take();
             drop(gate);
@@ -432,12 +486,14 @@ pub(crate) fn spawn_writer(
     let (tx, rx) = tokio::sync::mpsc::channel(OUTBOUND_CAPACITY);
     let completion = Arc::new(WriterCompletion::default());
     let thread_completion = Arc::clone(&completion);
+    let wake = Arc::new(EgressWake::default());
+    let thread_wake = Arc::clone(&wake);
     let handle = thread::spawn(move || {
-        let outcome = writer_loop_batched(rx, output);
+        let outcome = writer_loop_batched(rx, &thread_wake, output);
         thread_completion.publish(outcome.clone());
         outcome
     });
-    (OutboundSender::from_parts(tx, completion), handle)
+    (OutboundSender::from_parts(tx, completion, wake), handle)
 }
 
 /// Create an `OutboundSender` backed by a shared `Arc<Mutex<Box<dyn Write + Send>>>`.
@@ -449,19 +505,21 @@ pub(crate) fn spawn_writer_shared(
     let (tx, rx) = tokio::sync::mpsc::channel(OUTBOUND_CAPACITY);
     let completion = Arc::new(WriterCompletion::default());
     let thread_completion = Arc::clone(&completion);
+    let wake = Arc::new(EgressWake::default());
+    let thread_wake = Arc::clone(&wake);
     let handle = thread::spawn(move || {
-        let outcome = writer_loop_batched_shared(rx, output);
+        let outcome = writer_loop_batched_shared(rx, &thread_wake, output);
         thread_completion.publish(outcome.clone());
         outcome
     });
-    (OutboundSender::from_parts(tx, completion), handle)
+    (OutboundSender::from_parts(tx, completion, wake), handle)
 }
 
 /// Create an already-closed sender for shutdown replacement paths.
 pub(crate) fn closed_sender() -> OutboundSender {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     drop(rx);
-    OutboundSender::from_parts(tx, Arc::new(WriterCompletion::default()))
+    OutboundSender::from_parts(tx, Arc::default(), Arc::default())
 }
 
 /// Terminal outcome of the outbound writer thread (#8402).
@@ -596,35 +654,45 @@ impl ExitSettlement {
     }
 }
 
-/// Idle wait bound for the egress writer loops.
+/// Longest time an idle writer waits before it checks the channel by itself.
 ///
-/// The writer loops must never park indefinitely on the channel's blocking
-/// receive: the parked-thread wakeup of `blocking_recv` was observed to be
-/// lost under heavy thread churn (#17347) — an initialize response was
-/// admitted to the channel and logged as outgoing, yet the bytes only reached
-/// stdout when the next inbound frame's `try_send` released the parked
-/// receiver, hanging every spec-compliant client that waits for
-/// `InitializeResult` before sending anything else. Receiving through a
-/// bounded poll guarantees egress progress regardless of wakeup delivery, at
-/// the cost of at most one poll interval of added latency on the first
-/// message after an idle period (well under any LSP client's timeout).
-const EGRESS_IDLE_POLL: Duration = Duration::from_millis(5);
+/// Every send wakes the writer through [`EgressWake`], so this limit does not
+/// normally delay a message. It is the backstop for #17347: the parked-thread
+/// wakeup of `blocking_recv` was observed to be lost under heavy thread churn.
+/// An initialize response was admitted to the channel and logged as outgoing,
+/// yet the bytes only reached stdout when the next inbound frame's `try_send`
+/// released the parked receiver, hanging every spec-compliant client that
+/// waits for `InitializeResult` before sending anything else. With the limit,
+/// a lost wakeup costs at most this long.
+///
+/// Do not replace the wake with a plain sleep: every response then waits for
+/// the next tick, which made hover and go-to-definition several times slower.
+const EGRESS_IDLE_LIMIT: Duration = Duration::from_millis(50);
 
 /// Receive the next outbound message with a bounded idle wait.
 ///
 /// Fast path: [`tokio::sync::mpsc::Receiver::try_recv`] picks up whatever is
-/// already queued without parking. When the queue is empty, sleep
-/// [`EGRESS_IDLE_POLL`] and retry instead of parking indefinitely in
-/// `blocking_recv` (#17347). Returns `None` only after the channel is closed
-/// and fully drained, matching `blocking_recv`'s termination semantics.
-fn recv_bounded(rx: &mut tokio::sync::mpsc::Receiver<OutboundMessage>) -> Option<OutboundMessage> {
+/// already queued. When the queue is empty, wait for a wake or for
+/// [`EGRESS_IDLE_LIMIT`], whichever comes first, and look again. Returns `None`
+/// only after the channel is closed and fully drained, matching
+/// `blocking_recv`'s termination semantics.
+fn recv_bounded(
+    rx: &mut tokio::sync::mpsc::Receiver<OutboundMessage>,
+    wake: &EgressWake,
+) -> Option<OutboundMessage> {
+    recv_with_limit(rx, wake, EGRESS_IDLE_LIMIT)
+}
+
+fn recv_with_limit(
+    rx: &mut tokio::sync::mpsc::Receiver<OutboundMessage>,
+    wake: &EgressWake,
+    limit: Duration,
+) -> Option<OutboundMessage> {
     loop {
         match rx.try_recv() {
             Ok(msg) => return Some(msg),
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return None,
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                thread::sleep(EGRESS_IDLE_POLL);
-            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => wake.wait(limit),
         }
     }
 }
@@ -638,10 +706,11 @@ fn recv_bounded(rx: &mut tokio::sync::mpsc::Receiver<OutboundMessage>) -> Option
 /// sink I/O failure, so later producer observations cannot overwrite it.
 fn writer_loop_batched(
     mut rx: tokio::sync::mpsc::Receiver<OutboundMessage>,
+    wake: &EgressWake,
     mut output: Box<dyn Write + Send>,
 ) -> WriterTerminalOutcome {
     let mut batch_buf = Vec::with_capacity(4096);
-    while let Some(msg) = recv_bounded(&mut rx) {
+    while let Some(msg) = recv_bounded(&mut rx, wake) {
         let mut batch_messages = 1usize;
         // Serialize first message.
         let bytes = serialize_message(&msg);
@@ -685,10 +754,11 @@ fn writer_loop_batched(
 /// shared lock once per batch rather than once per message.
 fn writer_loop_batched_shared(
     mut rx: tokio::sync::mpsc::Receiver<OutboundMessage>,
+    wake: &EgressWake,
     output: std::sync::Arc<parking_lot::Mutex<Box<dyn Write + Send>>>,
 ) -> WriterTerminalOutcome {
     let mut batch_buf = Vec::with_capacity(4096);
-    while let Some(msg) = recv_bounded(&mut rx) {
+    while let Some(msg) = recv_bounded(&mut rx, wake) {
         let mut batch_messages = 1usize;
         // Serialize first message.
         let bytes = serialize_message(&msg);
@@ -993,7 +1063,7 @@ pub(crate) mod tests {
         let (sender, handle) = spawn_writer(Box::new(buffer.clone()));
 
         // Let the writer drain nothing and settle into the idle poll path.
-        thread::sleep(EGRESS_IDLE_POLL * 3);
+        thread::sleep(EGRESS_IDLE_LIMIT * 3);
 
         let send_started = Instant::now();
         sender.send_response(JsonRpcResponse::success(
@@ -1027,15 +1097,68 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A send and a channel close must each wake the idle writer. The idle
+    /// limit is an hour here, so only the wake can deliver them; with a plain
+    /// timed sleep this test fails.
+    #[test]
+    fn send_and_close_wake_the_idle_writer() -> Result<(), Box<dyn Error>> {
+        const NEVER: Duration = Duration::from_secs(3600);
+        const SLACK: Duration = Duration::from_secs(10);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(OUTBOUND_CAPACITY);
+        let wake = Arc::new(EgressWake::default());
+        let sender = OutboundSender::from_parts(tx, Arc::default(), Arc::clone(&wake));
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            loop {
+                let received = recv_with_limit(&mut rx, &wake, NEVER).is_some();
+                if seen_tx.send(received).is_err() || !received {
+                    return;
+                }
+            }
+        });
+
+        for _ in 0..3 {
+            // Give the receiver time to reach the wait; either order must work.
+            thread::sleep(Duration::from_millis(20));
+            sender.send_notification("window/logMessage", json!({}))?;
+            assert!(seen_rx.recv_timeout(SLACK)?, "a send must reach the idle writer");
+        }
+        let clone = sender.clone();
+        drop(sender);
+        thread::sleep(Duration::from_millis(20));
+        drop(clone);
+        assert!(!seen_rx.recv_timeout(SLACK)?, "dropping the last sender must end the writer");
+        Ok(())
+    }
+
+    /// #17347 backstop: a message whose wakeup is lost still arrives.
+    #[test]
+    fn writer_receives_a_message_whose_wakeup_was_lost() -> Result<(), Box<dyn Error>> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(OUTBOUND_CAPACITY);
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            seen_tx.send(recv_bounded(&mut rx, &EgressWake::default()).is_some())
+        });
+        thread::sleep(EGRESS_IDLE_LIMIT);
+        // Send on the bare channel, so nothing signals the wake.
+        tx.try_send(OutboundMessage::Notification {
+            method: "window/logMessage".to_string(),
+            params: json!({}),
+        })
+        .map_err(map_try_send_error)?;
+        assert!(seen_rx.recv_timeout(Duration::from_secs(10))?);
+        Ok(())
+    }
+
     /// #17347 liveness invariant: the writer loops must receive through the
-    /// bounded idle poll, never through an indefinite `blocking_recv` park —
+    /// bounded idle wait, never through an indefinite `blocking_recv` park —
     /// that parked wakeup is the shape observed to be lost under load.
     /// The searched literals are split via `concat!` so this test's own
     /// source text cannot satisfy them.
     #[test]
     fn egress_writer_loops_receive_through_bounded_poll_not_blocking_recv() {
         let source = include_str!("outbound.rs");
-        let poll_call = concat!("recv_bounded", "(&mut rx)");
+        let poll_call = concat!("recv_bounded", "(&mut rx, wake)");
         assert_eq!(
             source.matches(poll_call).count(),
             2,

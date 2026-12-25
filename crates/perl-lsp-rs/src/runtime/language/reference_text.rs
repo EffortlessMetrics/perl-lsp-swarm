@@ -95,9 +95,10 @@ struct OccurrenceStartId {
     start_character: u64,
 }
 
+/// Identity of a location whose `uri` is already in canonical form.
 fn canonical_location_id(location: &Value) -> Option<CanonicalLocationId> {
     Some(CanonicalLocationId {
-        uri: perl_uri::uri_key(location.get("uri")?.as_str()?),
+        uri: location.get("uri")?.as_str()?.to_string(),
         start_line: location.pointer("/range/start/line")?.as_u64()?,
         start_character: location.pointer("/range/start/character")?.as_u64()?,
         end_line: location.pointer("/range/end/line")?.as_u64()?,
@@ -386,11 +387,20 @@ pub(super) fn dedupe_reference_locations(locations: &mut Vec<Value>) {
     // behavior is drive-letter canonicalization; the non-file URIs producers
     // actually emit (untitled:, git:) pass through byte-identical, as pinned
     // by `finalize_preserves_untitled_and_non_file_uris`.
+    // Thousands of locations share a few hundred files, and canonicalizing
+    // parses the URI, so each spelling is converted once.
+    let mut canonical_uris: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for location in locations.iter_mut() {
         if let Some(Value::String(uri)) =
             location.as_object_mut().and_then(|obj| obj.get_mut("uri"))
         {
-            *uri = perl_uri::uri_key(uri);
+            if let Some(canonical) = canonical_uris.get(uri.as_str()) {
+                uri.clone_from(canonical);
+            } else {
+                let canonical = perl_uri::uri_key(uri);
+                canonical_uris.insert(std::mem::replace(uri, canonical.clone()), canonical);
+            }
         }
     }
     // Compute occurrence identity once per element (#17540 item 5). The
