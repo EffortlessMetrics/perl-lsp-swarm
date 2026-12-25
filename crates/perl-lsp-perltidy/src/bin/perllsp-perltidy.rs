@@ -6,6 +6,8 @@
 //! Exit codes: 0 = formatted (or already formatted), 1 = read/write error,
 //! 2 = formatting refused or not proven (unchanged source on stdout).
 
+#![deny(clippy::map_err_ignore)] // Cohort C0 activation (#12598): census-clean on all targets; new findings move the crate to C1.
+
 use perl_lsp_perltidy::FormatConfig;
 use perl_lsp_perltidy::native::{FormatContext, FormatDisposition, NativeFormatter};
 use std::io::{Read, Write};
