@@ -1366,7 +1366,7 @@ product_unit_candidate_id() {
         printf '%s\0' "$_disposition"
         printf '%s\0' "$_server_hash"
         printf '%s\0' "$_dap_hash"
-    } > "$_tmp"
+    } > "$_tmp" || err "could not write a temporary file; is the temporary directory full? The installed version was not changed."
     _tool="$(select_sha256_tool)" || err "SHA-256 tool is required to bind product-unit identity"
     _id="$(calculate_sha256 "$_tool" "$_tmp")" || return
     rm -f "$_tmp"
@@ -1429,6 +1429,22 @@ product_unit_matches() {
     [ "$(path_visible_member_hash "${_dir}/${DAP_BIN_NAME}")" = "$_dap_hash" ]
 }
 
+# Whether a stored unit still holds the bytes its own manifest records.
+product_unit_intact() {
+    local _manifest="$1/product_unit.v1" _server_hash _dap_hash
+    [ -f "$_manifest" ] || return 1
+    _server_hash="$(awk -F= '/^server_sha256=/ {print $2; exit}' "$_manifest")"
+    _dap_hash="$(awk -F= '/^dap_sha256=/ {print $2; exit}' "$_manifest")"
+    product_unit_matches "$1" "$_server_hash" "$_dap_hash"
+}
+
+product_member_runs() {
+    case "$("$1" --version 2>/dev/null || true)" in
+        "${1##*/} "*) return 0 ;;
+    esac
+    return 1
+}
+
 publish_immutable_candidate() {
     local _src="$1" _disposition="$2" _allow_fault="${3:-1}"
     local _store _server_src _server_hash _dap_src _dap_hash="-" _id _dest _attempt
@@ -1457,10 +1473,16 @@ publish_immutable_candidate() {
         chmod 755 "${_attempt}/${DAP_BIN_NAME}"
     fi
     write_product_unit_manifest "$_attempt" "$_disposition" "$_id" "$_server_hash" "$_dap_hash"
+    # Callers use `|| return`, which turns errexit off in here, so a copy cut short
+    # by a full disk gets this far. It must not replace anything that works.
+    if ! product_unit_matches "$_attempt" "$_server_hash" "$_dap_hash" || ! product_unit_intact "$_attempt"; then
+        rm -rf -- "$_attempt"
+        err "could not write a complete copy to ${_store}; is the disk full? The installed version was not changed."
+    fi
     # A directory still at this name holds other bytes than the name promises.
     # Replace it: refusing would block this version on this machine for good.
     rm -rf -- "$_dest"
-    mv "$_attempt" "$_dest"
+    mv "$_attempt" "$_dest" || err "could not move the new copy into place: $_dest"
     printf '%s\n' "$_id"
 }
 
@@ -1475,8 +1497,9 @@ commit_current_selection() {
     if [ -L "$_current" ]; then
         _old="$(readlink "$_current")"
         # Installing the selected unit again must not overwrite the record of
-        # the unit before it, or there is nothing left to go back to.
-        if [ "$_old" != "candidates/${_id}" ]; then
+        # the unit before it, or there is nothing left to go back to. A damaged
+        # unit is nothing to go back to either.
+        if [ "$_old" != "candidates/${_id}" ] && product_unit_intact "$_current"; then
             atomic_symlink_replace "${_store}/previous" "$_old"
         fi
     fi
@@ -1594,28 +1617,15 @@ observe_path_visible_product_unit() {
     printf 'state=path_visible server_sha256=%s dap_sha256=%s\n' "$_server" "$_dap"
 }
 
-legacy_regular_product_dir() {
-    local _tmp
-    if [ -L "${INSTALL_DIR}/${BIN_NAME}" ] || [ ! -f "${INSTALL_DIR}/${BIN_NAME}" ]; then
-        return 1
-    fi
-    _tmp="$(mktemp -d)"
-    cp "${INSTALL_DIR}/${BIN_NAME}" "${_tmp}/${BIN_NAME}"
-    if [ -f "${INSTALL_DIR}/${DAP_BIN_NAME}" ] && [ ! -L "${INSTALL_DIR}/${DAP_BIN_NAME}" ]; then
-        cp "${INSTALL_DIR}/${DAP_BIN_NAME}" "${_tmp}/${DAP_BIN_NAME}"
-        printf '%s %s\n' "$_tmp" "archive_pair_required"
-    else
-        printf '%s %s\n' "$_tmp" "historical_server_only"
-    fi
-}
-
 promote_legacy_layout_if_needed() {
-    local _legacy _disposition _id _tmp
-    _legacy="$(legacy_regular_product_dir)" || return 0
-    _tmp="${_legacy%% *}"
-    _disposition="${_legacy#* }"
-    _id="$(publish_immutable_candidate "$_tmp" "$_disposition" 0)" || return
-    rm -rf "$_tmp"
+    local _disposition="historical_server_only" _id
+    if [ -L "${INSTALL_DIR}/${BIN_NAME}" ] || [ ! -f "${INSTALL_DIR}/${BIN_NAME}" ]; then
+        return 0
+    fi
+    if [ -f "${INSTALL_DIR}/${DAP_BIN_NAME}" ] && [ ! -L "${INSTALL_DIR}/${DAP_BIN_NAME}" ]; then
+        _disposition="archive_pair_required"
+    fi
+    _id="$(publish_immutable_candidate "$INSTALL_DIR" "$_disposition" 0)" || return
     commit_current_selection "$_id" 0 || return
     ensure_path_visible_selectors 0 || return
 }
@@ -1625,29 +1635,23 @@ promote_legacy_layout_if_needed() {
 # v0.17.0. File those bytes under their own identity and select them there, so
 # the user keeps what they are running and the overwritten name is free again.
 rehome_overwritten_current_if_needed() {
-    local _store _current _manifest _want_server _want_dap _tmp _disposition _id _overwritten
+    local _store _current _disposition="historical_server_only" _id _overwritten
     _store="$(product_store_dir)"
     _current="${_store}/current"
-    _manifest="${_current}/product_unit.v1"
-    [ -L "$_current" ] && [ -f "$_manifest" ] && [ -f "${_current}/${BIN_NAME}" ] || return 0
-    _want_server="$(awk -F= '/^server_sha256=/ {print $2; exit}' "$_manifest")"
-    _want_dap="$(awk -F= '/^dap_sha256=/ {print $2; exit}' "$_manifest")"
-    if product_unit_matches "$_current" "$_want_server" "$_want_dap"; then
+    [ -L "$_current" ] && [ -f "${_current}/product_unit.v1" ] || return 0
+    if product_unit_intact "$_current"; then
         return 0
     fi
-    _overwritten="$(readlink "$_current")"
-    _tmp="$(mktemp -d)"
-    cp "${_current}/${BIN_NAME}" "${_tmp}/${BIN_NAME}"
-    _disposition="historical_server_only"
+    # Damaged rather than replaced: not worth keeping.
+    product_member_runs "${_current}/${BIN_NAME}" || return 0
     if [ -f "${_current}/${DAP_BIN_NAME}" ]; then
-        cp "${_current}/${DAP_BIN_NAME}" "${_tmp}/${DAP_BIN_NAME}"
+        product_member_runs "${_current}/${DAP_BIN_NAME}" || return 0
         _disposition="archive_pair_required"
     fi
-    _id="$(publish_immutable_candidate "$_tmp" "$_disposition" 0)" || return
-    rm -rf "$_tmp"
+    _overwritten="$(readlink "$_current")"
+    _id="$(publish_immutable_candidate "$_current" "$_disposition" 0)" || return
     commit_current_selection "$_id" 0 || return
-    # The commit recorded the overwritten unit as the previous one; it is not
-    # usable, and the unit it was overwritten with is the one before this install.
+    # `previous` may name the unit that is about to go.
     atomic_symlink_replace "${_store}/previous" "candidates/${_id}"
     case "$_overwritten" in
         candidates/*/*|candidates/.*) ;;

@@ -249,6 +249,78 @@ expect_running "going back to $OLD twice, by either installer, runs $OLD" "$OLD"
 install_version "$NEW"
 expect_running "$NEW can be installed after both" "$NEW"
 
+# A full disk: `cp` leaves a short file and fails. Only one copy per run is cut, so
+# every copy the installer makes gets its turn.
+cat > "$TMP/tools/cp" <<'EOF'
+#!/bin/sh
+PATH="${PATH#*:}"
+if [ -n "${CUT_COPY:-}" ] && [ "$#" -eq 2 ]; then
+    count=$(($(cat "$CUT_COUNT") + 1))
+    echo "$count" > "$CUT_COUNT"
+    if [ "$count" -eq "$CUT_COPY" ]; then
+        head -c 12 "$1" > "$2"
+        echo "cp: error writing '$2': No space left on device" >&2
+        exit 1
+    fi
+fi
+exec cp "$@"
+EOF
+chmod 755 "$TMP/tools/cp"
+export CUT_COUNT="$TMP/cut-count"
+
+# Try the install with each copy cut in turn, until a run makes fewer copies.
+expect_survives_full_disk() {
+    local label="$1" installed="$2" wanted="$3" copy shown problems=""
+    for copy in 1 2 3 4 5 6 7 8 9; do
+        rm -rf "$BIN"
+        command cp -a "$TMP/saved" "$BIN"
+        echo 0 > "$CUT_COUNT"
+        export CUT_COPY="$copy"
+        install_version "$wanted"
+        unset CUT_COPY
+        [ "$(cat "$CUT_COUNT")" -ge "$copy" ] || break
+        shown="$(in_new_shell 'perllsp --version | sed -n 1p; perl-dap --version | sed -n 1p' 2>&1 || true)"
+        if [ "$STATUS" -eq 0 ] || [ "$shown" != "perllsp $installed
+perl-dap $installed" ]; then
+            problems="$problems
+copy $copy: status=$STATUS runs: $shown output: $OUTPUT"
+        fi
+    done
+    if [ "$copy" -gt 2 ] && [ -z "$problems" ]; then
+        pass "$label"
+    else
+        fail_case "$label" "copies tried: $((copy - 1))$problems"
+    fi
+    install_version "$wanted"
+    expect_running "$label, and $wanted installs once there is room" "$wanted"
+}
+save_install() {
+    rm -rf "$TMP/saved"
+    command cp -a "$BIN" "$TMP/saved"
+}
+
+new_user full-disk
+install_with_v017_installer
+save_install
+expect_survives_full_disk "a full disk during the upgrade leaves $OLD running" "$OLD" "$NEW"
+rm -rf "$BIN"
+install_version "$NEW"
+save_install
+expect_survives_full_disk "a full disk while going back leaves $NEW running" "$NEW" "$OLD"
+install_version "$NEW"
+install_with_v017_installer
+save_install
+expect_survives_full_disk "a full disk after the v0.17.0 installer leaves $OLD running" "$OLD" "$NEW"
+
+# An interrupted copy by the v0.17.0 installer leaves a file that does not run.
+new_user damaged
+install_version "$OLD"
+install_version "$NEW"
+: > "$BIN/perllsp"
+install_version "$NEW"
+expect_running "installing over a damaged server repairs it" "$NEW"
+expect_previous "a damaged server does not replace the version to go back to" "$OLD"
+
 new_user shadowed
 mkdir -p "$USER_HOME/older"
 printf '#!/bin/sh\necho "perllsp %s"\n' "$OLD" > "$USER_HOME/older/perllsp"
