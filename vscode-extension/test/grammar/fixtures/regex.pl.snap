@@ -274,4 +274,162 @@
 #           ^^ source.perl
 #             ^^^^^ source.perl variable.other.array.perl
 #                  ^^ source.perl
+>foreach my $word (split /\s+/, $line) { $count{lc $word}++; }
+#^^^^^^^ source.perl keyword.control.perl
+#       ^ source.perl
+#        ^^ source.perl keyword.other.perl
+#          ^ source.perl
+#           ^^^^^ source.perl variable.other.scalar.perl
+#                ^^ source.perl
+#                  ^^^^^ source.perl support.function.builtin.perl
+#                       ^^ source.perl string.regexp.perl
+#                         ^^ source.perl string.regexp.perl constant.character.escape.perl
+#                           ^ source.perl string.regexp.perl
+#                            ^ source.perl string.regexp.perl
+#                             ^^ source.perl
+#                               ^^^^^ source.perl variable.other.scalar.perl
+#                                    ^^^^ source.perl
+#                                        ^^^^^^ source.perl variable.other.scalar.perl
+#                                              ^ source.perl
+#                                               ^^ source.perl support.function.builtin.perl
+#                                                 ^ source.perl
+#                                                  ^^^^^ source.perl variable.other.scalar.perl
+#                                                       ^ source.perl
+#                                                        ^ source.perl keyword.operator.arithmetic.perl
+#                                                         ^ source.perl keyword.operator.arithmetic.perl
+#                                                          ^^^^ source.perl
+>my @fields = split(/\t/, $row);
+#^^ source.perl keyword.other.perl
+#  ^ source.perl
+#   ^^^^^^^ source.perl variable.other.array.perl
+#          ^ source.perl
+#           ^ source.perl keyword.operator.assignment.perl
+#            ^ source.perl
+#             ^^^^^ source.perl support.function.builtin.perl
+#                  ^ source.perl
+#                   ^ source.perl string.regexp.perl
+#                    ^^ source.perl string.regexp.perl constant.character.escape.perl
+#                      ^ source.perl string.regexp.perl
+#                       ^^ source.perl
+#                         ^^^^ source.perl variable.other.scalar.perl
+#                             ^^^ source.perl
+>my @names = grep { /^[a-z]+(\d)?$/i } @all;
+#^^ source.perl keyword.other.perl
+#  ^ source.perl
+#   ^^^^^^ source.perl variable.other.array.perl
+#         ^ source.perl
+#          ^ source.perl keyword.operator.assignment.perl
+#           ^ source.perl
+#            ^^^^ source.perl support.function.builtin.perl
+#                ^^ source.perl
+#                  ^^ source.perl string.regexp.perl
+#                    ^^^^^^^^ source.perl string.regexp.perl
+#                            ^^ source.perl string.regexp.perl constant.character.escape.perl
+#                              ^^^ source.perl string.regexp.perl
+#                                 ^^ source.perl string.regexp.perl
+#                                   ^^^ source.perl
+#                                      ^^^^ source.perl variable.other.array.perl
+#                                          ^^ source.perl
+>print "blank\n" if /^\s*$/;
+#^^^^^ source.perl support.function.builtin.perl
+#     ^ source.perl
+#      ^ source.perl string.quoted.double.perl
+#       ^^^^^ source.perl string.quoted.double.perl
+#            ^^ source.perl string.quoted.double.perl constant.character.escape.perl
+#              ^ source.perl string.quoted.double.perl
+#               ^ source.perl
+#                ^^ source.perl keyword.control.perl
+#                  ^^ source.perl string.regexp.perl
+#                    ^ source.perl string.regexp.perl
+#                     ^^ source.perl string.regexp.perl constant.character.escape.perl
+#                       ^^ source.perl string.regexp.perl
+#                         ^ source.perl string.regexp.perl
+#                          ^^ source.perl
+>my %rule = (word => /\w+\y/, tag => 1);
+#^^ source.perl keyword.other.perl
+#  ^ source.perl
+#   ^^^^^ source.perl variable.other.hash.perl
+#        ^ source.perl
+#         ^ source.perl keyword.operator.assignment.perl
+#          ^^^^^^^ source.perl
+#                 ^^ source.perl keyword.operator.fat-comma.perl
+#                   ^^ source.perl string.regexp.perl
+#                     ^^ source.perl string.regexp.perl constant.character.escape.perl
+#                       ^ source.perl string.regexp.perl
+#                        ^^ source.perl string.regexp.perl constant.character.escape.perl
+#                          ^ source.perl string.regexp.perl
+#                           ^^^^^^ source.perl
+#                                 ^^ source.perl keyword.operator.fat-comma.perl
+#                                   ^ source.perl
+#                                    ^ source.perl constant.numeric.integer.perl
+#                                     ^^^ source.perl
+>my $half = $total / 2; my $third = $total / 3;
+#^^ source.perl keyword.other.perl
+#  ^ source.perl
+#   ^^^^^ source.perl variable.other.scalar.perl
+#        ^ source.perl
+#         ^ source.perl keyword.operator.assignment.perl
+#          ^ source.perl
+#           ^^^^^^ source.perl variable.other.scalar.perl
+#                 ^ source.perl
+#                  ^ source.perl keyword.operator.arithmetic.perl
+#                   ^ source.perl
+#                    ^ source.perl constant.numeric.integer.perl
+#                     ^^ source.perl
+#                       ^^ source.perl keyword.other.perl
+#                         ^ source.perl
+#                          ^^^^^^ source.perl variable.other.scalar.perl
+#                                ^ source.perl
+#                                 ^ source.perl keyword.operator.assignment.perl
+#                                  ^ source.perl
+#                                   ^^^^^^ source.perl variable.other.scalar.perl
+#                                         ^ source.perl
+#                                          ^ source.perl keyword.operator.arithmetic.perl
+#                                           ^ source.perl
+#                                            ^ source.perl constant.numeric.integer.perl
+#                                             ^^ source.perl
+>my $odd = $if / 2 + $h{split} / 3;
+#^^ source.perl keyword.other.perl
+#  ^ source.perl
+#   ^^^^ source.perl variable.other.scalar.perl
+#       ^ source.perl
+#        ^ source.perl keyword.operator.assignment.perl
+#         ^ source.perl
+#          ^^^ source.perl variable.other.scalar.perl
+#             ^ source.perl
+#              ^ source.perl keyword.operator.arithmetic.perl
+#               ^ source.perl
+#                ^ source.perl constant.numeric.integer.perl
+#                 ^ source.perl
+#                  ^ source.perl keyword.operator.arithmetic.perl
+#                   ^ source.perl
+#                    ^^ source.perl variable.other.scalar.perl
+#                      ^ source.perl
+#                       ^^^^^ source.perl support.function.builtin.perl
+#                            ^^ source.perl
+#                              ^ source.perl keyword.operator.arithmetic.perl
+#                               ^ source.perl
+#                                ^ source.perl constant.numeric.integer.perl
+#                                 ^^ source.perl
+>$total /= 2;
+#^^^^^^ source.perl variable.other.scalar.perl
+#      ^ source.perl
+#       ^^ source.perl keyword.operator.assignment.perl
+#         ^ source.perl
+#          ^ source.perl constant.numeric.integer.perl
+#           ^^ source.perl
+>my $any = $x // $y;
+#^^ source.perl keyword.other.perl
+#  ^ source.perl
+#   ^^^^ source.perl variable.other.scalar.perl
+#       ^ source.perl
+#        ^ source.perl keyword.operator.assignment.perl
+#         ^ source.perl
+#          ^^ source.perl variable.other.scalar.perl
+#            ^ source.perl
+#             ^ source.perl keyword.operator.arithmetic.perl
+#              ^ source.perl keyword.operator.arithmetic.perl
+#               ^ source.perl
+#                ^^ source.perl variable.other.scalar.perl
+#                  ^^ source.perl
 >
