@@ -16,6 +16,9 @@
 //! Everything else keeps the pre-existing behavior: a genuinely-dead
 //! non-convention subroutine stays flagged (positive control), and the raw
 //! query keeps returning the convention symbols for non-diagnostic callers.
+//!
+//! Fixtures are `.pl` files: public names in a `.pm` are exempt as a whole
+//! (`library_module_dead_code.rs`), which would hide these conventions.
 
 use perl_workspace::workspace::workspace_index::WorkspaceIndex;
 use url::Url;
@@ -45,7 +48,7 @@ fn moo_build_is_not_flagged_but_dead_helper_still_is() -> Result<(), Box<dyn std
     let index = WorkspaceIndex::new();
     index_doc(
         &index,
-        "file:///lib/Store/Product.pm",
+        "file:///lib/Store/Product.pl",
         r#"package Store::Product;
 use Moo;
 
@@ -100,7 +103,7 @@ fn moo_demolish_and_buildargs_are_not_flagged() -> Result<(), Box<dyn std::error
     let index = WorkspaceIndex::new();
     index_doc(
         &index,
-        "file:///lib/Store/Receipt.pm",
+        "file:///lib/Store/Receipt.pl",
         r#"package Store::Receipt;
 use Moo;
 
@@ -135,7 +138,7 @@ fn build_without_oo_framework_import_stays_flagged() -> Result<(), Box<dyn std::
     let index = WorkspaceIndex::new();
     index_doc(
         &index,
-        "file:///lib/Plain.pm",
+        "file:///lib/Plain.pl",
         "package Plain;\n\nsub BUILD {\n    return 'not an object hook';\n}\n",
     )?;
 
@@ -157,7 +160,7 @@ fn exporter_variables_and_export_listed_subs_are_not_flagged()
     let index = WorkspaceIndex::new();
     index_doc(
         &index,
-        "file:///lib/Store/Util.pm",
+        "file:///lib/Store/Util.pl",
         r#"package Store::Util;
 use Exporter 'import';
 
@@ -205,7 +208,7 @@ fn quoted_export_list_members_are_not_flagged() -> Result<(), Box<dyn std::error
     let index = WorkspaceIndex::new();
     index_doc(
         &index,
-        "file:///lib/Store/Quote.pm",
+        "file:///lib/Store/Quote.pl",
         r#"package Store::Quote;
 use Exporter 'import';
 
@@ -231,7 +234,7 @@ fn multiline_and_pushed_export_lists_are_harvested() -> Result<(), Box<dyn std::
     let index = WorkspaceIndex::new();
     index_doc(
         &index,
-        "file:///lib/Store/Big.pm",
+        "file:///lib/Store/Big.pl",
         r#"package Store::Big;
 use Exporter 'import';
 
@@ -267,7 +270,7 @@ fn module_without_export_list_keeps_existing_behavior() -> Result<(), Box<dyn st
     let index = WorkspaceIndex::new();
     index_doc(
         &index,
-        "file:///lib/Store/Island.pm",
+        "file:///lib/Store/Island.pl",
         "package Store::Island;\n\nsub never_called { return 1; }\n",
     )?;
 
@@ -287,7 +290,7 @@ fn identifier_lookalikes_are_not_convention_matched() -> Result<(), Box<dyn std:
     let index = WorkspaceIndex::new();
     index_doc(
         &index,
-        "file:///lib/Store/Alike.pm",
+        "file:///lib/Store/Alike.pl",
         r#"package Store::Alike;
 
 our @EXPORTER = ();
@@ -319,7 +322,7 @@ fn perl_invoked_subs_and_isa_are_not_flagged() -> Result<(), Box<dyn std::error:
     let index = WorkspaceIndex::new();
     index_doc(
         &index,
-        "file:///lib/Plain/Thing.pm",
+        "file:///lib/Plain/Thing.pl",
         r#"package Plain::Thing;
 use strict;
 our @ISA = ('Base::Thing');
@@ -336,7 +339,7 @@ sub truly_dead_helper { return 1; }
     )?;
     index_doc(
         &index,
-        "file:///lib/Moo/Thing.pm",
+        "file:///lib/Moo/Thing.pl",
         "package Moo::Thing;\nuse Moo;\nextends 'Some::Base';\nsub FOREIGNBUILDARGS { }\n1;\n",
     )?;
 
@@ -355,7 +358,7 @@ sub truly_dead_helper { return 1; }
         .collect();
     assert_eq!(
         foreign,
-        vec!["file:///lib/Plain/Thing.pm".to_string()],
+        vec!["file:///lib/Plain/Thing.pl".to_string()],
         "FOREIGNBUILDARGS is suppressed only under an OO framework import"
     );
     assert!(
@@ -383,10 +386,10 @@ fn long_non_ascii_export_body_does_not_panic() -> Result<(), Box<dyn std::error:
     }
     let code = format!("{prefix}{body}\nsub kept {{ 1 }}\n");
     let index = WorkspaceIndex::new();
-    index_doc(&index, "file:///lib/Wide.pm", &code)?;
+    index_doc(&index, "file:///lib/Wide.pl", &code)?;
     // Must return without panicking; the result content is not the oracle.
     let _ = index.find_unused_symbols_for_diagnostics();
-    let _ = index.find_unused_symbols_for_diagnostics_in("file:///lib/Wide.pm");
+    let _ = index.find_unused_symbols_for_diagnostics_in("file:///lib/Wide.pl");
     Ok(())
 }
 
@@ -397,13 +400,13 @@ fn per_document_query_is_scoped_and_filtered() -> Result<(), Box<dyn std::error:
     let index = WorkspaceIndex::new();
     index_doc(
         &index,
-        "file:///lib/A.pm",
+        "file:///lib/A.pl",
         "package A;\nuse Moo;\nsub BUILD { }\nsub dead_a { 1 }\n1;\n",
     )?;
-    index_doc(&index, "file:///lib/B.pm", "package B;\nsub dead_b { 1 }\n1;\n")?;
+    index_doc(&index, "file:///lib/B.pl", "package B;\nsub dead_b { 1 }\n1;\n")?;
 
     let a: Vec<String> = index
-        .find_unused_symbols_for_diagnostics_in("file:///lib/A.pm")
+        .find_unused_symbols_for_diagnostics_in("file:///lib/A.pl")
         .into_iter()
         .map(|s| s.name)
         .collect();
@@ -423,15 +426,15 @@ fn per_document_query_is_scoped_and_filtered() -> Result<(), Box<dyn std::error:
 fn inactive_imports_and_commented_export_lists_keep_symbols_flagged()
 -> Result<(), Box<dyn std::error::Error>> {
     let cases = [
-        ("file:///lib/E1.pm", "package E1;\nuse Moo ();\nsub BUILD { 1 }\n1;\n", "BUILD"),
-        ("file:///lib/E2.pm", "package E2;\nuse Moo 2.0 ( );\nsub BUILD { 1 }\n1;\n", "BUILD"),
+        ("file:///lib/E1.pl", "package E1;\nuse Moo ();\nsub BUILD { 1 }\n1;\n", "BUILD"),
+        ("file:///lib/E2.pl", "package E2;\nuse Moo 2.0 ( );\nsub BUILD { 1 }\n1;\n", "BUILD"),
         (
-            "file:///lib/E3.pm",
+            "file:///lib/E3.pl",
             "package E3;\nuse Mouse::Util::TypeConstraints;\nsub BUILD { 1 }\n1;\n",
             "BUILD",
         ),
         (
-            "file:///lib/E4.pm",
+            "file:///lib/E4.pl",
             "package E4;\n# our @EXPORT_OK = qw(dead_helper);\nsub dead_helper { 1 }\n1;\n",
             "dead_helper",
         ),
@@ -448,7 +451,7 @@ fn inactive_imports_and_commented_export_lists_keep_symbols_flagged()
 
     // Control: an active versioned import still suppresses BUILD.
     let index = WorkspaceIndex::new();
-    index_doc(&index, "file:///lib/E5.pm", "package E5;\nuse Moo 2.004;\nsub BUILD { 1 }\n1;\n")?;
+    index_doc(&index, "file:///lib/E5.pl", "package E5;\nuse Moo 2.004;\nsub BUILD { 1 }\n1;\n")?;
     let names = unused_names(&index);
     assert!(
         !names.iter().any(|n| n == "BUILD"),
