@@ -585,41 +585,6 @@ fn watcher_observed_rename_pair_preserves_open_buffer() {
 }
 
 #[test]
-fn late_watcher_batch_resolves_authority_at_execution_time() {
-    let dir = TempDir::new().expect("tempdir");
-    let uri = file_uri(&dir, "late_batch.pl");
-
-    write_file(&dir, "late_batch.pl", "package LateBatch;\nsub on_disk_late { }\n1;\n");
-    let server = LspServer::new();
-    did_open(&server, &uri, "package LateBatch;\nsub on_disk_late { }\n1;\n");
-    did_change_full(&server, &uri, 2, "package LateBatch;\nsub buffer_late { }\n1;\n");
-
-    // A debounced batch firing while the document is still open must not
-    // pull disk bytes in behind the buffer's back.
-    server.handle_watched_file_batch(vec![uri.clone()]);
-    wait_for_index_tasks(&server);
-    assert!(
-        index_symbols(&server, "on_disk_late").is_empty(),
-        "late work cannot re-derive the open subject from stale disk bytes"
-    );
-    assert_eq!(
-        index_symbols(&server, "buffer_late").len(),
-        1,
-        "the buffer-bound snapshot stays the current workspace fact"
-    );
-
-    // After close the same late batch observes a closed disk-backed subject.
-    did_close(&server, &uri);
-    server.handle_watched_file_batch(vec![uri.clone()]);
-    wait_for_index_tasks(&server);
-    assert_eq!(
-        index_symbols(&server, "on_disk_late").len(),
-        1,
-        "once closed, the watcher path indexes disk truth again"
-    );
-}
-
-#[test]
 fn closing_without_saving_returns_the_index_to_the_file_on_disk() {
     let dir = TempDir::new().expect("tempdir");
     let uri = file_uri(&dir, "discarded.pl");
@@ -717,4 +682,39 @@ fn closing_a_file_leaves_its_parse_to_the_background() {
     drop(release);
     wait_for_index_tasks(&server);
     assert_eq!(index_symbols(&server, "on_disk").len(), 1);
+}
+
+#[test]
+fn late_watcher_batch_resolves_authority_at_execution_time() {
+    let dir = TempDir::new().expect("tempdir");
+    let uri = file_uri(&dir, "late_batch.pl");
+
+    write_file(&dir, "late_batch.pl", "package LateBatch;\nsub on_disk_late { }\n1;\n");
+    let server = LspServer::new();
+    did_open(&server, &uri, "package LateBatch;\nsub on_disk_late { }\n1;\n");
+    did_change_full(&server, &uri, 2, "package LateBatch;\nsub buffer_late { }\n1;\n");
+
+    // A debounced batch firing while the document is still open must not
+    // pull disk bytes in behind the buffer's back.
+    server.handle_watched_file_batch(vec![uri.clone()]);
+    wait_for_index_tasks(&server);
+    assert!(
+        index_symbols(&server, "on_disk_late").is_empty(),
+        "late work cannot re-derive the open subject from stale disk bytes"
+    );
+    assert_eq!(
+        index_symbols(&server, "buffer_late").len(),
+        1,
+        "the buffer-bound snapshot stays the current workspace fact"
+    );
+
+    // After close the same late batch observes a closed disk-backed subject.
+    did_close(&server, &uri);
+    server.handle_watched_file_batch(vec![uri.clone()]);
+    wait_for_index_tasks(&server);
+    assert_eq!(
+        index_symbols(&server, "on_disk_late").len(),
+        1,
+        "once closed, the watcher path indexes disk truth again"
+    );
 }
