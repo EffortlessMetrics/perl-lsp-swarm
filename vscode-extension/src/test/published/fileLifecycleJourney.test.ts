@@ -7,11 +7,11 @@ import {
   definitionTargets,
   delay,
   eventually,
-  openInEditor,
   startInstalledExtension,
   writeInstalledJourneyReceipt,
 } from './installedJourneySupport';
 import { withTimeout, type ReceiptValue } from './journeySupport';
+import { openInEditor } from './openInEditor';
 
 /**
  * Installed `file_create_rename_delete` (#17126, #4346): a module is created,
@@ -141,6 +141,7 @@ suite('Installed module create, rename and delete', function () {
         } else {
           fs.rmSync(afterUri.fsPath);
         }
+        assert.equal(fs.existsSync(afterUri.fsPath), false, 'the deleted file still exists');
         await requireSettled('deleted', [], []);
         completed.push(route);
         if (completed.length === routes.length) {

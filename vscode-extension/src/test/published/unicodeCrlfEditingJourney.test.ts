@@ -6,14 +6,15 @@ import { isDeepStrictEqual } from 'util';
 import * as vscode from 'vscode';
 import {
   definitionTargets,
+  delay,
   describeTarget,
   diagnosticSummaries,
   eventually,
-  openInEditor,
   startInstalledExtension,
   writeInstalledJourneyReceipt,
 } from './installedJourneySupport';
 import { scanServerProcessIdentities, withTimeout, type ReceiptValue } from './journeySupport';
+import { openInEditor } from './openInEditor';
 
 /**
  * Installed `unicode_crlf_edit_save_requery` (#17126, #9388).
@@ -127,7 +128,11 @@ suite('Installed Unicode and CRLF editing', function () {
       };
 
       await requireCurrent('opened', 4, 5, '$count');
-      await requireDiagnostics('opened', []);
+      // Nothing to report looks the same as not checked yet, so it must last.
+      for (let repeat = 0; repeat < 4; repeat += 1) {
+        await requireDiagnostics('opened', []);
+        await delay(500);
+      }
 
       // Move the declaration down a line and right by an emoji, then ask at once.
       const before = await definitionTargets(uri, inside(5, '$count'));
@@ -190,7 +195,8 @@ suite('Installed Unicode and CRLF editing', function () {
           vscode.commands.executeCommand<vscode.CompletionList>(
             'vscode.executeCompletionItemProvider',
             uri,
-            position.translate(0, 1),
+            // Right after the sigil, where any name could follow.
+            position.translate(0, -1),
           ),
           15_000,
         );
@@ -220,10 +226,18 @@ suite('Installed Unicode and CRLF editing', function () {
       // not the file on disk, and must keep up with the next edit.
       await applyEdit((change) => change.insert(uri, new vscode.Position(4, 0), '# 😀 avant\r\n'));
       assert.ok(document.isDirty, 'the text must be unsaved at restart');
+      const serverDirectory = path.dirname(String(identity.binary_resolution_path));
       const runningServer = async (): Promise<number> => {
-        const directory = path.dirname(String(identity.binary_resolution_path));
-        const servers = await scanServerProcessIdentities(directory);
-        assert.equal(servers.length, 1, `expected one server: ${JSON.stringify(servers)}`);
+        let servers: Awaited<ReturnType<typeof scanServerProcessIdentities>> = [];
+        // The old process may need a moment to exit.
+        await eventually(
+          'one server process',
+          async () => {
+            servers = await scanServerProcessIdentities(serverDirectory);
+            return servers.length;
+          },
+          1,
+        );
         return servers[0]!.pid;
       };
       const oldServer = await runningServer();
