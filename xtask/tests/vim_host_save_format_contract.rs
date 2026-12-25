@@ -9,8 +9,8 @@
 // error response, a stale result that applies, a client offering
 // willSaveWaitUntil, a wrong-root same-name source, a registration for
 // another candidate, a negative variant that wrongly passes) and asserts the
-// slice refuses it. Real-editor launches are not unit tests: the canonical
-// journeys run in the dedicated workflow (`.github/workflows/vim-hermetic-host.yml`).
+// slice refuses it. The native merge group launches Vim against its prepared
+// server. The hermetic workflow retains the same journeys for manual diagnostics.
 
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
@@ -1043,17 +1043,29 @@ fn hermetic_host_ci_triggers_on_the_production_formatter_crate() -> Result<()> {
     // perl-lsp-rs-core depends on perl-lsp-perltidy and invokes its native
     // formatter, so a PR changing only the formatter crate must re-run the
     // end-to-end save proof (#12763 thread 3864145182).
-    let workflow = fs::read_to_string(repo_root().join(".github/workflows/vim-hermetic-host.yml"))
-        .context("reading .github/workflows/vim-hermetic-host.yml")?;
-    // The ratchet is coverage of the formatter crate, not one spelling of it.
-    // A blanket `crates/**` covers it strictly more broadly than the named
-    // entry; narrowing to any filter that reaches neither still fails here.
-    let covered =
-        workflow.contains("\"crates/perl-lsp-perltidy/**\"") || workflow.contains("\"crates/**\"");
+    // Exercise the live group selector. A path string left in a manual
+    // workflow cannot prove that the native queue runs the host journey.
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let output = std::process::Command::new(python)
+        .current_dir(repo_root())
+        .args([
+            "-PB",
+            "-c",
+            r#"import sys
+sys.path.insert(0, "scripts/ci")
+from native_policy import group_checks
+for path in ("crates/perl-lsp-perltidy/src/lib.rs", "crates/perl-lsp-perltidy/Cargo.toml"):
+    checks = group_checks([path], "HEAD")
+    if checks.count("vim-host") != 1 or checks.index("product") >= checks.index("vim-host"):
+        raise ValueError(f"missing prepared Vim proof for {path}: {checks}")
+"#,
+        ])
+        .output()
+        .context("running native Vim qualification selector")?;
     ensure!(
-        covered,
-        "the hermetic host workflow path filter must reach crates/perl-lsp-perltidy \
-         (via \"crates/perl-lsp-perltidy/**\" or a covering \"crates/**\")"
+        output.status.success(),
+        "the native queue must run Vim after preparing the formatter change: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
     Ok(())
 }

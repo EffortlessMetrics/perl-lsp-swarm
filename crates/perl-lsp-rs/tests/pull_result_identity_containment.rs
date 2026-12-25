@@ -192,7 +192,7 @@ fn workspace_identity_uses_the_evaluation_snapshot() -> TestResult<()> {
 
     require_contains(
         workspace,
-        "let mut identity_context =\n                    PullDiagnosticsOrchestrator::new().build_context(self, uri_str);",
+        "let mut identity_context =\n                    PullDiagnosticsOrchestrator::new().build_context(self, uri_str)?;",
         "workspace diagnostics must capture one pull context per document",
     )?;
     require_contains(
