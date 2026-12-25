@@ -52,9 +52,8 @@ pub struct IncRoot {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleUriCandidate {
-    /// File URI for the candidate. A file inside a workspace folder is spelled
-    /// under that folder as the client opened it, even when the folder is a
-    /// symlink; open-document candidates preserve the supplied URI spelling.
+    /// File URI for the candidate. Filesystem candidates are canonicalized;
+    /// open-document candidates preserve the supplied URI spelling.
     pub uri: String,
     /// Source label inherited from the effective include root, or
     /// `open-document` for an in-memory document.
@@ -351,8 +350,6 @@ fn collect_module_uri_candidates(
 
     let mut ordered_roots = effective_inc_roots.to_vec();
     ordered_roots.sort_by_key(|r| r.precedence);
-    let workspace_paths: Vec<PathBuf> =
-        workspace_folders.iter().map(|folder| workspace_folder_to_path(folder)).collect();
 
     for inc_root in &ordered_roots {
         if start_time.elapsed() >= timeout {
@@ -361,7 +358,7 @@ fn collect_module_uri_candidates(
 
         match inc_root.kind {
             IncRootKind::FileLocalLexical | IncRootKind::WorkspaceRelative => {
-                for workspace_path in &workspace_paths {
+                for workspace_folder in workspace_folders {
                     if start_time.elapsed() >= timeout {
                         return candidate_report(
                             &canonical_module_name,
@@ -371,14 +368,12 @@ fn collect_module_uri_candidates(
                         );
                     }
 
-                    let full_path = full_path_for_root(inc_root, workspace_path, &relative_path);
+                    let workspace_path = workspace_folder_to_path(workspace_folder);
+                    let full_path = full_path_for_root(inc_root, &workspace_path, &relative_path);
                     let Some(full_path) = full_path else { continue };
 
                     if full_path.is_file()
-                        && let Ok(url) = Url::from_file_path(spelled_under_opened_folder(
-                            full_path,
-                            std::slice::from_ref(workspace_path),
-                        ))
+                        && let Ok(url) = Url::from_file_path(&full_path)
                     {
                         let uri = url.to_string();
                         if insert_seen_uri(&mut seen_uris, &uri) {
@@ -407,10 +402,7 @@ fn collect_module_uri_candidates(
             | IncRootKind::RuntimeDerived => {
                 let full_path = inc_root.path.join(&relative_path);
                 if full_path.is_file()
-                    && let Ok(url) = Url::from_file_path(spelled_under_opened_folder(
-                        full_path,
-                        &workspace_paths,
-                    ))
+                    && let Ok(url) = Url::from_file_path(&full_path)
                 {
                     let uri = url.to_string();
                     if insert_seen_uri(&mut seen_uris, &uri) {
@@ -522,34 +514,6 @@ fn full_path_for_root(
         | IncRootKind::InterpreterStartup
         | IncRootKind::RuntimeDerived => Some(inc_root.path.join(relative_path)),
     }
-}
-
-/// Spell an existing file under the workspace folder that contains it, as the
-/// client opened that folder.
-///
-/// Containment checks and absolute include roots yield resolved paths. When the
-/// folder itself was opened through a symlink, answering with such a path makes
-/// the editor open a second copy of the file, outside the open folder (#19930).
-///
-/// Only the folder's own spelling changes: the rest of the path stays resolved,
-/// so the answer names the very file that was checked. A file outside every
-/// folder keeps its path. The deepest containing folder wins.
-fn spelled_under_opened_folder(file: PathBuf, workspace_paths: &[PathBuf]) -> PathBuf {
-    if workspace_paths.iter().any(|folder| file.starts_with(folder)) {
-        return file;
-    }
-    workspace_paths
-        .iter()
-        .filter_map(|folder| {
-            // Both sides come from the containment check, so they are resolved
-            // the same way on every platform.
-            let resolved_folder = validate_workspace_path(folder, folder).ok()?;
-            let resolved_file = validate_workspace_path(&file, folder).ok()?;
-            let inside = resolved_file.strip_prefix(&resolved_folder).ok()?;
-            Some((resolved_folder.components().count(), folder.join(inside)))
-        })
-        .max_by_key(|(depth, _)| *depth)
-        .map_or(file, |(_, spelled)| spelled)
 }
 
 #[cfg(test)]
@@ -820,193 +784,5 @@ mod tests {
             ),
             "path-boundary matching should not depend on slash direction"
         );
-    }
-
-    /// A project whose folder is opened through a symlink (#19930).
-    #[cfg(unix)]
-    mod linked_folder {
-        use super::super::{
-            IncRoot, IncRootKind, ModuleUriResolution, resolve_module_uri_with_effective_inc,
-        };
-        use std::os::unix::fs::symlink;
-        use std::path::{Path, PathBuf};
-        use std::time::Duration;
-        use url::Url;
-
-        type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-        struct Project {
-            _temp: tempfile::TempDir,
-            base: PathBuf,
-        }
-
-        impl Project {
-            /// `project/` holds the files, `linked` is a symlink to it.
-            fn new() -> Result<Self, Box<dyn std::error::Error>> {
-                let temp = tempfile::tempdir()?;
-                // The temp folder can itself be behind a link (macOS).
-                let base = temp.path().canonicalize()?;
-                std::fs::create_dir(base.join("project"))?;
-                symlink(base.join("project"), base.join("linked"))?;
-                Ok(Self { _temp: temp, base })
-            }
-
-            fn path(&self, relative: &str) -> PathBuf {
-                self.base.join(relative)
-            }
-
-            fn module(&self, relative: &str) -> TestResult {
-                let path = self.path(relative);
-                std::fs::create_dir_all(path.parent().ok_or("module has a parent")?)?;
-                std::fs::write(path, "1;\n")?;
-                Ok(())
-            }
-
-            fn resolve(
-                &self,
-                folders: &[&str],
-                kind: IncRootKind,
-                root: &Path,
-            ) -> Result<ModuleUriResolution, String> {
-                let folders = folders
-                    .iter()
-                    .map(|folder| uri(&self.path(folder)))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let root = IncRoot {
-                    kind,
-                    path: root.to_path_buf(),
-                    precedence: 0,
-                    source: "test".to_string(),
-                };
-                Ok(resolve_module_uri_with_effective_inc(
-                    "Foo::Bar",
-                    &[],
-                    &folders,
-                    &[root],
-                    Duration::from_secs(5),
-                ))
-            }
-
-            fn found(&self, relative: &str) -> Result<ModuleUriResolution, String> {
-                uri(&self.path(relative)).map(ModuleUriResolution::Resolved)
-            }
-        }
-
-        fn uri(path: &Path) -> Result<String, String> {
-            Url::from_file_path(path)
-                .map(|url| url.to_string())
-                .map_err(|()| format!("not an absolute path: {}", path.display()))
-        }
-
-        #[test]
-        fn relative_roots_answer_under_the_opened_link() -> TestResult {
-            let project = Project::new()?;
-            project.module("project/lib/Foo/Bar.pm")?;
-            for (kind, root) in [
-                (IncRootKind::WorkspaceRelative, "lib"),
-                (IncRootKind::FileLocalLexical, "./lib"),
-                (IncRootKind::FileLocalLexical, "lib/../lib"),
-            ] {
-                assert_eq!(
-                    project.resolve(&["linked"], kind, Path::new(root))?,
-                    project.found("linked/lib/Foo/Bar.pm")?,
-                    "include root {root}"
-                );
-            }
-            Ok(())
-        }
-
-        #[test]
-        fn absolute_roots_inside_the_project_answer_under_the_opened_folder() -> TestResult {
-            let project = Project::new()?;
-            project.module("project/lib/Foo/Bar.pm")?;
-            for (opened, root) in [
-                ("linked", "project/lib"),
-                ("project", "linked/lib"),
-                ("linked", "linked/lib"),
-                ("project", "project/lib"),
-            ] {
-                assert_eq!(
-                    project.resolve(&[opened], IncRootKind::Perl5LibEnv, &project.path(root))?,
-                    project.found(&format!("{opened}/lib/Foo/Bar.pm"))?,
-                    "opened {opened}, include root {root}"
-                );
-            }
-            Ok(())
-        }
-
-        #[test]
-        fn the_deepest_opened_folder_wins() -> TestResult {
-            let project = Project::new()?;
-            project.module("project/sub/lib/Foo/Bar.pm")?;
-            symlink(project.path("project/sub"), project.path("linked-sub"))?;
-            for folders in [["linked", "linked-sub"], ["linked-sub", "linked"]] {
-                assert_eq!(
-                    project.resolve(
-                        &folders,
-                        IncRootKind::ExternalAbsolute,
-                        &project.path("project/sub/lib"),
-                    )?,
-                    project.found("linked-sub/lib/Foo/Bar.pm")?,
-                    "folders {folders:?}"
-                );
-            }
-            Ok(())
-        }
-
-        #[test]
-        fn links_inside_the_project_still_answer_with_their_target() -> TestResult {
-            let project = Project::new()?;
-            project.module("project/shared/Foo/Bar.pm")?;
-            std::fs::create_dir(project.path("project/lib"))?;
-            symlink("../shared/Foo", project.path("project/lib/Foo"))?;
-            for opened in ["project", "linked"] {
-                assert_eq!(
-                    project.resolve(&[opened], IncRootKind::WorkspaceRelative, Path::new("lib"))?,
-                    project.found(&format!("{opened}/shared/Foo/Bar.pm"))?,
-                    "opened {opened}"
-                );
-            }
-            Ok(())
-        }
-
-        #[test]
-        fn links_leading_outside_the_project_stay_refused() -> TestResult {
-            let project = Project::new()?;
-            project.module("outside/Foo/Bar.pm")?;
-            std::fs::create_dir(project.path("project/lib"))?;
-            symlink(project.path("outside/Foo"), project.path("project/lib/Foo"))?;
-            for root in ["lib", "../outside"] {
-                assert_eq!(
-                    project.resolve(
-                        &["linked"],
-                        IncRootKind::WorkspaceRelative,
-                        Path::new(root),
-                    )?,
-                    ModuleUriResolution::NotFound,
-                    "include root {root}"
-                );
-            }
-            Ok(())
-        }
-
-        #[test]
-        fn a_file_outside_every_folder_keeps_its_path() -> TestResult {
-            let project = Project::new()?;
-            project.module("outside/Foo/Bar.pm")?;
-            symlink(project.path("outside"), project.path("outside-link"))?;
-            for root in ["outside", "outside-link"] {
-                assert_eq!(
-                    project.resolve(
-                        &["linked"],
-                        IncRootKind::ExternalAbsolute,
-                        &project.path(root),
-                    )?,
-                    project.found(&format!("{root}/Foo/Bar.pm"))?,
-                    "include root {root}"
-                );
-            }
-            Ok(())
-        }
     }
 }

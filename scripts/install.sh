@@ -18,6 +18,12 @@
 #   Linux x86_64 (musl/gnu), Linux aarch64 (musl/gnu), macOS x86_64, macOS aarch64
 set -euo pipefail
 
+# Compare bytes, not collation order. In the UTF-8 locale of a macOS Terminal,
+# the system awk orders letters after `~` and bash 3.2 matches `A` against
+# `[a-f]`, so every release archive was refused as unsafe and an uppercase
+# checksum was accepted.
+export LC_ALL=C
+
 # Snapshot caller-supplied VERSION/INSTALL_DIR before defaults so positional
 # slots stay fixed: an environment value wins its matching slot and does not
 # shift a later positional (#16310). Empty and unset both count as absent.
@@ -1316,11 +1322,13 @@ maybe_inject_install_fault() {
         # Test-only: deliver TERM so the selector-window handlers run.
         # Use BASHPID in this shell. Do not capture it from a helper via $(),
         # which would be a different process. Bash 3.2 has no BASHPID; $$
-        # there is the parent harness, so ask a child for PPID instead.
+        # there is the parent harness, so ask a child for PPID instead. `exec`
+        # puts that child in place of the $() subshell, which would otherwise
+        # be the parent it reports.
         if [ -n "${BASHPID:-}" ]; then
             _pid="$BASHPID"
         else
-            _pid="$(sh -c 'echo $PPID')"
+            _pid="$(exec sh -c 'echo $PPID')"
         fi
         kill -s TERM "$_pid"
         return 0
@@ -1366,16 +1374,16 @@ product_unit_candidate_id() {
         printf '%s\0' "$_disposition"
         printf '%s\0' "$_server_hash"
         printf '%s\0' "$_dap_hash"
-    } > "$_tmp"
+    } > "$_tmp" || err "could not write a temporary file; is the temporary directory full? The installed version was not changed."
     _tool="$(select_sha256_tool)" || err "SHA-256 tool is required to bind product-unit identity"
     _id="$(calculate_sha256 "$_tool" "$_tmp")" || return
     rm -f "$_tmp"
     printf '%s\n' "$_id"
 }
 
-write_product_unit_manifest() {
-    local _dir="$1" _disposition="$2" _id="$3" _server_hash="$4" _dap_hash="$5"
-    cat > "${_dir}/product_unit.v1" <<EOF
+product_unit_manifest() {
+    local _disposition="$1" _id="$2" _server_hash="$3" _dap_hash="$4"
+    cat <<EOF
 schema=standalone_product_unit.v1
 disposition=${_disposition}
 candidate_id=${_id}
@@ -1422,9 +1430,34 @@ atomic_symlink_replace() {
     err "atomic current-pointer replace requires GNU mv -T or perl rename"
 }
 
+product_unit_matches() {
+    local _dir="$1" _server_hash="$2" _dap_hash="$3"
+    [ -f "${_dir}/${BIN_NAME}" ] || return 1
+    [ "$(path_visible_member_hash "${_dir}/${BIN_NAME}")" = "$_server_hash" ] || return 1
+    [ "$(path_visible_member_hash "${_dir}/${DAP_BIN_NAME}")" = "$_dap_hash" ]
+}
+
+# Whether a stored unit still holds the bytes its own manifest records.
+product_unit_intact() {
+    local _manifest="$1/product_unit.v1" _server_hash _dap_hash
+    [ -f "$_manifest" ] || return 1
+    _server_hash="$(awk -F= '/^server_sha256=/ {print $2; exit}' "$_manifest")"
+    _dap_hash="$(awk -F= '/^dap_sha256=/ {print $2; exit}' "$_manifest")"
+    product_unit_matches "$1" "$_server_hash" "$_dap_hash"
+}
+
+product_member_runs() {
+    local _banner
+    _banner="$("$1" --version 2>/dev/null)" || return 1
+    case "$_banner" in
+        "${1##*/} "*) return 0 ;;
+    esac
+    return 1
+}
+
 publish_immutable_candidate() {
     local _src="$1" _disposition="$2" _allow_fault="${3:-1}"
-    local _store _server_src _server_hash _dap_src _dap_hash="-" _id _dest _attempt _existing_dap
+    local _store _server_src _server_hash _dap_src _dap_hash="-" _id _dest _attempt _manifest _record
     _store="$(product_store_dir)"
     _server_src="${_src}/${BIN_NAME}"
     _server_hash="$(hash_product_member "$_server_src")" || return
@@ -1435,14 +1468,18 @@ publish_immutable_candidate() {
     _id="$(product_unit_candidate_id "$_disposition" "$_server_hash" "$_dap_hash")" || return
     _dest="${_store}/candidates/${_id}"
     mkdir -p "${_store}/candidates" "${_store}/attempts"
-    if [ -d "$_dest" ]; then
-        if [ "$(hash_product_member "${_dest}/${BIN_NAME}")" != "$_server_hash" ]; then
-            err "immutable candidate already exists with different perllsp bytes"
+    if product_unit_matches "$_dest" "$_server_hash" "$_dap_hash"; then
+        # The programs are already here. If only the record is wrong, replace it
+        # with rename(2) and leave the programs, which may be in use, alone.
+        _manifest="${_dest}/product_unit.v1"
+        if [ -L "$_dest" ] || [ -d "$_manifest" ]; then
+            err "cannot repair the record of the installed version: $_manifest"
         fi
-        if [ "$_disposition" = "archive_pair_required" ]; then
-            _existing_dap="$(hash_product_member "${_dest}/${DAP_BIN_NAME}")" || return
-            if [ "$_existing_dap" != "$_dap_hash" ]; then
-                err "immutable candidate already exists with different perl-dap bytes"
+        _record="$(product_unit_manifest "$_disposition" "$_id" "$_server_hash" "$_dap_hash")"
+        if [ -L "$_manifest" ] || [ "$(cat "$_manifest" 2>/dev/null)" != "$_record" ]; then
+            if ! printf '%s\n' "$_record" > "${_manifest}.tmp.$$" || ! mv -f "${_manifest}.tmp.$$" "$_manifest"; then
+                rm -f "${_manifest}.tmp.$$"
+                err "could not repair the record of the installed version: $_manifest"
             fi
         fi
         printf '%s\n' "$_id"
@@ -1458,8 +1495,17 @@ publish_immutable_candidate() {
         cp "$_dap_src" "${_attempt}/${DAP_BIN_NAME}"
         chmod 755 "${_attempt}/${DAP_BIN_NAME}"
     fi
-    write_product_unit_manifest "$_attempt" "$_disposition" "$_id" "$_server_hash" "$_dap_hash"
-    mv "$_attempt" "$_dest"
+    product_unit_manifest "$_disposition" "$_id" "$_server_hash" "$_dap_hash" > "$_attempt/product_unit.v1"
+    # Callers use `|| return`, which turns errexit off in here, so a copy cut short
+    # by a full disk gets this far. It must not replace anything that works.
+    if ! product_unit_matches "$_attempt" "$_server_hash" "$_dap_hash" || ! product_unit_intact "$_attempt"; then
+        rm -rf -- "$_attempt"
+        err "could not write a complete copy to ${_store}; is the disk full? The installed version was not changed."
+    fi
+    # A directory still at this name holds other bytes than the name promises.
+    # Replace it: refusing would block this version on this machine for good.
+    rm -rf -- "$_dest"
+    mv "$_attempt" "$_dest" || err "could not move the new copy into place: $_dest"
     printf '%s\n' "$_id"
 }
 
@@ -1473,7 +1519,12 @@ commit_current_selection() {
     fi
     if [ -L "$_current" ]; then
         _old="$(readlink "$_current")"
-        atomic_symlink_replace "${_store}/previous" "$_old"
+        # Installing the selected unit again must not overwrite the record of
+        # the unit before it, or there is nothing left to go back to. A damaged
+        # unit is nothing to go back to either.
+        if [ "$_old" != "candidates/${_id}" ] && product_unit_intact "$_current"; then
+            atomic_symlink_replace "${_store}/previous" "$_old"
+        fi
     fi
     atomic_symlink_replace "$_current" "candidates/${_id}"
     if [ "$_allow_fault" = "1" ]; then
@@ -1589,30 +1640,53 @@ observe_path_visible_product_unit() {
     printf 'state=path_visible server_sha256=%s dap_sha256=%s\n' "$_server" "$_dap"
 }
 
-legacy_regular_product_dir() {
-    local _tmp
-    if [ -L "${INSTALL_DIR}/${BIN_NAME}" ] || [ ! -f "${INSTALL_DIR}/${BIN_NAME}" ]; then
-        return 1
-    fi
-    _tmp="$(mktemp -d)"
-    cp "${INSTALL_DIR}/${BIN_NAME}" "${_tmp}/${BIN_NAME}"
-    if [ -f "${INSTALL_DIR}/${DAP_BIN_NAME}" ] && [ ! -L "${INSTALL_DIR}/${DAP_BIN_NAME}" ]; then
-        cp "${INSTALL_DIR}/${DAP_BIN_NAME}" "${_tmp}/${DAP_BIN_NAME}"
-        printf '%s %s\n' "$_tmp" "archive_pair_required"
-    else
-        printf '%s %s\n' "$_tmp" "historical_server_only"
-    fi
-}
-
 promote_legacy_layout_if_needed() {
-    local _legacy _disposition _id _tmp
-    _legacy="$(legacy_regular_product_dir)" || return 0
-    _tmp="${_legacy%% *}"
-    _disposition="${_legacy#* }"
-    _id="$(publish_immutable_candidate "$_tmp" "$_disposition" 0)" || return
-    rm -rf "$_tmp"
+    local _disposition="historical_server_only" _id
+    if [ -L "${INSTALL_DIR}/${BIN_NAME}" ] || [ ! -f "${INSTALL_DIR}/${BIN_NAME}" ]; then
+        return 0
+    fi
+    if [ -f "${INSTALL_DIR}/${DAP_BIN_NAME}" ] && [ ! -L "${INSTALL_DIR}/${DAP_BIN_NAME}" ]; then
+        _disposition="archive_pair_required"
+    fi
+    _id="$(publish_immutable_candidate "$INSTALL_DIR" "$_disposition" 0)" || return
     commit_current_selection "$_id" 0 || return
     ensure_path_visible_selectors 0 || return
+}
+
+# PATH names are links into the selected unit, so `cp` over them writes through
+# into it. The v0.17.0 installer does exactly that when a user goes back to
+# v0.17.0. File those bytes under their own identity and select them there, so
+# the user keeps what they are running and the overwritten name is free again.
+rehome_overwritten_current_if_needed() {
+    local _store _current _disposition="historical_server_only" _id _overwritten
+    _store="$(product_store_dir)"
+    _current="${_store}/current"
+    [ -L "$_current" ] && [ -f "${_current}/product_unit.v1" ] || return 0
+    if product_unit_intact "$_current"; then
+        return 0
+    fi
+    # Damaged rather than replaced: not worth keeping.
+    product_member_runs "${_current}/${BIN_NAME}" || return 0
+    if [ -f "${_current}/${DAP_BIN_NAME}" ]; then
+        product_member_runs "${_current}/${DAP_BIN_NAME}" || return 0
+        _disposition="archive_pair_required"
+    elif grep -qx 'disposition=archive_pair_required' "$_current/product_unit.v1"; then
+        # The old installer copies both members. A missing adapter is damage.
+        return 0
+    fi
+    _overwritten="$(readlink "$_current")"
+    _id="$(publish_immutable_candidate "$_current" "$_disposition" 0)" || return
+    # If just the manifest was damaged, the running bytes still have their
+    # original identity. Neither selection should change, and deleting the
+    # "overwritten" directory would delete the very pair we just verified.
+    [ "$_overwritten" != "candidates/${_id}" ] || return 0
+    commit_current_selection "$_id" 0 || return
+    # `previous` may name the unit that is about to go.
+    atomic_symlink_replace "${_store}/previous" "candidates/${_id}"
+    case "$_overwritten" in
+        candidates/*/*|candidates/.*) ;;
+        candidates/?*) rm -rf -- "${_store:?}/${_overwritten}" ;;
+    esac
 }
 
 # ── Install ────────────────────────────────────────────────────────────────────
@@ -1635,6 +1709,7 @@ Try one of:
     mkdir -p "$_store"
 
     promote_legacy_layout_if_needed || return
+    rehome_overwritten_current_if_needed || return
 
     _id="$(publish_immutable_candidate "$EXTRACT_DIR" "$_disposition")" || return
     _incoming_pair=0
@@ -1712,10 +1787,24 @@ verify_install() {
     fi
 }
 
+# Being in PATH is not enough: an older copy in an earlier directory (a cargo
+# install, for example) still wins, and the upgrade then appears to do nothing.
+warn_if_shadowed() {
+    local _name="$1" _found
+    [ -e "$INSTALL_DIR/$_name" ] || return 0
+    _found="$(type -P "$_name" 2>/dev/null || true)"
+    if [ -n "$_found" ] && [ ! "$_found" -ef "$INSTALL_DIR/$_name" ]; then
+        warn "another $_name comes first in PATH and will run instead: $_found
+Remove it, or put $INSTALL_DIR earlier in PATH."
+    fi
+}
+
 check_path() {
     case ":${PATH}:" in
         *":${INSTALL_DIR}:"*)
             info "$INSTALL_DIR is in PATH"
+            warn_if_shadowed "$BIN_NAME"
+            warn_if_shadowed "$DAP_BIN_NAME"
             ;;
         *)
             warn "$INSTALL_DIR is not in PATH"

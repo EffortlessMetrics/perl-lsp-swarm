@@ -1,10 +1,10 @@
-name: macOS latency
+name: macOS install transition
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  latency:
+  transition:
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
@@ -15,19 +15,43 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable (master)
         with:
           toolchain: 1.100.0
-      - shell: bash
+      - name: Stand-in releases with the bash macOS ships
+        shell: bash
+        run: |
+          export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+          f=0
+          for t in version-transition; do /bin/bash "scripts/tests/test-install-$t.sh" || f=1; done
+          /bin/bash scripts/tests/attack.sh || f=1
+          for t in scripts/tests/test-installer-*.sh; do
+            case "$t" in *termux*) continue ;; esac
+            if /bin/bash "$t" > /tmp/o 2>&1; then echo "SUITE PASS $t"; else echo "SUITE FAIL $t"; tail -40 /tmp/o; f=1; fi
+          done
+          exit $f
+      - name: Real releases
+        if: ${{ !cancelled() }}
+        shell: bash
         env:
           CARGO_PROFILE_RELEASE_LTO: 'off'
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
           CARGO_TARGET_DIR: /tmp/target
         run: |
           set -euo pipefail
-          cp latency.py /tmp/latency.py
-          git show a2caa56472a6bbc91ef63f84826bcd42cb314cf6:scripts/install.sh > /tmp/install.sh
-          VERSION=v0.17.0 INSTALL_DIR=/tmp/v17 bash /tmp/install.sh > /dev/null
-          for c in 41764183 a59d60d5f6f34731a3e5b7acba76d0e320ef80f7; do
-            git checkout -q --force "$c"
-            cargo build -q --release --locked -p perllsp --bins
-            cp /tmp/target/release/perllsp "/tmp/perllsp-${c:0:8}"
-          done
-          for round in 1 2; do python3 /tmp/latency.py /tmp/v17/perllsp /tmp/perllsp-41764183 /tmp/perllsp-a59d60d5; done
+          git worktree add -q --detach /tmp/src 41764183f8
+          (cd /tmp/src && cargo build -q --release --locked -p perllsp -p perl-dap --bins)
+          export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+          a=aarch64-apple-darwin; pkg=perllsp-0.18.0-$a
+          mkdir -p /tmp/new/$pkg /tmp/old
+          cp /tmp/target/release/perllsp /tmp/target/release/perl-dap README.md LICENSE-APACHE LICENSE-MIT /tmp/new/$pkg/
+          strip /tmp/new/$pkg/perllsp /tmp/new/$pkg/perl-dap
+          (cd /tmp/new/$pkg && shasum -a 256 -- * > /tmp/m && mv /tmp/m SHA256SUMS.txt)
+          (cd /tmp/new && tar czf $pkg.tar.gz $pkg && shasum -a 256 $pkg.tar.gz > SHA256SUMS && rm -r $pkg)
+          u=https://github.com/EffortlessMetrics/perl-lsp-swarm/releases/download/v0.17.0
+          grep -m1 '^REPO=' scripts/install.sh || true
+          repo="$(sed -n 's/^REPO="\(.*\)"/\1/p' scripts/install.sh | head -1)"; [ -z "$repo" ] || u="https://github.com/$repo/releases/download/v0.17.0"
+          for x in SHA256SUMS perllsp-0.17.0-$a.tar.gz; do curl -fsSL "$u/$x" -o "/tmp/old/$x"; done
+          git show v0.17.0:scripts/install.sh > /tmp/install-v0.17.0.sh
+          export PERL_LSP_TRANSITION_PRIOR_DIR=/tmp/old PERL_LSP_TRANSITION_PRIOR_INSTALLER=/tmp/install-v0.17.0.sh PERL_LSP_TRANSITION_CANDIDATE_DIR=/tmp/new
+          f=0
+          /bin/bash scripts/tests/test-install-version-transition.sh || f=1
+          /bin/bash scripts/tests/attack.sh || f=1
+          exit $f

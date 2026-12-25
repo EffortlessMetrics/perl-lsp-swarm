@@ -516,11 +516,9 @@ fn test_file_path_extraction_validation() -> TestResult {
             let first_violation =
                 violations.first().ok_or("Expected at least one violation for existing file")?;
             let actual_file = first_violation["file"].as_str().ok_or("file should be a string")?;
-            // The temp root can sit behind a symlink, as it does on macOS.
-            let resolved_path = std::path::Path::new(&expected_path).canonicalize()?;
             assert_eq!(
                 normalize_path_string(actual_file),
-                normalize_path_string(&resolved_path.to_string_lossy()),
+                normalize_path_string(&expected_path),
                 "Critic should report the actual resolved file path"
             );
         } else {

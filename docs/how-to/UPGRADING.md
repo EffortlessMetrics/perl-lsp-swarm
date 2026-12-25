@@ -59,6 +59,10 @@ Editors usually fail after an upgrade for one of three reasons: the executable p
 - Restart the editor after reinstalling the binary.
 - If you use workspace settings, reopen the project root so the language server reindexes with the current config.
 - If the editor still launches the wrong binary, remove stale PATH entries before trying again.
+- In VS Code, upgrading the extension does not always upgrade the server. Where the
+  extension downloads its server (macOS, Windows, and Linux on ARM), it keeps using the
+  one it already has until you accept the update prompt or run
+  **Reinstall Server Binary** from the Command Palette.
 
 See:
 
@@ -107,6 +111,43 @@ If the upgrade introduced a regression:
 4. retain the failing receipt before retrying with a different version.
 
 Do not treat --health as proof that editor capabilities or workspace indexing are correct; it only proves that the executable starts.
+
+### Go back to the previous release
+
+Go back with the same tool you installed with. Your settings and project files stay
+as they are. The commands use v0.17.0 as the example.
+
+Linux and macOS, from a clone of the current release:
+
+```bash
+VERSION=v0.17.0 bash install.sh
+```
+
+Install the newer version again the same way when you are ready.
+
+Windows, from a clone of the current release:
+
+```powershell
+.\install.ps1 -Version v0.17.0
+```
+
+Cargo:
+
+```bash
+cargo install --locked --force perllsp --version 0.17.0
+```
+
+VS Code:
+
+1. Download `perl-lsp-rs-0.17.0.vsix` from
+   [GitHub Releases](https://github.com/EffortlessMetrics/perl-lsp/releases/tag/v0.17.0).
+2. Run **Extensions: Install from VSIX...** and choose the file.
+3. Turn off **Auto Update** for the extension, or VS Code will upgrade it again.
+4. Reload the window.
+
+Going back also brings the older server back. On Linux x64 it is inside the package; on
+other platforms the extension finds the copy it downloaded before the upgrade, or
+downloads one.
 
 ## 5. If something still looks wrong
 

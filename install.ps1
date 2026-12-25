@@ -801,7 +801,9 @@ function Set-StandaloneCurrentSelection {
     $current = Join-Path $store "current"
     Invoke-ProductUnitFaultIfRequested -Barrier "before_commit" -AllowFault $AllowFault
     $oldRel = Read-StandalonePointerRelative -Path $current -Store $store
-    if (-not [string]::IsNullOrWhiteSpace($oldRel)) {
+    # Installing the selected unit again must not overwrite the record of the
+    # unit before it, or there is nothing left to go back to.
+    if (-not [string]::IsNullOrWhiteSpace($oldRel) -and $oldRel -ne "candidates\$CandidateId") {
         Write-StandalonePointerFile -Path (Join-Path $store "previous") -RelativeTarget $oldRel
     }
     Write-StandalonePointerFile -Path $current -RelativeTarget "candidates\$CandidateId"

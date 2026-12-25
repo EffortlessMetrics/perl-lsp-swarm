@@ -362,45 +362,7 @@ function bundleTargetForPlatform(platform = process.platform, arch = process.arc
   };
 }
 
-function stageServerForPackage(serverPath, extensionRoot = root, dapSource, env = process.env) {
-  const label = (env.PERL_LSP_SMOKE_SOURCE_LABEL || '').trim();
-  /** @type {Map<string, string>} */
-  const expectedDigests = new Map();
-  const manifestInput = env.PERL_LSP_ROLLING_PRODUCT_MANIFEST;
-  if (manifestInput !== undefined || label.startsWith('rolling-installed-')) {
-    const row = label.slice('rolling-installed-'.length);
-    if (!label.startsWith('rolling-installed-') || !row || !manifestInput || !dapSource) {
-      throw new Error('Rolling VSIX staging requires a row, product manifest, and explicit DAP');
-    }
-    const manifestPath = path.resolve(extensionRoot, '..', manifestInput);
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-    const platform = process.platform === 'win32' ? 'windows' : process.platform;
-    if (
-      manifest.schema !== 'rolling_release_artifact_unit.v1' ||
-      manifest.row_id !== row ||
-      !/^[0-9a-f]{40}$/.test(env.PERL_LSP_SERVER_SOURCE_SHA || '') ||
-      manifest.source_sha !== env.PERL_LSP_SERVER_SOURCE_SHA ||
-      manifest.platform !== platform ||
-      manifest.architecture !== process.arch
-    ) {
-      throw new Error('Rolling product manifest does not match the smoke source, row, or target');
-    }
-    for (const [role, source] of [
-      ['perllsp', serverPath],
-      ['perl-dap', dapSource],
-    ]) {
-      const members = manifest.members.filter((member) => member.role === role);
-      if (
-        members.length !== 1 ||
-        members[0].name !== path.basename(source) ||
-        typeof members[0].sha256 !== 'string' ||
-        !/^[0-9a-f]{64}$/.test(members[0].sha256)
-      ) {
-        throw new Error(`Rolling manifest requires one matching ${role} with a SHA-256 digest`);
-      }
-      expectedDigests.set(source, members[0].sha256);
-    }
-  }
+function stageServerForPackage(serverPath, extensionRoot = root, dapSource) {
   const { directory, binaryName } = bundleTargetForPlatform();
   const binRoot = path.join(extensionRoot, 'bin');
   const platformRoot = path.join(binRoot, directory);
@@ -461,10 +423,6 @@ function stageServerForPackage(serverPath, extensionRoot = root, dapSource, env 
         previous: existing ? { bytes: fs.readFileSync(destination), mode: existing.mode } : null,
       });
       fs.copyFileSync(binary.source, destination);
-      const expectedDigest = expectedDigests.get(binary.source);
-      if (expectedDigest && sha256File(destination) !== expectedDigest) {
-        throw new Error(`Staged ${binary.name} differs from the rolling build manifest digest`);
-      }
       if (process.platform !== 'win32') fs.chmodSync(destination, 0o755);
     }
   } catch (error) {
