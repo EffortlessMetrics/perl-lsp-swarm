@@ -147,6 +147,13 @@ const MODULES: &[ModuleRow] = &[
         "#9508"
     ),
     module_row!(
+        "index_update_test_support",
+        PerlApplication,
+        "perl-lsp-rs",
+        "retain as cfg(test) support for the index update tests beside its subject",
+        "#19925"
+    ),
+    module_row!(
         "language",
         PerlApplication,
         "perl-code-intelligence + PerlLspAdapter",

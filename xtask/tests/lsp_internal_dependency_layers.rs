@@ -47,6 +47,7 @@ const LAYERS: &[LayerRow] = &[
     layer!("document_symbols_sink_tests", ObservabilityTest),
     layer!("file_discovery", ApplicationServices),
     layer!("file_watcher_debounce", ApplicationServices),
+    layer!("index_update_test_support", ObservabilityTest),
     layer!("language", ApplicationServices),
     layer!("latency", ObservabilityTest),
     layer!("lifecycle", RuntimeProtocol),
