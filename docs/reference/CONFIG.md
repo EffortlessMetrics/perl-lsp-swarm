@@ -62,7 +62,7 @@ All LSP workspace settings live under the `perl` namespace:
 
 `.perl-lsp.toml` is an optional, editor-agnostic project configuration file that you commit to your repository. It lets you share settings with your whole team without requiring each developer to configure their own editor. The file lives at the **workspace root** (the directory containing your `.git` folder or `Makefile.PL` / `cpanfile`).
 
-For v0.13, this per-folder `.perl-lsp.toml` model is the supported multi-root mechanism. Fully dynamic per-folder scoping through the `workspace/configuration` reverse-request flow is deferred (see [#3515](https://github.com/EffortlessMetrics/perl-lsp/issues/3515)).
+In a multi-root workspace each folder reads its own `.perl-lsp.toml`. Clients that support `workspace/configuration` can also answer with different `perl.workspace` settings for each folder, and those answers override that folder's `.perl-lsp.toml`.
 
 The server silently skips the file if it does not exist. If the file exists but contains invalid TOML, the server emits a `window/showMessage` warning and continues with defaults.
 
@@ -249,20 +249,22 @@ An example file is also available at [`.perl-lsp.toml.example`](../../.perl-lsp.
 
 ## Configuration Precedence
 
-The server applies configuration in three layers, last-write-wins:
+The server applies configuration in four layers, last-write-wins:
 
 ```
-.perl-lsp.toml          (lowest priority — project defaults)
+initializationOptions    (lowest priority — sent once when the server starts)
        ↓
-initializationOptions   (set at server startup by your editor)
+.perl-lsp.toml           (project settings)
        ↓
-didChangeConfiguration  (highest priority — live editor settings)
+didChangeConfiguration   (settings your editor pushes)
+       ↓
+workspace/configuration  (highest priority — your editor's answers for each folder; `perl.workspace` and `perl.limits` only)
 ```
 
 This means:
-- Values in `.perl-lsp.toml` act as project-wide defaults.
-- Your editor's `initializationOptions` (set once at startup) override TOML values.
-- `workspace/didChangeConfiguration` updates (live settings changes) always win.
+- Values in `.perl-lsp.toml` override your editor's `initializationOptions`.
+- `workspace/didChangeConfiguration` updates override both.
+- When the server asks for `workspace/configuration`, the answer overrides the other layers for each key it contains. The value for a folder overrides the value sent for all folders.
 
 Only keys **explicitly set** in `.perl-lsp.toml` override the built-in defaults. Absent keys are untouched, not zeroed.
 
@@ -1153,7 +1155,7 @@ launch `perllsp --stdio`.
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
-| `perl-lsp.includePaths` | `string[]` | `["lib", "local/lib/perl5"]` | Additional module search paths (merged with server-side `perl.workspace.includePaths`). |
+| `perl-lsp.includePaths` | `string[]` | `["lib", "local/lib/perl5"]` | Additional module search paths, relative to the workspace folder. Follows VS Code's scopes: a folder value replaces a workspace value, which replaces a user value. The lists are not merged, and any of them replaces `include_paths` in `.perl-lsp.toml`. |
 | `perl-lsp.perltidyConfig` | `string` | `""` | Path to a `.perltidyrc` configuration file for external perltidy compatibility and native-tooling compatibility reports. |
 | `perl-lsp.featureProfile` | `string` | `"auto"` | Feature profile passed to the server at startup (see [Feature Profiles](#feature-profiles)). |
 
