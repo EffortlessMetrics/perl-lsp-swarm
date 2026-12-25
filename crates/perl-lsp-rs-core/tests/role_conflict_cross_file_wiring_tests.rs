@@ -479,3 +479,30 @@ with 'Foo::Role', 'Bar::Role';
     assert!(diags.is_empty(), "both roles are empty in the open file: {diags:?}");
     Ok(())
 }
+
+// The workspace is what reports a `writer` method, so check the real extractor.
+
+#[test]
+fn writer_method_of_role_in_open_file_conflicts() -> Result<()> {
+    let index = WorkspaceIndex::new();
+    let open_file = r#"
+package RA;
+use Moo::Role;
+has foo => (is => 'ro', writer => 'put');
+
+package RB;
+use Moo::Role;
+sub put { 2 }
+
+package K1;
+use Moo;
+with 'RA', 'RB';
+1;
+"#;
+    index_file(&index, "file:///test/open.t", open_file)?;
+
+    let diags = pl303_diags_cross_file(&index, "file:///test/open.t", open_file);
+    assert_eq!(diags.len(), 1, "`put` is made by RA and defined by RB: {diags:?}");
+    assert!(diags[0].message.contains("`put`"), "{diags:?}");
+    Ok(())
+}

@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use super::super::internal_types::Diagnostic;
 use perl_diagnostics::codes::DiagnosticCode;
 use perl_diagnostics::codes::DiagnosticSeverity;
-use perl_parser_core::ast::Node;
+use perl_parser_core::ast::{Node, NodeKind};
 use perl_semantic_analyzer::{
     class_model::{ClassModel, ClassModelBuilder, merge_reopened_class_models},
     symbol::{SymbolKind, SymbolTable},
@@ -59,7 +59,7 @@ pub fn check_role_conflicts(
             .into_iter()
             .filter(|model| package_kind(symbol_table, &model.name).is_some())
             .partition(|model| package_kind(symbol_table, &model.name) == Some(SymbolKind::Role));
-    let local_roles = LocalRoles::new(&role_segments);
+    let local_roles = LocalRoles::new(&role_segments, node);
 
     for class_model in class_models {
         if class_model.roles.is_empty() {
@@ -135,7 +135,8 @@ struct LocalRoles {
 }
 
 impl LocalRoles {
-    fn new(segments: &[ClassModel]) -> Self {
+    fn new(segments: &[ClassModel], ast: &Node) -> Self {
+        let writers = if segments.is_empty() { Vec::new() } else { declared_writers(ast) };
         let mut attribute_methods: HashMap<String, HashSet<String>> = HashMap::new();
         for model in segments {
             let names = attribute_methods.entry(model.name.clone()).or_default();
@@ -144,6 +145,13 @@ impl LocalRoles {
                 names.insert(attribute.accessor_name.clone());
                 names.extend(attribute.predicate.clone());
                 names.extend(attribute.clearer.clone());
+                let declaration = attribute.location;
+                names.extend(
+                    writers
+                        .iter()
+                        .filter(|(offset, _)| (declaration.start..declaration.end).contains(offset))
+                        .map(|(_, writer)| writer.clone()),
+                );
             }
         }
         let models = merge_reopened_class_models(segments)
@@ -193,6 +201,34 @@ impl LocalRoles {
         }
 
         origins
+    }
+}
+
+/// The method named by each `has ... => (writer => 'name')` option in the file,
+/// with the offset of the option. [`ClassModel`] attributes do not record it.
+fn declared_writers(ast: &Node) -> Vec<(usize, String)> {
+    let mut writers = Vec::new();
+    let mut pending = vec![ast];
+    while let Some(node) = pending.pop() {
+        if let NodeKind::HashLiteral { pairs } = &node.kind {
+            for (key, value) in pairs {
+                if literal_name(key) == Some("writer")
+                    && let Some(name) = literal_name(value)
+                {
+                    writers.push((key.location.start, name.to_string()));
+                }
+            }
+        }
+        pending.extend(node.children());
+    }
+    writers
+}
+
+fn literal_name(node: &Node) -> Option<&str> {
+    match &node.kind {
+        NodeKind::String { value, .. } => Some(value.trim_matches(['\'', '"'])),
+        NodeKind::Identifier { name } => Some(name),
+        _ => None,
     }
 }
 
@@ -774,6 +810,40 @@ with 'MyRole::A', 'MyRole::B';
             map_resolver(&[("MyRole::A", &[("name", "MyRole::A"), ("has_name", "MyRole::A")])]);
         let diags = role_conflict_diags_with_resolver(source, &resolver);
         assert_eq!(diags.len(), 2, "generated accessors take part in conflicts: {diags:?}");
+    }
+
+    #[test]
+    fn local_writer_methods_still_conflict() {
+        let source = r#"
+package MyRole::A;
+use Moo::Role;
+has foo => (is => 'ro', writer => 'put');
+has [qw(bar baz)] => ('is' => 'ro', "writer" => "store");
+
+package MyRole::B;
+use Moo::Role;
+has other => (is => 'ro', writer => 'put');
+sub store { 1 }
+sub elsewhere { 1 }
+
+package MyClass;
+use Moo;
+with 'MyRole::A', 'MyRole::B';
+"#;
+        // `elsewhere` stands for a method of an unrelated MyRole::A.
+        let resolver = map_resolver(&[
+            (
+                "MyRole::A",
+                &[("put", "MyRole::A"), ("store", "MyRole::A"), ("elsewhere", "MyRole::A")],
+            ),
+            ("MyRole::B", &[("put", "MyRole::B")]),
+        ]);
+        let diags = role_conflict_diags_with_resolver(source, &resolver);
+        let mut messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+        messages.sort_unstable();
+        assert_eq!(messages.len(), 2, "writers take part in conflicts: {messages:?}");
+        assert!(messages[0].contains("`put`"), "{messages:?}");
+        assert!(messages[1].contains("`store`"), "{messages:?}");
     }
 
     #[test]
