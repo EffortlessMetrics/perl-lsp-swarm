@@ -149,15 +149,6 @@ class SelectionTests(unittest.TestCase):
         self.assertIn("perl-dap", lint)
         self.assertEqual(lint[lint.index("--") + 1 :][:2], ["-D", "warnings"])
 
-    def test_parser_source_selects_the_lint_its_occupancy_suite_used_to_nest(self):
-        rows = {r["id"]: r for r in self.selected("crates/perl-parser/src/lib.rs")["obligations"]}
-        argv = rows["lint:collapsible-if"]["argv"]
-        self.assertIn("--all-targets", argv)
-        self.assertEqual(argv[-2:], ["-D", "clippy::collapsible_if"])
-        self.assertNotIn("lint:collapsible-if", {
-            r["id"] for r in self.selected("crates/perl-dap/src/lib.rs")["obligations"]
-        })
-
     def test_vim_production_and_editor_inputs_prepare_both_normal_binaries_once(self):
         for path in (
             "crates/perl-lsp-perltidy/src/lib.rs",
@@ -178,6 +169,15 @@ class SelectionTests(unittest.TestCase):
             "crates/pkg/tests/a.rs",
         ):
             self.assertFalse(selector.requires_vim([path]))
+
+    def test_parser_source_selects_the_lint_its_occupancy_suite_used_to_nest(self):
+        rows = {r["id"]: r for r in self.selected("crates/perl-parser/src/lib.rs")["obligations"]}
+        argv = rows["lint:collapsible-if"]["argv"]
+        self.assertIn("--all-targets", argv)
+        self.assertEqual(argv[-2:], ["-D", "clippy::collapsible_if"])
+        self.assertNotIn("lint:collapsible-if", {
+            r["id"] for r in self.selected("crates/perl-dap/src/lib.rs")["obligations"]
+        })
 
     def test_rename_delete_and_mixed_helper_widen_the_same_package(self):
         exact = "crates/perl-dap/tests/eval_ref_cache_miss_resume_tests.rs"
