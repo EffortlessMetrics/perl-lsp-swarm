@@ -3000,7 +3000,8 @@ mod tests {
         invalid_server.test_handle_did_open(Some(json!({
             "textDocument": {"uri": invalid_uri, "languageId": "perl", "version": 1, "text": "use v5.40; use builtin 'inf'; builtin::inf();\n"}
         })))?;
-        invalid_buffer.lock().clear();
+        // Keep the frame from the open: #18774's identical-content law suppresses
+        // this second publish when the writer already committed the first one.
         invalid_server.publish_diagnostics(&invalid_uri);
         drop(invalid_server);
         let invalid_output = String::from_utf8(invalid_buffer.lock().clone())?;
