@@ -86,7 +86,19 @@ if bash "$CHECKER" > /dev/null 2>&1; then
     echo "FAIL: checker passed despite committed projection drift" >&2
     exit 1
 fi
-cp "$book_backup" "$book_target"
+
+# --refresh repairs exactly that drift and leaves the pointer stubs alone.
+stub="$REPO_ROOT/book/src/reference/status/release.md"
+stub_before="$(cksum < "$stub")"
+bash "$CHECKER" --refresh > /dev/null
+if ! cmp -s "$book_backup" "$book_target"; then
+    echo "FAIL: --refresh did not restore the stale copy" >&2
+    exit 1
+fi
+if [ "$(cksum < "$stub")" != "$stub_before" ]; then
+    echo "FAIL: --refresh overwrote a committed pointer stub" >&2
+    exit 1
+fi
 
 printf '\nArtificial canonical drift for the freshness-check self-test.\n' >> "$source_target"
 if bash "$CHECKER" > /dev/null 2>&1; then
