@@ -363,13 +363,20 @@ fi
 # Other retries must preserve both identities too. A missing adapter does not
 # turn a pair into a historical server-only install. A banner followed by a
 # failing exit status does not make a working program.
-for damage in missing-manifest wrong-id missing-adapter failed-version; do
+for damage in missing-manifest wrong-id missing-adapter failed-version \
+    changed-server changed-adapter changed-server-no-record; do
     rm -rf "$BIN"
     command cp -a "$TMP/saved" "$BIN"
     case "$damage" in
         missing-manifest) rm "$store/current/product_unit.v1" ;;
         wrong-id) sed 's/^candidate_id=.*/candidate_id=bad/' "$TMP/manifest" > "$store/current/product_unit.v1" ;;
         missing-adapter) rm "$store/current/perl-dap" ;;
+        # The banner still matches after a one-byte change to just one program.
+        changed-server) printf '\n' >> "$store/current/perllsp" ;;
+        changed-adapter) printf '\n' >> "$store/current/perl-dap" ;;
+        changed-server-no-record)
+            rm "$store/current/product_unit.v1"
+            printf '\n' >> "$store/current/perllsp" ;;
         failed-version) printf '#!/bin/sh\necho "perllsp %s"\nexit 127\n' "$NEW" > "$store/current/perllsp" ;;
     esac
     install_version "$NEW"
@@ -404,6 +411,19 @@ cp "$TMP/saved/.perl-lsp/previous/perllsp" "$BIN/perllsp"
 install_version "$NEW"
 expect_running "installing over a half-replaced pair repairs it" "$NEW"
 expect_previous "a half-replaced pair does not replace the version to go back to" "$OLD"
+
+# The same, for two builds of one version, and with the next install failing too.
+restore_saved
+printf '\n' >> "$store/current/perllsp"
+export PERL_LSP_INSTALL_FAULT=before_commit
+install_version "$OLD"
+unset PERL_LSP_INSTALL_FAULT
+expect_previous "a failed install over a mixed pair keeps the version to go back to" "$OLD"
+if [ "$(readlink "$store/previous")" = "$(readlink "$TMP/saved/.perl-lsp/previous")" ]; then
+    pass "a failed install over a mixed pair changes no selection"
+else
+    fail_case "a failed install over a mixed pair changes no selection" "$(readlink "$store/previous")"
+fi
 
 restore_saved
 install_with_v017_installer

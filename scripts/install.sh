@@ -1679,34 +1679,51 @@ promote_legacy_layout_if_needed() {
 # v0.17.0. File those bytes under their own identity and select them there, so
 # the user keeps what they are running and the overwritten name is free again.
 rehome_overwritten_current_if_needed() {
-    local _store _current _record _disposition _id _overwritten _version _dap_version
+    local _store _current _record _disposition _id _overwritten _version
+    local _server_hash _dap_hash _old_disposition _old_server_hash _old_dap_hash
     _store="$(product_store_dir)"
     _current="${_store}/current"
+    _record="${_current}/product_unit.v1"
     [ -L "$_current" ] || return 0
     # A directory cannot be repaired in place. It must not stop the install.
-    [ ! -d "${_current}/product_unit.v1" ] || return 0
+    [ ! -d "$_record" ] || return 0
     if product_unit_intact "$_current"; then
         return 0
     fi
     # Damaged rather than replaced: not worth keeping.
     _version="$(product_member_version "${_current}/${BIN_NAME}")" || return 0
     _overwritten="$(readlink "$_current")"
+    _old_disposition="$(awk -F= '/^disposition=/ {print $2; exit}' "$_record" 2>/dev/null)" || true
+    _old_server_hash="$(awk -F= '/^server_sha256=/ {print $2; exit}' "$_record" 2>/dev/null)" || true
+    _old_dap_hash="$(awk -F= '/^dap_sha256=/ {print $2; exit}' "$_record" 2>/dev/null)" || true
     if [ -f "${_current}/${DAP_BIN_NAME}" ]; then
-        _dap_version="$(product_member_version "${_current}/${DAP_BIN_NAME}")" || return 0
-        # The old installer replaced one of the two and stopped.
-        [ "$_version" = "$_dap_version" ] || return 0
+        [ "$(product_member_version "${_current}/${DAP_BIN_NAME}")" = "$_version" ] || return 0
         _disposition="archive_pair_required"
     else
         # The kind is part of the name: keep it, or a damaged record would file
         # an unchanged source build as a different unit. Anything but a
         # server-only kind means that the adapter is missing, which is damage.
-        _record="${_current}/product_unit.v1"
-        if grep -qx 'disposition=advanced_source_server_only' "$_record" 2>/dev/null; then
-            _disposition="advanced_source_server_only"
-        elif grep -qx 'disposition=historical_server_only' "$_record" 2>/dev/null; then
-            _disposition="historical_server_only"
+        case "$_old_disposition" in
+            advanced_source_server_only|historical_server_only) _disposition="$_old_disposition" ;;
+            *) return 0 ;;
+        esac
+    fi
+    _server_hash="$(path_visible_member_hash "${_current}/${BIN_NAME}")"
+    _dap_hash="$(path_visible_member_hash "${_current}/${DAP_BIN_NAME}")"
+    _id="$(product_unit_candidate_id "$_disposition" "$_server_hash" "$_dap_hash")" || return
+    if [ "$_overwritten" != "candidates/${_id}" ] && ! product_unit_intact "${_store}/candidates/${_id}"; then
+        # These bytes are not a unit we know. Keep them only if the record shows
+        # that every member was replaced: a copy that stopped halfway leaves a
+        # pair that was never released, even if both report the same version.
+        [ "$_overwritten" = "candidates/$(product_unit_candidate_id "$_old_disposition" "$_old_server_hash" "$_old_dap_hash")" ] || return 0
+        [ "$_server_hash" != "$_old_server_hash" ] || return 0
+        if [ "$_disposition" = "archive_pair_required" ]; then
+            [ "$_dap_hash" != "$_old_dap_hash" ] || return 0
         else
-            return 0
+            # A server-only unit has no adapter name to write through, so the
+            # old installer leaves its adapter as a file beside the link.
+            [ ! -L "${INSTALL_DIR}/${DAP_BIN_NAME}" ] || return 0
+            [ "$(product_member_version "${INSTALL_DIR}/${DAP_BIN_NAME}")" = "$_version" ] || return 0
         fi
     fi
     _id="$(publish_immutable_candidate "$_current" "$_disposition" 0)" || return
