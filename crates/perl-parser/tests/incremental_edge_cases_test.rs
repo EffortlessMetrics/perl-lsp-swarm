@@ -601,13 +601,19 @@ fn test_rapid_fire_edits() -> TestResult {
     assert!(avg_time < time_limit(2000), "Average rapid edit time should be <2ms");
 
     // Check for performance stability (no major degradation over time)
-    let early_avg = all_results.iter().take(10).map(|(_, t, _, _)| *t).sum::<u128>() / 10;
-    let late_avg = all_results.iter().skip(40).map(|(_, t, _, _)| *t).sum::<u128>() / 10;
+    // Compare medians: a busy machine can interrupt one edit for longer than the
+    // rest take together, while a real slowdown reaches every late edit.
+    let median = |mut times: Vec<u128>| {
+        times.sort_unstable();
+        times[times.len() / 2]
+    };
+    let early = median(all_results.iter().take(10).map(|(_, t, _, _)| *t).collect());
+    let late = median(all_results.iter().skip(40).map(|(_, t, _, _)| *t).collect());
 
-    println!("  Performance stability: early avg={}µs, late avg={}µs", early_avg, late_avg);
+    println!("  Performance stability: early median={}µs, late median={}µs", early, late);
 
     // Performance should not degrade significantly over rapid edits
-    assert!(late_avg < early_avg * 3, "Rapid edit performance should remain stable");
+    assert!(late < early * 3, "Rapid edit performance should remain stable");
 
     println!("  ✅ Rapid fire edit test completed successfully");
     Ok(())
