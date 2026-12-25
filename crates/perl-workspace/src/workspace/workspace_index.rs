@@ -3941,6 +3941,8 @@ impl WorkspaceIndex {
             std::collections::BTreeSet<EntityId>,
         > = std::collections::BTreeMap::new();
 
+        // Ancestor package -> the packages in this file that inherit from it.
+        let mut heirs: HashMap<String, Vec<&str>> = HashMap::new();
         for edge in package_edges.iter().filter(|edge| edge.kind == PackageEdgeKind::Inherits) {
             // Hop 1 is this file's direct parent from the just-extracted
             // edges; `package_graph_ancestors` supplies the transitive chain
@@ -3951,31 +3953,40 @@ impl WorkspaceIndex {
             ancestors.sort();
             ancestors.dedup();
             for ancestor_package in ancestors {
-                let parent_prefix = format!("{ancestor_package}::");
-                for (key, shard) in shards.iter() {
-                    if key == &retiring {
-                        continue;
-                    }
-                    for entity in &shard.entities {
-                        let Some(method_name) = entity.canonical_name.strip_prefix(&parent_prefix)
-                        else {
-                            continue;
-                        };
-                        if method_name.contains("::")
-                            || !matches!(
-                                entity.kind,
-                                EntityKind::Method
-                                    | EntityKind::Subroutine
-                                    | EntityKind::GeneratedMember
-                            )
-                        {
-                            continue;
-                        }
-                        candidates
-                            .entry(format!("{}::{}", edge.from_package, method_name))
-                            .or_default()
-                            .insert(entity.id);
-                    }
+                heirs.entry(ancestor_package).or_default().push(&edge.from_package);
+            }
+        }
+        if heirs.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+
+        // One pass over the workspace for all ancestors together: this runs for
+        // every indexed file, so a pass per ancestor slows startup.
+        for (key, shard) in shards.iter() {
+            if key == &retiring {
+                continue;
+            }
+            for entity in &shard.entities {
+                if !matches!(
+                    entity.kind,
+                    EntityKind::Method | EntityKind::Subroutine | EntityKind::GeneratedMember
+                ) {
+                    continue;
+                }
+                // Splitting at the last `:` finds the last `::` much faster
+                // than a search for the two-character separator.
+                let Some((package, method_name)) = entity
+                    .canonical_name
+                    .rsplit_once(':')
+                    .and_then(|(rest, name)| Some((rest.strip_suffix(':')?, name)))
+                else {
+                    continue;
+                };
+                for from_package in heirs.get(package).into_iter().flatten() {
+                    candidates
+                        .entry(format!("{from_package}::{method_name}"))
+                        .or_default()
+                        .insert(entity.id);
                 }
             }
         }
