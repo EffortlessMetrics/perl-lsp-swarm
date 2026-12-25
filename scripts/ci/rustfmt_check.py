@@ -721,6 +721,8 @@ def formatter_runs(
         try:
             result = runner.run(command, cwd=root, env=env)
             return classify_fmt_run(result, root=root, manifest=manifest)
+        except (EvidenceError, InstrumentError):
+            raise
         except RuntimeError as error:
             raise InstrumentError(f"formatter worker failed for {manifest['manifest']}: {error}") from error
 

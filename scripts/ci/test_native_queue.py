@@ -381,6 +381,20 @@ class NativeSelection(unittest.TestCase):
                 runner, root=Path("."), env={}, cargo=Path("cargo"),
             ))
 
+    def test_formatter_preserves_classified_errors_and_their_records(self):
+        runner = rustfmt_check.Runner(deadline=float("inf"), max_output_bytes=256)
+        manifests = [{"package": "a", "manifest": "a/Cargo.toml"}]
+        for error in (
+            rustfmt_check.EvidenceError("unknown subject"),
+            rustfmt_check.InstrumentError("failed probe", {"exit_code": 2}),
+        ):
+            with self.subTest(error=type(error).__name__), patch.object(runner, "run", side_effect=error):
+                with self.assertRaises(type(error)) as caught:
+                    list(rustfmt_check.formatter_runs(
+                        manifests, runner, root=Path("."), env={}, cargo=Path("cargo"),
+                    ))
+                self.assertIs(caught.exception, error)
+
     def test_docs_and_mixed_group_obligations(self):
         self.assertEqual(
             group_checks(["docs/ci/tutorial.md"], "HEAD"), ["product-plan", "trusted-policy", "product"]
