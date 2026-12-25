@@ -60,7 +60,7 @@ mod unseen_imports;
 mod uses;
 
 pub use runtime_subs::is_package_fragment;
-pub use unseen_imports::{ImportRequest, UnseenImport, package_at, unseen_imports};
+pub use unseen_imports::{ImportRequest, PackageMap, UnseenImport, unseen_imports};
 
 use crate::ast::{Node, NodeKind};
 use crate::pragma_tracker::{PragmaQueryCursor, PragmaState};

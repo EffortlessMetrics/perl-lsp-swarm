@@ -248,18 +248,20 @@ pub trait SemanticQueries {
 
     /// Return the exports declared by `module`, when the index has them.
     ///
-    /// A tag is listed only when its members were read in full, so a tag that is
-    /// missing here is *unknown*, not empty. Defaults to `None`.
+    /// A tag whose assignment has computed members is left out, so a tag that is
+    /// missing here is *unknown*, not empty. Later changes at run time, such as
+    /// `push @{$EXPORT_TAGS{x}}, ...`, are not seen. Defaults to `None`.
     fn module_exports(&self, _module: &str) -> Option<&ExportSet> {
         None
     }
 
-    /// Return the variables, with sigils, that `use vars` declares in the
-    /// indexed files of `package`. They hold in every file of the package.
+    /// Return the variables, with sigils, that `use vars` declares in `package`
+    /// in the indexed files other than `except`. They hold in every file of the
+    /// package.
     ///
     /// `our` is not counted, because Perl limits it to the file that says it.
     /// Defaults to empty.
-    fn package_variables(&self, _package: &str) -> HashSet<String> {
+    fn package_variables(&self, _package: &str, _except: FileId) -> HashSet<String> {
         HashSet::new()
     }
 
@@ -882,28 +884,31 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
         self.import_export_index.get_exports_for_module(module)
     }
 
-    fn package_variables(&self, package: &str) -> HashSet<String> {
-        let declares_package = |shard: &FileFactShard| {
-            shard.entities.iter().any(|entity| {
-                entity.kind == EntityKind::Package && entity.canonical_name == package
-            })
+    fn package_variables(&self, package: &str, except: FileId) -> HashSet<String> {
+        // The package in effect at `offset`: the one declared last before it.
+        let is_in_package = |shard: &FileFactShard, offset: u32| {
+            shard
+                .entities
+                .iter()
+                .filter(|entity| entity.kind == EntityKind::Package)
+                .filter_map(|entity| {
+                    let anchor = shard.anchors.iter().find(|a| Some(a.id) == entity.anchor_id)?;
+                    Some((anchor.span_start_byte, entity.canonical_name.as_str()))
+                })
+                .filter(|(start, _)| *start < offset)
+                .max()
+                .is_some_and(|(_, name)| name == package)
         };
         let mut variables = HashSet::new();
-        for shard in self.fact_shards.values() {
-            let mut lists = self
-                .import_export_index
-                .get_imports_for_file(shard.file_id)
-                .iter()
-                .filter(|import| import.module == "vars")
-                .filter_map(|import| match &import.symbols {
-                    ImportSymbols::Explicit(names) | ImportSymbols::Mixed { names, .. } => {
-                        Some(names)
-                    }
-                    _ => None,
-                })
-                .peekable();
-            if lists.peek().is_some() && declares_package(shard) {
-                variables.extend(lists.flatten().cloned());
+        for shard in self.fact_shards.values().filter(|shard| shard.file_id != except) {
+            for import in self.import_export_index.get_imports_for_file(shard.file_id) {
+                if let ImportSymbols::Explicit(names) | ImportSymbols::Mixed { names, .. } =
+                    &import.symbols
+                    && import.module == "vars"
+                    && import.span_start_byte.is_some_and(|offset| is_in_package(shard, offset))
+                {
+                    variables.extend(names.iter().cloned());
+                }
             }
         }
         variables

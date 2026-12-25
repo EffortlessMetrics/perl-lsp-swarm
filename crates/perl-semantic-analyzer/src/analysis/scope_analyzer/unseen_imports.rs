@@ -4,7 +4,7 @@
 //! the file alone cannot prove that `$LIMIT` is undeclared after it. This module
 //! lists such imports, and a caller that knows other files decides from there.
 
-use super::imports::{has_empty_import_list, is_pragma, module_name, qw_words};
+use super::imports::{has_empty_import_list, is_pragma, literal_words, module_name, qw_words};
 use crate::ast::{Node, NodeKind};
 
 /// An import that may declare variables in the package that contains it.
@@ -29,6 +29,9 @@ pub enum ImportRequest {
     Defaults,
     /// `use Foo ':tag', '-group'`: tag names without the leading character.
     Tags(Vec<String>),
+    /// `Foo->import('$x', '@y')` in `BEGIN`: variables listed by name. The scope
+    /// analyzer itself declares the ones that a `use` line lists.
+    Names(Vec<String>),
     /// Arguments that only the module can interpret, such as `use Foo @list`.
     Unknown,
 }
@@ -40,6 +43,7 @@ const MODULES_WITHOUT_VARIABLES: &[&str] = &[
     "Benchmark",
     "Carp",
     "CGI",
+    "Data::Dumper",
     "Encode",
     "Errno",
     "Fcntl",
@@ -54,6 +58,7 @@ const MODULES_WITHOUT_VARIABLES: &[&str] = &[
     "POSIX",
     "Scalar::Util",
     "Storable",
+    "Sub::Exporter",
     "Sys::Syslog",
     "Term::ANSIColor",
     "Test::Needs",
@@ -75,36 +80,52 @@ pub fn unseen_imports(ast: &Node, code: &str) -> Vec<UnseenImport> {
     imports
 }
 
-/// The package that the code at `offset` belongs to.
-#[must_use]
-pub fn package_at(ast: &Node, offset: usize) -> &str {
-    fn visit<'a>(node: &'a Node, offset: usize, package: &mut &'a str) {
+/// Where the current package of a file changes.
+#[derive(Debug, Default)]
+pub struct PackageMap<'a> {
+    /// Offsets in ascending order, each with the package from there on.
+    changes: Vec<(usize, &'a str)>,
+}
+
+impl<'a> PackageMap<'a> {
+    /// Record every `package` statement and block of `ast`.
+    #[must_use]
+    pub fn new(ast: &'a Node) -> Self {
+        let mut map = Self::default();
+        map.visit(ast, "main");
+        map
+    }
+
+    /// The package that the code at `offset` belongs to.
+    #[must_use]
+    pub fn package_at(&self, offset: usize) -> &'a str {
+        let following = self.changes.partition_point(|(start, _)| *start <= offset);
+        self.changes[..following].last().map_or("main", |(_, package)| package)
+    }
+
+    fn visit(&mut self, node: &'a Node, outer: &'a str) {
         match &node.kind {
             NodeKind::Program { statements } | NodeKind::Block { statements } => {
-                for statement in statements.iter().take_while(|s| s.location.start <= offset) {
-                    match &statement.kind {
-                        NodeKind::Package { name, block: None, .. } => *package = name,
-                        _ if offset < statement.location.end => visit(statement, offset, package),
-                        _ => {}
+                let mut package = outer;
+                for statement in statements {
+                    if let NodeKind::Package { name, block: None, .. } = &statement.kind {
+                        package = name;
+                        self.changes.push((statement.location.start, package));
                     }
+                    self.visit(statement, package);
+                }
+                if package != outer {
+                    self.changes.push((node.location.end, outer));
                 }
             }
             NodeKind::Package { name, block: Some(block), .. } => {
-                if (block.location.start..block.location.end).contains(&offset) {
-                    *package = name;
-                    visit(block, offset, package);
-                }
+                self.changes.push((block.location.start, name));
+                self.visit(block, name);
+                self.changes.push((block.location.end, outer));
             }
-            _ => node.for_each_child(|child| {
-                if (child.location.start..child.location.end).contains(&offset) {
-                    visit(child, offset, package);
-                }
-            }),
+            _ => node.for_each_child(|child| self.visit(child, outer)),
         }
     }
-    let mut package = "main";
-    visit(ast, offset, &mut package);
-    package
 }
 
 fn visit<'a>(
@@ -158,19 +179,17 @@ fn visit<'a>(
         // Outside `BEGIN` the import runs after the file has been compiled.
         NodeKind::MethodCall { object, method, args } if in_begin && method == "import" => {
             if let NodeKind::Identifier { name } = &object.kind {
-                let list = args
-                    .first()
-                    .zip(args.last())
-                    .and_then(|(first, last)| code.get(first.location.start..last.location.end));
-                record(
-                    name,
-                    match list {
-                        None => Some(ImportRequest::Defaults),
-                        Some(list) => list
-                            .contains(['$', '@', '%', ':', '-', '/', '!'])
-                            .then_some(ImportRequest::Unknown),
-                    },
-                );
+                let args: Vec<String> = args
+                    .iter()
+                    .filter_map(|arg| code.get(arg.location.start..arg.location.end))
+                    .map(str::to_string)
+                    .collect();
+                record(name, requested_exports(&args));
+                let names: Vec<String> = literal_words(&args)
+                    .filter(|word| word.starts_with(['$', '@', '%']))
+                    .map(str::to_string)
+                    .collect();
+                record(name, (!names.is_empty()).then_some(ImportRequest::Names(names)));
             }
         }
         _ => {}
@@ -185,13 +204,16 @@ fn requested_exports(args: &[String]) -> Option<ImportRequest> {
         return Some(ImportRequest::Defaults);
     }
     let mut tags = Vec::new();
+    let mut excludes_names = false;
     for arg in args.iter().map(|arg| arg.trim()) {
         let quoted = arg.starts_with(['\'', '"']);
         let words: Vec<&str> = match qw_words(arg) {
             Some(words) => words.collect(),
             None if quoted => vec![arg.trim_matches(['\'', '"'])],
-            // An unquoted `$x`, `@list`, `{ ... }` or `[ ... ]` is computed.
-            None if arg.starts_with(['$', '@', '%', '&', '{', '[', '\\']) => {
+            // `{ into => ... }` and `rw => [ ... ]` are settings, not names.
+            None if arg.starts_with(['{', '[', '}', ']']) => continue,
+            // An unquoted `$x` or `@list` is computed.
+            None if arg.starts_with(['$', '@', '%', '&', '\\']) => {
                 return Some(ImportRequest::Unknown);
             }
             None => vec![arg],
@@ -199,12 +221,18 @@ fn requested_exports(args: &[String]) -> Option<ImportRequest> {
         for word in words {
             if let Some(tag) = word.strip_prefix([':', '-']).filter(|tag| is_word(tag)) {
                 tags.push(tag.to_string());
+            } else if word.strip_prefix('!').is_some_and(is_word) {
+                excludes_names = true;
             } else if !is_plain_argument(word) {
                 return Some(ImportRequest::Unknown);
             }
         }
     }
-    (!tags.is_empty()).then_some(ImportRequest::Tags(tags))
+    if tags.is_empty() {
+        // `use Foo '!name'` imports the defaults without `name`.
+        return excludes_names.then_some(ImportRequest::Defaults);
+    }
+    Some(ImportRequest::Tags(tags))
 }
 
 fn is_word(text: &str) -> bool {
@@ -212,7 +240,7 @@ fn is_word(text: &str) -> bool {
 }
 
 /// A symbol name, a number or version, or list punctuation. Anything else, such
-/// as `/pattern/`, `!name` or `Some::Class`, has a meaning only the module knows.
+/// as `/pattern/` or `Some::Class`, has a meaning only the module knows.
 fn is_plain_argument(word: &str) -> bool {
     let name = word.strip_prefix(['$', '@', '%', '&', '*']).unwrap_or(word);
     is_word(name)

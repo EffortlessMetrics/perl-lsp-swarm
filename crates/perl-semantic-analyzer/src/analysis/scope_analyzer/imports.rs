@@ -219,7 +219,7 @@ fn split_qw_list(source: &str) -> Option<(&str, &str)> {
 }
 
 /// Literal words of an import list, with `qw` lists split and quotes removed.
-fn literal_words(args: &[String]) -> impl Iterator<Item = &str> {
+pub(super) fn literal_words(args: &[String]) -> impl Iterator<Item = &str> {
     args.iter().flat_map(|arg| {
         let words = qw_words(arg);
         let single = words.is_none().then(|| arg.trim().trim_matches(['\'', '"']));

@@ -725,7 +725,7 @@ impl DiagnosticsProvider {
             // is not deep-cloned (two `String`s per issue) on every
             // evaluation, which is the cost sharing the analysis is meant to
             // remove rather than relocate.
-            let unseen = UnseenDeclarations::new(ast, source, semantic_queries);
+            let unseen = UnseenDeclarations::new(ast, source, semantic_queries, file_id);
             diagnostics.extend(scope_issues_to_diagnostics_with_semantics_ref(
                 analysis.scope_issues(),
                 &|issue| unseen.may_declare(issue),

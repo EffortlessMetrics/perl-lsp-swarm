@@ -7,8 +7,9 @@
 
 use perl_parser_core::Node;
 use perl_semantic_analyzer::scope_analyzer::{
-    ImportRequest, ScopeIssue, UnseenImport, package_at, unseen_imports,
+    ImportRequest, PackageMap, ScopeIssue, UnseenImport, unseen_imports,
 };
+use perl_semantic_facts::FileId;
 use perl_workspace::semantic::queries::SemanticQueries;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -20,17 +21,21 @@ pub(super) struct UnseenDeclarations<'a, Q: SemanticQueries> {
     queries: &'a Q,
     /// Collected for the first undeclared variable; most files have none.
     imports: OnceCell<Vec<UnseenImport>>,
+    packages: OnceCell<PackageMap<'a>>,
+    file_id: FileId,
     /// `use vars` names per package, looked up once.
     package_variables: RefCell<HashMap<&'a str, HashSet<String>>>,
 }
 
 impl<'a, Q: SemanticQueries> UnseenDeclarations<'a, Q> {
-    pub(super) fn new(ast: &'a Node, source: &'a str, queries: &'a Q) -> Self {
+    pub(super) fn new(ast: &'a Node, source: &'a str, queries: &'a Q, file_id: FileId) -> Self {
         Self {
             ast,
             source,
             queries,
             imports: OnceCell::new(),
+            packages: OnceCell::new(),
+            file_id,
             package_variables: RefCell::default(),
         }
     }
@@ -39,7 +44,7 @@ impl<'a, Q: SemanticQueries> UnseenDeclarations<'a, Q> {
     /// imported, or is declared by another file of the same package.
     pub(super) fn may_declare(&self, issue: &ScopeIssue) -> bool {
         let offset = issue.range.0;
-        let package = package_at(self.ast, offset);
+        let package = self.packages.get_or_init(|| PackageMap::new(self.ast)).package_at(offset);
         let names = declared_names(issue, self.source);
         self.imports
             .get_or_init(|| unseen_imports(self.ast, self.source))
@@ -53,8 +58,9 @@ impl<'a, Q: SemanticQueries> UnseenDeclarations<'a, Q> {
         // Unrelated scripts all share `main`, so it proves nothing there.
         package != "main" && {
             let mut cache = self.package_variables.borrow_mut();
-            let variables =
-                cache.entry(package).or_insert_with(|| self.queries.package_variables(package));
+            let variables = cache
+                .entry(package)
+                .or_insert_with(|| self.queries.package_variables(package, self.file_id));
             names.iter().any(|name| variables.contains(name))
         }
     }
@@ -80,6 +86,7 @@ impl<'a, Q: SemanticQueries> UnseenDeclarations<'a, Q> {
                 });
                 members.is_none_or(|members| lists_name(members))
             }),
+            ImportRequest::Names(listed) => lists_name(listed),
             _ => true,
         }
     }
@@ -104,5 +111,9 @@ fn declared_names(issue: &ScopeIssue, source: &str) -> Vec<String> {
         (true, _) if name.starts_with('%') => &['%'],
         (true, _) => &['$'],
     };
-    sigils.iter().map(|sigil| format!("{sigil}{bare}")).collect()
+    // `%$x{a}` is a slice through `$x`, but `7 %$x{a}` divides by an element.
+    let may_be_slice =
+        is_spelled_out && source.get(..issue.range.0).is_some_and(|before| before.ends_with('%'));
+    let reference = may_be_slice.then_some(&'$');
+    sigils.iter().chain(reference).map(|sigil| format!("{sigil}{bare}")).collect()
 }

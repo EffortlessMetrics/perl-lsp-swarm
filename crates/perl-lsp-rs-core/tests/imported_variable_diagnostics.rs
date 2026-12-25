@@ -32,7 +32,8 @@ our %EXPORT_TAGS = (levels => [grep { /LOW/ } @EXPORT_OK]);
 
 const IMG: &str = "package Img;\nuse strict; use warnings;\n\
                    use vars qw($evalWarning %allTables);\nour $lexical = 1;\n\
-                   require './lib/Img/Writer.pl';\n1;\n";
+                   require './lib/Img/Writer.pl';\n\
+                   package Img::Other;\nuse vars qw($other);\n1;\n";
 
 /// PL103 names in `code`, saved as `path` in a workspace with the modules above.
 fn undeclared(path: &str, code: &str) -> Vec<String> {
@@ -87,6 +88,8 @@ fn variables_of_an_imported_tag_are_declared() {
         "use Levels;\nprint $DEFAULT;",
         "use Levels qw(:DEFAULT $LOW);\nprint $DEFAULT, $LOW;",
         "BEGIN { require Levels; Levels->import(':levels') }\nprint $LOW;",
+        "BEGIN { require Levels; Levels->import('$OTHER', qw($LOW)) }\nprint $LOW, $OTHER;",
+        "use Levels ':levels';\nprint %$LOW{a}, %$LOW[0], @$LOW{a}, $$LOW[0], $LOW->{a};",
     ] {
         assert_eq!(in_script(body), [""; 0], "{body}");
     }
@@ -108,6 +111,8 @@ fn variables_that_a_known_module_does_not_import_are_reported() {
         ("print $LOW;\nuse Levels ':levels';", "$LOW"),
         ("use Levels ':levels';\npackage Foo;\nprint $LOW;", "$LOW"),
         ("{ package Foo; use Levels ':levels'; print $LOW }\nprint $LOW;", "$LOW"),
+        ("BEGIN { require Levels; Levels->import('$LOW') }\nprint $LOW, $OTHER;", "$OTHER"),
+        ("package Foo { use Levels ':levels'; print $LOW }\nprint $LOW;", "$LOW"),
         ("Levels->import(':levels');\nprint $LOW;", "$LOW"),
     ] {
         assert_eq!(in_script(body), [name], "{body}");
@@ -140,6 +145,11 @@ fn a_misspelled_variable_is_reported_when_no_import_can_declare_it() {
         "use Fcntl ':flock';\nuse POSIX qw(:sys_wait_h floor);\nprint $LOWW;",
         "use Getopt::Long qw(:config no_ignore_case);\nprint $LOWW;",
         "use Test::More tests => 1;\nprint $LOWW;",
+        "use Data::Dumper qw(!Dumper);\nprint $LOWW;",
+        "use Not::Indexed '!low';\nprint $LOWW;",
+        "use Not::Indexed { getters => {} };\nprint $LOWW;",
+        "use Not::Indexed (new => 1, rw => [qw(a)]);\nprint $LOWW;",
+        "use Sub::Exporter -setup => { exports => ['x'] };\nprint $LOWW;",
         "use if $] > 5, 'Not::Indexed';\nprint $LOWW;",
     ] {
         assert_eq!(in_script(body), ["$LOWW"], "{body}");
@@ -169,6 +179,12 @@ fn use_vars_holds_in_every_file_of_the_package() {
     // `our` in `Img.pm` ends with that file, and `$allTables` is not a hash.
     assert_eq!(writer("print $lexical, $allTables;"), ["$lexical", "$allTables"]);
     assert_eq!(in_script("print $evalWarning;"), ["$evalWarning"]);
+    // `use vars` belongs to the package that contains it.
+    assert_eq!(in_script("package Img::Other;\nprint $other;"), [""; 0]);
+    assert_eq!(in_script("package Img::Other;\nprint $evalWarning;"), ["$evalWarning"]);
+    assert_eq!(in_script("package Img;\nprint $other;"), ["$other"]);
+    // Other packages of the same file.
+    assert_eq!(in_script("package A; use vars qw($av);\npackage B; print $av;"), ["$av"]);
 }
 
 #[test]
