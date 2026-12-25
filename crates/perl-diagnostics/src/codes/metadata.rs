@@ -149,7 +149,6 @@ impl DiagnosticCode {
             | Self::VariableRedeclaration
             | Self::DuplicateParameter
             | Self::UnquotedBareword
-            | Self::UnresolvedQualifiedCall
             | Self::RegexModifierInvalid
             | Self::RegexCaptureInvalid => DiagnosticSeverity::Error,
 
@@ -178,6 +177,7 @@ impl DiagnosticCode {
             | Self::GotoUndefinedLabel
             | Self::LoopControlUndefinedLabel
             | Self::IrrelevantWantarrayBranch
+            | Self::UnresolvedQualifiedCall
             | Self::UnresolvedMethodCall
             | Self::StrayPodCut
             | Self::DeprecatedDefined
@@ -489,9 +489,9 @@ impl DiagnosticCode {
                 (not removed) — add `use feature 'switch';` or `use feature 'smartmatch';`.",
             ),
             Self::UnresolvedQualifiedCall => Some(
-                "Under `use strict`, package-qualified calls to undefined subroutines \
-                in an in-file package are flagged. Define the sub, correct the call, \
-                or load the package via `use`/`require` if it is external.",
+                "This file declares the package but not the sub, and nothing in it \
+                imports, generates or loads more subs, so the call dies when it runs. \
+                Define the sub or correct the call.",
             ),
             Self::UnresolvedMethodCall => Some(
                 "No known method of this name exists on the inferred receiver class. \

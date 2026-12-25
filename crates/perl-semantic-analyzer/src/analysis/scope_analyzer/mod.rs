@@ -51,16 +51,20 @@
 
 mod calls_and_exprs;
 mod declarations;
+mod imports;
 mod interpolation;
 mod require_operand;
+mod runtime_subs;
 mod scope_constructs;
 mod uses;
+
+pub use runtime_subs::is_package_fragment;
 
 use crate::ast::{Node, NodeKind};
 use crate::pragma_tracker::{PragmaQueryCursor, PragmaState};
 use perl_module::resolve_known_export_tag;
 use rustc_hash::FxHashMap;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -202,6 +206,9 @@ pub(super) struct Scope {
     /// holds while the modifier is still being analyzed.
     pending_binding_history: RefCell<BindingHistoryMaps>,
     deferring_declarations: Cell<bool>,
+    /// Lexical aliases from `our`: the qualified global that `(sigil, name)`
+    /// means here, even after a later `package` statement.
+    our_aliases: RefCell<HashMap<(usize, String), String>>,
     parent: Option<Rc<Scope>>,
     /// Whether a regex match operation (`=~`, `m//`, `s///`) has been seen in this scope.
     has_regex_match: Cell<bool>,
@@ -216,6 +223,7 @@ impl Scope {
             pending_variables: RefCell::new(std::array::from_fn(|_| None)),
             pending_binding_history: RefCell::new(std::array::from_fn(|_| None)),
             deferring_declarations: Cell::new(false),
+            our_aliases: RefCell::new(HashMap::new()),
             parent: None,
             has_regex_match: Cell::new(false),
         }
@@ -229,6 +237,7 @@ impl Scope {
             pending_variables: RefCell::new(std::array::from_fn(|_| None)),
             pending_binding_history: RefCell::new(std::array::from_fn(|_| None)),
             deferring_declarations: Cell::new(false),
+            our_aliases: RefCell::new(HashMap::new()),
             parent: Some(parent),
             has_regex_match: Cell::new(false),
         }
@@ -466,6 +475,21 @@ impl Scope {
         }
     }
 
+    /// The binding that `sigil` and `name` refer to here.
+    fn find_variable(&self, sigil: &str, name: &str) -> Option<Rc<Variable>> {
+        let idx = sigil_to_index(sigil);
+        let mut scope = Some(self);
+        while let Some(current) = scope {
+            if let Some(var) =
+                current.variables.borrow()[idx].as_ref().and_then(|names| names.get(name))
+            {
+                return Some(Rc::clone(var));
+            }
+            scope = current.parent.as_deref();
+        }
+        None
+    }
+
     fn initialize_variable_parts(&self, sigil: &str, name: &str) {
         let idx = sigil_to_index(sigil);
         let mut current_scope = self;
@@ -573,6 +597,21 @@ impl Scope {
     }
 }
 
+/// Whether a statement is a plain `do { ... }`.
+fn is_do_block(statement: &Node) -> bool {
+    match &statement.kind {
+        NodeKind::ExpressionStatement { expression } => is_do_block(expression),
+        NodeKind::Do { block } => matches!(block.kind, NodeKind::Block { .. }),
+        _ => false,
+    }
+}
+
+/// Whether an arrow follows the variable `node`. `$self->${\ ...}` parses like the
+/// subscript `$self{...}`, but it uses the scalar.
+fn is_arrow_dereferenced(node: &Node, context: &AnalysisContext<'_>) -> bool {
+    context.code.get(node.location.end..).is_some_and(|after| after.trim_start().starts_with("->"))
+}
+
 /// Helper to split a full variable name into sigil and name parts.
 pub(super) fn split_variable_name(full_name: &str) -> (&str, &str) {
     if !full_name.is_empty() {
@@ -613,6 +652,7 @@ pub(super) enum ExtractedName<'a> {
 }
 
 pub(super) struct AnalysisContext<'a> {
+    ast: &'a Node,
     code: &'a str,
     pragma_map: &'a [(Range<usize>, PragmaState)],
     pragma_cursor: RefCell<PragmaQueryCursor>,
@@ -621,6 +661,10 @@ pub(super) struct AnalysisContext<'a> {
     /// feature-gate diagnostic when a user has shadowed a feature-gated keyword
     /// with their own `sub` (e.g. `sub say { ... } say(...)`).
     defined_subs: HashSet<String>,
+    /// Subs that barewords can call, by source position.
+    visible_subs: imports::VisibleSubs,
+    /// Built for the first qualified call that has no `sub` in this file.
+    runtime_subs: OnceCell<runtime_subs::RuntimeSubs>,
     /// Package names declared anywhere in this file via `package Foo;` or
     /// `package Foo { ... }` (excluding the implicit `main`).  Used by the
     /// strict-subs check for package-qualified calls (#3014): a call to
@@ -651,22 +695,32 @@ pub(super) struct AnalysisContext<'a> {
     /// - different generation → package switched since last declaration → silently accepted
     ///   as a re-import; the entry is updated to the new generation.
     pub(super) our_decl_generations: RefCell<HashMap<String, u64>>,
+    /// Package variables declared by `use`, as sigil and qualified name.
+    pub(super) imported_variables: RefCell<HashSet<String>>,
+    /// Reads of unset variables that a store further down may still precede at
+    /// run time. They are reported only if the file never stores.
+    early_reads: RefCell<Vec<(Rc<Variable>, ScopeIssue)>>,
 }
 
 impl<'a> AnalysisContext<'a> {
-    fn new(ast: &Node, code: &'a str, pragma_map: &'a [(Range<usize>, PragmaState)]) -> Self {
+    fn new(ast: &'a Node, code: &'a str, pragma_map: &'a [(Range<usize>, PragmaState)]) -> Self {
         Self {
+            ast,
             code,
             pragma_map,
             pragma_cursor: RefCell::new(PragmaQueryCursor::new()),
             imported_barewords: collect_imported_barewords(ast),
             defined_subs: collect_defined_subs(ast),
+            visible_subs: imports::VisibleSubs::collect(ast, code),
+            runtime_subs: OnceCell::new(),
             defined_packages: collect_defined_packages(ast),
             has_declared_version: has_declared_perl_version(ast),
             line_starts: RefCell::new(None),
             current_package: RefCell::new("main".to_string()),
             package_change_generation: Cell::new(0),
             our_decl_generations: RefCell::new(HashMap::new()),
+            imported_variables: RefCell::new(HashSet::new()),
+            early_reads: RefCell::new(Vec::new()),
         }
     }
 
@@ -689,6 +743,40 @@ impl<'a> AnalysisContext<'a> {
         } else {
             let pkg = self.current_package.borrow();
             self.defined_subs.contains(&format!("{}::{}", pkg.as_str(), name))
+        }
+    }
+
+    /// Whether the bareword `name` at `offset` calls, or may call, a sub.
+    fn may_resolve_bareword(&self, name: &str, offset: usize) -> bool {
+        let package = self.current_package.borrow();
+        self.visible_subs
+            .may_resolve(name, offset, package.as_str(), |target| self.has_defined_package(target))
+    }
+
+    /// Whether the sub `name` of `package` may exist although the file has no
+    /// `sub` for it: imported, autoloaded, or declared in another file.
+    fn may_have_unseen_sub(&self, package: &str, name: &str) -> bool {
+        (package == "main" && !runtime_subs::runs_code_in_main(self.ast))
+            || self.defined_subs.contains(&format!("{package}::AUTOLOAD"))
+            || self.visible_subs.may_import(package, name)
+            || name.rsplit_once("::").is_some_and(|(_, sub)| self.has_imported_bareword(sub))
+            || self
+                .runtime_subs
+                .get_or_init(|| runtime_subs::RuntimeSubs::collect(self.ast))
+                .may_define(package, name)
+    }
+
+    /// Run `body`, which analyzes the statements of one block. A `package Foo;`
+    /// statement among them ends with the block.
+    fn with_block_package(&self, statements: &[Node], body: impl FnOnce()) {
+        let switches_package = statements
+            .iter()
+            .any(|node| matches!(&node.kind, NodeKind::Package { block: None, .. }));
+        let saved = switches_package.then(|| self.current_package.borrow().clone());
+        body();
+        if let Some(package) = saved {
+            self.package_change_generation.set(self.package_change_generation.get() + 1);
+            *self.current_package.borrow_mut() = package;
         }
     }
 
@@ -780,6 +868,43 @@ impl ScopeAnalyzer {
         Some(format!("{}::{}", current_package.as_str(), name))
     }
 
+    /// Record that `our` makes `name` mean the current package's global in `scope`.
+    pub(super) fn alias_our_variable(
+        &self,
+        scope: &Rc<Scope>,
+        sigil: &str,
+        name: &str,
+        context: &AnalysisContext<'_>,
+    ) {
+        if let Some(qualified) = self.package_variable_name(name, context) {
+            scope
+                .our_aliases
+                .borrow_mut()
+                .insert((sigil_to_index(sigil), name.to_string()), qualified);
+        }
+    }
+
+    /// The qualified name of the declared package variable that `name` refers
+    /// to: the one that an enclosing `our` aliases, or the current package's.
+    fn declared_package_variable(
+        &self,
+        scope: &Rc<Scope>,
+        sigil: &str,
+        name: &str,
+        context: &AnalysisContext<'_>,
+    ) -> Option<String> {
+        let key = (sigil_to_index(sigil), name.to_string());
+        let mut current = Some(scope);
+        while let Some(scope) = current {
+            if let Some(alias) = scope.our_aliases.borrow().get(&key) {
+                return Some(alias.clone());
+            }
+            current = scope.parent.as_ref();
+        }
+        self.package_variable_name(name, context)
+            .filter(|qualified| scope.has_variable_parts(sigil, qualified))
+    }
+
     pub(super) fn declare_variable_parts_in_context(
         &self,
         scope: &Rc<Scope>,
@@ -814,8 +939,7 @@ impl ScopeAnalyzer {
             return true;
         }
 
-        self.package_variable_name(name, context)
-            .is_some_and(|qualified_name| scope.has_variable_parts(sigil, &qualified_name))
+        self.declared_package_variable(scope, sigil, name, context).is_some()
     }
 
     pub(super) fn use_variable_parts_in_context(
@@ -830,9 +954,10 @@ impl ScopeAnalyzer {
             return (found, initialized);
         }
 
-        self.package_variable_name(name, context).map_or((false, false), |qualified_name| {
-            scope.use_variable_parts(sigil, &qualified_name)
-        })
+        self.declared_package_variable(scope, sigil, name, context)
+            .map_or((false, false), |qualified_name| {
+                scope.use_variable_parts(sigil, &qualified_name)
+            })
     }
 
     pub(super) fn initialize_variable_parts_in_context(
@@ -847,7 +972,7 @@ impl ScopeAnalyzer {
             return;
         }
 
-        if let Some(qualified_name) = self.package_variable_name(name, context) {
+        if let Some(qualified_name) = self.declared_package_variable(scope, sigil, name, context) {
             scope.initialize_variable_parts(sigil, &qualified_name);
         }
     }
@@ -863,7 +988,7 @@ impl ScopeAnalyzer {
             return true;
         }
 
-        self.package_variable_name(name, context).is_some_and(|qualified_name| {
+        self.declared_package_variable(scope, sigil, name, context).is_some_and(|qualified_name| {
             scope.initialize_and_use_variable_parts(sigil, &qualified_name)
         })
     }
@@ -886,6 +1011,15 @@ impl ScopeAnalyzer {
         let context = AnalysisContext::new(ast, code, pragma_map);
 
         self.analyze_node(ast, &root_scope, &mut ancestors, &mut issues, &context);
+
+        issues.extend(
+            context
+                .early_reads
+                .take()
+                .into_iter()
+                .filter(|(variable, _)| !*variable.is_initialized.borrow())
+                .map(|(_, issue)| issue),
+        );
 
         // Collect all unused variables from all scopes
         self.collect_unused_variables(&root_scope, &mut issues, &context);
@@ -1089,9 +1223,9 @@ impl ScopeAnalyzer {
                     strict_vars_mode,
                 );
             }
-            NodeKind::Unary { op: _, operand } => {
+            NodeKind::Unary { op, operand } => {
                 calls_and_exprs::handle_unary(
-                    self, node, operand, scope, ancestors, issues, context,
+                    self, node, op, operand, scope, ancestors, issues, context,
                 );
             }
             NodeKind::String { value, interpolated } => {
@@ -1154,6 +1288,10 @@ impl ScopeAnalyzer {
                 scope_constructs::handle_phase_block(
                     self, node, block, scope, ancestors, issues, context,
                 );
+            }
+
+            NodeKind::If { .. } | NodeKind::While { .. } => {
+                scope_constructs::handle_conditional(self, node, scope, ancestors, issues, context);
             }
 
             NodeKind::For { init, condition, update, body, .. } => {
@@ -1275,7 +1413,7 @@ impl ScopeAnalyzer {
                 interpolation::handle_regex(scope);
             }
 
-            NodeKind::StatementModifier { statement, condition, .. } => {
+            NodeKind::StatementModifier { statement, modifier, condition } => {
                 // Perl exposes new my/state bindings only after the whole statement,
                 // so neither child can see declarations in the other (#1772).
                 // Deferral belongs to this Scope: a nested block owns independent
@@ -1309,8 +1447,16 @@ impl ScopeAnalyzer {
 
                 let already_deferred = scope.deferring_declarations.replace(true);
                 ancestors.push(node);
-                self.analyze_node(condition, scope, ancestors, issues, context);
-                self.analyze_node(statement, scope, ancestors, issues, context);
+                // `do { ... } while` and `until` run the block before the first test.
+                let children =
+                    if is_do_block(statement) && matches!(modifier.as_str(), "while" | "until") {
+                        [statement, condition]
+                    } else {
+                        [condition, statement]
+                    };
+                for child in children {
+                    self.analyze_node(child, scope, ancestors, issues, context);
+                }
                 ancestors.pop();
                 if !already_deferred {
                     scope.finish_deferred_declarations();
@@ -1345,6 +1491,14 @@ impl ScopeAnalyzer {
             return None;
         };
 
+        // `$#array` parses as a scalar named `#array` but reads `@array`.
+        if sigil == "$"
+            && let Some(array) = name.strip_prefix('#')
+            && !array.is_empty()
+        {
+            return Some(("@", array));
+        }
+
         // Explicit scalar-reference dereference forms should count as uses of the
         // underlying scalar lexical (`$ref`) rather than a container lexical of the
         // same bare name. This covers compact and braced syntaxes such as:
@@ -1373,8 +1527,15 @@ impl ScopeAnalyzer {
                 "[]" => return Some(("@", name)),
                 "->[]" | "->{}" => return Some(("$", name)),
                 "{}" if self.is_dynamic_method_deref_rhs(right)
-                    || self.is_dynamic_method_deref_context(parent, ancestors)
-                    || self.is_braced_dynamic_method_call(parent, context) =>
+                    || is_arrow_dereferenced(node, context) =>
+                {
+                    return Some(("$", name));
+                }
+                // `*$glob{IO}` reads a slot of the glob held in `$glob`.
+                "{}" if matches!(
+                    ancestors.iter().rev().nth(1).map(|node| &node.kind),
+                    Some(NodeKind::Unary { op, .. }) if op == "*"
+                ) =>
                 {
                     return Some(("$", name));
                 }
@@ -1461,42 +1622,6 @@ impl ScopeAnalyzer {
         )
     }
 
-    pub(super) fn is_dynamic_method_deref_context<'a>(
-        &self,
-        node: &'a Node,
-        ancestors: &[&'a Node],
-    ) -> bool {
-        let Some(grandparent) = ancestors.iter().rev().nth(1).copied() else {
-            return false;
-        };
-
-        match &grandparent.kind {
-            NodeKind::MethodCall { object, .. } => std::ptr::eq(object.as_ref(), node),
-            NodeKind::FunctionCall { name, args } if name == "->()" => {
-                args.first().is_some_and(|arg| std::ptr::eq(arg, node))
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn is_braced_dynamic_method_call(
-        &self,
-        node: &Node,
-        context: &AnalysisContext<'_>,
-    ) -> bool {
-        let Some(selector_text) = context.code.get(node.location.start..node.location.end) else {
-            return false;
-        };
-        if !selector_text.contains("->${") {
-            return false;
-        }
-
-        let Some(suffix) = context.code.get(node.location.end..) else {
-            return false;
-        };
-        suffix.trim_start().starts_with("()")
-    }
-
     pub(super) fn record_variable_use(
         &self,
         scope: &Rc<Scope>,
@@ -1510,7 +1635,7 @@ impl ScopeAnalyzer {
         let (variable_used, is_initialized) =
             self.use_variable_parts_in_context(scope, sigil, name, context);
         if !variable_used {
-            if strict_vars_mode {
+            if strict_vars_mode && !is_builtin_global(sigil, name) {
                 self.push_undeclared_variable_issue(issues, context, node, sigil, name);
             }
         } else if !is_initialized {
@@ -1564,6 +1689,93 @@ impl ScopeAnalyzer {
             range: (node.location.start, node.location.end),
             description: format!("Variable '{}' is used before being initialized", full_name),
         });
+    }
+
+    /// Report the read `node` of a variable with no store so far, unless a store
+    /// that comes later in the file can still run first: the variable is a
+    /// container, or a sub or loop around the read leaves its declaration out.
+    pub(super) fn report_or_defer_uninitialized(
+        &self,
+        node: &Node,
+        (sigil, name): (&str, &str),
+        lookup: (&str, &str),
+        scope: &Rc<Scope>,
+        ancestors: &[&Node],
+        issues: &mut Vec<ScopeIssue>,
+        context: &AnalysisContext<'_>,
+    ) {
+        let binding = scope.find_variable(lookup.0, lookup.1).or_else(|| {
+            let qualified = self.declared_package_variable(scope, lookup.0, lookup.1, context)?;
+            scope.find_variable(lookup.0, &qualified)
+        });
+        let may_run_after_later_store = |variable: &Variable| {
+            matches!(lookup.0, "@" | "%")
+                || ancestors.iter().any(|ancestor| {
+                    matches!(
+                        ancestor.kind,
+                        NodeKind::Subroutine { .. }
+                            | NodeKind::Method { .. }
+                            | NodeKind::While { .. }
+                            | NodeKind::For { .. }
+                            | NodeKind::Foreach { .. }
+                    ) && ancestor.location.start > variable.declaration_offset
+                })
+        };
+        // Another file can set a package variable, except in `our $x = 1 if $x;`,
+        // where the statement around the read is what declares it.
+        if binding
+            .as_ref()
+            .is_some_and(|variable| variable.is_our && !variable.is_pre_pass_placeholder)
+        {
+            return;
+        }
+        match binding.filter(|variable| may_run_after_later_store(variable)) {
+            Some(variable) => {
+                let mut read = Vec::new();
+                self.push_uninitialized_variable_issue(&mut read, context, node, sigil, name);
+                let reads = read.into_iter().map(|issue| (Rc::clone(&variable), issue));
+                context.early_reads.borrow_mut().extend(reads);
+            }
+            None => self.push_uninitialized_variable_issue(issues, context, node, sigil, name),
+        }
+    }
+
+    /// Mark the variable that `node` stores into, or hands to code that can
+    /// store into it. Subscripts are only read, so they keep their state.
+    pub(super) fn mark_stored(
+        &self,
+        node: &Node,
+        scope: &Rc<Scope>,
+        context: &AnalysisContext<'_>,
+    ) {
+        let mark = |sigil: &str, target: &Node| {
+            if let NodeKind::Variable { name, .. } = &target.kind {
+                self.initialize_variable_parts_in_context(scope, sigil, name, context);
+            } else {
+                self.mark_stored(target, scope, context);
+            }
+        };
+        match &node.kind {
+            NodeKind::Variable { sigil, .. } => mark(sigil, node),
+            NodeKind::VariableDeclaration { .. } => self.mark_initialized(node, scope, context),
+            NodeKind::Binary { op, left, .. } => match op.as_str() {
+                "[]" => mark("@", left),
+                "{}" => mark("%", left),
+                "->[]" | "->{}" => self.mark_stored(left, scope, context),
+                _ => {}
+            },
+            NodeKind::ArraySlice { target, .. } => mark("@", target),
+            NodeKind::HashSlice { target, .. } => mark("%", target),
+            NodeKind::Unary { op, operand } if op.contains(['@', '%', '$']) => {
+                self.mark_stored(operand, scope, context);
+            }
+            NodeKind::ArrayLiteral { elements } => {
+                for element in elements {
+                    self.mark_stored(element, scope, context);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Marks variables as initialized when they appear on the left-hand side of an assignment.
@@ -1655,9 +1867,11 @@ impl ScopeAnalyzer {
     ) {
         if let NodeKind::Block { statements } = &node.kind {
             ancestors.push(node);
-            for stmt in statements {
-                self.analyze_node(stmt, scope, ancestors, issues, context);
-            }
+            context.with_block_package(statements, || {
+                for stmt in statements {
+                    self.analyze_node(stmt, scope, ancestors, issues, context);
+                }
+            });
             ancestors.pop();
         } else {
             self.analyze_node(node, scope, ancestors, issues, context);
@@ -1759,6 +1973,17 @@ impl ScopeAnalyzer {
                 && !name.contains("::")
             {
                 let _ = self.use_variable_parts_in_context(scope, sigil, name, context);
+                // `"$h{x}"` and `"$a[0]"` read the container. A `[` can also start
+                // a character class, so the scalar above counts as used too.
+                let after = if requires_closing_brace { end + 1 } else { end };
+                let container = match bytes.get(after) {
+                    Some(b'[') => Some("@"),
+                    Some(b'{') => Some("%"),
+                    _ => None,
+                };
+                if let Some(container) = container.filter(|container| *container != sigil) {
+                    let _ = self.use_variable_parts_in_context(scope, container, name, context);
+                }
             }
 
             index = if requires_closing_brace { end + 1 } else { end };
@@ -2410,7 +2635,7 @@ pub(super) fn is_builtin_global(sigil: &str, name: &str) -> bool {
             // Special variables
             "_" | "!" | "@" | "?" | "^" | "$" | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8"
             | "9" | "." | "," | "/" | "\\" | "\"" | ";" | "%" | "=" | "-" | "~" | "|" | "&"
-            | "`" | "'" | "+" | "[" | "]" | ":" | "^A" | "^C" | "^D" | "^E" | "^F" | "^H" | "^I" | "^L"
+            | "`" | "'" | "+" | "[" | "]" | ":" | "<" | ">" | "(" | ")" | "^A" | "^C" | "^D" | "^E" | "^F" | "^H" | "^I" | "^L"
             | "^M" | "^N" | "^O" | "^P" | "^R" | "^S" | "^T" | "^V" | "^W" | "^X" |
             // Common globals
             "ARGV" | "VERSION" | "AUTOLOAD" |

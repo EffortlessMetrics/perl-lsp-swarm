@@ -32,9 +32,10 @@ pub fn scope_issues_to_diagnostics(issues: Vec<ScopeIssue>) -> Vec<Diagnostic> {
             IssueKind::UndeclaredVariable
             | IssueKind::VariableRedeclaration
             | IssueKind::DuplicateParameter
-            | IssueKind::UnquotedBareword
-            | IssueKind::UnresolvedQualifiedCall => DiagnosticSeverity::Error,
+            | IssueKind::UnquotedBareword => DiagnosticSeverity::Error,
             IssueKind::VariableShadowing
+            // Perl looks the sub up when the call runs, so this compiles.
+            | IssueKind::UnresolvedQualifiedCall
             | IssueKind::UnusedVariable
             | IssueKind::ParameterShadowsGlobal
             | IssueKind::UnusedParameter
@@ -244,9 +245,10 @@ pub(crate) fn scope_issues_to_diagnostics_with_semantics_ref<Q: SemanticQueries>
             IssueKind::UndeclaredVariable
             | IssueKind::VariableRedeclaration
             | IssueKind::DuplicateParameter
-            | IssueKind::UnquotedBareword
-            | IssueKind::UnresolvedQualifiedCall => DiagnosticSeverity::Error,
+            | IssueKind::UnquotedBareword => DiagnosticSeverity::Error,
             IssueKind::VariableShadowing
+            // Perl looks the sub up when the call runs, so this compiles.
+            | IssueKind::UnresolvedQualifiedCall
             | IssueKind::UnusedVariable
             | IssueKind::ParameterShadowsGlobal
             | IssueKind::UnusedParameter

@@ -2,8 +2,8 @@
 
 use super::{
     AnalysisContext, IssueKind, Scope, ScopeAnalyzer, ScopeIssue,
-    builtin_declaration_arg_positions, feature_for_keyword, is_topic_defaulting_builtin,
-    is_topic_modifying_builtin,
+    builtin_declaration_arg_positions, feature_for_keyword, is_known_function,
+    is_topic_defaulting_builtin, is_topic_modifying_builtin,
 };
 use crate::ast::{Node, NodeKind};
 use crate::pragma_tracker::PragmaState;
@@ -89,14 +89,23 @@ pub(super) fn handle_function_call<'a>(
     // reads of a bare `my @out;` are no longer uninitialized (#18765).
     if matches!(name, "push" | "unshift" | "splice")
         && let Some(target) = parenthesized_list_args(args, context.code).first()
-        && matches!(&target.kind, NodeKind::Variable { sigil, .. } if sigil == "@")
     {
-        analyzer.mark_initialized(target, scope, context);
+        analyzer.mark_stored(target, scope, context);
+    }
+    let declaration_arg_positions = builtin_declaration_arg_positions(name);
+    // `open($fh, ...)` and `read($fh, $buffer, 10)` set these arguments.
+    for (arg_index, arg) in parenthesized_list_args(args, context.code).into_iter().enumerate() {
+        if declaration_arg_positions.contains(&arg_index) {
+            analyzer.mark_stored(arg, scope, context);
+        }
     }
     ancestors.push(node);
-    let declaration_arg_positions = builtin_declaration_arg_positions(name);
-    for arg in args {
-        analyzer.analyze_node(arg, scope, ancestors, issues, context);
+    if is_known_function(name) || !declaration_arg_positions.is_empty() {
+        for arg in args {
+            analyzer.analyze_node(arg, scope, ancestors, issues, context);
+        }
+    } else {
+        analyze_sub_arguments(analyzer, args, scope, ancestors, issues, context);
     }
     // Parenthesized builtins wrap a comma or fat-comma list as one ArrayLiteral
     // or HashLiteral argument (`build_list_or_hash`). Consume by the inner
@@ -114,6 +123,36 @@ pub(super) fn handle_function_call<'a>(
     ancestors.pop();
 }
 
+/// A sub gets aliases of its arguments, so it can fill in an unset variable
+/// (`$file->read($buffer, 10)`), and passing one never warns.
+fn analyze_sub_arguments<'a>(
+    analyzer: &ScopeAnalyzer,
+    args: &'a [Node],
+    scope: &Rc<Scope>,
+    ancestors: &mut Vec<&'a Node>,
+    issues: &mut Vec<ScopeIssue>,
+    context: &AnalysisContext<'a>,
+) {
+    for arg in args {
+        analyze_stored(analyzer, arg, scope, ancestors, issues, context);
+    }
+}
+
+/// Analyze a node that is stored into. A variable declared inside it exists only
+/// once it has been analyzed, so mark it again then.
+fn analyze_stored<'a>(
+    analyzer: &ScopeAnalyzer,
+    node: &'a Node,
+    scope: &Rc<Scope>,
+    ancestors: &mut Vec<&'a Node>,
+    issues: &mut Vec<ScopeIssue>,
+    context: &AnalysisContext<'a>,
+) {
+    analyzer.mark_stored(node, scope, context);
+    analyzer.analyze_node(node, scope, ancestors, issues, context);
+    analyzer.mark_stored(node, scope, context);
+}
+
 /// Argument list used for builtin declaration-slot consumption.
 ///
 /// Bare calls already store one node per argument. A parenthesized call whose
@@ -125,9 +164,15 @@ pub(super) fn handle_function_call<'a>(
 /// Bracket and brace constructors stay wrapped. Nested literals inside a pair
 /// or element are not flattened.
 fn parenthesized_list_args<'a>(args: &'a [Node], source: &str) -> Vec<&'a Node> {
-    let [arg] = args else {
+    let [mut arg] = args.iter().collect::<Vec<_>>()[..] else {
         return args.iter().collect();
     };
+    // `open($fh, ...) || die` parses as `open(($fh, ...) || die)`.
+    while let NodeKind::Binary { op, left, .. } = &arg.kind
+        && matches!(op.as_str(), "||" | "&&" | "//")
+    {
+        arg = left;
+    }
     if source.as_bytes().get(arg.location.start) != Some(&b'(') {
         return args.iter().collect();
     }
@@ -174,9 +219,7 @@ pub(super) fn handle_amper_call<'a>(
         );
     }
     ancestors.push(node);
-    for arg in args {
-        analyzer.analyze_node(arg, scope, ancestors, issues, context);
-    }
+    analyze_sub_arguments(analyzer, args, scope, ancestors, issues, context);
     ancestors.pop();
 }
 
@@ -207,9 +250,7 @@ pub(super) fn handle_method_call<'a>(
             var_name,
         );
     }
-    for arg in args {
-        analyzer.analyze_node(arg, scope, ancestors, issues, context);
-    }
+    analyze_sub_arguments(analyzer, args, scope, ancestors, issues, context);
     ancestors.pop();
 }
 
@@ -217,14 +258,20 @@ pub(super) fn handle_method_call<'a>(
 pub(super) fn handle_unary<'a>(
     analyzer: &ScopeAnalyzer,
     node: &'a Node,
+    op: &str,
     operand: &'a Node,
     scope: &Rc<Scope>,
     ancestors: &mut Vec<&'a Node>,
     issues: &mut Vec<ScopeIssue>,
     context: &AnalysisContext<'a>,
 ) {
+    // `$n++` counts from an unset variable, and `\$x` lets other code set it.
     ancestors.push(node);
-    analyzer.analyze_node(operand, scope, ancestors, issues, context);
+    if matches!(op, "++" | "--" | "\\") {
+        analyze_stored(analyzer, operand, scope, ancestors, issues, context);
+    } else {
+        analyzer.analyze_node(operand, scope, ancestors, issues, context);
+    }
     ancestors.pop();
 }
 
@@ -272,6 +319,8 @@ pub(super) fn handle_array_literal<'a>(
 ///   `use`/`require`) and we cannot prove the sub is missing — skip.
 /// - If the sub is defined (possibly with an explicit `sub Foo::bar {}` even
 ///   from a different package) — skip.
+/// - If the package can get the sub from elsewhere (an import, `AUTOLOAD`, XS,
+///   a file loaded at run time) — skip.
 /// - Method-call-shaped names (`Foo->bar`) never arrive here (they parse as
 ///   `NodeKind::MethodCall`) so we do not need to exclude them.
 fn check_qualified_call(
@@ -299,6 +348,9 @@ fn check_qualified_call(
     // defined in the file (from any package), so an explicitly-qualified
     // `sub Foo::bar {}` in package `main` still suppresses.
     if context.has_defined_sub(name) {
+        return;
+    }
+    if context.may_have_unseen_sub(pkg, name) {
         return;
     }
     let _ = analyzer; // reserved for future cross-file resolution

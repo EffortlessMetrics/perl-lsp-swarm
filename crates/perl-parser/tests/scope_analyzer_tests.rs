@@ -641,14 +641,14 @@ fn test_hash_slice_bareword_keys() {
 use strict;
 my %h = ();
 my @values = @h{key1, key2};
-print STDERR;
+print MISSING_QUOTES;
 "#;
 
     let issues = analyze_code(code);
     let bareword_issues: Vec<_> =
         issues.iter().filter(|i| matches!(i.kind, IssueKind::UnquotedBareword)).collect();
     assert_eq!(bareword_issues.len(), 1);
-    assert_eq!(bareword_issues[0].variable_name, "STDERR");
+    assert_eq!(bareword_issues[0].variable_name, "MISSING_QUOTES");
 }
 
 #[test]

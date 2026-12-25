@@ -46,6 +46,14 @@ pub(super) fn handle_variable<'a>(
     // them.  Variables like $a and $b are sort globals, but `my ($a, $b) = @_`
     // creates a lexical shadow that must be tracked as used.
     if is_builtin_global(sigil, name) && !scope.has_variable_parts(sigil, name) {
+        // `$a[0]` spells the sort variable `$a` but reads a declared `@a`.
+        if let Some((container_sigil, container)) =
+            analyzer.resolve_variable_use_target(node, ancestors, context)
+            && container_sigil != sigil
+        {
+            let _ =
+                analyzer.use_variable_parts_in_context(scope, container_sigil, container, context);
+        }
         return true;
     }
 
@@ -62,13 +70,32 @@ pub(super) fn handle_variable<'a>(
     let (variable_used, is_initialized) =
         analyzer.use_variable_parts_in_context(scope, lookup_sigil, lookup_name, context);
 
+    // Element access names the container: `$ENV{HOME}` reads the builtin `%ENV`,
+    // and the last index `$#array` of an empty array is defined (-1).
+    if (!variable_used && is_builtin_global(lookup_sigil, lookup_name))
+        || (variable_used && name.starts_with('#'))
+    {
+        return true;
+    }
+
     // Variable not found - check if we should report it
     if !variable_used {
         if strict_vars_mode {
             analyzer.push_undeclared_variable_issue(issues, context, node, sigil, name);
         }
-    } else if !is_initialized && !is_whole_aggregate_use(node, ancestors, sigil, lookup_sigil) {
-        analyzer.push_uninitialized_variable_issue(issues, context, node, sigil, name);
+    } else if !is_initialized
+        && !is_whole_aggregate_use(node, ancestors, sigil, lookup_sigil)
+        && !is_undef_tolerant_use(node, ancestors)
+    {
+        analyzer.report_or_defer_uninitialized(
+            node,
+            (sigil, name),
+            (lookup_sigil, lookup_name),
+            scope,
+            ancestors,
+            issues,
+            context,
+        );
     }
     false
 }
@@ -96,6 +123,28 @@ fn is_whole_aggregate_use(
         | NodeKind::KeyValueSlice { target, .. } => std::ptr::eq(target.as_ref(), node),
         _ => false,
     })
+}
+
+/// Whether the read is the operand of `defined`, `exists`, `delete` or `undef`,
+/// directly or as the container of one element. Those never warn about `undef`.
+fn is_undef_tolerant_use(node: &Node, ancestors: &[&Node]) -> bool {
+    let mut operand = node;
+    for ancestor in ancestors.iter().rev() {
+        match &ancestor.kind {
+            NodeKind::Binary { op, left, .. }
+                // The parser reads `exists $h{x} && ...` as `exists($h{x} && ...)`.
+                if matches!(op.as_str(), "[]" | "{}" | "&&" | "||" | "//")
+                    && std::ptr::eq(left.as_ref(), operand) =>
+            {
+                operand = ancestor;
+            }
+            NodeKind::FunctionCall { name, .. } => {
+                return matches!(name.as_str(), "defined" | "exists" | "delete" | "undef");
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Split a braced typeglob body into a single simple variable use — one sigil
@@ -231,6 +280,8 @@ pub(super) fn handle_assignment<'a>(
     // Recurse into LHS to trigger UndeclaredVariable checks
     // Note: 'use_variable' marks as used, which is technically correct for assignment too (write usage)
     analyzer.analyze_node(lhs, scope, ancestors, issues, context);
+    // `($x, my $y) = ...` declares `$y` only now.
+    analyzer.mark_initialized(lhs, scope, context);
     false
 }
 
@@ -282,6 +333,141 @@ pub(super) fn handle_untie<'a>(
     ancestors.pop();
 }
 
+/// `print WORD;` compiles as "print `$_` to WORD", but unless WORD is a handle
+/// in this file it is far more likely a missing quote or a misspelled call.
+fn is_output_function(name: &str) -> bool {
+    matches!(name, "print" | "printf" | "say")
+}
+
+/// Argument positions in which a builtin accepts a bareword filehandle.
+fn filehandle_arg_positions(function: &str) -> &'static [usize] {
+    match function {
+        "close" | "binmode" | "eof" | "fileno" | "seek" | "tell" | "truncate" | "flock"
+        | "fcntl" | "ioctl" | "read" | "sysread" | "syswrite" | "sysseek" | "sysopen" | "getc"
+        | "readline" | "write" | "select" | "stat" | "lstat" | "chdir" | "open" | "opendir"
+        | "readdir" | "closedir" | "rewinddir" | "seekdir" | "telldir" | "socket" | "bind"
+        | "connect" | "listen" | "shutdown" | "send" | "recv" | "getsockname" | "getpeername"
+        | "getsockopt" | "setsockopt" => &[0],
+        "pipe" | "socketpair" | "accept" => &[0, 1],
+        _ => &[],
+    }
+}
+
+/// The text inside the delimiters of a quoted literal, including `q{}`.
+fn quoted_text(literal: &str) -> &str {
+    let literal = literal.trim_start_matches('q').trim_start();
+    let mut chars = literal.chars();
+    chars.next();
+    chars.next_back();
+    chars.as_str()
+}
+
+/// Whether `arg` is the mode of an `open` that duplicates the bareword handle
+/// after it, as in `open(my $copy, ">&", STDERR)`. Perl allows only these two.
+fn is_duplicating_mode(arg: &Node) -> bool {
+    matches!(&arg.kind, NodeKind::String { value, .. }
+        if matches!(quoted_text(value).trim_end(), ">&" | ">&="))
+}
+
+/// Whether strict subs allows a bareword at this position whatever it names:
+/// a filehandle slot, an operand of unary minus (`-verbose`), or a word that
+/// `=>` quotes.
+fn is_legal_bareword_position(
+    node: &Node,
+    name: &str,
+    ancestors: &[&Node],
+    context: &AnalysisContext<'_>,
+) -> bool {
+    let code = context.code;
+    // `=>` quotes simple identifiers only; `Foo::Bar => 1` is still an error.
+    if !name.contains("::")
+        && code.get(node.location.end..).is_some_and(|rest| rest.trim_start().starts_with("=>"))
+    {
+        return true;
+    }
+
+    if context.visible_subs.follows_label_keyword(code, node) {
+        return true;
+    }
+
+    let mut current = node;
+    let mut list_index = None;
+    let mut call_args: &[Node] = &[];
+    for parent in ancestors.iter().rev() {
+        match &parent.kind {
+            // Unary minus, or a file test such as `-f HANDLE` or `-d _`.
+            NodeKind::Unary { op, .. } => {
+                return op.strip_prefix('-').is_some_and(|test| {
+                    test.is_empty() || (test.len() == 1 && test.as_bytes()[0].is_ascii_alphabetic())
+                });
+            }
+            NodeKind::Goto { .. } => return true,
+            NodeKind::IndirectCall { method, object, args }
+                if args.is_empty() && is_output_function(method) =>
+            {
+                return std::ptr::eq(object.as_ref(), current)
+                    && context.visible_subs.is_filehandle(name);
+            }
+            NodeKind::IndirectCall { object, .. } => return std::ptr::eq(object.as_ref(), current),
+            // The argument list of a parenthesized call.
+            NodeKind::ArrayLiteral { elements }
+                if list_index.is_none()
+                    && code.as_bytes().get(parent.location.start) == Some(&b'(') =>
+            {
+                list_index = elements.iter().position(|element| std::ptr::eq(element, current));
+                call_args = elements;
+            }
+            // `$object isa Some::Class`
+            NodeKind::Binary { op, right, .. }
+                if op == "isa" && std::ptr::eq(right.as_ref(), current) =>
+            {
+                return true;
+            }
+            // `close(FH) || die` parses as `close((FH) || die)`.
+            NodeKind::Binary { op, left, .. }
+                if std::ptr::eq(left.as_ref(), current)
+                    && !op.starts_with(['[', '{', '-'])
+                    && op != "." => {}
+            NodeKind::Ternary { condition, .. } if std::ptr::eq(condition.as_ref(), current) => {}
+            NodeKind::FunctionCall { name: function, args } if is_output_function(function) => {
+                return args.len() == 1
+                    && list_index.is_none_or(|index| index == 0)
+                    && context.visible_subs.is_filehandle(name);
+            }
+            NodeKind::FunctionCall { name: function, args } => {
+                let index = args.iter().position(|arg| std::ptr::eq(arg, current));
+                // `chdir(FH) || die` names a handle, but `chdir(WORD || 1)` does not.
+                if function == "chdir"
+                    && code
+                        .get(..node.location.start)
+                        .is_some_and(|text| text.trim_end().ends_with('('))
+                    && !code
+                        .get(node.location.end..)
+                        .is_some_and(|text| text.trim_start().starts_with([')', '#']))
+                {
+                    return false;
+                }
+                let index = match list_index {
+                    Some(inner) if index == Some(0) => Some(inner),
+                    _ => {
+                        call_args = args;
+                        index
+                    }
+                };
+                return index.is_some_and(|index| {
+                    filehandle_arg_positions(function).contains(&index)
+                        || (function == "open"
+                            && index == 2
+                            && call_args.get(1).is_some_and(is_duplicating_mode))
+                });
+            }
+            _ => return false,
+        }
+        current = parent;
+    }
+    false
+}
+
 /// Handle `NodeKind::Identifier`.
 ///
 /// Strict-subs UnquotedBareword applies only to expression-position
@@ -303,6 +489,13 @@ pub(super) fn handle_identifier(
         return;
     }
     if analyzer.is_require_module_operand(node, ancestors, context.code) {
+        return;
+    }
+    if name == "$_" // implicit target of `s///` and `tr///`
+        || name == "__SUB__"
+        || is_legal_bareword_position(node, name, ancestors, context)
+        || context.may_resolve_bareword(name, node.location.start)
+    {
         return;
     }
     // Hybrid check: immediate hash-key / method-receiver, then known

@@ -1,0 +1,9 @@
+project: product
+component: Language intelligence
+kind: Fixed
+body: "Valid Perl no longer gets undeclared-variable (PL103), bareword (PL109) or redeclaration (PL105) errors for `$ENV{HOME}`, `$SIG{INT}`, `$#list`, bareword filehandles, imported constants and variables such as `LOCK_EX` and `%Config`, calls to an already declared sub, `our $x ||= 0`, repeated `local $SIG{...}`, or `s///` on the implicit `$_`."
+time: 2026-12-24T23:50:00Z
+custom:
+  PR: "19821"
+  Slug: strict-diagnostics-valid-perl
+  Breaking: "no"

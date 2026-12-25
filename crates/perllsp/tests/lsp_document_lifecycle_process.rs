@@ -445,7 +445,9 @@ fn qualified_output_call_keeps_clean_diagnostics_through_document_lifecycle() ->
         "package Acme::Counter;\nsub next_value { return $_[0] + 1; }\n1;\n",
     )?;
     let script = workspace.path().join("counter.pl");
-    let clean = "use strict;\nuse warnings;\nuse Acme::Counter;\nmy $value = 41;\nprint Acme::Counter::next_value($value), \"\\n\";\n";
+    // `()` imports nothing. After a plain `use`, `not_a_call` could be an
+    // exported sub, so PL109 would not be certain.
+    let clean = "use strict;\nuse warnings;\nuse Acme::Counter ();\nmy $value = 41;\nprint Acme::Counter::next_value($value), \"\\n\";\n";
     std::fs::write(&script, clean)?;
     let uri = file_uri(&script)?;
     let root_uri = file_uri(workspace.path())?;
