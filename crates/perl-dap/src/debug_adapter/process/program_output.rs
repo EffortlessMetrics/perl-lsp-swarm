@@ -121,6 +121,12 @@ const PRELUDE: &str = r#"BEGIN {
         sprintf "\x1eraised %s %d %s\n", $kind, $line, join ' ', map { unpack 'H*', $_ } @fields;
     };
 
+    # A report is one line, whatever separators the program has set.
+    my $tell = sub {
+        local ($,, $\);
+        print $OUT @_;
+    };
+
     # These replace perl5db's handlers, which add a stack trace to the
     # program's text. Only a bare `caller` is safe in package DB: with an
     # argument it refills the @DB::args that perl5db is using.
@@ -128,9 +134,13 @@ const PRELUDE: &str = r#"BEGIN {
         my @from = caller;
 
         # Raised while answering a query, so not the program's.
-        return print $OUT @_ if $from[1] =~ /(?:perl5db|dumpvar)\.pl(?::\d+\])?\z/;
-        CORE::warn(@_);
-        print $OUT $raised->('warn', $_[0], @from) if $$ == $process;
+        return $tell->(@_) if $from[1] =~ /(?:perl5db|dumpvar)\.pl(?::\d+\])?\z/;
+        my $text = "$_[0]";
+
+        # Perl adds the place to an object only now, and would name this line.
+        $text .= " at $from[1] line $from[2].\n" if ref $_[0] && $text !~ /\n\z/;
+        CORE::warn($text);
+        $tell->($raised->('warn', $text, @from)) if $$ == $process;
     };
 
     # Perl prints the message after this handler, so report it at the end.
@@ -140,7 +150,7 @@ const PRELUDE: &str = r#"BEGIN {
     };
 
     # Compiled after perl5db's END, so it runs before that one.
-    eval 'END { print $OUT $death if defined $death && $$ == $process }';
+    eval 'END { $tell->($death) if defined $death && $$ == $process }';
 }
 "#;
 const LABEL_LEAD: u8 = 0x1e;

@@ -325,9 +325,16 @@ fn a_death_or_warning_stops_and_shows_only_its_own_message() -> Result<()> {
         ("die", "my $x = 1;\nwarn 'careful';\n", None, "careful at PLACE line 2.\n"),
         ("die", "eval { die 'caught' };\nprint STDERR \"died at x line 1.\\n\";\n", None, DIED),
         ("warn", "my $x = 1;\nwarn \"careful\\n\";\n", Some(2), "careful\n"),
+        (
+            "warn",
+            "package O; use overload '\"\"' => sub { 'list' };\nwarn bless [];\n",
+            Some(2),
+            LIST,
+        ),
         ("warn", "print STDERR \"a at x line 1.\\n\";\n", None, "a at x line 1.\n"),
     ];
     const CROAKED: &str = "bad call at PLACE line 2.\n\tmain::f() called at PLACE line 3\n";
+    const LIST: &str = "list at PLACE line 2.\n";
     const DIED: &str = "died at x line 1.\n";
     for (filter, source, line, message) in programs {
         let mut client = Client::start(source)?;
@@ -349,6 +356,28 @@ fn a_death_or_warning_stops_and_shows_only_its_own_message() -> Result<()> {
         let stops: Vec<_> = line.iter().map(|_| message.clone()).collect();
         assert_eq!(client.output_at_stops, stops, "{source}");
     }
+    Ok(())
+}
+
+/// The program's `$\\` must not end up in the debugger's own text, where it
+/// would hide the prompt that follows.
+#[test]
+fn a_program_that_changes_the_output_separators_still_stops_and_ends() -> Result<()> {
+    if skip_without_perl("a_program_that_changes_the_output_separators_still_stops_and_ends") {
+        return Ok(());
+    }
+    let mut client =
+        Client::start("$\\ = '!'; $, = '-';\nwarn \"a\\n\";\nprint 'b', 'c';\ndie \"d\\n\";\n")?;
+    client.request("setExceptionBreakpoints", json!({ "filters": ["die"] }))?;
+    client.run(&[3])?;
+    for reason in ["breakpoint", "exception"] {
+        let stop = client.wait_event("stopped")?;
+        assert_eq!(stop["reason"], reason);
+        client.request("continue", json!({ "threadId": stop["threadId"] }))?;
+    }
+    client.wait_event("terminated")?;
+    assert_eq!(client.text("stdout"), "b-c!");
+    assert_eq!(client.text("stderr"), "a\nd\n");
     Ok(())
 }
 
