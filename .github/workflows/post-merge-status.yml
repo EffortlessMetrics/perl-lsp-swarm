@@ -14,15 +14,11 @@ name: Post-Merge Status Regeneration
 #      closes any open proposal PR whose embedded source SHA is behind main.
 
 on:
-  push:
-    branches:
-      - main
-      - master
   workflow_dispatch: {}
 
 concurrency:
   group: post-merge-status-${{ github.ref }}
-  # #10199: this run is the sole automated publisher for the generated status
+  # #10199: manual runs share a single publisher for the generated status
   # documents. Queuing prevents sustained merge cadence from starving
   # publication. The non-Rust inventory is not published here: its tracked
   # pointer is frozen and the evidence is the policy shard's
@@ -62,9 +58,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # stable (master)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable (master)
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.0
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -225,62 +221,12 @@ jobs:
 
       - name: Report current generated state
         if: steps.payload.outputs.changed != 'true'
-        run: echo "::notice::Generated status files are already current."
-
-  # #12606: with queued runs (#10199), a stale payload PR lingers when a
-  # later run regenerates at the newest SHA, finds the canonical files
-  # already current, and skips open-pr — the earlier PR is then neither
-  # updated nor invalidated. changed=false means the committed state
-  # matches a fresh deterministic regeneration, so any open
-  # automation/post-merge-status PR is by construction a no-op or a stale
-  # payload: close it as superseded. This also closes the case where main
-  # moved after the stale write landed, which a write-time source_sha
-  # rejection (the alternative interpretation) cannot reach.
-  #
-  # This job is deliberately separate from generate: it holds
-  # pull-requests: write and must never execute repository code or Cargo
-  # dependencies (the workflow treats a compromised generator or build
-  # dependency as untrusted; a persisted gh shim must never see this
-  # token). No checkout, no build — API calls only.
-  close-superseded:
-    name: Close superseded generated status PRs
-    needs: generate
-    if: needs.generate.outputs.changed == 'false'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - name: Close superseded generated status PRs
+        env:
+          CHANGED: ${{ steps.payload.outputs.changed }}
         run: |
           set -euo pipefail
-          # changed=false describes only the tree pinned to this run's event
-          # SHA. An older rerun (or an unlucky concurrency-group ordering)
-          # must not close a PR produced against a newer tree: close only
-          # when this run's SHA is still the default-branch tip. A skip is
-          # safe — the next push re-fires the healer.
-          tip=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_REF_NAME}" --jq .sha)
-          if [ "$tip" != "$GITHUB_SHA" ]; then
-            echo "::notice::run SHA ${GITHUB_SHA} is no longer the default-branch tip (${tip}); skipping closure"
-            exit 0
-          fi
-          # --head matches branch name only, including fork branches; restrict
-          # closure to same-repository PRs so a fork branch that happens to
-          # share the automation branch name is never touched.
-          # --repo is mandatory here: this job has no checkout, so implicit
-          # repository discovery cannot resolve and every `gh pr` call fails
-          # with "failed to run git: fatal: not a git repository" (run
-          # 36298260514).
-          gh pr list --repo "$GITHUB_REPOSITORY" --state open --head automation/post-merge-status \
-            --json number,isCrossRepository \
-            --jq '.[] | select(.isCrossRepository | not) | .number' |
-          while read -r pr; do
-            [ -n "$pr" ] || continue
-            gh pr close "$pr" --repo "$GITHUB_REPOSITORY" --comment "Superseded: regeneration at ${GITHUB_SHA} found the canonical generated files already current (changed=false), so this open payload is stale (#12606)."
-          done
+          [[ "$CHANGED" == false ]]
+          echo "::notice::Generated status files are already current."
 
   open-pr:
     name: Open generated status PR
@@ -289,7 +235,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      actions: write
       contents: write
       pull-requests: write
     steps:
@@ -453,7 +398,7 @@ jobs:
       # branch mutation has happened yet. Equality, not ancestry, is the
       # discriminator: the pinned event commit stays an ancestor of every later
       # tip, so a reachability test cannot tell this payload apart from a fresh
-      # one. When equality fails, a newer queued run already owns convergence.
+      # one. When equality fails, request generation again on current main.
       - name: Reject payload whose source fell behind the default branch
         id: freshness
         env:
@@ -494,19 +439,15 @@ jobs:
                   print(
                       "::notice::payload source "
                       f"{expected} no longer matches live default-branch tip {tip}; "
-                      "refusing to publish a stale proposal because a newer queued "
-                      "run owns convergence (#12606)"
+                      "refusing to publish a stale proposal. Request generation on current main (#12606)"
                   )
           PY
 
-      # Established peter-evans/create-pull-request pattern (see
-      # post-merge-corpus-ratchet.yml, version-bump.yml). A PR opened by
-      # GITHUB_TOKEN raises no pull_request events (GitHub loop prevention),
-      # so the next step explicitly dispatches CI on the branch —
-      # workflow_dispatch is the documented GITHUB_TOKEN exception — and the
-      # required checks populate on the PR head without any manual
-      # credential-backed touch (#11731; the twice-confirmed empty-commit
-      # remedy is the baseline this replaces).
+      - name: Require a freshness decision
+        env:
+          PUBLISH: ${{ steps.freshness.outputs.publish }}
+        run: '[[ "$PUBLISH" == true || "$PUBLISH" == false ]]'
+
       - name: Create generated status PR
         id: create-pr
         if: steps.freshness.outputs.publish == 'true'
@@ -538,55 +479,31 @@ jobs:
             docs/project/status/quality.md
             docs/project/ROADMAP.md
 
-      - name: Raise CI on the generated PR
-        # GITHUB_TOKEN-created PRs raise no pull_request events, so none of
-        # the required-check workflows fire and the PR sits at one GitHub-App
-        # check (#11481, #11707, twice-confirmed on #11731; #11788 then showed
-        # that ci.yml alone leaves "Perl LSP Rust Small Result",
-        # "ripr+ New Gap Gate", and "validate-title" permanently expected).
-        # workflow_dispatch is the documented GITHUB_TOKEN exception to loop
-        # prevention: dispatching each required-check workflow on the branch
-        # attaches its check runs to the PR head commit.
-        # The freshness gate is load-bearing here too: a skipped create-pr step
-        # exposes empty outputs, and an empty string is not equal to '0', so the
-        # old condition alone would dispatch CI after a refused publication.
-        if: >-
-          steps.freshness.outputs.publish == 'true' &&
-          steps.create-pr.outputs.pull-request-number != '0'
+      - name: Verify generated proposal
+        if: steps.freshness.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.create-pr.outputs.pull-request-number }}
+          CREATED_HEAD_SHA: ${{ steps.create-pr.outputs.pull-request-head-sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           BRANCH: automation/post-merge-status
-          BASE_SHA: ${{ github.sha }}
-          GENERATED_HEAD_SHA: ${{ steps.create-pr.outputs.pull-request-head-sha }}
         run: |
-          # ci.yml's workflow_dispatch declares required inputs (since #13019):
-          # the dispatched subject's exact base and head SHAs. Dispatching it
-          # bare fails with HTTP 422 "Required input 'base_sha' not provided",
-          # so the generated PR's required checks never populate (#13355).
-          # base_sha is this run's event SHA — the freshness gate above proved
-          # it equals the live default-branch tip, i.e. the generated PR's
-          # base. head_sha is the automation branch head the create-pr step
-          # just wrote, which is the same commit the --ref below dispatches.
-          # The other three workflows declare no dispatch inputs and stay bare.
-          # Keep attempting every required workflow so one transient dispatch
-          # failure cannot strand the later required checks. The final status
-          # remains failing when any dispatch failed.
-          set +e
-          failed=0
-          for workflow in ci.yml em-ci-routed-rust.yml ripr.yml pr-title-check.yml; do
-            if [ "$workflow" = ci.yml ]; then
-              if gh workflow run "$workflow" --ref "$BRANCH" \
-                -f "base_sha=$BASE_SHA" \
-                -f "head_sha=$GENERATED_HEAD_SHA"; then
-                continue
-              fi
-            elif gh workflow run "$workflow" --ref "$BRANCH"; then
-              continue
-            fi
-            echo "::error::Failed to dispatch $workflow"
-            failed=1
-          done
-          exit "$failed"
+          set -euo pipefail
+          # The generated branch is a proposal. Its own pull_request event can
+          # require approval and is the only supported admission path (#17903).
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$CREATED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          proposal="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --json number,state,baseRefName,baseRefOid,headRefOid,headRefName,isCrossRepository)"
+          if ! jq -es --arg branch "$BRANCH" --arg head "$CREATED_HEAD_SHA" --arg base "$GITHUB_SHA" \
+              --arg default "$DEFAULT_BRANCH" --argjson number "$PR_NUMBER" '
+            length == 1 and (.[0] | .number == $number and .state == "OPEN" and .isCrossRepository == false
+              and .headRefName == $branch and .headRefOid == $head
+              and .baseRefName == $default and .baseRefOid == $base)
+          ' <<< "$proposal" > /dev/null; then
+            echo "::error::Generated PR #$PR_NUMBER does not match the proposed base, branch and head"
+            exit 1
+          fi
+          echo "PR #$PR_NUMBER at $CREATED_HEAD_SHA requires native admission and review." >> "$GITHUB_STEP_SUMMARY"
 
   supersede-stale:
     name: Supersede stale generated status PR
@@ -621,8 +538,9 @@ jobs:
 
           repository = os.environ["REPOSITORY"]
           default_branch = os.environ["DEFAULT_BRANCH"]
-          marker = re.compile(r"post-merge-status: source_sha=([0-9a-f]{40})")
-          visible = re.compile(r"`([0-9a-f]{40})`")
+          marker = re.compile(r"<!-- post-merge-status: source_sha=([0-9a-f]{40}) -->")
+          branch = "automation/post-merge-status"
+          fields = "number,body,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,baseRefOid,state"
 
           def gh(*arguments: str) -> str:
               completed = subprocess.run(
@@ -640,27 +558,32 @@ jobs:
           if len(tip) != 40 or any(ch not in "0123456789abcdef" for ch in tip):
               raise SystemExit("live default-branch tip query returned an invalid object name")
 
-          open_proposals = json.loads(
-              gh(
-                  "pr", "list",
-                  "--repo", repository,
-                  "--head", "automation/post-merge-status",
-                  "--state", "open",
-                  "--json", "number,body",
-              )
-          )
+          if tip != os.environ["GITHUB_SHA"]:
+              print("Regenerated source no longer current, leaving proposals untouched.")
+              raise SystemExit(0)
+          open_proposals = json.loads(gh(
+              "pr", "list", "--repo", repository, "--head", branch,
+              "--base", default_branch, "--state", "open", "--json", fields,
+          ))
 
           closed = 0
           for proposal in open_proposals:
               number = proposal.get("number")
-              body = proposal.get("body") or ""
-              match = marker.search(body) or visible.search(body)
-              if match is None:
-                  # The source SHA is only trusted when our own template wrote
-                  # it; an unparseable body is left for reviewer attention.
-                  print(f"::warning::proposal PR #{number} exposes no source SHA; leaving it untouched")
+              sources = marker.findall(proposal.get("body") or "")
+              if not (
+                  type(number) is int and number > 0
+                  and proposal.get("state") == "OPEN"
+                  and proposal.get("isDraft") is False
+                  and proposal.get("isCrossRepository") is False
+                  and proposal.get("headRefName") == branch
+                  and re.fullmatch("[0-9a-f]{40}", proposal.get("headRefOid") or "")
+                  and proposal.get("baseRefName") == default_branch
+                  and proposal.get("baseRefOid") == tip
+                  and len(sources) == 1
+              ):
+                  print(f"no unambiguous generated proposal for #{number}, leaving it untouched")
                   continue
-              source_sha = match.group(1)
+              source_sha = sources[0]
               if source_sha == tip:
                   continue
               comparison = json.loads(gh("api", f"repos/{repository}/compare/{source_sha}...{tip}"))
@@ -668,6 +591,12 @@ jobs:
                   # Divergent or unrelated history is not provably behind main;
                   # a stale status payload is refused by the payload validator.
                   print(f"proposal PR #{number} source {source_sha} is not strictly behind {tip}; leaving untouched")
+                  continue
+              fresh = json.loads(gh(
+                  "pr", "view", str(number), "--repo", repository, "--json", fields,
+              ))
+              if fresh != proposal:
+                  print(f"proposal #{number} changed during comparison, leaving it untouched")
                   continue
               gh(
                   "pr", "close", str(number),
@@ -677,8 +606,7 @@ jobs:
                       f"Superseding this proposal: it was generated from `{source_sha}`, "
                       f"which is behind the current default-branch tip `{tip}`, and a "
                       "regeneration run at that tip found every canonical file already "
-                      "current, so no fresh proposal was needed. The next canonical-file "
-                      "drift re-fires the healer. (#12606)"
+                      "current. Request generation again for later changes. (#12606)"
                   ),
               )
               closed += 1
