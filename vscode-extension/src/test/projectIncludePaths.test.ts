@@ -3,7 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { projectIncludeArgs, projectIncludePaths } from '../projectIncludePaths';
-import { proveArguments } from '../testAdapter';
+import { failureLine, proveArguments } from '../testAdapter';
 
 const getConfiguration = vscode.workspace.getConfiguration as jest.Mock;
 const getWorkspaceFolder = vscode.workspace.getWorkspaceFolder as jest.Mock;
@@ -66,5 +66,19 @@ describe('project include paths', () => {
 
     expect(proveArguments(file, false)).toEqual([...options, file.fsPath]);
     expect(proveArguments(file, true)).toEqual([...options, '-']);
+  });
+});
+
+describe('where a failed test is marked', () => {
+  const cwd = path.resolve('/work');
+  const file = path.join(cwd, 't', 'cart.t');
+
+  test.each([
+    ["#   Failed test 'total'\n#   at t/cart.t line 15.\n#   at t/cart.t line 20.", 14],
+    [`Died at ${path.join(cwd, 'lib', 'Cart.pm')} line 3.\nfailed at ${file} line 4.`, 3],
+    ['Died at lib/Cart.pm line 3.', 0],
+    ['', 0],
+  ])('%j', (stderr, line) => {
+    expect(failureLine(stderr, file, cwd)).toBe(line);
   });
 });

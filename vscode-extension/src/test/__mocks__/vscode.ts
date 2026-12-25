@@ -367,6 +367,7 @@ export const tests = {
       failed: jest.fn(),
       skipped: jest.fn(),
       errored: jest.fn(),
+      appendOutput: jest.fn(),
       end: jest.fn(),
     })),
     dispose: jest.fn(),

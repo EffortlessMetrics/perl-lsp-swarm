@@ -599,6 +599,21 @@ export function proveArguments(testFile: vscode.Uri, isWindows: boolean): string
   return ['-v', '--nocolor', ...projectIncludeArgs(testFile), isWindows ? '-' : testFile.fsPath];
 }
 
+/**
+ * The zero-based line of the first problem that Perl reports in `testFile`, or
+ * the first line when it names none. Both failed checks and `die` end with
+ * "at FILE line N.".
+ */
+export function failureLine(stderr: string, testFile: string, cwd: string): number {
+  for (const match of stderr.matchAll(/\bat (.+?) line (\d+)\b/g)) {
+    const [, file, line] = match;
+    if (file && line && path.resolve(cwd, file) === path.resolve(testFile)) {
+      return Math.max(0, Number(line) - 1);
+    }
+  }
+  return 0;
+}
+
 export interface SubtestInfo {
   name: string;
   line: number;
@@ -824,6 +839,13 @@ export class PerlTestAdapter implements vscode.Disposable {
     killOnCancel.dispose();
     this.activeRuns.delete(cancellation);
 
+    // What the test printed, for the Test Results panel. It is a terminal, so
+    // each line also needs a carriage return.
+    const output = [result.stdout, result.stderr].filter((text) => text !== '').join('\n');
+    if (output !== '') {
+      run.appendOutput(output.replace(/\r?\n/g, '\r\n'), undefined, fileItem);
+    }
+
     if (result.outcome !== 'completed') {
       const message = new vscode.TestMessage(
         result.diagnostic ?? 'The prove process ended before producing a complete result.',
@@ -889,7 +911,8 @@ export class PerlTestAdapter implements vscode.Disposable {
         result.stderr.trim() || describeFileFailure(result.exitCode, tapResults),
       );
       if (fileItem.uri) {
-        message.location = new vscode.Location(fileItem.uri, new vscode.Position(0, 0));
+        const line = failureLine(result.stderr, filePath, cwd);
+        message.location = new vscode.Location(fileItem.uri, new vscode.Position(line, 0));
       }
       run.failed(fileItem, message, duration);
     }
