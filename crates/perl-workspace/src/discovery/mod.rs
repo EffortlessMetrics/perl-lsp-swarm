@@ -629,8 +629,8 @@ fn matching_exclude_rules(
     // Each match is four fields: the rule's file, its line, the rule and the path.
     let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == b'\0').collect();
     let mut ignored = HashSet::new();
-    for record in fields.chunks_exact(4) {
-        let (rule, path) = (record[2], bytes_to_os_string(record[3]));
+    for [_, _, rule, path] in fields.as_chunks::<4>().0 {
+        let path = bytes_to_os_string(path);
         // A rule that re-includes the path is reported too.
         if rule.starts_with(b"!") {
             continue;
