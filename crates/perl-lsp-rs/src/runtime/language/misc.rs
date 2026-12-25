@@ -3374,6 +3374,33 @@ mod tests {
     }
 
     #[cfg(feature = "workspace")]
+    #[test]
+    fn code_lens_does_not_count_references_in_a_desynchronized_document()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::default();
+        let source_uri = "file:///workspace/desync_code_lens_source.pl";
+        let caller_uri = "file:///workspace/desync_code_lens_caller.pl";
+        server.test_apply_did_open(source_uri, "sub count_me { return 1; }\n1;\n", 1)?;
+        let alone = resolve_code_lens_reference_title(&server, source_uri, "count_me")?;
+
+        let caller = "sub a { count_me(); count_me(); }\n1;\n";
+        server.test_apply_did_open(caller_uri, caller, 1)?;
+        let with_caller = resolve_code_lens_reference_title(&server, source_uri, "count_me")?;
+        assert_ne!(with_caller, alone, "vacuous baseline: caller must add to the count");
+
+        server.handle_did_change(Some(json!({
+            "textDocument": { "uri": caller_uri, "version": 2 },
+            "contentChanges": [{ "text": "x", "rangeLength": 1 }]
+        })))?;
+        assert_eq!(
+            resolve_code_lens_reference_title(&server, source_uri, "count_me")?,
+            alone,
+            "the count included text the editor no longer has"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "workspace")]
     fn resolve_code_lens_reference_title(
         server: &LspServer,
         uri: &str,
