@@ -8,7 +8,7 @@
 mod executor;
 mod provider;
 #[cfg(any(test, doctest))]
-mod test_support;
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 mod types;

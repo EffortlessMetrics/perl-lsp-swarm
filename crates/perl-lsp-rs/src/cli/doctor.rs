@@ -2886,6 +2886,7 @@ fn render_path_reports(out: &mut String, reports: &[PathReport]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execute_command::test_support::mock_status;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -3568,25 +3569,8 @@ mod tests {
     /// A synthetic non-zero exit status that decodes to exit code 1 on both
     /// platforms, so the status wording these tests assert is the wording
     /// production renders, on every CI runner.
-    ///
-    /// This deliberately does not reuse `synthetic_process_output`: its
-    /// failure case is a raw *wait status*, so on unix `from_raw(1)` is
-    /// read as signal 1 (SIGHUP) and `ExitStatus::code()` is `None`. These
-    /// tests need a child that exited with a code, not one that was
-    /// signalled, because `code()` is what `probe_status_clause` reports.
     fn synthetic_failure_status() -> std::process::ExitStatus {
-        #[cfg(unix)]
-        use std::os::unix::process::ExitStatusExt as _;
-        #[cfg(windows)]
-        use std::os::windows::process::ExitStatusExt as _;
-
-        // A unix wait status carries the exit code in the high byte.
-        #[cfg(unix)]
-        let raw = 1 << 8;
-        #[cfg(windows)]
-        let raw = 1;
-
-        std::process::ExitStatus::from_raw(raw)
+        mock_status(1)
     }
 
     #[test]
@@ -4767,34 +4751,13 @@ mod tests {
         stderr: &[u8],
         success: bool,
     ) -> std::process::Output {
-        #[cfg(unix)]
-        use std::os::unix::process::ExitStatusExt as _;
-        #[cfg(windows)]
-        use std::os::windows::process::ExitStatusExt as _;
-
-        #[cfg(windows)]
-        let status = std::process::ExitStatus::from_raw(u32::from(!success));
-        #[cfg(unix)]
-        let status = std::process::ExitStatus::from_raw(i32::from(!success));
-
-        std::process::Output { status, stdout: stdout.to_vec(), stderr: stderr.to_vec() }
+        cargo_exit_output(stdout, stderr, u8::from(!success))
     }
 
-    // Literal exit codes are encoded as native wait statuses; unlike
-    // synthetic_process_output(false), exit 29 is not signal 29 on Unix.
+    // Literal exit codes, not raw wait statuses: exit 29 is not signal 29.
     fn cargo_exit_output(stdout: &[u8], stderr: &[u8], exit_code: u8) -> std::process::Output {
-        #[cfg(unix)]
-        use std::os::unix::process::ExitStatusExt as _;
-        #[cfg(windows)]
-        use std::os::windows::process::ExitStatusExt as _;
-
-        #[cfg(unix)]
-        let raw = i32::from(exit_code) << 8;
-        #[cfg(windows)]
-        let raw = u32::from(exit_code);
-
         std::process::Output {
-            status: std::process::ExitStatus::from_raw(raw),
+            status: mock_status(i32::from(exit_code)),
             stdout: stdout.to_vec(),
             stderr: stderr.to_vec(),
         }
@@ -5082,20 +5045,19 @@ mod tests {
 
     #[test]
     fn cargo_probe_preserves_abnormal_process_status() -> TestResult {
+        // An exit code cannot represent a signal, so take the status from a
+        // child that really was terminated by SIGTERM.
         #[cfg(unix)]
-        use std::os::unix::process::ExitStatusExt as _;
+        let (status, expected, forbidden) = (
+            std::process::Command::new("/bin/sh").args(["-c", "kill -TERM $$"]).status()?,
+            "signal: 15",
+            "exit code 0",
+        );
+        // -1073741502 is the signed form of NTSTATUS 0xc0000142.
         #[cfg(windows)]
-        use std::os::windows::process::ExitStatusExt as _;
-
-        #[cfg(unix)]
-        let (raw, expected, forbidden) = (15, "signal: 15", "exit code 0");
-        #[cfg(windows)]
-        let (raw, expected, forbidden) = (0xc0000142, "0xc0000142", "-1073741502");
-        let output = std::process::Output {
-            status: std::process::ExitStatus::from_raw(raw),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        };
+        let (status, expected, forbidden) =
+            (mock_status(-1_073_741_502), "0xc0000142", "-1073741502");
+        let output = std::process::Output { status, stdout: Vec::new(), stderr: Vec::new() };
         let report = environment_with_cargo(cargo_report_from_output(
             FLAVOR_NATIVE_SHELL,
             PathBuf::from("resolved-cargo"),
@@ -5243,11 +5205,7 @@ mod tests {
                 Ok(synthetic_process_output(b"unterminated", b"provider detail", success)),
             );
             let error = report.error.as_ref().ok_or("malformed record lost its error")?.detail();
-            #[cfg(unix)]
-            let failed_status = "signal: 1";
-            #[cfg(windows)]
-            let failed_status = "exit code 1";
-            let expected_status = if success { "exit code 0" } else { failed_status };
+            let expected_status = if success { "exit code 0" } else { "exit code 1" };
             if report.status != STATUS_PROBE_ERROR
                 || report.path.is_some()
                 || !error.contains("shell cargo probe omitted its NUL record terminator")
