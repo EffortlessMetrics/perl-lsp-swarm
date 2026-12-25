@@ -82,7 +82,9 @@ pub(super) struct RaisedException {
 impl RaisedException {
     /// Parse `\x1eraised <sub or -> <message in hex>`.
     pub(super) fn parse(record: &str) -> Option<Self> {
-        let (function, message) = record.split_once(REPORT_PREFIX)?.1.split_once(' ')?;
+        let report = record.split_once(REPORT_PREFIX)?.1;
+        // The reader trims records, so an empty message leaves no second space.
+        let (function, message) = report.split_once(' ').unwrap_or((report, ""));
         let digits = message.trim_end().as_bytes();
         let bytes = digits
             .chunks(2)
@@ -123,10 +125,12 @@ mod tests {
                 message: "bad arg\n\tby".to_string()
             })
         );
-        assert_eq!(
-            RaisedException::parse("\x1eraised - "),
-            Some(RaisedException { function: String::new(), message: String::new() })
-        );
+        for text in ["\x1eraised - ", "\x1eraised -"] {
+            assert_eq!(
+                RaisedException::parse(text),
+                Some(RaisedException { function: String::new(), message: String::new() })
+            );
+        }
         for text in ["\x1eraised main::f 6g", "raised - 61", "main::(a.pl:1):\t1"] {
             assert_eq!(RaisedException::parse(text), None, "{text}");
         }

@@ -119,6 +119,21 @@ impl Program {
         Ok(self.session.evaluate_expression(expression, frame)?.0)
     }
 
+    /// The Locals view, as `name=value`.
+    fn locals(&mut self) -> TestResult<Vec<String>> {
+        let frame = self.frames()?.first().ok_or("no frame")?["id"].clone();
+        let scopes = self.request("scopes", json!({ "frameId": frame }))?;
+        let scopes = scopes["scopes"].as_array().ok_or("no scopes")?.clone();
+        let locals = scopes.iter().find(|scope| scope["name"] == "Locals").ok_or("no Locals")?;
+        let reference = locals["variablesReference"].clone();
+        let body = self.request("variables", json!({ "variablesReference": reference }))?;
+        let describe = |variable: &Value| {
+            let text = |key: &str| variable[key].as_str().unwrap_or_default().to_string();
+            format!("{}={}", text("name"), text("value"))
+        };
+        Ok(body["variables"].as_array().ok_or("no variables")?.iter().map(describe).collect())
+    }
+
     fn exception(&mut self) -> TestResult<String> {
         let thread = self.thread()?;
         let body = self.request("exceptionInfo", json!({ "threadId": thread }))?;
@@ -154,6 +169,54 @@ print \"unreachable\\n\";
     Ok(())
 }
 
+/// The debugger is entered from its own handler, whose variables must not show.
+#[test]
+fn the_locals_view_shows_the_programs_variables() -> TestResult {
+    let source = "\
+sub earlier { my $gone = 1; }
+sub named { my $in_named = shift; warn \"w\\n\"; earlier(); return $in_named; }
+my $anonymous = sub { my $in_anonymous = shift; warn \"w\\n\"; };
+my $top = 5;
+earlier();
+warn \"w\\n\";
+named(6);
+$anonymous->(7);
+die \"d\\n\";
+";
+    let filters = ["die", "warn"];
+    let Some(mut program) = Program::run(source, &filters, &[])? else { return Ok(()) };
+    for (line, variable) in [(6, "$top=5"), (2, "$in_named=6"), (3, "$in_anonymous=7")] {
+        assert_eq!(program.events()?, ["exception"]);
+        assert_eq!(program.frames()?[0]["line"], line);
+        let locals = program.locals()?;
+        assert!(locals.iter().any(|local| local == variable), "line {line}: {locals:?}");
+        assert!(!locals.iter().any(|local| local.starts_with("$OUT")), "line {line}: {locals:?}");
+
+        // The next, ordinary stop must be right too.
+        program.control("next")?;
+        assert_eq!(program.events()?, ["step"]);
+        let locals = program.locals()?;
+        let expected = if line == 3 { "$top=5" } else { variable };
+        assert!(locals.iter().any(|local| local == expected), "after {line}: {locals:?}");
+        program.control("continue")?;
+    }
+    assert_eq!(program.events()?, ["exception"]);
+    let locals = program.locals()?;
+    assert!(locals.iter().any(|local| local == "$top=5"), "{locals:?}");
+    Ok(())
+}
+
+/// Stopping at a warning must not change what the program sees.
+#[test]
+fn a_warning_leaves_the_programs_error_variables_alone() -> TestResult {
+    let source = "$@ = 'kept'; $! = 5; warn \"w\\n\"; print $@, $! + 0, \"\\n\";\n";
+    let Some(mut program) = Program::run(source, &["warn"], &[])? else { return Ok(()) };
+    assert_eq!(program.events()?, ["exception"]);
+    program.control("continue")?;
+    assert_eq!(program.next_events()?.0, "kept5\n");
+    Ok(())
+}
+
 #[test]
 fn a_die_the_program_catches_does_not_stop() -> TestResult {
     let source = "\
@@ -184,6 +247,7 @@ fn every_kind_of_uncaught_exception_stops_once() -> TestResult {
             2,
             "E: text",
         ),
+        ("package E; use overload '\"\"' => sub { '' };\ndie bless [];\n", 2, ""),
     ] {
         let Some(mut program) = Program::run(source, &["die"], &[])? else { return Ok(()) };
         assert_eq!(program.events().map_err(|error| format!("{source}: {error}"))?, ["exception"]);
@@ -193,6 +257,17 @@ fn every_kind_of_uncaught_exception_stops_once() -> TestResult {
         program.control("continue")?;
         assert_eq!(program.events()?.last().map(String::as_str), Some("terminated"), "{source}");
     }
+
+    // Perl turns the object into text once more to print it, and dies there too.
+    let source = "package E; use overload '\"\"' => sub { die \"x\\n\" };\ndie bless [];\n";
+    let Some(mut program) = Program::run(source, &["die"], &[])? else { return Ok(()) };
+    for (line, message) in [(2, ""), (1, "x")] {
+        assert_eq!(program.events()?, ["exception"]);
+        assert_eq!(program.frames()?[0]["line"], line);
+        assert_eq!(program.exception()?, message);
+        program.control("continue")?;
+    }
+    assert_eq!(program.events()?, ["exited 255", "terminated"]);
 
     // `require` raises the exception of the file it loads a second time.
     let source = "use FindBin;\nuse lib $FindBin::Bin;\nrequire Broken;\n";

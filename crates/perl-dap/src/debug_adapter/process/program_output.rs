@@ -137,6 +137,7 @@ const PRELUDE: &str = r#"BEGIN {
     # Name the exception to the adapter, just before the stop it belongs to.
     my $report = sub {
         my ($message, $sub) = @_;    # No sub in the main program.
+        local $@;
         $message = eval { substr("$message", 0, 4096) };
         $message = '' if !defined $message;
         utf8::downgrade($message, 1) or utf8::encode($message);
@@ -155,6 +156,10 @@ const PRELUDE: &str = r#"BEGIN {
         # @DB::args that perl5db is using.
         my @from = caller;
         return $tell->(@_) if $from[1] =~ /(?:perl5db|dumpvar)\.pl(?::\d+\])?\z/;
+
+        # Leaving with `goto` makes DB::DB the current sub, so keep the real one
+        # for the adapter's Locals query.
+        $dap_raised_in = $sub;
 
         # Turning an object into text can run the program's code, which a step
         # must not enter. Perl adds the place to an object only now, and would
@@ -179,6 +184,8 @@ const PRELUDE: &str = r#"BEGIN {
         # `require` raises the exception of a failed file again, with more text.
         return if defined $last_death && !ref $_[0] && index($_[0], $last_death) == 0;
         $last_death = ref $_[0] ? undef : $_[0];
+
+        $dap_raised_in = $sub;
 
         # Turning an exception object into text can run the program's code.
         $single = 0;
