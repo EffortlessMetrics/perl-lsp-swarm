@@ -658,7 +658,7 @@ fn check_two_arg_open(name: &str, args: &[Node], node: &Node, diagnostics: &mut 
 /// - `"-"`, `"<-"`, `">-"`: standard input or output, which only the
 ///   two-argument form can express.
 /// - `"-|"`, `"|-"`: fork with a pipe to the child, with no command.
-fn opens_no_named_file(mode: &Node) -> bool {
+pub(crate) fn opens_no_named_file(mode: &Node) -> bool {
     match &mode.kind {
         NodeKind::String { value, .. } => {
             let text = value.trim_matches(['"', '\'']).trim();
