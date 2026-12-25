@@ -201,7 +201,7 @@ fn replay(scenario: Scenario, first_read: Option<usize>) -> TestResult {
     let (consumed, observed) = sync_channel(1);
     let resume_after_context =
         (scenario == Scenario::AlreadyResumed).then(|| adapter.session.clone());
-    adapter.start_output_reader_with(PathBuf::from("/tmp"), move |pipe| {
+    adapter.start_output_reader_with(PathBuf::from("/tmp"), None, move |pipe| {
         Box::new(ChunkedPipe {
             pipe,
             sizes: sizes.into_iter(),
