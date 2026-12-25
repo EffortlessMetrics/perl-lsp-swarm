@@ -4,24 +4,24 @@
       "name": "manual_editor_smoke",
       "owner": "perl-lsp-ux-tests",
       "state": "tracked",
-      "workflow_count": 75
+      "workflow_count": 77
     },
     {
       "name": "first_five_minutes_harness",
       "owner": "perl-lsp-ux-tests",
       "state": "tracked",
-      "workflow_count": 76
+      "workflow_count": 79
     },
     {
       "name": "issue_burndown_regression_guard",
       "owner": "perl-lsp-ux-tests",
       "state": "tracked",
-      "workflow_count": 66
+      "workflow_count": 69
     }
   ],
   "harness": {
     "crate": "crates/perl-lsp-ux-tests",
-    "scenario_count": 79,
+    "scenario_count": 82,
     "scenario_files": [
       "crates/perl-lsp-ux-tests/tests/ux_scenario_01_simple_file.rs",
       "crates/perl-lsp-ux-tests/tests/ux_scenario_02_missing_perltidy.rs",
@@ -36,6 +36,7 @@
       "crates/perl-lsp-ux-tests/tests/ux_scenario_11_hover.rs",
       "crates/perl-lsp-ux-tests/tests/ux_scenario_12_diagnostics_strict.rs",
       "crates/perl-lsp-ux-tests/tests/ux_scenario_13_document_symbols.rs",
+      "crates/perl-lsp-ux-tests/tests/ux_scenario_14_begin_inc_conformance.rs",
       "crates/perl-lsp-ux-tests/tests/ux_scenario_14_inc_conformance.rs",
       "crates/perl-lsp-ux-tests/tests/ux_scenario_15_workspace_symbols.rs",
       "crates/perl-lsp-ux-tests/tests/ux_scenario_16_workspace_folder_removal.rs",
@@ -93,6 +94,7 @@
       "crates/perl-lsp-ux-tests/tests/ux_scenario_60_gated_multiline_constructor_inline_completion_quality.rs",
       "crates/perl-lsp-ux-tests/tests/ux_scenario_61_package_boundary_receiver_inline_completion_quality.rs",
       "crates/perl-lsp-ux-tests/tests/ux_scenario_62_project_test_assertion_inline_completion_quality.rs",
+      "crates/perl-lsp-ux-tests/tests/ux_scenario_63_inline_completion_position_encoding_guard.rs",
       "crates/perl-lsp-ux-tests/tests/ux_scenario_63_project_control_flow_inline_completion_quality.rs",
       "crates/perl-lsp-ux-tests/tests/ux_scenario_64_project_constructor_inline_completion_quality.rs",
       "crates/perl-lsp-ux-tests/tests/ux_scenario_65_project_dbi_receiver_inline_completion_quality.rs",
@@ -101,7 +103,8 @@
       "crates/perl-lsp-ux-tests/tests/ux_scenario_67_golden_editor_workload.rs",
       "crates/perl-lsp-ux-tests/tests/ux_scenario_68_strict_warnings_guided_edit.rs",
       "crates/perl-lsp-ux-tests/tests/ux_scenario_69_dancer2_provider_cutover.rs",
-      "crates/perl-lsp-ux-tests/tests/ux_scenario_70_htmx_server_header_workflows.rs"
+      "crates/perl-lsp-ux-tests/tests/ux_scenario_70_htmx_server_header_workflows.rs",
+      "crates/perl-lsp-ux-tests/tests/ux_scenario_71_completion_during_indexing.rs"
     ]
   },
   "integration_points": {
@@ -110,20 +113,9 @@
     "release_lane": "just ux-tests-full",
     "status_update": "cargo xtask update-status --only quality"
   },
-  "known_blockers": [
-    {
-      "component": "module_resolution",
-      "disposition": "not_proven",
-      "failure_class": "provider_regression",
-      "issue": 10015,
-      "owner": "@maintainer",
-      "route": "provider_fix",
-      "state": "active",
-      "test_name": "ux_scenario_14_inc_conformance::scenario_14_findbin_relative"
-    }
-  ],
+  "known_blockers": [],
   "receipt_kind": "measured_status",
-  "schema_version": 1,
+  "schema_version": "editor_ux.v1",
   "scorecard": "editor_ux",
   "top_line_metrics": [
     {
