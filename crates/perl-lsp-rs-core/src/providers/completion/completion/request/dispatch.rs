@@ -699,7 +699,7 @@ fn complete_general_context(
         }
     }
 
-    snippets::add_snippet_completions(completions, context);
+    snippets::add_snippet_completions(completions, context, source);
     if is_cancelled() {
         return CompletionFlow::Cancelled;
     }

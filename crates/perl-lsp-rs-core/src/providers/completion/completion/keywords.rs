@@ -196,9 +196,9 @@ fn keyword_doc(keyword: &str) -> Option<&'static str> {
 /// named `sub NAME { }` is not a term after `=>` or another value operator.
 ///
 /// When the replaced word is already followed by `(` on the same line, as in
-/// editing `if ($x)` to `while ($x)`, the condition-taking keywords insert the
-/// bare word: their snippets would add a second condition before the existing
-/// one.
+/// editing `if ($x)` to `while ($x)`, the condition-taking keywords (see
+/// [`takes_condition`]) insert the bare word: their snippets would add a second
+/// condition before the existing one.
 pub fn add_keyword_completions(
     completions: &mut Vec<CompletionItem>,
     context: &CompletionContext,
@@ -210,9 +210,7 @@ pub fn add_keyword_completions(
     for &keyword in keywords {
         if keyword.starts_with(&context.prefix) {
             let (insert_text, snippet) = match keyword {
-                "if" | "elsif" | "unless" | "while" | "for" | "foreach" if paren_follows => {
-                    (keyword, false)
-                }
+                _ if paren_follows && takes_condition(keyword) => (keyword, false),
                 "sub" if in_expression_position => ("sub {\n    $0\n}", true),
                 "sub" => ("sub ${1:name} {\n    $0\n}", true),
                 "if" => ("if ($1) {\n    $0\n}", true),
@@ -259,8 +257,13 @@ pub fn add_keyword_completions(
     }
 }
 
+/// Keywords whose snippets open with their own parenthesized condition.
+pub(super) fn takes_condition(keyword: &str) -> bool {
+    matches!(keyword, "if" | "elsif" | "unless" | "until" | "while" | "for" | "foreach")
+}
+
 /// Whether `(` follows `edit_end`, skipping spaces and tabs but not line breaks.
-fn condition_paren_follows(source: &str, edit_end: usize) -> bool {
+pub(super) fn condition_paren_follows(source: &str, edit_end: usize) -> bool {
     source.get(edit_end..).is_some_and(|rest| rest.trim_start_matches([' ', '\t']).starts_with('('))
 }
 
@@ -356,7 +359,7 @@ mod tests {
     /// a second `(...)` and an empty block before it.
     #[test]
     fn condition_keywords_before_an_existing_paren_insert_the_bare_word() {
-        for keyword in ["if", "elsif", "unless", "while", "for", "foreach"] {
+        for keyword in ["if", "elsif", "unless", "until", "while", "for", "foreach"] {
             for gap in ["", " ", " \t "] {
                 let source = format!("{keyword}{gap}($x) {{ 1 }}");
                 let item = completion_in(&source, keyword.len(), keyword);

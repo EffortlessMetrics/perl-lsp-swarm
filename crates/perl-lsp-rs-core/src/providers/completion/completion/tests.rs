@@ -10915,3 +10915,60 @@ fn mid_token_use_cached_module_end_control() -> Result<(), Box<dyn std::error::E
         "external module",
     )
 }
+
+/// #19836: retyping a condition keyword in front of its existing condition
+/// must leave the condition alone, with the cursor anywhere in the word. Every
+/// item labelled with the keyword (the keyword producer and, for `until`, the
+/// built-in snippet) must apply as the bare word.
+#[test]
+fn condition_keyword_completion_before_existing_paren_keeps_the_condition()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut failures = Vec::new();
+    for keyword in ["if", "unless", "until", "while", "for", "foreach"] {
+        for split in [1, keyword.len()] {
+            let prefix = "my $x = 1;\n";
+            let source = format!("{prefix}{keyword} ($x) {{ 1 }}\n");
+            let position = prefix.len() + split;
+            let mut parser = Parser::new(&source);
+            let ast = parser.parse()?;
+            let provider = CompletionProvider::new(&ast);
+            let items = provider.get_completions(&source, position);
+            let labelled: Vec<_> = items.iter().filter(|item| item.label == keyword).collect();
+            if labelled.is_empty() {
+                failures.push(format!("{keyword} at {split}: no `{keyword}` item"));
+            }
+            for item in labelled {
+                let (start, end) = item.text_edit_range.ok_or("missing keyword edit")?;
+                let replacement = item.insert_text.as_deref().ok_or("missing insert text")?;
+                let mut applied = source.clone();
+                applied.replace_range(start..end, replacement);
+                if applied != source || item.insert_text_format.is_snippet() {
+                    failures.push(format!("{keyword} at {split}: applied={applied:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "condition doubled:\n{}", failures.join("\n"));
+    Ok(())
+}
+
+/// Control: with no `(` after the word, the block snippets are still offered.
+#[test]
+fn condition_keyword_completion_without_paren_keeps_block_snippets()
+-> Result<(), Box<dyn std::error::Error>> {
+    for keyword in ["while", "until"] {
+        let source = format!("my $x = 1;\n{keyword}\n");
+        let position = source.len() - 1;
+        let mut parser = Parser::new(&source);
+        let ast = parser.parse()?;
+        let provider = CompletionProvider::new(&ast);
+        let items = provider.get_completions(&source, position);
+        let item = must_some_with(
+            items.iter().find(|item| item.label == keyword),
+            "block snippet offered without a following paren",
+        );
+        assert!(item.insert_text_format.is_snippet(), "{keyword}: {item:?}");
+        assert!(must_some(item.insert_text.as_deref()).starts_with(&format!("{keyword} (")));
+    }
+    Ok(())
+}

@@ -217,13 +217,15 @@ outcome_owner = "#10230"
 # identity, completeness, and migration ceilings remain current.
 # Re-anchor 2026-12-25 (#19836): `add_keyword_completions` in the scanned
 # `completion/keywords.rs` now takes `source` and inserts the bare keyword for
-# `if`/`elsif`/`unless`/`while`/`for`/`foreach` when `(` already follows the
-# replaced word on the same line; request dispatch passes `source`. The keyword
-# producer row, its `&mut Vec<CompletionItem>` append channel and its single push
-# are unchanged. The same 41 files, 60 producers and 18 classes remain current.
+# `if`/`elsif`/`unless`/`until`/`while`/`for`/`foreach` when `(` already follows
+# the replaced word on the same line. `add_snippet_completions` in the scanned
+# `completion/snippets.rs` also takes `source` and skips its `until` block
+# snippet in that case; request dispatch passes `source` to both. The keyword and
+# snippet producer rows, their `&mut Vec<CompletionItem>` append channels and
+# their single pushes are unchanged. The same 41 files, 60 producers and 18 classes remain current.
 # This is a source re-audit of changed insert text, not a claim that completion
 # behavior is unchanged.
-source_digest = "sha256:4ff032645050401b8d61e09d74e2588987418571cffe737e29a1080cc2b83263"
+source_digest = "sha256:bc43ce4e981b2fac2e457ee45a82429d3fe51b4fd42b80e981ff4deb44d0eb01"
 
 [[delegations]]
 module = "dancer2"
