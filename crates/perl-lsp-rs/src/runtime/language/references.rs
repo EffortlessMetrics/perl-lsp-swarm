@@ -983,7 +983,7 @@ impl LspServer {
                     // Scheduler-side warm-up keeps interactive reads off the four shared
                     // read workers (#16700); this path covers direct/test handlers.
                     #[cfg(feature = "workspace")]
-                    if !crate::runtime::workspace::references_warmup_already_waited() {
+                    if !crate::runtime::readiness::references_warmup_already_waited() {
                         let references_cancelled =
                             || typed_request_id.as_ref().is_some_and(|id| self.is_cancelled(id));
                         let _ = self.check_index_readiness_with_cancellation(

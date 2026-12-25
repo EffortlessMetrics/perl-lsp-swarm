@@ -782,6 +782,25 @@ fn notify_workspace_readiness_receipt(receipt: Value, observer_id: Option<u64>) 
 #[cfg(not(any(test, feature = "expose_lsp_test_api")))]
 fn notify_workspace_readiness_receipt(_receipt: Value, _observer_id: Option<u64>) {}
 
+#[cfg(feature = "workspace")]
+thread_local! {
+    static REFERENCES_WARMUP_ALREADY_WAITED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// References warm-up ran on the scheduler path before this handler acquired
+/// a read worker (#16700). Owned here, beside the readiness wait it elides, so
+/// the generic scheduler layer does not import the workspace module.
+#[cfg(feature = "workspace")]
+pub(in crate::runtime) fn set_references_warmup_already_waited(elided: bool) {
+    REFERENCES_WARMUP_ALREADY_WAITED.with(|flag| flag.set(elided));
+}
+
+#[cfg(feature = "workspace")]
+pub(in crate::runtime) fn references_warmup_already_waited() -> bool {
+    REFERENCES_WARMUP_ALREADY_WAITED.with(|flag| flag.get())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

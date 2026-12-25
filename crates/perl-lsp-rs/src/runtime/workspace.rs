@@ -47,8 +47,6 @@ use perl_workspace::ignore::is_skipped_dir_name;
 use perl_workspace::workspace_index::{
     DegradationReason, EarlyExitReason, IndexState, ResourceKind, SymbolKind,
 };
-#[cfg(feature = "workspace")]
-use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(feature = "workspace")]
 use std::io::Read;
@@ -417,23 +415,6 @@ fn hold_index_discovery_for_stdio_proof() -> bool {
         tracing::warn!("stdio proof index gate timed out");
     }
     true
-}
-
-#[cfg(feature = "workspace")]
-thread_local! {
-    static REFERENCES_WARMUP_ALREADY_WAITED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// References warm-up ran on the scheduler path before this handler acquired
-/// a read worker (#16700).
-#[cfg(feature = "workspace")]
-pub(in crate::runtime) fn set_references_warmup_already_waited(elided: bool) {
-    REFERENCES_WARMUP_ALREADY_WAITED.with(|flag| flag.set(elided));
-}
-
-#[cfg(feature = "workspace")]
-pub(in crate::runtime) fn references_warmup_already_waited() -> bool {
-    REFERENCES_WARMUP_ALREADY_WAITED.with(|flag| flag.get())
 }
 
 #[cfg(feature = "workspace")]

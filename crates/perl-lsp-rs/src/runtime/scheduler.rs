@@ -57,7 +57,7 @@ use tokio::task::JoinSet;
 #[cfg(feature = "workspace")]
 use crate::runtime::readiness::references_index_readiness_policy;
 #[cfg(feature = "workspace")]
-use crate::runtime::workspace::set_references_warmup_already_waited;
+use crate::runtime::readiness::set_references_warmup_already_waited;
 
 use super::{LspServer, outbound::OutboundSender};
 
