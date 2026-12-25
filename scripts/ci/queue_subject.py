@@ -439,9 +439,18 @@ def bound_admission(n, head, source_id, enqueued_at, workflow_id):
     # the live metadata reads cover later edits. Among the rest, never fall
     # back to an older success when the newest one failed or is incomplete.
     enqueued = utc_time(enqueued_at)
-    prior = [c for c in rows if utc_time(c.get("started_at")) <= enqueued]
+    prior = []
+    for row in rows:
+        started = utc_time(row.get("started_at"))
+        if started <= enqueued:
+            prior.append((started, row))
     require(prior, f"PR #{n} has no admission started before enqueue")
-    check = max(prior, key=lambda c: c["id"])
+    # IDs identify checks, but do not establish which one started last.
+    latest, check = max(prior, key=lambda item: item[0])
+    require(
+        sum(start == latest for start, _ in prior) == 1,
+        f"PR #{n} has ambiguous admission start times",
+    )
     require(type(check["id"]) is int and check["id"] > 0, "invalid check id")
     job = repository_api(f"actions/jobs/{check['id']}")
     require(
@@ -462,8 +471,8 @@ def bound_admission(n, head, source_id, enqueued_at, workflow_id):
         workflow_id=workflow_id,
     )
     require(
-        utc_time(check["completed_at"]) <= enqueued,
-        f"PR #{n} admission must have completed on this head before enqueue",
+        latest <= utc_time(check["completed_at"]) <= enqueued,
+        f"PR #{n} admission completion must be at or after its start and at or before enqueue",
     )
     return proof
 

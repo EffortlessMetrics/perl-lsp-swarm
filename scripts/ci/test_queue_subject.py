@@ -152,9 +152,10 @@ class NativeSubject(unittest.TestCase):
         self.work = self.source
         self.group()
 
-    def register_admission(self, n, head, src):
+    def register_admission(self, n, head, src, *, serial=None, **outcome):
         base = f"repos/{REPO}"
-        job, run = 200 + n, 100 + n
+        serial = n if serial is None else serial
+        job, run = 200 + serial, 100 + serial
         link = f"https://github.com/{REPO}/actions/runs/{run}/job/{job}"
         check_url = f"https://api.github.com/{base}/check-runs/{job}"
         ok = dict(
@@ -164,6 +165,7 @@ class NativeSubject(unittest.TestCase):
             started_at="2026-12-12T00:59:00Z",
             completed_at="2026-12-12T01:00:00Z",
         )
+        ok.update(outcome)
         check = dict(
             ok,
             app={"id": 15368},
@@ -173,7 +175,9 @@ class NativeSubject(unittest.TestCase):
             details_url=link,
             check_suite={"id": run + 3},
         )
-        self.admissions[f"commits/{head}/check-runs"] = {"total_count": 1, "check_runs": [check]}
+        page = self.admissions.setdefault(f"commits/{head}/check-runs", {"total_count": 0, "check_runs": []})
+        page["check_runs"].append(check)
+        page["total_count"] += 1
         detail = dict(
             ok,
             name=subject.RESULT,
@@ -204,6 +208,7 @@ class NativeSubject(unittest.TestCase):
             display_title=f"Admission PR {n} @ {head}",
             path=subject.WORKFLOW,
         )
+        return check
 
     def group(self, base=None, group=None):
         base = base or self.base
@@ -452,6 +457,7 @@ class NativeSubject(unittest.TestCase):
         for target, key, val in (
             (check, "app", {"id": 1}),
             (check, "conclusion", "skipped"),
+            (check, "details_url", "https://example.invalid"),
             (run, "event", "workflow_dispatch"),
             (run, "path", "other.yml"),
             (run, "display_title", f"Admission PR 8 @ {self.first}"),
@@ -465,18 +471,21 @@ class NativeSubject(unittest.TestCase):
         ):
             with self.subTest(key=key), patch.dict(target, {key: val}):
                 self.invoke(1)
-        with patch.dict(page, check_runs=[check, dict(check, id=206)], total_count=2):
-            self.invoke()
-            with patch.dict(check, status="in_progress"):
-                self.invoke(1)
+        self.register_admission(7, self.first, 9901, serial=6, started_at="2026-12-12T00:58:00Z")
+        self.invoke()
+        with patch.dict(check, status="in_progress"):
+            self.invoke(1)
 
     def test_admission_started_after_enqueue_is_ignored(self):
         initial = self.invoke()
         page = self.admissions[f"commits/{self.first}/check-runs"]
         (check,) = page["check_runs"]
-        late = dict(check, id=999, check_suite={"id": 998}, started_at="2026-12-12T01:01:01Z")
+        late = self.register_admission(
+            7, self.first, 9901, serial=9,
+            started_at="2026-12-12T01:01:01Z", completed_at="2026-12-12T01:02:00Z",
+        )
         for fields in (
-            {"completed_at": "2026-12-12T01:02:00Z"},
+            {},
             {"status": "in_progress", "conclusion": None, "completed_at": None},
             {"conclusion": "failure"},
             {"check_suite": check["check_suite"]},  # a rerun of the selected admission
@@ -484,32 +493,53 @@ class NativeSubject(unittest.TestCase):
             rows = [check, dict(late, **fields)]
             with self.subTest(fields=fields), patch.dict(page, check_runs=rows, total_count=2):
                 self.assertEqual(self.invoke(), initial)
-        with patch.dict(page, check_runs=[late]):
+        with patch.dict(page, check_runs=[late], total_count=1):
             self.assertIn("no admission started before enqueue", self.invoke(1))
+
+    def test_admission_start_order_wins_over_id_and_listing_order(self):
+        page = self.admissions[f"commits/{self.first}/check-runs"]
+        self.register_admission(
+            7, self.first, 9901, serial=6,
+            started_at="2026-12-12T01:00:01Z", completed_at=self.entries[7]["mergeQueueEntry"]["enqueuedAt"],
+        )
+        for _ in range(2):
+            self.assertEqual(self.invoke()["members"][0]["admission"], {"job": 206, "run": 106, "attempt": 1})
+            page["check_runs"].reverse()
+
+    def test_ambiguous_latest_start_is_refused(self):
+        self.register_admission(7, self.first, 9901, serial=6)
+        self.assertIn("ambiguous", self.invoke(1))
+
+    def test_completion_before_start_is_refused(self):
+        self.register_admission(7, self.first, 9901, serial=9, started_at="2026-12-12T01:00:01Z")
+        self.assertIn("completion", self.invoke(1))
 
     def test_newest_admission_before_enqueue_is_never_bypassed(self):
         page = self.admissions[f"commits/{self.first}/check-runs"]
         (check,) = page["check_runs"]
-        # The older success stays usable, so only the selection can refuse these.
+        # The older success has the higher ID and stays usable throughout.
         for fields in (
             {"conclusion": "failure"},
             {"conclusion": "cancelled"},
             {"status": "in_progress", "conclusion": None, "completed_at": None},
             {"completed_at": "bad"},
-            {"details_url": "https://example.invalid"},
-            {"started_at": "2026-12-12T01:01:00Z", "conclusion": "failure"},  # inclusive boundary
+            {
+                "started_at": self.entries[7]["mergeQueueEntry"]["enqueuedAt"],
+                "status": "in_progress", "conclusion": None, "completed_at": None,
+            },
         ):
-            newest = dict(check, id=250, check_suite={"id": 251}, **fields)
-            # A later rerun in the same suite must not hide the failed attempt.
-            rerun = dict(newest, id=300, started_at="2026-12-12T01:01:30Z")
-            job = dict(self.admissions["actions/jobs/207"], **{k: newest[k] for k in ("id", "status")})
-            for rows in ([check, newest], [check, newest, rerun]):
-                with (
-                    self.subTest(fields=fields, rows=len(rows)),
-                    patch.dict(page, check_runs=rows, total_count=len(rows)),
-                    patch.dict(self.admissions, {"actions/jobs/250": job}),
-                ):
-                    self.invoke(1)
+            outcome = dict(started_at="2026-12-12T01:00:01Z", completed_at="2026-12-12T01:00:50Z")
+            outcome.update(fields)
+            with self.subTest(fields=fields), patch.dict(page, check_runs=[check], total_count=1):
+                newest = self.register_admission(7, self.first, 9901, serial=6, **outcome)
+                self.invoke(1)
+                # A later rerun in the same suite must not hide the failed attempt.
+                rerun = dict(
+                    newest, id=300, started_at="2026-12-12T01:01:30Z",
+                    status="completed", conclusion="success", completed_at="2026-12-12T01:02:00Z",
+                )
+                page.update(check_runs=[check, newest, rerun], total_count=3)
+                self.invoke(1)
 
     def test_missing_or_invalid_times_refuse(self):
         page = self.admissions[f"commits/{self.first}/check-runs"]

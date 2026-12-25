@@ -27,10 +27,12 @@ fresh reads before and after selected work. Its top-level `head` is P or G,
 `tree` identifies the checked-out commit's tree, and `members[].head` is H.
 Each group member also carries `queue_entry`, `commit`, `enqueued_at` and the
 native admission run, attempt and job. Read-only Actions and Checks access
-links the newest Result on that H that started no later than `enqueued_at` to
-its job, suite, workflow path, PR number, source repository and completion time
-before entry. If that Result failed or was unfinished at entry, an older success
-never replaces it. A Result that started after entry, such as one from a label,
+links the Result on H with the latest `started_at` no later than `enqueued_at`
+to its job, suite, workflow path, PR number and source repository. The latest
+start must be unique. Check IDs and listing order do not break ties. Completion
+must fall between start and enqueue, inclusive. If that Result failed or was
+unfinished at entry, an older success never replaces it.
+A Result that started after entry, such as one from a label,
 title or body event on a queued PR, is ignored. The live metadata reads still
 apply to that edit. An incomplete check listing or a missing or invalid
 timestamp prevents qualification. The queue API
