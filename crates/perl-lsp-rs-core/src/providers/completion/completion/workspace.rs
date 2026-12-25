@@ -168,7 +168,7 @@ pub fn add_workspace_symbol_completions(
                 // pins that interception: if it fails, add a gated arm here
                 // rather than restoring the previous emission.
             }
-            WsSymbolKind::Package => {
+            WsSymbolKind::Package | WsSymbolKind::Class | WsSymbolKind::Role => {
                 // Add package completion — tier 4 (workspace, after core builtins)
                 let name = &symbol.name;
                 completions.push(CompletionItem {
@@ -771,7 +771,7 @@ pub fn add_use_module_completions_with_cache(
         };
 
         for symbol in all_symbols {
-            if symbol.kind != WsSymbolKind::Package {
+            if !symbol.kind.is_namespace() {
                 continue;
             }
 

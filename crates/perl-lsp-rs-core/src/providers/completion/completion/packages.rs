@@ -394,7 +394,7 @@ pub fn add_package_completions(
                 // requests (`$Animal::`) ask for a package variable, so a
                 // package name must never answer them: skip before the
                 // push rather than relying on the sigil guard below.
-                WsSymbolKind::Package => {
+                WsSymbolKind::Package | WsSymbolKind::Class | WsSymbolKind::Role => {
                     let nested_prefix = format!("{package_name}::");
                     if requested_sigil.is_none()
                         && let Some(bare_name) = symbol.name.strip_prefix(&nested_prefix)

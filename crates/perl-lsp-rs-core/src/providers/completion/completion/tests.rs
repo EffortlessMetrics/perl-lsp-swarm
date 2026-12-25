@@ -5249,6 +5249,27 @@ fn test_use_module_deduplication() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn test_use_module_completion_offers_moo_class_package() -> Result<(), Box<dyn std::error::Error>> {
+    // Framework packages index as Class/Role (#18342); module completion must
+    // still treat them as namespaces rather than filtering on Package only.
+    let index = Arc::new(WorkspaceIndex::new());
+    index.index_initial_file(
+        Url::parse("file:///lib/MyMooApp.pm")?,
+        "package MyMooApp;\nuse Moo;\n1;\n".to_string(),
+    )?;
+    let code = "use MyMoo";
+    let mut parser = Parser::new(code);
+    let ast = must(parser.parse());
+    let provider = CompletionProvider::new_with_index(&ast, Some(index));
+    let completions = provider.get_completions(code, code.len());
+    assert!(
+        completions.iter().any(|c| c.label == "MyMooApp" && c.detail.as_deref() == Some("module")),
+        "use-module completion must offer a Moo class package from the index"
+    );
+    Ok(())
+}
+
+#[test]
 fn test_use_module_non_use_context_excluded() -> Result<(), Box<dyn std::error::Error>> {
     // Outside a use/require statement, module-priority sort_text should NOT appear.
     // add_use_module_completions gates on in_use_statement; its "1_" sort_text
