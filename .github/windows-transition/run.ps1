@@ -6,6 +6,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$NewInstaller,
     [Parameter(Mandatory = $true)][string]$OldInstaller,
+    [Parameter(Mandatory = $true)][string]$OldInstallerAsPublished,
     [Parameter(Mandatory = $true)][string]$Work
 )
 $ErrorActionPreference = "Stop"
@@ -60,7 +61,7 @@ function Expect-Previous([string]$label, [string]$Dir, [string]$version) {
     $p = Join-Path $store "previous"
     if (-not (Test-Path -LiteralPath $p)) { Fail $label "no previous pointer"; return }
     $rel = (Get-Content -LiteralPath $p -Raw).Trim()
-    $s = foreach ($m in "perllsp", "perl-dap") { $x = Join-Path (Join-Path $store $rel) "$m.exe"; if (Test-Path $x) { (& $x --version 2>&1 | Out-String).Trim() } else { "$m missing" } }
+    $s = foreach ($m in "perllsp", "perl-dap") { $x = Join-Path (Join-Path $store $rel) "$m.exe"; if (Test-Path $x) { ((& $x --version 2>&1 | Out-String).Trim() -split "`r?`n")[0] } else { "$m missing" } }
     $s = $s -join "|"
     if ($s -eq "perllsp $version|perl-dap $version" -or $s -eq "perllsp $version|perl-dap missing") { Pass "$label ($s)" } else { Fail $label "previous ($rel): $s" }
 }
@@ -135,6 +136,13 @@ function Expect-Status($label, $r, [bool]$ok) {
 }
 
 Write-Host "=== Windows install, upgrade and rollback: $OLD and $NEW (real releases) ==="
+
+# 0. The public v0.17.0 PowerShell installer, unmodified, against the public release.
+$d = New-User v017-as-published
+$out = & $Shell -NoProfile -ExecutionPolicy Bypass -File $OldInstallerAsPublished -Version $OLD -InstallDir $d 2>&1 | Out-String
+Write-Host "note: v0.17.0 install.ps1 as published: exit=$LASTEXITCODE; $($out.Trim() -replace "`r?`n", ' / ')"
+# Below, "the v0.17.0 installer" is that script with only `$Name = "perllsp"`,
+# the archive name it was meant to use, so it installs what it was written to.
 
 # 1. Clean install, in pwsh and in Windows PowerShell 5.1.
 $d = New-User clean

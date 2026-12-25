@@ -36,7 +36,9 @@ jobs:
           for x in SHA256SUMS perllsp-0.17.0-$t.zip; do curl -fsSL "$u/$x" -o "$srv/v0.17.0/$x"; done
           7z l $srv/v0.17.0/perllsp-0.17.0-$t.zip | tail -12
           git show 8eeaaea7e6acf1fce8098704789550ec77a9115e:install.ps1 > C:/inst/new-original.ps1
-          git show v0.17.0:install.ps1 > C:/inst/old.ps1
+          git show v0.17.0:install.ps1 > C:/inst/old-published.ps1
+          sed 's|^\$Name = "perl-lsp"|$Name = "perllsp"|' C:/inst/old-published.ps1 > C:/inst/old.ps1
+          [ "$(diff C:/inst/old-published.ps1 C:/inst/old.ps1 | grep -c '^[<>]')" = 2 ]
           sed 's|^\$ReleaseBaseUrl = "https://github.com/\$Repo/releases/download/\$Tag"|$ReleaseBaseUrl = "http://127.0.0.1:8765/releases/download/$Tag"|' C:/inst/new-original.ps1 > C:/inst/new.ps1
           diff C:/inst/new-original.ps1 C:/inst/new.ps1 || true
           [ "$(diff C:/inst/new-original.ps1 C:/inst/new.ps1 | grep -c '^[<>]')" = 2 ]
@@ -46,7 +48,7 @@ jobs:
           $server = Start-Process -FilePath python -ArgumentList @("-m", "http.server", "8765", "--bind", "127.0.0.1", "--directory", "C:\srv") -PassThru -WindowStyle Hidden
           Start-Sleep -Seconds 2
           try {
-            & .github/windows-transition/run.ps1 -NewInstaller C:\inst\new.ps1 -OldInstaller C:\inst\old.ps1 -Work C:\work
+            & .github/windows-transition/run.ps1 -NewInstaller C:\inst\new.ps1 -OldInstaller C:\inst\old.ps1 -OldInstallerAsPublished C:\inst\old-published.ps1 -Work C:\work
             $code = $LASTEXITCODE
           } finally { Stop-Process -Id $server.Id -Force }
           exit $code
