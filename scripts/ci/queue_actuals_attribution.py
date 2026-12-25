@@ -680,7 +680,7 @@ def verify_rejection_reports(directory, plan, passed):
             and names(runtime) and tested.issubset(runtime) and bool(runtime) == bool(tested),
             "wrong rejected product preview",
         )
-        if not selected:
+        if not runtime:
             require_empty_runtime_allowed(plan["paths"])
         if "merge-suites.json" in reports:
             source = Path(__file__).with_name(verifier.SCRIPT.name).read_bytes()

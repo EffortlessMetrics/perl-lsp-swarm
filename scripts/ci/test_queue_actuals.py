@@ -993,6 +993,7 @@ class Attribution(unittest.TestCase):
         *_, folder = self.previous_attempts()
         docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
         preview = docs["product-plan"]
+        no_tests = dict(preview["plan"], runtime_packages=[])
         self.assertEqual(self.measure()["unmatched"], [])
         for field, value in (
             ("subject", self.docs["product-plan"]["subject"]),
@@ -1002,7 +1003,9 @@ class Attribution(unittest.TestCase):
             ("schema", "unknown"),
             ("plan", {"changed_paths": self.docs["plan"]["paths"]}),
             ("plan", dict(preview["plan"], obligations=[])),
-            ("plan", dict(preview["plan"], obligations=[], runtime_packages=[])),
+            ("plan", dict(no_tests, obligations=[])),
+            ("plan", dict(no_tests, obligations=[{"id": "lint:lib", "kind": "lint"}])),
+            ("plan", dict(no_tests, obligations=[{"id": "build:perllsp", "kind": "product"}])),
             ("plan", dict(preview["plan"], obligations=preview["plan"]["obligations"] * 2)),
             ("plan", dict(preview["plan"], obligations=[{"id": "invented"}])),
             ("plan", dict(preview["plan"], obligations=[{"id": "invented", "kind": "other"}])),
@@ -1013,6 +1016,16 @@ class Attribution(unittest.TestCase):
             with self.subTest(field=field, value=value), patch.dict(preview, {field: value}):
                 self.rewrite_refusal(docs)
                 self.unallocated(4)
+
+    def test_empty_runtime_before_a_refusal_is_valid_for_documentation(self):
+        *_, folder = self.previous_attempts()
+        docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
+        paths = ["docs/ci/example.md"]
+        self.changed_paths(docs["subject"]["head"], paths)
+        docs["plan"]["paths"] = paths
+        docs["product-plan"]["plan"].update(changed_paths=paths, obligations=[], runtime_packages=[])
+        self.rewrite_refusal(docs)
+        self.assertEqual(self.measure()["unmatched"], [])
 
     def test_product_must_be_verified_if_a_later_check_failed(self):
         *_, folder = self.previous_attempts(after_product=True)

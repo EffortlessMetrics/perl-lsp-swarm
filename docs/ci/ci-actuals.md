@@ -326,8 +326,10 @@ existing qualification verdict intact.
   `unattempted` rows after it. Attempted checks need timings. The reader
   verifies each successful check's selected reports against retained
   bytes. A completed product preview must identify the rejected tree and
-  attempt. A completed product run must pass verification against that
-  preview even if a later check failed. The failed row has no report map.
+  attempt. For a Rust or CI input that requires runtime tests, a build
+  or lint check alone cannot satisfy the preview. A completed product
+  run must pass verification against that preview even if a later
+  check failed. The failed row has no report map.
   Each unattempted row contains only its ID and status. A truncated list
   or a passing final result prevents allocation. The group remains
   `REJECTED` and adds no qualifying sample or accepted change.
