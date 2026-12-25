@@ -379,14 +379,6 @@ class PrimaryRcContainmentTests(unittest.TestCase):
 
 # The focused hosted producer is intentionally independent of Rust qualification.
 CI_WORKFLOW = ROOT / ".github/workflows/release-publication-contract.yml"
-CI_INPUTS = frozenset((
-    ".github/workflows/release-publication-contract.yml",
-    ".github/workflows/release.yml",
-    "scripts/ci/test_release_publication_admission.py",
-    "scripts/ci/release_publication_admission.py",
-    "scripts/ci/check_release_prerequisite_graph.py",
-    "policy/release-publication-admission.json",
-))
 CI_COMMAND = ["python3", "-B", "-m", "unittest", "discover", "-s", "scripts/ci",
               "-p", "test_release_publication_admission.py", "-v"]
 
@@ -396,28 +388,9 @@ def validate_publication_ci_route(source: str) -> None:
     require(set(graph._plain_fields(source, 0)) == {"name", "on", "permissions", "concurrency", "jobs"},
             "unsupported qualification workflow override")
     events = graph._field(source, "on", 0, mapping=True)
-    require(set(graph._plain_fields(events, 2)) == {"pull_request", "push"},
-            "qualification must use only PR and main-push events")
-    for event in ("pull_request", "push"):
-        block = graph._field(events, event, 2, mapping=True)
-        paths = graph._field(block, "paths", 4, mapping=True)
-        observed = []
-        for line in paths.splitlines():
-            if not line.strip():
-                continue
-            require(line.startswith("      - '") and line.endswith("'"),
-                    "unsupported qualification input path syntax")
-            observed.append(line[9:-1])
-        require(len(observed) == len(CI_INPUTS) and set(observed) == CI_INPUTS,
-                event + " qualification inputs are incomplete or duplicated")
-        fields = graph._plain_fields(block, 4)
-        if event == "pull_request":
-            require(set(fields) == {"types", "paths"}, "PR qualification must include stacked branches")
-            require(fields["types"] == "[opened, synchronize, reopened, ready_for_review]",
-                    "ready-for-review qualification trigger is missing")
-        else:
-            require(set(fields) == {"branches", "paths"} and fields["branches"] == "[main]",
-                    "landed-main qualification trigger changed")
+    require(set(graph._plain_fields(events, 2)) == {"workflow_dispatch"}
+            and graph._plain_fields(events, 2)["workflow_dispatch"] == "{}",
+            "qualification must stay dispatch-only; the merge queue owns automatic proof")
     permissions = graph._field(source, "permissions", 0, mapping=True)
     require(graph._plain_fields(permissions, 2) == {"contents": "read"},
             "qualification must be read-only")
@@ -426,10 +399,8 @@ def validate_publication_ci_route(source: str) -> None:
             "qualification must retain one bounded Python job")
     job = graph._job_block(source, "publication-contract")
     fields = graph._plain_fields(job, 4)
-    require(set(fields) == {"name", "if", "runs-on", "timeout-minutes", "steps"},
+    require(set(fields) == {"name", "runs-on", "timeout-minutes", "steps"},
             "unsupported qualification job override")
-    require(fields["if"] == "${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}",
-            "qualification must wait for Ready PRs and retain main pushes")
     require(fields["runs-on"] == "ubuntu-24.04" and fields["timeout-minutes"] == "3",
             "qualification host or time budget changed")
     graph._default_shell_boundary(source)
@@ -453,8 +424,8 @@ def validate_publication_ci_route(source: str) -> None:
 
 
 class PublicationCiRouteTests(unittest.TestCase):
-    def test_actual_ci_route_is_ready_only_and_runs_complete_python_proof(self):
-        """Retain the cheap hosted producer for both the repair stack and main."""
+    def test_actual_ci_route_is_dispatch_only_and_runs_complete_python_proof(self):
+        """Retain the cheap hosted producer as an explicit dispatch."""
         validate_publication_ci_route(CI_WORKFLOW.read_text(encoding="utf-8"))
 
     def test_ci_route_mutations_cannot_silently_drop_or_skip_qualification(self):
@@ -462,10 +433,9 @@ class PublicationCiRouteTests(unittest.TestCase):
         source = CI_WORKFLOW.read_text(encoding="utf-8")
         mutations = [
             ("on:\n", "env:\n  BASH_ENV: injected.sh\non:\n"),
-            ("on:\n", "on:\n  workflow_dispatch: {}\n"),
-            ("    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}", "    if: false"),
-            (", ready_for_review", ""),
-            ("  pull_request:\n", "  pull_request:\n    branches: [main]\n"),
+            ("  workflow_dispatch: {}\n", "  workflow_dispatch: {}\n  pull_request: {}\n"),
+            ("  workflow_dispatch: {}\n", "  push:\n    branches: [main]\n"),
+            ("    runs-on: ubuntu-24.04", "    if: false\n    runs-on: ubuntu-24.04"),
             ("persist-credentials: false", "persist-credentials: true"),
             ("          persist-credentials: false", "          persist-credentials: false\n          ref: main"),
             ("  contents: read", "  contents: write"),
@@ -475,7 +445,6 @@ class PublicationCiRouteTests(unittest.TestCase):
             ("python3 -B -m unittest discover -s scripts/ci -p test_release_publication_admission.py -v", "true"),
             ("python3 -B -m unittest discover -s scripts/ci -p test_release_publication_admission.py -v", "python3 -B -m unittest discover -s scripts/ci -p nonexistent-tests.py -v"),
         ]
-        mutations += [("      - '" + path + "'\n", "") for path in CI_INPUTS]
         for old, new in mutations:
             with self.subTest(selector=old, replacement=new):
                 self.assertIn(old, source, "mutation selector disappeared")

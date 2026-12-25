@@ -2,37 +2,21 @@ name: Release Publication Contract
 
 # Focused #17628 qualification. These tests execute only reviewed shell with
 # a recording gh fake; they do not build Rust or invoke a release publisher.
+# Dispatch-only, like the other retired automatic qualification siblings
+# (#19776 / #17903): the merge queue owns automatic proof.
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - '.github/workflows/release-publication-contract.yml'
-      - '.github/workflows/release.yml'
-      - 'scripts/ci/test_release_publication_admission.py'
-      - 'scripts/ci/release_publication_admission.py'
-      - 'scripts/ci/check_release_prerequisite_graph.py'
-      - 'policy/release-publication-admission.json'
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/release-publication-contract.yml'
-      - '.github/workflows/release.yml'
-      - 'scripts/ci/test_release_publication_admission.py'
-      - 'scripts/ci/release_publication_admission.py'
-      - 'scripts/ci/check_release_prerequisite_graph.py'
-      - 'policy/release-publication-admission.json'
+  workflow_dispatch: {}
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-publication-contract-${{ github.event.pull_request.number || github.event_name == 'push' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+  group: release-publication-contract-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   publication-contract:
     name: Release publication contract
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
