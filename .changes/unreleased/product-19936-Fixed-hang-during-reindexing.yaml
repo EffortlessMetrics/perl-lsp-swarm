@@ -1,0 +1,9 @@
+project: product
+component: Performance and reliability
+kind: Fixed
+body: "The server no longer stops answering when a file is re-indexed during Find References, a package rename, a safe delete, or a save."
+time: 2026-12-25T07:10:00Z
+custom:
+  PR: "19936"
+  Slug: hang-during-reindexing
+  Breaking: "no"

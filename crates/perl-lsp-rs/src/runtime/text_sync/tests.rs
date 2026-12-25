@@ -4032,3 +4032,40 @@ fn open_save_source_generation_zero_never_crosses_live_commit()
 
     Ok(())
 }
+
+/// Regression (#19925): a save read the index while holding the documents lock.
+/// With diagnostics holding the semantic facts and waiting for the documents,
+/// and an index update waiting for the facts, all three waited in a circle.
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+#[test]
+fn saving_finishes_while_files_are_reindexed_and_diagnosed()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::runtime::index_update_test_support::{
+        RepeatedRequest, assert_answers_during_index_updates,
+    };
+
+    let root = tempfile::tempdir()?;
+    let uri = url::Url::from_file_path(root.path().join("Saved.pm"))
+        .map_err(|()| "temporary path must convert to a file URI")?
+        .to_string();
+    // `use` makes diagnostics resolve a module, which needs the documents lock.
+    let source = "package Saved;\nuse strict;\nuse Not::Installed;\nsub run { 1 }\n1;\n";
+    let server = StdArc::new(LspServer::default());
+    *server.root_path.lock() = Some(root.path().to_path_buf());
+    server.test_apply_did_open(&uri, source, 1)?;
+    let coordinator = server.coordinator().ok_or("missing workspace index coordinator")?;
+    coordinator.index().index_initial_file(url::Url::parse(&uri)?, source.to_string())?;
+    assert!(
+        !server.workspace_index_stale_for_any_open_document(),
+        "diagnostics must read the index in this test"
+    );
+
+    let save_params = json!({"textDocument": {"uri": uri.clone()}});
+    let save: RepeatedRequest =
+        Box::new(move |server| server.handle_did_save(Some(save_params.clone())).is_ok());
+    let diagnose: RepeatedRequest = Box::new(move |server| {
+        server.publish_diagnostics(&uri);
+        true
+    });
+    assert_answers_during_index_updates(&server, 1_000, vec![save, diagnose])
+}

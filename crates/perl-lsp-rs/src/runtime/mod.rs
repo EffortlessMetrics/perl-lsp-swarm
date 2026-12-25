@@ -70,6 +70,8 @@ mod active_document_readiness_tests;
 mod diagnostics_sink_tests;
 #[cfg(test)]
 mod document_symbols_sink_tests;
+#[cfg(all(test, feature = "workspace"))]
+mod index_update_test_support;
 #[cfg(test)]
 mod metadata_invalidation_tests;
 #[cfg(test)]

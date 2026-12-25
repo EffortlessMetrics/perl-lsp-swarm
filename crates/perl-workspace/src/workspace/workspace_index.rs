@@ -5499,49 +5499,23 @@ impl WorkspaceIndex {
     }
 
     fn find_refs_filtered(&self, key: &SymbolKey, exclude_coderef: bool) -> Vec<Location> {
-        let files_locked = self.files.read();
+        // Never hold `files` across `find_references_filtered`: it reads `files`
+        // again. `parking_lot` makes a second read wait behind a queued writer,
+        // and that writer waits for the first read, so an index update arriving
+        // between the two would stop every later request.
         let mut all_refs = if let Some(sigil) = key.sigil {
             // It's a variable - search through all files for this variable name
-            let var_name = format!("{}{}", sigil, key.name);
-            let mut refs = Vec::new();
-            for file_index in files_locked.values() {
-                if let Some(var_refs) = file_index.references.get(&var_name) {
-                    for reference in var_refs {
-                        if exclude_coderef && reference.kind == ReferenceKind::Coderef {
-                            continue;
-                        }
-                        refs.push(Location { uri: reference.uri.clone(), range: reference.range });
-                    }
-                }
-            }
+            self.references_recorded_in_files(&format!("{}{}", sigil, key.name), exclude_coderef)
+        } else if key.pkg.as_ref() == "main" {
+            // For main package, we search for both "main::foo" and bare "foo"
+            let mut refs =
+                self.find_references_filtered(&format!("main::{}", key.name), exclude_coderef);
+            refs.extend(self.references_recorded_in_files(key.name.as_ref(), exclude_coderef));
             refs
         } else {
-            // It's a subroutine or package
-            if key.pkg.as_ref() == "main" {
-                // For main package, we search for both "main::foo" and bare "foo"
-                let mut refs =
-                    self.find_references_filtered(&format!("main::{}", key.name), exclude_coderef);
-                // Add bare name references
-                for file_index in files_locked.values() {
-                    if let Some(bare_refs) = file_index.references.get(key.name.as_ref()) {
-                        for reference in bare_refs {
-                            if exclude_coderef && reference.kind == ReferenceKind::Coderef {
-                                continue;
-                            }
-                            refs.push(Location {
-                                uri: reference.uri.clone(),
-                                range: reference.range,
-                            });
-                        }
-                    }
-                }
-                refs
-            } else {
-                let qualified_name = format!("{}::{}", key.pkg, key.name);
-                self.find_references_filtered(&qualified_name, exclude_coderef)
-            }
+            let qualified_name = format!("{}::{}", key.pkg, key.name);
+            self.find_references_filtered(&qualified_name, exclude_coderef)
         };
-        drop(files_locked);
 
         // Remove the definition; the caller will include it separately if needed
         if let Some(def) = self.find_def(key) {
@@ -5561,6 +5535,18 @@ impl WorkspaceIndex {
         });
 
         all_refs
+    }
+
+    /// References that each committed file recorded under exactly `name`.
+    fn references_recorded_in_files(&self, name: &str, exclude_coderef: bool) -> Vec<Location> {
+        let files = self.files.read();
+        files
+            .values()
+            .filter_map(|file_index| file_index.references.get(name))
+            .flatten()
+            .filter(|reference| !(exclude_coderef && reference.kind == ReferenceKind::Coderef))
+            .map(|reference| Location { uri: reference.uri.clone(), range: reference.range })
+            .collect()
     }
 
     /// Find bare function usages outside the target package that must make a
