@@ -14,7 +14,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use xtask::editor_client_compat::EditorClientCompatReceipt;
+use xtask::editor_client_compat::{EditorClientCompatReceipt, bounds};
 use xtask::vim_lsp_cell_catalog::{registry, vim_vim_lsp_subject};
 
 const PROFILE_RELPATH: &str = ".ci/editor-clients/vim-vim-lsp-first-class-profile.v1.json";
@@ -932,29 +932,31 @@ fn missing_cell_result_fails_closed() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Register dialect-valid passing receipts for every required family from one
-/// shared probe artifact so the optional-policy tests can pin the
-/// all-required-pass floor.
+/// Register dialect-valid passing receipts for every required family so the
+/// optional-policy tests can pin the all-required-pass floor. A family with
+/// more cells than one receipt may carry is covered by several receipts.
 fn register_required_families_passing(copy: &ValidatorCopy) -> Result<(), Box<dyn Error>> {
-    let mut all_cells = Vec::new();
-    let mut per_family: Vec<(&str, Vec<String>)> = Vec::new();
     for family in REQUIRED_FAMILIES {
-        let cells = family_cell_ids(&copy.root, family)?;
-        all_cells.extend(cells.iter().cloned());
-        per_family.push((family, cells));
-    }
-    let digest = write_receipt(copy, &synthetic_receipt(&all_cells))?;
-    for (family, cells) in per_family {
-        let family_ref = reference(&digest, family, &cells, equality_for(PINNED_VIM_LSP_COMMIT));
+        let mut references = Vec::new();
+        for (part, cells) in
+            family_cell_ids(&copy.root, family)?.chunks(bounds::MAX_JOURNEY_CELLS).enumerate()
+        {
+            let digest = write_receipt(copy, &synthetic_receipt(cells))?;
+            let artifact = format!(".ci/editor-clients/vim-fanin-probe-{family}-{part}.v1.json");
+            fs::rename(copy.root.join(PROBE_ARTIFACT), copy.root.join(&artifact))?;
+            let mut receipt =
+                reference(&digest, family, cells, equality_for(PINNED_VIM_LSP_COMMIT));
+            receipt["artifact"] = artifact.into();
+            references.push(receipt);
+        }
         copy.edit_profile(|profile| {
             profile["inputs"][family]["state"] = "receipt_registered".into();
-            profile["inputs"][family]["receipt_references"] =
-                serde_json::json!([family_ref.clone()]);
+            profile["inputs"][family]["receipt_references"] = references.clone().into();
             profile["cells"][family] = serde_json::json!({
                 "result": "pass",
                 "observed": true,
                 "limitation": "",
-                "receipt_references": [family_ref]
+                "receipt_references": references
             });
         })?;
     }

@@ -5,7 +5,9 @@ python3 scripts/tests/test_xtask_parser_dependencies.py
 
 CI invokes this proof directly in ci-gate-self-tests.yml's parser-policy-self-test.
 Its graph-only setup warms the parser-tasks superset; each assertion then resolves
-its own exact feature selection offline. No Rust compilation is needed. The
+its own exact feature selection. No Rust compilation is needed. The queue runs
+the integration wrapper without that warm-up, so Cargo may fetch a missing crate;
+the lockfile fixes which one. The
 parser_dependency_graph integration wrapper remains part of full xtask testing.
 """
 
@@ -21,7 +23,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 def dependencies(*features):
     command = [
         "cargo", "tree", "--manifest-path", str(ROOT / "Cargo.toml"),
-        "-p", "xtask", "--locked", "--offline", "--edges", "normal,build",
+        "-p", "xtask", "--locked", "--edges", "normal,build",
         "--prefix", "none", "--format", "{p}",
     ]
     if features:
