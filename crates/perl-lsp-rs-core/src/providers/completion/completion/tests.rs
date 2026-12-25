@@ -585,6 +585,65 @@ fn word_suffix_end_covers_unicode_identifier_suffix() {
     assert_eq!(word_suffix_end(spaced, 3), "caf\u{e9}".len());
 }
 
+#[test]
+fn callable_insert_text_omits_parens_when_argument_list_follows() {
+    let source = "myfunc(1, 2)";
+    let edit_end = word_suffix_end(source, 0);
+    assert_eq!(edit_end, "myfunc".len());
+    assert_eq!(callable_insert_text("myfunc", source, edit_end), "myfunc");
+    assert_eq!(callable_insert_text("myfunc", "myfunc", "myfunc".len()), "myfunc()");
+}
+
+#[test]
+fn function_completion_on_existing_call_does_not_duplicate_parens()
+-> Result<(), Box<dyn std::error::Error>> {
+    let code = "package Foo;\nsub myfunc { }\nmyfunc(1);\n";
+    let token_start = code.find("myfunc(").ok_or("call site missing")?;
+    let cursor = token_start + 3; // mid-token `myf|unc(1)`
+    let mut parser = Parser::new(code);
+    let ast = must(parser.parse());
+    let provider = CompletionProvider::new(&ast);
+    let completions = provider.get_completions(code, cursor);
+    let item =
+        completions.iter().find(|c| c.label == "myfunc").ok_or("myfunc completion missing")?;
+    assert_eq!(
+        item.insert_text.as_deref(),
+        Some("myfunc"),
+        "must not append () when an argument list already follows"
+    );
+    let (start, end) = item.text_edit_range.ok_or("text edit range missing")?;
+    let insert = item.insert_text.as_deref().ok_or("insert text missing")?;
+    let applied = format!("{}{}{}", &code[..start], insert, &code[end..]);
+    assert!(
+        !applied.contains("myfunc()(1)"),
+        "applied edit must not duplicate parentheses: {applied}"
+    );
+    Ok(())
+}
+
+#[test]
+fn method_completion_on_existing_call_does_not_duplicate_parens()
+-> Result<(), Box<dyn std::error::Error>> {
+    let code = "package Foo;\nsub bar { }\nmy $self = bless {}, 'Foo';\n$self->bar(1);\n";
+    let receiver = "$self->bar(1)";
+    let cursor = code.find(receiver).ok_or("call site missing")?
+        + receiver.find("->bar").ok_or("arrow missing")?
+        + 2
+        + 2; // `$self->ba|r(1)`
+    let mut parser = Parser::new(code);
+    let ast = must(parser.parse());
+    let provider = CompletionProvider::new(&ast);
+    let completions = provider.get_completions(code, cursor);
+    let item =
+        completions.iter().find(|c| c.label == "bar").ok_or("bar method completion missing")?;
+    assert_eq!(
+        item.insert_text.as_deref(),
+        Some("bar"),
+        "must not append () when an argument list already follows"
+    );
+    Ok(())
+}
+
 /// Mid-token in-file function completion for a Unicode name must replace
 /// the whole token; otherwise applying `café()` after `caf` leaves a
 /// stray `é` (#18123).
@@ -10914,4 +10973,101 @@ fn mid_token_use_cached_module_end_control() -> Result<(), Box<dyn std::error::E
         Some(cache),
         "external module",
     )
+}
+
+/// #18438: workspace-indexed method emitters (class receiver and inherited
+/// `$self` receiver) must not append `()` when an argument list follows.
+#[test]
+fn workspace_method_completion_on_existing_call_does_not_duplicate_parens()
+-> Result<(), Box<dyn std::error::Error>> {
+    let index = Arc::new(WorkspaceIndex::new());
+    index.index_file(
+        Url::parse("file:///workspace/Foo.pm")?,
+        "package Foo;\nsub bark { }\n1;\n".to_string(),
+    )?;
+    index.index_file(
+        Url::parse("file:///workspace/Parent.pm")?,
+        "package Parent;\nsub inherited_method { }\n1;\n".to_string(),
+    )?;
+    index.index_file(
+        Url::parse("file:///workspace/Child.pm")?,
+        "package Child;\nuse parent 'Parent';\n1;\n".to_string(),
+    )?;
+
+    for (code, needle, label) in [
+        ("Foo->ba(1);\n", "Foo->ba", "bark"),
+        (
+            "package Child;\nsub run {\nmy $self = shift;\n$self->inh(1);\n}\n",
+            "$self->inh",
+            "inherited_method",
+        ),
+    ] {
+        let cursor = code.find(needle).ok_or("call site missing")? + needle.len();
+        let mut parser = Parser::new(code);
+        let ast = must(parser.parse());
+        let provider = CompletionProvider::new_with_index(&ast, Some(Arc::clone(&index)));
+        let completions = provider.get_completions(code, cursor);
+        let item = completions
+            .iter()
+            .find(|c| c.label == label)
+            .ok_or_else(|| format!("{label} completion missing for {code:?}"))?;
+        assert_eq!(
+            item.insert_text.as_deref(),
+            Some(label),
+            "{label}: must not append () when an argument list already follows"
+        );
+
+        // Without a following argument list the item keeps its `()`.
+        let bare = &code[..cursor];
+        let mut parser = Parser::new(bare);
+        let ast = must(parser.parse());
+        let provider = CompletionProvider::new_with_index(&ast, Some(Arc::clone(&index)));
+        let completions = provider.get_completions(bare, bare.len());
+        let item = completions
+            .iter()
+            .find(|c| c.label == label)
+            .ok_or_else(|| format!("{label} completion missing for {bare:?}"))?;
+        assert_eq!(item.insert_text.as_deref(), Some(format!("{label}()").as_str()));
+    }
+    Ok(())
+}
+
+/// #18438: builtin and Test::More call snippets are replaced by the bare
+/// name when an argument list already follows (`pu|sh(@a, 1)` would
+/// otherwise become `push(@, )(@a, 1)`), and keep their snippet otherwise.
+#[test]
+fn builtin_and_test_more_completion_on_existing_call_does_not_duplicate_args()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (code, needle, label) in [
+        ("my @a;\npu(@a, 1);\n", "pu", "push"),
+        ("use Test::More;\nmy $x = 1;\no($x);\n", "\no", "ok"),
+    ] {
+        let cursor = code.find(needle).ok_or("call site missing")? + needle.len();
+        let mut parser = Parser::new(code);
+        let ast = must(parser.parse());
+        let provider = CompletionProvider::new(&ast);
+        let completions = provider.get_completions(code, cursor);
+        let item = completions
+            .iter()
+            .find(|c| c.label == label)
+            .ok_or_else(|| format!("{label} completion missing"))?;
+        assert_eq!(item.insert_text.as_deref(), Some(label), "{label}: bare name before `(`");
+        assert_eq!(item.insert_text_format, InsertTextFormat::PlainText);
+
+        let bare = &code[..cursor];
+        let mut parser = Parser::new(bare);
+        let ast = must(parser.parse());
+        let provider = CompletionProvider::new(&ast);
+        let completions = provider.get_completions(bare, bare.len());
+        let item = completions
+            .iter()
+            .find(|c| c.label == label)
+            .ok_or_else(|| format!("{label} completion missing at end"))?;
+        assert_ne!(
+            item.insert_text.as_deref(),
+            Some(label),
+            "{label}: without a following argument list the call snippet stays"
+        );
+    }
+    Ok(())
 }
