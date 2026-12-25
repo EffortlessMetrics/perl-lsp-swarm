@@ -432,9 +432,9 @@ impl DiagnosticCode {
                 `$dbh->prepare('... WHERE id = ?')->execute($user_id)`.",
             ),
             Self::SecuritySubstitutionEval => Some(
-                "The `e`/`ee` modifier evaluates the substitution replacement as Perl code, \
-                like string `eval`. Compute the replacement without `/e`, or keep untrusted \
-                input out of the evaluated expression.",
+                "The `ee` modifier evaluates the result of the substitution replacement as Perl \
+                code, like string `eval`. Compute the replacement with a single `/e`, or keep \
+                untrusted input out of the evaluated result.",
             ),
             Self::SecurityEmbeddedRegexCode => Some(
                 "An embedded `(?{ ... })` or `(??{ ... })` block runs Perl code while \
