@@ -5251,6 +5251,10 @@ impl WorkspaceIndex {
         let mut export_lists: HashMap<&str, HashSet<String>> = HashMap::new();
         let mut oo_framework_files: HashSet<&str> = HashSet::new();
         let mut constant_mentions: HashMap<&str, HashMap<&str, Vec<usize>>> = HashMap::new();
+        let mut constants_by_uri: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for symbol in unused.iter().filter(|symbol| symbol.kind == SymbolKind::Constant) {
+            constants_by_uri.entry(symbol.uri.as_str()).or_default().insert(symbol.name.as_str());
+        }
         for uri in &candidate_uris {
             let Some(content) = self.document_store.get_text(uri) else {
                 continue;
@@ -5262,13 +5266,8 @@ impl WorkspaceIndex {
             if !exported.is_empty() {
                 export_lists.insert(uri.as_str(), exported);
             }
-            let constants: HashSet<&str> = unused
-                .iter()
-                .filter(|s| s.kind == SymbolKind::Constant && s.uri == *uri)
-                .map(|s| s.name.as_str())
-                .collect();
-            if !constants.is_empty() {
-                constant_mentions.insert(uri.as_str(), collect_word_offsets(&content, &constants));
+            if let Some(constants) = constants_by_uri.get(uri.as_str()) {
+                constant_mentions.insert(uri.as_str(), collect_word_offsets(&content, constants));
             }
         }
 
