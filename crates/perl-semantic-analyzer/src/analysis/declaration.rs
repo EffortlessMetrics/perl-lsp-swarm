@@ -1600,9 +1600,63 @@ fn infer_receiver_package_with_chains(
     current_pkg: &str,
     receiver_packages: &std::collections::HashMap<String, String>,
 ) -> Option<String> {
+    if let Some(invocant) = invocant_receiver_package(object, ast, current_pkg) {
+        return invocant;
+    }
     infer_receiver_package(object, current_pkg, receiver_packages)
         .map(|package| resolve_package_token(package, current_pkg))
         .or_else(|| infer_chained_receiver_package(object, current_pkg, receiver_packages, ast))
+}
+
+/// `$_[0]->m` and `shift->m` (or `shift(@_)->m`) inside a named sub read the
+/// sub's invocant directly, which is as strong a signal as `$self->m`: the
+/// receiver is the sub's own package. Outside a named sub neither shape names
+/// an invocant, so it stays unknown (`Some(None)`); in particular a bare
+/// `shift` is never a class name. `None` means the receiver is not one of
+/// these shapes.
+fn invocant_receiver_package(
+    object: &Node,
+    ast: &Node,
+    current_pkg: &str,
+) -> Option<Option<String>> {
+    let is_invocant = match &object.kind {
+        NodeKind::Binary { op, left, right } if op == "[]" => {
+            matches!(&left.kind, NodeKind::Variable { sigil, name } if sigil == "$" && name == "_")
+                && matches!(&right.kind, NodeKind::Number { value } if value == "0")
+        }
+        NodeKind::Identifier { name } => name == "shift",
+        NodeKind::FunctionCall { name, args } => {
+            name == "shift"
+                && match args.as_slice() {
+                    [] => true,
+                    [only] => matches!(
+                        &only.kind,
+                        NodeKind::Variable { sigil, name } if sigil == "@" && name == "_"
+                    ),
+                    _ => false,
+                }
+        }
+        _ => false,
+    };
+    is_invocant
+        .then(|| inside_named_sub(ast, object.location.start).then(|| current_pkg.to_string()))
+}
+
+/// Whether the innermost sub around `offset` is a named sub or method. An
+/// anonymous sub's `@_` is its caller's arguments, not the package invocant.
+fn inside_named_sub(ast: &Node, offset: usize) -> bool {
+    fn innermost(node: &Node, offset: usize) -> Option<bool> {
+        if offset < node.location.start || offset >= node.location.end {
+            return None;
+        }
+        let here = match &node.kind {
+            NodeKind::Subroutine { name, .. } => Some(name.is_some()),
+            NodeKind::Method { .. } => Some(true),
+            _ => None,
+        };
+        get_node_children(node).into_iter().find_map(|child| innermost(child, offset)).or(here)
+    }
+    innermost(ast, offset).unwrap_or(false)
 }
 
 /// `__PACKAGE__` names the package it appears in.
@@ -1633,10 +1687,13 @@ fn infer_chained_receiver_package(
         return None;
     }
 
-    let mut package = resolve_package_token(
-        infer_receiver_package(innermost, current_pkg, receiver_packages)?,
-        current_pkg,
-    );
+    let mut package = match invocant_receiver_package(innermost, ast, current_pkg) {
+        Some(invocant) => invocant?,
+        None => resolve_package_token(
+            infer_receiver_package(innermost, current_pkg, receiver_packages)?,
+            current_pkg,
+        ),
+    };
     let accessor_index = super::type_inference::accessor_isa_index(ast);
     for hop in hops.iter().rev() {
         // `Pkg->new` / `$self->new` returns an instance of the receiver's
@@ -3705,6 +3762,29 @@ mod method_receiver_resolution_tests {
 
     /// A constructor hop keeps the receiver's class: `Pkg->new->run` and
     /// `$self->new->run` are instances of `Pkg` / the current package.
+    /// `$_[0]->m` and `shift->m` inside a named sub read the invocant, like
+    /// `$self->m`; at file scope they name no invocant and stay unknown.
+    #[test]
+    fn direct_invocant_receivers_resolve_to_own_package() -> ProofResult {
+        for source in [
+            "package Mojo::DOM;\nsub at { return $_[0]->_collect(1); }\n",
+            "package Mojo::DOM;\nsub at { return shift->_collect(1); }\n",
+            "package Mojo::DOM;\nsub at { return shift(@_)->_collect(1); }\n",
+        ] {
+            require_pkg(source, "Mojo::DOM", "_collect", Some("Mojo::DOM"))?;
+        }
+        for source in [
+            "package Mojo::DOM;\n$_[0]->_collect(1);\n",
+            "package Mojo::DOM;\nshift->_collect(1);\n",
+            "package Mojo::DOM;\nsub at { return $_[1]->_collect(1); }\n",
+            "package Mojo::DOM;\nsub at { return shift(@list)->_collect(1); }\n",
+            "package Mojo::DOM;\nsub at { my $cb = sub { $_[0]->_collect(1) }; }\n",
+        ] {
+            require_pkg(source, "Mojo::DOM", "_collect", None)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn constructor_hop_keeps_receiver_class() -> ProofResult {
         let source = "package Runner;\nsub go { return Other::Thing->new->run; }\n";
