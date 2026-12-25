@@ -466,6 +466,7 @@ function loadRegisteredJourney(
   const sourceRoot = path.join(directory, 'src');
   const sourcePath = path.join(sourceRoot, 'test', 'published', 'packagedBundleJourney.test.ts');
   const supportSourcePath = path.join(sourceRoot, 'test', 'published', 'journeySupport.ts');
+  const observationSourcePath = path.join(sourceRoot, 'test', 'installedArtifactObservation.ts');
   const suspensionSourcePath = path.join(
     sourceRoot,
     'test',
@@ -475,6 +476,10 @@ function loadRegisteredJourney(
   const serverVersionSourcePath = path.join(sourceRoot, 'packagedServerVersion.ts');
   const adapterSourcePath = path.join(sourceRoot, 'testAdapter.ts');
   fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+  fs.copyFileSync(
+    path.resolve(__dirname, '../../src/test/installedArtifactObservation.ts'),
+    observationSourcePath,
+  );
   fs.copyFileSync(
     path.resolve(__dirname, '../../src/test/published/journeySupport.ts'),
     supportSourcePath,
@@ -497,6 +502,7 @@ function loadRegisteredJourney(
         path.resolve(__dirname, '../../node_modules/typescript/lib/tsc.js'),
         sourcePath,
         supportSourcePath,
+        observationSourcePath,
         suspensionSourcePath,
         serverVersionSourcePath,
         adapterSourcePath,

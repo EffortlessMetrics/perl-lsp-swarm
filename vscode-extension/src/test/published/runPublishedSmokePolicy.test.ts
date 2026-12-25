@@ -47,7 +47,15 @@ function withPublishedChild(
     paths: { original: string; profile: string; extensions: string; workspace: string },
   ) => void,
   source: 'vsix' | 'open-vsx' | 'marketplace' = 'vsix',
-  firstHour = false,
+  {
+    firstHour,
+    manifest,
+    identity,
+  }: {
+    firstHour?: boolean;
+    manifest?: string;
+    identity?: NodeJS.ProcessEnv;
+  } = {},
 ): void {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'published-vsix-attribution-'));
   const original = path.join(root, 'candidate.vsix');
@@ -93,7 +101,8 @@ Module._load = function(request, ...args) {
     },
     window: { showTextDocument: async () => {} },
     commands: {
-      getCommands: async () => ['perl-lsp.runHealthCheck'],
+      getCommands: async () => JSON.parse(fs.readFileSync('package.json', 'utf8'))
+        .contributes.commands.map(({ command }) => command),
       executeCommand: async (_command, file) => ({ ok: file === process.env.PERL_LSP_FIRST_HOUR_SERVER_PATH, checks: [{ label: 'LSP binary', status: 'error' }] }),
     },
     extensions: { getExtension: () => ({
@@ -252,7 +261,18 @@ process.once('exit', () => write(process.env.TEST_OBSERVATION, JSON.stringify(ob
     if (firstHour) {
       env.PERL_LSP_CURRENT_SOURCE_SMOKE = '1';
       env.PERL_LSP_FIRST_HOUR_SERVER_PATH = server;
+      env.PERL_LSP_CURRENT_SOURCE_SHA = 'a'.repeat(40);
     }
+    if (manifest !== undefined) {
+      env.PERL_LSP_PACKAGED_BUNDLE_SMOKE = '1';
+      env.PERL_LSP_CURRENT_SOURCE_SHA = 'a'.repeat(40);
+      env.PERL_LSP_CANDIDATE_ID = 'candidate-1';
+      env.PERL_LSP_ARTIFACT_SET_ID = 'set-1';
+      env.PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST = manifest;
+      // The ambient digest agrees with the wrong archive, never with the snapshot.
+      env.PERL_LSP_VSIX_SHA256 = archiveBDigest;
+    }
+    Object.assign(env, identity);
     const result = spawnSync(
       process.execPath,
       ['--require', preload, path.join(__dirname, 'runPublishedSmoke.js')],
@@ -281,6 +301,127 @@ process.once('exit', () => write(process.env.TEST_OBSERVATION, JSON.stringify(ob
 }
 
 const archiveADigest = createHash('sha256').update('archive A').digest('hex');
+const archiveBDigest = createHash('sha256').update('archive B').digest('hex');
+const candidateManifest = {
+  candidate_id: 'candidate-1',
+  artifact_set_id: 'set-1',
+  frozen_product_sha: 'a'.repeat(40),
+  platform: process.platform === 'win32' ? 'windows' : 'linux',
+  vsix_sha256: archiveADigest,
+  bundled_server_sha256: 'c'.repeat(64),
+};
+const candidateHost = { skip: process.platform !== 'linux' && process.platform !== 'win32' };
+
+for (const [source, trust] of [
+  ['vsix', 'disabled'],
+  ['vsix', 'untrusted'],
+  ['open-vsx', 'disabled'],
+] as const) {
+  void test(
+    `compiled candidate ${trust} ${source} installs only the matching snapshot`,
+    candidateHost,
+    () => {
+      withPublishedChild(
+        'replace-original',
+        trust,
+        (result, observation, { original }) => {
+          assert.equal(result.status, 0, String(result.stderr));
+          assert.equal(fs.readFileSync(original, 'utf8'), 'archive B');
+          assert.ok(observation.snapshotPath);
+          assert.deepEqual(observation.installTargets, [observation.snapshotPath]);
+          assert.deepEqual(observation.installedBytes, ['archive A']);
+          assert.equal(observation.childVsixPath, observation.snapshotPath);
+          assert.deepEqual(observation.runners, [
+            { kind: trust === 'untrusted' ? 'untrusted' : 'trusted', digest: archiveADigest },
+          ]);
+        },
+        source,
+        { manifest: JSON.stringify(candidateManifest) },
+      );
+    },
+  );
+}
+
+void test('packaged source SHA alone fails before installation', () => {
+  withPublishedChild(
+    'unchanged',
+    'disabled',
+    (result, observation) => {
+      assert.equal(result.status, 1, String(result.stderr));
+      assert.match(String(result.stderr), /requires candidate ID/);
+      assert.deepEqual(observation.installTargets, []);
+      assert.deepEqual(observation.runners, []);
+    },
+    'vsix',
+    {
+      identity: {
+        PERL_LSP_PACKAGED_BUNDLE_SMOKE: '1',
+        PERL_LSP_CURRENT_SOURCE_SHA: 'a'.repeat(40),
+      },
+    },
+  );
+});
+
+// The receipt records the raw identifiers. Normalizing only the admission
+// check would let the manifest and the verified child name different subjects.
+for (const [key, value] of Object.entries({
+  PERL_LSP_CANDIDATE_ID: ' candidate-1 ',
+  PERL_LSP_ARTIFACT_SET_ID: ' set-1 ',
+  PERL_LSP_CURRENT_SOURCE_SHA: ' ' + 'a'.repeat(40),
+})) {
+  void test(`compiled candidate refuses padded ${key} before installation`, candidateHost, () => {
+    withPublishedChild(
+      'unchanged',
+      'disabled',
+      (result, observation) => {
+        assert.equal(result.status, 1, String(result.stderr));
+        assert.match(String(result.stderr), /manifest/);
+        assert.deepEqual(observation.installTargets, []);
+        assert.deepEqual(observation.runners, []);
+      },
+      'vsix',
+      { manifest: JSON.stringify(candidateManifest), identity: { [key]: value } },
+    );
+  });
+}
+
+for (const [reason, manifest] of Object.entries({
+  archive: { vsix_sha256: archiveBDigest },
+  candidate: { candidate_id: 'other' },
+  'artifact set': { artifact_set_id: 'other' },
+  revision: { frozen_product_sha: 'b'.repeat(40) },
+  platform: { platform: process.platform === 'win32' ? 'linux' : 'windows' },
+  'missing archive digest': { vsix_sha256: undefined },
+  'non-string archive digest': { vsix_sha256: [archiveADigest] },
+  'missing server digest': { bundled_server_sha256: undefined },
+  'invalid server digest': { bundled_server_sha256: 'invalid' },
+  'invalid JSON': '{',
+  'non-object JSON': 'null',
+  'duplicate digest': `{"vsix_sha256":"${archiveBDigest}",${JSON.stringify(candidateManifest).slice(1)}`,
+})) {
+  void test(`compiled candidate VSIX refuses ${reason} before installation`, candidateHost, () => {
+    withPublishedChild(
+      'unchanged',
+      'disabled',
+      (result, observation, { original }) => {
+        assert.equal(result.status, 1, String(result.stderr));
+        assert.match(String(result.stderr), /manifest/i);
+        assert.deepEqual(observation.installTargets, []);
+        assert.deepEqual(observation.waits, []);
+        assert.deepEqual(observation.runners, []);
+        assert.equal(fs.readFileSync(original, 'utf8'), 'archive A');
+      },
+      'vsix',
+      {
+        manifest:
+          typeof manifest === 'string'
+            ? manifest
+            : JSON.stringify({ ...candidateManifest, ...manifest }),
+      },
+    );
+  });
+}
+
 for (const trust of ['disabled', 'untrusted'] as const) {
   for (const source of ['vsix', 'open-vsx'] as const) {
     for (const scenario of ['unchanged', 'replace-original', 'delete-original']) {
@@ -362,7 +503,7 @@ for (const trust of ['disabled', 'untrusted'] as const) {
             }
           },
           source,
-          true,
+          { firstHour: true },
         );
       });
     }
