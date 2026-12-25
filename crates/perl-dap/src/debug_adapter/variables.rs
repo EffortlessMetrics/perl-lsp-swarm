@@ -10,6 +10,10 @@ use crate::value_format::ValueFormatPolicy;
 #[cfg(test)]
 use perl_tdd_support::must_some;
 
+/// Most rows one Package or Globals query emits; matches the 256-row cap in
+/// `parse_assignments`, and keeps the frame far below the reader's line limit.
+const PACKAGE_SCOPE_MAX_ROWS: usize = 256;
+
 impl DebugAdapter {
     /// Handle variables request
     pub fn handle_variables(
@@ -287,9 +291,11 @@ impl DebugAdapter {
                             .and_then(|frame| {
                                 Self::observed_package_identity_from_frame_name(&frame.name)
                             })
-                            .map(|package| vec![Self::build_package_scope_v_command(&package)]),
+                            // The frame label only gates the query; the stash
+                            // comes from perl5db's own `$DB::package`.
+                            .map(|_| vec![Self::build_current_package_scope_cmd()]),
                         Some(ScopeKind::Globals) => {
-                            Some(vec![Self::build_globals_scope_v_command()])
+                            Self::build_globals_scope_cmd().map(|cmd| vec![cmd])
                         }
                         Some(ScopeKind::Arguments) | None => None,
                     };
@@ -466,6 +472,18 @@ impl DebugAdapter {
     /// during a read-only inspection; it also lost NV-only scalars entirely
     /// (they dumped as `undef`). Reading the referent of a reference is still
     /// not done here.
+    ///
+    /// Scalar text is bounded by the #7358 snapshot policy
+    /// ([`SnapshotBudget::defaults`]): a string longer than
+    /// `max_scalar_bytes / 4` characters is clipped (to at most
+    /// `max_scalar_bytes` bytes for Unicode code points once UTF-8 encoded,
+    /// never splitting a sequence) and ends in `...`, the same marker the
+    /// renderer uses. Once the dump would pass `max_total_bytes`, every later
+    /// value longer than 64 bytes renders as `...`. Every local is still
+    /// listed, but one multi-megabyte string can no longer flood the debugger
+    /// control stream on every `variables` request.
+    ///
+    /// [`SnapshotBudget::defaults`]: crate::variables::lexical_snapshot::SnapshotBudget::defaults
     pub(super) fn build_locals_b_eval_cmd() -> String {
         format!(
             concat!(
@@ -484,12 +502,37 @@ impl DebugAdapter {
                 "  next unless $pv=~/^[\\$\\@%]/; ",
                 "  my $s=$i<@pds?$pds[$i]:undef; ",
                 "  next unless defined $s; ",
+                "{value}",
+                "}} $o }}",
+            ),
+            frame = 0,
+            value = Self::scope_value_row_perl(false),
+        )
+    }
+
+    /// Perl that renders one scope row from `$pv` (the sigil-qualified name)
+    /// and `$s` (a `B` object for the variable's SV, AV, or HV), appending
+    /// `"$pv = $v\n"` to `$o`.
+    ///
+    /// Shared by the Locals and Package/Globals commands so both read values
+    /// through `B` (no `FETCH`, no overloading), clip and encode scalar text
+    /// under the #7358 snapshot budget, and emit exactly one line per
+    /// variable. Aggregates render as `ARRAY(0x0)` / `HASH(0x0)` markers.
+    ///
+    /// `ref_text` renders a reference as its `overload::StrVal` text
+    /// (`My::Obj=HASH(0x...)`), keeping type and class; otherwise as the
+    /// referent address in decimal, the pre-#9590 Locals display.
+    fn scope_value_row_perl(ref_text: bool) -> String {
+        let budget = crate::variables::lexical_snapshot::SnapshotBudget::defaults();
+        format!(
+            concat!(
                 "  my $rt=ref($s); ",
-                "  my $v; ",
+                "  my $v; my $str=0; ",
                 "  if ($rt eq 'B::AV') {{ $v='ARRAY(0x0)' }} ",
                 "  elsif ($rt eq 'B::HV') {{ $v='HASH(0x0)' }} ",
                 "  else {{ ",
                 "    my $f=eval{{$s->FLAGS}}//0; ",
+                "    my $tq=($f & B::SVs_GMG()) && grep {{ $_->TYPE eq 'q' }} eval{{$s->MAGIC}}; ",
                 "    if ($f & B::SVf_ROK()) {{ ",
                 // Read the RV's referent, not the pad slot: `$a = \$x; $b = $a`
                 // share one referent but sit in distinct slots, so stringifying
@@ -497,13 +540,35 @@ impl DebugAdapter {
                 // address also matches the pre-#9590 IV display exactly.
                 "      my $qr=eval{{$s->RV->object_2svref}}; ",
                 "      my $sv=defined $qr?overload::StrVal($qr):''; ",
-                "      if ($sv=~/0x([0-9a-fA-F]+)/) {{ no warnings 'portable'; $v=hex($1) }} ",
+                "      if ($sv=~/0x([0-9a-fA-F]+)/) {{ if ({ref_text}) {{ $v=$sv }} else {{ no warnings 'portable'; $v=hex($1) }} }} ",
                 "      else {{ $v='REF' }} ",
                 "    }} ",
-                "    elsif ($f & B::SVf_POK()) {{ $v=eval{{$s->PV}}//'undef' }} ",
-                "    elsif ($f & B::SVf_IOK()) {{ $v=eval{{$s->IV}}//'undef' }} ",
-                "    elsif ($f & B::SVf_NOK()) {{ $v=eval{{$s->NV}}//'undef' }} ",
+                // A number that was also used as a string (before Perl 5.36,
+                // interpolating it sets POK) stays an unquoted number, but only when
+                // its text is exactly what the number prints as (not `1.50`, `-0`
+                // or more digits than a double keeps). `0+` runs on a copy.
+                "    elsif ($f & B::SVf_POK()) {{ $v=eval{{$s->PV}}; $str=defined $v; $v//='undef'; ",
+                "      if ($str && ($f & (B::SVf_IOK()|B::SVf_NOK())) && $v=~/\\A-?(?:0|[1-9]\\d*)(?:\\.\\d+)?\\z/) {{ my $c=$v; no warnings; $str=0 if $c eq 0+$c }} }} ",
+                // `B::IV`/`B::NV` call SvIV/SvNV, which run get-magic and so
+                // FETCH a tied scalar (user code). For a tied scalar only, read
+                // the raw IVX/NVX slots: it shows its last cached value. Other
+                // magic (`$.`, `$1`) is core-owned, so it keeps the live read.
+                "    elsif (($f & B::SVf_IOK()) && ($f & B::SVf_IVisUV())) {{ $v=eval{{$s->UVX}}//'undef' }} ",
+                "    elsif ($f & B::SVf_IOK()) {{ $v=eval{{$tq?$s->IVX:$s->IV}}//'undef' }} ",
+                "    elsif ($f & B::SVf_NOK()) {{ $v=eval{{$tq?$s->NVX:$s->NV}}//'undef' }} ",
                 "    else {{ $v='undef' }} ",
+                "  }} ",
+                // A flagged string is clipped in characters before it is
+                // encoded, so the cut cannot split a sequence. An unflagged
+                // string is bytes, often undecoded UTF-8 read from a file: drop
+                // a trailing lead byte and its continuation bytes so the cut
+                // cannot leave a partial sequence, which the adapter's UTF-8
+                // record reader rejects by ending the session. The total check
+                // below runs on encoded bytes.
+                "  if (defined $v && !ref($v) && length($v)>{max_chars}) {{ ",
+                "    $v=substr($v,0,{max_chars}); ",
+                "    $v=~s/[\\xC0-\\xFF][\\x80-\\xBF]*\\z// unless utf8::is_utf8($v); ",
+                "    $v.='...' ",
                 "  }} ",
                 // A flagged (wide) PV must not reach perl5db's print: the resulting
                 // "Wide character in print" warning echoes this whole eval back
@@ -513,11 +578,36 @@ impl DebugAdapter {
                 // never fails on code points above 255) and never emits raw
                 // Latin-1 bytes that would break the control reader's UTF-8
                 // line decoding.
-                "  if (defined $v && !ref($v) && utf8::is_utf8($v)) {{ utf8::encode($v) }} ",
+                // The reader is strict UTF-8 and ends the session on a bad
+                // record, so every value leaves as valid UTF-8. A byte string
+                // that Perl decodes is taken as characters; one it does not
+                // (Latin-1 text such as "caf\xe9", stray continuation bytes) is
+                // read as Latin-1. Perl's decoding is lax, so surrogates and
+                // code points above U+10FFFF (from either path) become U+FFFD
+                // before encoding.
+                "  if (defined $v && !ref($v) && !utf8::is_utf8($v)) {{ my $t=$v; if (utf8::decode($t)) {{ $v=$t }} else {{ utf8::upgrade($v) }} }} ",
+                "  if (defined $v && !ref($v) && utf8::is_utf8($v)) {{ ",
+                "    $v=~s/[\\x{{D800}}-\\x{{DFFF}}]|[^\\x{{0}}-\\x{{10FFFF}}]/\\x{{FFFD}}/g; utf8::encode($v) ",
+                "  }} ",
+                // Past the total budget only long text is replaced: numbers,
+                // references, `undef` and aggregate markers (all short) keep
+                // their real value instead of turning into a `...` string.
+                // One row per line: a newline inside a value would cut the row
+                // and could forge a later `$name = ...` row, so control bytes
+                // leave as `\x{0a}`-style escapes.
+                // Strings leave single-quoted, so leading and trailing spaces
+                // survive the row parser's trim and `undef`/numbers stay
+                // distinct from the text "undef" or "42".
+                "  if ($str) {{ $v=~s/([\\\\'])/\\\\$1/g; $v=~s/\\n/\\\\n/g; $v=~s/\\r/\\\\r/g; $v=~s/\\t/\\\\t/g }} ",
+                "  $v=~s/([\\x00-\\x1f\\x7f])/sprintf('\\\\x{{%02x}}',ord($1))/ge if defined $v; ",
+                "  $v=\"'$v'\" if $str; ",
+                "  if (length($v)>{max_kept} && length($o)+length($v)>{max_total}) {{ $v='...' }} ",
                 "  $o.=\"$pv = $v\\n\" ",
-                "}} $o }}",
             ),
-            frame = 0,
+            max_chars = budget.max_scalar_bytes / 4,
+            max_total = budget.max_total_bytes,
+            max_kept = 64,
+            ref_text = u8::from(ref_text),
         )
     }
 
@@ -536,14 +626,86 @@ impl DebugAdapter {
         }
     }
 
-    /// Build the perl5db `V` command for package-scoped variables in `package`.
-    pub(super) fn build_package_scope_v_command(package: &str) -> String {
-        format!("V {package}")
+    /// Build the command that lists the package variables of `package`.
+    ///
+    /// perl5db's `V` dumps aggregates over several lines (`@a = (`, one line
+    /// per element, `)`), but scope rows are parsed one line per variable, so
+    /// every array or hash showed as `(` (#19879). This walks the package
+    /// stash through `B` instead and emits one row per defined scalar, array,
+    /// and hash, using the same value rendering and #7358 budget as Locals.
+    /// Nested stashes (`Foo::`) are skipped; a leading control character in a
+    /// name is shown in `^X` form; other names with control bytes are skipped.
+    ///
+    /// Returns `None` when `package` is not a plain Perl package name, so a
+    /// frame label can never inject code into the debugger eval.
+    /// At most [`PACKAGE_SCOPE_MAX_ROWS`] rows are emitted, in name order, the
+    /// same cap the scope parser applies.
+    pub(super) fn build_package_scope_cmd(package: &str) -> Option<String> {
+        let valid = !package.is_empty()
+            && package.split("::").all(|part| {
+                !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+        if !valid {
+            return None;
+        }
+        Some(Self::stash_walk_cmd("", &format!("{package}::")))
     }
 
-    /// Build the perl5db `V` command for globals rooted at `main`.
-    pub(super) fn build_globals_scope_v_command() -> String {
-        "V main".to_string()
+    /// Build the Package-scope command for the package perl5db is stopped in.
+    ///
+    /// Reads `$DB::package`, the package of the current statement, so top-level
+    /// code after `package Foo;` lists `Foo`'s variables, not `main`'s (#19885).
+    /// A name that is not a plain package name falls back to `main`.
+    pub(super) fn build_current_package_scope_cmd() -> String {
+        Self::stash_walk_cmd(
+            "my $pk=$DB::package; $pk='main' unless defined $pk && $pk=~/\\A\\w+(?:::\\w+)*\\z/; ",
+            "${pk}::",
+        )
+    }
+
+    /// The stash walk behind the Package and Globals commands. `stash` is
+    /// interpolated into a Perl double-quoted string after `prelude` runs;
+    /// callers pass only a validated name or `${pk}::`.
+    fn stash_walk_cmd(prelude: &str, stash: &str) -> String {
+        format!(
+            concat!(
+                "p eval {{ require B; require overload; {prelude}",
+                "my $st=\\%{{\"{stash}\"}}; my $o=''; my $rows=0; ",
+                "for my $k (sort keys %$st) {{ ",
+                "  last if $rows>={max_rows}; ",
+                // `_<file` globs hold perl5db's per-file source and breakpoint
+                // tables, one set per loaded file or eval: thousands of rows
+                // that `dumpvar` hides too and that could pass the reader's
+                // per-frame line limit.
+                "  next if $k=~/::\\z/ || $k=~/^_</; ",
+                // `$1`, `$&` and friends hold the debugger's own last match,
+                // not the program's, so they would show a wrong value.
+                "  next if $k=~/\\A(?:[1-9]\\d*|[&`'+]|\\x0e)\\z/; ",
+                "  my $g=\\$st->{{$k}}; next unless ref($g) eq 'GLOB'; ",
+                "  my $gv=B::svref_2object($g); my $nm=$k; ",
+                "  $nm=~s/^([\\x00-\\x1f])/'^'.chr(ord($1)+64)/e; ",
+                "  next if $nm=~/[\\x00-\\x1f\\x7f]/; ",
+                "  if (!utf8::is_utf8($nm)) {{ my $t=$nm; if (utf8::decode($t)) {{ $nm=$t }} else {{ utf8::upgrade($nm) }} }} ",
+                "  utf8::encode($nm); ",
+                "  for my $sl (['$',eval{{$gv->SV}}],['@',eval{{$gv->AV}}],['%',eval{{$gv->HV}}]) {{ ",
+                "    last if $rows>={max_rows}; ",
+                "    my ($sg,$s)=@$sl; next unless defined $s && ref($s) ne 'B::SPECIAL'; ",
+                "    next if $sg eq '$' && !((eval{{$s->FLAGS}}//0) & (B::SVf_POK()|B::SVf_IOK()|B::SVf_NOK()|B::SVf_ROK())); ",
+                "    my $pv=$sg.$nm; $rows++; ",
+                "{value}",
+                "  }} ",
+                "}} $o }}",
+            ),
+            prelude = prelude,
+            stash = stash,
+            max_rows = PACKAGE_SCOPE_MAX_ROWS,
+            value = Self::scope_value_row_perl(true),
+        )
+    }
+
+    /// Build the command that lists globals, rooted at `main`.
+    pub(super) fn build_globals_scope_cmd() -> Option<String> {
+        Self::build_package_scope_cmd("main")
     }
 
     /// Handle setVariable request
@@ -1074,7 +1236,7 @@ mod hazard_invariant_tests {
         );
         assert!(
             a.debugger_query_count_for_test() > before_queries,
-            "current-frame Package/Globals must issue framed V queries bound to package identity"
+            "current-frame Package/Globals must issue framed queries bound to package identity"
         );
         Ok(())
     }
@@ -1103,21 +1265,177 @@ mod hazard_invariant_tests {
     }
 
     #[test]
-    fn package_and_globals_v_commands_never_use_dap_frame_integers_as_package_names() {
+    fn package_scope_commands_never_use_dap_frame_integers_or_unsafe_names() {
         let frame_id = 7_i32;
-        let package_cmd = DebugAdapter::build_package_scope_v_command("Foo::Bar");
-        assert_eq!(package_cmd, "V Foo::Bar");
+        let package_cmd = must_some(DebugAdapter::build_package_scope_cmd("Foo::Bar"));
+        assert!(package_cmd.contains(r#"%{"Foo::Bar::"}"#), "{package_cmd}");
         assert!(
-            !package_cmd.contains(&format!("V {frame_id}")),
+            !package_cmd.contains(&format!("{frame_id}::")),
             "package query must not embed the DAP frame id: {package_cmd}"
         );
+        let globals_cmd = must_some(DebugAdapter::build_globals_scope_cmd());
+        assert!(globals_cmd.contains(r#"%{"main::"}"#), "{globals_cmd}");
+        // A frame label is debugger output; it must never become eval code.
+        for bad in ["", "Foo::", "::Foo", "Foo;system('x')", "Foo\"}", "Foo Bar", "Foo::::Bar"] {
+            assert_eq!(DebugAdapter::build_package_scope_cmd(bad), None, "{bad:?}");
+        }
+    }
 
-        let globals_cmd = DebugAdapter::build_globals_scope_v_command();
-        assert_eq!(globals_cmd, "V main");
+    /// #19879: perl5db's `V` dumped `@a`/`%h` over several lines and the
+    /// one-line-per-row parser kept only `(`. The stash walk must give one
+    /// parseable row per package variable, read nothing through ties, and
+    /// skip nested stashes.
+    #[test]
+    fn package_scope_cmd_lists_one_row_per_variable_under_perl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if std::process::Command::new("perl").arg("-e").arg("1").output().is_err() {
+            return Ok(());
+        }
+        let cmd = must_some(DebugAdapter::build_package_scope_cmd("Probe"));
+        let body = cmd.strip_prefix("p ").ok_or("package command must be a perl5db p command")?;
+        let script = r#"
+            package Spy; our %hit;
+            for my $m (qw(FETCH STORE FIRSTKEY NEXTKEY FETCHSIZE EXISTS SCALAR)) {
+                no strict 'refs'; *{"Spy::$m"} = sub { $hit{$m}++; return };
+            }
+            sub TIEHASH { bless {}, shift } sub TIEARRAY { bless {}, shift }
+            sub TIESCALAR { bless {}, shift }
+            package Probe;
+            our $pkg = 'hello'; our @plist = (1, 2, 3); our %ph = (a => 1);
+            our $num = 42; our $huge = 'x' x 10_000_000; our $latin = "caf\xe9";
+            our %th; tie %th, 'Spy'; our @ta; tie @ta, 'Spy';
+            our $undef_scalar; sub only_a_sub { 1 }
+            our $ts; tie $ts, 'Spy'; $ts = 1; our $tf; tie $tf, 'Spy'; $tf = 1.5;
+            our $big = 18446744073709551615; our $line_no = $.;
+            our $obj = bless {}, 'My::Obj'; our $href = {}; our $cref = sub { 1 };
+            our $multi = "first\n\$pkg = SPOOFED"; our $lead = '  lead '; our $word = 'undef';
+            our $q = "a\\nb\\\\c'd\\"; our $ctl = "\r\t"; our $d150 = "1.50"; my $n150 = $d150 + 0; our $dual = "42"; my $as_num = $dual + 0;
+            'x' =~ /(x)/;
+            { no strict 'refs'; ${"Probe::_<fake.pl"} = 'src'; @{"Probe::_<fake.pl"} = (1);
+              ${"Probe::zz$_"} = $_ for 1 .. 600;
+              # Three slots on one glob that straddles the cap.
+              for my $n (map { sprintf 'zz%03d', $_ } 1 .. 300) {
+                  ${"Probe::$n"} = 1; @{"Probe::$n"} = (1); %{"Probe::$n"} = (a => 1);
+              } }
+            package Probe::Inner; our $hidden = 1;
+            package main;
+            my $out = eval $ENV{PKG_CMD}; die $@ if $@;
+            print join(',', map { "$_=$Spy::hit{$_}" } sort keys %Spy::hit), "\n", $out;
+        "#;
+        let output = std::process::Command::new("perl")
+            .arg("-e")
+            .arg(script)
+            .env("PKG_CMD", body)
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        // Perl on Windows writes CR LF; values never hold a raw CR (it is escaped).
+        let stdout = String::from_utf8(output.stdout)?.replace("\r\n", "\n");
+        let (hits, dump) = stdout.split_once('\n').ok_or("missing hit line")?;
+        // The script's own `$ts = 1` calls STORE once; the dump must add nothing.
+        assert_eq!(hits, "STORE=2", "a read-only package dump must call no tie method");
         assert!(
-            !globals_cmd.contains(&format!("V {frame_id}")),
-            "globals query must not embed the DAP frame id: {globals_cmd}"
+            dump.lines().any(|l| l == "$ts = 1"),
+            "a tied scalar shows its cached value: {dump}"
         );
+        for line in [
+            "$pkg = 'hello'",
+            "@plist = ARRAY(0x0)",
+            "%ph = HASH(0x0)",
+            "$num = 42",
+            "$latin = 'café'",
+            "%th = HASH(0x0)",
+            "@ta = ARRAY(0x0)",
+        ] {
+            assert!(dump.lines().any(|l| l == line), "missing `{line}` in:\n{dump}");
+        }
+        assert!(!dump.lines().any(|l| l.trim() == "(" || l.trim() == ")"), "{dump}");
+        assert!(!dump.contains("hidden"), "nested stashes are not listed: {dump}");
+        assert!(!dump.contains("_<"), "perl5db per-file globs are not listed: {dump}");
+        assert!(dump.lines().any(|l| l == "$lead = '  lead '"), "spaces survive: {dump}");
+        assert!(dump.lines().any(|l| l == "$word = 'undef'"), "the text undef stays text: {dump}");
+        assert!(dump.lines().any(|l| l == "$dual = 42"), "a number used as a string: {dump}");
+        assert!(
+            dump.lines().any(|l| l == "$d150 = '1.50'"),
+            "1.50 is not the number's text: {dump}"
+        );
+        assert!(dump.lines().any(|l| l == r"$ctl = '\r\t'"), "CR and tab are escaped: {dump}");
+        let q = dump.lines().find(|l| l.starts_with("$q = ")).ok_or("$q must be listed")?;
+        let (_, parsed) = crate::variables::VariableParser::new().parse_assignment(q)?;
+        assert_eq!(
+            parsed,
+            crate::value::PerlValue::Scalar("a\\nb\\\\c'd\\".to_string()),
+            "quotes, backslashes and control characters round-trip: {q}"
+        );
+        assert_eq!(dump.lines().count(), 256, "rows are capped in name order");
+        assert!(dump.lines().any(|l| l.starts_with("$obj = My::Obj=HASH(0x")), "{dump}");
+        assert!(dump.lines().any(|l| l.starts_with("$href = HASH(0x")), "{dump}");
+        assert!(dump.lines().any(|l| l.starts_with("$cref = CODE(0x")), "{dump}");
+        assert!(dump.lines().any(|l| l == "$multi = 'first\\n$pkg = SPOOFED'"), "{dump}");
+        assert_eq!(
+            dump.lines().filter(|l| l.starts_with("$pkg = ")).count(),
+            1,
+            "a newline in a value must not forge a row: {dump}"
+        );
+        assert!(!dump.contains("$undef_scalar"), "unset scalar slots are skipped: {dump}");
+        assert!(!dump.contains("only_a_sub"), "code-only globs have no rows: {dump}");
+        let budget = crate::variables::lexical_snapshot::SnapshotBudget::defaults();
+        let huge = dump.lines().find(|l| l.starts_with("$huge = ")).ok_or("huge must be listed")?;
+        assert!(huge.ends_with("...'") && huge.len() <= budget.max_scalar_bytes + 16);
+
+        // Every row is what the scope parser accepts, so none can collapse.
+        let parser = crate::variables::VariableParser::new();
+        for line in dump.lines() {
+            let input = crate::parse_origin::OriginatedParseInput::new(
+                crate::parse_origin::DebuggerOutputOrigin::DebuggerControlPayload,
+                crate::parse_origin::ParseIdentity::new(),
+                line,
+            );
+            assert!(parser.parse_assignment_originated(input).is_ok(), "unparsed row `{line}`");
+        }
+        Ok(())
+    }
+
+    /// #19885: Package follows perl5db's `$DB::package`, not the frame label,
+    /// and Globals never shows the debugger's own `$1`/`$&` match results.
+    #[test]
+    fn current_package_cmd_follows_db_package_and_hides_match_vars_under_perl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if std::process::Command::new("perl").arg("-e").arg("1").output().is_err() {
+            return Ok(());
+        }
+        let run = |cmd: String, db_package: &str| -> Result<String, Box<dyn std::error::Error>> {
+            let body = cmd.strip_prefix("p ").ok_or("must be a p command")?.to_string();
+            let script = r#"
+                package Foo; our $c = 5; our @l = (1, 2);
+                package main; our $mainvar = 1; 'x' =~ /(x)/;
+                $DB::package = $ENV{DB_PKG};
+                my $out = eval $ENV{CMD}; die $@ if $@; print $out;
+            "#;
+            let out = std::process::Command::new("perl")
+                .arg("-e")
+                .arg(script)
+                .env("CMD", body)
+                .env("DB_PKG", db_package)
+                .output()?;
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            // Perl on Windows writes CR LF; values never hold a raw CR (it is escaped).
+            Ok(String::from_utf8(out.stdout)?.replace("\r\n", "\n"))
+        };
+        let foo = run(DebugAdapter::build_current_package_scope_cmd(), "Foo")?;
+        assert!(foo.lines().any(|l| l == "$c = 5"), "{foo}");
+        assert!(!foo.contains("$mainvar"), "main's variables are not Foo's: {foo}");
+        let bad = run(DebugAdapter::build_current_package_scope_cmd(), "x\"}; die; {\"")?;
+        assert!(bad.contains("$mainvar = 1"), "an odd name falls back to main: {bad}");
+        let globals = run(must_some(DebugAdapter::build_globals_scope_cmd()), "main")?;
+        assert!(globals.lines().any(|l| l == "$mainvar = 1"), "{globals}");
+        assert!(
+            globals.lines().any(|l| l.starts_with("$0 = ")),
+            "`$0` is the program name: {globals}"
+        );
+        for hidden in ["$1 = ", "$& = "] {
+            assert!(!globals.lines().any(|l| l.starts_with(hidden)), "{hidden}: {globals}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1147,7 +1465,7 @@ mod hazard_invariant_tests {
         assert_eq!(
             a.debugger_query_count_for_test(),
             before,
-            "unknown package identity must not issue a perl5db V command"
+            "unknown package identity must not issue a package query"
         );
         Ok(())
     }
@@ -1414,6 +1732,120 @@ mod hazard_invariant_tests {
             "child rows must retain typed facts, got {:?}",
             children[250].typed
         );
+    }
+
+    /// Run the real locals command under `perl` against adversarial lexicals
+    /// (#7358): tied hash/array/scalar counters, a self-referential array, a
+    /// 1,024 x 100 nested structure, and a 10 MB string. The dump must call no
+    /// tie method, stay inside the snapshot byte envelope, still list every
+    /// local, and mark the clipped string.
+    #[test]
+    fn build_locals_b_eval_cmd_is_bounded_and_side_effect_free_under_perl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if std::process::Command::new("perl").arg("-e").arg("1").output().is_err() {
+            return Ok(());
+        }
+        let cmd = DebugAdapter::build_locals_b_eval_cmd();
+        let body = cmd.strip_prefix("p ").ok_or("locals command must be a perl5db p command")?;
+        let script = r#"
+            package Spy; our %hit;
+            for my $m (qw(FETCH STORE FIRSTKEY NEXTKEY FETCHSIZE EXISTS SCALAR)) {
+                no strict 'refs'; *{"Spy::$m"} = sub { $hit{$m}++; return };
+            }
+            sub TIEHASH { bless {}, shift } sub TIEARRAY { bless {}, shift }
+            sub TIESCALAR { bless {}, shift }
+            package main;
+            my %tied_hash; tie %tied_hash, 'Spy';
+            my @tied_array; tie @tied_array, 'Spy';
+            my $tied_scalar; tie $tied_scalar, 'Spy';
+            # Stored once, so its IV slot is set: reading it must still not FETCH.
+            my $tied_num; tie $tied_num, 'Spy'; $tied_num = 7;
+            my @cycle; push @cycle, \@cycle;
+            my @nested = map { [ map { { k => $_ } } 1 .. 100 ] } 1 .. 1024;
+            my $huge = 'x' x 10_000_000;
+            my $wide = "\x{263A}" x 1_000_000;
+            my $small = 'ok';
+            # Undecoded UTF-8 (byte strings) whose 4,096-byte cut lands inside
+            # a 2-byte and a 3-byte sequence.
+            my $bytes2 = 'a' . ("\xc3\xa9" x 3000);
+            my $bytes3 = 'author: ' . ("\xe6\x97\xa5" x 2000);
+            # Not UTF-8 at all: Latin-1 text and stray continuation bytes.
+            my $latin = "caf\xe9";
+            my $conts = "\x80\x80";
+            # Encodings Perl's lax decoder accepts but strict UTF-8 does not.
+            my $surrogate_bytes = "\xed\xa0\x80";
+            my $above_range = "\xf4\x90\x80\x80";
+            my $surrogate_char = "\x{D800}";
+            __MANY__
+            my $last_number = 424242;
+            my $out = eval $ENV{LOCALS_CMD}; die $@ if $@;
+            print join(',', map { "$_=$Spy::hit{$_}" } sort keys %Spy::hit), "\n", $out;
+        "#;
+        // Eighty 10 KB strings: each clips alone, together they exhaust the
+        // total byte budget.
+        let many: String = (0..80).map(|i| format!("my $many{i:02} = 'y' x 10_000; ")).collect();
+        let script = script.replace("__MANY__", &many);
+        let output = std::process::Command::new("perl")
+            .arg("-e")
+            .arg(script)
+            .env("LOCALS_CMD", body)
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        // The adapter's debugger record reader is strict UTF-8 and ends the
+        // session on a bad record, so the whole dump must decode.
+        // Perl on Windows writes CR LF; values never hold a raw CR (it is escaped).
+        let stdout = String::from_utf8(output.stdout)?.replace("\r\n", "\n");
+        let (hits, dump) = stdout.split_once('\n').ok_or("missing hit line")?;
+        assert_eq!(hits, "STORE=1", "a read-only locals dump must call no tie method");
+
+        let budget = crate::variables::lexical_snapshot::SnapshotBudget::defaults();
+        assert!(
+            dump.len() <= budget.max_total_bytes + budget.max_scalar_bytes,
+            "locals dump must stay inside the snapshot envelope, got {} bytes",
+            dump.len()
+        );
+        let huge = dump
+            .lines()
+            .find(|line| line.starts_with("$huge = "))
+            .ok_or("every local must still be listed")?;
+        assert!(huge.ends_with("...'"), "a clipped scalar must carry the truncation marker");
+        assert!(huge.len() <= budget.max_scalar_bytes + 16);
+        let wide = dump
+            .lines()
+            .find(|line| line.starts_with("$wide = "))
+            .ok_or("the wide string must still be listed")?;
+        assert!(wide.ends_with("...'"));
+        assert!(wide.len() <= budget.max_scalar_bytes + 16, "wide clip is bounded in bytes");
+        let many_rows: Vec<&str> = dump.lines().filter(|l| l.starts_with("$many")).collect();
+        assert_eq!(many_rows.len(), 80, "an exhausted total budget must not drop locals");
+        assert!(
+            many_rows.iter().any(|l| l.ends_with(" = ...")),
+            "locals past the total byte budget render only the marker"
+        );
+        for line in ["%tied_hash = HASH(0x0)", "@tied_array = ARRAY(0x0)", "$tied_scalar = undef"] {
+            assert!(dump.lines().any(|l| l == line), "missing {line:?} in {dump}");
+        }
+        assert!(dump.lines().any(|l| l == "@cycle = ARRAY(0x0)"));
+        assert!(dump.lines().any(|l| l == "@nested = ARRAY(0x0)"));
+        assert!(dump.lines().any(|l| l == "$small = 'ok'"));
+        for name in ["$bytes2 = ", "$bytes3 = "] {
+            let row = dump
+                .lines()
+                .find(|line| line.starts_with(name))
+                .ok_or("byte strings must still be listed")?;
+            assert!(row.ends_with("...'"), "{name} must be clipped");
+        }
+        assert!(dump.lines().any(|l| l == "$latin = 'caf\u{e9}'"), "Latin-1 bytes read as Latin-1");
+        assert!(dump.lines().any(|l| l == "$conts = '\u{80}\u{80}'"));
+        for name in ["$surrogate_bytes", "$above_range", "$surrogate_char"] {
+            let row = format!("{name} = '\u{FFFD}'");
+            assert!(dump.lines().any(|l| l == row), "missing {row:?}");
+        }
+        assert!(
+            dump.lines().any(|l| l == "$last_number = 424242"),
+            "a short value past the total budget keeps its real value"
+        );
+        Ok(())
     }
 
     #[test]
