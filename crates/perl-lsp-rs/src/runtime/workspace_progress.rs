@@ -20,6 +20,16 @@ pub(super) fn send_index_ready_notification(outbound: &dyn OutboundSink, state: 
     }
 }
 
+/// Ask the client to pull diagnostics again, now that the scan is done.
+#[cfg(feature = "workspace")]
+pub(super) fn send_diagnostic_refresh(outbound: &dyn OutboundSink, request_id: ServerRequestId) {
+    if let Err(e) =
+        outbound.send_request(request_id, "workspace/diagnostic/refresh", serde_json::Value::Null)
+    {
+        tracing::warn!(error = %e, "Failed to refresh pull diagnostics after indexing");
+    }
+}
+
 /// Report the initial scan's budget-exceeded window as `ready_limited` without
 /// moving the coordinator out of its live state.
 ///

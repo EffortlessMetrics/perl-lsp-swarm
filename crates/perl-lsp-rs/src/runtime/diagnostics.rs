@@ -303,15 +303,21 @@ impl PullDiagnosticsOrchestrator {
         let markup_message_support = server.client_capabilities.lock().markup_message_support;
         let position_encoding = server.position_encoding_for_coordinates()?;
 
-        // Wait for index build, then sample per-document staleness before wiring
-        // workspace semantic queries or dead-code analysis into pull diagnostics
-        // (#5016 item 2).
+        // While the first scan runs, answer from the open file at once and have the
+        // client pull again when the scan ends. A client that can't be asked to pull
+        // again waits instead, or it would keep the first answer until the next edit.
+        // Then sample per-document staleness before wiring workspace semantic queries
+        // or dead-code analysis into pull diagnostics (#5016 item 2).
+        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+        let answered_during_scan = server.answer_pull_diagnostics_during_scan();
         #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
         let workspace_index = {
-            let _ = server.check_index_readiness(
-                crate::runtime::readiness::IndexReadinessPolicy::WaitBriefly,
-            );
-            if server.workspace_index_stale_for_document(uri) {
+            if !answered_during_scan {
+                let _ = server.check_index_readiness(
+                    crate::runtime::readiness::IndexReadinessPolicy::WaitBriefly,
+                );
+            }
+            if answered_during_scan || server.workspace_index_stale_for_document(uri) {
                 None
             } else {
                 server.workspace_index()
@@ -322,11 +328,12 @@ impl PullDiagnosticsOrchestrator {
         // version when the fact tier is fresh for this document, otherwise the
         // explicit unavailable state (#7480).
         #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-        let facts_generation = if server.workspace_index_stale_for_document(uri) {
-            None
-        } else {
-            server.workspace_index().map(|index| index.write_version())
-        };
+        let facts_generation =
+            if workspace_index.is_none() || server.workspace_index_stale_for_document(uri) {
+                None
+            } else {
+                server.workspace_index().map(|index| index.write_version())
+            };
         #[cfg(not(all(feature = "workspace", not(target_arch = "wasm32"))))]
         let facts_generation: Option<u64> = None;
 
@@ -386,6 +393,25 @@ impl Default for PullDiagnosticsOrchestrator {
 }
 
 impl LspServer {
+    /// Whether to answer pull diagnostics without waiting for the running scan.
+    /// If so, the scan's end asks the client to pull again.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn answer_pull_diagnostics_during_scan(&self) -> bool {
+        if !self.client_capabilities.lock().diagnostic_refresh_support
+            || !self.indexing_in_progress.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        // Set before reading the index state: the scan publishes its result, then
+        // takes this flag. A scan that ends in between has either published what
+        // is read below or still has the flag to take.
+        self.diagnostics_pulled_during_scan.store(true, Ordering::Release);
+        matches!(
+            crate::runtime::routing::route_index_access(self.coordinator()),
+            crate::runtime::routing::IndexAccessMode::Partial(reason) if reason.starts_with("index building")
+        )
+    }
+
     /// Convert internal diagnostic tags to LSP tag values
     ///
     /// Maps internal `DiagnosticTag` variants to their LSP numeric equivalents:
@@ -599,8 +625,7 @@ impl LspServer {
             // debounced publish behind the post-open Building window for up
             // to INDEX_READY_WAIT_MS (#18774); the not-ready fallback below
             // keeps the payload honest until the index lands. The pull path
-            // and workspace diagnostics keep WaitBriefly -- those are
-            // explicit user requests where waiting is the point.
+            // does the same for clients that can be asked to pull again.
             #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
             let workspace_index_tier_enabled = {
                 let _ = self.check_index_readiness(
