@@ -138,6 +138,17 @@ class SelectionTests(unittest.TestCase):
         status = self.cases(self.selected("docs/project/status/index.md"))
         self.assertEqual(status, {("xtask", "bin", "generated-status-contract", ())})
 
+    def test_nested_cargo_dap_suite_is_reported_and_its_checks_run_directly(self):
+        # The suite builds perl-lsp-rs, perl-lsp-rs-core and the perl-dap binary,
+        # then lints the perl-dap library. Each must stay selected without it.
+        plan = self.selected("crates/perl-dap/src/lib.rs")
+        self.assertIn("perl-dap:wave_h_workspace_verification", plan["outside_default"])
+        argv = {row["id"]: row["argv"] for row in plan["obligations"]}
+        self.assertLessEqual({"perl-lsp-rs", "perl-lsp-rs-core", "perl-dap"}, set(argv["consumers"]))
+        self.assertIn("build:perl-dap", argv)
+        self.assertIn("perl-dap", argv["lint:lib"])
+        self.assertEqual(argv["lint:lib"][argv["lint:lib"].index("--") + 1 :][:2], ["-D", "warnings"])
+
     def test_vim_production_and_editor_inputs_prepare_both_normal_binaries_once(self):
         for path in (
             "crates/perl-lsp-perltidy/src/lib.rs",
@@ -167,7 +178,10 @@ class SelectionTests(unittest.TestCase):
             {("perl-dap", "test", "eval_ref_cache_miss_resume_tests", ("test-helpers",))},
         )
         widened = self.selected(exact, "crates/perl-dap/tests/common/helpers.rs")
-        self.assertEqual(len(self.cases(widened)), len(self.ws.members("perl-dap", "test")))
+        self.assertEqual(
+            {name for pkg, kind, name, _ in self.cases(widened) if (pkg, kind) == ("perl-dap", "test")},
+            set(self.ws.members("perl-dap", "test")) - {"wave_h_workspace_verification"},
+        )
         self.assertEqual(widened, self.selected("crates/perl-dap/tests/common/helpers.rs", exact))
         removed = self.selected("crates/perl-dap/tests/old.rs", exact)
         self.assertEqual(self.cases(widened), self.cases(removed))
