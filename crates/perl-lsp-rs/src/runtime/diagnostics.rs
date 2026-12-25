@@ -16,7 +16,9 @@ use super::{
     json, source_path_from_uri,
     types::best_workspace_folder_for_doc,
 };
-use crate::features::diagnostics::overlap::{codes_collapse_pair, collapse_rank};
+use crate::features::diagnostics::overlap::{
+    codes_collapse_pair, drop_absorbed_rows, is_native_critic_code,
+};
 use crate::features::diagnostics::report_identity::{
     DiagnosticProjectionFragment, PullPositionEncoding, PullReportResultId, compose_report_identity,
 };
@@ -2633,25 +2635,29 @@ impl LspServer {
 /// producer-owned emission, so a regression that re-splits those rows must
 /// surface as duplicate diagnostics instead of being silently hidden here.
 fn dedup_overlapping_diagnostics(diagnostics: &mut Vec<perl_lsp_rs_core::providers::Diagnostic>) {
-    // Sort so that PL* codes come before native.* codes at the same (range, severity),
-    // and native rows no built-in reports come last (see `collapse_rank`).
+    // Sort so that PL* codes come before native.* codes at the same (range, severity).
     diagnostics.sort_by(|a, b| {
-        (a.range, a.severity, collapse_rank(a.code.as_deref())).cmp(&(
+        (a.range, a.severity, is_native_critic_code(a.code.as_deref())).cmp(&(
             b.range,
             b.severity,
-            collapse_rank(b.code.as_deref()),
+            is_native_critic_code(b.code.as_deref()),
         ))
     });
-    // Only collapse pairs where exactly one is a native-critic code — this
-    // eliminates the native-critic↔built-in-lint overlap (e.g.
-    // native.testing.require_use_strict vs PL100) without collapsing two
-    // distinct PL* codes that happen to share range+severity (e.g. PL100
-    // MissingStrict vs PL101 MissingWarnings, both at (0,0) Warning).
-    diagnostics.dedup_by(|a, b| {
-        a.range == b.range
-            && a.severity == b.severity
-            && codes_collapse_pair(a.code.as_deref(), b.code.as_deref())
-    });
+    // Drop a native row only when its own built-in twin is in the group (e.g.
+    // native.testing.require_use_strict and PL100). A coincident row for another
+    // fact (PL100 vs PL101, or PL401 vs an unchecked open) stays.
+    let absorbed = diagnostics
+        .chunk_by(|a, b| a.range == b.range && a.severity == b.severity)
+        .flat_map(|group| {
+            group.iter().map(|row| {
+                group.iter().any(|twin| {
+                    is_native_critic_code(row.code.as_deref())
+                        && codes_collapse_pair(row.code.as_deref(), twin.code.as_deref())
+                })
+            })
+        })
+        .collect();
+    drop_absorbed_rows(diagnostics, absorbed);
 }
 
 /// Determine the diagnostic source based on the code.
@@ -5437,6 +5443,65 @@ mod tests {
         assert_eq!(
             workspace_codes, pull_codes,
             "workspace and document pull must report the same facts"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn every_route_keeps_the_open_facts_pl401_does_not_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (server, buf) = make_server_with_capture();
+        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
+        server.test_configure_native_critic_profile("strict");
+        let uri = "file:///open_facts_test.pl";
+        server.test_handle_did_open(Some(json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "perl",
+                "version": 1,
+                "text": "use strict;\nuse warnings;\nopen(my $fh, \"ls |\");\nprint <$fh>;\n"
+            }
+        })))?;
+        server.publish_diagnostics(uri);
+        let open_codes = |rows: &[Value]| {
+            let mut codes: Vec<String> = rows
+                .iter()
+                .filter(|row| row["range"]["start"]["line"] == json!(2))
+                .filter_map(|row| row["code"].as_str().map(str::to_string))
+                .filter(|code| code == "PL401" || code.starts_with("native.io."))
+                .collect();
+            codes.sort();
+            codes
+        };
+        let expected = ["PL401", "native.io.pipe_open", "native.io.unchecked_open_close"];
+
+        let pull = server
+            .handle_document_diagnostic(Some(json!({ "textDocument": { "uri": uri } })))?
+            .ok_or("document diagnostic response missing")?;
+        assert_eq!(open_codes(pull["items"].as_array().ok_or("pull items missing")?), expected);
+
+        let report = server
+            .handle_workspace_diagnostic(Some(json!({ "previousResultIds": [] })))?
+            .ok_or("workspace diagnostic response missing")?;
+        let file = report["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["uri"] == json!(uri)))
+            .ok_or("workspace report missing the document")?;
+        assert_eq!(
+            open_codes(file["items"].as_array().ok_or("workspace items missing")?),
+            expected
+        );
+
+        // Dropping the server flushes the outbound writer.
+        drop(server);
+        let captured = String::from_utf8_lossy(&buf.lock()).into_owned();
+        assert!(
+            expected.iter().all(|code| captured.contains(&format!("\"{code}\""))),
+            "push must publish the same facts: {captured}"
+        );
+        assert!(
+            !captured.contains("native.io.two_arg_open"),
+            "push must collapse the PL401 twin: {captured}"
         );
         Ok(())
     }
