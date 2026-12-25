@@ -156,6 +156,9 @@ const PRELUDE: &str = r#"BEGIN {
     my $install = sub {
         my ($file, $path) = @_;
         my @text;
+
+        # The program's last-read handle, which its warnings also name.
+        local $.;
         if (open(my $source, '<:raw', $path)) {
             local $/ = "\n";
             @text = ('', <$source>);

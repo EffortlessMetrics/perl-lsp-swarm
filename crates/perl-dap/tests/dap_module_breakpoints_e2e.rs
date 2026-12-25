@@ -149,6 +149,38 @@ impl Session {
     }
 }
 
+/// Reading a source to check a breakpoint must not become the program's last read.
+#[test]
+fn breakpoints_keep_the_programs_input_line_number() -> TestResult {
+    let main = "\
+use lib 'lib';
+open my $in, '<', 'main.pl' or die $!;
+<$in> for 1 .. 2;
+require My::Mod;
+my $loaded = $.;
+my $warning;
+local $SIG{__WARN__} = sub { $warning = shift };
+$DB::single = 1;
+warn 'after the stop';
+open my $out, '>', 'result' or die $!;
+print $out \"$loaded|$warning\";
+close $out;
+";
+    let files = [("main.pl", main), ("lib/My/Mod.pm", MODULE)];
+    let Some(mut session) = Session::new(&files)? else { return Ok(()) };
+    session.launch()?;
+    session.set("lib/My/Mod.pm", &[5])?;
+    session.run()?;
+    session.stop()?;
+    assert_eq!(session.set("lib/My/Mod.pm", &[6])?[0]["verified"], true);
+    session.resume("continue")?;
+    session.assert_ends()?;
+    let result = fs::read_to_string(session.root.join("result"))?;
+    assert!(result.starts_with("2|after the stop"), "{result}");
+    assert!(result.contains("<$in> line 2."), "{result}");
+    session.disconnect()
+}
+
 /// Loaded before the program's first line, so the answer is immediate.
 #[test]
 fn breakpoint_in_a_used_module_is_verified_and_stops() -> TestResult {
