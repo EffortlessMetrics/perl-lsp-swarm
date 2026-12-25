@@ -1,0 +1,9 @@
+project: vscode
+component: Editor behavior
+kind: Fixed
+body: "`Perl: Run Test at Cursor` now runs a subtest through `prove` and shows whether it passed, failed or could not run. Cancelling a Test Explorer run on Linux and macOS, or reaching its time limit, now also ends the test process that `prove` started."
+time: 2026-12-25T02:30:00Z
+custom:
+  PR: 19856
+  Slug: run-and-cancel-tests
+  Breaking: "no"

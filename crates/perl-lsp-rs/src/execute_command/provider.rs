@@ -535,11 +535,12 @@ impl ExecuteCommandProvider {
         let resolved_command = command.to_string();
 
         let mut cmd = Command::new(&resolved_command);
-        if command == "perl" {
-            cmd.arg("--").arg(ext_path.as_os_str());
-        } else {
-            cmd.arg("-v").arg("--").arg(ext_path.as_os_str());
-        }
+        match command {
+            "perl" => cmd.arg("--").arg(ext_path.as_os_str()),
+            // prove has no `--` separator: it looks for a test named `--` and runs nothing.
+            "prove" => cmd.arg("-v").arg(prove_file_argument(ext_path).as_ref()),
+            _ => cmd.arg("-v").arg("--").arg(ext_path.as_os_str()),
+        };
 
         crate::util::run_command_with_timeout(cmd, 30)
             .map(|result| self.format_test_command_result(result, command))
@@ -1805,6 +1806,15 @@ fn workspace_root_hash(workspace_roots: &[PathBuf]) -> Option<String> {
 
 fn provider_support_tier_link(_provider: ProviderDecisionProvider) -> &'static str {
     "docs/project/status/SUPPORT_TIERS.md#claim-rows"
+}
+
+/// The form of `path` that `prove` cannot read as an option or as standard input.
+pub(crate) fn prove_file_argument(path: &Path) -> Cow<'_, Path> {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Cow::Owned(Path::new(".").join(path))
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 pub(crate) fn select_test_runner(
