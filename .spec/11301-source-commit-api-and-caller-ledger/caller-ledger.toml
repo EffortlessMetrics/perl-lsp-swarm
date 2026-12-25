@@ -205,6 +205,7 @@ caller_paths = [
   "crates/perl-lsp-rs-core/src/providers/completion/completion_shadow.rs",
   "crates/perl-lsp-rs-core/src/providers/navigation/definition_shadow.rs",
   "crates/perl-lsp-rs-core/src/providers/navigation/references_shadow.rs",
+  "crates/perl-lsp-rs-core/tests/detect_dead_code_framework_packages.rs",
   "crates/perl-lsp-rs-core/tests/detect_dead_code_mid_surrogate_position.rs",
   "crates/perl-lsp-rs-core/tests/dynamic_callable_integration_tests.rs",
   "crates/perl-lsp-rs-core/tests/quickorm_completion_tests.rs",

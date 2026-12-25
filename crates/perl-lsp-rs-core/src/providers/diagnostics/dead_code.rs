@@ -84,7 +84,9 @@ pub fn detect_dead_code(
             SymbolKind::Subroutine => &SUBROUTINE_IDENTITY,
             SymbolKind::Variable(_) => &VARIABLE_IDENTITY,
             SymbolKind::Constant => &CONSTANT_IDENTITY,
-            SymbolKind::Package => &PACKAGE_IDENTITY,
+            // Framework packages index as Class/Role (#18342); keep reporting
+            // them as packages, like plain `package` declarations.
+            SymbolKind::Package | SymbolKind::Class | SymbolKind::Role => &PACKAGE_IDENTITY,
             _ => continue, // Skip other symbol kinds
         };
 
