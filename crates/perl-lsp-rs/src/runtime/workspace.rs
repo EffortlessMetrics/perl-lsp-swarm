@@ -116,20 +116,9 @@ fn is_permission_denied_error(e: &std::io::Error) -> bool {
 }
 
 #[cfg(feature = "workspace")]
-use crate::util::{decode_text_bytes, read_text_file_with_encoding};
+use crate::util::decode_text_bytes;
 #[cfg(feature = "workspace")]
 use perl_workspace::monitoring::{IndexingPhase, WorkspaceIndexingReceipt};
-
-#[cfg(feature = "workspace")]
-pub(crate) fn read_watched_file_content(uri: &str, purpose: &str) -> Option<String> {
-    uri_to_fs_path(uri).and_then(|path| match read_text_file_with_encoding(&path) {
-        Ok(content) => Some(content),
-        Err(e) => {
-            tracing::debug!("Failed to read file for {} ({}): {}", purpose, path.display(), e);
-            None
-        }
-    })
-}
 
 /// Read a discovered object's raw bytes for indexing without blocking on
 /// non-regular objects (#14074 review).
@@ -318,14 +307,14 @@ impl Drop for IndexingGuard {
 /// thread-affine.
 #[cfg(feature = "workspace")]
 #[derive(Clone)]
-struct OpenDocumentsHandle {
-    documents: Arc<Mutex<HashMap<String, DocumentState>>>,
+pub(super) struct OpenDocumentsHandle {
+    pub(super) documents: Arc<Mutex<HashMap<String, DocumentState>>>,
 }
 
 #[cfg(feature = "workspace")]
 impl OpenDocumentsHandle {
     /// Whether any URI spelling variant of `uri` is currently open.
-    fn is_open(&self, uri: &str) -> bool {
+    pub(super) fn is_open(&self, uri: &str) -> bool {
         LspServer::documents_open_in(&self.documents.lock(), uri)
     }
 }

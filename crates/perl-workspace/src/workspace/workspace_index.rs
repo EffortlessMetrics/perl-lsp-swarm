@@ -2220,6 +2220,14 @@ impl WorkspaceIndex {
         self.files.read().values().filter(|idx| idx.pending_generation > idx.generation).count()
     }
 
+    /// Whether the committed facts for `uri` were built from exactly `text`.
+    #[must_use]
+    pub fn is_indexed_text(&self, uri: &str, text: &str) -> bool {
+        let key = DocumentStore::uri_key(&Self::normalize_uri(uri));
+        let content_hash = Self::source_hash(text);
+        self.files.read().get(&key).is_some_and(|file| file.content_hash == content_hash)
+    }
+
     /// Reset the generation counters for `uri` so that a close/reopen cycle
     /// does not leave a stale high-water mark that blocks the reopened file's
     /// index task (#5438).
