@@ -200,7 +200,12 @@ CONTEXTS = {
 }
 HELPERS = {("perl-ast", "helpers"), ("perl-parser", "test_utils"), ("perl-parser", "prop_test_utils")}
 UX = "perl-lsp-ux-tests"
-UX_DEEP = {"ux_package_scope_references", "ux_reference_declarations", "ux_scenario_18_real_repo_perf"}
+UX_DEEP = {
+    "ux_cold_references_first_ask",
+    "ux_package_scope_references",
+    "ux_reference_declarations",
+    "ux_scenario_18_real_repo_perf",
+}
 OUTSIDE_DEFAULT = {
     ("perllsp", "powershell_completion"): "Windows",
     ("perl-lsp-rs", "hash_in_string_latency_receipt"): "manual latency #19206",
@@ -216,6 +221,9 @@ OUTSIDE_DEFAULT = {
         ("perl-workspace", n): "memory-profiling" for n in ("memory_leak_regression", "memory_profiling_test")
     },
     **{(UX, n): "ux-tests-full" for n in UX_DEEP},
+    # #18946 adds it. Needs a perllsp built with expose_lsp_test_api, named by
+    # PERL_LSP_BIN, so it runs by hand only.
+    (UX, "ux_cold_references_first_ask"): "cold-index-proof",
 }
 
 
