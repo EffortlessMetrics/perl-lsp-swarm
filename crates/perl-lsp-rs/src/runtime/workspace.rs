@@ -2300,6 +2300,10 @@ impl LspServer {
     fn process_file_watcher_uri_immediate(&self, uri: &str) {
         self.invalidate_module_resolution_negative_cache_for_uri(uri);
         if self.document_is_open(uri) {
+            // A deletion must not land between the check for the file and
+            // the record that it is back.
+            #[cfg(feature = "workspace")]
+            let _transition = self.indexing_transition_lock.lock();
             self.record_open_document_disk_change(uri);
             tracing::debug!(
                 "File watcher event for open document {} — buffer remains authoritative; \
@@ -2606,7 +2610,13 @@ impl LspServer {
                 // one disk refresh for a genuinely closed file, which the next
                 // event or scan recovers.
                 if self.document_is_open(uri) {
-                    self.record_open_document_disk_change(uri);
+                    {
+                        // A deletion must not land between the check for the file and
+                        // the record that it is back.
+                        #[cfg(feature = "workspace")]
+                        let _transition = self.indexing_transition_lock.lock();
+                        self.record_open_document_disk_change(uri);
+                    }
                     self.invalidate_module_resolution_negative_cache_for_uri(uri);
                     tracing::debug!(
                         uri,

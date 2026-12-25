@@ -5,7 +5,8 @@ body: >-
   Go to definition, hover, references, highlights and signature help now answer
   for the current text when you ask right after an edit, instead of coming back
   empty. Deleting a file that is still open no longer turns off cross-file
-  navigation and project symbol search for every other file.
+  navigation and project symbol search for every other file. A burst of requests
+  that typing has made outdated no longer makes the language server exit.
 time: 2026-12-25T03:00:00Z
 custom:
   PR: 19880
