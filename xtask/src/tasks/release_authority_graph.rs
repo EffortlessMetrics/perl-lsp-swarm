@@ -395,7 +395,10 @@ fn evaluate_condition(
     event_inputs: &BTreeMap<String, Val>,
 ) -> Result<(Option<bool>, bool)> {
     let raw_text = match raw {
-        None => return Ok((Some(true), false)),
+        // An absent, null or blank `if:` is no condition: GitHub's implicit
+        // `success()` applies.
+        None | Some(Value::Null) => return Ok((Some(true), false)),
+        Some(Value::String(s)) if s.trim().is_empty() => return Ok((Some(true), false)),
         Some(Value::Bool(b)) => return Ok((Some(*b), false)),
         Some(Value::String(s)) => s.as_str(),
         Some(other) => bail!("unsupported condition value {other:?}"),
@@ -1411,6 +1414,10 @@ permissions:
             (
                 "the word secrets inside a string literal",
                 "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: ./finish.sh, env: {H: \"${{ hashFiles('docs/secrets/**') }}\"}}]\n",
+            ),
+            (
+                "blank and null if after a skipped need",
+                "jobs:\n  a:\n    if: ${{ false }}\n    runs-on: ubuntu-latest\n    steps: [{run: 'true'}]\n  p:\n    needs: a\n    if: ''\n    runs-on: ubuntu-latest\n    permissions: {contents: write}\n    steps: [{run: gh release create v1}]\n  q:\n    needs: a\n    if:\n    runs-on: ubuntu-latest\n    permissions: {contents: write}\n    steps: [{run: gh release create v1}]\n",
             ),
             (
                 "dry run only",
