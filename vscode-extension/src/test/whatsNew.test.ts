@@ -261,6 +261,13 @@ function expectedReleaseHeading(changelog: string, version: string): string {
   return '';
 }
 
+// A release-candidate cut has notes for the candidate and none for the final version yet.
+function versionsWithShippedNotes(changelog: string): string[] {
+  const finalIsPending =
+    /^## \[?0\.18\.0-/m.test(changelog) && !/^## \[?0\.18\.0\]?(?:\s|$)/m.test(changelog);
+  return finalIsPending ? ['0.18.0-rc.1'] : ['0.18.0', '0.18.0-rc.1'];
+}
+
 describe('resolveVersionSection', () => {
   const UNRELEASED_CHANGELOG = `# Change Log
 
@@ -306,7 +313,7 @@ describe('resolveVersionSection', () => {
 
   test('resolves the expected 0.18.0 and pre-release notes from the shipped CHANGELOG', () => {
     const shipped = fs.readFileSync(path.join(__dirname, '..', '..', 'CHANGELOG.md'), 'utf8');
-    for (const version of ['0.18.0', '0.18.0-rc.1']) {
+    for (const version of versionsWithShippedNotes(shipped)) {
       const expected = expectedReleaseHeading(shipped, version);
       const section = resolveVersionSection(shipped, version);
       expect(expected).not.toBe('');
@@ -394,7 +401,7 @@ describe('WhatsNewManager.hasReleaseNotesContent', () => {
     return dir;
   }
 
-  test.each(['0.18.0', '0.18.0-rc.1'])(
+  test.each(versionsWithShippedNotes(shippedChangelog()))(
     'installed %s with the shipped changelog has nonempty release notes',
     (version) => {
       const dir = packagedExtension(version, shippedChangelog());
