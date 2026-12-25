@@ -1478,20 +1478,11 @@ impl LspServer {
         self.handle_rename_workspace(params)
     }
 
-    /// Handle textDocument/rename request with workspace support
-    ///
-    /// Uses routing helper for lifecycle-aware behavior:
-    /// - **Ready state**: Full workspace rename across all indexed files
-    /// - **Building/Degraded state**: Same-file rename only with warning log
+    /// Handle textDocument/rename and leave a trace of how it ended.
     pub(crate) fn handle_rename_workspace(
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        // Gate unadvertised feature
-        if !self.advertised_features.lock().rename {
-            return Err(crate::protocol::method_not_advertised());
-        }
-
         // Drop the previous rename's trace first: some paths below return without
         // recording one, and an explanation must not describe an older request.
         self.provider_decision_traces.lock().remove("rename");
@@ -1500,9 +1491,23 @@ impl LspServer {
             .and_then(|params| params.pointer("/textDocument/uri"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        let result = self.handle_rename_workspace_inner(params, true);
+        let result = self.rename_workspace_edit(params);
         self.record_untraced_rename_outcome(uri.as_deref(), &result);
         result
+    }
+
+    /// Plan the textDocument/rename edit with workspace support
+    ///
+    /// Uses routing helper for lifecycle-aware behavior:
+    /// - **Ready state**: Full workspace rename across all indexed files
+    /// - **Building/Degraded state**: Same-file rename only with warning log
+    fn rename_workspace_edit(&self, params: Option<Value>) -> Result<Option<Value>, JsonRpcError> {
+        // Gate unadvertised feature
+        if !self.advertised_features.lock().rename {
+            return Err(crate::protocol::method_not_advertised());
+        }
+
+        self.handle_rename_workspace_inner(params, true)
     }
 
     pub(crate) fn handle_rename_workspace_for_receipt_noise(
