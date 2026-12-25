@@ -153,6 +153,7 @@ impl DebugAdapter {
             };
         let mut thread_id = live_thread.unwrap_or(1);
 
+        self.finish_engine_breakpoints();
         let has_session = if let Some(ref mut session) =
             *lock_or_recover(&self.session, "debug_adapter.session")
             && let Some(stdin) = session.process.stdin.as_mut()
@@ -222,6 +223,7 @@ impl DebugAdapter {
         ) {
             return rejection;
         }
+        self.finish_engine_breakpoints();
         let has_session = if let Some(ref mut session) =
             *lock_or_recover(&self.session, "debug_adapter.session")
             && let Some(stdin) = session.process.stdin.as_mut()
@@ -304,6 +306,7 @@ impl DebugAdapter {
                 ),
             };
         }
+        self.finish_engine_breakpoints();
         let has_session = if let Some(ref mut session) =
             *lock_or_recover(&self.session, "debug_adapter.session")
             && let Some(stdin) = session.process.stdin.as_mut()
@@ -364,6 +367,7 @@ impl DebugAdapter {
         ) {
             return rejection;
         }
+        self.finish_engine_breakpoints();
         let has_session = if let Some(ref mut session) =
             *lock_or_recover(&self.session, "debug_adapter.session")
             && let Some(stdin) = session.process.stdin.as_mut()
