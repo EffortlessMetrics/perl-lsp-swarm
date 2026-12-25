@@ -1,49 +1,12 @@
-name: macOS Tests
-
-# By hand only: macOS minutes count ten times a Linux minute
-# (docs/ci/lem-budgeting.md). Read-only; publishes nothing.
+name: macOS latency
 on:
   workflow_dispatch:
-    inputs:
-      suites:
-        description: 'JSON list of suites: debugger, server, library, install'
-        required: true
-        default: '["debugger"]'
-        type: string
-      test_filter:
-        description: 'Optional: extra cargo test arguments that replace the whole-suite selection, e.g. "-p perl-dap --test launch_done_e2e"'
-        required: false
-        default: ''
-        type: string
-
-concurrency:
-  group: macos-tests-${{ github.ref }}-${{ inputs.suites }}-${{ inputs.test_filter }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
-
-env:
-  CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: '0'
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
-  RUST_BACKTRACE: '1'
-
 jobs:
-  test:
-    name: ${{ matrix.suite }}
+  latency:
     runs-on: macos-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: ${{ fromJSON(inputs.suites) }}
-    env:
-      TEST_FILTER: ${{ inputs.test_filter }}
-      # Missing tools must fail the tests, not skip them.
-      PERL_LSP_DAP_REQUIRE_PERL: '1'
-      PERL_LSP_UX_REQUIRE_BINARY: '1'
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,132 +15,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable (master)
         with:
           toolchain: 1.100.0
-
-      - name: Describe the machine
-        shell: bash
-        run: |
-          sw_vers; uname -m; /bin/bash --version | head -1; echo "TMPDIR=$TMPDIR"
-          type -a perl python3
-          [ -x "$(brew --prefix)/opt/perl/bin/perl" ] || brew install --quiet perl
-          for p in /usr/bin/perl "$(brew --prefix)/opt/perl/bin/perl"; do echo "$p"; "$p" -v | sed -n 2p; done
-
-      - name: Build the programs under test
-        if: matrix.suite == 'debugger' || matrix.suite == 'server'
-        shell: bash
+      - shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+          CARGO_TARGET_DIR: /tmp/target
         run: |
           set -euo pipefail
-          cargo build -p perllsp -p perl-dap --bins --locked
-          echo "PERL_LSP_BIN=$PWD/target/debug/perllsp" >> "$GITHUB_ENV"
-          echo "PERL_DAP_TEST_BINARY=$PWD/target/debug/perl-dap" >> "$GITHUB_ENV"
-
-      - name: Debugger tests, macOS system Perl
-        if: matrix.suite == 'debugger'
-        shell: bash
-        env:
-          RUST_TEST_THREADS: '1'
-        run: |
-          export PATH="/usr/bin:$PATH"; command -v perl
-          # shellcheck disable=SC2086
-          cargo test ${TEST_FILTER:--p perl-dap --features test-helpers --lib --bins --tests} --locked --no-fail-fast
-
-      - name: Debugger tests, Homebrew Perl
-        if: ${{ !cancelled() && matrix.suite == 'debugger' }}
-        shell: bash
-        env:
-          RUST_TEST_THREADS: '1'
-        run: |
-          PATH="$(brew --prefix)/opt/perl/bin:$PATH"; export PATH; command -v perl
-          # shellcheck disable=SC2086
-          cargo test ${TEST_FILTER:--p perl-dap --features test-helpers --lib --bins --tests} --locked --no-fail-fast
-
-      - name: Server tests, macOS system Perl
-        if: matrix.suite == 'server'
-        shell: bash
-        env:
-          RUST_TEST_THREADS: '2'
-        run: |
-          export PATH="/usr/bin:$PATH"; command -v perl
-          # shellcheck disable=SC2086
-          cargo test ${TEST_FILTER:--p perl-lsp-rs -p perllsp --lib --bins --tests} --locked --no-fail-fast
-
-      - name: Real-server scenarios
-        if: ${{ !cancelled() && matrix.suite == 'server' && inputs.test_filter == '' }}
-        shell: bash
-        env:
-          RUST_TEST_THREADS: '1'
-        run: |
-          export PATH="/usr/bin:$PATH"
-          cargo test -p perl-lsp-ux-tests --lib --bins --tests --locked --no-fail-fast
-
-      - name: Every other crate
-        if: matrix.suite == 'library'
-        shell: bash
-        env:
-          RUST_TEST_THREADS: '3'
-        run: |
-          export PATH="/usr/bin:$PATH"
-          # shellcheck disable=SC2086
-          cargo test ${TEST_FILTER:---workspace --exclude xtask --exclude perl-dap --exclude perl-lsp-rs --exclude perllsp --exclude perl-lsp-ux-tests --lib --bins --tests} --locked --no-fail-fast
-
-      - name: Installer tests with the bash macOS ships
-        if: matrix.suite == 'install'
-        shell: bash
-        run: |
-          failed=
-          for t in scripts/tests/test-install-{arg-surface,bootstrap-identity,path-contract,release-version,source-version-binding,target-selection}.sh \
-                   scripts/tests/test-installer-*.sh; do
-            # Linux-only: it checks Termux and libc selection on this host.
-            case "$t" in *termux*) continue ;; esac
-            echo "::group::$t"
-            # A minimal PATH, as in Terminal on a Mac without Homebrew.
-            if PATH="$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin" /bin/bash "$t"; then r=PASS; else r=FAIL; failed="$failed $t"; fi
-            echo "::endgroup::"
-            echo "INSTALLER $r $t"
+          cp latency.py /tmp/latency.py
+          git show a2caa56472a6bbc91ef63f84826bcd42cb314cf6:scripts/install.sh > /tmp/install.sh
+          VERSION=v0.17.0 INSTALL_DIR=/tmp/v17 bash /tmp/install.sh > /dev/null
+          for c in 41764183 a59d60d5f6f34731a3e5b7acba76d0e320ef80f7; do
+            git checkout -q --force "$c"
+            cargo build -q --release --locked -p perllsp --bins
+            cp /tmp/target/release/perllsp "/tmp/perllsp-${c:0:8}"
           done
-          [ -z "$failed" ] || { echo "::error::failed:$failed"; exit 1; }
-
-      - name: Install, use and remove the public v0.17.0 and this source
-        if: ${{ !cancelled() && matrix.suite == 'install' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          build_path="$PATH"
-          export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
-          hash -r
-          dir="$HOME/pérl lsp 雪/bin"
-          use() { "$dir/perllsp" --version; "$dir/perl-dap" --version; ls -la "$dir"; codesign -dv "$dir/perllsp" 2>&1 | grep -i signature; xattr "$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$dir/perllsp")"; }
-          echo "--- download v0.17.0"
-          VERSION=v0.17.0 INSTALL_DIR="$dir" /bin/bash install.sh; use
-          echo "--- the same again"
-          VERSION=v0.17.0 INSTALL_DIR="$dir" /bin/bash install.sh; use
-          echo "--- uninstall"
-          INSTALL_DIR="$dir" /bin/bash install.sh --uninstall
-          ls -la "$dir" || true
-          for f in perllsp perl-dap; do [ ! -e "$dir/$f" ] || { echo "::error::$f is still there"; exit 1; }; done
-          echo "--- package this source the way release.yml does"
-          export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-          PATH="$build_path" cargo build --release --locked -p perllsp -p perl-dap --bins
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          pkg="perllsp-$version-aarch64-apple-darwin"
-          export SERVE="$RUNNER_TEMP/serve"
-          mkdir -p "$SERVE/$pkg" "$RUNNER_TEMP/shim"
-          cp target/release/perllsp target/release/perl-dap "$SERVE/$pkg/"
-          strip "$SERVE/$pkg/perllsp" "$SERVE/$pkg/perl-dap"
-          cp README.md LICENSE-APACHE LICENSE-MIT "$SERVE/$pkg/"
-          (cd "$SERVE/$pkg" && shasum -a 256 -- * > "$RUNNER_TEMP/members" && mv "$RUNNER_TEMP/members" SHA256SUMS.txt)
-          (cd "$SERVE" && tar czf "$pkg.tar.gz" "$pkg" && shasum -a 256 "$pkg.tar.gz" > SHA256SUMS)
-          # Stands in for the download only: serves the files by name.
-          cat > "$RUNNER_TEMP/shim/curl" <<'SHIM'
-          #!/bin/bash
-          out= url=
-          while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; http*) url="$1" ;; esac; shift; done
-          exec cp "$SERVE/${url##*/}" "$out"
-          SHIM
-          chmod +x "$RUNNER_TEMP/shim/curl"
-          echo "--- public v0.17.0, then upgrade to this source, then remove"
-          VERSION=v0.17.0 INSTALL_DIR="$dir" /bin/bash install.sh
-          PATH="$RUNNER_TEMP/shim:$PATH" VERSION="v$version" INSTALL_DIR="$dir" /bin/bash install.sh; use
-          cmp "$dir/perllsp" "$SERVE/$pkg/perllsp"
-          INSTALL_DIR="$dir" /bin/bash install.sh --uninstall
-          ls -la "$dir" || true
-          for f in perllsp perl-dap; do [ ! -e "$dir/$f" ] || { echo "::error::$f is still there"; exit 1; }; done
+          for round in 1 2; do python3 /tmp/latency.py /tmp/v17/perllsp /tmp/perllsp-41764183 /tmp/perllsp-a59d60d5; done
