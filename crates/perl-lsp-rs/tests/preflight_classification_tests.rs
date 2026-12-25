@@ -26,16 +26,16 @@ use support::lsp_harness::LspHarness;
 /// harness's load-scaled default. These cases check the error code, not speed.
 const OVERSIZED_RESPONSE_WAIT: Duration = Duration::from_secs(10);
 
-/// Wait for the refusal of a payload past the text-sync ceiling, about 2 MB.
-/// An unoptimized server takes 3 to 5 seconds per payload on a busy machine.
-/// These cases check that the refusal is reported, not how fast.
-const OVERSIZED_SYNC_WAIT: Duration = Duration::from_secs(30);
-
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn error_code(response: &Value) -> Option<i64> {
     response.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64)
 }
+
+/// Wait for the refusal of a payload past the text-sync ceiling, about 2 MB.
+/// An unoptimized server takes 3 to 5 seconds per payload on a busy machine.
+/// These cases check that the refusal is reported, not how fast.
+const OVERSIZED_SYNC_WAIT: Duration = Duration::from_secs(30);
 
 fn wait_for_message_containing(
     harness: &mut LspHarness,
