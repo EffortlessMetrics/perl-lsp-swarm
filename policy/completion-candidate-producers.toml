@@ -215,7 +215,14 @@ outcome_owner = "#10230"
 # The later request-dispatch and Dancer2 edits are behavior-preserving Rust 1.100
 # lint repairs. The same 41 files, 60 producers, 18 classes, and existing evidence,
 # identity, completeness, and migration ceilings remain current.
-source_digest = "sha256:21e0f9b8d51e0b5c955651f6e6b54fab424dbf58c8307c34c8b5c23345108094"
+# Re-anchor 2026-12-24 (#18760): the runtime entry file adds the bounded
+# pending-parse settle wait (`settle_pending_completion_parse`), the
+# `superseded_completion_list` response for a generation that moved mid-request,
+# routes empty answers through the same generation check, and withholds the
+# fabricated `lexical_complete` method list only in the pending-parse window over
+# a predecessor snapshot. None of these is a candidate append, route, or
+# finalizer change; the same 41 files, 60 producers and 18 classes remain current.
+source_digest = "sha256:604e9a47f0085b70be8c6bda9f39fd949fcfc1da5a11604a35024c1119fedcf3"
 
 [[delegations]]
 module = "dancer2"
