@@ -8,6 +8,10 @@
 //! The budget applies one total-node cap after final tree composition.
 //! Root-vector truncation is intentionally not used: every visible logical
 //! node counts, ancestry is preserved, and source order stays stable.
+//!
+//! When a tree is over the cap, packages, subs, constants and headings are
+//! kept before variables, so the locals of early subs can't push later subs
+//! out of the outline (#19941).
 
 use super::{CALLABLE_DOCUMENT_SYMBOL_PRIORITY, DocumentSymbol, leaf_document_symbol};
 use perl_position_tracking::{LineStartsCache, WirePosition, WireRange};
@@ -15,7 +19,7 @@ use perl_source_identity::ContentDigest;
 use serde::{Deserialize, Serialize};
 
 /// Stable budget-policy identity recorded on post-projection receipts.
-pub const DOCUMENT_SYMBOL_NODE_BUDGET_ID: &str = "document_symbol_recursive_node_budget.v1";
+pub const DOCUMENT_SYMBOL_NODE_BUDGET_ID: &str = "document_symbol_recursive_node_budget.v2";
 
 /// Outcome of applying the configured cap to a composed outline tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,7 +276,8 @@ pub fn apply_document_symbol_node_budget(
         };
     }
 
-    let mut remaining = cap;
+    let landmarks = symbols.iter().map(count_landmarks).sum::<usize>().min(cap);
+    let mut remaining = RemainingBudget { landmarks, variables: cap - landmarks };
     let pruned = prune_preorder(symbols, &mut remaining);
     let visible_total = count_document_symbol_nodes(&pruned);
     DocumentSymbolBudgetOutcome {
@@ -284,14 +289,39 @@ pub fn apply_document_symbol_node_budget(
     }
 }
 
-fn prune_preorder(mut nodes: Vec<DocumentSymbol>, remaining: &mut usize) -> Vec<DocumentSymbol> {
+/// Nodes that may still be kept, counted separately so that variables only use
+/// what the landmarks leave.
+struct RemainingBudget {
+    landmarks: usize,
+    variables: usize,
+}
+
+/// LSP `SymbolKind` values the outline uses for `$scalar`, `@array` and `%hash`.
+const VARIABLE_KINDS: [u32; 3] = [13, 18, 19];
+
+/// A landmark is anything but a variable, or a variable that contains one:
+/// dropping such a variable would also drop the landmark.
+fn is_landmark(symbol: &DocumentSymbol) -> bool {
+    !VARIABLE_KINDS.contains(&symbol.kind) || symbol.children.iter().any(is_landmark)
+}
+
+fn count_landmarks(symbol: &DocumentSymbol) -> usize {
+    usize::from(is_landmark(symbol)) + symbol.children.iter().map(count_landmarks).sum::<usize>()
+}
+
+fn prune_preorder(
+    mut nodes: Vec<DocumentSymbol>,
+    remaining: &mut RemainingBudget,
+) -> Vec<DocumentSymbol> {
     nodes.sort_by(source_order_key);
     let mut kept = Vec::new();
     for mut node in nodes {
-        if *remaining == 0 {
-            break;
+        let budget =
+            if is_landmark(&node) { &mut remaining.landmarks } else { &mut remaining.variables };
+        if *budget == 0 {
+            continue;
         }
-        *remaining = remaining.saturating_sub(1);
+        *budget -= 1;
         node.children = prune_preorder(node.children, remaining);
         kept.push(node);
     }
@@ -353,6 +383,10 @@ mod tests {
             children,
             sort_priority: 0,
         }
+    }
+
+    fn variable(name: &str, line: u32, kind: u32) -> DocumentSymbol {
+        DocumentSymbol { kind, ..symbol(name, line, vec![]) }
     }
 
     #[test]
@@ -438,6 +472,37 @@ mod tests {
             .and_then(|pkg| pkg.children.first())
             .map(|child| child.name.as_str());
         assert_eq!(kept, Some("sub_first"));
+    }
+
+    #[test]
+    fn variables_give_way_to_later_subs() {
+        // Three subs with two locals each, plus a file-level variable: 10 nodes.
+        let mut tree = vec![variable("$file", 0, 13)];
+        for sub in 0..3 {
+            let line = 1 + sub * 3;
+            tree.push(symbol(
+                &format!("sub_{sub}"),
+                line,
+                vec![variable("@list", line + 1, 18), variable("%map", line + 2, 19)],
+            ));
+        }
+        let outcome = apply_document_symbol_node_budget(tree, 5);
+        assert_eq!((outcome.eligible_total, outcome.visible_total), (10, 5));
+        let roots: Vec<_> = outcome.symbols.iter().map(|root| root.name.as_str()).collect();
+        assert_eq!(roots, ["$file", "sub_0", "sub_1", "sub_2"]);
+        let locals: Vec<_> = outcome.symbols[1].children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(locals, ["@list"], "variables fill what is left, in source order");
+    }
+
+    #[test]
+    fn a_variable_that_contains_a_sub_is_kept_with_it() {
+        let mut holder = variable("$handler", 1, 13);
+        holder.children = vec![symbol("inner", 2, vec![])];
+        let tree = vec![variable("$early", 0, 13), holder];
+        let outcome = apply_document_symbol_node_budget(tree, 2);
+        assert_eq!(outcome.symbols.len(), 1);
+        assert_eq!(outcome.symbols[0].name, "$handler");
+        assert_eq!(outcome.symbols[0].children.len(), 1);
     }
 
     #[test]
