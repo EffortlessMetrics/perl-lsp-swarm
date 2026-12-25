@@ -393,14 +393,14 @@ def native(report, row, evidence, read):
     return subject["members"]
 
 
-def matches_job(row):
+def matches_job(row, conclusion="success"):
     return (
         row["workflow"] == WORKFLOW
         and not row["gaps"]
-        and row["conclusion"] == "success"
+        and row["conclusion"] == conclusion
         and len(row["jobs"]) == 1
         and row["jobs"][0]["name"] == RESULT
-        and row["jobs"][0]["conclusion"] == "success"
+        and row["jobs"][0]["conclusion"] == conclusion
         and row["runner_seconds"] > 0
     )
 
@@ -477,6 +477,12 @@ def landing(report, row, edges, read):
             <= datetime.fromisoformat(report["as_of"]),
             "unverified merge on main",
         )
+        # Optional cost identity must not decide whether the landing qualifies.
+        source = pull["head"].get("repo")
+        if (len(edges) == 1 and isinstance(source, dict)
+                and type(source.get("id")) is int and source["id"] == report["repository_id"]
+                and pull["base"].get("sha") == row["base"]):
+            row["landed_branch"] = pull["head"].get("ref")
         g, m = candidate["sha"], sha(pull["merge_commit_sha"])
         main = candidate if m == g else read(f"git/commits/{m}")
         require(
@@ -567,6 +573,141 @@ def group_costs(report):
         }
 
 
+def prior_admission(row, current, read):
+    """Charge only earlier attempts on the same PR branch and retained history."""
+    if not (
+        row["event"] == "pull_request" and row["branch"]
+        and row["branch"] == current["branch"]
+        and row["conclusion"] in {"success", "failure", "cancelled"}
+        and matches_job(row, row["conclusion"])
+        and row["created_at"] < current["created_at"]
+    ):
+        return False
+    if row["head"] == current["head"]:
+        return True
+    old = row["head"]
+    history = read(f"compare/{old}...{current['head']}?per_page=1")
+    count = history["total_commits"]
+    first, = history["commits"]
+    # The endpoint is paginated at one commit. Only a one-step history
+    # necessarily shows the accepted tip on the first page.
+    return (
+        history["status"] == "ahead" and history["merge_base_commit"]["sha"] == old
+        and history["base_commit"]["sha"] == old and sha(first["sha"]) != old
+        and type(count) is int and count > 0
+        and type(history["ahead_by"]) is int and history["ahead_by"] == count
+        and type(history["behind_by"]) is int and history["behind_by"] == 0
+        and (first["sha"] == current["head"]) == (count == 1)
+    )
+
+
+def rejected_singleton(report, row, landing, rows, earlier, read, evidence):
+    """Bind a paid refusal to a subsequent singleton. No passing receipt exists."""
+    head = row["head"]
+    directory = evidence / f"native-{row['run_id']}-1-{head}"
+    subject = receipt(directory, "subject.json")
+    plan = receipt(directory, "plan.json")
+    require(isinstance(subject["members"], list), "invalid failed member")
+    member, = subject["members"]
+    current, = landing["members"]
+    require(
+        not (directory / "result.json").exists()
+        and subject == plan["subject"] == receipt(directory, "current.json")
+        and subject["phase"] == "qualification" and subject["queue_eligible"] is True
+        and subject["base"] == landing["base"] and subject["head"] == head != landing["head"]
+        and member["number"] == current["number"] and member["draft"] is False
+        and member["queue_entry"] != current["queue_entry"] and digest256(member["title_body_sha256"])
+        and member["title_kind"] in {"issue", "exempt"}
+        and plan["obligations"] == landing["selected_and_executed"]
+        and plan["repo"].lower() == report["repository"].lower()
+        and plan["schema"] == "native-queue.v1" and plan["workflow"] == WORKFLOW
+        and plan["run_id"] == str(row["run_id"]) and plan["run_attempt"] == "1"
+        and plan["policy"] == landing["policy"] == read(f"contents/{WORKFLOW}?ref={head}")["sha"],
+        "different failed attempt",
+    )
+    digest = hashlib.sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    executed = []
+    for phase in ("admission", "qualification"):
+        data = receipt(directory, phase + ".json")
+        require(data["phase"] == phase and data["plan_sha256"] == digest and data["results"],
+                "missing rejection phase")
+        executed.extend(data["results"])
+        if phase == "admission":
+            require([r["id"] for r in executed] == ["configuration", "conflicts", "formatting"],
+                    "wrong rejected admission")
+    require(
+        executed[-1]["status"] == "failed" and all(r["status"] == "passed" for r in executed[:-1])
+        and [r["id"] for r in executed] == plan["obligations"][:len(executed)],
+        "unverified failure boundary",
+    )
+    attempt = dict(row, base=subject["base"], tree=sha(subject["tree"]))
+    _, _, links = group(attempt, [member], rows, read)
+    link, = links
+    require(earlier.get(link) == member["number"], "missing predecessor admission")
+    verify_paths(subject, plan["paths"], read)
+    return member
+
+
+def prior_costs(report, rows, linked, read, evidence):
+    """Only a fully reconciled singleton can own earlier work. Never add a landing."""
+    if report["sample_completeness"] != "complete" or not evidence:
+        return {}
+    owners = defaultdict(list)
+    for key in linked:
+        for member in rows[key].get("members", ()):
+            owners[member["number"]].append(rows[key])
+    anchors = {}
+    for number, groups in owners.items():
+        if len(groups) != 1 or len(groups[0]["members"]) != 1:
+            continue
+        landed = groups[0]
+        member, = landed["members"]
+        current = rows[member["admission"]["run"], member["admission"]["attempt"]]
+        registration = landed["native_registration"]
+        if (registration and registration == current["native_registration"]
+                and current["branch"] and landed.get("landed_branch") == current["branch"]
+                and type(member.get("head_repository_id")) is int
+                and member["head_repository_id"] == report["repository_id"]):
+            anchors[number] = (current, landed, member["enqueued_at"])
+    earlier = {}
+    for key, row in rows.items():
+        number = row["admission_number"]
+        if key in linked or number not in anchors:
+            continue
+        current, landed, queued = anchors[number]
+        try:
+            if (row["native_registration"] == current["native_registration"]
+                    and datetime.fromisoformat(row["updated_at"]) <= datetime.fromisoformat(queued)
+                    and prior_admission(row, current, read)):
+                earlier[key] = number
+        except (KeyError, TypeError, ValueError, OverflowError, IndexError):
+            continue  # Preserve the original unmatched row.
+
+    branches = {landed["branch"]: n for n, (_, landed, _) in anchors.items()}
+    rejected = defaultdict(list)
+    for key, row in rows.items():
+        if row["event"] != "merge_group" or row["branch"] not in branches:
+            continue
+        number = branches[row["branch"]]
+        _, landed, queued = anchors[number]
+        if (row["native_registration"] != landed["native_registration"]
+                or not matches_job(row, "failure")):
+            continue
+        try:
+            if datetime.fromisoformat(row["updated_at"]) > datetime.fromisoformat(queued):
+                continue
+            member = rejected_singleton(report, row, landed, rows, earlier, read, evidence)
+            require(type(member["head_repository_id"]) is int
+                    and member["head_repository_id"] == report["repository_id"], "foreign head")
+            rejected[number].append(key)
+        except (KeyError, IndexError, ValueError, OSError, TypeError, AttributeError, OverflowError):
+            continue
+    for number, keys in rejected.items():
+        if len(keys) == 1:
+            earlier[keys[0]] = number
+    return earlier
+
+
 def attribute(report, read, evidence):
     rows = {(r["run_id"], r["attempt"]): r for r in report["attempts"]}
     unmatched, candidates, histories = {}, [], {}
@@ -631,6 +772,14 @@ def attribute(report, read, evidence):
         linked.update(links | {key})
         accepted.update(numbers)
         main.update(commits)
+    for key, number in prior_costs(report, rows, linked, read, evidence).items():
+        row = rows[key]
+        row["charged_to_pr"] = number
+        row["attribution"] = (
+            "rejected_singleton" if row["event"] == "merge_group" else "superseded_admission"
+        )
+        unmatched.pop(key, None)
+        linked.add(key)
     for key, row in rows.items():
         if key in linked or (row["bucket"] == "main" and row["head"] in main):
             continue
