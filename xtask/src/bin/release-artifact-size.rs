@@ -9,13 +9,20 @@
 #![allow(clippy::print_stderr, clippy::print_stdout)]
 
 use clap::{Args, Parser, Subcommand};
-use color_eyre::eyre::{Context, Result, bail};
+use color_eyre::eyre::{Context, Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
+use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
+
+#[path = "release_artifact_size/executable.rs"]
+mod executable;
+#[path = "../release_topology_json.rs"]
+mod release_topology_json;
+use executable::ExecutableIdentity;
+use policy::ENGINEERING_CAP_BYTES;
 
 // The pre-existing modules also support the broader safe-ICF comparison
 // example. This binary consumes only their shared identity/path substrate.
@@ -25,28 +32,25 @@ mod measure;
 #[allow(dead_code)]
 #[path = "release_artifact_size/model.rs"]
 mod model;
-#[allow(dead_code)]
 #[path = "release_artifact_size/policy.rs"]
 mod policy;
 
 pub(crate) use policy::{BINARY_NAMES, GOVERNED_TARGETS, REPOSITORY, SAFE_ICF_RUSTFLAGS};
 
 const CHECK_NAME: &str = "release-executable-budget";
-const SCHEMA_VERSION: &str = "release_executable_budget.v1";
-const DEFAULT_HARD_CAP_BYTES: u64 = 10_485_760;
+const SCHEMA_VERSION: &str = "release_executable_budget.v2";
 const CLAIM_BOUNDARY: &str = concat!(
-    "topology-derived local measurement of exact executable files against the ",
-    "v0.18 10 MiB per-executable cap; observed file evidence proves format and ",
-    "architecture only, not target ABI; does not establish target-native strip ",
-    "success, release-core capability parity, exact built-product handoff, ",
-    "installed behavior, publication eligibility, or public verification"
+    "Local file measurements only. The per-executable engineering target is not ",
+    "a release limit. Archive and VSIX observations do not prove their contents ",
+    "match the measured directory. No ABI, strip, capability, build provenance, ",
+    "installation or publication claim is made."
 );
 const KNOWN_NON_EXECUTABLE_MEMBERS: &[&str] =
     &["README.md", "LICENSE-APACHE", "LICENSE-MIT", "SHA256SUMS.txt"];
 
 #[derive(Debug, Parser)]
 #[command(name = "release-artifact-size")]
-#[command(about = "Validate release artifact size contracts")]
+#[command(about = "Observe local release artifact sizes without certifying release eligibility")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -54,11 +58,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Measure one topology target's native executables against the hard cap.
+    /// Measure a v1 target. Always blocking until an external archive cap and release evidence exist.
     Budget(BudgetArgs),
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 struct BudgetArgs {
     /// Exact release_topology.v1 JSON supplying target/member identity.
     #[arg(long)]
@@ -78,9 +82,17 @@ struct BudgetArgs {
     #[arg(long)]
     capability_manifest: Option<PathBuf>,
 
-    /// Exact hard cap applied independently to every native executable.
-    #[arg(long, default_value_t = DEFAULT_HARD_CAP_BYTES)]
-    hard_cap_bytes: u64,
+    /// Optional compressed download named by the selected topology row.
+    #[arg(long)]
+    archive: Option<PathBuf>,
+
+    /// Optional VSIX named by the same topology.
+    #[arg(long)]
+    vsix: Option<PathBuf>,
+
+    /// Legacy caller-supplied number. Recorded as a limitation, never cap authority.
+    #[arg(long)]
+    hard_cap_bytes: Option<u64>,
 
     /// JSON receipt output path.
     #[arg(long)]
@@ -89,56 +101,221 @@ struct BudgetArgs {
 
 #[derive(Debug, Deserialize)]
 struct ReleaseTopology {
-    schema: u64,
+    release: String,
     frozen_product_sha: String,
+    prepared_swarm_sha: Option<String>,
+    workspace_version: String,
+    archive_count: usize,
     binary_targets: Vec<TopologyTarget>,
+    vsix: Vsix,
+    sources: SourceInputs,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
+struct SourceInputs {
+    // Decode the bound key directly so duplicate lock entries fail closed.
+    #[serde(rename = "Cargo.lock")]
+    lock: Option<SourceInput>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SourceInput {
+    path: String,
+    sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Vsix {
+    version: String,
+    asset_name: String,
+    bundled_targets: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct TopologyTarget {
     target: String,
+    os: String,
+    architecture: String,
+    libc: Option<String>,
+    archive_name: String,
     required_members: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+impl ReleaseTopology {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        // Apply #6067's schema and its exact numeric admission. Decode the
+        // selected fields from the same bytes so duplicate keys cannot be lost
+        // by first converting the input to a serde_json::Value.
+        let value = release_topology_json::load_topology_json(bytes)?;
+        let schema =
+            serde_json::from_str(include_str!("../../../schemas/release_topology.v1.schema.json"))?;
+        let errors = xtask::schema_apply::validate_payload_against_schema(
+            &schema,
+            "release_topology.v1",
+            &value,
+            "topology",
+        )?;
+        if let Some(error) = errors.first() {
+            bail!("{error}");
+        }
+        let topology: Self = serde_json::from_slice(bytes)?;
+        if topology.archive_count != topology.binary_targets.len() {
+            bail!("archive_count does not match the topology target count");
+        }
+        if topology.prepared_swarm_sha.as_ref() == Some(&topology.frozen_product_sha) {
+            bail!("prepared_swarm_sha must differ from frozen_product_sha");
+        }
+        // A native archive must not double as the universal VSIX, even if
+        // the supplied v1 document gives both roles the same name.
+        if topology.vsix.version != topology.release
+            || topology.vsix.asset_name != format!("perl-lsp-rs-{}.vsix", topology.release)
+            || !topology.vsix.bundled_targets.is_empty()
+        {
+            bail!("inconsistent universal VSIX identity");
+        }
+        Ok(topology)
+    }
+
+    fn select(&self, target: &str) -> Result<&TopologyTarget> {
+        let mut rows = self.binary_targets.iter().filter(|row| row.target == target);
+        let row = rows.next().ok_or_else(|| eyre!("missing topology target {target}"))?;
+        if rows.next().is_some() {
+            bail!("duplicate topology target {target}");
+        }
+        Ok(row)
+    }
+
+    fn source_matches(
+        &self,
+        subject: &model::SubjectIdentity,
+        limitations: &mut Vec<String>,
+    ) -> bool {
+        let (field, expected) = match &self.prepared_swarm_sha {
+            Some(prepared) => ("prepared_swarm_sha", prepared),
+            None => ("frozen_product_sha", &self.frozen_product_sha),
+        };
+        let same_sha = measure::is_full_git_sha(&subject.git_sha) && expected == &subject.git_sha;
+        if !same_sha {
+            limitations.push(format!(
+                "topology {field} {expected} does not match current source {}",
+                subject.git_sha
+            ));
+        }
+        let same_version = subject.workspace_version != "unknown"
+            && self.workspace_version == self.release
+            && self.workspace_version == subject.workspace_version;
+        if !same_version {
+            limitations.push(format!(
+                "topology workspace_version {} does not establish workspace version {}",
+                self.workspace_version, subject.workspace_version
+            ));
+        }
+        let same_lock = self.sources.lock.as_ref().is_some_and(|source| {
+            source.path == "Cargo.lock" && source.sha256 == subject.cargo_lock_sha256
+        });
+        if !same_lock {
+            limitations.push("topology Cargo.lock does not match the checkout".to_string());
+        }
+        same_sha && same_version && same_lock
+    }
+}
+
+impl TopologyTarget {
+    // The topology selects targets. This decoder only recognizes the target
+    // families whose executable kind and architecture this reader can verify.
+    fn expected_image(&self, release: &str) -> Result<ExecutableIdentity> {
+        let Some((cpu, family)) = self.target.split_once('-') else {
+            bail!("invalid release target")
+        };
+        let architecture = match cpu {
+            "x86_64" => "x86_64",
+            "aarch64" => "aarch64",
+            _ => bail!("unsupported architecture {cpu}"),
+        };
+        let (os, libc, format, suffix) = match family {
+            "unknown-linux-gnu" => ("linux", Some("gnu"), "elf", ".tar.gz"),
+            "unknown-linux-musl" => ("linux", Some("musl"), "elf", ".tar.gz"),
+            "apple-darwin" => ("macos", None, "mach-o", ".tar.gz"),
+            "pc-windows-msvc" => ("windows", None, "pe", ".zip"),
+            _ => bail!("unsupported target family {family}"),
+        };
+        if self.os != os
+            || self.architecture != architecture
+            || self.libc.as_deref() != libc
+            || self.archive_name != format!("perllsp-{release}-{}{suffix}", self.target)
+        {
+            bail!("inconsistent platform or archive name for {}", self.target);
+        }
+        Ok(ExecutableIdentity { format, architecture })
+    }
+
+    fn executable_members(&self) -> Result<Vec<&str>> {
+        let mut seen = BTreeSet::new();
+        let mut executables = Vec::new();
+        for member in &self.required_members {
+            if member.is_empty()
+                || member.ends_with('.')
+                || !member
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+                || !seen.insert(member.to_ascii_lowercase())
+            {
+                bail!("invalid or duplicate topology member {member:?}");
+            }
+            if !KNOWN_NON_EXECUTABLE_MEMBERS.contains(&member.as_str()) {
+                executables.push(member.as_str());
+            }
+        }
+        let suffix = if self.os == "windows" { ".exe" } else { "" };
+        for name in BINARY_NAMES {
+            let required = format!("{name}{suffix}");
+            if !executables.contains(&required.as_str()) {
+                bail!("missing required executable {required} in topology");
+            }
+        }
+        Ok(executables)
+    }
+}
+
+// This local mode has no release pass or hard-failure transition. In
+// particular, neither the engineering guard nor a caller override is one.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum BudgetState {
-    Pass,
-    Failed,
     NotProven,
     InstrumentFailed,
 }
 
-impl BudgetState {
-    fn is_blocking(self) -> bool {
-        self != Self::Pass
-    }
-}
-
 #[derive(Debug, Serialize)]
-struct Receipt {
+struct Receipt<'a> {
     check: &'static str,
     schema_version: &'static str,
     state: BudgetState,
     claim_boundary: &'static str,
-    hard_cap_bytes: u64,
-    topology: TopologyEvidence,
+    engineering_cap_bytes: u64,
+    hard_cap_bytes: Option<u64>,
+    topology: TopologyEvidence<'a>,
     capability_manifest: Option<FileIdentity>,
+    archive: Option<FileIdentity>,
+    vsix: Option<FileIdentity>,
     subject: model::SubjectIdentity,
-    artifacts: BTreeMap<String, ArtifactEvidence>,
-    total_executable_bytes: u64,
+    artifacts: BTreeMap<&'a str, ArtifactEvidence<'a>>,
+    total_executable_bytes: Option<u64>,
     limitations: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
-struct TopologyEvidence {
-    path: String,
-    sha256: String,
+struct TopologyEvidence<'a> {
+    #[serde(flatten)]
+    file: FileIdentity,
     schema: u64,
-    frozen_product_sha: String,
-    target: String,
-    required_members: Vec<String>,
-    executable_members: Vec<String>,
+    frozen_product_sha: &'a str,
+    prepared_swarm_sha: Option<&'a str>,
+    workspace_version: &'a str,
+    source_matches: bool,
+    target: &'a str,
+    required_members: &'a [String],
+    executable_members: Vec<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -149,480 +326,267 @@ struct FileIdentity {
 }
 
 #[derive(Debug, Serialize)]
-struct ExecutableIdentity {
-    format: &'static str,
-    architecture: &'static str,
-}
-
-#[derive(Debug, Serialize)]
-struct ArtifactEvidence {
-    member: String,
+struct ArtifactEvidence<'a> {
+    member: &'a str,
     path: String,
     bytes: Option<u64>,
     sha256: Option<String>,
     executable_identity: Option<ExecutableIdentity>,
     format_architecture_matches: bool,
-    within_hard_cap: bool,
+    within_engineering_cap: Option<bool>,
+    within_hard_cap: Option<bool>,
     state: BudgetState,
 }
 
 fn main() -> Result<()> {
     color_eyre::install()?;
-    let cli = Cli::parse();
-    match cli.command {
+    match Cli::parse().command {
         Command::Budget(args) => run_budget(args),
     }
 }
 
-fn run_budget(args: BudgetArgs) -> Result<()> {
-    if args.hard_cap_bytes == 0 {
-        bail!("--hard-cap-bytes must be greater than zero");
-    }
-
-    let root = measure::project_root()?;
-    let topology_path = measure::resolve_path(&root, &args.topology);
-    let topology_bytes = fs::read(&topology_path)
-        .with_context(|| format!("reading release topology {}", topology_path.display()))?;
-    let topology: ReleaseTopology = serde_json::from_slice(&topology_bytes)
-        .with_context(|| format!("parsing release topology {}", topology_path.display()))?;
-
-    let matching_targets = topology
-        .binary_targets
-        .iter()
-        .filter(|row| row.target == args.target)
-        .cloned()
-        .collect::<Vec<_>>();
-    let target = match matching_targets.as_slice() {
-        [target] => target.clone(),
-        rows => {
-            bail!(
-                "release topology must contain exactly one `{}` target row; found {}",
-                args.target,
-                rows.len()
-            )
-        }
-    };
-    let executable_members = executable_members(&target.required_members)?;
-
-    let mut limitations = Vec::new();
-    let subject = measure::subject_identity(&root, &args.target, "", "", &mut limitations)?;
-    let topology_schema_supported = topology.schema == 1;
-    if !topology_schema_supported {
-        limitations
-            .push(format!("unsupported release topology schema {}; expected 1", topology.schema));
-    }
-    let source_identity_matches = topology.frozen_product_sha == subject.git_sha;
-    if !source_identity_matches {
-        limitations.push(format!(
-            "topology frozen_product_sha {} does not match current source {}",
-            topology.frozen_product_sha, subject.git_sha
+fn read_input(path: &Path) -> io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular, non-link file",
         ));
     }
-    limitations.push(
-        "file header evidence proves executable format and architecture, not target ABI; #19438 must bind the exact build-plan target"
-            .to_string(),
-    );
+    fs::read(path)
+}
 
-    let capability_manifest = match args.capability_manifest.as_ref() {
-        Some(path) => match file_identity(&root, path) {
-            Ok(identity) => Some(identity),
-            Err(error) => {
-                limitations.push(format!("capability manifest identity unavailable: {error}"));
+fn file_identity(root: &Path, path: &Path, bytes: &[u8]) -> FileIdentity {
+    FileIdentity {
+        path: measure::display_path(root, path),
+        bytes: bytes.len() as u64,
+        sha256: measure::hex_lower(&Sha256::digest(bytes)),
+    }
+}
+
+fn unavailable(error: &io::Error) -> BudgetState {
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput => BudgetState::NotProven,
+        _ => BudgetState::InstrumentFailed,
+    }
+}
+
+fn observe_member<'a>(
+    root: &Path,
+    directory: &Path,
+    member: &'a str,
+    expected: ExecutableIdentity,
+    limitations: &mut Vec<String>,
+) -> ArtifactEvidence<'a> {
+    let path = directory.join(member);
+    let mut row = ArtifactEvidence {
+        member,
+        path: measure::display_path(root, &path),
+        bytes: None,
+        sha256: None,
+        executable_identity: None,
+        format_architecture_matches: false,
+        within_engineering_cap: None,
+        within_hard_cap: None,
+        state: BudgetState::NotProven,
+    };
+    match read_input(&path) {
+        Ok(bytes) => {
+            let evidence = file_identity(root, &path, &bytes);
+            row.bytes = Some(evidence.bytes);
+            row.sha256 = Some(evidence.sha256);
+            row.executable_identity = executable::detect(&bytes);
+            row.format_architecture_matches = row.executable_identity == Some(expected);
+            if row.format_architecture_matches {
+                row.within_engineering_cap = Some(evidence.bytes <= ENGINEERING_CAP_BYTES);
+            } else {
+                limitations.push(format!(
+                    "required executable {member} is not a matching executable image"
+                ));
+            }
+        }
+        Err(error) => {
+            row.state = unavailable(&error);
+            limitations.push(format!("required executable {member} unavailable: {error}"));
+        }
+    }
+    row
+}
+
+#[derive(Default)]
+struct Observations {
+    limitations: Vec<String>,
+    instrument_failed: bool,
+}
+
+impl Observations {
+    fn optional(
+        &mut self,
+        root: &Path,
+        label: &str,
+        path: Option<&Path>,
+        accepts: impl FnOnce(&Path, &[u8]) -> bool,
+    ) -> Option<FileIdentity> {
+        let Some(path) = path else {
+            self.limitations.push(format!("{label} not supplied"));
+            return None;
+        };
+        match read_input(path) {
+            Ok(bytes) if accepts(path, &bytes) => Some(file_identity(root, path, &bytes)),
+            Ok(_) => {
+                self.limitations.push(format!(
+                    "{label} has an invalid file name or format: {}",
+                    path.display()
+                ));
                 None
             }
-        },
-        None => {
-            limitations.push(
-                "release-core capability manifest digest is not attached; #19437/#19438 must join product parity before release eligibility"
-                    .to_string(),
-            );
-            None
-        }
-    };
-
-    let artifact_dir = measure::resolve_path(&root, &args.artifact_dir);
-    let mut artifacts = BTreeMap::new();
-    let mut total_executable_bytes = 0_u64;
-    for member in &executable_members {
-        let path = artifact_dir.join(member);
-        let evidence = match file_identity_absolute(&root, &path) {
-            Ok(identity) => {
-                total_executable_bytes = total_executable_bytes.saturating_add(identity.bytes);
-                let executable_identity = detect_executable_identity(&path)?;
-                let format_architecture_matches = executable_identity
-                    .as_ref()
-                    .is_some_and(|observed| target_matches_identity(&args.target, observed));
-                if !format_architecture_matches {
-                    limitations.push(format!(
-                        "required executable `{member}` does not match the format and architecture for `{}`",
-                        args.target
-                    ));
-                }
-                let within_hard_cap = identity.bytes <= args.hard_cap_bytes;
-                let state = if !within_hard_cap {
-                    BudgetState::Failed
-                } else if format_architecture_matches {
-                    BudgetState::Pass
-                } else {
-                    BudgetState::NotProven
-                };
-                ArtifactEvidence {
-                    member: member.clone(),
-                    path: identity.path,
-                    bytes: Some(identity.bytes),
-                    sha256: Some(identity.sha256),
-                    executable_identity,
-                    format_architecture_matches,
-                    within_hard_cap,
-                    state,
-                }
-            }
             Err(error) => {
-                limitations.push(format!("required executable `{member}` unavailable: {error}"));
-                ArtifactEvidence {
-                    member: member.clone(),
-                    path: measure::display_path(&root, &path),
-                    bytes: None,
-                    sha256: None,
-                    executable_identity: None,
-                    format_architecture_matches: false,
-                    within_hard_cap: false,
-                    state: BudgetState::NotProven,
-                }
+                self.instrument_failed |= unavailable(&error) == BudgetState::InstrumentFailed;
+                self.limitations
+                    .push(format!("{label} unavailable at {}: {error}", path.display()));
+                None
             }
-        };
-        artifacts.insert(member.clone(), evidence);
+        }
     }
+}
 
-    let state = classify_state(
-        artifacts.values().map(|artifact| artifact.state),
-        topology_schema_supported,
-        source_identity_matches,
-        subject.tree_clean,
-    );
-
-    limitations.sort();
-    limitations.dedup();
-    let receipt = Receipt {
-        check: CHECK_NAME,
-        schema_version: SCHEMA_VERSION,
-        state,
-        claim_boundary: CLAIM_BOUNDARY,
-        hard_cap_bytes: args.hard_cap_bytes,
-        topology: TopologyEvidence {
-            path: measure::display_path(&root, &topology_path),
-            sha256: sha256_bytes(&topology_bytes),
-            schema: topology.schema,
-            frozen_product_sha: topology.frozen_product_sha,
-            target: args.target,
-            required_members: target.required_members,
-            executable_members,
-        },
-        capability_manifest,
-        subject,
-        artifacts,
-        total_executable_bytes,
-        limitations,
-    };
-
-    write_receipt(&root, &args.json, &receipt)?;
-    println!(
-        "release executable budget: target={} state={:?} cap={} total={}",
-        receipt.topology.target,
-        receipt.state,
-        receipt.hard_cap_bytes,
-        receipt.total_executable_bytes
-    );
-    if receipt.state.is_blocking() {
-        bail!(
-            "release executable budget is {:?}; see {}",
-            receipt.state,
-            measure::display_path(&root, &measure::resolve_path(&root, &args.json))
-        );
+fn zip_has_members(bytes: &[u8], names: impl IntoIterator<Item = String>) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
+    for name in names {
+        let mut entry = zip.by_name(&name)?;
+        if !entry.is_file()
+            || entry.size() == 0
+            || io::copy(&mut entry, &mut io::sink())? != entry.size()
+        {
+            bail!("empty or incomplete ZIP member {name}");
+        }
     }
     Ok(())
 }
 
-fn executable_members(required_members: &[String]) -> Result<Vec<String>> {
-    let mut seen = BTreeSet::new();
-    let mut executables = Vec::new();
-    for member in required_members {
-        if !seen.insert(member) {
-            bail!("duplicate release topology member `{member}`");
-        }
-        let file_name = Path::new(member)
-            .file_name()
-            .and_then(|value| value.to_str())
-            .ok_or_else(|| color_eyre::eyre::eyre!("invalid topology member `{member}`"))?;
-        if KNOWN_NON_EXECUTABLE_MEMBERS.contains(&file_name) {
-            continue;
-        }
-        executables.push(member.clone());
+fn archive_matches(path: &Path, bytes: &[u8], expected: &str, members: &[&str]) -> bool {
+    if path.file_name().and_then(|name| name.to_str()) != Some(expected) {
+        return false;
     }
-    if executables.is_empty() {
-        bail!("release topology target contains no executable members");
+    if let Some(parent) = expected.strip_suffix(".tar.gz") {
+        return measure::read_tar_binaries(bytes, members, Some(parent)).is_ok();
     }
-    Ok(executables)
-}
-
-fn classify_state(
-    artifact_states: impl Iterator<Item = BudgetState>,
-    topology_schema_supported: bool,
-    source_identity_matches: bool,
-    tree_clean: bool,
-) -> BudgetState {
-    let states = artifact_states.collect::<Vec<_>>();
-    if states.iter().any(|state| *state == BudgetState::InstrumentFailed) {
-        return BudgetState::InstrumentFailed;
-    }
-    if states.iter().any(|state| *state == BudgetState::Failed) {
-        return BudgetState::Failed;
-    }
-    if states.iter().any(|state| *state == BudgetState::NotProven)
-        || !topology_schema_supported
-        || !source_identity_matches
-        || !tree_clean
-    {
-        return BudgetState::NotProven;
-    }
-    BudgetState::Pass
-}
-
-fn file_identity(root: &Path, path: &Path) -> Result<FileIdentity> {
-    let path = measure::resolve_path(root, path);
-    file_identity_absolute(root, &path)
-}
-
-fn file_identity_absolute(root: &Path, path: &Path) -> Result<FileIdentity> {
-    let metadata = fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
-    if !metadata.is_file() {
-        bail!("{} is not a regular file", path.display());
-    }
-    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).with_context(|| format!("hashing {}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(FileIdentity {
-        path: measure::display_path(root, path),
-        bytes: metadata.len(),
-        sha256: format!("{:x}", hasher.finalize()),
+    expected.strip_suffix(".zip").is_some_and(|parent| {
+        zip_has_members(bytes, members.iter().map(|name| format!("{parent}/{name}"))).is_ok()
     })
 }
 
-fn detect_executable_identity(path: &Path) -> Result<Option<ExecutableIdentity>> {
-    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut bytes = vec![0_u8; 4096];
-    let read = file
-        .read(&mut bytes)
-        .with_context(|| format!("reading executable header {}", path.display()))?;
-    bytes.truncate(read);
+fn run_budget(args: BudgetArgs) -> Result<()> {
+    let root = measure::project_root()?;
+    let resolve = |path: &Path| measure::resolve_path(&root, path);
+    let path = resolve(&args.topology);
+    let bytes =
+        read_input(&path).with_context(|| format!("reading topology {}", path.display()))?;
+    let topology = ReleaseTopology::parse(&bytes)?;
+    let target = topology.select(&args.target)?;
+    let expected = target.expected_image(&topology.release)?;
+    let members = target.executable_members()?;
+    let directory = resolve(&args.artifact_dir);
+    let out = resolve(&args.json);
+    let capability = args.capability_manifest.as_deref().map(resolve);
+    let archive = args.archive.as_deref().map(resolve);
+    let vsix = args.vsix.as_deref().map(resolve);
 
-    if bytes.starts_with(b"\x7fELF") {
-        let machine = match bytes.get(5).copied() {
-            Some(1) => read_u16_le(&bytes, 18),
-            Some(2) => read_u16_be(&bytes, 18),
-            _ => None,
-        };
-        return Ok(Some(ExecutableIdentity {
-            format: "elf",
-            architecture: architecture_from_elf(machine),
-        }));
+    let mut protected: Vec<_> =
+        target.required_members.iter().map(|name| directory.join(name)).collect();
+    protected.extend(
+        [
+            "Cargo.toml",
+            "xtask/Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            "schemas/release_topology.v1.schema.json",
+        ]
+        .map(|name| root.join(name)),
+    );
+    let mut inputs: Vec<&Path> = protected.iter().map(PathBuf::as_path).collect();
+    inputs.push(&path);
+    inputs
+        .extend([capability.as_deref(), archive.as_deref(), vsix.as_deref()].into_iter().flatten());
+    xtask::file_identity::ensure_distinct_output(&out, &inputs)?;
+
+    let mut obs = Observations::default();
+    obs.limitations.push("no approved external hard-cap source".to_string());
+    if let Some(claimed) = args.hard_cap_bytes {
+        obs.limitations
+            .push(format!("caller-supplied --hard-cap-bytes {claimed} is not cap authority"));
     }
-
-    if bytes.starts_with(b"MZ") {
-        let pe_offset = read_u32_le(&bytes, 0x3c).and_then(|value| usize::try_from(value).ok());
-        let machine = pe_offset.and_then(|offset| {
-            let signature = bytes.get(offset..offset.saturating_add(4))?;
-            if signature != b"PE\0\0" {
-                return None;
-            }
-            read_u16_le(&bytes, offset.saturating_add(4))
+    let mut subject = measure::subject_identity(&root, &args.target, "", "", &mut obs.limitations)?;
+    // The comparison instrument knows its build profile. A supplied directory
+    // cannot establish that provenance for this local measurement.
+    subject.profile = "unknown";
+    let source_matches =
+        topology.source_matches(&subject, &mut obs.limitations) && subject.tree_clean;
+    let capability_manifest =
+        obs.optional(&root, "capability manifest", capability.as_deref(), |_, data| {
+            serde_json::from_slice::<serde_json::Value>(data)
+                .is_ok_and(|document| document.as_object().is_some_and(|object| !object.is_empty()))
         });
-        return Ok(Some(ExecutableIdentity {
-            format: "pe",
-            architecture: architecture_from_pe(machine),
-        }));
-    }
+    let archive = obs.optional(&root, "archive", archive.as_deref(), |path, bytes| {
+        archive_matches(path, bytes, &target.archive_name, &members)
+    });
+    let vsix = obs.optional(&root, "vsix", vsix.as_deref(), |path, bytes| {
+        path.file_name().and_then(|name| name.to_str()) == Some(&topology.vsix.asset_name)
+            && zip_has_members(bytes, ["extension/package.json".to_string()]).is_ok()
+    });
 
-    let magic = bytes.get(0..4);
-    if magic == Some(&[0xcf, 0xfa, 0xed, 0xfe]) {
-        return Ok(Some(ExecutableIdentity {
-            format: "mach-o",
-            architecture: architecture_from_mach(read_u32_le(&bytes, 4)),
-        }));
+    let mut artifacts = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut total = Some(0_u64);
+    for &name in &members {
+        let row = observe_member(&root, &directory, name, expected, &mut obs.limitations);
+        obs.instrument_failed |= row.state == BudgetState::InstrumentFailed;
+        if !row.format_architecture_matches {
+            total = None;
+        } else if !seen.insert(row.sha256.clone()) {
+            obs.limitations.push(format!("duplicate executable bytes for {name}"));
+            total = None;
+        } else if let (Some(sum), Some(bytes)) = (total, row.bytes) {
+            total = Some(sum.checked_add(bytes).ok_or_else(|| eyre!("native size overflow"))?);
+        }
+        artifacts.insert(name, row);
     }
-    if magic == Some(&[0xfe, 0xed, 0xfa, 0xcf]) {
-        return Ok(Some(ExecutableIdentity {
-            format: "mach-o",
-            architecture: architecture_from_mach(read_u32_be(&bytes, 4)),
-        }));
-    }
-
-    Ok(None)
-}
-
-fn expected_identity(target: &str) -> Option<(&'static str, &'static str)> {
-    let architecture = if target.starts_with("x86_64-") {
-        "x86_64"
-    } else if target.starts_with("aarch64-") {
-        "aarch64"
-    } else {
-        return None;
+    obs.limitations.sort();
+    obs.limitations.dedup();
+    let state =
+        if obs.instrument_failed { BudgetState::InstrumentFailed } else { BudgetState::NotProven };
+    let receipt = Receipt {
+        check: CHECK_NAME,
+        schema_version: SCHEMA_VERSION,
+        claim_boundary: CLAIM_BOUNDARY,
+        state,
+        engineering_cap_bytes: ENGINEERING_CAP_BYTES,
+        hard_cap_bytes: None,
+        topology: TopologyEvidence {
+            file: file_identity(&root, &path, &bytes),
+            schema: 1,
+            frozen_product_sha: &topology.frozen_product_sha,
+            prepared_swarm_sha: topology.prepared_swarm_sha.as_deref(),
+            workspace_version: &topology.workspace_version,
+            source_matches,
+            target: &target.target,
+            required_members: &target.required_members,
+            executable_members: members,
+        },
+        capability_manifest,
+        archive,
+        vsix,
+        subject,
+        artifacts,
+        total_executable_bytes: total,
+        limitations: obs.limitations,
     };
-    let format = if target.contains("windows") {
-        "pe"
-    } else if target.contains("apple-darwin") {
-        "mach-o"
-    } else if target.contains("linux") {
-        "elf"
-    } else {
-        return None;
-    };
-    Some((format, architecture))
-}
-
-fn target_matches_identity(target: &str, observed: &ExecutableIdentity) -> bool {
-    expected_identity(target).is_some_and(|(format, architecture)| {
-        observed.format == format && observed.architecture == architecture
-    })
-}
-
-fn architecture_from_elf(machine: Option<u16>) -> &'static str {
-    match machine {
-        Some(62) => "x86_64",
-        Some(183) => "aarch64",
-        _ => "unknown",
-    }
-}
-
-fn architecture_from_pe(machine: Option<u16>) -> &'static str {
-    match machine {
-        Some(0x8664) => "x86_64",
-        Some(0xaa64) => "aarch64",
-        _ => "unknown",
-    }
-}
-
-fn architecture_from_mach(cpu_type: Option<u32>) -> &'static str {
-    match cpu_type {
-        Some(0x01000007) => "x86_64",
-        Some(0x0100000c) => "aarch64",
-        _ => "unknown",
-    }
-}
-
-fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
-    let value = bytes.get(offset..offset.checked_add(2)?)?;
-    Some(u16::from_le_bytes([*value.first()?, *value.get(1)?]))
-}
-
-fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
-    let value = bytes.get(offset..offset.checked_add(2)?)?;
-    Some(u16::from_be_bytes([*value.first()?, *value.get(1)?]))
-}
-
-fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
-    let value = bytes.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_le_bytes([*value.first()?, *value.get(1)?, *value.get(2)?, *value.get(3)?]))
-}
-
-fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
-    let value = bytes.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_be_bytes([*value.first()?, *value.get(1)?, *value.get(2)?, *value.get(3)?]))
-}
-
-fn sha256_bytes(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
-}
-
-fn write_receipt(root: &Path, path: &Path, receipt: &Receipt) -> Result<()> {
-    let path = measure::resolve_path(root, path);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating receipt directory {}", parent.display()))?;
-    }
-    let mut bytes = serde_json::to_vec_pretty(receipt).context("serializing budget receipt")?;
-    bytes.push(b'\n');
-    fs::write(&path, bytes).with_context(|| format!("writing receipt {}", path.display()))
+    let mut encoded = serde_json::to_vec_pretty(&receipt)?;
+    encoded.push(b'\n');
+    xtask::file_identity::ensure_distinct_output(&out, &inputs)?;
+    xtask::durable_publish::publish_atomically(&out, &encoded).map_err(|error| eyre!("{error}"))?;
+    bail!("release executable budget is {state:?}; see {}", out.display())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        BudgetState, ExecutableIdentity, architecture_from_elf, architecture_from_mach,
-        architecture_from_pe, classify_state, executable_members, target_matches_identity,
-    };
-    use color_eyre::eyre::Result;
-
-    #[test]
-    fn topology_members_drive_the_complete_native_denominator() -> Result<()> {
-        let members = vec![
-            "perllsp".to_string(),
-            "perl-dap".to_string(),
-            "perl-tidy".to_string(),
-            "README.md".to_string(),
-            "LICENSE-APACHE".to_string(),
-            "LICENSE-MIT".to_string(),
-            "SHA256SUMS.txt".to_string(),
-        ];
-        let executables = executable_members(&members)?;
-        assert_eq!(executables, ["perllsp", "perl-dap", "perl-tidy"]);
-        Ok(())
-    }
-
-    #[test]
-    fn one_oversized_executable_fails_the_complete_set() {
-        let state =
-            classify_state([BudgetState::Pass, BudgetState::Failed].into_iter(), true, true, true);
-        assert_eq!(state, BudgetState::Failed);
-    }
-
-    #[test]
-    fn missing_companion_is_not_proven() {
-        let missing_companion = classify_state(
-            [BudgetState::Pass, BudgetState::NotProven].into_iter(),
-            true,
-            true,
-            true,
-        );
-        assert_eq!(missing_companion, BudgetState::NotProven);
-    }
-
-    #[test]
-    fn dirty_or_cross_sha_subject_cannot_pass() {
-        assert_eq!(
-            classify_state([BudgetState::Pass].into_iter(), true, false, true),
-            BudgetState::NotProven
-        );
-        assert_eq!(
-            classify_state([BudgetState::Pass].into_iter(), true, true, false),
-            BudgetState::NotProven
-        );
-    }
-
-    #[test]
-    fn executable_architecture_mapping_is_exact() {
-        assert_eq!(architecture_from_elf(Some(62)), "x86_64");
-        assert_eq!(architecture_from_elf(Some(183)), "aarch64");
-        assert_eq!(architecture_from_pe(Some(0x8664)), "x86_64");
-        assert_eq!(architecture_from_pe(Some(0xaa64)), "aarch64");
-        assert_eq!(architecture_from_mach(Some(0x01000007)), "x86_64");
-        assert_eq!(architecture_from_mach(Some(0x0100000c)), "aarch64");
-    }
-
-    #[test]
-    fn format_and_architecture_do_not_cross_operating_system_or_cpu() {
-        let linux_x64 = ExecutableIdentity { format: "elf", architecture: "x86_64" };
-        assert!(target_matches_identity("x86_64-unknown-linux-gnu", &linux_x64));
-        assert!(!target_matches_identity("aarch64-unknown-linux-gnu", &linux_x64));
-        assert!(!target_matches_identity("x86_64-pc-windows-msvc", &linux_x64));
-    }
-}
+#[path = "release_artifact_size/budget_tests.rs"]
+mod budget_tests;

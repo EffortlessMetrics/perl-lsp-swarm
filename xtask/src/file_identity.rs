@@ -4,10 +4,9 @@
 //! (`windows_by_handle` metadata APIs remain unstable), so the one primitive
 //! here reads it through the already-vendored `winapi` dependency instead.
 
-#[cfg(windows)]
-use color_eyre::eyre::{Result, WrapErr};
-#[cfg(windows)]
-use std::path::Path;
+use color_eyre::eyre::{Result, WrapErr, bail, eyre};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// The collision-resistant identity returned by Windows `FileIdInfo`.
 #[cfg(windows)]
@@ -87,6 +86,134 @@ pub fn windows_file_identity(path: &Path) -> Result<Option<WindowsFileIdentity>>
     }
 
     Ok(Some(WindowsFileIdentity { volume_serial_number: information.VolumeSerialNumber, file_id }))
+}
+
+/// Reject receipt paths that would overwrite or create a protected input.
+/// Check before creating any directories. An absent file still has a name,
+/// including when it is reached through a symlinked parent.
+///
+/// # Errors
+///
+/// Returns an error if an identity cannot be established, an output is not a
+/// regular file, or the output path aliases any input.
+pub fn ensure_distinct_output(out: &Path, protected: &[&Path]) -> Result<()> {
+    let (output, output_exists) = resolved_path(out)?;
+    for &source in protected {
+        let (input, input_exists) = resolved_path(source).wrap_err_with(|| {
+            format!("inspecting protected evidence source {}", source.display())
+        })?;
+        // Creating the receipt or its parent must not supply an absent input
+        // or turn an absent input directory into a regular file.
+        if output == input
+            || (!input_exists && output.starts_with(&input))
+            || (!output_exists && input.starts_with(&output))
+        {
+            bail!(
+                "receipt output {} aliases protected evidence source {}",
+                out.display(),
+                source.display()
+            );
+        }
+        if output_exists && input_exists && same_file_identity(out, source)? {
+            bail!(
+                "receipt output {} is a hard-link alias of protected evidence source {}",
+                out.display(),
+                source.display()
+            );
+        }
+    }
+    if output_exists && !fs::symlink_metadata(out)?.file_type().is_file() {
+        bail!("receipt output {} must be a regular file and must not be a symlink", out.display());
+    }
+    Ok(())
+}
+
+// Canonicalize the deepest existing ancestor. A dangling symlink is an
+// existing path with unknown identity and must not be treated as absent.
+fn resolved_path(path: &Path) -> Result<(PathBuf, bool)> {
+    if path.as_os_str().is_empty() {
+        bail!("evidence path must not be empty");
+    }
+    let absolute = std::path::absolute(path)?;
+    let mut ancestor = absolute.as_path();
+    let mut suffix = Vec::new();
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                suffix.push(
+                    ancestor.file_name().ok_or_else(|| eyre!("invalid path {}", path.display()))?,
+                );
+                ancestor = ancestor
+                    .parent()
+                    .ok_or_else(|| eyre!("missing parent of {}", path.display()))?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut canonical = fs::canonicalize(ancestor)
+        .wrap_err_with(|| format!("canonicalizing {}", ancestor.display()))?;
+    canonical.extend(suffix.iter().rev());
+    // On common case-insensitive volumes the missing suffix cannot be
+    // canonicalized. Treat ASCII case variants conservatively for comparison.
+    if cfg!(any(windows, target_os = "macos")) {
+        canonical.as_mut_os_str().make_ascii_lowercase();
+    }
+    Ok((canonical, suffix.is_empty()))
+}
+
+#[cfg(unix)]
+fn same_file_identity(output: &Path, source: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    // Deliberate proceed-with-evidence: an absent source cannot be hard-link
+    // aliased at this instant, so treating it as distinct is proven by direct
+    // observation rather than assumed; every other metadata failure propagates
+    // and blocks the run. The caller resolves absence before this comparison.
+    let output = fs::metadata(output)
+        .wrap_err_with(|| format!("reading receipt output metadata {}", output.display()))?;
+    let source = match fs::metadata(source) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).wrap_err_with(|| {
+                format!("reading protected evidence metadata {}", source.display())
+            });
+        }
+    };
+    Ok(output.dev() == source.dev() && output.ino() == source.ino())
+}
+
+/// Decide whether two existing paths denote the same underlying Windows file.
+///
+/// Fail closed: when either kernel identity cannot be established, the output
+/// guard refuses to classify the pair as distinct, because proceeding toward an
+/// overwrite without identity proof could clobber protected evidence through an
+/// unproven alias. Callers resolve absence first (a nonexistent source cannot
+/// be aliased at that instant); this comparison only accepts proven answers.
+#[cfg(windows)]
+fn same_file_identity(output: &Path, source: &Path) -> Result<bool> {
+    let output_identity = windows_file_identity(output)
+        .wrap_err_with(|| format!("reading receipt output identity {}", output.display()))?;
+    let source_identity = windows_file_identity(source).wrap_err_with(|| {
+        format!("reading protected evidence source identity {}", source.display())
+    })?;
+    let (Some(output_identity), Some(source_identity)) = (output_identity, source_identity) else {
+        bail!(
+            "receipt cannot prove {} is distinct from protected evidence source {}; \
+             Windows file identity is unavailable",
+            output.display(),
+            source.display()
+        );
+    };
+    Ok(output_identity == source_identity)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_file_identity(_output: &Path, _source: &Path) -> Result<bool> {
+    // Canonical path equality above covers direct paths and symlink aliases on every platform.
+    // Stable hard-link identities are not exposed by the standard library on this platform.
+    Ok(false)
 }
 
 #[cfg(all(test, windows))]
