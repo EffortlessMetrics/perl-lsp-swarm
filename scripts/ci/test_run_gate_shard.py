@@ -448,36 +448,65 @@ def source_commit_api_rollback_errors(workflow_text: str) -> list[str]:
     except ValueError:
         return errors + ["missing manual runner step"]
     header, _, body = step.partition("        run: |\n")
-    if re.search(r"(?m)^        (if|continue-on-error):", header):
+    if re.search(r"(?m)^        (if|continue-on-error):", header) or re.findall(
+        r"(?m)^        shell: (.*)$", header
+    ) != ["bash"]:
         errors.append("manual runner must always block on failure")
     if re.findall(r"(?m)^          SHARD_GATES: (.*)$", header) != [
         "${{ matrix.gates }}"
     ] or re.findall(r"(?m)^          SHARD_NAME: (.*)$", header) != ["${{ matrix.name }}"]:
         errors.append("manual runner must use the declared matrix")
-    # Bind the gates to the invocation itself, not an unrelated shell fragment.
-    commands = [line.strip() for line in body.replace("\\\n", " ").splitlines() if line.strip()]
-    runner = (
+    # This is one reviewed Bash program. Match complete commands, including the
+    # prelude that sets the subject and can otherwise reassign the matrix gates.
+    # Fold only the workflow's indented continuations. Keep quoted text intact.
+    # Bash ignores a backslash inside a comment. Preserve that newline so it
+    # cannot absorb the next executable command during normalization.
+    program = re.sub(r"(?m)^ *#.*$", "", body)
+    commands = [
+        line.lstrip()
+        for line in re.sub(r" \\\n +", " ", program).splitlines()
+        if line.strip()
+    ]
+    dispatch = [
+        "set +e",
+        "(",
+        "while true; do",
+        "sleep 30",
+        '''printf 'ci-gate shard %s still running at %s\\n' "$SHARD_NAME" '''
+        '''"$(date -u +'%Y-%m-%dT%H:%M:%SZ')"''',
+        "done",
+        ") &",
+        "heartbeat_pid=$!",
+        """trap 'kill "$heartbeat_pid" 2>/dev/null || true' EXIT""",
+        '''subject_sha="$(git rev-parse 'HEAD^{commit}')"''',
+        "rm -rf target/receipts/shards target/receipts/shard-summaries "
+        "target/receipts/logs target/receipts/artifacts target/receipts/gate-failure-digest.md "
+        "target/policy/non-rust-inventory.md target/policy/non-rust-inventory.json "
+        '|| { echo "::error::cannot clear cache-restored target/receipts surfaces (#12085); '
+        'refusing to run the shard over possibly stale logs/artifacts"; exit 1; }',
+        "mkdir -p target/receipts/shards target/receipts/shard-summaries",
         "timeout --signal=TERM --kill-after=30s 1800s python3 scripts/ci/run_gate_shard.py "
-    )
-    calls = [i for i, line in enumerate(commands) if " ".join(line.split()).startswith(runner)]
-    if (
-        len(calls) != 1
-        or not commands[calls[0]].endswith(" $SHARD_GATES")
-        or any(re.match(r"(?:exit|return|exec)\b", line) for line in commands[: calls[0]])
-    ):
+        "--xtask target/debug/xtask --gate-policy .ci/gate-policy.yaml "
+        "--receipt-dir target/receipts/shards "
+        '--summary "target/receipts/shard-summaries/${SHARD_NAME}.json" '
+        '--subject-sha "$subject_sha" --clean-restored-receipts $SHARD_GATES',
+    ]
+    if commands[: len(dispatch)] != dispatch:
         errors.append("manual runner must dispatch the matrix gates")
-    else:
-        tail = commands[calls[0] + 1 :]
-        if (
-            tail[:2] != ["status=$?", 'case "$status" in']
-            or tail[-2:] != ["esac", 'exit "$status"']
-            or any(
-                re.search(r"\b(exit\b|status=)", line)
-                for line in tail[2:-2]
-                if not line.startswith("echo ")
-            )
-        ):
-            errors.append("manual runner must propagate checker failure")
+    elif commands[len(dispatch) :] != [
+        "status=$?",
+        'case "$status" in',
+        "124)",
+        'echo "::error::Shard hit the 30m inner watchdog; completed receipts '
+        'and the partial shard summary remain available"',
+        ";;",
+        "137|143)",
+        'echo "::error::Shard was cancelled by the runner or process group (exit $status)"',
+        ";;",
+        "esac",
+        'exit "$status"',
+    ]:
+        errors.append("manual runner must propagate checker failure")
     return errors
 
 
@@ -1030,6 +1059,7 @@ class GateShardTests(unittest.TestCase):
                 "manual runner must always",
             ),
             (runner, "${{ matrix.gates }}", "fmt", "manual runner must use"),
+            (runner, "shell: bash", "shell: python", "manual runner must always"),
             (
                 runner,
                 "python3 scripts/ci/run_gate_shard.py",
@@ -1043,6 +1073,43 @@ class GateShardTests(unittest.TestCase):
                 "manual runner must dispatch",
             ),
             (runner, "$SHARD_GATES", "fmt", "manual runner must dispatch"),
+            (
+                runner,
+                "$SHARD_GATES",
+                "$SHARD_GATES; : $SHARD_GATES",
+                "manual runner must dispatch",
+            ),
+            (
+                runner,
+                '--subject-sha "$subject_sha"',
+                '--subject-sha "wrong"',
+                "manual runner must dispatch",
+            ),
+            (
+                runner,
+                "timeout --signal=TERM",
+                "SHARD_GATES=fmt\n          timeout --signal=TERM",
+                "manual runner must dispatch",
+            ),
+            (
+                runner,
+                'summary remain available"',
+                'summary remain available"; exit 0',
+                "manual runner must propagate",
+            ),
+            (
+                runner,
+                '(exit $status)"',
+                '(exit $status)"; status=0',
+                "manual runner must propagate",
+            ),
+            (runner, "137|143)", "*) exec true ;; 137|143)", "manual runner must propagate"),
+            (
+                runner,
+                'case "$status" in',
+                '# note \\\n          exit 0\n          case "$status" in',
+                "manual runner must propagate",
+            ),
             (runner, 'exit "$status"', "exit 0", "manual runner must propagate"),
             (shards, "source_commit_api_check ", "", "manual meta shard"),
             (
