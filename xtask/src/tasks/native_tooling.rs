@@ -1643,6 +1643,15 @@ fn current_commit() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use perl_lsp_rs_core::tooling::perl_critic::{NativeCriticProfile, NativeCriticRegistry};
+
+    /// The number of native critic rules the strict profile selects.
+    ///
+    /// Derived from the registry the status report selects from, so adding a
+    /// rule cannot stale a pinned count (#17944).
+    fn strict_native_rule_count() -> u64 {
+        NativeCriticRegistry::for_profile(NativeCriticProfile::Strict).rule_ids().len() as u64
+    }
 
     #[test]
     fn native_tooling_status_writes_receipt_and_markdown() -> Result<()> {
@@ -1796,6 +1805,30 @@ mod tests {
             markdown: Some(markdown.clone()),
         })?;
 
+        // These two rows depend only on the live registry and fix catalog. The
+        // other readiness rows describe the receipts available to the operator.
+        let readiness_markdown = temp.path().join("readiness.md");
+        readiness(NativeToolingReadinessConfig {
+            status_receipt: receipt.clone(),
+            receipt: temp.path().join("readiness.json"),
+            markdown: Some(readiness_markdown.clone()),
+        })?;
+        let generated = fs::read_to_string(readiness_markdown)?;
+        let committed = include_str!("../../../docs/project/status/native_tooling_readiness.md");
+        fn rule_rows(markdown: &str) -> Vec<&str> {
+            markdown
+                .lines()
+                .filter(|row| row.starts_with("| critic |") && row.contains("| rules="))
+                .collect()
+        }
+        let expected = rule_rows(&generated);
+        assert_eq!(expected.len(), 2, "expected rule surface and suppression rows");
+        assert_eq!(
+            rule_rows(committed),
+            expected,
+            "refresh the committed native critic readiness rows"
+        );
+
         let value: Value = serde_json::from_str(&fs::read_to_string(receipt)?)?;
         assert_eq!(value["kind"], "native_tooling_status");
         assert!(value["generated_at"].as_str().is_some());
@@ -1840,7 +1873,8 @@ mod tests {
         assert_eq!(value["formatter"]["format_else_placement"], "separate-line");
         assert_eq!(value["formatter"]["format_keyword_spacing"], "compact");
         assert_eq!(value["formatter"]["format_trailing_comma"], "add-when-wrapped");
-        assert_eq!(value["critic"]["native_rule_count"], 31);
+        let strict_rules = strict_native_rule_count();
+        assert_eq!(value["critic"]["native_rule_count"].as_u64(), Some(strict_rules));
         assert_eq!(value["critic"]["critic_check_receipt_present"], true);
         assert_eq!(value["critic"]["critic_check_profile"], "strict");
         assert_eq!(value["critic"]["critic_check_files_checked"], 3);

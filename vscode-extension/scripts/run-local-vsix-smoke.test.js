@@ -897,6 +897,67 @@ void test('stages and restores an explicit DAP alongside the server', () => {
   }
 });
 
+void test('rolling staging binds the copied server and DAP to the current row manifest', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rolling-dap-'));
+  const extension = path.join(root, 'extension');
+  const server = path.join(root, 'perllsp');
+  const adapter = path.join(root, 'perl-dap');
+  const env = {
+    PERL_LSP_SERVER_SOURCE_SHA: 'a'.repeat(40),
+    PERL_LSP_SMOKE_SOURCE_LABEL: 'rolling-installed-fixture',
+    PERL_LSP_ROLLING_PRODUCT_MANIFEST: 'manifest.json',
+  };
+  const member = {
+    role: 'perl-dap',
+    name: 'perl-dap',
+    sha256: crypto.createHash('sha256').update('built adapter').digest('hex'),
+  };
+  const serverMember = {
+    role: 'perllsp',
+    name: 'perllsp',
+    sha256: crypto.createHash('sha256').update('server').digest('hex'),
+  };
+  const manifest = {
+    schema: 'rolling_release_artifact_unit.v1',
+    source_sha: env.PERL_LSP_SERVER_SOURCE_SHA,
+    platform: process.platform === 'win32' ? 'windows' : process.platform,
+    architecture: process.arch,
+    row_id: 'fixture',
+    members: [serverMember, member],
+  };
+  const writeManifest = (changes) =>
+    fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify({ ...manifest, ...changes }));
+  const stage = () => stageServerForPackage(server, extension, adapter, env);
+  try {
+    fs.mkdirSync(extension);
+    fs.writeFileSync(server, 'server');
+    fs.writeFileSync(adapter, 'built adapter');
+    writeManifest({});
+    stage()();
+    for (const changes of [
+      { row_id: 'other' },
+      { source_sha: 'b'.repeat(40) },
+      { architecture: 'other' },
+      { members: [member] },
+      { members: [serverMember] },
+      { members: [serverMember, member, member] },
+      { members: [serverMember, { ...member, sha256: undefined }] },
+    ]) {
+      writeManifest(changes);
+      assert.throws(stage, /Rolling (?:product )?manifest/);
+    }
+    writeManifest({});
+    fs.writeFileSync(adapter, 'substituted adapter');
+    assert.throws(stage, /Staged perl-dap(?:\.exe)? differs/);
+    fs.writeFileSync(adapter, 'built adapter');
+    fs.writeFileSync(server, 'substituted server');
+    assert.throws(stage, /Staged perllsp(?:\.exe)? differs/);
+    assert.equal(fs.existsSync(path.join(extension, 'bin')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 void test('refuses a non-regular preexisting DAP destination and leaves staging intact', () => {
   const extensionRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-vsix-dap-stage-'));
   const serverPath = path.join(extensionRoot, 'server-source');
@@ -1429,13 +1490,81 @@ function childReceipt(overrides = {}, environmentOverrides = {}) {
   };
 }
 
-function validateChild(receipt, { present = true } = {}) {
+/**
+ * @param {any} receipt
+ * @param {{
+ *   present?: boolean,
+ *   accessibilityExpectation?: ReturnType<
+ *     typeof import('./run-local-vsix-smoke').buildAccessibilityExpectation
+ *   > | null,
+ * }} [options]
+ */
+function validateChild(receipt, { present = true, accessibilityExpectation = null } = {}) {
   return validateChildSmokeReceipt({
     ...CHILD_SUBJECT,
     receiptFile: '/fixture/first_hour_vscode_receipt.json',
     exists: () => present,
     readFile: () => JSON.stringify(receipt),
+    accessibilityExpectation,
   });
+}
+
+/**
+ * A stand-in for the compiled inventory expectation. The real validator is
+ * proven in the extension unit suite; here the plumbing (presence, digest
+ * binding, VSIX binding, structural-error propagation) is what is challenged.
+ */
+function fakeAccessibilityExpectation(overrides = {}) {
+  return {
+    inventory: {
+      schema_version: 'vscode_accessibility_inventory.v1',
+      surfaces: [{ surface_id: 'workspace_status' }, { surface_id: 'pod_preview' }],
+    },
+    digest: 'a'.repeat(64),
+    validate: (receipt, inventory) => {
+      const ids = inventory.surfaces.map((surface) => surface.surface_id);
+      const rowIds = (receipt.surfaces ?? []).map((row) => row.surface_id);
+      return ids
+        .filter((id) => !rowIds.includes(id))
+        .map((id) => `receipt is missing a row for inventory surface: ${id}`);
+    },
+    ...overrides,
+  };
+}
+
+function boundAccessibilitySection(overrides = {}) {
+  return {
+    schema_version: 'vscode_accessibility.v1',
+    candidate: {
+      vsix_version: '0.18.0',
+      vsix_sha256: CHILD_SUBJECT.expectedVsixSha256,
+      vscode_version: '1.130.2',
+      // The child records its own process.platform, which is this host's.
+      platform: process.platform,
+      inventory_digest: 'a'.repeat(64),
+    },
+    surfaces: [
+      {
+        surface_id: 'workspace_status',
+        keyboard: 'pass',
+        semantic_labels: 'pass',
+        screen_reader: 'not_proven',
+        high_contrast: 'not_proven',
+        zoom_reflow: 'not_proven',
+      },
+      {
+        surface_id: 'pod_preview',
+        keyboard: 'pass',
+        semantic_labels: 'pass',
+        screen_reader: 'not_proven',
+        high_contrast: 'not_proven',
+        zoom_reflow: 'not_proven',
+      },
+    ],
+    limitations: ['bounded manual screen-reader run still owed'],
+    verdict: 'bounded',
+    ...overrides,
+  };
 }
 
 void test('a child receipt bound to this run admits behavioral proof', () => {
@@ -1602,6 +1731,130 @@ void test('a malformed child receipt is rejected rather than parsed optimistical
   });
   assert.equal(result.ok, false);
   assert.match(result.violations.join('; '), /was not valid JSON/);
+});
+
+void test('a bound accessibility receipt admits behavioral proof', () => {
+  const result = validateChild(childReceipt({ accessibility: boundAccessibilitySection() }), {
+    accessibilityExpectation: fakeAccessibilityExpectation(),
+  });
+  assert.equal(result.ok, true);
+});
+
+void test('a completed receipt without the accessibility section is rejected', () => {
+  const result = validateChild(childReceipt(), {
+    accessibilityExpectation: fakeAccessibilityExpectation(),
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.violations.join('; '), /does not record the installed accessibility receipt/);
+});
+
+void test('an accessibility receipt naming another inventory contract is rejected', () => {
+  const result = validateChild(
+    childReceipt({
+      accessibility: boundAccessibilitySection({
+        candidate: {
+          vsix_version: '0.18.0',
+          vsix_sha256: CHILD_SUBJECT.expectedVsixSha256,
+          vscode_version: '1.130.2',
+          platform: 'linux',
+          inventory_digest: 'c'.repeat(64),
+        },
+      }),
+    }),
+    { accessibilityExpectation: fakeAccessibilityExpectation() },
+  );
+  assert.equal(result.ok, false);
+  assert.match(
+    result.violations.join('; '),
+    /accessibility receipt inventory digest does not bind this run/,
+  );
+});
+
+void test('an accessibility receipt describing another VSIX is rejected', () => {
+  const result = validateChild(
+    childReceipt({
+      accessibility: boundAccessibilitySection({
+        candidate: {
+          vsix_version: '0.18.0',
+          vsix_sha256: 'd'.repeat(64),
+          vscode_version: '1.130.2',
+          platform: 'linux',
+          inventory_digest: 'a'.repeat(64),
+        },
+      }),
+    }),
+    { accessibilityExpectation: fakeAccessibilityExpectation() },
+  );
+  assert.equal(result.ok, false);
+  assert.match(
+    result.violations.join('; '),
+    /accessibility receipt VSIX digest is not this run's package/,
+  );
+});
+
+void test('an accessibility receipt naming another VS Code host is rejected', () => {
+  const result = validateChild(
+    childReceipt({
+      accessibility: boundAccessibilitySection({
+        candidate: {
+          ...boundAccessibilitySection().candidate,
+          vscode_version: '1.125.0',
+        },
+      }),
+    }),
+    { accessibilityExpectation: fakeAccessibilityExpectation() },
+  );
+  assert.equal(result.ok, false);
+  assert.match(
+    result.violations.join('; '),
+    /accessibility receipt candidate VS Code version is not this run's host/,
+  );
+});
+
+void test('an accessibility receipt naming another platform is rejected', () => {
+  const result = validateChild(
+    childReceipt({
+      accessibility: boundAccessibilitySection({
+        candidate: {
+          ...boundAccessibilitySection().candidate,
+          platform: process.platform === 'linux' ? 'darwin' : 'linux',
+        },
+      }),
+    }),
+    { accessibilityExpectation: fakeAccessibilityExpectation() },
+  );
+  assert.equal(result.ok, false);
+  assert.match(
+    result.violations.join('; '),
+    /accessibility receipt candidate platform is not this run's host/,
+  );
+});
+
+void test('structural accessibility receipt errors are propagated as violations', () => {
+  const result = validateChild(
+    childReceipt({
+      accessibility: boundAccessibilitySection({
+        surfaces: [boundAccessibilitySection().surfaces[0]],
+      }),
+    }),
+    { accessibilityExpectation: fakeAccessibilityExpectation() },
+  );
+  assert.equal(result.ok, false);
+  assert.match(
+    result.violations.join('; '),
+    /accessibility receipt: receipt is missing a row for inventory surface: pod_preview/,
+  );
+});
+
+void test('an accessibility receipt with the wrong schema is rejected', () => {
+  const result = validateChild(
+    childReceipt({
+      accessibility: boundAccessibilitySection({ schema_version: 'vscode_accessibility.v2' }),
+    }),
+    { accessibilityExpectation: fakeAccessibilityExpectation() },
+  );
+  assert.equal(result.ok, false);
+  assert.match(result.violations.join('; '), /accessibility receipt schema is not/);
 });
 
 void test('an unavailable host-resolution receipt is not a product smoke failure', () => {

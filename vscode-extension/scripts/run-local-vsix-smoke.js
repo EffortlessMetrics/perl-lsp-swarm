@@ -362,7 +362,45 @@ function bundleTargetForPlatform(platform = process.platform, arch = process.arc
   };
 }
 
-function stageServerForPackage(serverPath, extensionRoot = root, dapSource) {
+function stageServerForPackage(serverPath, extensionRoot = root, dapSource, env = process.env) {
+  const label = (env.PERL_LSP_SMOKE_SOURCE_LABEL || '').trim();
+  /** @type {Map<string, string>} */
+  const expectedDigests = new Map();
+  const manifestInput = env.PERL_LSP_ROLLING_PRODUCT_MANIFEST;
+  if (manifestInput !== undefined || label.startsWith('rolling-installed-')) {
+    const row = label.slice('rolling-installed-'.length);
+    if (!label.startsWith('rolling-installed-') || !row || !manifestInput || !dapSource) {
+      throw new Error('Rolling VSIX staging requires a row, product manifest, and explicit DAP');
+    }
+    const manifestPath = path.resolve(extensionRoot, '..', manifestInput);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const platform = process.platform === 'win32' ? 'windows' : process.platform;
+    if (
+      manifest.schema !== 'rolling_release_artifact_unit.v1' ||
+      manifest.row_id !== row ||
+      !/^[0-9a-f]{40}$/.test(env.PERL_LSP_SERVER_SOURCE_SHA || '') ||
+      manifest.source_sha !== env.PERL_LSP_SERVER_SOURCE_SHA ||
+      manifest.platform !== platform ||
+      manifest.architecture !== process.arch
+    ) {
+      throw new Error('Rolling product manifest does not match the smoke source, row, or target');
+    }
+    for (const [role, source] of [
+      ['perllsp', serverPath],
+      ['perl-dap', dapSource],
+    ]) {
+      const members = manifest.members.filter((member) => member.role === role);
+      if (
+        members.length !== 1 ||
+        members[0].name !== path.basename(source) ||
+        typeof members[0].sha256 !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(members[0].sha256)
+      ) {
+        throw new Error(`Rolling manifest requires one matching ${role} with a SHA-256 digest`);
+      }
+      expectedDigests.set(source, members[0].sha256);
+    }
+  }
   const { directory, binaryName } = bundleTargetForPlatform();
   const binRoot = path.join(extensionRoot, 'bin');
   const platformRoot = path.join(binRoot, directory);
@@ -423,6 +461,10 @@ function stageServerForPackage(serverPath, extensionRoot = root, dapSource) {
         previous: existing ? { bytes: fs.readFileSync(destination), mode: existing.mode } : null,
       });
       fs.copyFileSync(binary.source, destination);
+      const expectedDigest = expectedDigests.get(binary.source);
+      if (expectedDigest && sha256File(destination) !== expectedDigest) {
+        throw new Error(`Staged ${binary.name} differs from the rolling build manifest digest`);
+      }
       if (process.platform !== 'win32') fs.chmodSync(destination, 0o755);
     }
   } catch (error) {
@@ -947,6 +989,33 @@ function childReceiptPath() {
 }
 
 /**
+ * Load the compiled accessibility inventory module the published-smoke build
+ * emitted. The orchestrator must derive its expected digest from the exact
+ * compiled artifact the extension-host child ran against, never from a
+ * parallel re-derivation.
+ */
+function loadAccessibilityInventory(rootDir = root) {
+  return require(path.join(rootDir, 'out', 'accessibilityInventory.js'));
+}
+
+/**
+ * The orchestrator-side expectation for the installed accessibility receipt
+ * (#7865): the inventory contract of this candidate, its digest, and the
+ * receipt validator compiled alongside it. The VSIX identity itself is
+ * validated against the run's `expectedVsixSha256` argument, so the
+ * expectation carries no duplicate copy of it.
+ */
+function buildAccessibilityExpectation() {
+  const inventoryModule = loadAccessibilityInventory();
+  const inventory = inventoryModule.CURRENT_ACCESSIBILITY_INVENTORY;
+  return {
+    inventory,
+    digest: inventoryModule.accessibilityInventoryDigest(inventory),
+    validate: inventoryModule.validateAccessibilityReceipt,
+  };
+}
+
+/**
  * A zero exit code from the extension-host smoke is not behavioral proof: a
  * no-op script, a swallowed receipt write, or a receipt left behind by an
  * earlier run would all produce it. Behavior only counts when the child wrote
@@ -963,6 +1032,7 @@ function childReceiptPath() {
  *   expectedExtensionsRoot?: string,
  *   expectedVscodeVersion: string,
  *   expectedSourceLabel: string,
+ *   accessibilityExpectation?: ReturnType<typeof buildAccessibilityExpectation> | null,
  *   readFile?: (file: string) => string,
  *   exists?: (file: string) => boolean,
  * }} input
@@ -975,6 +1045,7 @@ function validateChildSmokeReceipt({
   expectedServerSourceSha,
   expectedVscodeVersion,
   expectedSourceLabel,
+  accessibilityExpectation = null,
   expectedServerObservation,
   expectedVsixObservation,
   expectedExtensionsRoot,
@@ -1065,6 +1136,55 @@ function validateChildSmokeReceipt({
     violations.push(
       `first-hour receipt source label ${JSON.stringify(receipt.source_label)} is not this run's label`,
     );
+  }
+
+  // The installed accessibility receipt (#7865) is part of the behavioral
+  // binding: it must be present on a completed run, name this run's inventory
+  // contract and VSIX, and survive the structural validator compiled with the
+  // candidate (missing rows, invented surfaces, or claimed screen-reader proof
+  // all reject).
+  if (accessibilityExpectation) {
+    const accessibility = receipt.accessibility;
+    if (!accessibility || typeof accessibility !== 'object') {
+      violations.push('first-hour receipt does not record the installed accessibility receipt');
+    } else {
+      if (accessibility.schema_version !== 'vscode_accessibility.v1') {
+        violations.push('accessibility receipt schema is not vscode_accessibility.v1');
+      }
+      if (accessibility.candidate?.inventory_digest !== accessibilityExpectation.digest) {
+        violations.push('accessibility receipt inventory digest does not bind this run');
+      }
+      if (accessibility.candidate?.vsix_sha256 !== expectedVsixSha256) {
+        violations.push("accessibility receipt VSIX digest is not this run's package");
+      }
+      // The candidate block was written by the same child process that wrote
+      // the validated environment block, so it must name the same launched
+      // host: evidence from a different matrix leg cannot ride along.
+      if (accessibility.candidate?.vscode_version !== environment.vscode_version) {
+        violations.push("accessibility receipt candidate VS Code version is not this run's host");
+      }
+      if (accessibility.candidate?.platform !== process.platform) {
+        violations.push("accessibility receipt candidate platform is not this run's host");
+      }
+      // A malformed accessibility section is a bounded receipt violation, not
+      // an instrumentation failure: catch validator throws and fail closed.
+      let structural = [];
+      try {
+        structural = accessibilityExpectation.validate(
+          accessibility,
+          accessibilityExpectation.inventory,
+        );
+      } catch (error) {
+        violations.push(
+          `accessibility receipt validator threw: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+      for (const error of Array.isArray(structural) ? structural : []) {
+        violations.push(`accessibility receipt: ${error}`);
+      }
+    }
   }
 
   try {
@@ -3216,6 +3336,10 @@ function main() {
                   expectedVscodeVersion:
                     (process.env.PERL_LSP_VSCODE_VERSION || '').trim() || 'stable',
                   expectedSourceLabel: receipt.source_label,
+                  // The compiled inventory module exists by now: the child ran
+                  // against it, so the accessibility expectation binds to the
+                  // same artifact (or the require itself fails the instrument).
+                  accessibilityExpectation: buildAccessibilityExpectation(),
                 });
           receipt.stages.behavioral_smoke = childReceipt.ok
             ? {
@@ -3337,6 +3461,7 @@ module.exports = {
   ACTIVATION_FAILURE_RECEIPTS,
   CRASH_RECOVERY_RECEIPTS,
   activationFailureLegEnv,
+  buildAccessibilityExpectation,
   bundleTargetForPlatform,
   candidateManifestConstructionRequested,
   constructCandidateArtifactManifest,

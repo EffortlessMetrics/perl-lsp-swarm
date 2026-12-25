@@ -20,6 +20,7 @@ mod diagnostics_sink;
 mod dispatch;
 mod document_access;
 mod document_symbols_sink;
+mod exit_policy;
 /// File discovery abstraction for workspace scanning
 pub mod file_discovery;
 /// File watcher change debouncer for bulk operation handling
@@ -78,6 +79,8 @@ mod runtime_services_tests;
 #[cfg(test)]
 mod session_warning_dedup_tests;
 #[cfg(test)]
+mod stale_previous_break_diagnostics_tests;
+#[cfg(test)]
 mod watched_delete_republish_tests;
 
 // Test/pressure observation of the bounded session-warning dedup store (#9769).
@@ -103,6 +106,7 @@ pub(crate) struct WorkspaceTopologyTransitionGate {
     pub(crate) started: std::sync::mpsc::Sender<()>,
     pub(crate) release: std::sync::mpsc::Receiver<()>,
 }
+#[cfg(feature = "legacy-runner")]
 use perl_tdd_support::test_runner::{TestKind, TestRunner};
 
 use crate::call_hierarchy_provider::CallHierarchyProvider;
@@ -192,6 +196,14 @@ pub struct LspServer {
         Mutex<Option<lifecycle::position_encoding::PositionEncodingSessionContext>>,
     /// Whether shutdown was received (for LSP-compliant exit handling)
     shutdown_received: AtomicBool,
+    /// What an `exit` notification ends: the process (stdio default) or only
+    /// this connection (socket mode, #17331). Set once at construction.
+    exit_policy: exit_policy::ExitPolicy,
+    /// Woken when `exit` should end this connection's serve loop without
+    /// terminating the process (socket mode, #17331). `notify_one` stores a
+    /// permit, so a notify that races an ingress loop not yet parked on the
+    /// select arm is never lost.
+    connection_exit: Arc<tokio::sync::Notify>,
     /// Pending `window/logMessage` text to emit once the client has sent the
     /// `initialized` notification (notifications must not be sent before the
     /// initialize response is delivered). Currently used for the JetBrains
@@ -419,6 +431,9 @@ pub struct LspServer {
     /// is reconstructed per request and cannot hold persistent state.
     pub(crate) module_scan_cache:
         Arc<perl_lsp_rs_core::providers::completion::module_scan_cache::ModuleCompletionScanCache>,
+    /// Session-local negative cache for unresolvable module names (issue #18776).
+    pub(crate) module_resolution_negative_cache:
+        Arc<lifecycle::module_resolution::ModuleResolutionNegativeCache>,
     /// Per-document cache for compiler-backed `use lib` recovery paths.
     ///
     /// The legacy module resolver can be called by several request handlers;
@@ -462,6 +477,10 @@ pub struct LspServer {
     #[cfg(any(test, feature = "expose_lsp_test_api"))]
     pub(crate) workspace_transition_test_gate:
         Arc<std::sync::Mutex<Option<WorkspaceTopologyTransitionGate>>>,
+    /// Pause a deferred edit after preparation, before acquiring publication authority.
+    #[cfg(all(test, feature = "workspace"))]
+    live_index_prepared_gate:
+        Arc<std::sync::Mutex<Option<crate::runtime::readiness::WorkspaceIndexingStartGate>>>,
     /// Test-only gate fired inside the startup scan's per-file commit
     /// critical section, after `indexing_transition_lock` is acquired
     /// (#13308).
@@ -764,6 +783,44 @@ impl LspServer {
         }
     }
 
+    /// Notify the user once per session when the explicitly requested external
+    /// `perlcritic` analyzer is unavailable and the built-in fallback analyzer
+    /// ran instead.
+    ///
+    /// The built-in analyzer applies a different rule set from external
+    /// `perlcritic`; before #16550 that fallback was silent and the command
+    /// result even labeled it with the native engine's `analyzerUsed` value,
+    /// so a client could not tell which rule set produced the verdict. The
+    /// wording and install remediation stay here; suppression identity is the
+    /// subjectless critic code (the condition is environment-global for the
+    /// session), retained in the bounded session-warning dedup store (#9769)
+    /// under the dedicated availability family: the subject is the
+    /// environment's engine availability, not a critic setting, so a
+    /// critic-configuration transition's `clear_family(Critic)` must not
+    /// resurrect this once-per-session warning (#16550 review).
+    pub(crate) fn notify_critic_external_unavailable(&self) {
+        let identity = session_warning_dedup::SessionWarningIdentity::subjectless(
+            session_warning_dedup::SessionWarningCode::CriticExternalUnavailable,
+        );
+        // Decide + send + rollback under one family-lock hold (#9769), the
+        // same guarded emission the AI auth failure path uses.
+        let decision = self.session_warning_dedup.emit_once_with(
+            session_warning_dedup::SessionWarningFamily::CriticEngineAvailability,
+            identity,
+            || {
+                self.show_message(
+                    MessageType::Warning,
+                    "perlcritic not found on PATH; Perl LSP used its built-in fallback \
+                     analyzer. Install with `cpanm Perl::Critic`.",
+                )
+                .is_ok()
+            },
+        );
+        if !matches!(decision, session_warning_dedup::SessionWarningDecision::Suppress) {
+            tracing::debug!(?decision, "critic fallback warning emission decided");
+        }
+    }
+
     /// Runtime feature gate for the internal next-edit scaffold.
     ///
     /// Structurally default-off (#8311): the next-edit setting is no longer
@@ -810,6 +867,14 @@ impl LspServer {
     ///
     /// Called during initialization (after project config is loaded) and on every
     /// `didChangeConfiguration` notification that touches the `aiCompletion` section.
+    #[cfg(not(feature = "ai-provider"))]
+    pub(crate) fn refresh_ai_backend(&self) {
+        // Slim build: the AI provider stack (TLS closure) is not compiled in,
+        // so the backend stays disabled regardless of configuration.
+        *self.ai_inline_backend.lock() = None;
+    }
+
+    #[cfg(feature = "ai-provider")]
     pub(crate) fn refresh_ai_backend(&self) {
         let ai_config = self.config.lock().ai_completion.clone();
 
@@ -867,6 +932,7 @@ impl LspServer {
     /// not this function's concern — see [`Self::refresh_ai_backend`], which
     /// decides whether a provider may be constructed at all before calling
     /// this.
+    #[cfg(feature = "ai-provider")]
     pub(crate) fn ai_provider_config(
         ai_config: &perl_lsp_rs_core::config::AiCompletionConfig,
         api_key: String,
@@ -1642,10 +1708,11 @@ impl LspServer {
     /// Republish diagnostics for every open document.
     ///
     /// External-mutation seams — workspace-folder identity changes, watched
-    /// `didChangeWatchedFiles` DELETED events, client `workspace/didDeleteFiles`
-    /// events (#17332) — invalidate facts an open buffer's diagnostics were
-    /// computed from (for example a dependency module the index can no longer
-    /// resolve). The buffer text itself did not change, so no `didChange`
+    /// `didChangeWatchedFiles` events, client create/rename/delete file operations,
+    /// and reconciled dependency saves (#17332, #18116) — invalidate facts an
+    /// open buffer's diagnostics were computed from (for example a dependency
+    /// module the index can no longer resolve). The buffer text itself did not
+    /// change, so no `didChange`
     /// publish will repair the client's stale display; the seam must push fresh
     /// publications itself.
     ///
@@ -2680,6 +2747,7 @@ model = "gpt-4"
     /// credential) must still construct the backend. Without this companion,
     /// the hostile-input regressions could be green merely because remote
     /// construction is impossible in every direction.
+    #[cfg(feature = "ai-provider")]
     #[test]
     fn refresh_ai_backend_installs_connector_auth_backend() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -2718,6 +2786,7 @@ model = "gpt-4"
     /// that defect while every other test in the tree stays green, because the
     /// backend is installed behind `Arc<dyn InlineCompletionBackend>` and the
     /// gate cannot be read back through it. Hence a config-level assertion.
+    #[cfg(feature = "ai-provider")]
     #[test]
     fn ai_provider_config_carries_the_configured_inflight_ceiling()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2757,6 +2826,7 @@ model = "gpt-4"
     }
 
     /// The translation must not quietly drop the other transport fields either.
+    #[cfg(feature = "ai-provider")]
     #[test]
     fn ai_provider_config_carries_the_transport_fields() -> Result<(), Box<dyn std::error::Error>> {
         let ai_config = AiCompletionConfig {

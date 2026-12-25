@@ -11,6 +11,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::io::IsTerminal;
+#[cfg(feature = "logging")]
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
@@ -26,14 +27,19 @@ pub use crate::features::policy::{FeatureProfile, catalog_advertised_feature_ids
 use crate::features::profile_cli::{feature_profile_supported_tokens, parse_feature_profile_arg};
 use crate::runtime::tuning::{DiagnosticMode, RuntimeMode, RuntimeTuning};
 pub use timing::{StartupReport, StartupTimer};
+#[cfg(feature = "logging")]
 use tracing_subscriber::prelude::*;
+#[cfg(feature = "logging")]
 use tracing_subscriber::{EnvFilter, fmt as tracing_fmt};
 
+#[cfg(feature = "logging")]
 static LOGGING_INIT: Once = Once::new();
 /// Owns the non-blocking file writer until the server's shutdown path drains it.
+#[cfg(feature = "logging")]
 static LOG_FILE_GUARD: Mutex<Option<tracing_appender::non_blocking::WorkerGuard>> =
     Mutex::new(None);
 
+#[cfg(feature = "logging")]
 fn lock_log_file_guard() -> MutexGuard<'static, Option<tracing_appender::non_blocking::WorkerGuard>>
 {
     LOG_FILE_GUARD.lock().unwrap_or_else(PoisonError::into_inner)
@@ -88,6 +94,15 @@ fn process_env_var(key: &str) -> Result<String, std::env::VarError> {
     std::env::var(key)
 }
 
+#[cfg(not(feature = "logging"))]
+fn init_logging_with_env_lookup(
+    _default_filter: &str,
+    _get: fn(&str) -> Result<String, std::env::VarError>,
+) {
+    // Slim build: no subscriber is installed; tracing calls are no-ops.
+}
+
+#[cfg(feature = "logging")]
 fn init_logging_with_env_lookup(
     default_filter: &str,
     get: fn(&str) -> Result<String, std::env::VarError>,
@@ -95,6 +110,7 @@ fn init_logging_with_env_lookup(
     init_logging_with_log_path(default_filter, get("PERL_LSP_LOG_FILE").ok());
 }
 
+#[cfg(feature = "logging")]
 fn init_logging_with_log_path(default_filter: &str, log_path: Option<String>) {
     LOGGING_INIT.call_once(|| {
         let filter = EnvFilter::try_from_default_env()
@@ -154,8 +170,23 @@ fn init_logging_with_log_path(default_filter: &str, log_path: Option<String>) {
 /// exits. Call this from the server shutdown path so final diagnostics are not
 /// lost to process teardown.
 pub fn shutdown_logging() {
+    let _guard_drained = shutdown_logging_drains_guard();
+}
+
+/// Takes and drops the rolling-file writer guard, returning whether one was
+/// installed. Split out so tests can assert the drain discriminatively.
+#[cfg(feature = "logging")]
+fn shutdown_logging_drains_guard() -> bool {
     let writer_guard = lock_log_file_guard().take();
+    let drained = writer_guard.is_some();
     drop(writer_guard);
+    drained
+}
+
+/// Without the rolling-file appender there is no writer guard to drain.
+#[cfg(not(feature = "logging"))]
+fn shutdown_logging_drains_guard() -> bool {
+    false
 }
 
 fn env_truthy(var_name: &str) -> Option<bool> {
@@ -1628,6 +1659,7 @@ mod tests {
     use crate::product_identity::{IDENTITY_FLAG, IDENTITY_JSON_FLAG};
     use perl_parser_core::{ErrorCategory, ErrorClass};
     use perl_tdd_support::{must, must_err, must_some};
+    use perl_test_must::must_with;
 
     #[test]
     fn launch_parse_errors_are_user_errors_for_every_variant() {
@@ -1866,6 +1898,24 @@ mod tests {
         assert!(
             rolling_log_contains_token(poison_dir.path(), POISON_TOKEN)?,
             "rolling log must contain marker {POISON_TOKEN} after shutdown recovers a poisoned mutex"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "logging")]
+    #[test]
+    #[serial_test::serial]
+    fn shutdown_logging_drains_guard_reports_whether_a_guard_was_installed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let _writer = install_test_file_guard(dir.path(), "guard-drain-flag")?;
+        assert!(
+            super::shutdown_logging_drains_guard(),
+            "draining must report true when a writer guard was installed"
+        );
+        assert!(
+            !super::shutdown_logging_drains_guard(),
+            "draining with no guard installed must report false"
         );
         Ok(())
     }
@@ -2405,14 +2455,20 @@ mod tests {
             LaunchAction::RiprFacts { diff_path, .. } => {
                 assert_eq!(diff_path.as_deref(), Some("change.diff"));
             }
-            other => panic!("expected RiprFacts action, got {other:?}"),
+            other => must_with(
+                Result::<(), String>::Err(format!("{other:?}")),
+                "expected RiprFacts action for --ripr-facts --ripr-diff",
+            ),
         }
         let plan = must(parse_args(["perl-lsp", "--ripr-facts"]));
         match plan.action {
             LaunchAction::RiprFacts { diff_path, .. } => {
                 assert_eq!(diff_path, None);
             }
-            other => panic!("expected RiprFacts action, got {other:?}"),
+            other => must_with(
+                Result::<(), String>::Err(format!("{other:?}")),
+                "expected RiprFacts action for --ripr-facts",
+            ),
         }
     }
 

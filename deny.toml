@@ -24,7 +24,47 @@ ignore = [
     # repository-controlled YAML. No shipped crate depends on it and no
     # safe upgrade exists. Bounded exposure, not a claim of no risk.
     # Durable fix is the xtask YAML migration off serde_yaml_ng, #17720.
+    # The matching [bans].deny entries below fail closed if either crate leaves
+    # the xtask path; remove advisory ignore and ban entries together in #17720.
     { id = "RUSTSEC-2024-0449", reason = "unmaintained unsafe-libyaml via serde_yaml_ng in unpublished xtask only; inputs are repository-controlled; no shipped-crate exposure" },
+    # RUSTSEC-2026-0543 (unmaintained): chrono is unmaintained and all versions
+    # are affected, so no safe upgrade exists. This is a maintenance-abandonment
+    # advisory, not a vulnerability -- no CVE, no exploit path; the risk is that
+    # chrono stops receiving fixes. chrono is a direct dependency of six
+    # workspace crates. No published crate other than perl-corpus links chrono
+    # at runtime: the one published runtime site is
+    # crates/perl-corpus/src/index/coverage.rs, and the two crates/perl-lsp-rs
+    # sites are dev targets (chrono sits under [dev-dependencies]). The
+    # remaining 81 workspace files contain 141 chrono:: path expressions
+    # between them, and every one of those files is publish = false workspace
+    # tooling (xtask, perl-ci-hygiene, perl-core-harness, perl-lsp-ux-tests).
+    # Bounded exposure, not a claim of no risk.
+    # Durable fix is the chrono -> jiff/time migration, #19562.
+    # Guard: the fail-closed mechanism for an advisory ignore is `allow` on
+    # this entry -- a direct dependent that is not allowed makes the advisory
+    # report again -- not a [bans].deny entry. A [bans].deny on chrono would
+    # be unsatisfiable, because it would ban chrono from the graph outright
+    # and six workspace crates legitimately depend on it.
+    # `allow` is deliberately deferred to #19562. It requires cargo-deny
+    # >= 0.21.0. CI installs cargo-deny through a SHA-pinned
+    # taiki-e/install-action whose bundled manifest resolves 0.20.2 (it holds
+    # no 0.21+ entry), so the effective version is chosen by this repository
+    # and stays at 0.20.2 until that pin is bumped or the install is spelled
+    # `tool: cargo-deny@<version>` (the action has no `version:` input). A run
+    # observed on 2026-11-19 resolved 0.20.2, which rejects the field.
+    # Independently of the tool version, the current direct-dependent set
+    # includes procfs 0.18.0 and procfs-core 0.18.0 -- registry crates reached
+    # through xtask -> procfs -> procfs-core -> chrono. Those edges are
+    # removable by a repository decision: an isolated locked Linux comparison
+    # on #19562 dropped chrono from the entire lock by disabling procfs
+    # default features while keeping the RSS path working. That is a tooling
+    # follow-on, not a validated workspace lock change, so the allow list is
+    # still deferred -- but it would constrain something useful: an allowlist
+    # reports a NEW direct chrono dependent that is not listed, and only
+    # misses a new path through an already allowed dependent.
+    # `expiry` is likewise not set; whether dispositions expire is policy
+    # owned by #19551.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained chrono; all versions affected and no safe upgrade exists; no CVE and no exploit path, so the risk is maintenance abandonment; no published crate other than crates/perl-corpus links chrono at runtime (one site there), plus two dev-target sites in crates/perl-lsp-rs; the remaining chrono use sites are in publish = false workspace tooling; durable fix tracked in #19562" },
 ]
 
 # -- Licenses ------------------------------------------------------------------
@@ -64,7 +104,15 @@ highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
 allow = []
-deny = []
+deny = [
+    # RUSTSEC-2024-0449 fail-closed: only unpublished xtask may depend on
+    # serde_yaml_ng; any shipped-crate path must fail `cargo deny check bans`.
+    # Uses the [graph] default (all-features = false); optional features on
+    # shipped crates that add these deps are not in this gate's scanned graph.
+    # Remove together with the advisory ignore when #17720 drops serde_yaml_ng.
+    { crate = "serde_yaml_ng", wrappers = ["xtask"], reason = "RUSTSEC-2024-0449: serde_yaml_ng limited to unpublished xtask; fail closed on shipped-crate paths (#17722)" },
+    { crate = "unsafe-libyaml", wrappers = ["serde_yaml_ng"], reason = "RUSTSEC-2024-0449: unsafe-libyaml only via serde_yaml_ng on the xtask path; remove with advisory ignore in #17720 (#17722)" },
+]
 
 # Known duplicate crates caused by transitive dependency version splits.
 # Each entry is justified from the current Cargo.lock dependency graph (verified
@@ -99,9 +147,10 @@ skip = [
     # 5.3.0 — getrandom 0.3.x (rand 0.9 tree) pulls r-efi 5.x. 6.0.0 — getrandom 0.4.x tree uses 6.x.
     { crate = "r-efi@5.3.0", reason = "getrandom 0.3.x (rand 0.9 tree) pulls r-efi 5.x; 0.4.x tree uses 6.x" },
 
-    # shlex: 1.x vs 2.x split.
-    # 1.3.0 — bindgen 0.72 (xtask codegen) pins shlex 1.x. 2.0.1 — cc 1.x (build scripts) uses 2.x.
-    { crate = "shlex@1.3.0", reason = "bindgen 0.72 (xtask) pins shlex 1.x; cc 1.x build scripts use 2.x" },
+    # shlex has no skip entry: 1.3.0 reaches the graph only through bindgen as an
+    # optional xtask dependency (parser-tasks), which the scanned graph excludes,
+    # so a skip here suppresses nothing (cargo-deny reports it as unmatched-skip).
+    # cc build scripts use shlex 2.x in the scanned graph.
 
     # syn: 2.x vs 3.x split (ecosystem transition).
     # 2.0.119 — most crates use syn 2.x. 3.0.5 — xtask and perl-ci-hygiene

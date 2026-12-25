@@ -63,14 +63,18 @@ MAX_ANNOTATIONS = 10
 DEFAULT_RECEIPT = Path("target/receipts/receipt.json")
 
 
-def summarize(receipt: Path) -> tuple[str, list[tuple[str, str]], str | None]:
+def summarize(receipt: Path, job: str | None = None) -> tuple[str, list[tuple[str, str]], str | None]:
     """Render the gate table and select the gates worth annotating.
 
     Returns the rendered markdown, the ``(name, detail)`` pairs for gates that
     ran and did not pass, and a receipt-level problem string when the receipt
     itself was missing or unreadable.
     """
-    lines = ["### PR Smoke gate summary", ""]
+    heading = {
+        "pr-smoke": "PR Smoke gate summary",
+        "pr-fast-unblocked": "PR Fast gate summary",
+    }.get(job, "Gate summary")
+    lines = [f"### {heading}", ""]
     failing: list[tuple[str, str]] = []
     receipt_problem: str | None = None
 
@@ -82,11 +86,32 @@ def summarize(receipt: Path) -> tuple[str, list[tuple[str, str]], str | None]:
     else:
         try:
             data = json.loads(receipt.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
+            # This advisory reader needs only the shape it renders, not a second
+            # gate schema validator. Missing gates must not look like a clean run.
+            if not isinstance(data, dict):
+                raise ValueError("receipt must be a JSON object")
+            gates = data.get("gates")
+            if not isinstance(gates, list):
+                raise ValueError("gates must be an array")
+            for index, gate in enumerate(gates):
+                if not isinstance(gate, dict):
+                    raise ValueError(f"gates[{index}] must be a JSON object")
+                # A lone surrogate (for example "\ud800") parses as a JSON
+                # string but cannot be written as UTF-8, which would crash
+                # the summary write instead of reporting the bad receipt.
+                for field in ("gate_name", "status", "exit_code"):
+                    value = gate.get(field)
+                    if isinstance(value, str):
+                        try:
+                            value.encode("utf-8")
+                        except UnicodeError as error:
+                            raise ValueError(
+                                f"gates[{index}].{field} must contain valid UTF-8"
+                            ) from error
+        except (OSError, UnicodeError, ValueError) as error:
             lines.append(f"- Receipt: unreadable ({error})")
             receipt_problem = f"receipt unreadable: {error}"
         else:
-            gates = data.get("gates", [])
             failures = [
                 gate
                 for gate in gates
@@ -199,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--summary is required when GITHUB_STEP_SUMMARY is unset")
         summary = Path(location)
 
-    rendered, failing, receipt_problem = summarize(args.receipt)
+    rendered, failing, receipt_problem = summarize(args.receipt, os.environ.get("GITHUB_JOB"))
     summary.write_text(rendered, encoding="utf-8")
     emit(rendered, failing, receipt_problem, f"pr-fast-summary-{uuid.uuid4().hex}")
     # Advisory: the gate verdict belongs to the runner, never to its reporter.

@@ -83,8 +83,6 @@ class ObservationTest(unittest.TestCase):
         self.root = pathlib.Path(self.temp.name)
         self.server = self.root / "perllsp"
         self.dap = self.root / "perl-dap"
-        self.server.write_bytes(b"server-bytes")
-        self.dap.write_bytes(b"dap-bytes")
         self.archive = self.root / "product-unit.zip"
         self.package("linux")
 
@@ -92,7 +90,48 @@ class ObservationTest(unittest.TestCase):
         self.temp.cleanup()
 
     def package(self, platform: str = "linux") -> None:
-        result = self.run_row(
+        header = bytearray(240)
+        if platform == "linux":
+            header[32:40] = (64).to_bytes(8, "little")
+            header[52:58] = bytes((64, 0, 56, 0, 1, 0))
+            header[:6] = b"\x7fELF\x02\x01"
+            header[18:20] = (62).to_bytes(2, "little")
+        else:
+            header[70:72] = (1).to_bytes(2, "little")
+            header[84:86] = (112).to_bytes(2, "little")
+            header[88:90] = (0x20B).to_bytes(2, "little")
+            header[:2] = b"MZ"
+            header[60:64] = (64).to_bytes(4, "little")
+            header[64:70] = b"PE\0\0\x64\x86"
+        for binary in (self.server, self.dap):
+            binary.write_bytes(header + binary.name.encode())
+        self.assertEqual(self.invoke_package(platform), 0)
+
+    def test_truncated_target_tables_refused(self) -> None:
+        for platform, length in (("linux", 119), ("windows", 199), ("windows", 239)):
+            with self.subTest(platform=platform, length=length):
+                self.package(platform)
+                self.dap.write_bytes(self.dap.read_bytes()[:length])
+                self.archive.unlink()
+                self.assertNotEqual(self.invoke_package(platform), 0)
+                self.assertFalse(self.archive.exists())
+
+    def test_wrong_target_refused(self) -> None:
+        self.package("windows")
+        windows_dap = self.dap.read_bytes()
+        self.package("linux")
+        linux_dap = self.dap.read_bytes()
+        arm_dap = linux_dap[:18] + (183).to_bytes(2, "little") + linux_dap[20:]
+        for platform, wrong_dap in (
+            ("linux", windows_dap), ("windows", linux_dap), ("linux", arm_dap),
+        ):
+            with self.subTest(platform=platform, machine=wrong_dap[18:20]):
+                self.package(platform)
+                self.dap.write_bytes(wrong_dap)
+                self.assertNotEqual(self.invoke_package(platform), 0)
+
+    def invoke_package(self, platform: str, arch: str = "x64") -> int:
+        return self.run_row(
             [
                 "package",
                 "--source-sha",
@@ -102,7 +141,7 @@ class ObservationTest(unittest.TestCase):
                 "--platform",
                 platform,
                 "--architecture",
-                "x64",
+                arch,
                 "--server",
                 str(self.server),
                 "--dap",
@@ -111,7 +150,6 @@ class ObservationTest(unittest.TestCase):
                 str(self.archive),
             ]
         )
-        self.assertEqual(result, 0)
 
     def run_row(self, argv: list[str]) -> int:
         return MODULE.main(argv)

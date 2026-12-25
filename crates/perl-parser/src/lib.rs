@@ -113,8 +113,11 @@ pub use engine::{error, parser, position};
 
 /// Recursive descent Perl parser with error recovery and AST generation.
 pub use core::{
-    ErrorCategory, ErrorClass, Node, NodeKind, ParseDiagnosticAnchor, ParseError, ParseOutput,
-    ParseResult, Parser, ResolvedParseDiagnosticAnchor, SourceLocation,
+    ErrorCategory, ErrorClass, Node, NodeKind, ParseBudgetExhaustionDimension,
+    ParseCancellationIdentity, ParseCatastrophicCause, ParseCompletion, ParseCompletionClass,
+    ParseCompletionRange, ParseCompletionStage, ParseCompletionValidationError,
+    ParseDiagnosticAnchor, ParseError, ParseOutput, ParseResult, ParseStopCause, Parser,
+    ResolvedParseDiagnosticAnchor, SourceLocation,
 };
 /// Abstract Syntax Tree (AST) definitions for Perl parsing.
 pub use engine::ast;
@@ -157,6 +160,7 @@ pub mod prelude;
 /// Code refactoring, modernization, and import optimization.
 pub mod refactor;
 /// Test-driven development support and test generation.
+#[cfg(test)]
 pub mod tdd;
 /// Token stream, trivia, and token wrapper utilities.
 pub mod tokens;
@@ -216,8 +220,6 @@ pub use refactor::import_optimizer;
 pub use refactor::modernize;
 /// Enhanced code modernization with refactoring capabilities.
 pub use refactor::modernize_refactored;
-/// Unified refactoring engine for comprehensive code transformations.
-pub use refactor::refactoring;
 /// Token stream with position-aware iteration.
 pub use tokens::token_stream;
 /// Lightweight token wrapper for AST integration.
@@ -254,13 +256,16 @@ pub use incremental::incremental_simple;
 pub use incremental::incremental_v2;
 
 /// Basic TDD utilities and test helpers.
+#[cfg(test)]
 pub use tdd::tdd_basic;
 #[cfg(test)]
 /// TDD workflow integration for Test-Driven Development support.
 pub use tdd::tdd_workflow;
 /// Intelligent test case generation from parsed Perl code.
+#[cfg(test)]
 pub use tdd::test_generator;
 /// Test execution and TDD support functionality.
+#[cfg(test)]
 pub use tdd::test_runner;
 
 /// In-memory document storage for open editor buffers.
@@ -351,11 +356,6 @@ pub use type_inference::{
     TypeInferenceEngine, TypeLocation,
 };
 
-/// Refactoring engine types: configuration, operations, and results.
-pub use refactoring::{
-    ModernizationPattern, RefactoringConfig, RefactoringEngine, RefactoringOperation,
-    RefactoringResult, RefactoringScope, RefactoringType,
-};
 #[cfg(test)]
 /// TDD workflow types: actions, configuration, and cycle management.
 pub use tdd_workflow::{

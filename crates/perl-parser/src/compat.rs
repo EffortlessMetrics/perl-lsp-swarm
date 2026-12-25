@@ -46,12 +46,14 @@ pub use crate::qualified_name;
 pub use crate::refactor::import_optimizer;
 pub use crate::refactor::modernize;
 pub use crate::refactor::modernize_refactored;
-pub use crate::refactor::refactoring;
 pub use crate::source_file;
+#[cfg(test)]
 pub use crate::tdd::tdd_basic;
 #[cfg(test)]
 pub use crate::tdd::tdd_workflow;
+#[cfg(test)]
 pub use crate::tdd::test_generator;
+#[cfg(test)]
 pub use crate::tdd::test_runner;
 pub use crate::text_line;
 pub use crate::tokens::token_stream;

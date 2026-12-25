@@ -108,7 +108,7 @@ use crate::workspace_symbol_query::{
     legacy_index_match_rank, match_searchable_key,
 };
 pub use perl_symbol::MIN_LOOSE_MATCH_QUERY_CHARS;
-use perl_symbol::surface::decl::extract_symbol_decls;
+use perl_symbol::surface::decl::{SymbolDecl, extract_symbol_decls};
 use perl_symbol::surface::facts::{symbol_decls_to_semantic_facts, symbol_refs_to_semantic_facts};
 // Only used by `build_canonical_fact_shard_for_ast`, which is now
 // `#[cfg(test)]`-gated (shadow/parity-harness-only as of the 1711-B cutover).
@@ -827,7 +827,7 @@ impl IndexCoordinator {
     /// # Performance
     ///
     /// - Lock-free read of index state (<100ns)
-    /// - Symbol counting is O(n) where n is number of files
+    /// - Symbol counting is O(1): the committed aggregate under the files lock
     ///
     /// Returns: `Some(DegradationReason)` when a limit is exceeded, otherwise `None`.
     ///
@@ -848,8 +848,10 @@ impl IndexCoordinator {
             return Some(DegradationReason::ResourceLimit { kind: ResourceKind::MaxFiles });
         }
 
-        // Check max_total_symbols limit
-        let total_symbols: usize = files.values().map(|fi| fi.symbols.len()).sum();
+        // Check max_total_symbols limit. Read the aggregate through this
+        // already-held guard; do not call `symbol_count()`, which would
+        // re-acquire the same RwLock.
+        let total_symbols = files.committed_symbol_total();
         if total_symbols > self.limits.max_total_symbols {
             return Some(DegradationReason::ResourceLimit { kind: ResourceKind::MaxSymbols });
         }
@@ -1126,6 +1128,8 @@ pub enum ReferenceKind {
     Definition,
     /// General usage of the symbol (function call, method call)
     Usage,
+    /// Code-reference creation (`\&foo` without call parentheses), not a call site
+    Coderef,
     /// Dynamic or static method dispatch stored under its bare method name.
     ///
     /// Method dispatch is kept distinct from a bare function usage because a
@@ -1369,6 +1373,25 @@ pub enum SourceCommitOutcome {
     Failed(String),
 }
 
+struct LiveCandidate {
+    content_hash: u64,
+    file: Result<PreparedFile, String>,
+}
+
+/// Inputs from the single symbol walk. Keep them only for inheriting files
+/// so a raced parent change never forces another parse or traversal.
+struct ReferenceInputs {
+    refs: Vec<perl_symbol::surface::r#ref::SymbolRef>,
+    declarations: std::collections::BTreeMap<String, EntityId>,
+}
+
+struct PreparedFile {
+    bundle: FileExtractionBundle,
+    inherited: Option<(u64, ReferenceInputs)>,
+    package_edges: Vec<PackageEdge>,
+    module_export_sets: Vec<perl_semantic_facts::ExportSet>,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum IndexFileWithGenerationOutcome {
     Accepted,
@@ -1376,10 +1399,138 @@ enum IndexFileWithGenerationOutcome {
     RejectedStale,
 }
 
+/// Committed file map and its exact symbol aggregate, owned together under
+/// the workspace index's existing files lock (#19179).
+///
+/// `committed_symbol_total` always equals
+/// `map.values().map(|file| file.symbols.len()).sum()`. Every
+/// cardinality-changing mutation goes through `insert`/`remove`/`clear`
+/// here, so admission, retrospective limit checks, and `symbol_count` read
+/// the scalar in O(1) instead of enumerating unrelated files. The raw map is
+/// never handed out mutably: read access goes through the delegating methods
+/// below, so a committed symbol vector cannot be mutated without the
+/// aggregate being adjusted.
+#[derive(Default)]
+struct CommittedFiles {
+    map: HashMap<String, FileIndex>,
+    /// Changes under the files write lock along with shard and package
+    /// publication. Reservations and same-text generation bumps do not count.
+    revision: u64,
+    committed_symbol_total: usize,
+    #[cfg(test)]
+    enumerated_total_calls: AtomicUsize,
+    #[cfg(test)]
+    enumerated_entries: AtomicUsize,
+}
+
+impl CommittedFiles {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(capacity),
+            revision: 0,
+            committed_symbol_total: 0,
+            #[cfg(test)]
+            enumerated_total_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            enumerated_entries: AtomicUsize::new(0),
+        }
+    }
+
+    /// The committed symbol total, maintained by every mutation below.
+    fn committed_symbol_total(&self) -> usize {
+        self.committed_symbol_total
+    }
+
+    fn insert(&mut self, key: String, file_index: FileIndex) -> Option<FileIndex> {
+        let candidate_symbols = file_index.symbols.len();
+        let previous = self.map.insert(key, file_index);
+        self.revision = self.revision.wrapping_add(1);
+        let replaced_symbols = previous.as_ref().map_or(0, |file| file.symbols.len());
+        self.committed_symbol_total = self
+            .committed_symbol_total
+            .saturating_sub(replaced_symbols)
+            .saturating_add(candidate_symbols);
+        previous
+    }
+
+    fn remove(&mut self, key: &str) -> Option<FileIndex> {
+        let removed = self.map.remove(key);
+        if let Some(file) = &removed {
+            self.revision = self.revision.wrapping_add(1);
+            self.committed_symbol_total =
+                self.committed_symbol_total.saturating_sub(file.symbols.len());
+        }
+        removed
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.revision = self.revision.wrapping_add(1);
+        self.committed_symbol_total = 0;
+    }
+
+    /// Mutable access for generation/pending bookkeeping only. Callers must
+    /// not change `symbols` cardinality through this route; committed symbol
+    /// changes go through `insert`/`remove`/`clear`.
+    fn get_mut(&mut self, key: &str) -> Option<&mut FileIndex> {
+        self.map.get_mut(key)
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
+    }
+
+    fn get(&self, key: &str) -> Option<&FileIndex> {
+        self.map.get(key)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Committed entries. In test builds every call records the populated
+    /// entry count, so a symbol-budget reader that enumerates the map —
+    /// including an inline `values().map(..).sum()` — is observed by the
+    /// no-enumeration test.
+    fn values(&self) -> std::collections::hash_map::Values<'_, String, FileIndex> {
+        #[cfg(test)]
+        self.enumerated_entries.fetch_add(self.map.len(), Ordering::Relaxed);
+        self.map.values()
+    }
+
+    fn iter(&self) -> std::collections::hash_map::Iter<'_, String, FileIndex> {
+        #[cfg(test)]
+        self.enumerated_entries.fetch_add(self.map.len(), Ordering::Relaxed);
+        self.map.iter()
+    }
+
+    /// Test-only independent recomputation, used as the parity oracle and to
+    /// prove the production readers never enumerate the committed map.
+    #[cfg(test)]
+    fn enumerated_symbol_total(&self) -> usize {
+        self.enumerated_total_calls.fetch_add(1, Ordering::Relaxed);
+        self.map.values().map(|file| file.symbols.len()).sum()
+    }
+
+    #[cfg(test)]
+    fn enumerated_total_calls(&self) -> usize {
+        self.enumerated_total_calls.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn enumerated_entries(&self) -> usize {
+        self.enumerated_entries.load(Ordering::Relaxed)
+    }
+}
+
 /// Thread-safe workspace index
 pub struct WorkspaceIndex {
     /// Index data per file URI (normalized key -> data)
-    files: Arc<RwLock<HashMap<String, FileIndex>>>,
+    files: Arc<RwLock<CommittedFiles>>,
     /// Global symbol multimap (qualified/bare name -> ordered definition candidates)
     symbols: Arc<RwLock<HashMap<String, Vec<DefinitionCandidate>>>>,
     /// Workspace-symbol search index for fast query lookup.
@@ -1508,7 +1659,7 @@ impl WorkspaceIndex {
     }
 
     fn rebuild_symbol_cache(
-        files: &HashMap<String, FileIndex>,
+        files: &CommittedFiles,
         symbols: &mut HashMap<String, Vec<DefinitionCandidate>>,
     ) {
         symbols.clear();
@@ -1535,7 +1686,6 @@ impl WorkspaceIndex {
     /// Incrementally remove one file's symbols from the global cache,
     /// re-inserting shadowed symbols from remaining files.
     fn incremental_remove_symbols(
-        _files: &HashMap<String, FileIndex>,
         symbols: &mut HashMap<String, Vec<DefinitionCandidate>>,
         old_file_index: &FileIndex,
     ) {
@@ -1599,7 +1749,7 @@ impl WorkspaceIndex {
     /// Lock order: hold `symbols` write before calling; acquire `search_index` write
     /// immediately after `symbols` write.
     fn rebuild_search_index(
-        files: &HashMap<String, FileIndex>,
+        files: &CommittedFiles,
         search_index: &mut HashMap<String, Vec<WorkspaceSymbol>>,
     ) {
         #[cfg(test)]
@@ -1637,7 +1787,6 @@ impl WorkspaceIndex {
     /// Mirrors [`Self::incremental_remove_symbols`]: per-key retain surgery only;
     /// empty buckets are dropped without an O(workspace) full rebuild.
     fn incremental_remove_search(
-        _files: &HashMap<String, FileIndex>,
         search_index: &mut HashMap<String, Vec<WorkspaceSymbol>>,
         old_file_index: &FileIndex,
     ) {
@@ -1692,28 +1841,23 @@ impl WorkspaceIndex {
     /// assert_eq!(folder, Some("file:///project1".to_string()));
     /// ```
     fn determine_folder_uri(&self, file_uri: &str) -> Option<String> {
-        let folders = self.workspace_folders.read();
-        let mut best_match: Option<&String> = None;
-        for folder_uri in folders.iter() {
-            // Check if the file URI starts with the folder URI
-            // We need to ensure proper URI matching (with or without trailing slash)
-            let folder_with_slash = if folder_uri.ends_with('/') {
-                folder_uri.clone()
-            } else {
-                format!("{}/", folder_uri)
-            };
-            if file_uri.starts_with(&folder_with_slash) || file_uri == folder_uri {
-                match best_match {
-                    Some(existing) if existing.len() >= folder_uri.len() => {}
-                    _ => best_match = Some(folder_uri),
-                }
-            }
-        }
-        best_match.cloned()
+        Self::folder_for(&self.workspace_folders.read(), file_uri).map(str::to_owned)
+    }
+
+    fn folder_for<'a>(folders: &'a [String], file_uri: &str) -> Option<&'a str> {
+        folders
+            .iter()
+            .map(String::as_str)
+            .filter(|folder| {
+                file_uri.strip_prefix(folder).is_some_and(|rest| {
+                    rest.is_empty() || folder.ends_with('/') || rest.starts_with('/')
+                })
+            })
+            .max_by_key(|folder| folder.len())
     }
 
     fn find_definition_in_files(
-        files: &HashMap<String, FileIndex>,
+        files: &CommittedFiles,
         symbol_name: &str,
         uri_filter: Option<&str>,
     ) -> Option<(Location, String)> {
@@ -1842,7 +1986,7 @@ impl WorkspaceIndex {
     /// Create an empty index with explicit resource-admission limits.
     pub fn with_resource_limits(limits: IndexResourceLimits) -> Self {
         Self {
-            files: Arc::new(RwLock::new(HashMap::new())),
+            files: Arc::new(RwLock::new(CommittedFiles::default())),
             symbols: Arc::new(RwLock::new(HashMap::new())),
             search_index: Arc::new(RwLock::new(HashMap::new())),
             global_references: Arc::new(RwLock::new(HashMap::new())),
@@ -1903,7 +2047,7 @@ impl WorkspaceIndex {
             estimated_files.saturating_mul(avg_symbols_per_file).saturating_mul(2).min(1_000_000);
         let ref_cap = (sym_cap / 4).min(1_000_000);
         Self {
-            files: Arc::new(RwLock::new(HashMap::with_capacity(estimated_files))),
+            files: Arc::new(RwLock::new(CommittedFiles::with_capacity(estimated_files))),
             symbols: Arc::new(RwLock::new(HashMap::with_capacity(sym_cap))),
             search_index: Arc::new(RwLock::new(HashMap::with_capacity(sym_cap))),
             global_references: Arc::new(RwLock::new(HashMap::with_capacity(ref_cap))),
@@ -1996,7 +2140,7 @@ impl WorkspaceIndex {
 
     fn admission_limit_for(
         &self,
-        files: &HashMap<String, FileIndex>,
+        files: &CommittedFiles,
         key: &str,
         candidate: &FileIndex,
     ) -> Option<ResourceKind> {
@@ -2004,7 +2148,7 @@ impl WorkspaceIndex {
             return Some(ResourceKind::MaxFiles);
         }
 
-        let current_symbols: usize = files.values().map(|file| file.symbols.len()).sum();
+        let current_symbols = files.committed_symbol_total();
         let replaced_symbols = files.get(key).map_or(0, |file| file.symbols.len());
         let projected_symbols = current_symbols
             .saturating_sub(replaced_symbols)
@@ -2169,6 +2313,14 @@ impl WorkspaceIndex {
         self.index_file_with_generation(uri, text, 0)
     }
 
+    /// Import disk content after a close removed the old buffer. A newer
+    /// live commit or watcher may have populated the URI during the read.
+    /// Check for that under the same per-URI guard as publication, so the
+    /// caller need not serialize the read and parse with unrelated documents.
+    pub fn index_initial_file_if_absent(&self, uri: Url, text: String) -> Result<(), String> {
+        self.index_file_with_generation_outcome(uri, text, 0, true, None).map(|_| ())
+    }
+
     /// Index one live source commit after the owner has checked currentness.
     ///
     /// A raw generation or the legacy [`Self::index_file`] surface cannot
@@ -2180,37 +2332,113 @@ impl WorkspaceIndex {
         text: String,
         commit: SourceCommit,
     ) -> SourceCommitOutcome {
+        // Immediate callers have already checked their owner. Keep their
+        // parse under the per-URI lifecycle guard and generation reservation.
         let key = DocumentStore::uri_key(uri.as_str());
-        let mut hasher = DefaultHasher::new();
-        text.hash(&mut hasher);
-        let content_hash = hasher.finish();
+        if let Some(outcome) = self.try_live_fast_path(&key, Self::source_hash(&text), commit) {
+            return outcome;
+        }
+        self.publish_live_file(uri, text, commit, None)
+    }
 
-        // Serialize the freshness check and identical-content generation
-        // advance with all other writers of this URI. Otherwise a generation
-        // one NoOp can return without recording its high-water mark, allowing
-        // a later older live commit to be accepted.
-        {
-            let _lifecycle = self.lifecycle_guard(&key);
-            let mut files = self.files.write();
-            if let Some(file) = files.get_mut(&key) {
-                let high_water = file.generation.max(file.pending_generation);
-                if high_water > commit.generation.get() {
-                    return SourceCommitOutcome::RejectedStale;
+    fn try_live_fast_path(
+        &self,
+        key: &str,
+        content_hash: u64,
+        commit: SourceCommit,
+    ) -> Option<SourceCommitOutcome> {
+        let _lifecycle = self.lifecycle_guard(key);
+        let mut files = self.files.write();
+        let generation = commit.generation.get();
+        if let Some(file) = files.get_mut(key) {
+            if file.generation.max(file.pending_generation) > generation {
+                return Some(SourceCommitOutcome::RejectedStale);
+            }
+            if file.content_hash == content_hash {
+                file.generation = generation;
+                file.pending_generation = file.pending_generation.max(generation);
+                return Some(SourceCommitOutcome::NoOp);
+            }
+        } else if files.len() >= self.limits.max_files {
+            drop(files);
+            let kind = ResourceKind::MaxFiles;
+            self.record_resource_limit_rejection(kind.clone());
+            return Some(SourceCommitOutcome::Failed(Self::resource_limit_error(
+                kind,
+                &self.limits,
+            )));
+        }
+        None
+    }
+
+    /// Prepare a deferred live update without holding the owner's transition
+    /// lock. Return None if the owner no longer recognizes the document.
+    ///
+    /// `acquire` must revalidate the document instance and generation under
+    /// the returned guard. It runs without index locks, before any mutation.
+    /// A raced fast path may acquire twice, never holding a guard over parsing.
+    pub fn index_live_file_with_guard<G>(
+        &self,
+        uri: Url,
+        text: String,
+        commit: SourceCommit,
+        mut acquire: impl FnMut() -> Option<G>,
+    ) -> Option<SourceCommitOutcome> {
+        let generation = commit.generation.get();
+        let key = DocumentStore::uri_key(uri.as_str());
+        let content_hash = Self::source_hash(&text);
+        // This read is just a hint. Never wait for the owner while holding
+        // an index lock. Recheck both facts before advancing a generation.
+        let may_skip = {
+            let files = self.files.read();
+            match files.get(&key) {
+                Some(file) => {
+                    file.content_hash == content_hash
+                        || file.generation.max(file.pending_generation) > generation
                 }
-                if file.content_hash == content_hash {
-                    file.generation = commit.generation.get();
-                    file.pending_generation = file.pending_generation.max(file.generation);
-                    return SourceCommitOutcome::NoOp;
-                }
+                None => files.len() >= self.limits.max_files,
+            }
+        };
+        if may_skip {
+            let _owner = acquire()?;
+            if let Some(outcome) = self.try_live_fast_path(&key, content_hash, commit) {
+                return Some(outcome);
             }
         }
 
-        match self.index_file_with_generation_outcome(uri, text, commit.generation.get()) {
+        let candidate = LiveCandidate {
+            content_hash,
+            file: self.prepare_file(uri.as_str(), &text, generation, content_hash),
+        };
+        let _owner = acquire()?;
+        Some(self.publish_live_file(uri, text, commit, Some(candidate)))
+    }
+
+    fn publish_live_file(
+        &self,
+        uri: Url,
+        text: String,
+        commit: SourceCommit,
+        prepared: Option<LiveCandidate>,
+    ) -> SourceCommitOutcome {
+        match self.index_file_with_generation_outcome(
+            uri,
+            text,
+            commit.generation.get(),
+            false,
+            prepared,
+        ) {
             Ok(IndexFileWithGenerationOutcome::Accepted) => SourceCommitOutcome::Accepted,
             Ok(IndexFileWithGenerationOutcome::NoOp) => SourceCommitOutcome::NoOp,
             Ok(IndexFileWithGenerationOutcome::RejectedStale) => SourceCommitOutcome::RejectedStale,
             Err(error) => SourceCommitOutcome::Failed(error),
         }
+    }
+
+    fn source_hash(text: &str) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Index a file from its URI, text content, and document generation.
@@ -2227,7 +2455,55 @@ impl WorkspaceIndex {
         text: String,
         generation: u32,
     ) -> Result<(), String> {
-        self.index_file_with_generation_outcome(uri, text, generation).map(|_| ())
+        self.index_file_with_generation_outcome(uri, text, generation, false, None).map(|_| ())
+    }
+
+    // Only private data is constructed here. The document store, generation
+    // reservation, write version and all index projections belong to publication.
+    fn prepare_file(
+        &self,
+        uri: &str,
+        text: &str,
+        generation: u32,
+        content_hash: u64,
+    ) -> Result<PreparedFile, String> {
+        let mut document =
+            Document::new(uri.to_owned(), (generation as i32).max(1), text.to_owned());
+        let ast = Parser::new(text).parse().map_err(|error| format!("Parse error: {error}"))?;
+        // Lower once for the unified extraction, graph edges and export sets.
+        let hir = perl_parser_core::hir::lower_ast(&ast);
+        let package_edges = package_edges_from_stash_graph(&hir.stash_graph);
+        let revision = package_edges
+            .iter()
+            .any(|edge| edge.kind == PackageEdgeKind::Inherits)
+            .then(|| self.files.read().revision);
+        let inherited = revision
+            .map(|_| self.inherited_method_aliases(uri, &package_edges))
+            .unwrap_or_default();
+        let (mut bundle, inputs) = FileExtractionBundle::build_unified(
+            &ast,
+            uri,
+            content_hash,
+            &mut document,
+            self.determine_folder_uri(uri),
+            &inherited,
+            &hir,
+        );
+        bundle.legacy_index.generation = generation;
+        if bundle.canonical_shard.anchors.is_empty()
+            && bundle.canonical_shard.entities.is_empty()
+            && bundle.canonical_shard.occurrences.is_empty()
+            && bundle.canonical_shard.edges.is_empty()
+        {
+            bundle.canonical_shard =
+                Self::build_fact_shard(uri, content_hash, &bundle.legacy_index);
+        }
+        Ok(PreparedFile {
+            bundle,
+            inherited: revision.map(|rev| (rev, inputs)),
+            package_edges,
+            module_export_sets: hir.stash_graph.export_sets(),
+        })
     }
 
     fn index_file_with_generation_outcome(
@@ -2235,14 +2511,14 @@ impl WorkspaceIndex {
         uri: Url,
         text: String,
         generation: u32,
+        only_if_absent: bool,
+        prepared: Option<LiveCandidate>,
     ) -> Result<IndexFileWithGenerationOutcome, String> {
         let _write_version = WriteVersionGuard::new(self);
         let uri_str = uri.to_string();
 
-        // Compute content hash for early-exit optimization
-        let mut hasher = DefaultHasher::new();
-        text.hash(&mut hasher);
-        let content_hash = hasher.finish();
+        let content_hash =
+            prepared.as_ref().map_or_else(|| Self::source_hash(&text), |p| p.content_hash);
 
         // Check the current generation under the per-URI lifecycle guard, then
         // publish the DocumentStore candidate and the index projections in
@@ -2270,6 +2546,16 @@ impl WorkspaceIndex {
                 return Err(Self::resource_limit_error(kind, &self.limits));
             }
             if let Some(existing_index) = files.get_mut(&key) {
+                if only_if_absent {
+                    return Ok(IndexFileWithGenerationOutcome::NoOp);
+                }
+                // A newer live generation may have landed while the private
+                // candidate was being built, even with identical bytes.
+                if prepared.is_some()
+                    && existing_index.generation.max(existing_index.pending_generation) > generation
+                {
+                    return Ok(IndexFileWithGenerationOutcome::RejectedStale);
+                }
                 if existing_index.content_hash == content_hash {
                     existing_index.generation = existing_index.generation.max(generation);
                     existing_index.pending_generation =
@@ -2296,23 +2582,9 @@ impl WorkspaceIndex {
                     reindex_metrics::record_stale_rejected_pre_parse();
                     return Ok(IndexFileWithGenerationOutcome::RejectedStale);
                 }
-                // Reserve this generation NOW, before parsing -- not just at
-                // the later guard, which only runs AFTER
-                // `Parser::new(&text).parse()` below completes. Without this,
-                // two concurrent tasks for adjacent generations N and N+1 can
-                // BOTH read the high-water mark here before EITHER has
-                // finished parsing, so neither guard sees the other as newer
-                // and both proceed to write `document_store` -- if N's
-                // (older) write lands after N+1's, `document_store.text`
-                // ends up holding stale content indefinitely, observable by
-                // cross-file consumers (rename, safe-delete preview,
-                // navigation, hover for other-file symbols) that read
-                // `document_store()` directly (flagged by factory-droid and
-                // cubic on PR #3618). Bumping `pending_generation` here,
-                // still under this SAME `files.write()` acquisition, makes
-                // it visible to the very next racer's early check
-                // immediately -- it does not need to wait for this task's
-                // parse to finish.
+                // Reserve before inline parsing or publishing a deferred
+                // candidate. Deferred work has no shared effects before this
+                // point and must first pass the owner's currentness check.
                 //
                 // This claim is tracked SEPARATELY from `generation` (the
                 // genuinely-committed field read by `indexed_generation()`
@@ -2335,81 +2607,16 @@ impl WorkspaceIndex {
             }
         }
 
-        // Keep the candidate private while parsing and extracting.  In
-        // particular, constructing its LineIndex here must not publish the
-        // candidate geometry to readers of the accepted DocumentStore.
         let doc_version = (generation as i32).max(1);
-        let mut candidate_document = Document::new(uri_str.clone(), doc_version, text.clone());
-        let mut parser = Parser::new(&text);
-        let ast = match parser.parse() {
-            Ok(ast) => ast,
-            Err(e) => {
-                // `reservation`'s `Drop` (if it holds a claim) rolls the
-                // pending generation back; no shared projection was touched.
-                return Err(format!("Parse error: {}", e));
-            }
+        let PreparedFile { bundle, inherited, package_edges, module_export_sets } = match prepared {
+            Some(candidate) => candidate.file?,
+            None => self.prepare_file(&uri_str, &text, generation, content_hash)?,
         };
-
-        // Determine workspace folder URI from the file URI
-        let folder_uri = self.determine_folder_uri(&uri_str);
-
-        // Extract symbols and references via the unified single-traversal
-        // extraction bundle (perl-lsp-swarm#1711-B cutover). One AST walk
-        // (`IndexVisitor::visit_unified`, run inside
-        // `FileExtractionBundle::build_unified`) now produces BOTH the
-        // legacy `FileIndex` reference/dependency projection AND the
-        // canonical `Vec<SymbolRef>` projection, replacing the two
-        // independent full-AST reference walks (`IndexVisitor::visit` +
-        // `extract_symbol_refs`) this path ran before. Declaration
-        // extraction, eval-sub boundary facts, and generated-member facts
-        // remain separate walks. Import rows are projected from the HIR
-        // compile environment already lowered above (#16823).
-        let file_hir = perl_parser_core::hir::lower_ast(&ast);
-        let package_edges = package_edges_from_stash_graph(&file_hir.stash_graph);
-        let inherited_method_aliases = self.inherited_method_aliases(&package_edges);
-        let mut bundle = FileExtractionBundle::build_unified(
-            &ast,
-            &uri_str,
-            content_hash,
-            &mut candidate_document,
-            folder_uri,
-            &inherited_method_aliases,
-            &file_hir,
-        );
-        // `build_unified` builds its own `FileIndex` (it has no notion of
-        // this call's `generation` parameter) -- restore it here, exactly
-        // as the pre-cutover `FileIndex { ..., generation, ... }` literal
-        // did.
-        bundle.legacy_index.generation = generation;
-        let file_index = bundle.legacy_index;
-
-        let fact_shard = if bundle.canonical_shard.anchors.is_empty()
-            && bundle.canonical_shard.entities.is_empty()
-            && bundle.canonical_shard.occurrences.is_empty()
-            && bundle.canonical_shard.edges.is_empty()
-        {
-            Self::build_fact_shard(&uri_str, content_hash, &file_index)
-        } else {
-            bundle.canonical_shard
-        };
-
-        // Update the import/export index with the import specs and use-lib
-        // facts the unified extraction bundle above already produced
-        // (`CompileEnvironment::import_specs` plus use-lib extraction) --
-        // populates ImportExportIndex so that `Foo->import(@names)`
-        // dynamic-import suppression is live in production.
-        //
-        // Lock ordering note: `semantic_import_export_index` is acquired write
-        // separately from (and after) `files`/`symbols`/`global_references` to
-        // match the consistent lock-order used throughout this file.
+        let mut file_index = bundle.legacy_index;
+        let mut fact_shard = bundle.canonical_shard;
         let file_id = Self::hash_uri_to_file_id(&uri_str);
         let import_specs = bundle.import_specs;
         let use_lib_facts = bundle.use_lib_facts;
-        // Lower the HIR once and derive both the package-graph edges and this
-        // file's module export sets (#2587), so the exporter's @EXPORT/@EXPORT_OK
-        // facts reach the import/export index rather than being computed and
-        // discarded.
-        let module_export_sets = file_hir.stash_graph.export_sets();
 
         // Update the index, refresh the global symbol cache, and replace this file's
         // contribution in the global reference index.
@@ -2488,6 +2695,22 @@ impl WorkspaceIndex {
                 return Err(Self::resource_limit_error(kind, &self.limits));
             }
 
+            // A different file may have closed, moved in the inheritance
+            // graph or made a parent ambiguous during preparation. Only a
+            // racing commit to an inheriting file needs another binding pass.
+            if let Some((revision, inputs)) = inherited
+                && revision != files.revision
+            {
+                let aliases = self.inherited_method_aliases(&uri_str, &package_edges);
+                let resolved = symbol_refs_to_semantic_facts(
+                    &inputs.refs,
+                    file_id,
+                    &inputs.declarations,
+                    &aliases,
+                );
+                crate::semantic::facts::replace_reference_facts(&mut fact_shard, resolved);
+            }
+
             // Generation zero is the existing untracked scan/reopen contract:
             // this seam has no session/epoch identity with which to reject a
             // stale refresh. Preserve that contract for file-watcher and
@@ -2516,12 +2739,23 @@ impl WorkspaceIndex {
                 reindex_metrics::record_legacy_symbols_removed(old_index.symbols.len());
                 #[cfg(test)]
                 reindex_metrics::record_legacy_search_removed(old_index.symbols.len());
-                Self::incremental_remove_symbols(&files, &mut symbols, old_index);
-                Self::incremental_remove_search(&files, &mut search_idx, old_index);
+                Self::incremental_remove_symbols(&mut symbols, old_index);
+                Self::incremental_remove_search(&mut search_idx, old_index);
                 drop(search_idx);
                 drop(symbols);
             }
+            // A nested root may have been added or removed during extraction.
+            // Reuse the prepared symbol strings unless membership changed.
+            let folders = self.workspace_folders.read();
+            let folder = Self::folder_for(&folders, &uri_str);
+            if folder != file_index.folder_uri.as_deref() {
+                file_index.folder_uri = folder.map(str::to_owned);
+                for symbol in &mut file_index.symbols {
+                    symbol.workspace_folder_uri.clone_from(&file_index.folder_uri);
+                }
+            }
             files.insert(key.clone(), file_index);
+            drop(folders);
             // This generation is now genuinely committed -- disarm the
             // reservation's rollback so its `Drop` at function end is a
             // no-op. Nothing left to roll back: `pending_generation` on the
@@ -2559,7 +2793,7 @@ impl WorkspaceIndex {
                     }
                 }
             }
-            self.replace_fact_shard_incremental(&key, fact_shard);
+            self.replace_fact_shard_locked(&key, fact_shard);
 
             // Update the import/export index while the winning generation's file
             // commit is still serialized by `files.write()`. Publishing these
@@ -2654,8 +2888,8 @@ impl WorkspaceIndex {
                 // Incrementally remove symbols and re-insert any shadowed names.
                 let mut symbols = self.symbols.write();
                 let mut search_idx = self.search_index.write();
-                Self::incremental_remove_symbols(&files, &mut symbols, &file_index);
-                Self::incremental_remove_search(&files, &mut search_idx, &file_index);
+                Self::incremental_remove_symbols(&mut symbols, &file_index);
+                Self::incremental_remove_search(&mut search_idx, &file_index);
 
                 // Defensive sweep: purge any remaining cache entries whose value
                 // points to this file's URI.  incremental_remove_symbols already
@@ -3083,6 +3317,10 @@ impl WorkspaceIndex {
     /// let _refs = index.find_references("Utils::process_data");
     /// ```
     pub fn find_references(&self, symbol_name: &str) -> Vec<Location> {
+        self.find_references_filtered(symbol_name, false)
+    }
+
+    fn find_references_filtered(&self, symbol_name: &str, exclude_coderef: bool) -> Vec<Location> {
         // Log staleness warning when queries are made while files have pending
         // (uncommitted) generations — results may reflect pre-edit state (#5963).
         let stale = self.stale_file_count();
@@ -3099,7 +3337,7 @@ impl WorkspaceIndex {
         // We retry up to 3 times to get a consistent snapshot.
         for _ in 0..3 {
             let v1 = self.write_version();
-            let result = self.find_references_inner(symbol_name);
+            let result = self.find_references_inner(symbol_name, exclude_coderef);
             let v2 = self.write_version();
             if v1 == v2 {
                 return result;
@@ -3108,10 +3346,10 @@ impl WorkspaceIndex {
             tracing::debug!("Torn read in find_references, retrying");
         }
         // Fallback: return whatever the last attempt produced
-        self.find_references_inner(symbol_name)
+        self.find_references_inner(symbol_name, exclude_coderef)
     }
 
-    fn find_references_inner(&self, symbol_name: &str) -> Vec<Location> {
+    fn find_references_inner(&self, symbol_name: &str, exclude_coderef: bool) -> Vec<Location> {
         let global_refs = self.global_references.read();
         let mut seen: HashSet<(String, u32, u32, u32, u32)> = HashSet::new();
         let mut locations = Vec::new();
@@ -3119,6 +3357,9 @@ impl WorkspaceIndex {
         // O(1) lookup for exact symbol name
         if let Some(refs) = global_refs.get(symbol_name) {
             for sym_ref in refs {
+                if exclude_coderef && sym_ref.kind == ReferenceKind::Coderef {
+                    continue;
+                }
                 let key = (
                     sym_ref.uri.clone(),
                     sym_ref.range.start.line,
@@ -3138,6 +3379,9 @@ impl WorkspaceIndex {
             let bare_name = &symbol_name[idx + 2..];
             if let Some(refs) = global_refs.get(bare_name) {
                 for sym_ref in refs {
+                    if exclude_coderef && sym_ref.kind == ReferenceKind::Coderef {
+                        continue;
+                    }
                     if !self.bare_reference_matches_package(sym_ref, package) {
                         continue;
                     }
@@ -3162,6 +3406,9 @@ impl WorkspaceIndex {
                 }
 
                 for sym_ref in refs {
+                    if exclude_coderef && sym_ref.kind == ReferenceKind::Coderef {
+                        continue;
+                    }
                     let key = (
                         sym_ref.uri.clone(),
                         sym_ref.range.start.line,
@@ -3434,7 +3681,7 @@ impl WorkspaceIndex {
         let files = self.files.read();
         let mut symbols = Vec::new();
 
-        for (_uri_key, file_index) in files.iter() {
+        for file_index in files.values() {
             symbols.extend(file_index.symbols.clone());
         }
 
@@ -3444,7 +3691,8 @@ impl WorkspaceIndex {
     /// Clear all indexed files and symbols from the workspace.
     pub fn clear(&self) {
         let _write_version = WriteVersionGuard::new(self);
-        self.files.write().clear();
+        let mut files = self.files.write();
+        files.clear();
         self.symbols.write().clear();
         self.search_index.write().clear();
         self.global_references.write().clear();
@@ -3651,8 +3899,10 @@ impl WorkspaceIndex {
     /// grandparent declarations resolve through the same canonical path.
     fn inherited_method_aliases(
         &self,
+        uri: &str,
         package_edges: &[PackageEdge],
     ) -> std::collections::BTreeMap<String, EntityId> {
+        let retiring = DocumentStore::uri_key(uri);
         let shards = self.fact_shards.read();
 
         // Collect every candidate entity per alias key before admitting any
@@ -3679,7 +3929,10 @@ impl WorkspaceIndex {
             ancestors.dedup();
             for ancestor_package in ancestors {
                 let parent_prefix = format!("{ancestor_package}::");
-                for shard in shards.values() {
+                for (key, shard) in shards.iter() {
+                    if key == &retiring {
+                        continue;
+                    }
                     for entity in &shard.entities {
                         let Some(method_name) = entity.canonical_name.strip_prefix(&parent_prefix)
                         else {
@@ -3715,35 +3968,27 @@ impl WorkspaceIndex {
     /// **Production canonical builder for the unified reference traversal
     /// (perl-lsp-swarm#1711-B cutover).** Identical to
     /// [`Self::build_canonical_fact_shard_for_ast`] except it takes an
-    /// ALREADY-COMPUTED `refs: &[SymbolRef]` instead of calling
-    /// `extract_symbol_refs(ast)` itself -- this is what lets
-    /// `FileExtractionBundle::build_unified` feed it the `Vec<SymbolRef>`
-    /// produced by `IndexVisitor::visit_unified`'s single traversal, instead
-    /// of running a second, independent `extract_symbol_refs` walk. Every
-    /// other extractor call (`extract_symbol_decls` for declarations,
-    /// eval-sub, generated-member) is UNCHANGED and unaffected -- only the
-    /// reference walk is unified (see the #1711 feasibility comment for why
-    /// declarations are a separable follow-up). Called by
-    /// `index_file_with_generation` via `FileExtractionBundle::build_unified`;
-    /// `build_canonical_fact_shard_for_ast` above remains live only for the
-    /// `extraction_bundle_shadow_compare` parity harness's `build_direct`
-    /// reference path, not for production.
+    /// ALREADY-COMPUTED `decls: &[SymbolDecl]` and `refs: &[SymbolRef]`
+    /// instead of calling `extract_symbol_decls` / `extract_symbol_refs(ast)`
+    /// itself -- this is what lets `FileExtractionBundle::build_unified`
+    /// feed it the inventory and reference vector produced by one production
+    /// pass each. Every other extractor call (eval-sub, generated-member) is
+    /// unchanged. Called by `index_file_with_generation` via
+    /// `FileExtractionBundle::build_unified`; `build_canonical_fact_shard_for_ast`
+    /// above remains live only for the `extraction_bundle_shadow_compare`
+    /// parity harness's `build_direct` reference path, not for production.
     fn build_canonical_fact_shard_from_symbol_refs(
         uri: &str,
         content_hash: u64,
         ast: &Node,
+        decls: &[SymbolDecl],
         refs: &[perl_symbol::surface::r#ref::SymbolRef],
         inherited_method_aliases: &std::collections::BTreeMap<String, EntityId>,
         source: &str,
-    ) -> FileFactShard {
+    ) -> (FileFactShard, std::collections::BTreeMap<String, EntityId>) {
         let file_id = Self::hash_uri_to_file_id(uri);
 
-        #[cfg(test)]
-        let decl_start = Instant::now();
-        let decls = extract_symbol_decls(ast, None);
-        #[cfg(test)]
-        reindex_metrics::record_decl_extract(decl_start.elapsed());
-        let decl_facts = symbol_decls_to_semantic_facts(&decls, file_id);
+        let decl_facts = symbol_decls_to_semantic_facts(decls, file_id);
 
         // Own declarations rank above inherited aliases (#812: own overrides
         // rank above inherited methods): the declaration map wins the lookup
@@ -3798,7 +4043,7 @@ impl WorkspaceIndex {
         all_synthetic_anchors.extend(synthetic_anchors_from_generated);
         all_synthetic_anchors.extend(hir_boundary_anchors);
 
-        crate::semantic::facts::build_canonical_fact_shard(
+        let shard = crate::semantic::facts::build_canonical_fact_shard(
             uri,
             content_hash,
             &decl_facts,
@@ -3807,7 +4052,8 @@ impl WorkspaceIndex {
             &dynamic_boundaries,
             &all_synthetic_entities,
             &all_synthetic_anchors,
-        )
+        );
+        (shard, entity_ids_by_name)
     }
 
     /// Replace a [`FileFactShard`] with per-category incremental invalidation.
@@ -3825,6 +4071,17 @@ impl WorkspaceIndex {
         key: &str,
         new_shard: FileFactShard,
     ) -> ShardReplaceResult {
+        // Direct shard writers participate in the same publication boundary
+        // as file commits, even though they do not insert a file themselves.
+        let mut files = self.files.write();
+        let result = self.replace_fact_shard_locked(key, new_shard);
+        if result.entities_updated {
+            files.revision = files.revision.wrapping_add(1);
+        }
+        result
+    }
+
+    fn replace_fact_shard_locked(&self, key: &str, new_shard: FileFactShard) -> ShardReplaceResult {
         let mut shards = self.fact_shards.write();
         let old_shard = shards.get(key);
 
@@ -4144,8 +4401,7 @@ impl WorkspaceIndex {
 
     /// Return the total number of symbols across all indexed files
     pub fn symbol_count(&self) -> usize {
-        let files = self.files.read();
-        files.values().map(|file_index| file_index.symbols.len()).sum()
+        self.files.read().committed_symbol_total()
     }
 
     /// Get all files in a specific workspace folder
@@ -4956,7 +5212,7 @@ impl WorkspaceIndex {
         let files = self.files.read();
         let mut members = Vec::new();
 
-        for (_uri_key, file_index) in files.iter() {
+        for file_index in files.values() {
             for symbol in &file_index.symbols {
                 // Check if symbol belongs to this package
                 if let Some(ref container) = symbol.container_name
@@ -5229,14 +5485,31 @@ impl WorkspaceIndex {
     /// let _refs = index.find_refs(&key);
     /// ```
     pub fn find_refs(&self, key: &SymbolKey) -> Vec<Location> {
+        self.find_refs_filtered(key, false)
+    }
+
+    /// Like [`Self::find_refs`] but excludes code-reference creations
+    /// (`\&foo` without call parentheses, [`ReferenceKind::Coderef`]).
+    ///
+    /// Call hierarchy incoming calls are call sites, so a reference creation
+    /// must not be reported as one (#17442); references and rename keep using
+    /// [`Self::find_refs`], which retains those locations.
+    pub fn find_call_refs(&self, key: &SymbolKey) -> Vec<Location> {
+        self.find_refs_filtered(key, true)
+    }
+
+    fn find_refs_filtered(&self, key: &SymbolKey, exclude_coderef: bool) -> Vec<Location> {
         let files_locked = self.files.read();
         let mut all_refs = if let Some(sigil) = key.sigil {
             // It's a variable - search through all files for this variable name
             let var_name = format!("{}{}", sigil, key.name);
             let mut refs = Vec::new();
-            for (_uri_key, file_index) in files_locked.iter() {
+            for file_index in files_locked.values() {
                 if let Some(var_refs) = file_index.references.get(&var_name) {
                     for reference in var_refs {
+                        if exclude_coderef && reference.kind == ReferenceKind::Coderef {
+                            continue;
+                        }
                         refs.push(Location { uri: reference.uri.clone(), range: reference.range });
                     }
                 }
@@ -5246,11 +5519,15 @@ impl WorkspaceIndex {
             // It's a subroutine or package
             if key.pkg.as_ref() == "main" {
                 // For main package, we search for both "main::foo" and bare "foo"
-                let mut refs = self.find_references(&format!("main::{}", key.name));
+                let mut refs =
+                    self.find_references_filtered(&format!("main::{}", key.name), exclude_coderef);
                 // Add bare name references
-                for (_uri_key, file_index) in files_locked.iter() {
+                for file_index in files_locked.values() {
                     if let Some(bare_refs) = file_index.references.get(key.name.as_ref()) {
                         for reference in bare_refs {
+                            if exclude_coderef && reference.kind == ReferenceKind::Coderef {
+                                continue;
+                            }
                             refs.push(Location {
                                 uri: reference.uri.clone(),
                                 range: reference.range,
@@ -5261,7 +5538,7 @@ impl WorkspaceIndex {
                 refs
             } else {
                 let qualified_name = format!("{}::{}", key.pkg, key.name);
-                self.find_references(&qualified_name)
+                self.find_references_filtered(&qualified_name, exclude_coderef)
             }
         };
         drop(files_locked);
@@ -5300,7 +5577,7 @@ impl WorkspaceIndex {
             .into_iter()
             .flat_map(|refs| refs.iter())
             .filter(|reference| {
-                reference.kind == ReferenceKind::Usage
+                (reference.kind == ReferenceKind::Usage || reference.kind == ReferenceKind::Coderef)
                     && reference.package.as_deref() != Some(key.pkg.as_ref())
             })
             .map(|reference| Location { uri: reference.uri.clone(), range: reference.range })
@@ -5364,16 +5641,17 @@ impl WorkspaceIndex {
 ///
 /// | Output | Legacy (`IndexVisitor` / [`FileIndex`]) | Canonical ([`FileFactShard`]) |
 /// |---|---|---|
-/// | Declarations | [`WorkspaceSymbol`] (name, kind, range, qualified_name, container_name, is_lexical) built by `IndexVisitor::project_symbol_declarations`, which calls `extract_symbol_decls(ast, Some("main"))` | [`EntityFact`] + [`AnchorFact`] via `extract_symbol_decls(ast, None)` -> `symbol_decls_to_semantic_facts` |
+/// | Declarations | [`WorkspaceSymbol`] (name, kind, range, qualified_name, container_name, is_lexical) built by projecting the shared `extract_symbol_decls(ast, initial_package_for_uri(uri))` inventory via `IndexVisitor::project_precomputed_symbol_declarations` | [`EntityFact`] + [`AnchorFact`] via the same shared inventory -> `symbol_decls_to_semantic_facts` |
 /// | References | [`SymbolReference`] with `ReferenceKind::{Read,Write,Usage,MethodCall,Import,Definition}`, produced by the hand-rolled `IndexVisitor::visit_node`/`visit_unified` walk (dual bare+qualified indexing for calls, dependency tracking for `use`/`extends`/`with`/`require`, interpolated-string variable scanning) | `OccurrenceFact` + `EdgeFact` via `symbol_refs_to_semantic_facts` (`Call`/`MethodCall`/`StaticMethodCall`/`CoderefReference`/`TypeglobReference`/`Read` only -- no `Write`, no dependency tracking, no interpolated strings) |
 /// | Dynamic / generated facts | not modeled in `FileIndex` | `extract_eval_sub_boundaries` + `extract_generated_member_facts`, merged into `FileFactShard.{entities,anchors,occurrences}` |
 /// | Imports | `ReferenceKind::Import` entries in `FileIndex.references`, plus `FileIndex.dependencies: HashSet<String>` | `extract_import_specs` / `extract_use_lib_facts`, written to `ImportExportIndex` -- **not** part of `FileFactShard` (see `build_canonical_fact_shard_for_ast`'s always-empty `imports: &[]` argument) |
 /// | Identity / ordering | `WorkspaceSymbol`/`SymbolReference` carry no stable ID; `FileIndex.references` is a `HashMap` (unordered by name, but each name's `Vec` preserves visit order) | `AnchorId`/`EntityId`/`OccurrenceId`/`EdgeId` are content-derived stable hashes (`stable_id`); `Vec` fields preserve extraction order |
 ///
-/// Declaration extraction is intentionally still NOT unified (`extract_symbol_decls`
-/// is called once per projection, in both `build()` and `build_unified()`) --
-/// a separable follow-up tracked on #1711 (see the feasibility comment, item
-/// 3). Only the reference walk is unified by this cutover.
+/// Declaration extraction is unified on module/template URIs (`*.pm`, etc.)
+/// where [`initial_package_for_uri`] is `None`: `build_unified` runs one
+/// `extract_symbol_decls` pass for both legacy and canonical projections
+/// (perl-lsp-swarm#4047). Script URIs still run a second canonical `None`-seed
+/// pass until source-backed references can consume the shared inventory.
 pub(crate) struct FileExtractionBundle {
     /// The legacy `IndexVisitor` projection, produced by one `visit()` call.
     pub(crate) legacy_index: FileIndex,
@@ -5436,22 +5714,14 @@ impl FileExtractionBundle {
         Self { legacy_index: file_index, canonical_shard, import_specs, use_lib_facts }
     }
 
-    /// **Production extraction path (perl-lsp-swarm#1711-B cutover).** The
-    /// REAL unified traversal: runs ONE reference walk
-    /// (`IndexVisitor::visit_unified`) that produces BOTH the legacy
-    /// [`FileIndex`] reference/dependency projection AND the canonical
-    /// `Vec<SymbolRef>` projection, then feeds that single `Vec<SymbolRef>`
-    /// into `WorkspaceIndex::build_canonical_fact_shard_from_symbol_refs`
-    /// instead of calling `extract_symbol_refs(ast)` a second time. This is
-    /// what eliminates one of the two full-AST reference walks
-    /// `index_file_with_generation` used to run.
-    ///
-    /// Declaration extraction is UNCHANGED: `extract_symbol_decls` is still
-    /// called twice (once per projection, with the existing
-    /// `Some("main")`/`None` package-context seeds) -- unifying declarations
-    /// is a separable follow-up (see the #1711 feasibility comment, item 3).
-    /// Import/use-lib extraction projects HIR compile-environment facts
-    /// (`#16823`) rather than classifying flattened `Use.args`.
+    /// **Production extraction path (perl-lsp-swarm#1711-B reference cutover;
+    /// perl-lsp-swarm#4047 declaration cutover).** Runs ONE reference walk
+    /// (`IndexVisitor::visit_unified`) and ONE declaration inventory
+    /// (`extract_symbol_decls(ast, initial_package_for_uri(uri))`), feeding both the legacy
+    /// [`FileIndex`] declaration projection and the canonical
+    /// [`FileFactShard`] from the shared `Vec<SymbolDecl>`. Import/use-lib
+    /// extraction projects HIR compile-environment facts (`#16823`) rather
+    /// than classifying flattened `Use.args`.
     ///
     /// Uses [`Node::for_each_child`] as the unified walk's recursion
     /// fallback (see `IndexVisitor::walk_unified`'s doc comment), which
@@ -5465,7 +5735,7 @@ impl FileExtractionBundle {
     /// `FileExtractionBundle::build` above remains the shadow/parity-only
     /// non-unified twin, used only by the `extraction_bundle_shadow_compare`
     /// harness).
-    pub(crate) fn build_unified(
+    fn build_unified(
         ast: &Node,
         uri_str: &str,
         content_hash: u64,
@@ -5473,7 +5743,7 @@ impl FileExtractionBundle {
         folder_uri: Option<String>,
         inherited_method_aliases: &std::collections::BTreeMap<String, EntityId>,
         hir: &perl_parser_core::hir::HirFile,
-    ) -> Self {
+    ) -> (Self, ReferenceInputs) {
         let mut file_index = FileIndex {
             source_uri: uri_str.to_string(),
             content_hash,
@@ -5482,20 +5752,43 @@ impl FileExtractionBundle {
         };
         let mut symbol_refs = Vec::new();
         let mut visitor = IndexVisitor::new(doc, uri_str.to_string(), folder_uri);
+        let initial_package = initial_package_for_uri(uri_str);
+        let package_seed = initial_package.as_deref();
+        #[cfg(test)]
+        let decl_start = Instant::now();
+        let legacy_decls = extract_symbol_decls(ast, package_seed);
+        #[cfg(test)]
+        reindex_metrics::record_decl_extract(decl_start.elapsed());
+        let canonical_decls_storage;
+        let canonical_decls: &[SymbolDecl] = if initial_package.is_some() {
+            // Script/extensionless URIs seed legacy with implicit `main`; canonical
+            // facts remain on the `None` inventory until a follow-up retires this
+            // second pass without breaking source-backed references (#4047).
+            #[cfg(test)]
+            let decl_start = Instant::now();
+            canonical_decls_storage = extract_symbol_decls(ast, None);
+            #[cfg(test)]
+            reindex_metrics::record_decl_extract(decl_start.elapsed());
+            &canonical_decls_storage
+        } else {
+            &legacy_decls
+        };
         #[cfg(test)]
         let visit_start = Instant::now();
-        visitor.visit_unified(ast, &mut file_index, &mut symbol_refs);
+        visitor.visit_unified(ast, &legacy_decls, &mut file_index, &mut symbol_refs);
         #[cfg(test)]
         reindex_metrics::record_visit(visit_start.elapsed());
 
-        let canonical_shard = WorkspaceIndex::build_canonical_fact_shard_from_symbol_refs(
-            uri_str,
-            content_hash,
-            ast,
-            &symbol_refs,
-            inherited_method_aliases,
-            doc.text(),
-        );
+        let (canonical_shard, declarations) =
+            WorkspaceIndex::build_canonical_fact_shard_from_symbol_refs(
+                uri_str,
+                content_hash,
+                ast,
+                canonical_decls,
+                &symbol_refs,
+                inherited_method_aliases,
+                doc.text(),
+            );
 
         let file_id = WorkspaceIndex::hash_uri_to_file_id(uri_str);
         #[cfg(test)]
@@ -5516,7 +5809,9 @@ impl FileExtractionBundle {
         #[cfg(test)]
         reindex_metrics::record_use_lib_extract(use_lib_start.elapsed());
 
-        Self { legacy_index: file_index, canonical_shard, import_specs, use_lib_facts }
+        let bundle =
+            Self { legacy_index: file_index, canonical_shard, import_specs, use_lib_facts };
+        (bundle, ReferenceInputs { refs: symbol_refs, declarations })
     }
 }
 
@@ -5569,6 +5864,109 @@ fn package_edges_from_stash_graph(
         .collect()
 }
 
+/// Anchor span for expression-form `eval` / `do` dynamic boundaries.
+///
+/// String-literal bodies cover the literal (runtime-evaluated code). Other
+/// operands (for example `eval $expr`, `do $file`) cover only the keyword so
+/// undeclared-variable suppression stays position-scoped on the operand.
+fn eval_do_expression_boundary_anchor_span(node: &Node) -> Option<(usize, usize)> {
+    let (keyword_len, block) = match &node.kind {
+        NodeKind::Eval { block } if !matches!(block.kind, NodeKind::Block { .. }) => {
+            (4, block.as_ref())
+        }
+        NodeKind::Do { block } if !matches!(block.kind, NodeKind::Block { .. }) => {
+            (2, block.as_ref())
+        }
+        _ => return None,
+    };
+    let node_start = node.location.start;
+    if matches!(block.kind, NodeKind::String { .. }) {
+        Some((block.location.start, block.location.end))
+    } else {
+        Some((node_start, node_start + keyword_len))
+    }
+}
+
+fn collect_expression_form_eval_do_boundaries(
+    node: &Node,
+    uri: &str,
+    file_id: FileId,
+    anchors: &mut Vec<AnchorFact>,
+    occurrences: &mut Vec<OccurrenceFact>,
+) {
+    match &node.kind {
+        NodeKind::Eval { block } if !matches!(block.kind, NodeKind::Block { .. }) => {
+            if let Some((start, end)) = eval_do_expression_boundary_anchor_span(node) {
+                push_hir_dynamic_boundary_occurrence(
+                    uri,
+                    file_id,
+                    start,
+                    end,
+                    1,
+                    anchors,
+                    occurrences,
+                );
+            }
+        }
+        NodeKind::Do { block } if !matches!(block.kind, NodeKind::Block { .. }) => {
+            if let Some((start, end)) = eval_do_expression_boundary_anchor_span(node) {
+                push_hir_dynamic_boundary_occurrence(
+                    uri,
+                    file_id,
+                    start,
+                    end,
+                    2,
+                    anchors,
+                    occurrences,
+                );
+            }
+        }
+        _ => {}
+    }
+    node.for_each_child(|child| {
+        collect_expression_form_eval_do_boundaries(child, uri, file_id, anchors, occurrences);
+    });
+}
+
+fn push_hir_dynamic_boundary_occurrence(
+    uri: &str,
+    file_id: FileId,
+    span_start: usize,
+    span_end: usize,
+    boundary_kind_tag: u8,
+    anchors: &mut Vec<AnchorFact>,
+    occurrences: &mut Vec<OccurrenceFact>,
+) {
+    let mut anchor_hasher = DefaultHasher::new();
+    uri.hash(&mut anchor_hasher);
+    span_start.hash(&mut anchor_hasher);
+    span_end.hash(&mut anchor_hasher);
+    boundary_kind_tag.hash(&mut anchor_hasher);
+    let anchor_id = AnchorId(anchor_hasher.finish());
+    let mut occurrence_hasher = DefaultHasher::new();
+    anchor_id.hash(&mut occurrence_hasher);
+    1u8.hash(&mut occurrence_hasher);
+    let occurrence_id = OccurrenceId(occurrence_hasher.finish());
+    anchors.push(AnchorFact {
+        id: anchor_id,
+        file_id,
+        span_start_byte: span_start.min(u32::MAX as usize) as u32,
+        span_end_byte: span_end.min(u32::MAX as usize) as u32,
+        scope_id: None,
+        provenance: Provenance::DynamicBoundary,
+        confidence: Confidence::Low,
+    });
+    occurrences.push(OccurrenceFact {
+        id: occurrence_id,
+        kind: OccurrenceKind::DynamicBoundary,
+        entity_id: None,
+        anchor_id,
+        scope_id: None,
+        provenance: Provenance::DynamicBoundary,
+        confidence: Confidence::Low,
+    });
+}
+
 fn dynamic_isa_facts(
     uri: &str,
     ast: &Node,
@@ -5580,35 +5978,17 @@ fn dynamic_isa_facts(
     for boundary in hir.stash_graph.dynamic_boundaries.iter().filter(|boundary| {
         boundary.kind == perl_parser_core::hir::StashDynamicBoundaryKind::DynamicInheritance
     }) {
-        let mut anchor_hasher = DefaultHasher::new();
-        uri.hash(&mut anchor_hasher);
-        boundary.range.start.hash(&mut anchor_hasher);
-        boundary.range.end.hash(&mut anchor_hasher);
-        boundary.kind.hash(&mut anchor_hasher);
-        let anchor_id = AnchorId(anchor_hasher.finish());
-        let mut occurrence_hasher = DefaultHasher::new();
-        anchor_id.hash(&mut occurrence_hasher);
-        1u8.hash(&mut occurrence_hasher);
-        let occurrence_id = OccurrenceId(occurrence_hasher.finish());
-        anchors.push(AnchorFact {
-            id: anchor_id,
+        push_hir_dynamic_boundary_occurrence(
+            uri,
             file_id,
-            span_start_byte: boundary.range.start.min(u32::MAX as usize) as u32,
-            span_end_byte: boundary.range.end.min(u32::MAX as usize) as u32,
-            scope_id: None,
-            provenance: Provenance::DynamicBoundary,
-            confidence: Confidence::Low,
-        });
-        occurrences.push(OccurrenceFact {
-            id: occurrence_id,
-            kind: OccurrenceKind::DynamicBoundary,
-            entity_id: None,
-            anchor_id,
-            scope_id: None,
-            provenance: Provenance::DynamicBoundary,
-            confidence: Confidence::Low,
-        });
+            boundary.range.start,
+            boundary.range.end,
+            0,
+            &mut anchors,
+            &mut occurrences,
+        );
     }
+    collect_expression_form_eval_do_boundaries(ast, uri, file_id, &mut anchors, &mut occurrences);
     (anchors, occurrences)
 }
 
@@ -5669,7 +6049,16 @@ impl IndexVisitor {
     }
 
     fn project_symbol_declarations(&self, node: &Node, file_index: &mut FileIndex) {
-        for decl in extract_symbol_decls(node, self.current_package.as_deref()) {
+        let decls = extract_symbol_decls(node, self.current_package.as_deref());
+        self.project_precomputed_symbol_declarations(&decls, file_index);
+    }
+
+    fn project_precomputed_symbol_declarations(
+        &self,
+        decls: &[SymbolDecl],
+        file_index: &mut FileIndex,
+    ) {
+        for decl in decls {
             let definition_package = decl.container.clone();
             let (start, end) = match decl.kind {
                 SymbolKind::Variable(_) => match decl.anchor_span {
@@ -5693,14 +6082,14 @@ impl IndexVisitor {
             // they participate in the package namespace.
             let qualified_name = match &decl.declarator {
                 Some(d) if d == "my" || d == "state" => None,
-                _ => (!decl.qualified_name.is_empty()).then_some(decl.qualified_name),
+                _ => (!decl.qualified_name.is_empty()).then_some(decl.qualified_name.clone()),
             };
 
             // Top-level package declarations have no containing package; suppress the
             // spurious "main" container that comes from the walker's initial context.
             let container_name = match decl.kind {
                 SymbolKind::Package => None,
-                _ => decl.container,
+                _ => decl.container.clone(),
             };
 
             // Lexical declarators (my/state) produce scope-local variables that cannot be
@@ -6131,6 +6520,50 @@ impl IndexVisitor {
                 }
             }
 
+            // `\&foo` creates a code reference, not a call site (#17442):
+            // record the operand with the coderef classification (the
+            // parenthesized `\&foo()` form stays a call-site `Usage`)
+            // instead of letting generic recursion claim it as a call.
+            NodeKind::Unary { op, operand }
+                if op == "\\"
+                    && matches!(
+                        operand.kind,
+                        NodeKind::FunctionCall { .. } | NodeKind::AmperCall { .. }
+                    )
+                    && canonical_coderef_target_ref(
+                        operand,
+                        (node.location.start, node.location.end),
+                    )
+                    .is_some() =>
+            {
+                if let NodeKind::FunctionCall { name, .. } | NodeKind::AmperCall { name, .. } =
+                    &operand.kind
+                {
+                    let location = self.node_to_range(operand);
+                    let (pkg, bare_name) = if let Some(idx) = name.rfind("::") {
+                        (&name[..idx], &name[idx + 2..])
+                    } else {
+                        (self.current_package.as_deref().unwrap_or("main"), name.as_str())
+                    };
+                    let qualified = format!("{pkg}::{bare_name}");
+                    let ref_kind = self.coderef_operand_ref_kind(operand);
+                    file_index.references.entry(bare_name.to_string()).or_default().push(
+                        SymbolReference {
+                            uri: self.uri.clone(),
+                            range: location,
+                            kind: ref_kind,
+                            package: Some(pkg.to_string()),
+                        },
+                    );
+                    file_index.references.entry(qualified).or_default().push(SymbolReference {
+                        uri: self.uri.clone(),
+                        range: location,
+                        kind: ref_kind,
+                        package: None,
+                    });
+                }
+            }
+
             // Handle special assignments (++ and --)
             NodeKind::Unary { op, operand } if op == "++" || op == "--" => {
                 // Pre/post increment/decrement are both read and write
@@ -6246,6 +6679,17 @@ impl IndexVisitor {
         }
     }
 
+    /// Classify a `\&foo` operand as a code-reference creation or a real
+    /// call, mirroring the open-document call-hierarchy classification
+    /// (#17370, #17442): explicit parentheses (`\&foo()`) invoke the sub and
+    /// reference its result, so they stay a call-site `Usage`.
+    fn coderef_operand_ref_kind(&self, operand: &Node) -> ReferenceKind {
+        match self.document.text().get(operand.location.start..operand.location.end) {
+            Some(text) if text.contains('(') => ReferenceKind::Usage,
+            _ => ReferenceKind::Coderef,
+        }
+    }
+
     fn node_to_range(&mut self, node: &Node) -> Range {
         // LineIndex.range returns line numbers and UTF-16 code unit columns
         let ((start_line, start_col), (end_line, end_col)) =
@@ -6263,11 +6707,10 @@ impl IndexVisitor {
     /// projection (the input `symbol_refs_to_semantic_facts` expects) from
     /// ONE recursive descent -- replacing what production used to run as
     /// TWO separate full-AST walks (`IndexVisitor::visit` +
-    /// `extract_symbol_refs`). Declaration
-    /// extraction is UNCHANGED and NOT unified here (`project_symbol_declarations`
-    /// still calls `extract_symbol_decls(ast, Some("main"))` exactly as
-    /// `visit()` does today) -- see the #1711 feasibility comment, item 3,
-    /// a separable follow-up.
+    /// `extract_symbol_refs`). Declaration symbols are projected from the
+    /// shared declaration inventory passed in by
+    /// `FileExtractionBundle::build_unified` (perl-lsp-swarm#4047) rather
+    /// than re-running `extract_symbol_decls` here.
     ///
     /// Uses [`Node::for_each_child`] as its recursion fallback (the
     /// complete, compiler-exhaustive dispatcher) instead of
@@ -6288,10 +6731,11 @@ impl IndexVisitor {
     fn visit_unified(
         &mut self,
         node: &Node,
+        shared_decls: &[SymbolDecl],
         file_index: &mut FileIndex,
         symbol_refs: &mut Vec<perl_symbol::surface::r#ref::SymbolRef>,
     ) {
-        self.project_symbol_declarations(node, file_index);
+        self.project_precomputed_symbol_declarations(shared_decls, file_index);
         self.walk_unified(node, file_index, symbol_refs);
     }
 
@@ -6855,6 +7299,11 @@ impl IndexVisitor {
                                     )
                                 };
                                 let qualified = format!("{pkg}::{bare_name}");
+                                // A `\&foo` operand is a code-reference
+                                // creation, not a call site (#17442); only
+                                // the parenthesized `\&foo()` form stays a
+                                // call-site `Usage`.
+                                let ref_kind = self.coderef_operand_ref_kind(operand);
                                 file_index
                                     .references
                                     .entry(bare_name.to_string())
@@ -6862,14 +7311,14 @@ impl IndexVisitor {
                                     .push(SymbolReference {
                                         uri: self.uri.clone(),
                                         range: location,
-                                        kind: ReferenceKind::Usage,
+                                        kind: ref_kind,
                                         package: Some(pkg.to_string()),
                                     });
                                 file_index.references.entry(qualified).or_default().push(
                                     SymbolReference {
                                         uri: self.uri.clone(),
                                         range: location,
-                                        kind: ReferenceKind::Usage,
+                                        kind: ref_kind,
                                         package: None,
                                     },
                                 );
@@ -6910,7 +7359,7 @@ fn initial_package_for_uri(uri: &str) -> Option<String> {
     let path = file_path.as_deref().unwrap_or_else(|| Path::new(parsed_uri.path()));
     let extension = path.extension().and_then(|extension| extension.to_str());
     if extension.is_some_and(|extension| {
-        ["pm", "ep", "tt", "tt2", "mason"]
+        ["pm", "pod", "ep", "tt", "tt2", "mason"]
             .iter()
             .any(|excluded| extension.eq_ignore_ascii_case(excluded))
     }) {
@@ -7873,6 +8322,52 @@ mod tests {
     }
 
     #[test]
+    fn package_less_pod_documentation_has_no_main_package() -> anyhow::Result<()> {
+        let index = WorkspaceIndex::new();
+        let uri = "file:///doc/Module.pod";
+        let pod_only = "=head1 NAME\n\nModule - docs\n\n=cut\n\nsub helper { 1 }\n";
+        anyhow::ensure!(
+            super::initial_package_for_uri(uri).is_none(),
+            "POD files must not receive an implicit package seed"
+        );
+        index
+            .index_initial_file(Url::parse(uri)?, pod_only.to_string())
+            .map_err(anyhow::Error::msg)?;
+
+        let symbols = index.file_symbols(uri);
+        anyhow::ensure!(
+            symbols.iter().all(|symbol| symbol.qualified_name.as_deref() != Some("main::helper")),
+            "POD files must not qualify declarations with main: {symbols:?}"
+        );
+        anyhow::ensure!(
+            symbols.iter().all(|symbol| symbol.name != "main"),
+            "POD documentation must not synthesize a main package: {symbols:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn package_less_test_file_keeps_main_namespace() -> anyhow::Result<()> {
+        let index = WorkspaceIndex::new();
+        let uri = "file:///t/basic.t";
+        index
+            .index_initial_file(
+                Url::parse(uri)?,
+                "use Test::More; sub test_something { 1 }".to_string(),
+            )
+            .map_err(anyhow::Error::msg)?;
+
+        let symbols = index.file_symbols(uri);
+        anyhow::ensure!(
+            symbols
+                .iter()
+                .any(|symbol| symbol.qualified_name.as_deref() == Some("main::test_something")),
+            "test scripts must retain implicit main for subs: {symbols:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_use_constant_indexed_as_constant_symbol() {
         let index = WorkspaceIndex::new();
         let uri = "file:///lib/My/Config.pm";
@@ -8407,10 +8902,15 @@ has 'name' => (is => 'ro');
 
         let foo_kinds = reference_kinds_for(&index, uri, "foo");
         assert!(
-            foo_kinds
-                .iter()
-                .all(|kind| matches!(kind, ReferenceKind::Definition | ReferenceKind::Usage)),
-            r"dynamic call forms (&foo, \&foo, goto &foo) are currently flattened to Usage"
+            foo_kinds.iter().all(|kind| matches!(
+                kind,
+                ReferenceKind::Definition | ReferenceKind::Usage | ReferenceKind::Coderef
+            )),
+            r"dynamic call forms stay Usage or Definition, with only \&foo typed as Coderef (#17442)"
+        );
+        assert!(
+            foo_kinds.contains(&ReferenceKind::Coderef),
+            r"\&foo reference creations must be classified as Coderef (#17442); got {foo_kinds:?}"
         );
 
         assert!(
@@ -8536,6 +9036,48 @@ sub call_on_other {
         assert!(
             !refs.iter().any(|location| location.uri == unrelated_uri),
             "qualified method lookup must not retain an arbitrary receiver; got {refs:?}"
+        );
+    }
+
+    #[test]
+    fn test_find_call_refs_excludes_code_reference_creation() {
+        let index = WorkspaceIndex::new();
+        let uri = "file:///P.pm";
+        let code = "package P;\nsub foo { return 1; }\nsub caller {\n    my $cb = \\&foo;\n    my $result_ref = \\&foo();\n    foo();\n    return $cb;\n}\n1;\n";
+        must(index.index_initial_file(must(url::Url::parse(uri)), code.to_string()));
+
+        let key = SymbolKey {
+            pkg: Arc::from("P"),
+            name: Arc::from("foo"),
+            sigil: None,
+            kind: SymKind::Sub,
+        };
+
+        // References and rename keep every location, including the
+        // code-reference creation on line 3.
+        let all_refs = index.find_refs(&key);
+        assert_eq!(all_refs.len(), 3, "find_refs must retain coderef locations; got {all_refs:?}");
+        assert!(
+            all_refs.iter().any(|location| location.range.start.line == 3),
+            "find_refs must retain the line 3 coderef creation; got {all_refs:?}"
+        );
+
+        // Call hierarchy call sites exclude the creation but keep the real
+        // calls: `\&foo()` on line 4 and `foo()` on line 5.
+        let call_refs = index.find_call_refs(&key);
+        assert_eq!(
+            call_refs.len(),
+            2,
+            "find_call_refs must exclude only the coderef; got {call_refs:?}"
+        );
+        assert!(
+            call_refs.iter().all(|location| location.range.start.line != 3),
+            "find_call_refs must not report the line 3 coderef creation; got {call_refs:?}"
+        );
+        assert!(
+            call_refs.iter().any(|location| location.range.start.line == 4)
+                && call_refs.iter().any(|location| location.range.start.line == 5),
+            "find_call_refs must keep lines 4 and 5; got {call_refs:?}"
         );
     }
 
@@ -8754,7 +9296,7 @@ use Data::Dumper;
     #[test]
     fn test_windows_paths() {
         // Test Windows-style paths
-        let result = fs_path_to_uri(r"C:\Users\test\Documents\script.pl");
+        let result = fs_path_to_uri(r"C:\test\Documents\script.pl");
         assert!(result.is_ok());
         let uri = must(result);
         assert!(uri.starts_with("file://"));
@@ -9207,6 +9749,335 @@ use Data::Dumper;
                 ..
             }
         ));
+    }
+
+    /// Independent full-sum oracle for the committed symbol total (#19179).
+    /// Recomputes from the committed map; never reads the cached aggregate.
+    fn committed_full_sum(index: &WorkspaceIndex) -> usize {
+        index.files.read().enumerated_symbol_total()
+    }
+
+    fn assert_total_matches_oracle(index: &WorkspaceIndex) {
+        assert_eq!(
+            index.symbol_count(),
+            committed_full_sum(index),
+            "cached symbol total must equal the independent full sum"
+        );
+    }
+
+    #[test]
+    fn test_committed_symbol_total_matches_full_sum_through_lifecycle() {
+        let limits = IndexResourceLimits {
+            max_files: 10,
+            max_symbols_per_file: 1000,
+            max_total_symbols: 6,
+            max_ast_cache_bytes: 128 * 1024 * 1024,
+            max_ast_cache_items: 50,
+            max_scan_duration_ms: 30_000,
+        };
+        let index = WorkspaceIndex::with_resource_limits(limits);
+        let a = must(url::Url::parse("file:///total-a.pl"));
+        let b = must(url::Url::parse("file:///total-b.pl"));
+
+        // Symbol-free file contributes zero.
+        must(index.index_initial_file(a.clone(), "1;".to_string()));
+        assert_total_matches_oracle(&index);
+        assert_eq!(index.symbol_count(), 0);
+
+        // Insert, then grow, shrink, and equal-size replacement.
+        must(index.index_initial_file(a.clone(), "sub a1 { }".to_string()));
+        assert_total_matches_oracle(&index);
+        must(index.index_initial_file(a.clone(), "sub a1 { }\nsub a2 { }".to_string()));
+        assert_total_matches_oracle(&index);
+        assert_eq!(index.symbol_count(), 2);
+        must(index.index_initial_file(a.clone(), "sub a9 { }".to_string()));
+        assert_total_matches_oracle(&index);
+        assert_eq!(index.symbol_count(), 1);
+        must(index.index_initial_file(a.clone(), "sub a8 { }".to_string()));
+        assert_total_matches_oracle(&index);
+        assert_eq!(index.symbol_count(), 1);
+
+        // Unchanged content is a NoOp and must not double-count.
+        must(index.index_initial_file(a.clone(), "sub a8 { }".to_string()));
+        assert_total_matches_oracle(&index);
+        assert_eq!(index.symbol_count(), 1);
+
+        // A second file, then a rejected over-limit replacement: the
+        // previously committed state and total are preserved.
+        must(index.index_initial_file(b.clone(), "sub b1 { }\nsub b2 { }".to_string()));
+        assert_total_matches_oracle(&index);
+        let rejected = index.index_initial_file(
+            b.clone(),
+            "sub b1 { }\nsub b2 { }\nsub b3 { }\nsub b4 { }\nsub b5 { }\nsub b6 { }".to_string(),
+        );
+        assert!(rejected.is_err(), "replacement beyond max_total_symbols must be rejected");
+        assert!(matches!(index.take_resource_limit_rejection(), Some(ResourceKind::MaxSymbols)));
+        assert_total_matches_oracle(&index);
+        assert_eq!(index.symbol_count(), 3);
+
+        // A stale tracked generation must not charge or replace.
+        assert_eq!(
+            index.index_live_file(
+                a.clone(),
+                "sub gen5 { }".to_string(),
+                SourceCommit::new(must_some(NonZeroU32::new(5))),
+            ),
+            SourceCommitOutcome::Accepted
+        );
+        assert_total_matches_oracle(&index);
+        assert_eq!(index.symbol_count(), 3);
+        assert_eq!(
+            index.index_live_file(
+                a.clone(),
+                "sub stale { }".to_string(),
+                SourceCommit::new(must_some(NonZeroU32::new(3))),
+            ),
+            SourceCommitOutcome::RejectedStale
+        );
+        assert_total_matches_oracle(&index);
+        assert_eq!(index.symbol_count(), 3);
+        assert!(
+            index.file_symbols(a.as_str()).iter().any(|s| s.name == "gen5"),
+            "stale generation must not replace committed symbols"
+        );
+
+        // Remove, repeated remove, then clear and re-add.
+        index.remove_file(b.as_str());
+        assert_total_matches_oracle(&index);
+        assert_eq!(index.symbol_count(), 1);
+        index.remove_file(b.as_str());
+        assert_total_matches_oracle(&index);
+        index.clear();
+        assert_total_matches_oracle(&index);
+        assert_eq!(index.symbol_count(), 0);
+        must(index.index_initial_file(a.clone(), "sub again { }".to_string()));
+        assert_total_matches_oracle(&index);
+        assert_eq!(index.symbol_count(), 1);
+    }
+
+    #[test]
+    fn test_committed_symbol_total_zero_budgets() {
+        let zero_symbols = WorkspaceIndex::with_resource_limits(IndexResourceLimits {
+            max_files: 10,
+            max_symbols_per_file: 1000,
+            max_total_symbols: 0,
+            max_ast_cache_bytes: 128 * 1024 * 1024,
+            max_ast_cache_items: 50,
+            max_scan_duration_ms: 30_000,
+        });
+        let free = must(url::Url::parse("file:///zero-free.pl"));
+        must(zero_symbols.index_initial_file(free, "1;".to_string()));
+        assert_total_matches_oracle(&zero_symbols);
+        let one = must(url::Url::parse("file:///zero-one.pl"));
+        assert!(zero_symbols.index_initial_file(one, "sub nope { }".to_string()).is_err());
+        assert!(matches!(
+            zero_symbols.take_resource_limit_rejection(),
+            Some(ResourceKind::MaxSymbols)
+        ));
+        assert_total_matches_oracle(&zero_symbols);
+        assert_eq!(zero_symbols.symbol_count(), 0);
+
+        let zero_files = WorkspaceIndex::with_resource_limits(IndexResourceLimits {
+            max_files: 0,
+            max_symbols_per_file: 1000,
+            max_total_symbols: 50_000,
+            max_ast_cache_bytes: 128 * 1024 * 1024,
+            max_ast_cache_items: 50,
+            max_scan_duration_ms: 30_000,
+        });
+        let any = must(url::Url::parse("file:///zero-files.pl"));
+        assert!(zero_files.index_initial_file(any, "1;".to_string()).is_err());
+        assert!(matches!(zero_files.take_resource_limit_rejection(), Some(ResourceKind::MaxFiles)));
+        assert_total_matches_oracle(&zero_files);
+        assert_eq!(zero_files.file_count(), 0);
+    }
+
+    #[test]
+    fn test_committed_symbol_total_batch_duplicate_and_mixed() {
+        let limits = IndexResourceLimits {
+            max_files: 10,
+            max_symbols_per_file: 1000,
+            max_total_symbols: 3,
+            max_ast_cache_bytes: 128 * 1024 * 1024,
+            max_ast_cache_items: 50,
+            max_scan_duration_ms: 30_000,
+        };
+        let index = WorkspaceIndex::with_resource_limits(limits);
+        let dup = must(url::Url::parse("file:///batch-dup.pl"));
+        let ok = must(url::Url::parse("file:///batch-ok.pl"));
+        let big = must(url::Url::parse("file:///batch-big.pl"));
+
+        // Duplicate URI in one batch: last payload wins. The batch then
+        // admits 2 + 1 symbols and refuses the 4-symbol file at the limit.
+        let errors = index.index_initial_files_batch(vec![
+            (dup.clone(), "sub first { }".to_string()),
+            (ok, "sub ok { }".to_string()),
+            (dup.clone(), "sub last1 { }\nsub last2 { }".to_string()),
+            (big, "sub b1 { }\nsub b2 { }\nsub b3 { }\nsub b4 { }".to_string()),
+        ]);
+        assert_eq!(errors.len(), 1, "only the over-limit batch entry is refused: {errors:?}");
+        assert_total_matches_oracle(&index);
+        assert_eq!(index.symbol_count(), 3);
+        let names: Vec<String> =
+            index.file_symbols(dup.as_str()).iter().map(|s| s.name.clone()).collect();
+        assert!(names.contains(&"last1".to_string()), "last duplicate must win: {names:?}");
+        assert!(!names.contains(&"first".to_string()), "first duplicate must not win: {names:?}");
+
+        // A rejected batch replacement preserves the committed file and total.
+        let errors = index.index_initial_files_batch(vec![(
+            dup.clone(),
+            "sub x1 { }\nsub x2 { }\nsub x3 { }\nsub x4 { }".to_string(),
+        )]);
+        assert_eq!(errors.len(), 1, "over-limit batch replacement is refused: {errors:?}");
+        assert!(matches!(index.take_resource_limit_rejection(), Some(ResourceKind::MaxSymbols)));
+        assert_total_matches_oracle(&index);
+        assert_eq!(index.symbol_count(), 3);
+        let names: Vec<String> =
+            index.file_symbols(dup.as_str()).iter().map(|s| s.name.clone()).collect();
+        assert!(
+            names.contains(&"last1".to_string()),
+            "rejected replacement must not win: {names:?}"
+        );
+    }
+
+    #[test]
+    fn test_two_writers_race_for_final_symbol_slot() {
+        // Stress the real API's write-lock invariant. This is concurrency
+        // coverage, not a deterministic race falsifier: the companion
+        // non-atomic negative control demonstrates what the lock prevents.
+        for trial in 0..50 {
+            let limits = IndexResourceLimits {
+                max_files: 10,
+                max_symbols_per_file: 1000,
+                max_total_symbols: 1,
+                max_ast_cache_bytes: 128 * 1024 * 1024,
+                max_ast_cache_items: 50,
+                max_scan_duration_ms: 30_000,
+            };
+            let index = Arc::new(WorkspaceIndex::with_resource_limits(limits));
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let mut handles = Vec::new();
+            for i in 0..2 {
+                let index = Arc::clone(&index);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let uri = must(url::Url::parse(&format!("file:///race{i}.pl")));
+                    barrier.wait();
+                    index.index_initial_file(uri, format!("sub racer{i} {{ }}"))
+                }));
+            }
+            let outcomes: Vec<Result<(), String>> =
+                handles.into_iter().map(|h| must(h.join())).collect();
+            assert_eq!(
+                outcomes.iter().filter(|r| r.is_ok()).count(),
+                1,
+                "trial {trial}: exactly one admission"
+            );
+            assert_eq!(index.symbol_count(), 1, "trial {trial}");
+            assert_total_matches_oracle(&index);
+        }
+    }
+
+    #[test]
+    fn non_atomic_check_then_publish_is_a_negative_control() {
+        // This deliberately demonstrates the broken shape: both candidates are
+        // checked before either publishes, so the final symbol slot accepts both.
+        // The real API prevents this interleaving by holding `files.write()`
+        // continuously across `admission_limit_for` and `CommittedFiles::insert`.
+        // This control proves the budget predicate alone is not the race guard.
+        let index = WorkspaceIndex::with_resource_limits(IndexResourceLimits {
+            max_files: 10,
+            max_symbols_per_file: 1000,
+            max_total_symbols: 1,
+            max_ast_cache_bytes: 128 * 1024 * 1024,
+            max_ast_cache_items: 50,
+            max_scan_duration_ms: 30_000,
+        });
+        must(index.index_initial_file(
+            must(url::Url::parse("file:///negative-control.pl")),
+            "sub one { }".to_string(),
+        ));
+        let candidate = must_some(index.files.read().values().next().cloned());
+        let first = candidate.clone();
+        let second = candidate;
+
+        let mut broken = CommittedFiles::default();
+        assert!(index.admission_limit_for(&broken, "first", &first).is_none());
+        assert!(index.admission_limit_for(&broken, "second", &second).is_none());
+        broken.insert("first".to_string(), first);
+        broken.insert("second".to_string(), second);
+        assert_eq!(
+            broken.committed_symbol_total(),
+            2,
+            "check-then-publish without the shared write lock must oversubscribe"
+        );
+    }
+
+    #[test]
+    fn raw_map_enumeration_is_counted() {
+        // The raw view must not be an escape hatch in the no-enumeration proof.
+        let index = WorkspaceIndex::new();
+        must(index.index_initial_file(
+            must(url::Url::parse("file:///counted-view.pl")),
+            "sub one { }".to_string(),
+        ));
+        let before = index.files.read().enumerated_entries();
+        let full_sum: usize = index.files.read().values().map(|file| file.symbols.len()).sum();
+        assert_eq!(full_sum, 1);
+        assert_eq!(index.files.read().enumerated_entries(), before + 1);
+    }
+
+    #[test]
+    fn test_symbol_budget_readers_do_not_enumerate_committed_files() {
+        let coordinator = IndexCoordinator::with_limits(IndexResourceLimits {
+            max_files: 10_000,
+            max_symbols_per_file: 1000,
+            max_total_symbols: 50_000,
+            max_ast_cache_bytes: 128 * 1024 * 1024,
+            max_ast_cache_items: 50,
+            max_scan_duration_ms: 30_000,
+        });
+        let index = coordinator.index();
+        let batch: Vec<(url::Url, String)> = (0..100)
+            .map(|i| {
+                (
+                    must(url::Url::parse(&format!("file:///enum{i}.pl"))),
+                    format!("sub enum_symbol{i} {{ }}"),
+                )
+            })
+            .collect();
+        assert!(index.index_initial_files_batch(batch).is_empty());
+        assert_eq!(index.symbol_count(), 100);
+
+        let before_calls = index.files.read().enumerated_total_calls();
+        let before_entries = index.files.read().enumerated_entries();
+        // Every symbol-budget reader must use the committed scalar, not a
+        // map scan — including an inline values().map(..).sum(), which the
+        // counted CommittedFiles::values()/iter() routes would record.
+        assert_eq!(index.symbol_count(), 100);
+        assert!(coordinator.check_limits().is_none());
+        coordinator.enforce_limits();
+        let extra = must(url::Url::parse("file:///enum-extra.pl"));
+        must(index.index_initial_file(extra, "sub enum_extra { }".to_string()));
+        let batch_extra = must(url::Url::parse("file:///enum-batch-extra.pl"));
+        assert!(
+            index
+                .index_initial_files_batch(vec![(
+                    batch_extra,
+                    "sub enum_batch_extra { }".to_string()
+                )])
+                .is_empty()
+        );
+        assert_eq!(index.symbol_count(), 102);
+        assert_eq!(
+            index.files.read().enumerated_entries(),
+            before_entries + 204,
+            "only the batch's two final cache rebuilds may visit 102 rows each; no budget reader may add an O(F) scan"
+        );
+
+        // The counters are load-bearing: the independent oracle does enumerate.
+        assert_eq!(committed_full_sum(index), 102);
+        assert_eq!(index.files.read().enumerated_total_calls(), before_calls + 1);
     }
 
     #[test]
@@ -14825,6 +15696,7 @@ mod extraction_bundle_shadow_compare {
             &std::collections::BTreeMap::new(),
             &hir,
         )
+        .0
     }
 
     /// Assert full structural parity between the two independently-computed
@@ -14879,21 +15751,9 @@ mod extraction_bundle_shadow_compare {
     }
 
     /// **1711-B phase 2: canonical-side parity for the REAL unified
-    /// traversal.** Asserts the unified walk's canonical `FileFactShard`
-    /// (built from `IndexVisitor::visit_unified`'s `Vec<SymbolRef>`, via
-    /// `build_canonical_fact_shard_from_symbol_refs`) is BYTE-FOR-BYTE
-    /// IDENTICAL to production's own canonical output
-    /// (`build_canonical_fact_shard_for_ast`, via `extract_symbol_refs`).
-    ///
-    /// This MUST hold with zero deltas everywhere, including fixtures that
-    /// exercise the coverage-delta constructs (block-form packages/classes,
-    /// Typeglob, Goto, regex-binds, etc.) -- canonical's `extract_symbol_refs`
-    /// already reaches all of those today via its own complete
-    /// `Node::for_each_child`-based fallback (verified empirically; see
-    /// `docs/reference/1711-B-coverage-delta.md`). Only the LEGACY
-    /// `FileIndex` projection gains new coverage under unification (see
-    /// `assert_unified_legacy_is_superset` below) -- canonical does not
-    /// change at all.
+    /// traversal.** Canonical declaration facts on script URIs still use
+    /// the `None` inventory (see `FileExtractionBundle::build_unified`);
+    /// module URIs share one pass. Reference coverage remains unchanged.
     fn assert_unified_canonical_parity(label: &str, uri: &str, text: &str) {
         let mut parser = Parser::new(text);
         let ast = match parser.parse() {
@@ -14961,6 +15821,30 @@ mod extraction_bundle_shadow_compare {
         }
     }
 
+    /// **#4047 declaration-inventory cutover:** for URIs whose legacy package
+    /// seed matches the unified shared inventory (`initial_package_for_uri`),
+    /// the production path must emit the same legacy `WorkspaceSymbol` list
+    /// as the old dual-walk path.
+    fn assert_unified_legacy_symbols_exact_for_shared_seed_uri(label: &str, uri: &str, text: &str) {
+        let mut parser = Parser::new(text);
+        let ast = match parser.parse() {
+            Ok(ast) => ast,
+            Err(e) => {
+                eprintln!("skip {label} ({uri}): parse error: {e}");
+                return;
+            }
+        };
+
+        let direct = build_direct(uri, text, &ast);
+        let unified = build_bundle_unified(uri, text, &ast);
+
+        assert_eq!(
+            direct.file_index.symbols, unified.legacy_index.symbols,
+            "{label}: unified legacy WorkspaceSymbol list diverged on a shared-seed URI \
+             ({uri}) after unifying the declaration inventory (#4047)"
+        );
+    }
+
     // ── Targeted edge cases ──────────────────────────────────────────────
 
     #[test]
@@ -15001,6 +15885,24 @@ mod extraction_bundle_shadow_compare {
         assert_parity("declaration", uri, text);
         assert_unified_canonical_parity("declaration", uri, text);
         assert_unified_legacy_is_superset("declaration", uri, text);
+    }
+
+    #[test]
+    fn unified_shared_declaration_inventory_on_module_uri() {
+        let text = "package Foo;\nour $count = 0;\nmy $local = 1;\nsub bar { my ($x, $y) = @_; return $x + $y; }\n1;\n";
+        let uri = "file:///lib/Foo.pm";
+        assert_unified_canonical_parity("4047_module_decl", uri, text);
+        assert_unified_legacy_symbols_exact_for_shared_seed_uri("4047_module_decl", uri, text);
+
+        let mut parser = Parser::new(text);
+        let ast = must(parser.parse());
+        reindex_metrics::start();
+        let _bundle = build_bundle_unified(uri, text, &ast);
+        let metrics = reindex_metrics::take();
+        assert_eq!(
+            metrics.decl_extract_calls, 1,
+            "shared-seed module URI must run exactly one declaration extract in build_unified (#4047)"
+        );
     }
 
     #[test]
@@ -15456,6 +16358,251 @@ sub bar { return $greeting; }
     }
 
     #[test]
+    fn guarded_live_file_binds_folder_at_commit() {
+        let index = WorkspaceIndex::new();
+        let root = "file:///repo";
+        let nested = "file:///repo/sub";
+        index.set_workspace_folders(vec![root.to_owned()]);
+        let uri = must(Url::parse("file:///repo/sub/Child.pm"));
+        let text = "package Child; sub local_name { 1 } 1;".to_owned();
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        let result = index.index_live_file_with_guard(uri.clone(), text, commit, || {
+            index.set_workspace_folders(vec![root.to_owned(), nested.to_owned()]);
+            Some(())
+        });
+        assert_eq!(result, Some(SourceCommitOutcome::Accepted));
+        assert!(index.files_in_folder(root).is_empty());
+        assert_eq!(index.files_in_folder(nested).len(), 1);
+        let symbols = index.symbols_in_folder(nested);
+        assert!(symbols.iter().any(|symbol| symbol.name == "local_name"));
+        assert!(
+            symbols.iter().all(|symbol| symbol.workspace_folder_uri.as_deref() == Some(nested))
+        );
+        index.remove_folder(nested);
+        assert!(index.file_symbols(uri.as_str()).is_empty());
+        assert!(index.find_definition("Child::local_name").is_none());
+    }
+
+    #[test]
+    fn guarded_live_file_drops_only_missing_inherited_targets() {
+        let index = WorkspaceIndex::new();
+        let gone = must(Url::parse("file:///repo/Gone.pm"));
+        let kept = must(Url::parse("file:///repo/Kept.pm"));
+        let child = must(Url::parse("file:///repo/Child.pm"));
+        must(index.index_initial_file(gone.clone(), "package Gone; sub lost { 1 } 1;".into()));
+        must(index.index_initial_file(kept.clone(), "package Kept; sub found { 2 } 1;".into()));
+        let target = |uri: &Url, name: &str| {
+            let shard = must_some(index.file_fact_shard(uri.as_str()));
+            must_some(shard.entities.iter().find(|e| e.canonical_name == name)).id
+        };
+        let lost = target(&gone, "Gone::lost");
+        let found = target(&kept, "Kept::found");
+        let text = "package Child; use parent qw(Gone Kept); Child->lost(); Child->found(); 1;";
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        let result = index.index_live_file_with_guard(child.clone(), text.into(), commit, || {
+            index.remove_file(gone.as_str());
+            Some(())
+        });
+        assert_eq!(result, Some(SourceCommitOutcome::Accepted));
+        let shard = must_some(index.file_fact_shard(child.as_str()));
+        assert!(shard.occurrences.iter().any(|o| o.entity_id == Some(found)));
+        assert!(shard.edges.iter().any(|e| e.to_entity_id == found));
+        assert!(!shard.occurrences.iter().any(|o| o.entity_id == Some(lost)));
+        assert!(!shard.edges.iter().any(|e| e.to_entity_id == lost));
+        // The stored facts, including both category hashes, must agree with
+        // a clean build against just the surviving parent.
+        index.remove_file(child.as_str());
+        must(index.index_initial_file(child.clone(), text.into()));
+        assert_eq!(index.file_fact_shard(child.as_str()), Some(shard));
+    }
+
+    #[test]
+    fn guarded_live_file_refuses_a_newly_ambiguous_parent() {
+        let index = WorkspaceIndex::new();
+        let parent = must(Url::parse("file:///repo/Parent.pm"));
+        let duplicate = must(Url::parse("file:///repo/Extra.pm"));
+        let child = must(Url::parse("file:///repo/Child.pm"));
+        must(index.index_initial_file(parent.clone(), "package Parent; sub greet { 1 } 1;".into()));
+        let text =
+            "package Child; use parent 'Parent'; sub own { 1 } Child->greet(); Child->own(); 1;";
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        let result = index.index_live_file_with_guard(child.clone(), text.into(), commit, || {
+            must(index.index_initial_file(
+                duplicate.clone(),
+                "package Parent; sub greet { 2 } 1;".into(),
+            ));
+            Some(())
+        });
+        assert_eq!(result, Some(SourceCommitOutcome::Accepted));
+        let shard = must_some(index.file_fact_shard(child.as_str()));
+        let parent_shard = must_some(index.file_fact_shard(parent.as_str()));
+        let greet =
+            must_some(parent_shard.entities.iter().find(|e| e.canonical_name == "Parent::greet"))
+                .id;
+        let own = must_some(shard.entities.iter().find(|e| e.canonical_name == "Child::own")).id;
+        assert!(!shard.occurrences.iter().any(|o| o.entity_id == Some(greet)));
+        assert!(shard.occurrences.iter().any(|o| o.entity_id == Some(own)));
+        index.remove_file(child.as_str());
+        must(index.index_initial_file(child.clone(), text.into()));
+        assert_eq!(index.file_fact_shard(child.as_str()), Some(shard));
+    }
+
+    #[test]
+    fn guarded_live_file_rebinds_when_only_parent_facts_change() {
+        let index = WorkspaceIndex::new();
+        let parent = must(Url::parse("file:///repo/Parent.pm"));
+        let child = must(Url::parse("file:///repo/Child.pm"));
+        let old = "package Parent; sub greet { 1 } 1;";
+        let changed = "package Parent; sub different { 1 } 1;";
+        let text = "package Child; use parent 'Parent'; Child->greet(); Child->different(); 1;";
+        let fresh = WorkspaceIndex::new();
+        must(fresh.index_initial_file(parent.clone(), changed.into()));
+        must(fresh.index_initial_file(child.clone(), text.into()));
+        let expected = must_some(fresh.file_fact_shard(child.as_str()));
+        let updated = must_some(fresh.file_fact_shard(parent.as_str()));
+        let different =
+            must_some(updated.entities.iter().find(|e| e.canonical_name == "Parent::different")).id;
+        assert!(expected.occurrences.iter().any(|o| o.entity_id == Some(different)));
+
+        must(index.index_initial_file(parent.clone(), old.into()));
+        let key = DocumentStore::uri_key(parent.as_str());
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        let result = index.index_live_file_with_guard(child.clone(), text.into(), commit, || {
+            let replacement = index.replace_fact_shard_incremental(&key, updated.clone());
+            assert!(replacement.entities_updated);
+            Some(())
+        });
+        assert_eq!(result, Some(SourceCommitOutcome::Accepted));
+        assert_eq!(index.file_fact_shard(child.as_str()), Some(expected));
+    }
+
+    #[test]
+    fn guarded_live_file_abandons_private_changes_when_the_owner_is_gone() {
+        let index = WorkspaceIndex::new();
+        let uri = must(Url::parse("file:///api/abandoned.pl"));
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(2)));
+        let text = "package Private; sub lost { 1 } 1;".to_owned();
+        reindex_metrics::start();
+        let refused = index.index_live_file_with_guard(uri.clone(), text.clone(), commit, || {
+            assert_eq!(
+                reindex_metrics::take().visit_calls,
+                1,
+                "extraction must precede the owner guard"
+            );
+            assert!(index.document_store().get(uri.as_str()).is_none());
+            assert!(index.file_symbols(uri.as_str()).is_empty());
+            None::<()>
+        });
+        assert_eq!(refused, None);
+        assert!(index.document_store().get(uri.as_str()).is_none());
+        assert_eq!(
+            index.index_live_file(uri.clone(), text.clone(), commit),
+            SourceCommitOutcome::Accepted
+        );
+        let next = SourceCommit::new(must_some(NonZeroU32::new(3)));
+        reindex_metrics::start();
+        assert_eq!(
+            index.index_live_file_with_guard(uri.clone(), text.clone(), next, || None::<()>),
+            None
+        );
+        assert_eq!(reindex_metrics::take().visit_calls, 0, "unchanged bytes must skip extraction");
+        assert_eq!(index.index_live_file(uri, text, commit), SourceCommitOutcome::NoOp);
+    }
+
+    #[test]
+    fn guarded_live_file_releases_and_reacquires_on_a_raced_cache_hit() {
+        let index = WorkspaceIndex::new();
+        let uri = must(Url::parse("file:///api/raced-hit.pl"));
+        let text = "package Raced; sub cached { 1 } 1;".to_owned();
+        must(index.index_initial_file(uri.clone(), text.clone()));
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(2)));
+        let gate = std::sync::Mutex::new(());
+        let mut checks = 0;
+        reindex_metrics::start();
+        let result = index.index_live_file_with_guard(uri.clone(), text, commit, || {
+            checks += 1;
+            let guard = must(gate.try_lock());
+            if checks == 1 {
+                assert_eq!(reindex_metrics::take().visit_calls, 0);
+                index.remove_file(uri.as_str());
+                reindex_metrics::start();
+                Some(guard)
+            } else {
+                assert_eq!(reindex_metrics::take().visit_calls, 1);
+                None
+            }
+        });
+        assert_eq!(checks, 2);
+        assert_eq!(result, None);
+        assert!(index.file_symbols(uri.as_str()).is_empty());
+        assert!(!index.document_store().is_open(uri.as_str()));
+    }
+
+    #[test]
+    fn guarded_live_file_refuses_over_capacity_without_parsing() {
+        let coordinator = IndexCoordinator::with_limits(IndexResourceLimits {
+            max_files: 0,
+            ..IndexResourceLimits::default()
+        });
+        let index = coordinator.index();
+        let uri = must(Url::parse("file:///api/over-limit.pl"));
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        reindex_metrics::start();
+        let result =
+            index.index_live_file_with_guard(uri.clone(), "sub over { 1 }".into(), commit, || {
+                Some(())
+            });
+        assert!(matches!(result, Some(SourceCommitOutcome::Failed(_))));
+        assert_eq!(reindex_metrics::take().visit_calls, 0);
+        assert!(!index.document_store().is_open(uri.as_str()));
+    }
+
+    #[test]
+    fn guarded_live_file_rechecks_the_winner_after_preparation() {
+        let index = WorkspaceIndex::new();
+        let uri = must(Url::parse("file:///api/winner.pl"));
+        let older = SourceCommit::new(must_some(NonZeroU32::new(2)));
+        let newer = SourceCommit::new(must_some(NonZeroU32::new(3)));
+        let text = "package Winner; sub latest { 1 } 1;".to_owned();
+        let outcome = index.index_live_file_with_guard(uri.clone(), text.clone(), older, || {
+            // The callback may take the same URI's lifecycle lock. No reservation
+            // or index lock may span the transition to the publication owner.
+            assert_eq!(
+                index.index_live_file(uri.clone(), text.clone(), newer),
+                SourceCommitOutcome::Accepted
+            );
+            Some(())
+        });
+        assert_eq!(outcome, Some(SourceCommitOutcome::RejectedStale));
+        assert_eq!(index.index_live_file(uri, text, newer), SourceCommitOutcome::NoOp);
+    }
+
+    #[test]
+    fn delayed_close_import_preserves_newer_live_and_watched_content() {
+        let index = WorkspaceIndex::new();
+        let uri = must(url::Url::parse("file:///api/close-reload.pl"));
+        let disk = "package Reload; sub disk { 1 } 1;".to_string();
+        let live = "package Reload; sub live { 2 } 1;".to_string();
+        let stale = "package Reload; sub stale { 3 } 1;".to_string();
+
+        must(index.index_initial_file_if_absent(uri.clone(), disk));
+        must(index.index_initial_file_if_absent(uri.clone(), stale.clone()));
+        assert!(index.find_definition("Reload::disk").is_some());
+        assert_eq!(
+            index.index_live_file(
+                uri.clone(),
+                live,
+                SourceCommit::new(must_some(NonZeroU32::new(1)))
+            ),
+            SourceCommitOutcome::Accepted
+        );
+        must(index.index_initial_file_if_absent(uri.clone(), stale));
+        assert_eq!(index.indexed_generation(uri.as_str()), Some(1));
+        assert!(index.find_definition("Reload::live").is_some());
+        assert!(index.find_definition("Reload::stale").is_none());
+    }
+
+    #[test]
     fn source_commit_api_preserves_stale_and_noop_outcomes() {
         let index = WorkspaceIndex::new();
         let uri = must(url::Url::parse("file:///api/source-commit-outcomes.pl"));
@@ -15545,7 +16692,7 @@ sub bar { return $greeting; }
 
         must(index.index_file_with_generation(uri.clone(), current, 2));
         assert_eq!(
-            index.index_file_with_generation_outcome(uri, stale, 1),
+            index.index_file_with_generation_outcome(uri, stale, 1, false, None),
             Ok(IndexFileWithGenerationOutcome::RejectedStale)
         );
     }

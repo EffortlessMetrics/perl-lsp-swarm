@@ -1,9 +1,10 @@
 # RIPR Suppressions
 #
-# Suppressions for ripr static exposure analysis findings. Each suppression
-# requires owner, reason, created, review_after, and expires. Suppressions
-# are the documented exception path; the default is to leave findings
-# advisory-visible.
+# Suppressions for ripr static exposure analysis findings. Each entry should
+# carry owner, reason, and lifecycle dates (created, review_after, expires).
+# Those dates are advisory (see docs/ci/ripr.md); ripr-suppression-audit reports
+# them but no gate stops applying a suppression on expires. Suppressions are the
+# documented exception path; the default is to leave findings advisory-visible.
 #
 # Read by .github/workflows/ripr.yml (PR 06+) and ripr.toml.
 
@@ -5036,3 +5037,78 @@ created = "2026-10-11"
 review_after = "2026-11-11"
 expires = "2027-01-11"
 removal_criteria = "Remove when EffortlessMetrics/ripr traces criterion bench-group owners to a static test path (making the structural no_static_path answer go away), or at expiry. Drop the support-file identity (probe:crates_perl-workspace_benches_support_index_real_corpus.rs:error_path:7ee1b25a) from gap_ids as soon as a receipt classifies that seam exposed via stage_copy_names_the_failing_paths_on_error. Narrow immediately if a receipt reports an executable no_static_path or reachable_unrevealed seam in either listed file outside the identities in gap_ids. Do not keep this entry if those probe ids rotate and the receipt names a different executable owner."
+
+# PR #16619 (#16612): the changed workspace trust report code and resolution
+# status are checked by fallible direct and execute-command tests. RIPR 0.10.0
+# finds those tests but does not recognize their Err-returning comparisons as
+# oracles. The three probe identities below are the full new-gap basis in run
+# 36560184603; unrelated findings in this file remain visible.
+[[suppress]]
+id = "ripr-suppress-16619-workspace-trust-report-fallible-oracles"
+kind = "predicate_infection_untraceable"
+paths = ["crates/perl-lsp-rs/src/runtime/language/workspace_trust_report.rs"]
+classification = ["reachable_unrevealed"]
+gap_ids = [
+  "probe:crates_perl-lsp-rs_src_runtime_language_workspace_trust_report.rs:call_deletion:fd4b74cb",
+  "probe:crates_perl-lsp-rs_src_runtime_language_workspace_trust_report.rs:side_effect:5e015ccd",
+  "probe:crates_perl-lsp-rs_src_runtime_language_workspace_trust_report.rs:return_value:2c0368a6",
+]
+owner = "proof-lane"
+issue = "EffortlessMetrics/ripr#1453"
+reason = "PR #16619 (#16612): RIPR run 36560184603 reports three reachable_unrevealed probes on the changed setup_hints_summary hint code and resolution status. setup_hints_report_module_probe_policy_without_claiming_a_probe calls the owner directly, requires the exact resolution status, selects the hint by exact code, and returns Err on disagreement; test_execute_command_workspace_trust_report checks both through the live LSP command. Focused local tests passed at 70a4a474f9 (direct 1/1, command 2/2); the 0fcd170703 Rust Small test job also passed. raw-check.json classifies the related direct test's fallible comparisons as oracle_strength none. The review guidance's configured_perl_path suggestions concern a different unchanged helper. This entry names only those three executable literal probes and leaves every other finding in the file visible."
+created = "2026-09-29"
+review_after = "2026-10-29"
+expires = "2026-11-30"
+removal_criteria = "Remove when EffortlessMetrics/ripr#1453 recognizes the named fallible oracles, or replace with recognized focused proof that preserves the repo's panic-free test policy. Re-audit immediately if the hint text, code, status, or their tests change; do not extend this entry to another probe identity."
+
+# -----------------------------------------------------------------------------
+# PR #19195 (issue #6356) adds xtask/src/tasks/publication_sync.rs — the
+# deterministic publication-sync producer — plus its three clap dispatch
+# arms in xtask/src/main.rs. RIPR 0.11.0 reaches the inline tests but does
+# not recognize their fallible (Result-returning) exact-value and
+# exact-error comparisons as oracles: every related test is graded
+# oracle_strength none with miss assertion_inert /
+# assertion_admission_unproven (rust_assertion_context_unestablished), the
+# same EffortlessMetrics/ripr#1453 class as
+# ripr-suppress-16619-workspace-trust-report-fallible-oracles above.
+#
+# Coverage evidence: 17 focused tests pass through the admitted route
+# (cargo test filter publication_sync): deterministic projection contract
+# shape, blocked/NOT_PROVEN ledgers fail closed, exec-mode preservation,
+# native v2 ledger binding to resolved R/S, and direct exact-value /
+# exact-error tests for invariant validation, ledger validation (external
+# and native shapes), content resolution, and project/verify error paths,
+# plus the CLI dispatch test in main.rs. Suppression is scoped to the one
+# new production file and the reachable_unrevealed classification; every
+# stronger or weaker classification in the file stays live.
+# -----------------------------------------------------------------------------
+[[suppress]]
+id = "ripr-suppress-publication-sync-fallible-oracles"
+kind = "predicate_infection_untraceable"
+paths = ["xtask/src/tasks/publication_sync.rs"]
+classification = ["reachable_unrevealed"]
+owner = "proof-lane"
+issue = "EffortlessMetrics/ripr#1453"
+created = "2026-12-21"
+review_after = "2027-03-21"
+expires = "2027-05-21"
+reason = "PR #19195 (issue #6356) adds the deterministic publication-sync producer. RIPR 0.11.0 (run 50713487393) reports 218 reachable_unrevealed seams in the new file while grading every inline test oracle_strength none (assertion_inert / assertion_admission_unproven, rust_assertion_context_unestablished): it does not recognize the tests' fallible exact-value and exact-error comparisons as oracles, the EffortlessMetrics/ripr#1453 class already dispositioned for PR #16619. The behavior is covered by 17 executed focused tests with literal oracles (deterministic projection contract shape, blocked and NOT_PROVEN ledgers fail closed, executable-mode preservation for blob and inline translations, native v2 ledger bound to resolved R/S, and direct exact-error tests for invariant validation, ledger validation, content resolution, and project/verify paths). Suppression is narrow: one new file, only the reachable_unrevealed classification; all other classifications in the file remain live."
+removal_criteria = "Remove when EffortlessMetrics/ripr#1453 recognizes fallible exact-value/exact-error test oracles, or when targeted mutation is scheduled per #1289. Re-audit immediately if the producer's seams or their tests change materially; do not extend this entry to another file."
+
+[[suppress]]
+id = "ripr-suppress-publication-sync-dispatch-arms"
+kind = "predicate_infection_untraceable"
+paths = ["xtask/src/main.rs"]
+classification = ["reachable_unrevealed"]
+gap_ids = [
+  "probe:xtask_src_main.rs:return_value:b9b9e183",
+  "probe:xtask_src_main.rs:return_value:7672a589",
+  "probe:xtask_src_main.rs:return_value:3d5faf32",
+]
+owner = "proof-lane"
+issue = "EffortlessMetrics/ripr#1453"
+created = "2026-12-21"
+review_after = "2027-03-21"
+expires = "2027-05-21"
+reason = "PR #19195 adds three publication-sync clap dispatch arms in xtask/src/main.rs (project, verify-join, verify-landed). RIPR 0.11.0 (run 50713487393) reports their return_value seams reachable_unrevealed: the dispatch test publication_sync_dispatch_reaches_each_command reaches run_cli but its fallible comparisons are graded oracle_strength none (EffortlessMetrics/ripr#1453 class). Selector is the three probe identities from that receipt, not the path; every other finding in main.rs remains visible."
+removal_criteria = "Remove when EffortlessMetrics/ripr#1453 recognizes the dispatch test's fallible oracles. Drop a gap_id as soon as a receipt classifies that seam exposed; do not extend this entry to another probe identity."

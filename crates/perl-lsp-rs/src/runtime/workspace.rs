@@ -28,7 +28,7 @@ use crate::runtime::workspace_progress::{
 };
 use crate::state::workspace_symbol_cap;
 use perl_lsp_rs_core::config::{
-    ExternalIncludePathAuthority, UnauthorizedExternalIncludePathSource,
+    ExternalIncludePathAuthority, Perl5LibPrecedence, UnauthorizedExternalIncludePathSource,
     WorkspaceConfigUpdateContext,
 };
 use perl_module::file_path_to_module_name;
@@ -587,10 +587,31 @@ impl LspServer {
             return;
         };
         let mut folders = self.workspace_folders.lock();
-        let previous_include_paths: HashMap<String, Vec<String>> = folders
+        // Snapshot every resolution-relevant effective setting a pulled
+        // payload can change, not just include paths: `useSystemInc`,
+        // `usePerl5lib`, `perl5libPrecedence`, and `resolutionTimeout`
+        // also change what the resolver probes or how long it may run,
+        // so a flip in any of them must refresh diagnostics exactly like
+        // an include-path change (#17444).
+        // `perlPath`/`perlArgs` are deliberately not honoured from
+        // workspace-supplied settings, so they cannot change here.
+        let previous_resolution_settings: HashMap<
+            String,
+            (Vec<String>, bool, bool, Perl5LibPrecedence, u64),
+        > = folders
             .iter()
             .map(|folder| {
-                (folder.uri.clone(), folder.effective_workspace_config.include_paths.clone())
+                let config = &folder.effective_workspace_config;
+                (
+                    folder.uri.clone(),
+                    (
+                        config.include_paths.clone(),
+                        config.use_system_inc,
+                        config.use_perl5lib,
+                        config.perl5lib_precedence.clone(),
+                        config.resolution_timeout_ms,
+                    ),
+                )
             })
             .collect();
         let init_options_perl = self.initialization_options_perl_settings.lock();
@@ -603,9 +624,16 @@ impl LspServer {
             init_options_perl.as_ref(),
             &|rejected| self.warn_rejected_client_include_paths(rejected),
         );
-        let include_paths_changed = folders.iter().any(|folder| {
-            previous_include_paths.get(&folder.uri)
-                != Some(&folder.effective_workspace_config.include_paths)
+        let resolution_settings_changed = folders.iter().any(|folder| {
+            let config = &folder.effective_workspace_config;
+            previous_resolution_settings.get(&folder.uri)
+                != Some(&(
+                    config.include_paths.clone(),
+                    config.use_system_inc,
+                    config.use_perl5lib,
+                    config.perl5lib_precedence.clone(),
+                    config.resolution_timeout_ms,
+                ))
         });
         drop(init_options_perl);
         drop(folders);
@@ -613,16 +641,17 @@ impl LspServer {
 
         // A null didChangeConfiguration only invalidates the scoped pull; it
         // intentionally leaves each folder's current config intact. Once the
-        // response changes include paths, refresh all open documents: every
-        // folder's paths can contribute fallback module roots to another.
-        if include_paths_changed {
+        // response changes any resolution-relevant setting, refresh all open
+        // documents: every folder's paths can contribute fallback module
+        // roots to another, and resolver toggles change resolution for all.
+        if resolution_settings_changed {
             self.invalidate_workspace_identity();
             if self.client_supports_pull_diags.load(Ordering::Relaxed) {
                 // Pull diagnostics do not use the push publication path. Ask
                 // after every accepted change; a leading-edge debounce can
                 // lose a second change while the client still has old reports.
                 if let Err(error) = self.request_diagnostic_refresh() {
-                    tracing::warn!(%error, "Failed to refresh pull diagnostics after include paths changed");
+                    tracing::warn!(%error, "Failed to refresh pull diagnostics after resolution settings changed");
                 }
             } else {
                 let open_uris: Vec<String> = self.documents.lock().keys().cloned().collect();
@@ -1466,6 +1495,15 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
+        // Gate unadvertised feature (#18464): resolve only enriches items
+        // returned by the parent workspace/symbol request, so it must refuse
+        // with the same method-not-advertised error whenever the parent
+        // workspaceSymbolProvider is not advertised (e.g. after
+        // `disabledFeatures: ["lsp.workspace_symbol"]`).
+        if !self.advertised_features.lock().workspace_symbol {
+            return Err(crate::protocol::method_not_advertised());
+        }
+
         let params = params.ok_or_else(|| {
             crate::protocol::invalid_params(
                 "workspace/symbol/resolve: missing required parameter 'params'",
@@ -2039,6 +2077,8 @@ impl LspServer {
 
                     self.evict_deleted_file_state(&uri);
 
+                    self.invalidate_module_resolution_negative_cache_for_uri(&uri);
+
                     tracing::debug!(uri, "Removed deleted file from index");
 
                     #[cfg(feature = "workspace")]
@@ -2121,7 +2161,7 @@ impl LspServer {
     /// open consumers would keep stale findings after a dependency delete,
     /// restore, or edit. Ask it to re-pull instead, mirroring the
     /// include-path seam.
-    fn refresh_diagnostics_after_watched_change(&self) {
+    pub(crate) fn refresh_diagnostics_after_watched_change(&self) {
         if self.client_supports_pull_diags.load(Ordering::Relaxed) {
             if let Err(error) = self.request_diagnostic_refresh() {
                 tracing::warn!(%error, "Failed to refresh pull diagnostics after watched file change");
@@ -2196,6 +2236,7 @@ impl LspServer {
                 );
             }
         }
+        self.clear_module_resolution_negative_cache();
     }
 
     /// Discovery admission policy for a filesystem path (#14186).    ///
@@ -2244,6 +2285,7 @@ impl LspServer {
     /// a genuinely closed file, which the next watcher event or scan
     /// recovers.
     fn process_file_watcher_uri_immediate(&self, uri: &str) {
+        self.invalidate_module_resolution_negative_cache_for_uri(uri);
         if self.document_is_open(uri) {
             self.record_backing_file_transition(uri, BackingFileTransition::Changed);
             tracing::debug!(
@@ -2530,10 +2572,12 @@ impl LspServer {
             let mut metadata_roots: std::collections::BTreeSet<std::path::PathBuf> =
                 std::collections::BTreeSet::new();
 
+            let mut processed_any = false;
             for file in files {
                 let Some(uri) = file["uri"].as_str() else {
                     continue;
                 };
+                processed_any = true;
 
                 metadata_roots.extend(self.project_metadata_roots_for_uri(uri));
 
@@ -2550,6 +2594,7 @@ impl LspServer {
                 // event or scan recovers.
                 if self.document_is_open(uri) {
                     self.record_backing_file_transition(uri, BackingFileTransition::Changed);
+                    self.invalidate_module_resolution_negative_cache_for_uri(uri);
                     tracing::debug!(
                         uri,
                         "Explicit create for open document — buffer remains \
@@ -2567,8 +2612,14 @@ impl LspServer {
             self.refresh_project_metadata_facts(&metadata_roots);
 
             // Trigger client refresh after file creations
-            if let Err(e) = self.refresh_controller.refresh_all(self) {
+            if let Err(e) = self.refresh_controller.refresh_non_diagnostic_providers(self) {
                 tracing::warn!("Failed to refresh client after file creations: {}", e);
+            }
+
+            // Each usable event invalidates consumer diagnostics. The pull
+            // request must not be lost in the controller's leading-edge debounce.
+            if processed_any {
+                self.refresh_diagnostics_after_watched_change();
             }
         }
 
@@ -2589,6 +2640,7 @@ impl LspServer {
             let mut metadata_roots: std::collections::BTreeSet<std::path::PathBuf> =
                 std::collections::BTreeSet::new();
 
+            let mut processed_any = false;
             for file in files {
                 let Some(old_uri) = file["oldUri"].as_str() else {
                     continue;
@@ -2596,6 +2648,10 @@ impl LspServer {
                 let Some(new_uri) = file["newUri"].as_str() else {
                     continue;
                 };
+                processed_any = true;
+
+                self.invalidate_module_resolution_negative_cache_for_uri(old_uri);
+                self.invalidate_module_resolution_negative_cache_for_uri(new_uri);
 
                 // Normalize URIs so the index and pinned_doc_map_for
                 // lookups (which use normalize_uri_key / uri_key) match
@@ -2711,8 +2767,14 @@ impl LspServer {
             self.refresh_project_metadata_facts(&metadata_roots);
 
             // Trigger client refresh after file renames
-            if let Err(e) = self.refresh_controller.refresh_all(self) {
+            if let Err(e) = self.refresh_controller.refresh_non_diagnostic_providers(self) {
                 tracing::warn!(error = %e, "Failed to refresh client after file renames");
+            }
+
+            // Pair push republish with a capability-aware pull refresh for
+            // every usable event, including successive operations (#18116).
+            if processed_any {
+                self.refresh_diagnostics_after_watched_change();
             }
         }
 
@@ -2733,6 +2795,8 @@ impl LspServer {
                 tracing::debug!("Ignoring empty workspace folder change notification");
                 return Ok(());
             }
+
+            self.clear_module_resolution_negative_cache();
 
             let _indexing_transition = self.indexing_transition_lock.lock();
 
@@ -3917,6 +3981,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
+    mod windows;
+
     #[test]
     fn workspace_symbol_resolve_missing_params_name_method_and_field() {
         let err = LspServer::new()
@@ -4391,6 +4457,41 @@ mod tests {
             }
             Ok(messages)
         }
+
+        /// Return the end of the observed frames so a subsequent wait cannot reuse one.
+        fn wait_for_diagnostics(
+            &self,
+            start: usize,
+            uri: &str,
+            version: i32,
+            phase: &str,
+        ) -> Result<usize, Box<dyn std::error::Error>> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let messages = self.messages()?;
+                let publications = messages.iter().skip(start).filter(|message| {
+                    message.get("method").and_then(Value::as_str)
+                        == Some("textDocument/publishDiagnostics")
+                });
+                let observed: Vec<_> = publications
+                    .map(|message| {
+                        (
+                            message.pointer("/params/uri").and_then(Value::as_str),
+                            message.pointer("/params/version").and_then(Value::as_i64),
+                        )
+                    })
+                    .collect();
+                if observed.contains(&(Some(uri), Some(i64::from(version)))) {
+                    return Ok(messages.len());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "{phase} did not publish diagnostics for {uri} at version {version}. Observed {observed:?}"
+                    ).into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
     }
 
     impl Write for OutputCapture {
@@ -4557,6 +4658,15 @@ mod tests {
             "B's scoped pull item is missing",
         )?;
 
+        // #18774's identical-content law suppresses an outbound frame whose
+        // diagnostics array is byte-identical to the last committed one. The
+        // scoped-pull refresh republishes all three documents, but only A's
+        // squiggles actually change -- B and the folderless document keep the
+        // same PL701, so their refresh frames are suppressed. This test's
+        // claim is about the wire -- "refreshes fallback consumers" with their
+        // diagnostic policy -- so detach the committed ledger and let the
+        // refresh reach the client.
+        server.test_clear_committed_push_diagnostics();
         server.handle_client_response(Some(json!({
             "id": id,
             "result": [
@@ -4939,6 +5049,97 @@ mod tests {
             "configuration changes must invalidate both before and after application: \
              before={before}, after={after}"
         );
+    }
+
+    #[test]
+    fn pulled_resolver_toggle_invalidates_identity_without_include_path_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // #17444: a pulled `useSystemInc` flip with identical include paths
+        // must invalidate workspace identity so diagnostics refresh; the
+        // include-paths-only gate left published diagnostics stale.
+        let temp = tempfile::tempdir()?;
+        let doc = url::Url::from_file_path(temp.path().join("main.pl"))
+            .map_err(|_| "invalid document URI")?;
+        check_pulled_resolver_toggle(temp.path(), doc.as_str(), &perl_uri::uri_key(doc.as_str()))
+    }
+
+    fn check_pulled_resolver_toggle(
+        folder: &std::path::Path,
+        doc: &str,
+        refresh_uri: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (server, output) = server_with_output_capture();
+        let uri = url::Url::from_directory_path(folder)
+            .map_err(|_| "failed to create folder URI")?
+            .to_string();
+        server
+            .workspace_folders
+            .lock()
+            .push(super::WorkspaceFolderState::new(uri).with_path(folder.to_path_buf()));
+        server.client_capabilities.lock().workspace_configuration_support = true;
+        server.initialized.store(true, Ordering::Release);
+        let version = 1;
+        server.test_apply_did_open(doc, "use FolderScopedOnlyA;\n", version)?;
+        // didOpen publishes the client URI. A configuration refresh walks
+        // the document keys, which lowercase a Windows drive letter. Require
+        // a new frame after the baseline even when both spellings coincide.
+        let initial_end = output.wait_for_diagnostics(0, doc, version, "didOpen")?;
+
+        let pull = |payload: serde_json::Value| -> Result<(), Box<dyn std::error::Error>> {
+            server.request_workspace_configuration_for_folders();
+            let request_id = server
+                .pending_workspace_configuration_requests
+                .lock()
+                .keys()
+                .next()
+                .copied()
+                .ok_or("scoped request missing")?;
+            server.handle_client_response(Some(json!({
+                "id": request_id.as_i32(),
+                "result": [{}, payload]
+            })));
+            Ok(())
+        };
+
+        let before = server.workspace_identity_generation.load(Ordering::SeqCst);
+        // Detach the committed push ledger so the flip's republish reaches the
+        // wire even when its payload is identical to what the client already has
+        // (identical-content suppression, #18774). Without this, a correct
+        // refresh is indistinguishable from no refresh at all.
+        server.test_clear_committed_push_diagnostics();
+        pull(json!({ "workspace": { "useSystemInc": true } }))?;
+        let after_flip = server.workspace_identity_generation.load(Ordering::SeqCst);
+        assert!(
+            after_flip > before,
+            "pulled useSystemInc flip must invalidate identity: before={before}, after={after_flip}"
+        );
+        // The flip must also republish diagnostics for open documents on
+        // the push path; identity invalidation alone would leave stale
+        // PL701 publications on screen.
+        output.wait_for_diagnostics(
+            initial_end,
+            refresh_uri,
+            version,
+            "pulled useSystemInc flip",
+        )?;
+        let refreshed = server
+            .test_last_committed_push_diagnostic(refresh_uri)
+            .ok_or("refresh missing from the diagnostic ledger")?;
+
+        // Control: re-pulling the identical payload changes nothing, so no
+        // further invalidation may fire.
+        pull(json!({ "workspace": { "useSystemInc": true } }))?;
+        let after_repeat = server.workspace_identity_generation.load(Ordering::SeqCst);
+        assert_eq!(
+            after_repeat, after_flip,
+            "unchanged pulled settings must not invalidate identity"
+        );
+        assert_eq!(
+            server.test_last_committed_push_diagnostic(refresh_uri),
+            Some(refreshed),
+            "unchanged settings must not commit another diagnostic refresh"
+        );
+        Ok(())
     }
 
     #[test]

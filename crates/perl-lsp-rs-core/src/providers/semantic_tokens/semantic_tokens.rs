@@ -106,6 +106,7 @@
 
 use perl_lexer::{PerlLexer, StringPart, TokenType};
 use perl_parser_core::ast::{Node, NodeKind};
+use perl_parser_core::syntax::source_context::{SourceRegionIndex, SourceRegionKind};
 use regex::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
@@ -308,6 +309,143 @@ fn loop_control_label_offsets(
         search_start = label_start.checked_add(1)?;
     }
     None
+}
+
+/// Locate the source spans of `Subroutine` attribute names.
+///
+/// Attributes are stored as bare strings (`"lvalue"`, `"isa(Foo::Bar)"`)
+/// with no spans, so the name span is recovered by scanning the node's
+/// source text in order. An attribute is painted only when its base name
+/// is found preceded (allowing whitespace) by a single `:` or, for
+/// colon-less continuations, directly after the previous attribute; any
+/// mismatch fails closed and paints nothing for that attribute. Candidates
+/// inside parentheses (signature/prototype/attribute arguments), inside
+/// non-code regions (comments, strings, regexes), or after the header end
+/// are not attributes and are skipped by a whole UTF-8 char. Every scan
+/// step is charged to `traversal`.
+fn attribute_name_spans(
+    text: &str,
+    node_start: usize,
+    node_end: usize,
+    attributes: &[String],
+    source_regions: &SourceRegionIndex,
+    traversal: &mut TraversalState<'_, '_>,
+) -> Result<Vec<(usize, usize)>, TraversalStop> {
+    let mut spans = Vec::new();
+    let Some(node_text) = text.get(node_start..node_end) else {
+        return Ok(spans);
+    };
+    // Attributes live only in the header: before the body `{` or the
+    // forward-declaration `;` at paren depth zero. Scanning the whole node
+    // would let signature defaults, comments, strings, and body text that
+    // merely spell an attribute name win over the real attribute. Compute
+    // the header limit and the paren depth at each header offset in one
+    // metered pass, ignoring delimiters inside non-code regions.
+    let mut paren_depth_at = vec![0usize; node_text.len().saturating_add(1)];
+    let mut depth = 0usize;
+    let mut header_end = node_text.len();
+    for (offset, ch) in node_text.char_indices() {
+        traversal.admit_work()?;
+        paren_depth_at[offset] = depth;
+        if source_regions.kind_at_offset(node_start.saturating_add(offset))
+            != SourceRegionKind::Code
+        {
+            continue;
+        }
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            '{' | ';' if depth == 0 => {
+                header_end = offset;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut cursor = 0usize;
+    for (index, attribute) in attributes.iter().enumerate() {
+        let base = attribute.split('(').next().unwrap_or("");
+        if base.is_empty() {
+            continue;
+        }
+        traversal.admit_work()?;
+        let mut search_from = cursor;
+        let mut located: Option<(usize, usize)> = None;
+        while search_from < header_end {
+            let Some(relative) = node_text[search_from..header_end].find(base) else {
+                break;
+            };
+            traversal.admit_work()?;
+            let name_start = search_from + relative;
+            let name_end = name_start + base.len();
+            // Advance by a whole char: `name_start + 1` can land inside a
+            // multibyte char (e.g. `sub é :é`) and panic the next slice.
+            let advance = node_text[name_start..].chars().next().map_or(1, |ch| ch.len_utf8());
+            let in_code = source_regions.kind_at_offset(node_start.saturating_add(name_start))
+                == SourceRegionKind::Code;
+            let inside_parens = paren_depth_at.get(name_start).copied().unwrap_or(0) > 0;
+            if !in_code || inside_parens {
+                search_from = name_start + advance;
+                continue;
+            }
+            let following = node_text[name_end..].chars().next();
+            if following.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                search_from = name_start + advance;
+                continue;
+            }
+            let before = node_text[..name_start].trim_end();
+            let colon_preceded =
+                before.ends_with(':') && !before[..before.len().saturating_sub(1)].ends_with(':');
+            let continuation = index > 0
+                && node_text
+                    .get(cursor..name_start)
+                    .is_some_and(|between| between.trim().is_empty());
+            if !colon_preceded && !continuation {
+                search_from = name_start + advance;
+                continue;
+            }
+            located = Some((name_start, name_end));
+            break;
+        }
+        let Some((name_start, name_end)) = located else {
+            continue;
+        };
+        spans.push((node_start + name_start, node_start + name_end));
+        cursor = name_end;
+        if attribute.contains('(') {
+            let after_name = &node_text[cursor..];
+            let paren_offset = after_name.len() - after_name.trim_start().len();
+            if after_name[paren_offset..].starts_with('(') {
+                let mut depth = 0usize;
+                let mut escaped = false;
+                let mut closed_at: Option<usize> = None;
+                for (offset, ch) in node_text[cursor + paren_offset..].char_indices() {
+                    traversal.admit_work()?;
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    match ch {
+                        '\\' => escaped = true,
+                        '(' => depth += 1,
+                        ')' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                closed_at = Some(cursor + paren_offset + offset + ch.len_utf8());
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                match closed_at {
+                    Some(end) => cursor = end,
+                    None => break,
+                }
+            }
+        }
+    }
+    Ok(spans)
 }
 
 /// Locate the method-name span of a `MethodCall` node by scanning forward from the
@@ -1178,6 +1316,12 @@ pub fn collect_semantic_tokens_controlled(
 
             TokenType::Number(_) => "number",
 
+            // v-strings (`use v5.36;`, `v65.66.67`) are numeric literals with a
+            // `v` prefix. Without this arm the variant falls through to the
+            // `_ => continue` below and the literal is invisible to semantic
+            // tokens, unlike its TextMate counterpart (#16590).
+            TokenType::Version(_) => "number",
+
             TokenType::RegexMatch
             | TokenType::Substitution
             | TokenType::Transliteration
@@ -1221,11 +1365,38 @@ pub fn collect_semantic_tokens_controlled(
     // 2a-ii) Collect assignment LHS spans to apply the "modification" modifier (bit 7)
     let assignment_spans = controlled_value!(assignment_lhs_spans(ast, &mut traversal));
 
+    let source_regions = SourceRegionIndex::build(text);
+
     // 2b) AST overlays: package/sub/variable with precise spans where available
     controlled_value!(walk_ast_full_controlled_with_state(
         ast,
         &mut traversal,
         &mut |node, traversal| {
+            // Subroutine attributes have no AST spans; paint each located
+            // name before the name arms below so anonymous subs are covered.
+            if let NodeKind::Subroutine { attributes, .. } = &node.kind
+                && !attributes.is_empty()
+            {
+                for (attr_start, attr_end) in attribute_name_spans(
+                    text,
+                    node.location.start,
+                    node.location.end,
+                    attributes,
+                    &source_regions,
+                    traversal,
+                )? {
+                    push_line_contained_segments(
+                        text,
+                        attr_start,
+                        attr_end,
+                        to_pos16,
+                        kind_idx(&leg, "modifier"),
+                        1, /*declaration*/
+                        &mut ast_tokens,
+                        traversal,
+                    )?;
+                }
+            }
             // For nodes with name_span, use the precise span for better highlighting
             match &node.kind {
                 NodeKind::Package { name_span, .. } => {
@@ -1284,6 +1455,19 @@ pub fn collect_semantic_tokens_controlled(
                         1 | 2, /*declaration|definition*/
                         &mut ast_tokens,
                     );
+                    return Ok(true);
+                }
+                NodeKind::Class { name_span: Some(span), .. } => {
+                    push_line_contained_segments(
+                        text,
+                        span.start,
+                        span.end,
+                        to_pos16,
+                        kind_idx(&leg, "class"),
+                        1, /*declaration*/
+                        &mut ast_tokens,
+                        traversal,
+                    )?;
                     return Ok(true);
                 }
                 NodeKind::Class { .. } => {
@@ -1425,6 +1609,19 @@ pub fn collect_semantic_tokens_controlled(
                             )?;
                         }
                     }
+                    return Ok(true);
+                }
+                NodeKind::Prototype { .. } => {
+                    push_line_contained_segments(
+                        text,
+                        node.location.start,
+                        node.location.end,
+                        to_pos16,
+                        kind_idx(&leg, "parameter"),
+                        1, /*declaration*/
+                        &mut ast_tokens,
+                        traversal,
+                    )?;
                     return Ok(true);
                 }
                 _ => {}
@@ -2737,6 +2934,122 @@ mod tests {
         Ok(())
     }
 
+    /// #16590: the lexer classifies `use v5.36;` and bare v-strings as
+    /// `TokenType::Version`. Without a collector arm the variant fell through
+    /// to `_ => continue` and the literal produced no token at all, so the
+    /// `use v5.36;` header of nearly every modern file was invisible to
+    /// semantic tokens. The whole literal is one token, matching the
+    /// TextMate `constant.numeric.version.perl` rule added alongside it.
+    #[test]
+    fn collect_semantic_tokens_emits_one_number_token_for_a_whole_vstring()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = "use v5.36;\nmy $v = v65.66.67;\n";
+        let mut parser = Parser::new(source);
+        let ast = parser.parse()?;
+        let tokens = collect_semantic_tokens(&ast, source, &|offset| pos16(source, offset));
+        let number_idx =
+            *legend().map.get("number").ok_or("number token type missing from legend")?;
+
+        let mut line = 0u32;
+        let mut col = 0u32;
+        let mut numbers = Vec::new();
+        for [delta_line, delta_start, length, token_type, _modifiers] in tokens {
+            if delta_line == 0 {
+                col = col.saturating_add(delta_start);
+            } else {
+                line = line.saturating_add(delta_line);
+                col = delta_start;
+            }
+            if token_type == number_idx {
+                numbers.push((line, col, length));
+            }
+        }
+
+        // `use v5.36;` -- the version literal is one token spanning the whole
+        // `v5.36` run, not `v5` unstyled with `36` split off as a separate
+        // integer. The list is exact: an extra or duplicate number token from
+        // a mapping regression must fail this test, not hide behind `contains`.
+        assert_eq!(
+            numbers,
+            vec![(0, 4, 5), (1, 8, 9)],
+            "expected exactly the use-version and standalone v-string number tokens, got {numbers:?}"
+        );
+        Ok(())
+    }
+
+    /// #16590 negative control: `package Foo 1.23;` is a decimal version with
+    /// no `v` prefix. It must stay a plain number, and must not be widened into
+    /// a v-string-shaped token. Guards the new arm against claim creep.
+    #[test]
+    fn a_package_decimal_version_is_not_widened_into_a_vstring()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = "package Foo 1.23;\n";
+        let mut parser = Parser::new(source);
+        let ast = parser.parse()?;
+        let tokens = collect_semantic_tokens(&ast, source, &|offset| pos16(source, offset));
+        let number_idx =
+            *legend().map.get("number").ok_or("number token type missing from legend")?;
+
+        let mut col = 0u32;
+        let mut numbers = Vec::new();
+        for [delta_line, delta_start, length, token_type, _modifiers] in tokens {
+            if delta_line == 0 {
+                col = col.saturating_add(delta_start);
+            } else {
+                col = delta_start;
+            }
+            if token_type == number_idx {
+                numbers.push((col, length));
+            }
+        }
+
+        // Exact list: `1.23` is the only number token, still plain 4-wide, and
+        // no token may absorb the `v` prefix shape.
+        assert_eq!(
+            numbers,
+            vec![(12, 4)],
+            "package decimal version 1.23 must be the only, plain 4-wide number, got {numbers:?}"
+        );
+        Ok(())
+    }
+
+    /// #16590 follow-up: a bareword in an autoquote position (`v5 => 1`,
+    /// `$h{v5}`, `Foo::v5`, `$obj->v5`) is a string key or name, not a
+    /// v-string, and must not be painted as a number. A real v-string in
+    /// expression position (`my $x = v5;`, `v5.36_1`) still is one token.
+    #[test]
+    fn autoquoted_barewords_are_not_painted_as_vstring_numbers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = "my %h = (v5 => 1);\nmy $a = $h{v5};\nmy $b = Foo::v5;\nmy $c = $obj->v5;\nmy $x = v5;\nmy $y = v5.36_1;\n";
+        let mut parser = Parser::new(source);
+        let ast = parser.parse()?;
+        let tokens = collect_semantic_tokens(&ast, source, &|offset| pos16(source, offset));
+        let number_idx =
+            *legend().map.get("number").ok_or("number token type missing from legend")?;
+
+        let mut line = 0u32;
+        let mut col = 0u32;
+        let mut numbers = Vec::new();
+        for [delta_line, delta_start, length, token_type, _modifiers] in tokens {
+            if delta_line == 0 {
+                col = col.saturating_add(delta_start);
+            } else {
+                line = line.saturating_add(delta_line);
+                col = delta_start;
+            }
+            if token_type == number_idx {
+                numbers.push((line, col, length));
+            }
+        }
+
+        assert_eq!(
+            numbers,
+            vec![(0, 15, 1), (4, 8, 2), (5, 8, 7)],
+            "only the fat-comma value and the two real v-strings are numbers, got {numbers:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn statement_label_offsets_rejects_embedded_or_non_label_matches()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3718,10 +4031,10 @@ print "ok" foreach @ys;
     fn a_multiline_construct_anchor_does_not_paint_its_body()
     -> Result<(), Box<dyn std::error::Error>> {
         // Regression guard for the geometry repair itself. The class arm
-        // anchors on the whole construct because no narrower name span is
-        // available. Segmenting that anchor would paint every body line as a
-        // "class" token, and the longer-wins rule in remove_overlapping_tokens
-        // would then discard the tokens inside the body.
+        // paints only its name span (the whole-construct anchor remains only
+        // for a missing name span). Painting the body as "class" would let
+        // the longer-wins rule in remove_overlapping_tokens discard the
+        // tokens inside the body.
         let source = "class Foo {\n    field $x;\n    method go { return 1; }\n}\n";
         let anchor_kind = *legend().map.get("class").ok_or("class missing from legend")?;
         let painted = {
@@ -3752,6 +4065,45 @@ print "ok" foreach @ys;
             painted.iter().any(|(line, _, _, _)| *line == 1),
             format_args!("tokens inside the body must survive: {painted:?}"),
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn single_line_class_paints_name_only_and_preserves_body_tokens()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = "class Foo { method go { return 1; } }";
+        let tokens = absolute_tokens(source)?;
+        let class_type = *legend().map.get("class").ok_or("class missing from legend")?;
+        let method_type = *legend().map.get("method").ok_or("method missing from legend")?;
+        let number_type = *legend().map.get("number").ok_or("number missing from legend")?;
+
+        let class_tokens: Vec<(u32, u32, u32, u32, u32)> =
+            tokens.iter().copied().filter(|token| token.3 == class_type).collect();
+        assert_eq!(class_tokens, vec![(0, 6, 3, class_type, 1)], "tokens: {tokens:?}");
+        assert_eq!(painted_tokens(source, "class")?, vec!["Foo"]);
+        require_geometry(
+            tokens.iter().all(|token| token.2 < 10),
+            format_args!("no token may span the class construct: {tokens:?}"),
+        )?;
+        require_geometry(
+            tokens.iter().any(|token| *token == (0, 19, 2, method_type, 3)),
+            format_args!("method name `go` must survive as a method token: {tokens:?}"),
+        )?;
+        require_geometry(
+            tokens.iter().any(|token| *token == (0, 31, 1, number_type, 0)),
+            format_args!("`1` must survive as a number token: {tokens:?}"),
+        )?;
+        require_geometry(
+            painted_tokens(source, "keyword")?.iter().any(|token| token == "return"),
+            format_args!("`return` must survive as a keyword token: {tokens:?}"),
+        )?;
+        for pair in tokens.windows(2) {
+            let (prev, next) = (pair[0], pair[1]);
+            require_geometry(
+                (prev.0, prev.1) < (next.0, next.1) && prev.1.saturating_add(prev.2) <= next.1,
+                format_args!("tokens must be sorted and non-overlapping: {tokens:?}"),
+            )?;
+        }
         Ok(())
     }
 
@@ -3863,6 +4215,194 @@ print "ok" foreach @ys;
             &mut traversal,
         );
         anyhow::ensure!(result.is_ok() && out.is_empty(), "valid empty span must succeed");
+        Ok(())
+    }
+
+    fn absolute_tokens(
+        source: &str,
+    ) -> Result<Vec<(u32, u32, u32, u32, u32)>, Box<dyn std::error::Error>> {
+        let mut parser = Parser::new(source);
+        let ast = parser.parse()?;
+        let mut line = 0u32;
+        let mut character = 0u32;
+        let mut out = Vec::new();
+        for [delta_line, delta_character, length, token_type, modifiers] in
+            collect_semantic_tokens(&ast, source, &|offset| pos16(source, offset))
+        {
+            if delta_line == 0 {
+                character = character.saturating_add(delta_character);
+            } else {
+                line = line.saturating_add(delta_line);
+                character = delta_character;
+            }
+            out.push((line, character, length, token_type, modifiers));
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn prototype_paints_as_parameter_with_exact_span() -> Result<(), Box<dyn std::error::Error>> {
+        let source = "sub reindex ($$) : lvalue { $_[0] }";
+        // keyword=13, function=7, parameter=12, operator=19, modifier=14,
+        // variable=11, number=17 per legend().
+        assert_eq!(
+            absolute_tokens(source)?,
+            vec![
+                (0, 0, 3, 13, 0),
+                (0, 4, 7, 7, 3),
+                (0, 12, 4, 12, 1),
+                (0, 17, 1, 19, 0),
+                (0, 19, 6, 14, 1),
+                (0, 28, 2, 11, 1536),
+                (0, 31, 1, 17, 0),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prototype_variants_paint_whole() -> Result<(), Box<dyn std::error::Error>> {
+        let cases: &[(&str, &str)] = &[
+            ("sub a () { }", "()"),
+            ("sub b ($;@) { }", "($;@)"),
+            ("sub c (\\@) { }", "(\\@)"),
+            ("sub d (&;$) { }", "(&;$)"),
+            ("sub e ($_) { }", "($_)"),
+            ("sub f ($$);", "($$)"),
+            ("my sub g ($$) { }", "($$)"),
+            ("my $s = sub ($$) { $_[0] };", "($$)"),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(
+                painted_tokens(source, "parameter")?,
+                vec![expected.to_string()],
+                "source: {source}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signature_is_not_a_prototype() -> Result<(), Box<dyn std::error::Error>> {
+        let source = "sub foo ($x, $y) { }";
+        assert!(painted_tokens(source, "parameter")?.is_empty());
+        assert_eq!(painted_tokens(source, "variable")?, vec!["$x", "$y"]);
+        Ok(())
+    }
+
+    #[test]
+    fn prototype_interior_has_no_variable_token() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(painted_tokens("sub reindex ($$) : lvalue { $_[0] }", "variable")?, vec!["$_"]);
+        assert!(painted_tokens("sub s ($;@) { }", "variable")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pid_outside_prototype_unchanged() -> Result<(), Box<dyn std::error::Error>> {
+        let source = "sub reindex ($$) : lvalue { $_[0] }\nmy $pid = $$;";
+        assert!(absolute_tokens(source)?.contains(&(1, 10, 2, 11, 1536)));
+        Ok(())
+    }
+
+    #[test]
+    fn sub_attributes_paint_modifier_names_only() -> Result<(), Box<dyn std::error::Error>> {
+        let cases: &[(&str, Vec<&str>)] = &[
+            ("sub f :lvalue { }", vec!["lvalue"]),
+            ("sub f ($$) :lvalue:locked { }", vec!["lvalue", "locked"]),
+            ("sub f ($$) :lvalue locked { }", vec!["lvalue", "locked"]),
+            ("sub f ($$) : lvalue { }", vec!["lvalue"]),
+            ("sub k :isa(Foo::Bar) :lvalue { }", vec!["isa", "lvalue"]),
+            ("sub m :custom(arg:with:colons) { }", vec!["custom"]),
+            ("sub n :lvalue :lvalue { }", vec!["lvalue", "lvalue"]),
+            ("my $s = sub ($$) :lvalue { 1 };", vec!["lvalue"]),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(&painted_tokens(source, "modifier")?, expected, "source: {source}");
+        }
+        // Duplicate attributes resolve to distinct spans.
+        let modifier_type = *legend().map.get("modifier").ok_or("modifier missing")?;
+        let spans: Vec<(u32, u32)> = absolute_tokens("sub n :lvalue :lvalue { }")?
+            .into_iter()
+            .filter(|t| t.3 == modifier_type)
+            .map(|t| (t.1, t.2))
+            .collect();
+        assert_eq!(spans.len(), 2);
+        assert_ne!(spans[0].0, spans[1].0);
+        // :prototype($$) paints the attribute name and the real prototype;
+        // the $$ inside the attribute argument stays unpainted.
+        let with_proto = "sub j :prototype($$) ($$) { }";
+        assert_eq!(painted_tokens(with_proto, "modifier")?, vec!["prototype"]);
+        assert_eq!(painted_tokens(with_proto, "parameter")?, vec!["($$)"]);
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_attribute_scan_does_not_split_chars() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(painted_tokens("sub é :é { }", "modifier")?, vec!["é"]);
+        assert_eq!(painted_tokens("sub café :lvalue { }", "modifier")?, vec!["lvalue"]);
+        Ok(())
+    }
+
+    #[test]
+    fn attribute_in_comment_or_signature_default_is_not_painted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let modifier_type = *legend().map.get("modifier").ok_or("modifier missing")?;
+        for source in [
+            "sub f # :lvalue\n:lvalue { }",
+            "sub f ($x = $a ? 1 : lvalue) :lvalue { }",
+            "sub f ($x = \":lvalue\") :lvalue { }",
+            "sub f ($x = $a ? 1 : lvalue, $y = 2) :lvalue { }",
+        ] {
+            let modifiers: Vec<(u32, u32, u32)> = absolute_tokens(source)?
+                .into_iter()
+                .filter(|t| t.3 == modifier_type)
+                .map(|t| (t.0, t.1, t.2))
+                .collect();
+            assert_eq!(modifiers.len(), 1, "source: {source}");
+            let expected_char = u32::try_from(source.rfind("lvalue").ok_or("lvalue missing")?)
+                .map_err(|_| "offset overflow")?;
+            // Single-line cases check the column; the comment case is on line 1.
+            if source.starts_with("sub f #") {
+                assert_eq!(modifiers[0], (1, 1, 6), "source: {source}");
+            } else {
+                assert_eq!(modifiers[0].1, expected_char, "source: {source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attribute_scan_is_metered_by_traversal_budget() {
+        let source = "sub f ($x = lvalue) :lvalue { }";
+        let regions = SourceRegionIndex::build(source);
+        let never_cancelled = || false;
+        let control = SemanticTokensTraversalControl::new(&never_cancelled, Some(3));
+        let mut traversal = TraversalState { control: &control, work_done: 0 };
+        let result = attribute_name_spans(
+            source,
+            0,
+            source.len(),
+            &["lvalue".to_string()],
+            &regions,
+            &mut traversal,
+        );
+        assert_eq!(result, Err(TraversalStop::BudgetExhausted));
+        assert_eq!(traversal.work_done, 3);
+    }
+
+    #[test]
+    fn leading_attribute_argument_is_not_a_prototype() -> Result<(), Box<dyn std::error::Error>> {
+        let source = "sub foo :lvalue ($;@) { }";
+        assert!(painted_tokens(source, "parameter")?.is_empty());
+        assert_eq!(painted_tokens(source, "modifier")?, vec!["lvalue"]);
+        Ok(())
+    }
+
+    #[test]
+    fn modern_declaration_attributes_not_painted_here() -> Result<(), Box<dyn std::error::Error>> {
+        for source in ["method bar ($z) :lvalue { }", "field $y :param;", "my $x :shared;"] {
+            assert!(painted_tokens(source, "modifier")?.is_empty(), "source: {source}");
+        }
         Ok(())
     }
 

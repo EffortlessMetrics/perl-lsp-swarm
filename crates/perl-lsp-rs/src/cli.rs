@@ -27,6 +27,7 @@ use std::io::IsTerminal;
 use std::path::Path;
 use std::process;
 use std::sync::{Arc, Weak};
+#[cfg(feature = "tcp")]
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::time::{Duration, sleep};
@@ -130,15 +131,26 @@ where
             ref fact_classes,
             ref out,
             ref diff_path,
-        } => perl_ripr_facts::run_ripr_facts_with_diff_path(
-            schema,
-            root,
-            base.as_deref(),
-            head.as_deref(),
-            fact_classes,
-            diff_path.as_deref(),
-            out,
-        ),
+        } => {
+            #[cfg(feature = "ripr-facts")]
+            {
+                perl_ripr_facts::run_ripr_facts_with_diff_path(
+                    schema,
+                    root,
+                    base.as_deref(),
+                    head.as_deref(),
+                    fact_classes,
+                    diff_path.as_deref(),
+                    out,
+                )
+            }
+            #[cfg(not(feature = "ripr-facts"))]
+            {
+                let _ = (schema, root, base, head, fact_classes, out, diff_path);
+                eprintln!("ripr-facts is not compiled into this slim perllsp build");
+                1
+            }
+        }
         LaunchAction::Help => {
             println!("{}", render_help_text(&command_name));
             0
@@ -479,6 +491,15 @@ fn run_server(command_name: &str, launch_config: LaunchConfig) {
                 shutdown_logging();
             });
         }
+        #[cfg(not(feature = "tcp"))]
+        TransportMode::Socket { port } => {
+            eprintln!(
+                "Perl LSP: socket transport (port {port}) is not compiled into \
+                 this slim build; use stdio transport instead."
+            );
+            process::exit(1);
+        }
+        #[cfg(feature = "tcp")]
         TransportMode::Socket { port } => {
             let addr = format!("127.0.0.1:{port}");
             let feature_profile = launch_config.feature_profile;
@@ -586,12 +607,17 @@ fn run_server(command_name: &str, launch_config: LaunchConfig) {
                                 ));
 
                                 let mut conn_timer = StartupTimer::new();
-                                let server =
-                                    Arc::new(LspServer::with_output_feature_profile_and_tuning(
+                                // Socket mode is multi-session (#17331): one
+                                // connection's `exit` ends that connection,
+                                // not the listener or sibling sessions.
+                                let server = Arc::new(
+                                    LspServer::with_output_feature_profile_and_tuning(
                                         output,
                                         profile,
                                         runtime_tuning,
-                                    ));
+                                    )
+                                    .exit_ends_connection(),
+                                );
                                 conn_timer.checkpoint("server_construction");
 
                                 let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -614,9 +640,23 @@ fn run_server(command_name: &str, launch_config: LaunchConfig) {
                                     let _ = failure_shutdown.shutdown(std::net::Shutdown::Both);
                                 });
                                 Arc::clone(&server).serve_async(rx).await;
-                                if server.response_delivery_failed() {
-                                    let _ = peer_shutdown.shutdown(std::net::Shutdown::Both);
-                                }
+                                // Whatever ended this session's serve loop —
+                                // peer EOF, a failed required response, or a
+                                // protocol-clean `exit` (#17331) — this
+                                // connection is finished. Settle the outbound
+                                // writer first so responses accepted by the
+                                // drained workers still reach the peer, then
+                                // shut the peer socket down so the reader
+                                // thread cannot stay blocked and hold the dead
+                                // session open. The settle is a bounded
+                                // blocking wait, so it runs on the blocking
+                                // pool rather than occupying a Tokio worker.
+                                let settle_server = Arc::clone(&server);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    settle_server.settle_outbound_for_teardown();
+                                })
+                                .await;
+                                let _ = peer_shutdown.shutdown(std::net::Shutdown::Both);
                                 failure_task.abort();
                             });
                         }

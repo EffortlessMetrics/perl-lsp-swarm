@@ -20,6 +20,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -682,6 +685,70 @@ def build_failure_receipt(
     return receipt
 
 
+def formatter_runs(
+    manifests: list[dict[str, object]],
+    runner: Runner,
+    *,
+    cargo: Path,
+    root: Path,
+    env: dict[str, str],
+) -> Iterator[tuple[dict[str, object], list[dict[str, object]]]]:
+    """Run check-only processes in parallel, with one deadline and inventory-ordered results."""
+
+    def check(manifest: dict[str, object]) -> tuple[dict[str, object], list[dict[str, object]]]:
+        if runner.remaining() <= 0:
+            return {
+                "package": manifest["package"],
+                "manifest": manifest["manifest"],
+                "status": "instrument_failure",
+                "reason": "total timeout exhausted before formatter run",
+                "command": [],
+                "exit_code": None,
+                "signal": None,
+                "timed_out": True,
+                "spawn_error": None,
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+            }, []
+        command = [
+            str(cargo),
+            "fmt",
+            "--manifest-path",
+            str(manifest["manifest"]),
+            "--",
+            "--check",
+        ]
+        try:
+            result = runner.run(command, cwd=root, env=env)
+            return classify_fmt_run(result, root=root, manifest=manifest)
+        except (EvidenceError, InstrumentError):
+            raise
+        except RuntimeError as error:
+            raise InstrumentError(f"formatter worker failed for {manifest['manifest']}: {error}") from error
+
+    try:
+        available = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        available = os.cpu_count() or 1
+    workers = max(1, min(4, available, len(manifests)))
+    if workers == 1:
+        yield from map(check, manifests)
+        return
+    # Bound retained output even when the first package finishes last. Allow
+    # one extra batch to keep the workers busy behind a slow package.
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for manifest in manifests:
+            try:
+                pending.append(pool.submit(check, manifest))
+            except RuntimeError as error:
+                raise InstrumentError(f"could not schedule formatter: {error}") from error
+            if len(pending) == 2 * workers:
+                yield pending.popleft().result()
+        for future in pending:
+            yield future.result()
+
+
 def execute(args: argparse.Namespace) -> tuple[dict[str, object], int]:
     root = args.root.resolve(strict=True)
     if not root.is_dir():
@@ -711,9 +778,10 @@ def execute(args: argparse.Namespace) -> tuple[dict[str, object], int]:
         cargo_version_result = runner.run([str(args.cargo), "--version"], cwd=root, env=env)
         probe_commands.append(command_record(cargo_version_result))
         require_success(cargo_version_result, "cargo version probe")
-        rustc_version_result = runner.run([str(args.rustc), "-Vv"], cwd=root, env=env)
-        probe_commands.append(command_record(rustc_version_result))
-        require_success(rustc_version_result, "rustc version probe")
+        if not args.formatter_only:
+            rustc_version_result = runner.run([str(args.rustc), "-Vv"], cwd=root, env=env)
+            probe_commands.append(command_record(rustc_version_result))
+            require_success(rustc_version_result, "rustc version probe")
         metadata_result = runner.run(
             [
                 str(args.cargo),
@@ -771,41 +839,17 @@ def execute(args: argparse.Namespace) -> tuple[dict[str, object], int]:
         "producer_sha256": file_digest(Path(__file__).resolve()),
         "cargo_version": cargo_version_result.stdout.strip(),
         "rustfmt_version": rustfmt_version_result.stdout.strip(),
-        "rustc_version_verbose": rustc_version_result.stdout.strip(),
     }
+    if args.formatter_only:
+        inputs["tool_mode"] = "formatter-only"
+    else:
+        inputs["rustc_version_verbose"] = rustc_version_result.stdout.strip()
 
     runs: list[dict[str, object]] = []
     findings: list[dict[str, object]] = []
     instrument_failures: list[dict[str, object]] = []
     findings_truncated = False
-    for manifest in manifests:
-        if runner.remaining() <= 0:
-            row = {
-                "package": manifest["package"],
-                "manifest": manifest["manifest"],
-                "status": "instrument_failure",
-                "reason": "total timeout exhausted before formatter run",
-                "command": [],
-                "exit_code": None,
-                "signal": None,
-                "timed_out": True,
-                "spawn_error": None,
-                "stdout_truncated": False,
-                "stderr_truncated": False,
-            }
-            runs.append(row)
-            instrument_failures.append(row)
-            continue
-        command = [
-            str(args.cargo),
-            "fmt",
-            "--manifest-path",
-            str(manifest["manifest"]),
-            "--",
-            "--check",
-        ]
-        result = runner.run(command, cwd=root, env=env)
-        row, row_findings = classify_fmt_run(result, root=root, manifest=manifest)
+    for row, row_findings in formatter_runs(manifests, runner, cargo=args.cargo, root=root, env=env):
         runs.append(row)
         if row_findings and len(findings) + len(row_findings) > args.max_findings:
             if not findings_truncated:
@@ -926,7 +970,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--receipt", type=Path, default=DEFAULT_RECEIPT)
     parser.add_argument("--cargo", type=Path, default=Path(os.environ.get("CARGO", "cargo")))
     parser.add_argument("--rustfmt", type=Path, default=Path(os.environ.get("RUSTFMT", "rustfmt")))
-    parser.add_argument("--rustc", type=Path, default=Path(os.environ.get("RUSTC", "rustc")))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--rustc", type=Path, default=Path(os.environ.get("RUSTC", "rustc")))
+    mode.add_argument("--formatter-only", action="store_true", help="Use the installed PR formatter without rustc")
     parser.add_argument("--candidate-sha")
     parser.add_argument("--candidate-tree-sha")
     parser.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)

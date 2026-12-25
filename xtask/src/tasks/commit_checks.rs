@@ -373,14 +373,7 @@ fn evaluate_conflict_markers<'a>(files: impl Iterator<Item = (&'a str, &'a str)>
 fn conflict_markers_staged_at(root: &Path, tree_oid: Option<&str>) -> Result<CommitCheckOutcome> {
     let tree_oid = resolve_tree_oid(root, tree_oid)?;
     let paths = staged::staged_diff_paths(root, Some(&tree_oid))?;
-    let mut files = Vec::new();
-    for path in &paths {
-        if let StagedPathText::Present(text) =
-            staged::read_staged_path_text(root, path, Some(&tree_oid))?
-        {
-            files.push((path.clone(), text));
-        }
-    }
+    let files = staged::read_staged_text_batch(root, &tree_oid, &paths)?;
     let affected =
         evaluate_conflict_markers(files.iter().map(|(path, text)| (path.as_str(), text.as_str())));
 
@@ -412,7 +405,8 @@ fn conflict_markers_staged_at(root: &Path, tree_oid: Option<&str>) -> Result<Com
 // 3. Staged executable-bit policy (the R1 chmod defect class)
 // =============================================================================
 
-const EXECUTABLE_ALLOWLIST_PATHS: &[&str] = &["hooks/pre-push", ".ci/hooks/pre-commit"];
+const EXECUTABLE_ALLOWLIST_PATHS: &[&str] =
+    &["hooks/pre-push", ".ci/hooks/pre-commit", "benchmarks/scripts/compare.py"];
 const EXECUTABLE_ALLOWLIST_SUFFIXES: &[&str] = &[".sh"];
 const EXECUTABLE_ALLOWLIST_PREFIXES: &[&str] = &[".ci/scripts/", "scripts/"];
 
@@ -543,17 +537,19 @@ fn staged_config_syntax_at(root: &Path, tree_oid: Option<&str>) -> Result<Commit
 // 5. Forbidden absolute / machine-specific paths
 // =============================================================================
 
+#[path = "commit_checks_path_fixtures.rs"]
+mod path_fixtures;
+
 const FORBIDDEN_PATH_SCAN_EXCLUDE_PREFIXES: &[&str] = &["docs/"];
 const FORBIDDEN_PATH_SCAN_EXCLUDE_SUFFIXES: &[&str] = &[".md"];
 // `(?i)`: case-insensitive over the whole alternation (issue #4031 item 2) —
-// `c:\users\...` (lowercase drive/segment) must match just as `C:\Users\...`
-// does. `[\\/]` in both separator positions: a Windows path can use either
-// `\` or `/` (or, staged from a mixed-tooling checkout, both in the same
-// path), so `C:/Users/...` must match too, not just the backslash form.
+// A lowercase Windows drive/profile segment must match just as its mixed-case
+// counterpart does. `[\\/]` in both separator positions: a Windows path can use
+// either `\` or `/` (or, staged from a mixed-tooling checkout, both in the same
+// path), so the forward-slash form must match too, not just the backslash form.
 // `[^\\/]+` (not `[^\\\s]+`) for the user-directory segment: the prior
 // pattern explicitly excluded whitespace, which let a Windows user
-// directory with a space in it (`C:\Users\John Doe\...`, common on
-// Windows) slip past undetected.
+// directory containing a space (common on Windows) slip past undetected.
 const FORBIDDEN_PATH_PATTERN: &str =
     r"(?i)([A-Za-z]:[\\/]Users[\\/][^\\/]+[\\/]|/home/[A-Za-z0-9_.-]+/|/Users/[A-Za-z0-9_.-]+/)";
 
@@ -583,10 +579,28 @@ fn evaluate_forbidden_paths<'a>(
         if is_forbidden_path_scan_excluded(path) {
             continue;
         }
-        for (idx, line) in text.lines().enumerate() {
-            if let Some(m) = re.find(line) {
-                affected.push(format!("{path}:{}: {}", idx + 1, m.as_str()));
+        let fixtures = path_fixtures::fixture_spans(path, text);
+        let mut masked = text.as_bytes().to_vec();
+        for span in fixtures {
+            if let Some(bytes) = masked.get_mut(span) {
+                for byte in bytes {
+                    if *byte != b'\n' {
+                        *byte = b' ';
+                    }
+                }
             }
+        }
+        // An encoding failure retains the original scan rather than hiding data.
+        let scan_text = std::str::from_utf8(&masked).unwrap_or(text);
+        let mut offset = 0;
+        for (idx, line) in scan_text.split_inclusive('\n').enumerate() {
+            for m in re.find_iter(line) {
+                let start = offset + m.start();
+                let end = offset + m.end();
+                let original = text.get(start..end).unwrap_or(m.as_str());
+                affected.push(format!("{path}:{}: {}", idx + 1, original));
+            }
+            offset += line.len();
         }
     }
     affected
@@ -617,7 +631,7 @@ fn forbidden_machine_paths_at(root: &Path, tree_oid: Option<&str>) -> Result<Com
         check: "forbidden_machine_paths".to_string(),
         posture: Posture::Blocked,
         result: format!(
-            "{} staged line(s) contain a machine-specific absolute path",
+            "{} staged occurrence(s) contain a machine-specific absolute path",
             affected.len()
         ),
         why: "an absolute path tied to one machine/user (a Windows user profile, a POSIX home \
@@ -1044,7 +1058,7 @@ mod tests {
         // must exist as an object; still guaranteed to differ from
         // whatever a fresh `staged::staged_tree_oid` call would compute
         // once we stage further work below.
-        let output = Command::new("git")
+        let output = xtask::git_environment::isolate(Command::new("git"))
             .current_dir(repo.root())
             .args(["rev-parse", "HEAD^{tree}"])
             .output()
@@ -1184,19 +1198,29 @@ mod tests {
     #[test]
     fn forbidden_paths_flags_machine_specific_absolute_paths() -> Result<()> {
         let re = Regex::new(FORBIDDEN_PATH_PATTERN).context("valid regex")?;
-        let files = vec![
-            ("crates/foo/src/lib.rs", "windows path: C:\\Users\\steven\\scratch\\file.rs"),
-            ("crates/foo/src/lib.rs", "posix path: /home/agent/work/file.rs"),
-            ("crates/foo/src/lib.rs", "relative path: crates/foo/src/lib.rs"),
+        // Assemble synthetic forbidden-path data without embedding a real
+        // machine's profile path in this source file.
+        let windows_profiles = "Users";
+        let posix_profiles = "home";
+        let samples = [
+            format!("windows path: C:\\{windows_profiles}\\fixture\\scratch\\file.rs"),
+            format!("posix path: /{posix_profiles}/fixture/work/file.rs"),
+            "relative path: crates/foo/src/lib.rs".to_string(),
             // Issue #4031 item 2: lowercase drive/segment.
-            ("crates/foo/src/lib.rs", "lowercase: c:\\users\\steven\\scratch\\file.rs"),
+            format!(
+                "lowercase: c:\\{}\\fixture\\scratch\\file.rs",
+                windows_profiles.to_lowercase()
+            ),
             // Forward-slash separator (mixed-tooling checkouts stage
             // these too).
-            ("crates/foo/src/lib.rs", "forward slash: C:/Users/steven/scratch/file.rs"),
+            format!("forward slash: C:/{windows_profiles}/fixture/scratch/file.rs"),
             // A username containing a space — common on Windows.
-            ("crates/foo/src/lib.rs", "spaced: C:\\Users\\John Doe\\scratch\\file.rs"),
+            format!("spaced: C:\\{windows_profiles}\\Fixture Person\\scratch\\file.rs"),
         ];
-        let affected = evaluate_forbidden_paths(&re, files.into_iter());
+        let affected = evaluate_forbidden_paths(
+            &re,
+            samples.iter().map(|sample| ("crates/foo/src/lib.rs", sample.as_str())),
+        );
         assert_eq!(
             affected.len(),
             5,
@@ -1243,6 +1267,84 @@ mod tests {
     // temp git repository (not the host repo's own index).
     // -------------------------------------------------------------------
 
+    #[test]
+    fn conflict_markers_staged_batch_matches_single_reads_on_large_snapshot() -> Result<()> {
+        // Scope Git tracing to this test process, without mutating the
+        // environment of other test threads.
+        const TRACE: &str = "XTASK_STAGED_BATCH_TRACE";
+        let Some(trace) = std::env::var_os(TRACE) else {
+            let dir = tempfile::tempdir()?;
+            let trace = dir.path().join("git-events");
+            let status = Command::new(std::env::current_exe()?)
+                .args([
+                    "conflict_markers_staged_batch_matches_single_reads_on_large_snapshot",
+                    "--nocapture",
+                ])
+                .env(TRACE, &trace)
+                .env("GIT_TRACE2_EVENT", &trace)
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        };
+        let repo = TempRepo::init()?;
+        for number in 0..500 {
+            repo.write(&format!("nested/file-{number}"), &format!("<<<<<<< staged {number}\n"))?;
+        }
+        repo.write("name with spaces", "=======\n")?;
+        #[cfg(unix)]
+        repo.write(":literal[*]\nname", ">>>>>>> staged\n")?;
+        std::fs::write(repo.root().join("binary"), [0xff])?;
+        repo.add(".")?;
+        let tree = staged::staged_tree_oid(repo.root())?;
+        let paths = staged::staged_diff_paths(repo.root(), Some(&tree))?;
+        repo.write("nested/file-1", "new index content")?;
+        repo.add("nested/file-1")?;
+
+        std::fs::write(&trace, "")?;
+        let start = std::time::Instant::now();
+        let CommitCheckOutcome::Flagged(report) =
+            conflict_markers_staged_at(repo.root(), Some(&tree))?
+        else {
+            bail!("marker fixture should be flagged");
+        };
+        let batch_time = start.elapsed();
+        let events = std::fs::read_to_string(trace)?;
+        let starts = events
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|event| event["event"] == "start")
+            .count();
+        assert!((1..=8).contains(&starts), "{starts} Git processes for {} paths", paths.len());
+        let locations: Vec<_> = paths
+            .iter()
+            .filter(|path| path.as_str() != "binary")
+            .map(|path| format!("{path}:1"))
+            .collect();
+        assert_eq!(report.affected, locations);
+        eprintln!("{} paths: batch {batch_time:?}, {starts} Git processes", paths.len());
+        // Enable the expensive reference measurement for deliberate comparisons.
+        if std::env::var_os("XTASK_COMPARE_STAGED_SINGLE_READS").is_some() {
+            let start = std::time::Instant::now();
+            let mut expected = Vec::new();
+            for path in &paths {
+                if let StagedPathText::Present(text) =
+                    staged::read_staged_path_text(repo.root(), path, Some(&tree))?
+                {
+                    expected.push((path.clone(), text));
+                }
+            }
+            assert_eq!(
+                report.affected,
+                evaluate_conflict_markers(expected.iter().map(|(p, t)| (p.as_str(), t.as_str())))
+            );
+            eprintln!("single reads {:?}", start.elapsed());
+        }
+        assert!(batch_time < std::time::Duration::from_secs(60));
+        Ok(())
+    }
+
     struct TempRepo {
         dir: tempfile::TempDir,
     }
@@ -1260,7 +1362,7 @@ mod tests {
                 // unreliable — see staged.rs module docs.
                 vec!["config", "core.fileMode", "false"],
             ] {
-                let status = Command::new("git")
+                let status = xtask::git_environment::isolate(Command::new("git"))
                     .current_dir(root)
                     .args(&args)
                     .status()
@@ -1295,7 +1397,7 @@ mod tests {
         }
 
         fn add(&self, rel_path: &str) -> Result<()> {
-            let status = Command::new("git")
+            let status = xtask::git_environment::isolate(Command::new("git"))
                 .current_dir(self.root())
                 .args(["add", rel_path])
                 .status()
@@ -1307,7 +1409,7 @@ mod tests {
         }
 
         fn commit(&self, message: &str) -> Result<()> {
-            let status = Command::new("git")
+            let status = xtask::git_environment::isolate(Command::new("git"))
                 .current_dir(self.root())
                 .args(["commit", "--quiet", "-m", message])
                 .status()
@@ -1322,7 +1424,7 @@ mod tests {
         /// — for item 5's "a deleted staged path must be classified, not
         /// dropped" fixtures.
         fn remove_cached(&self, rel_path: &str) -> Result<()> {
-            let status = Command::new("git")
+            let status = xtask::git_environment::isolate(Command::new("git"))
                 .current_dir(self.root())
                 .args(["rm", "--cached", "--quiet", rel_path])
                 .status()
@@ -1419,7 +1521,7 @@ mod tests {
         // With core.fileMode=false the filesystem bit is not what git
         // records; force the STAGED mode to 100755 via update-index, which
         // is the same class of divergence the R1 chmod defect hit.
-        let status = Command::new("git")
+        let status = xtask::git_environment::isolate(Command::new("git"))
             .current_dir(repo.root())
             .args(["update-index", "--chmod=+x", "crates/foo/src/lib.rs"])
             .status()

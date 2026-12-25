@@ -27,6 +27,8 @@
 #   E2. manager retries a provisioning-failed slot: same allocate resumes
 #      (provision + record) without resetting the branch (recovery commit
 #      survives).
+#   E3. the recovery-HEAD assertion rejects a real reset of that fixture
+#      worktree, then accepts its restored recovery commit.
 #   H. wrapper with partial shared state (mixed mode: current common
 #      pre-push, missing pre-commit) runs the installer instead of the fast
 #      path, and lands per-tree hooks.
@@ -34,6 +36,8 @@
 #   J. wrapper resolves the destination from tricky but valid flag salads
 #      (combined shorts, attached -b value); guards the arg parser against
 #      breaking valid invocations.
+#   K. wrapper with a RELATIVE destination — the `.worktrees/<short-slot>`
+#      usage WORKTREE_PROTOCOL.md documents — still provisions hooks.
 #
 # Fully hermetic: a throwaway bare "origin" plus a clone under a tmpdir. The
 # fixture commits its OWN scripts/install-githooks.sh, which both
@@ -83,6 +87,21 @@ fi
 # Same normalization the provisioning paths use: trailing newlines ignored.
 installed_matches_authority() {
   [[ "$(tr -d '\r' < "$1")" == "$(tr -d '\r' < "$2")" ]]
+}
+
+# Compare the exact tip without an early-closing grep pipeline under pipefail.
+# A failed Git read is an instrument failure, not evidence of a branch reset.
+worktree_head_matches() {
+  local actual status=0
+  actual="$(git -C "$1" rev-parse --verify HEAD)" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    printf 'cannot read worktree HEAD (git exit %s): %s\n' "$status" "$1" >&2
+    return "$status"
+  fi
+  if [[ "$actual" != "$2" ]]; then
+    printf 'worktree HEAD changed: expected %s, observed %s\n' "$2" "$actual" >&2
+    return 1
+  fi
 }
 
 # Write the fixture-owned installer. Both provisioning paths invoke it via an
@@ -374,6 +393,7 @@ git -C "$SLOT_E_WT" -c user.email="fixture@example.com" -c user.name="Fixture" a
 # Redirected: the commit runs the installed pre-commit hook, whose echo is
 # noise here (a commit failure still kills the suite via set -e).
 git -C "$SLOT_E_WT" -c user.email="fixture@example.com" -c user.name="Fixture" commit -qm "recovery work" >/dev/null 2>&1
+RECOVERY_E2_HEAD="$(git -C "$SLOT_E_WT" rev-parse --verify HEAD)"
 BEFORE_E2="$(stub_install_count)"
 CASE_E2_EXIT=0
 CASE_E2_OUT="$(run_manager "$STATE_E" "$MANAGED_E" allocate --slot slot-e --branch feature/slot-e 2>&1)" || CASE_E2_EXIT=$?
@@ -384,12 +404,26 @@ elif [[ "$CASE_E2_OUT" != *"resumed-tip"* ]]; then
   fail "manager retry resumes the failed slot: output does not report the resume: $CASE_E2_OUT"
 elif ! grep -q '"slot-e"' "$STATE_E"; then
   fail "manager retry resumes the failed slot: slot-e not recorded in state"
-elif ! git -C "$SLOT_E_WT" log --oneline | grep -q "recovery work"; then
-  fail "manager retry resumes the failed slot: recovery commit was reset away"
+elif ! worktree_head_matches "$SLOT_E_WT" "$RECOVERY_E2_HEAD"; then
+  fail "manager retry resumes the failed slot: recovery HEAD changed or could not be read"
 elif [[ "$(stub_install_count)" -ne $((BEFORE_E2 + 1)) ]]; then
   fail "manager retry resumes the failed slot: installer did not run exactly once on resume"
 else
   pass "manager retry resumes the failed slot: provisioned, recorded, branch untouched"
+fi
+
+# The same oracle must reject a real reset, not just accept the manager's
+# success message. This is the disposable slot created above, not user work.
+git -C "$SLOT_E_WT" reset --hard "${RECOVERY_E2_HEAD}^" >/dev/null
+CASE_E3_EXIT=0
+CASE_E3_OUT="$(worktree_head_matches "$SLOT_E_WT" "$RECOVERY_E2_HEAD" 2>&1)" || CASE_E3_EXIT=$?
+git -C "$SLOT_E_WT" reset --hard "$RECOVERY_E2_HEAD" >/dev/null
+if [[ "$CASE_E3_EXIT" -ne 1 || "$CASE_E3_OUT" != *"worktree HEAD changed:"* ]]; then
+  fail "recovery HEAD oracle: reset was not rejected (exit $CASE_E3_EXIT): $CASE_E3_OUT"
+elif ! worktree_head_matches "$SLOT_E_WT" "$RECOVERY_E2_HEAD"; then
+  fail "recovery HEAD oracle: restored commit was not accepted"
+else
+  pass "recovery HEAD oracle: reset rejected and exact recovery tip restored"
 fi
 
 # ── Case F: no authority → both paths skip ────────────────────────────────
@@ -522,6 +556,50 @@ elif [[ "$(git -C "$WT_J" rev-parse --abbrev-ref HEAD 2>/dev/null)" != "feat/sal
   fail "wrapper flag salad: worktree branch is not feat/salad"
 else
   pass "wrapper flag salad: destination resolved from combined/attached flags"
+fi
+
+# ── Case K: wrapper with a RELATIVE destination ───────────────────────────
+# WORKTREE_PROTOCOL.md documents `bash scripts/worktree-add.sh -b <branch>
+# .worktrees/<short-slot> origin/main`. The installer runs after
+# `cd "$NEW_WT"`, so a relative destination must be pinned to an absolute path
+# before the installer path is derived, or provisioning fails on every fresh
+# clone that follows the documented usage.
+WT_K_REL=".worktrees/wt-k"
+WT_K="${AGENT_ONE}/${WT_K_REL}"
+BEFORE_K="$(stub_install_count)"
+CASE_K_EXIT=0
+CASE_K_OUT="$(cd "$AGENT_ONE" && CDPATH=. bash "$WRAPPER" -b "feature/wt-k" "$WT_K_REL" 2>&1)" || CASE_K_EXIT=$?
+HOOKS_K="$(hooks_dir_of "$WT_K")"
+INSTALLED_K="$HOOKS_K/pre-push"
+INSTALLED_COMMIT_K="$HOOKS_K/pre-commit"
+
+if [[ "$CASE_K_EXIT" -ne 0 ]]; then
+  fail "wrapper relative destination: exited $CASE_K_EXIT: $CASE_K_OUT"
+elif [[ ! -d "$WT_K" ]]; then
+  fail "wrapper relative destination: destination worktree was not created at $WT_K"
+elif [[ "$HOOKS_K" != */wt-k/.githooks ]]; then
+  fail "wrapper relative destination: hooks dir is $HOOKS_K, expected the tree's own .githooks"
+elif ! installed_matches_authority "$INSTALLED_K" "$WT_K/hooks/pre-push"; then
+  fail "wrapper relative destination: installed pre-push does not match hooks/pre-push"
+elif [[ ! -x "$INSTALLED_COMMIT_K" ]]; then
+  fail "wrapper relative destination: installed pre-commit is missing or not executable"
+elif [[ "$(git -C "$WT_K" config --get core.hooksPath)" != ".githooks" ]]; then
+  fail "wrapper relative destination: core.hooksPath is not the installer-managed relative value"
+elif [[ "$(stub_install_count)" -ne $((BEFORE_K + 1)) ]]; then
+  fail "wrapper relative destination: installer did not run exactly once"
+else
+  pass "wrapper relative destination: documented .worktrees/<slot> usage provisions hooks"
+fi
+
+# A path after -- can begin with a dash. The wrapper must use the same
+# destination as Git, regardless of cd's option parsing or CDPATH.
+WT_L="${AGENT_ONE}/-wt-l"
+if (cd "$AGENT_ONE" && CDPATH=. bash "$WRAPPER" -b feature/wt-l -- -wt-l HEAD) &&
+  installed_matches_authority "$WT_L/.githooks/pre-push" "$WT_L/hooks/pre-push" &&
+  [[ -x "$WT_L/.githooks/pre-commit" ]]; then
+  pass "wrapper relative destination: leading hyphen after -- provisions hooks"
+else
+  fail "wrapper relative destination: leading hyphen after -- failed"
 fi
 
 echo ""

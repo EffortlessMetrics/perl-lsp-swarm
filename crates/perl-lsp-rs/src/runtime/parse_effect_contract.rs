@@ -570,7 +570,7 @@ static PARSE_EFFECT_SINKS_V1: &[ParseEffectSinkRowV1] = &[
         sink_local_subject: "WorkspaceIndex file/fact entries crossed with typed non-zero SourceCommit",
         store: SinkStoreV1::WORKSPACE_INDEX,
         owns_mutation_sites: true,
-        mutation_boundary: "external: WorkspaceIndex::index_live_file returning SourceCommitOutcome \
+        mutation_boundary: "external: WorkspaceIndex::index_live_file and index_live_file_with_guard authorizing SourceCommitOutcome \
             {Accepted,NoOp,RejectedStale,Failed} -- atomic publication authority stays \
             #8619/#8642; this contract references it and does not reimplement it",
         currentness_comparison: CurrentnessComparisonV1::ExternalOwnedCurrentness,
@@ -872,22 +872,23 @@ const CALL_SITE_LEDGER: &[CallSiteLedgerEntry] = &[
     CallSiteLedgerEntry {
         file: "crates/perl-lsp-rs/src/runtime/text_sync.rs",
         needle: "self.commit_parse_effect_if_current(&ticket",
-        expected_count: 5,
+        // #18120 adds the workspace and no-workspace accepted-save consumer
+        // refresh routes. Both retain the documented compatibility precheck;
+        // neither claims a new atomic sink boundary.
+        expected_count: 7,
         effect_id: "compat.legacy-generic-callback-helper",
     },
+    // A deferred open and a deferred change each hand back a transition
+    // guard after validating both the document instance and generation.
     CallSiteLedgerEntry {
         file: "crates/perl-lsp-rs/src/runtime/text_sync.rs",
-        needle: "= commit_parse_effect_if_current(",
+        needle: "commit_parse_effect_if_current(\n                                        &documents_for_task,",
         expected_count: 1,
         effect_id: "compat.legacy-generic-callback-helper",
     },
-    // #13183 moved the open-path free-function invocation inside a scoped
-    // `indexing_transition_lock` block, so its binding no longer sits on the
-    // call expression. The mutation site is unchanged and stays ratcheted on
-    // its own argument shape.
     CallSiteLedgerEntry {
         file: "crates/perl-lsp-rs/src/runtime/text_sync.rs",
-        needle: "commit_parse_effect_if_current(\n                                &documents_for_task,",
+        needle: "commit_parse_effect_if_current(\n                                    &documents_for_task,",
         expected_count: 1,
         effect_id: "compat.legacy-generic-callback-helper",
     },
@@ -989,7 +990,7 @@ const CALL_SITE_LEDGER: &[CallSiteLedgerEntry] = &[
     // #11301 text-level caller scan for actual index_live_file call sites.
     CallSiteLedgerEntry {
         file: "crates/perl-lsp-rs/src/runtime/text_sync.rs",
-        needle: concat!(".index_live", "_file("),
+        needle: concat!(".index_live", "_file_with_guard("),
         expected_count: 2,
         effect_id: "workspace-index.live-contribution-replacement",
     },
@@ -1075,9 +1076,10 @@ const CALL_SITE_LEDGER: &[CallSiteLedgerEntry] = &[
     CallSiteLedgerEntry {
         file: "crates/perl-lsp-rs/src/runtime/workspace.rs",
         needle: "textDocument/publishDiagnostics",
-        // One production publication site and three assertions in the
-        // scoped-configuration regression test below it.
-        expected_count: 4,
+        // One production publication site, three assertions in the
+        // scoped-configuration regression test below it, and one in the
+        // pulled resolver-toggle refresh test (#17444).
+        expected_count: 5,
         effect_id: "diagnostics.parser-outbound-publication",
     },
     // Coordinator module-level lifecycle routes. Comment-stripped counting:

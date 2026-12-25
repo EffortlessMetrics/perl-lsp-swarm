@@ -646,6 +646,7 @@ impl Channel {
 
 /// The mechanical population derived from the working tree.
 #[derive(Debug, Default, Serialize)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq))]
 pub struct Discovered {
     pub producers: Vec<DiscoveredProducer>,
     /// Files that construct `CompletionItem` values.
@@ -1225,6 +1226,15 @@ fn scanned_files(root: &Path) -> Result<Vec<String>> {
     Ok(files)
 }
 
+// Test discovery also reads private copied repositories. Hooks may export an
+// index or object directory that takes precedence over the selected root.
+fn discovery_git() -> Command {
+    let git = Command::new("git");
+    #[cfg(test)]
+    let git = xtask::git_environment::isolate(git);
+    git
+}
+
 /// Untracked, non-ignored `.rs` paths under the scan roots.
 fn untracked_scan_root_files(root: &Path) -> Result<Vec<String>> {
     // Two queries, because `--exclude-standard` hides `.gitignore`d paths and
@@ -1239,7 +1249,7 @@ fn untracked_scan_root_files(root: &Path) -> Result<Vec<String>> {
         ["ls-files", "-z", "--others", "--exclude-standard"].as_slice(),
         ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"].as_slice(),
     ] {
-        let output = Command::new("git")
+        let output = discovery_git()
             .arg("-C")
             .arg(root)
             .args(args)
@@ -1270,7 +1280,7 @@ fn untracked_scan_root_files(root: &Path) -> Result<Vec<String>> {
 
 /// Repository-tracked paths, so discovery matches what review can see.
 fn tracked_files(root: &Path) -> Result<Vec<String>> {
-    let output = Command::new("git")
+    let output = discovery_git()
         .arg("-C")
         .arg(root)
         .args(["ls-files", "-z"])
@@ -1486,7 +1496,7 @@ where
     T: Clone,
     P: Clone,
 {
-    if !items.iter().any(|item| gated(item)) {
+    if !items.iter().any(&gated) {
         return;
     }
     let original = std::mem::take(items);
@@ -3441,6 +3451,7 @@ mod tests {
     )]
 
     use super::*;
+    use std::sync::OnceLock;
 
     /// The checked-in ledger exactly as it sits on disk, reconciled against the
     /// real tree. Only the two `checked_in_*` tests want this: they are the
@@ -3448,13 +3459,20 @@ mod tests {
     /// for them the committed `source_digest` is the subject, not a
     /// precondition.
     fn checked_in_fixture() -> (Ledger, Discovered) {
-        let root = project_root().expect("project root");
-        let ledger = load(&root).expect("ledger parses");
-        let discovered = discover(&root).expect("discovery runs");
-        (ledger, discovered)
+        checked_in_fixture_at(&project_root().expect("project root"))
     }
 
-    /// The valid fixture every other test builds on: the checked-in ledger with
+    fn checked_in_fixture_at(root: &Path) -> (Ledger, Discovered) {
+        read_fixture(root, &OnceLock::new())
+    }
+
+    fn read_fixture(root: &Path, source: &OnceLock<Discovered>) -> (Ledger, Discovered) {
+        let ledger = load(root).expect("ledger parses");
+        let discovered = source.get_or_init(|| discover(root).expect("discovery runs"));
+        (ledger, discovered.clone())
+    }
+
+    /// The live fixture for positive controls and digest tests: the checked-in ledger with
     /// `source_digest` rebound to current discovery. Each negative test below
     /// corrupts it in memory along one intended falsifier axis and proves the
     /// validator refuses it for that reason — so a passing `check` means the
@@ -3474,9 +3492,108 @@ mod tests {
     /// its own dedicated control in `refuses_a_source_change_without_a_re_audit`,
     /// and the row axes become reachable instead of masked.
     fn fixture() -> (Ledger, Discovered) {
-        let (mut ledger, discovered) = checked_in_fixture();
+        rebound(checked_in_fixture())
+    }
+
+    fn mutation_fixture() -> (Ledger, Discovered) {
+        // These cases mutate only their own in-memory values. Share one real
+        // source scan within this test binary and reload the ledger per case.
+        static SOURCE: OnceLock<Discovered> = OnceLock::new();
+        rebound(read_fixture(&project_root().expect("project root"), &SOURCE))
+    }
+
+    fn rebound((mut ledger, discovered): (Ledger, Discovered)) -> (Ledger, Discovered) {
         ledger.source_digest.clone_from(&discovered.source_digest);
         (ledger, discovered)
+    }
+
+    #[test]
+    fn mutation_fixtures_isolate_source_and_ledger_edits() -> Result<()> {
+        let (mut ledger, mut source) = mutation_fixture();
+        let digest = source.source_digest.clone();
+        ledger.producers.clear();
+        source.producers.clear();
+        source.source_digest.clear();
+
+        let (next_ledger, next_source) = mutation_fixture();
+        if next_source.source_digest != digest
+            || next_source.producers.is_empty()
+            || next_ledger.producers.is_empty()
+        {
+            bail!("mutation escaped its private completion fixture");
+        }
+        validate(&next_ledger, &next_source)
+            .context("next mutation starts from the valid fixture")?;
+
+        // Reuse the exact refusal oracles, including their positive setup.
+        let probes: [fn(); 3] = [
+            a_glob_provider_import_is_refused,
+            refuses_an_append_after_finalization,
+            refuses_a_construction_only_row_with_no_reason,
+        ];
+        for reverse in [false, true] {
+            let mut order = probes;
+            if reverse {
+                order.reverse();
+            }
+            for probe in order {
+                probe();
+            }
+            let (fresh, observed) = mutation_fixture();
+            if observed != next_source {
+                bail!("mutation changed the shared completion discovery");
+            }
+            validate(&fresh, &observed).context("mutation order left a stale fixture")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn primed_mutations_cannot_mask_shipped_source_drift() -> Result<()> {
+        let (_, baseline) = mutation_fixture();
+        let root = project_root()?;
+        let original = copy_completion_inputs(&root, &baseline)?;
+        let changed = copy_completion_inputs(&root, &baseline)?;
+        let path =
+            changed.path().join("crates/perl-lsp-rs-core/src/providers/dancer2/completion.rs");
+        let mut source = fs::read_to_string(&path)?;
+        source.push_str("\nconst COMPLETION_DRIFT_PROBE: u8 = 1;\n");
+        fs::write(path, source)?;
+
+        let (ledger, before) = checked_in_fixture_at(original.path());
+        validate(&ledger, &before).context("unchanged checkout")?;
+        let (stale, after) = checked_in_fixture_at(changed.path());
+        if before.source_digest != baseline.source_digest
+            || before.source_digest == after.source_digest
+            || ledger.source_digest != stale.source_digest
+        {
+            bail!("the live reader must observe each checkout with its unchanged ledger");
+        }
+        refuses(&stale, &after, "current source_digest");
+        Ok(())
+    }
+
+    fn copy_completion_inputs(root: &Path, source: &Discovered) -> Result<tempfile::TempDir> {
+        let copy = tempfile::tempdir()?;
+        for rel in source.source_files.iter().map(String::as_str).chain([LEDGER_PATH]) {
+            let target = copy.path().join(rel);
+            let Some(parent) = target.parent() else {
+                bail!("missing directory for completion input {rel}");
+            };
+            fs::create_dir_all(parent)?;
+            fs::copy(root.join(rel), target)?;
+        }
+        // Discovery enumerates tracked inputs. Keep both indexes private to this test.
+        for args in [["init", "--quiet"].as_slice(), &["add", "--force", "--", "."]] {
+            let status = xtask::git_environment::isolate(Command::new("git"))
+                .current_dir(copy.path())
+                .args(args)
+                .status()?;
+            if !status.success() {
+                bail!("setting up completion inputs with git {args:?} failed: {status}");
+            }
+        }
+        Ok(copy)
     }
 
     /// Guards the rebinding above. If someone reverts `fixture` to hand back the
@@ -3721,7 +3838,7 @@ mod tests {
 
     #[test]
     fn refuses_a_producer_with_no_row() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let removed = ledger.producers.remove(0);
         refuses(&ledger, &discovered, &format!("`{}`", removed.id));
         refuses(&ledger, &discovered, "has no row for it");
@@ -3729,7 +3846,7 @@ mod tests {
 
     #[test]
     fn refuses_a_row_naming_a_producer_the_source_dropped() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let mut ghost = ledger.producers[0].clone();
         ghost.id = format!("{}::ghost_producer", CORE_TEST_MODULE);
         ledger.producers.push(ghost);
@@ -3738,7 +3855,7 @@ mod tests {
 
     #[test]
     fn refuses_a_duplicate_producer_row() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let duplicate = ledger.producers[0].clone();
         ledger.producers.push(duplicate);
         refuses(&ledger, &discovered, "duplicate producer id");
@@ -3754,21 +3871,21 @@ mod tests {
 
     #[test]
     fn refuses_a_controller_as_implementation_owner() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         ledger.producers[0].migration_owner = "#8969".to_string();
         refuses(&ledger, &discovered, "as its migration owner");
     }
 
     #[test]
     fn refuses_a_row_with_no_owner() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         ledger.producers[0].migration_owner = "the completion team".to_string();
         refuses(&ledger, &discovered, "must name a `migration_owner` issue");
     }
 
     #[test]
     fn refuses_permanent_compatibility_without_a_reviewed_reason() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let row = row_mut(&mut ledger, |row| row.rank == RankDisposition::CompatibilityWithExit);
         row.rank = RankDisposition::CompatibilityPermanentReviewed;
         refuses(&ledger, &discovered, "records no `reviewed_reason`");
@@ -3776,7 +3893,7 @@ mod tests {
 
     #[test]
     fn refuses_a_producer_outside_the_shared_finalizer() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let row = row_mut(&mut ledger, |row| {
             row.finalizer_route == FinalizerRoute::CompatibilityAdapterBeforeSharedFinalizer
         });
@@ -3786,28 +3903,28 @@ mod tests {
 
     #[test]
     fn refuses_an_unidentified_candidate() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         ledger.producers[0].identity = IdentityDisposition::UnidentifiedForbidden;
         refuses(&ledger, &discovered, "cannot reach merge");
     }
 
     #[test]
     fn refuses_an_edit_with_no_owner() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         ledger.producers[0].insertion_plan = InsertionDisposition::ConflictingOrUnowned;
         refuses(&ledger, &discovered, "an edit with no owner");
     }
 
     #[test]
     fn refuses_unestablished_evidence() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         ledger.producers[0].evidence = EvidenceDisposition::UnknownForbidden;
         refuses(&ledger, &discovered, "unestablished evidence");
     }
 
     #[test]
     fn refuses_unclassified_rank() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         ledger.producers[0].rank = RankDisposition::UnclassifiedForbidden;
         refuses(&ledger, &discovered, "rank behavior must be classified");
     }
@@ -3846,7 +3963,7 @@ mod tests {
     /// it server-authored metadata is how a label becomes "identity".
     #[test]
     fn refuses_stable_metadata_identity_for_a_resolved_candidate() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let row =
             row_mut(&mut ledger, |row| row.candidate_class == CandidateClass::WorkspaceSymbol);
         row.identity = IdentityDisposition::StableMetadataCandidate;
@@ -3857,7 +3974,7 @@ mod tests {
     /// path calls is exactly the drift this inventory refuses to normalize.
     #[test]
     fn refuses_a_declared_reach_the_call_site_contradicts() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let row = row_mut(&mut ledger, |row| row.id.ends_with("add_dancer2_keyword_completions"));
         row.reached_by = ENTRY_POINTS.iter().map(|e| (*e).to_string()).collect();
         row.route_divergence_owner = None;
@@ -3867,7 +3984,7 @@ mod tests {
 
     #[test]
     fn refuses_an_unowned_route_divergence() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let row = row_mut(&mut ledger, |row| row.id.ends_with("add_dancer2_keyword_completions"));
         row.route_divergence_owner = None;
         row.route_divergence_note = None;
@@ -3876,7 +3993,7 @@ mod tests {
 
     #[test]
     fn refuses_a_provider_seam_row_that_drops_an_entry_point() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let row = row_mut(&mut ledger, |row| row.reach_evidence == ReachEvidence::ProviderSeam);
         row.reached_by = vec!["handle_completion".to_string()];
         refuses(&ledger, &discovered, "must list all of");
@@ -3884,7 +4001,7 @@ mod tests {
 
     #[test]
     fn refuses_an_unreachable_row_with_no_reason() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let row = row_mut(&mut ledger, |row| row.reach_evidence == ReachEvidence::Unreachable);
         row.unreachable_reason = None;
         refuses(&ledger, &discovered, "gives no `unreachable_reason`");
@@ -3892,7 +4009,7 @@ mod tests {
 
     #[test]
     fn refuses_a_dead_row_that_came_back_into_service() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let row = row_mut(&mut ledger, |row| {
             row.id.ends_with("CompletionProvider::get_completions_with_path")
                 && !row.id.ends_with("cancellable")
@@ -3907,7 +4024,7 @@ mod tests {
 
     #[test]
     fn refuses_a_construction_only_row_for_a_file_that_produces() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let producing = discovered
             .producer_files
             .iter()
@@ -3927,14 +4044,14 @@ mod tests {
     /// file-completion producers stayed out of the first ledger.
     #[test]
     fn refuses_an_undeclared_delegated_module() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         ledger.delegations.retain(|row| row.module != "dancer2");
         refuses(&ledger, &discovered, "has no `[[delegations]]` row");
     }
 
     #[test]
     fn refuses_a_delegation_row_for_a_scanned_module() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         ledger
             .delegations
             .push(DelegationRow { module: "htmx".to_string(), reason: "stale".to_string() });
@@ -3943,7 +4060,7 @@ mod tests {
 
     #[test]
     fn refuses_a_delegation_row_nothing_reaches() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         ledger.delegations.push(DelegationRow {
             module: "nonexistent_module".to_string(),
             reason: "stale".to_string(),
@@ -4274,7 +4391,7 @@ mod tests {
             "no scan root may satisfy the glob sentinel"
         );
 
-        let (mut ledger, mut discovered) = fixture();
+        let (mut ledger, mut discovered) = mutation_fixture();
         discovered.provider_references.insert(
             GLOB_PROVIDER_IMPORT.to_string(),
             BTreeSet::from(["crates/perl-lsp-rs-core/src/providers/completion/mod.rs".to_string()]),
@@ -4338,7 +4455,7 @@ mod tests {
 
     #[test]
     fn refuses_an_empty_limitations_field() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         ledger.producers[0].limitations = "   ".to_string();
         refuses(&ledger, &discovered, "records no `limitations`");
     }
@@ -4347,7 +4464,7 @@ mod tests {
     /// mutated ledger: the hazard is in source, not in the authored rows.
     #[test]
     fn refuses_an_append_after_finalization() {
-        let (_, mut discovered) = fixture();
+        let (_, mut discovered) = mutation_fixture();
         discovered.post_finalizer_appends.push("handle_completion".to_string());
         let error = match validate_no_post_finalizer_append(&discovered) {
             Ok(()) => panic!("post-finalizer append was not refused"),
@@ -4806,7 +4923,7 @@ mod tests {
     /// A repeated entry point cannot inflate a row's route count.
     #[test]
     fn refuses_a_repeated_entry_point_in_reached_by() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let row = ledger
             .producers
             .iter_mut()
@@ -5113,7 +5230,7 @@ mod tests {
     /// the rule under test.
     #[test]
     fn refuses_a_construction_only_row_with_no_reason() {
-        let (mut ledger, mut discovered) = fixture();
+        let (mut ledger, mut discovered) = mutation_fixture();
         let path = "crates/perl-lsp-rs-core/src/providers/completion/completion/builds_only.rs";
         discovered.construction_files.insert(path.to_string());
         assert!(
@@ -5374,7 +5491,7 @@ mod tests {
     #[test]
     fn refuses_erasing_a_producer_disposition() {
         let root = project_root().expect("project root");
-        let (_, discovered) = fixture();
+        let (_, discovered) = mutation_fixture();
         for field in ["identity", "insertion_plan", "evidence", "rank"] {
             // Reloaded per iteration for a clean row set, so it needs the same
             // digest rebinding `fixture` does — otherwise this control refuses
@@ -5407,7 +5524,7 @@ mod tests {
     /// its own to record.
     #[test]
     fn refuses_a_seam_carrying_producer_dispositions() {
-        let (mut ledger, discovered) = fixture();
+        let (mut ledger, discovered) = mutation_fixture();
         let row = ledger
             .producers
             .iter_mut()

@@ -14,7 +14,7 @@ use super::{
     NonZeroU32, Ordering, Parser, Value,
     diagnostics_sink::{PushDiagnosticIdentity, PushDiagnosticsDisposition},
     document_symbols_sink::DocumentSymbolIdentity as SymbolsIdentity,
-    json, parse_worker, source_path_from_uri,
+    json, parse_worker,
 };
 use crate::protocol::invalid_params;
 use crate::state::{DegradationTier, FIRST_ACCEPTED_DOCUMENT_GENERATION, ParsedSnapshot};
@@ -558,21 +558,31 @@ impl LspServer {
                         // so held work from a prior open cannot commit here
                         // (reopen ABA), and a newer edit advances the numeric
                         // past `FIRST_ACCEPTED_DOCUMENT_GENERATION`.
-                        let committed = {
-                            let _transition = indexing_transition_lock.lock();
-                            commit_parse_effect_if_current(
-                                &documents_for_task,
-                                &normalized_uri_owned,
-                                FIRST_ACCEPTED_DOCUMENT_GENERATION.get(),
-                                &generation,
+                        // Avoid preparing work that was superseded in the queue.
+                        // The guarded check below still owns publication.
+                        let committed = if document_generation_still_current(
+                            &documents_for_task,
+                            &normalized_uri_owned,
+                            FIRST_ACCEPTED_DOCUMENT_GENERATION.get(),
+                            &generation,
+                        ) {
+                            workspace_index.index_live_file_with_guard(
+                                url,
+                                text_owned,
+                                SourceCommit::new(FIRST_ACCEPTED_DOCUMENT_GENERATION),
                                 || {
-                                    workspace_index.index_live_file(
-                                        url,
-                                        text_owned,
-                                        SourceCommit::new(FIRST_ACCEPTED_DOCUMENT_GENERATION),
+                                    let transition = indexing_transition_lock.lock();
+                                    commit_parse_effect_if_current(
+                                        &documents_for_task,
+                                        &normalized_uri_owned,
+                                        FIRST_ACCEPTED_DOCUMENT_GENERATION.get(),
+                                        &generation,
+                                        || transition,
                                     )
                                 },
                             )
+                        } else {
+                            None
                         };
                         match committed {
                             Some(SourceCommitOutcome::Accepted | SourceCommitOutcome::NoOp) => {
@@ -767,12 +777,13 @@ impl LspServer {
                 let existing_doc =
                     documents.get(&normalized_uri).or_else(|| documents.get(uri)).cloned();
 
-                // LSP requires didChange only for opened documents. If we don't
-                // have a document and receive ranged edits, applying them against
-                // an empty buffer can corrupt state. Ignore this notification and
-                // wait for didOpen (or a full-document replace change).
-                if existing_doc.is_none() && changes.iter().all(|c| c.get("range").is_some()) {
-                    tracing::warn!("Ignoring ranged didChange for unopened document {}", uri);
+                // LSP requires didChange only for opened documents (#10254).
+                // Applying any change — ranged or full — for a document we
+                // never opened would fabricate state from an empty buffer
+                // and publish answers for a document the client never
+                // opened. Ignore the notification and wait for didOpen.
+                if existing_doc.is_none() {
+                    tracing::warn!("Ignoring didChange for unopened document {}", uri);
                     return Ok(());
                 }
 
@@ -1185,6 +1196,7 @@ impl LspServer {
                         next_gen,
                         Arc::clone(&generation_handle),
                         Arc::clone(&text_arc),
+                        allow_same_version,
                     );
                     if enqueue_result.is_ok() {
                         documents.insert(normalized_uri.clone(), doc_state);
@@ -1535,6 +1547,7 @@ impl LspServer {
                     generation: next_gen,
                     snapshot,
                     text: Arc::from(text.as_str()),
+                    refresh_consumers_after_index: allow_same_version,
                     // No worker, no queue, no `finish()` settle hook on
                     // this path -- `run_post_parse_side_effects` must keep
                     // firing `notify_parse_complete` itself. See
@@ -1663,40 +1676,59 @@ impl LspServer {
                 let expected_generation = ticket.generation;
                 let document_instance = Arc::clone(&ticket.document_instance);
                 let task_counter = Arc::clone(&self.pending_index_task_count);
+                let indexing_transition_lock = Arc::clone(&self.indexing_transition_lock);
+                #[cfg(test)]
+                let indexing_commit_gate = Arc::clone(&self.indexing_commit_gate);
+                #[cfg(test)]
+                let prepared_gate = Arc::clone(&self.live_index_prepared_gate);
                 let settle_notified_by_worker = ticket.settle_notified_by_worker;
                 task_counter.fetch_add(1, Ordering::SeqCst);
 
                 let task = move || {
-                    // The SAME sanctioned oracle, called at THIS task's
-                    // own (much later) commit boundary -- see
-                    // `commit_parse_effect_if_current`.
-                    let indexed = commit_parse_effect_if_current(
-                        &documents_for_task,
-                        &normalized_uri_owned,
-                        expected_generation,
-                        &document_instance,
-                        || {
-                            // #11305: live workspace-source commits cross the
-                            // typed API with a non-zero owner generation; raw
-                            // zero is structurally unrepresentable here.
-                            match NonZeroU32::new(expected_generation) {
-                                Some(commit_generation) => workspace_index.index_live_file(
-                                    url,
-                                    doc_content,
-                                    SourceCommit::new(commit_generation),
-                                ),
-                                None => {
-                                    tracing::warn!(
-                                        uri = %uri_owned,
-                                        "Refusing zero-generation live source commit"
-                                    );
-                                    SourceCommitOutcome::Failed(
-                                        "zero generation is not a live commit identity".to_string(),
-                                    )
-                                }
-                            }
-                        },
-                    );
+                    // Build the private candidate first. The owner guard returned
+                    // by this callback spans the actual write, so close either
+                    // evicts the result or prevents the commit altogether.
+                    let indexed = match NonZeroU32::new(expected_generation) {
+                        // Skip queued work cheaply. This precheck does not authorize a write.
+                        Some(_)
+                            if !document_generation_still_current(
+                                &documents_for_task,
+                                &normalized_uri_owned,
+                                expected_generation,
+                                &document_instance,
+                            ) =>
+                        {
+                            None
+                        }
+                        Some(generation) => workspace_index.index_live_file_with_guard(
+                            url,
+                            doc_content,
+                            SourceCommit::new(generation),
+                            || {
+                                #[cfg(test)]
+                                crate::runtime::readiness::notify_indexing_commit_gate(
+                                    &prepared_gate,
+                                );
+                                let transition = indexing_transition_lock.lock();
+                                commit_parse_effect_if_current(
+                                    &documents_for_task,
+                                    &normalized_uri_owned,
+                                    expected_generation,
+                                    &document_instance,
+                                    || {
+                                        #[cfg(test)]
+                                        crate::runtime::readiness::notify_indexing_commit_gate(
+                                            &indexing_commit_gate,
+                                        );
+                                        transition
+                                    },
+                                )
+                            },
+                        ),
+                        None => Some(SourceCommitOutcome::Failed(
+                            "zero generation is not a live commit identity".to_string(),
+                        )),
+                    };
                     // Active-document readiness for this edit's generation
                     // is minted by the readiness state machine (#11675) when
                     // its required core effects attach -- not by this
@@ -1726,14 +1758,29 @@ impl LspServer {
                         coordinator_clone.notify_parse_complete(&uri_owned);
                     }
                     task_counter.fetch_sub(1, Ordering::SeqCst);
+                    matches!(
+                        indexed,
+                        Some(SourceCommitOutcome::Accepted | SourceCommitOutcome::NoOp)
+                    )
                 };
 
-                match tokio::runtime::Handle::try_current() {
-                    Ok(handle) => {
-                        handle.spawn_blocking(task);
+                if ticket.refresh_consumers_after_index {
+                    // Already on the off-lock parse worker for ordinary saves.
+                    // Keep the accepted ticket's index commit before its consumer
+                    // refresh; spawning another task would reopen the gap.
+                    if task() {
+                        self.commit_parse_effect_if_current(&ticket, || {
+                            self.refresh_diagnostics_after_watched_change();
+                        });
                     }
-                    Err(_) => {
-                        task();
+                } else {
+                    match tokio::runtime::Handle::try_current() {
+                        Ok(handle) => {
+                            handle.spawn_blocking(task);
+                        }
+                        Err(_) => {
+                            task();
+                        }
                     }
                 }
 
@@ -1770,6 +1817,11 @@ impl LspServer {
         self.commit_parse_effect_if_current(&ticket, || {
             self.publish_diagnostics_debounced(&ticket.uri);
         });
+        if ticket.refresh_consumers_after_index {
+            self.commit_parse_effect_if_current(&ticket, || {
+                self.refresh_diagnostics_after_watched_change();
+            });
+        }
     }
 
     /// The ONLY sanctioned way to commit a deferred post-parse side effect.

@@ -14,10 +14,15 @@ use std::path::{Path, PathBuf};
 
 mod allocation_tracker;
 mod cli;
+use xtask::git_environment;
+#[cfg(test)]
+#[path = "../tests/git_test_support.rs"]
+mod git_test_support;
 mod tasks;
 #[cfg(test)]
 mod test_support;
 mod types;
+use tasks::cargo_failure_digest;
 #[cfg(feature = "legacy")]
 use tasks::corpus;
 use tasks::dead_code::{DeadCodeConfig, DeadCodeMode};
@@ -54,23 +59,23 @@ use tasks::{
     kwalitee_namespace_inventory, layer_check, lsp_318_claims, lsp_318_matrix, lsp_ux_smoke,
     memory_trends, merge_ready, methodology_gate, metrics, module_train, module_train_live,
     native_critic, native_format, native_neovim_train, native_product_surface, native_tooling,
-    oneliner_capability_matrix, oracle_fixture_manifest, oracle_receipt_schema, oracle_runner,
-    parse_rust, parser_corpus_sweep, parser_matrix, parser_ratchet, perl_core_harness,
-    perl_corpus_train, perl_kwalitee, populate_book, pre_push_plan, prep_crates_io_launch,
-    product_health_rail_contract, product_health_status, protocol_type_substrate_matrix,
-    provider_confidence_matrix, provider_promotion_ledger, publication_facts, publish,
-    publish_closure, publish_manifest_check, publish_receipts, quality_baseline, quality_gate,
-    queue_health, queue_snapshot, quickorm_api_matrix, receipts, release, release_artifact_check,
-    release_candidate_artifacts, release_evidence, release_notes, release_trust_invariants,
-    release_turnkey, repo_hygiene, repository_topology, ripr_evidence, rust_small_proof, seam_diff,
-    semantic_inline_next_edit, semantic_inline_receipts, semantic_scorecard,
-    semantic_shadow_compare, semantic_token_classes, session_receipt, shadow_parity,
-    srp_microcrates, standalone_diagnostics, standalone_vectors, supported_editor_inline_smoke,
-    swarm_agent_roster, swarm_summary, sync_release_docs, targeted_checks, test, test_lsp,
-    train_edge_contract, unwired_scan, update_homebrew, update_status, ux_regression_receipt,
-    ux_scorecard, validate_workspace_exclusions, workflow_authority_inventory,
-    workflow_policy_lint, workflow_trigger_lint, workspace_symbol_classes, worktree_allocator,
-    worktrees, writer_admission,
+    no_publish_side_effects, oneliner_capability_matrix, oracle_fixture_manifest,
+    oracle_receipt_schema, oracle_runner, parse_rust, parser_corpus_sweep, parser_matrix,
+    parser_ratchet, perl_core_harness, perl_corpus_train, perl_kwalitee, populate_book,
+    pre_push_plan, prep_crates_io_launch, product_health_rail_contract, product_health_status,
+    protocol_type_substrate_matrix, provider_confidence_matrix, provider_promotion_ledger,
+    publication_facts, publish, publish_closure, publish_manifest_check, publish_receipts,
+    quality_baseline, quality_gate, queue_health, queue_snapshot, quickorm_api_matrix, receipts,
+    release, release_artifact_check, release_candidate_artifacts, release_evidence, release_notes,
+    release_trust_invariants, release_turnkey, repo_hygiene, repository_topology, ripr_evidence,
+    rust_small_proof, seam_diff, semantic_inline_next_edit, semantic_inline_receipts,
+    semantic_scorecard, semantic_shadow_compare, semantic_token_classes, session_receipt,
+    shadow_parity, srp_microcrates, standalone_diagnostics, standalone_vectors,
+    supported_editor_inline_smoke, swarm_agent_roster, swarm_summary, sync_release_docs,
+    targeted_checks, test, test_lsp, train_edge_contract, unwired_scan, update_homebrew,
+    update_status, ux_regression_receipt, ux_scorecard, validate_workspace_exclusions,
+    workflow_authority_inventory, workflow_policy_lint, workflow_trigger_lint,
+    workspace_symbol_classes, worktree_allocator, worktrees, writer_admission,
 };
 #[cfg(feature = "parser-tasks")]
 use tasks::{bindings, compare_parsers, highlight};
@@ -418,6 +423,20 @@ enum Commands {
         check: bool,
     },
 
+    /// Validate a `no_publish_side_effects.v1` surface inventory against
+    /// caller-supplied release-topology bytes (#9414; self-consistent
+    /// projection, canonical admission out of scope).
+    #[command(name = "no-publish-side-effects")]
+    NoPublishSideEffects {
+        /// Path to the inventory JSON document.
+        #[arg(long)]
+        inventory: std::path::PathBuf,
+        /// Path to the caller-supplied release-topology.json artifact
+        /// (canonical admission out of scope).
+        #[arg(long)]
+        topology: std::path::PathBuf,
+    },
+
     /// Reconcile `policy/tree-sitter-compat-inventory.toml` against the real
     /// `perl-tree-sitter-compat` surface and project the inventory (#8880).
     #[command(name = "compat-inventory")]
@@ -568,6 +587,13 @@ enum Commands {
     SyncDivergence {
         #[command(subcommand)]
         command: SyncDivergenceCommand,
+    },
+
+    /// Deterministic publication-tree projection producer.
+    #[command(name = "publication-sync")]
+    PublicationSync {
+        #[command(subcommand)]
+        command: PublicationSyncCommand,
     },
 
     /// Issue Research / Plan Review Desk tooling (report-only audit, etc.).
@@ -917,6 +943,23 @@ enum Commands {
         check: bool,
     },
 
+    /// Render each non-success gate's failing tests, panic location and repro
+    /// command from a merge-gate shard summary and its per-gate logs.
+    GateFailureDigest {
+        /// Shard summary written by scripts/ci/run_gate_shard.py.
+        #[arg(long)]
+        summary: PathBuf,
+        /// Directory holding <gate>.log for each executed gate.
+        #[arg(long, default_value = "target/receipts/logs")]
+        logs: PathBuf,
+        /// Markdown destination; replaced, never appended to.
+        #[arg(long, default_value = "target/receipts/gate-failure-digest.md")]
+        out: PathBuf,
+        /// Also print the digest to stdout.
+        #[arg(long)]
+        print: bool,
+    },
+
     /// Report the RIPR suppression ledger's own lifecycle dates against today.
     ///
     /// Advisory: writes an artifact and always exits 0 on a readable ledger.
@@ -966,7 +1009,7 @@ enum Commands {
 
     /// Run benchmarks
     Bench {
-        /// Run specific benchmark
+        /// Run benchmark targets matching a Cargo name or glob pattern
         #[arg(long)]
         name: Option<String>,
 
@@ -1720,6 +1763,40 @@ enum Commands {
         out: PathBuf,
     },
 
+    /// Observe LIVE GitHub release-control enforcement, read-only (#9403).
+    ///
+    /// Distinguishes source policy from what GitHub's branch protection,
+    /// rulesets, environments, and release posture actually enforce right
+    /// now. Fails closed to `NOT_PROVEN` on anything it cannot conclusively
+    /// establish; never infers an unobserved half. Issues only `gh api` GET
+    /// reads — nothing here mutates a live setting.
+    #[command(name = "release-live-controls")]
+    ReleaseLiveControls {
+        /// Repository root used to resolve `policy/product-identity.toml`.
+        #[arg(long, default_value = ".")]
+        repo_root: PathBuf,
+
+        /// Explicit `owner/name` repositories, overriding the
+        /// product-identity defaults. May be repeated.
+        #[arg(long = "repository")]
+        repositories: Vec<String>,
+
+        /// Branch to observe. Explicit `--repository` targets default to
+        /// `main`; without an explicit repository, each configured subject
+        /// uses its contributor-topology branch (the development default or
+        /// the publication branch), which may differ per subject.
+        #[arg(long)]
+        branch: Option<String>,
+
+        /// Write the complete receipt as pretty JSON to this path.
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Emit the receipt as JSON to stdout instead of a human summary.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Enforce source-authority and instruction/data boundaries for the Zed
     /// agent stage packets.
     ZedTrain {
@@ -1898,11 +1975,21 @@ enum Commands {
     },
 
     /// Compose candidate, review, required-check, and protected-merge facts.
-    #[command(name = "gh-preflight")]
+    #[command(name = "gh-preflight", group(
+        clap::ArgGroup::new("target")
+            .required(true)
+            .args(["pr", "sha", "branch"])
+    ))]
     GhPreflight {
         /// Pull request number.
-        #[arg(long)]
-        pr: u64,
+        #[arg(long, conflicts_with_all = ["sha", "branch"])]
+        pr: Option<u64>,
+        /// Evaluate an exact commit SHA (policy contexts from `main`).
+        #[arg(long, conflicts_with_all = ["pr", "branch"])]
+        sha: Option<String>,
+        /// Evaluate a branch head (policy contexts from the same branch ref).
+        #[arg(long, conflicts_with_all = ["pr", "sha"])]
+        branch: Option<String>,
         /// Emit JSON only.
         #[arg(long)]
         json: bool,
@@ -2140,18 +2227,20 @@ enum Commands {
         version: String,
     },
 
-    /// Publish crates to crates.io
+    /// Non-publishing package rehearsal; does not establish release readiness
+    ///
+    /// Direct publication is disabled. Follow the reviewed release transaction
+    /// (#13768 / #6055) through `release-orchestration.yml`; see docs/release/RUNBOOK.md.
     PublishCrates {
-        /// Skip confirmation
-        #[arg(long)]
-        yes: bool,
-
-        /// Dry run (don't actually publish)
+        /// Dry run (nothing is published)
         #[arg(long)]
         dry_run: bool,
     },
 
-    /// Dispatch the "Publish to crates.io" workflow for a release
+    /// Legacy workflow dispatch request; does not verify publication or completion
+    ///
+    /// This helper does not supply sealed-handoff eligibility inputs. Use the
+    /// reviewed release transaction (#13768 / #6055); run correlation is #16799.
     PublishRelease {
         /// Release version (for example 0.x.y)
         version: String,
@@ -2194,16 +2283,11 @@ enum Commands {
         date: Option<String>,
     },
 
-    /// Publish VSCode extension to marketplace
-    PublishVscode {
-        /// Skip confirmation
-        #[arg(long)]
-        yes: bool,
-
-        /// PAT token for authentication
-        #[arg(long)]
-        token: Option<String>,
-    },
+    /// Refuse direct marketplace publication (workflow-gated)
+    ///
+    /// Direct local publication is disabled: the gated
+    /// `publish-extension.yml` workflow owns marketplace publication.
+    PublishVscode,
 
     /// Verify transitive normal-dep closure of published crates contains only publishable deps
     PublishClosure {
@@ -4929,6 +5013,76 @@ enum SyncDivergenceCommand {
 }
 
 #[derive(Subcommand)]
+enum PublicationSyncCommand {
+    /// Project `S` into `P`, build `J0`/`J`, and write the control packet.
+    Project {
+        /// Exact publication base commit (`R`).
+        #[arg(long)]
+        base: String,
+        /// Exact prepared swarm commit (`S`).
+        #[arg(long)]
+        source: String,
+        /// Reviewed input projection manifest (JSON).
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Blocker-free reconciliation ledger (JSON).
+        #[arg(long)]
+        ledger: PathBuf,
+        /// Reviewed commit message file for `J0`/`J`.
+        #[arg(long)]
+        message_file: PathBuf,
+        /// Output directory for packet, manifest, ledger, and receipt.
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Fixed author/committer name.
+        #[arg(long)]
+        author_name: String,
+        /// Fixed author/committer email.
+        #[arg(long)]
+        author_email: String,
+        /// Fixed author/committer timestamp (Unix seconds, UTC).
+        #[arg(long)]
+        timestamp: i64,
+    },
+    /// Verify an existing audited join `J` against its committed manifest.
+    VerifyJoin {
+        /// Exact publication base commit (`R`).
+        #[arg(long)]
+        base: String,
+        /// Exact prepared swarm commit (`S`).
+        #[arg(long)]
+        source: String,
+        /// Audited PR-head join (`J`).
+        #[arg(long)]
+        join: String,
+        /// Committed projection manifest (JSON).
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Expected projected tree (`P`).
+        #[arg(long)]
+        expected_tree: String,
+    },
+    /// Verify a landed wrapper merge `M`.
+    VerifyLanded {
+        /// Exact publication base commit (`R`).
+        #[arg(long)]
+        base: String,
+        /// Exact prepared swarm commit (`S`).
+        #[arg(long)]
+        source: String,
+        /// Audited PR-head join (`J`).
+        #[arg(long)]
+        join: String,
+        /// Landed wrapper merge (`M`).
+        #[arg(long)]
+        merge: String,
+        /// Current publication head; must equal `M`.
+        #[arg(long)]
+        master: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum IntegrationCommand {
     /// Emacs support train tooling: the exact-tree context engine (CTXENG
     /// #11756) over the stable emacs_train.v1 graph, the E01R revision
@@ -6022,6 +6176,9 @@ fn run_cli(cli: Cli) -> Result<()> {
         Commands::GenerateQuickormApiMatrix { check } => quickorm_api_matrix::run(check),
         Commands::OnelinerCapabilityMatrix { check } => oneliner_capability_matrix::run(check),
         Commands::RepoTopology { check } => repository_topology::run(check),
+        Commands::NoPublishSideEffects { inventory, topology } => {
+            no_publish_side_effects::run(inventory, topology)
+        }
         Commands::CompatInventory { check } => compat_inventory::run(check),
         Commands::KwaliteeInventory { check, scaffold, root } => {
             kwalitee_namespace_inventory::run(check, scaffold, root)
@@ -6107,6 +6264,52 @@ fn run_cli(cli: Cli) -> Result<()> {
                 paginated_fixture,
                 deterministic_clock,
             }),
+        },
+        Commands::PublicationSync { command } => match command {
+            PublicationSyncCommand::Project {
+                base,
+                source,
+                manifest,
+                ledger,
+                message_file,
+                out_dir,
+                author_name,
+                author_email,
+                timestamp,
+            } => tasks::publication_sync::project(tasks::publication_sync::ProjectConfig {
+                base,
+                source,
+                manifest,
+                ledger,
+                message_file,
+                out_dir,
+                author_name,
+                author_email,
+                timestamp,
+                working_directory: None,
+            }),
+            PublicationSyncCommand::VerifyJoin { base, source, join, manifest, expected_tree } => {
+                tasks::publication_sync::verify_join(tasks::publication_sync::VerifyJoinConfig {
+                    base,
+                    source,
+                    join,
+                    manifest,
+                    expected_tree,
+                    working_directory: None,
+                })
+            }
+            PublicationSyncCommand::VerifyLanded { base, source, join, merge, master } => {
+                tasks::publication_sync::verify_landed(
+                    tasks::publication_sync::VerifyLandedConfig {
+                        base,
+                        source,
+                        join,
+                        merge,
+                        master,
+                        working_directory: None,
+                    },
+                )
+            }
         },
         Commands::SyncDivergence { command } => match command {
             SyncDivergenceCommand::Check { source, boundary, target, ledger, receipt } => {
@@ -6227,6 +6430,14 @@ fn run_cli(cli: Cli) -> Result<()> {
         Commands::RiprSuppressionAudit { suppressions, out, json, print } => {
             ripr_evidence::ripr_suppression_audit(&suppressions, &out, &json, print)
         }
+        Commands::GateFailureDigest { summary, logs, out, print } => {
+            cargo_failure_digest::run(cargo_failure_digest::GateFailureDigestConfig {
+                summary,
+                logs,
+                out,
+                print,
+            })
+        }
         Commands::RiprAnnotations { comments, out, check } => {
             ripr_evidence::ripr_annotations(&comments, &out, check)
         }
@@ -6238,7 +6449,14 @@ fn run_cli(cli: Cli) -> Result<()> {
             benchmarks::run_benchmarks(output, quick, category)
         }
         Commands::BenchCompare { fail_on_regression } => {
-            benchmarks::compare_benchmarks(fail_on_regression)
+            let code = benchmarks::compare_benchmarks(fail_on_regression)?;
+            if code != 0 {
+                // The comparator already explained an input refusal or verdict.
+                // This CLI boundary propagates its status without an eyre
+                // backtrace; launch failures still use the normal error path.
+                std::process::exit(code);
+            }
+            Ok(())
         }
         Commands::BenchFormat { receipt, markdown } => {
             benchmarks::format_benchmarks(receipt, markdown)
@@ -6706,6 +6924,27 @@ fn run_cli(cli: Cli) -> Result<()> {
         Commands::PublicationDrift { input, repo_root, out } => {
             xtask::publication_drift::run_with_paths(input, repo_root, out)
         }
+        Commands::ReleaseLiveControls { repo_root, repositories, branch, out, json } => {
+            // `.` means the workspace root, not the shell's cwd: the observer
+            // reads `policy/product-identity.toml` relative to it.
+            let repo_root = if repo_root.as_os_str() == "." {
+                utils::project_root().map_err(|error| eyre!(error.to_string()))?
+            } else {
+                repo_root
+            };
+            let verdict =
+                xtask::release_live_controls::run(xtask::release_live_controls::ObserveOptions {
+                    repo_root,
+                    repositories,
+                    branch,
+                    out,
+                    json,
+                })?;
+            if verdict == xtask::release_live_controls::Verdict::NotProven {
+                std::process::exit(xtask::release_live_controls::NOT_PROVEN_EXIT_CODE);
+            }
+            Ok(())
+        }
         Commands::ZedTrain { command } => match command {
             ZedTrainCommand::SourceCheck { fixture, repo_root, out } => {
                 xtask::source_authority::run_with_paths(fixture, repo_root, out)
@@ -6893,7 +7132,9 @@ fn run_cli(cli: Cli) -> Result<()> {
         Commands::GhReviewConvergence { pr, json } => {
             github_review::run_review_convergence(pr, json)
         }
-        Commands::GhPreflight { pr, json } => github_preflight::run_preflight(pr, json),
+        Commands::GhPreflight { pr, sha, branch, json } => {
+            github_preflight::run_preflight_mode(pr, sha, branch, json)
+        }
         Commands::CorpusAudit { corpus_path, output, check, fresh } => {
             corpus_audit::run(corpus_audit::AuditConfig {
                 corpus_path,
@@ -6913,7 +7154,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             test_lsp::run(create_only, test, cleanup)
         }
         Commands::BumpVersion { version } => bump_version::run(version),
-        Commands::PublishCrates { yes, dry_run } => publish::publish_crates(yes, dry_run),
+        Commands::PublishCrates { dry_run } => publish::publish_crates(dry_run),
         Commands::PublishRelease { version, dry_run, git_ref } => {
             publish::publish_release(version, dry_run, git_ref)
         }
@@ -6922,7 +7163,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         Commands::HookTests => hook_checks::run_hook_tests(),
         Commands::ForbidFatalConstructs { args } => forbid_fatal_constructs::run(args),
         Commands::CiHygiene { command, args } => ci_hygiene::run(command, args),
-        Commands::PublishVscode { yes, token } => publish::publish_vscode(yes, token),
+        Commands::PublishVscode => publish::publish_vscode(),
         Commands::PublishClosure { crate_name } => publish_closure::run(crate_name),
         Commands::PublishedCrateCount => count_ratchet::run(),
         Commands::PublishManifestCheck => publish_manifest_check::run(),
@@ -8214,6 +8455,91 @@ mod tests {
             assert!(err.to_string().contains(expected), "expected {expected:?}, got {err:?}");
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn publication_sync_dispatch_reaches_each_command() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let missing = temp.path().join("missing.json");
+
+        let err = run_cli(Cli {
+            worktree_root: None,
+            command: Commands::PublicationSync {
+                command: PublicationSyncCommand::Project {
+                    base: "HEAD".to_string(),
+                    source: "HEAD".to_string(),
+                    manifest: missing.clone(),
+                    ledger: missing.clone(),
+                    message_file: missing.clone(),
+                    out_dir: temp.path().join("out"),
+                    author_name: "A U Thor".to_string(),
+                    author_email: "a@example.com".to_string(),
+                    timestamp: 1_700_000_000,
+                },
+            },
+        })
+        .err()
+        .ok_or_else(|| std::io::Error::other("project should fail when R == S"))?;
+        assert_eq!(err.to_string(), "base (R) and source (S) must differ");
+
+        let err = run_cli(Cli {
+            worktree_root: None,
+            command: Commands::PublicationSync {
+                command: PublicationSyncCommand::VerifyJoin {
+                    base: "HEAD".to_string(),
+                    source: "HEAD".to_string(),
+                    join: "HEAD".to_string(),
+                    manifest: missing.clone(),
+                    expected_tree: "HEAD".to_string(),
+                },
+            },
+        })
+        .err()
+        .ok_or_else(|| std::io::Error::other("verify-join should fail on a missing manifest"))?;
+        assert!(
+            err.to_string().contains("reading manifest"),
+            "verify-join should report the missing manifest, got {err:?}"
+        );
+
+        // All-HEAD verify-landed passes in any checkout with a HEAD,
+        // without depending on history depth (Graphite, PR #19195); the
+        // mismatch error path is covered by fixture tests in
+        // publication_sync.rs.
+        run_cli(Cli {
+            worktree_root: None,
+            command: Commands::PublicationSync {
+                command: PublicationSyncCommand::VerifyLanded {
+                    base: "HEAD".to_string(),
+                    source: "HEAD".to_string(),
+                    join: "HEAD".to_string(),
+                    merge: "HEAD".to_string(),
+                    master: "HEAD".to_string(),
+                },
+            },
+        })?;
+
+        // A stubbed VerifyLanded arm returning Ok would pass the control
+        // above; an unresolvable master must surface the task's own
+        // resolution failure through dispatch (CodeRabbit, PR #19195).
+        let err = run_cli(Cli {
+            worktree_root: None,
+            command: Commands::PublicationSync {
+                command: PublicationSyncCommand::VerifyLanded {
+                    base: "HEAD".to_string(),
+                    source: "HEAD".to_string(),
+                    join: "HEAD".to_string(),
+                    merge: "HEAD".to_string(),
+                    master: "refs/heads/definitely-missing-master".to_string(),
+                },
+            },
+        })
+        .err()
+        .ok_or_else(|| std::io::Error::other("verify-landed should fail on a missing master"))?;
+        assert!(
+            err.to_string().contains("definitely-missing-master"),
+            "verify-landed should report the master resolution failure, got {err:?}"
+        );
         Ok(())
     }
 

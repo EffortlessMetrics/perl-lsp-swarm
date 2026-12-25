@@ -1,14 +1,9 @@
 """Independent existence gate for docs/agents contract workflows (#14628).
 
-Four docs/agents contract workflows are path-filtered on their own definition
-and assert their own existence from a test that only that workflow runs.
-Deleting the workflow file matches the filter, but no definition remains to
-schedule, so the assertion never runs.
-
-This module is the always-running required check. It reads a TOML registry
-rather than a hardcoded per-workflow list, fails when a registered path is
-missing, and requires registry membership for any workflow that matches the
-docs/agents contract class — so a fifth cannot silently opt out.
+A workflow cannot establish its own existence after deletion. Native group
+qualification selects this independent registry check for workflow, policy
+and docs/agents changes. It also discovers future self-filtered contract
+workflows, including any that omit their registry entry.
 
 What this does not prove: those workflows' own contract oracles still hold;
 #13788/#13789 worked-lane ledger content; generated-artifact drift (#14161).
@@ -17,6 +12,7 @@ What this does not prove: those workflows' own contract oracles still hold;
 from __future__ import annotations
 
 import re
+import sys
 import tomllib
 import unittest
 from dataclasses import dataclass
@@ -28,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "policy" / "docs-agents-contract-workflows.toml"
 ALLOWLIST = ROOT / "policy" / "non-rust-allowlist.toml"
 WORKFLOWS_DIR = ROOT / ".github" / "workflows"
-CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+CI_WORKFLOW = ROOT / ".github" / "workflows" / "native-queue.yml"
 GATE_POLICY = ROOT / ".ci" / "gate-policy.yaml"
 SELF_TEST = "tests/test_docs_agents_contract_workflows.py"
 GATE_NAME = "docs_agents_contract_workflows"
@@ -651,6 +647,7 @@ def host_gate_errors(
     *,
     self_test: str = SELF_TEST,
     gate_name: str = GATE_NAME,
+    selector: Callable | None = None,
 ) -> list[str]:
     errors: list[str] = []
     try:
@@ -659,7 +656,7 @@ def host_gate_errors(
         return [str(error)]
     if not pull_request.present:
         errors.append(
-            "host workflow `.github/workflows/ci.yml` must declare on.pull_request"
+            "host workflow `.github/workflows/native-queue.yml` must declare on.pull_request"
         )
     elif not pull_request.unfiltered:
         found: list[str] = []
@@ -668,15 +665,27 @@ def host_gate_errors(
         if pull_request.has_paths_ignore_key:
             found.append(f"paths-ignore={sorted(pull_request.paths_ignore)!r}")
         errors.append(
-            "host workflow `.github/workflows/ci.yml` on.pull_request must have "
+            "host workflow `.github/workflows/native-queue.yml` on.pull_request must have "
             f"no path filter; found {', '.join(found)}"
         )
 
-    shard_gates = policy_shard_gates(ci_workflow_text)
-    if gate_name not in shard_gates:
-        errors.append(
-            f"policy shard gates must include {gate_name}; found {shard_gates!r}"
-        )
+    if selector is None:
+        # Keep the matrix fixture controls for a manual rollback.
+        shard_gates = policy_shard_gates(ci_workflow_text)
+        if gate_name not in shard_gates:
+            errors.append(f"policy shard gates must include {gate_name}; found {shard_gates!r}")
+    else:
+        group = parse_event_filters(ci_workflow_text, "merge_group")
+        if not group.present or not group.unfiltered:
+            errors.append("host workflow must qualify unfiltered merge groups")
+        if not any("scripts/ci/native_queue.py qualification" in command
+                   for command in run_commands(ci_workflow_text)):
+            errors.append("host workflow must invoke native group qualification")
+        for path in [SELF_TEST, ".github/workflows/deleted.yml", "docs/agents/example.md",
+                     "policy/docs-agents-contract-workflows.toml", "policy/non-rust-allowlist.toml",
+                     "scripts/ci/native_policy.py", ".ci/gate-policy.yaml"]:
+            if f"gate:{gate_name}" not in selector([path], "HEAD"):
+                errors.append(f"group qualification misses {gate_name} for {path}")
 
     block = gate_block(gate_policy_text, gate_name)
     if block is None:
@@ -740,10 +749,16 @@ def validate_live() -> list[str]:
     errors.extend(membership_errors(discovered, registered))
     present = list(live_workflow_files())
     errors.extend(named_class_errors(named_class(registry), present, registered))
+    sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+    try:
+        from native_policy import group_checks
+    finally:
+        sys.path.pop(0)
     errors.extend(
         host_gate_errors(
             CI_WORKFLOW.read_text(encoding="utf-8"),
             GATE_POLICY.read_text(encoding="utf-8"),
+            selector=group_checks,
         )
     )
     return errors
@@ -1623,6 +1638,13 @@ jobs:
 
 
 class LiveContractTests(unittest.TestCase):
+    def test_missing_group_event_and_empty_selector_cannot_pass(self) -> None:
+        workflow = CI_WORKFLOW.read_text(encoding="utf-8").replace("  merge_group:", "  push:")
+        errors = host_gate_errors(workflow, GATE_POLICY.read_text(encoding="utf-8"),
+                                  selector=lambda paths, base: [])
+        self.assertIn("host workflow must qualify unfiltered merge groups", errors)
+        self.assertTrue(any("deleted.yml" in e for e in errors))
+
     def test_live_tree_satisfies_the_contract(self) -> None:
         self.assertEqual(validate_live(), [])
 
