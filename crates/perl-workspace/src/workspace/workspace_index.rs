@@ -2230,7 +2230,9 @@ impl WorkspaceIndex {
     /// fresh at generation 0. The monotonic guard (`generation > 0 &&
     /// high_water > generation`) then rejects the new index task because the
     /// old high-water mark is higher. Resetting both `generation` and
-    /// `pending_generation` to 0 lets the reopened file index normally.
+    /// `pending_generation` to 0 lets the reopened file index normally. The
+    /// document store keeps its own version of the same text, which has to
+    /// start over too.
     pub fn reset_generation_for_close(&self, uri: &str) {
         let key = DocumentStore::uri_key(&Self::normalize_uri(uri));
         let _lifecycle = self.lifecycle_guard(&key);
@@ -2238,6 +2240,7 @@ impl WorkspaceIndex {
         if let Some(file_index) = files.get_mut(&key) {
             file_index.generation = 0;
             file_index.pending_generation = 0;
+            self.document_store.end_session(&key);
             self.bump_write_version();
         }
     }
