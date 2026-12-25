@@ -203,7 +203,8 @@ fn add_known_core_module_completions(
             // other package producers' fully qualified insertion contract.
             insert_text: Some(Cow::Owned(format!("{package_name}::{member_name}"))),
             sort_text: Some(Cow::Owned(format!("2_{member_name}"))),
-            filter_text: Some(Cow::Owned((*member_name).to_string())),
+            // Clients match this against the whole range, qualifier included.
+            filter_text: Some(Cow::Owned(format!("{package_name}::{member_name}"))),
             additional_edits: vec![],
             text_edit_range: Some((context.prefix_start, context.suffix_end)),
             commit_characters: None,
@@ -223,10 +224,7 @@ fn local_symbol_kind(symbol: &LocalSymbol) -> Option<CompletionItemKind> {
 }
 
 fn local_symbol_sigil(symbol: &LocalSymbol) -> Option<char> {
-    match symbol.kind {
-        LocalSymbolKind::Variable(_) => split_sigil(&symbol.name).0,
-        _ => None,
-    }
+    symbol.kind.sigil().and_then(|sigil| sigil.chars().next())
 }
 
 fn is_source_backed_local_package_member(symbol: &LocalSymbol) -> bool {
@@ -302,6 +300,11 @@ fn add_local_package_completions(
             continue;
         }
 
+        // The range covers a typed sigil too, so the insertion restores it.
+        let qualified_name = match local_symbol_sigil(symbol) {
+            Some(sigil) => format!("{sigil}{}", symbol.qualified_name),
+            None => symbol.qualified_name.clone(),
+        };
         completions.push(CompletionItem {
             label: Cow::Owned(symbol.name.clone()),
             kind: item_kind,
@@ -310,9 +313,10 @@ fn add_local_package_completions(
                 "Source-backed package member `{}` from current document.",
                 symbol.qualified_name
             ))),
-            insert_text: Some(Cow::Owned(symbol.qualified_name.clone())),
+            insert_text: Some(Cow::Owned(qualified_name.clone())),
             sort_text: Some(Cow::Owned(format!("0_{}", symbol.name))),
-            filter_text: Some(Cow::Owned(symbol.name.clone())),
+            // Clients match this against the whole range, qualifier included.
+            filter_text: Some(Cow::Owned(qualified_name)),
             additional_edits: vec![],
             text_edit_range: Some((context.prefix_start, context.suffix_end)),
             commit_characters: None,
@@ -450,7 +454,8 @@ pub fn add_package_completions(
                         .map(Cow::Owned),
                     insert_text: Some(Cow::Owned(qualified_member_name(&package_name, &symbol))),
                     sort_text: Some(Cow::Owned(format!("{}_{}", tier, symbol.name))),
-                    filter_text: Some(Cow::Owned(symbol.name.clone())),
+                    // Clients match this against the whole range, qualifier included.
+                    filter_text: Some(Cow::Owned(qualified_member_name(&package_name, &symbol))),
                     // The insertion is fully qualified, so it remains valid
                     // without an import. Import edits are withdrawn (#11158).
                     additional_edits: vec![],

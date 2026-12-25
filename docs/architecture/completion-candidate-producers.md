@@ -10,7 +10,7 @@ Controlling issue #10949. The one live application route is #10229, pure merge/r
 
 The dispositions below were audited against the shipped (non-test) surface of the files listed here. A change to that shipped surface invalidates the audit and `check` fails until the rows are re-checked; test-only or formatting-only edits do not.
 
-- Digest: `sha256:21e0f9b8d51e0b5c955651f6e6b54fab424dbf58c8307c34c8b5c23345108094`
+- Digest: `sha256:4438ec1c255a25e291e86c6421b1fa11d24a9eb6bdaf604776bafd341d45c87d`
 - Files (41):
   - `crates/perl-lsp-rs-core/src/providers/completion/completion.rs`
   - `crates/perl-lsp-rs-core/src/providers/completion/completion/builtins.rs`
@@ -60,7 +60,7 @@ A producer is a function that carries candidates: it takes a `&mut Vec<Candidate
 
 | Population | Count |
 | --- | --- |
-| producers | 60 |
+| producers | 61 |
 | candidate classes | 18 |
 | construction-only files | 0 |
 | delegated modules | 2 |
@@ -74,6 +74,7 @@ A producer is a function that carries candidates: it takes a `&mut Vec<Candidate
 | `perl_lsp_rs_core::providers::completion::completion::functions::add_function_completions` | local_symbol | append | core_provider | legacy_label_compatibility | legacy_compatibility | current_document_generation | compatibility_with_exit | legacy_unreported | compatibility_adapter_before_shared_finalizer | handle_completion, handle_completion_cancellable | #11002 |
 | `perl_lsp_rs_core::providers::completion::completion::packages::add_local_package_completions` | local_symbol | append | core_provider | legacy_label_compatibility | legacy_compatibility | current_document_generation | compatibility_with_exit | legacy_unreported | compatibility_adapter_before_shared_finalizer | handle_completion, handle_completion_cancellable | #11002 |
 | `perl_lsp_rs_core::providers::completion::completion::variables::add_all_variables` | local_symbol | append | core_provider | legacy_label_compatibility | legacy_compatibility | current_document_generation | compatibility_with_exit | legacy_unreported | compatibility_adapter_before_shared_finalizer | handle_completion, handle_completion_cancellable | #11002 |
+| `perl_lsp_rs_core::providers::completion::completion::variables::add_element_completions` | local_symbol | append | core_provider | legacy_label_compatibility | legacy_compatibility | current_document_generation | compatibility_with_exit | legacy_unreported | compatibility_adapter_before_shared_finalizer | handle_completion, handle_completion_cancellable | #11002 |
 | `perl_lsp_rs_core::providers::completion::completion::variables::add_special_variables` | local_symbol | append | core_provider | legacy_label_compatibility | legacy_compatibility | static_server_metadata | compatibility_with_exit | legacy_unreported | compatibility_adapter_before_shared_finalizer | handle_completion, handle_completion_cancellable | #11021 |
 | `perl_lsp_rs_core::providers::completion::completion::variables::add_variable_completions` | local_symbol | append | core_provider | legacy_label_compatibility | legacy_compatibility | current_document_generation | compatibility_with_exit | legacy_unreported | compatibility_adapter_before_shared_finalizer | handle_completion, handle_completion_cancellable | #11002 |
 | `perl_lsp_rs_core::providers::completion::completion::workspace::add_use_qw_import_completions` | import_projection | append | core_provider | legacy_label_compatibility | legacy_compatibility | current_document_generation | compatibility_with_exit | legacy_unreported | compatibility_adapter_before_shared_finalizer | handle_completion, handle_completion_cancellable | #1701 |
@@ -166,7 +167,7 @@ flowchart LR
   pool(["shared candidate pool"])
   final["sort_and_cap_completions"]
   wire(["LSP CompletionList"])
-  nlocal_symbol_handle_completion_handle_completion_cancellable["local_symbol ×5"]
+  nlocal_symbol_handle_completion_handle_completion_cancellable["local_symbol ×6"]
   nhandle_completion --> nlocal_symbol_handle_completion_handle_completion_cancellable
   nhandle_completion_cancellable --> nlocal_symbol_handle_completion_handle_completion_cancellable
   nlocal_symbol_handle_completion_handle_completion_cancellable --> pool

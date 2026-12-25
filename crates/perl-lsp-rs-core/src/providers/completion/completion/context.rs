@@ -104,6 +104,18 @@ impl CompletionContext {
                 break;
             }
 
+            // `{ package Foo; ... }`: the declaration ends with the block that
+            // encloses it, so the earlier package is current again after it.
+            let enclosing_block_closed = symbol_table.scopes.values().any(|scope| {
+                !matches!(scope.kind, ScopeKind::Global | ScopeKind::Package)
+                    && scope.location.start < sym.location.start
+                    && sym.location.start < scope.location.end
+                    && scope.location.end < position
+            });
+            if enclosing_block_closed {
+                continue;
+            }
+
             let package_scope = symbol_table.scopes.values().find(|scope| {
                 scope.kind == ScopeKind::Package && scope.location.start == sym.location.start
             });
