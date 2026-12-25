@@ -147,11 +147,12 @@ impl<'a> Parser<'a> {
                         | TokenKind::LeftParen    // print $fh ($x)
                     ) || (matches!(third.kind(), TokenKind::Number | TokenKind::HeredocStart)
                         // `$1` arrives as `$` and `1`, which is one variable, not a handle
-                        // and a number: print $1 . "x"
-                        && next_text.len() > 1
+                        // and a number: print $1 . "x". A heredoc after it makes it one.
+                        && (next_text.len() > 1
+                            || Self::heredoc_starts_at(src_bytes, third.end()))
                         && matches!(name, "print" | "printf" | "say")) // print $fh 1 / <<'END'
                       || (next_text.len() > 1
-                        && matches!(name, "print" | "printf" | "say")
+                        && matches!(name, "print" | "printf" | "say" | "exec" | "system")
                         && Self::only_starts_output_argument(src_bytes, next_end, third))
                       || third_text.starts_with('$')    // print $fh $x
                       || third_text.starts_with('@')    // print $fh @array
@@ -305,7 +306,17 @@ impl<'a> Parser<'a> {
             | TokenKind::QuoteWords
             | TokenKind::QuoteCommand
             | TokenKind::Regex
+            | TokenKind::WordNot
+            | TokenKind::Undef
+            | TokenKind::Do
+            | TokenKind::Eval
+            | TokenKind::Sub
             | TokenKind::Backslash => true,
+            // `print $x !;` has no operand, so it stays an error.
+            TokenKind::Not | TokenKind::BitwiseNot => source
+                .get(token.end()..)
+                .and_then(|rest| rest.iter().find(|byte| !byte.is_ascii_whitespace()))
+                .is_some_and(|byte| !matches!(byte, b';' | b',' | b')' | b']' | b'}')),
             TokenKind::Identifier => {
                 let text = token.text.as_ref();
                 text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -568,6 +579,13 @@ impl<'a> Parser<'a> {
         // `print $fh <<EOM` inside parentheses arrives with `<<` read as a shift.
         if matches!(method.as_str(), "print" | "printf" | "say") {
             self.reclassify_heredoc_argument();
+        }
+        // `not` ends an argument list, but it may begin one: `print $fh not $x`.
+        if self.peek_kind() == Some(TokenKind::WordNot) {
+            args.push(self.parse_assignment()?);
+            if matches!(self.peek_kind(), Some(TokenKind::Comma | TokenKind::FatArrow)) {
+                self.advance_token()?;
+            }
         }
 
         // Continue parsing arguments until we hit a statement terminator

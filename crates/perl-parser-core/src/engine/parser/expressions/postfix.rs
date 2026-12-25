@@ -869,7 +869,13 @@ impl<'a> Parser<'a> {
                             let args = if (next_is_sigil_arg || next_is_scalar_arg)
                                 && !self.is_at_statement_end()
                             {
-                                vec![self.parse_ternary()?]
+                                // A named unary operator binds tighter than a
+                                // comparison or `?:`: `gmtime 0 == 1`.
+                                vec![if next_is_scalar_arg {
+                                    self.parse_shift()?
+                                } else {
+                                    self.parse_ternary()?
+                                }]
                             } else {
                                 vec![]
                             };
@@ -1279,6 +1285,9 @@ impl<'a> Parser<'a> {
                                         // modulo expression and lose the indirect-call boundary.
                                         args.push(self.parse_primary()?);
                                         self.reclassify_heredoc_argument();
+                                        if self.peek_kind() == Some(TokenKind::WordNot) {
+                                            args.push(self.parse_assignment()?);
+                                        }
                                     } else if self.peek_is_qw_list_start() {
                                         // `has qw(a b)` is `has('a', 'b')` in list context.
                                         // Keep parenthesized `has(qw(a b))` on parse_args().

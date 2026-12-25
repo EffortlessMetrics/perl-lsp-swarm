@@ -501,14 +501,15 @@ impl<'a> Parser<'a> {
         let NodeKind::Identifier { name } = &last.kind else {
             return false;
         };
-        if !name.contains("::") || self.is_at_statement_end() {
+        if self.is_at_statement_end() {
             return false;
         }
 
-        // `import File::Glob qw(:globally)` is `File::Glob->import(...)`.
+        let qualified = name.contains("::");
+        // `import Foo qw(a)` is `Foo->import(qw(a))`.
         self.tokens.peek().ok().is_some_and(|token| {
-            Self::is_sigil_argument_start(token.kind(), token.text.as_ref())
-                || Self::token_starts_qw_list(token.kind(), token.text.as_ref())
+            Self::token_starts_qw_list(token.kind(), token.text.as_ref())
+                || (qualified && Self::is_sigil_argument_start(token.kind(), token.text.as_ref()))
         })
     }
 
@@ -1720,8 +1721,9 @@ impl<'a> Parser<'a> {
     /// first argument, as in `ok !$x, "name"` or `croak <<EOM`. Refusing the
     /// call leaves the argument behind and blames the user for it.
     ///
-    /// Constants, `()`-prototyped subs, and nullary builtins take no arguments,
-    /// and `x`, `eq` and friends are infix operators, so those never qualify.
+    /// Subs declared with a `()` prototype and nullary builtins take no arguments,
+    /// and `x`, `eq` and friends are infix operators, so those never qualify. A
+    /// `use constant` name is not tracked here, so `FOO !$x` is read as a call.
     fn next_token_only_starts_a_term(&mut self, name: &str) -> bool {
         if self.is_declared_nullary_sub(name)
             || Self::is_nullary_builtin(name)
@@ -1731,8 +1733,8 @@ impl<'a> Parser<'a> {
             return false;
         }
         match self.peek_kind() {
-            // The infix spellings `!=` and `!~` are separate tokens.
-            Some(TokenKind::Not) => {
+            // The infix spellings `!=`, `!~` and `~~` are separate tokens.
+            Some(TokenKind::Not | TokenKind::BitwiseNot) => {
                 self.tokens.peek_second().is_ok_and(|t| !t.kind().is_recovery_boundary())
             }
             Some(
@@ -1768,6 +1770,14 @@ impl<'a> Parser<'a> {
             && source.get(token.end()).is_some_and(|byte| {
                 matches!(byte, b'"' | b'\'' | b'~' | b'_') || byte.is_ascii_alphabetic()
             })
+    }
+
+    /// Whether a heredoc such as `<<EOM` or `<<"EOM"` follows.
+    fn heredoc_starts_at(source: &[u8], offset: usize) -> bool {
+        let rest = source.get(offset..).unwrap_or_default().trim_ascii_start();
+        rest.strip_prefix(b"<<").and_then(|after| after.first()).is_some_and(|byte| {
+            matches!(byte, b'"' | b'\'' | b'~' | b'_') || byte.is_ascii_alphabetic()
+        })
     }
 
     /// The lexer reads `<<` as a left shift after an unknown bareword, and after

@@ -179,6 +179,50 @@ fn import_lists_after_a_class_are_arguments() {
     assert_silent("import File::Glob qw(:globally :nocase);");
 }
 
+/// Lists that begin with a prefix operator or a keyword.
+#[test]
+fn prefix_operators_start_an_output_list() {
+    for (source, name, expected) in [
+        ("print not $x;", "print", vec!["not $x"]),
+        ("die not $x;", "die", vec!["not $x"]),
+        ("foo ~$x, 1;", "foo", vec!["~$x", "1"]),
+        ("my $t = gmtime 0 == 1;", "gmtime", vec!["0"]),
+        ("my $t = localtime 5 ? 1 : 2;", "localtime", vec!["5"]),
+    ] {
+        assert_silent(source);
+        assert_eq!(arg_texts(source, name), expected, "{source}");
+    }
+    for source in [
+        "print $fh !$x;",
+        "print $fh ~$x;",
+        "print $fh not $x, 'y';",
+        "print {$fh} not $x;",
+        "my $r = (print $fh not $x) || 1;",
+        "print $fh undef;",
+        "print $fh do { 1 };",
+        "print $fh sub { 1 };",
+        "exec $x foo();",
+        "import Foo qw(a);",
+        "print $1 <<EOM;\nhi\nEOM\n",
+    ] {
+        assert_silent(source);
+    }
+}
+
+/// Whitespace that begins a quoted label is not indentation, and the code after
+/// the heredoc is still parsed.
+#[test]
+fn an_indented_heredoc_label_may_begin_with_spaces() {
+    for source in [
+        "print <<~\"  EOT\";\n    hi\n  EOT\nmy $after = 1;\n",
+        "print <<~\"  EOT\";\n    hi\n    EOT\nmy $after = 1;\n",
+        "print <<\"  EOT\";\n    hi\n  EOT\nmy $after = 1;\n",
+    ] {
+        assert_silent(source);
+        assert!(parse(source).to_sexp().contains("after"), "{source}");
+    }
+}
+
 /// Names that take no arguments, and infix words, end the term as before.
 #[test]
 fn operators_after_a_bareword_stay_operators() {
@@ -208,6 +252,10 @@ fn real_residue_is_still_reported() {
         "foo() bar();",
         "foo(1) 'x';",
         "ok !;",
+        "ok ~;",
+        "print $x !;",
+        "print not;",
+        "print 1 not $y;",
         "ok not;",
         "ok \\;",
         "eq !1;",

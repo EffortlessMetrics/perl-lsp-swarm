@@ -190,12 +190,20 @@ where
         let (lead_ws, rest) = split_leading_ws(line);
         let rest_no_cr = strip_trailing_cr(rest);
 
-        // A quoted label may itself begin with whitespace (`<<"    EOT"`), and
-        // then the whole line has to match it.
-        if rest_no_cr == hd.label.as_bytes() || strip_trailing_cr(line) == hd.label.as_bytes() {
+        // A quoted label may itself begin with whitespace (`<<"    EOT"`). That
+        // whitespace belongs to the label, so only what precedes it is the
+        // indentation that `<<~` strips from the body.
+        let label = hd.label.as_bytes();
+        let (label_ws, label_rest) = split_leading_ws(label);
+        let indent = lead_ws.checked_sub(label_ws).filter(|&indent| {
+            rest_no_cr == label_rest && line[indent..lead_ws] == label[..label_ws]
+        });
+        let matches_label =
+            if hd.allow_indent || label_ws == 0 { indent.is_some() } else { indent == Some(0) };
+        if matches_label {
             if hd.allow_indent {
                 baseline_indent.clear();
-                baseline_indent.extend_from_slice(&line[..lead_ws]);
+                baseline_indent.extend_from_slice(&line[..indent.unwrap_or_default()]);
             } else {
                 baseline_indent.clear();
             }
@@ -320,6 +328,22 @@ mod tests {
         assert_eq!(slice(src, result.contents[1].segments[0])?, "two");
         assert_eq!(result.next_offset, 16);
 
+        Ok(())
+    }
+
+    #[test]
+    fn whitespace_in_a_label_is_not_indentation() -> TestResult {
+        for (src, body) in
+            [(&b"    hi\n  EOT\nrest"[..], "    hi"), (&b"    hi\n    EOT\nrest"[..], "  hi")]
+        {
+            let (content, next, found) = collect_one(src, 0, &pending("  EOT", true));
+            assert!(found);
+            assert_eq!(slice(src, content.segments[0])?, body);
+            assert_eq!(&src[next..], b"rest");
+        }
+
+        let (_, _, found) = collect_one(b"hi\n    EOT\n", 0, &pending("  EOT", false));
+        assert!(!found, "only `<<~` allows more whitespace than the label has");
         Ok(())
     }
 
