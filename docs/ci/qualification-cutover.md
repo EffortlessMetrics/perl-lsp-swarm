@@ -1,5 +1,11 @@
 # Qualification activation and rollback
 
+> **Historical rehearsal.** The [native event perimeter](queue-event-perimeter.md)
+> and [activation checklist](merge-queue-activation.md) supersede this proposal.
+> Keep the old patches and owner evidence for comparison. Do not apply those
+> patches or install their publishers during the native cutover.
+
+
 Status: staged source; activation is **NOT_PROVEN**. Neither the root-trigger
 patch nor a publisher permission is enabled. This procedure does not authorize
 settings changes, a check writer, dispatch or cutover. Generated-PR product
