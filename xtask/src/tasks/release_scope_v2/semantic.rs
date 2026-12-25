@@ -594,6 +594,12 @@ fn topology<A: Authorities>(
             || format!("preparation targets version {version}, not {RELEASE}"),
         )?;
         let checkout = Checkout::materialize(swarm, prepared_sha)?;
+        // The checker normalizes the prepared source to the manifest's release, so a
+        // manifest naming another version would read as a changed product.
+        let source_version = checkout.workspace_version()?;
+        ensure(version == source_version, RefusalCode::TopologyMismatch, || {
+            format!("prepared topology names {version}, but its source is {source_version}")
+        })?;
         let prepared = TopologySubject {
             checkout: &checkout,
             sha: prepared_sha,
@@ -620,6 +626,15 @@ fn lineage(
 ) -> Result<SubjectEvidence, Refusal> {
     let source = inputs.prepared_swarm_sha.as_ref().unwrap_or(&inputs.frozen_product_sha);
     let ledger = evidence.document(&inputs.lineage, "lineage", PUBLICATION_REPOSITORY, source)?;
+    // The boundary hides everything behind it from reconciliation, so it may only
+    // hide commits the source already contains. A public-only boundary would let an
+    // empty ledger pass over unreconciled public changes.
+    require_reachable(
+        publication,
+        &inputs.publication.boundary_sha,
+        source,
+        "publication.boundary_sha must already be contained in the release source",
+    )?;
     reconcile_lineage(
         publication,
         source,

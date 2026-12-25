@@ -1159,6 +1159,25 @@ fn unresolved_lineage_decisions_refuse() -> TestResult {
     world.documents.insert("lineage.json".into(), ledger);
     world.inputs["publication"]["target_sha"] = json!(target);
     expect_refusal(world.emit()?, RefusalCode::EvidenceFailed, "undecided public commit")?;
+
+    // Moving the boundary past the commit must not make the decision disappear.
+    let output = world.directory.path().join("hidden.json");
+    scaffold(ScaffoldConfig {
+        source: world.frozen.clone(),
+        boundary: target.clone(),
+        target: target.clone(),
+        ledger: output.clone(),
+        working_directory: Some(world.repository()),
+    })
+    .map_err(text)?;
+    let ledger: Value = serde_json::from_slice(&fs::read(output).map_err(text)?).map_err(text)?;
+    require(
+        ledger["entries"].as_array().is_some_and(Vec::is_empty),
+        "premise: the moved boundary hides the commit from the ledger",
+    )?;
+    world.documents.insert("lineage.json".into(), ledger);
+    world.inputs["publication"]["boundary_sha"] = json!(target);
+    expect_refusal(world.emit()?, RefusalCode::SubjectUnreachable, "hidden public commit")?;
     Ok(())
 }
 
@@ -1257,6 +1276,13 @@ fn preparation_must_target_this_release() -> TestResult {
     let topology = world.topology("9.9.9", &world.frozen, Some(&prepared))?;
     world.documents.insert("prepared-topology.json".into(), topology);
     expect_refusal(world.emit()?, RefusalCode::TopologyMismatch, "another release version")?;
+
+    // The source is right and only the manifest is wrong: no product change to report.
+    let mut world = World::new()?;
+    let prepared = world.prepare(&version_files("0.18.0"))?;
+    let topology = world.topology("0.18.0-rc.1", &world.frozen, Some(&prepared))?;
+    world.documents.insert("prepared-topology.json".into(), topology);
+    expect_refusal(world.emit()?, RefusalCode::TopologyMismatch, "manifest names a candidate")?;
     Ok(())
 }
 

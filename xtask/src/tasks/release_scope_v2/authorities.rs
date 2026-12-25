@@ -258,7 +258,12 @@ impl Authorities for LandedAuthorities {
 /// The checker reports both through one exit status, but only the first may
 /// tell an operator that the freeze itself is invalid. A prepared manifest that
 /// disagrees with the frozen one is not such a demonstration: the document may
-/// be wrong while the source is unchanged.
+/// be wrong while the source is unchanged. That can understate a real change, but
+/// the preparation still refuses.
+///
+/// The checker also reports a version bump in an unpublished crate that sets its
+/// own version (`perl-tree-sitter-compat`, `perl-workspace-core`) as a change
+/// outside version metadata. Preparation must leave those versions alone.
 pub(crate) fn as_product_change(refusal: Refusal) -> Refusal {
     let product_change = [
         "prepared source changed outside version metadata",

@@ -199,6 +199,27 @@ impl Checkout {
         Ok(Self { directory })
     }
 
+    /// The version the checked-out workspace gives its crates.
+    pub(crate) fn workspace_version(&self) -> Result<String, Refusal> {
+        let unreadable = |error: String| {
+            Refusal::new(
+                RefusalCode::TopologyInvalid,
+                format!("the prepared Cargo.toml has no readable workspace version: {error}"),
+            )
+        };
+        let manifest = fs::read_to_string(self.root().join("Cargo.toml"))
+            .map_err(|error| unreadable(error.to_string()))?;
+        let manifest: toml::Table =
+            manifest.parse().map_err(|error: toml::de::Error| unreadable(error.to_string()))?;
+        manifest
+            .get("workspace")
+            .and_then(|workspace| workspace.get("package"))
+            .and_then(|package| package.get("version"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| unreadable("workspace.package.version is missing".to_string()))
+    }
+
     pub(crate) fn root(&self) -> &Path {
         self.directory.path()
     }
