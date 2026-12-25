@@ -67,6 +67,23 @@ fn completion_parse_settle_budget() -> Duration {
     COMPLETION_PARSE_SETTLE_BUDGET
 }
 
+/// How long `textDocument/completion` may wait, after the parse, for the index
+/// commit of the edit that triggered it. The commit is a background task that
+/// starts when the parse publishes; it normally lands within a few
+/// milliseconds, and takes longest for very large files.
+const COMPLETION_INDEX_SETTLE_BUDGET: Duration = Duration::from_millis(60);
+
+fn completion_index_settle_budget() -> Duration {
+    // The test override shortens or lengthens both waits together.
+    #[cfg(test)]
+    if COMPLETION_PARSE_SETTLE_BUDGET_OVERRIDE_MS.load(std::sync::atomic::Ordering::SeqCst)
+        != u64::MAX
+    {
+        return completion_parse_settle_budget();
+    }
+    COMPLETION_INDEX_SETTLE_BUDGET
+}
+
 /// Outcome of [`LspServer::settle_pending_completion_parse`].
 enum CompletionSettle {
     /// Answer from the (possibly refreshed) owned document.
@@ -1710,6 +1727,81 @@ impl LspServer {
         Ok(CompletionSettle::Ready)
     }
 
+    /// Whether the cursor follows a sigil and an unqualified name (`$co`).
+    fn completes_plain_variable(text: &str, offset: usize) -> bool {
+        text.get(..offset).is_some_and(|before| {
+            before
+                .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
+                .ends_with(['$', '@', '%'])
+        })
+    }
+
+    /// Workspace-index access for one completion request, plus whether the
+    /// index was withheld because it is still behind an open document.
+    /// `None` means the document moved on during the wait.
+    ///
+    /// The index is withheld while any edited open document is newer than its
+    /// indexed snapshot (#5016). The keystroke that triggers completion is
+    /// itself such an edit, and its index commit is scheduled only once its
+    /// parse has published, so a request that did not wait never saw another
+    /// file's names while the user was typing. Wait briefly for the requesting
+    /// document's own commit. Other open documents are not waited for: they
+    /// are not the ones being edited, and one that no longer parses may stay
+    /// behind indefinitely.
+    ///
+    /// When the index is still behind, the caller marks the list incomplete, so
+    /// the client asks again instead of filtering a list that lacks every
+    /// workspace name.
+    fn settle_completion_index_access(
+        &self,
+        uri: &str,
+        (line, character): (u32, u32),
+        doc: Option<&DocumentState>,
+        captured_generation: Option<u32>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<(IndexAccessMode<'_>, bool)>, JsonRpcError> {
+        let mode = route_index_access(self.coordinator());
+        if !mode.is_full() {
+            return Ok(Some((mode, false)));
+        }
+        // No commit is coming without the parse worker, or while this
+        // generation has no published AST to index. A plain variable is
+        // answered from the document itself and need not wait at all.
+        let commit_expected = self.parse_worker().is_some()
+            && doc.is_some_and(|doc| {
+                doc.current_parsed().is_some_and(|parsed| parsed.ast().is_some())
+                    && !Self::completes_plain_variable(
+                        &doc.text,
+                        self.pos16_to_offset(doc, line, character),
+                    )
+            });
+        let budget =
+            if commit_expected { completion_index_settle_budget() } else { Duration::ZERO };
+        let start = Instant::now();
+        while self.workspace_index_stale_for_document(uri) && start.elapsed() < budget {
+            if cancelled() {
+                return Err(JsonRpcError {
+                    code: REQUEST_CANCELLED,
+                    message: "Request cancelled during completion settle wait".to_string(),
+                    data: None,
+                });
+            }
+            notify_completion_settle_wait_started(uri);
+            std::thread::sleep(Duration::from_millis(2));
+            let generation = {
+                let documents = self.documents_guard();
+                self.get_document(&documents, uri).map(DocumentState::current_generation)
+            };
+            if generation != captured_generation {
+                return Ok(None);
+            }
+        }
+        if self.workspace_index_stale_for_any_open_document() {
+            return Ok(Some((IndexAccessMode::None, true)));
+        }
+        Ok(Some((mode, false)))
+    }
+
     /// The handler-level response for an answer whose document generation
     /// advanced while the request was analyzing (#18760): the computed page
     /// is stale, so the handler never returns it as a complete answer.
@@ -1749,12 +1841,6 @@ impl LspServer {
             // The wait is bounded (2 s) and a no-op when the index is already ready.
             #[cfg(feature = "workspace")]
             let _ = self.check_index_readiness(IndexReadinessPolicy::WaitBriefly);
-
-            // Use routing to determine workspace index access mode
-            let mut workspace_mode = route_index_access(self.coordinator());
-            if self.workspace_index_stale_for_any_open_document() {
-                workspace_mode = IndexAccessMode::None;
-            }
 
             // Phase 1: grab an owned `DocumentState` clone under a brief
             // documents-map lock, then drop the guard before doing any analysis
@@ -1797,6 +1883,19 @@ impl LspServer {
             )? {
                 return Ok(Some(Self::superseded_completion_list()));
             }
+
+            // Routing decides the workspace index access mode, after a bounded
+            // wait for this edit's own index commit.
+            let Some((workspace_mode, index_catching_up)) = self.settle_completion_index_access(
+                uri,
+                (line, character),
+                doc_owned.as_ref(),
+                captured_generation,
+                &|| false,
+            )?
+            else {
+                return Ok(Some(Self::superseded_completion_list()));
+            };
 
             let t_analyze_start = std::time::Instant::now();
             let response = 'completion_response: {
@@ -1965,7 +2064,7 @@ impl LspServer {
                 }
 
                 let (completions, is_incomplete) = sort_and_cap_completions(completions, cap);
-                let is_incomplete = is_incomplete || pending_parse_gap;
+                let is_incomplete = is_incomplete || pending_parse_gap || index_catching_up;
                 let (workspace_index_state, workspace_index_reason) =
                     Self::completion_workspace_index_state(&workspace_mode);
                 let completion_decision_context = CompletionDecisionContext {
@@ -2130,12 +2229,6 @@ impl LspServer {
             #[cfg(feature = "workspace")]
             let _ = self.check_index_readiness(IndexReadinessPolicy::WaitBriefly);
 
-            // Use routing to determine workspace index access mode
-            let mut workspace_mode = route_index_access(self.coordinator());
-            if self.workspace_index_stale_for_any_open_document() {
-                workspace_mode = IndexAccessMode::None;
-            }
-
             // Phase 1: grab an owned `DocumentState` clone under a brief
             // documents-map lock, then drop the guard before doing any analysis
             // (#3396 off-lock provider consumption). `DocumentState` derives
@@ -2177,6 +2270,19 @@ impl LspServer {
             )? {
                 return Ok(Some(Self::superseded_completion_list()));
             }
+
+            // Routing decides the workspace index access mode, after a bounded
+            // wait for this edit's own index commit.
+            let Some((workspace_mode, index_catching_up)) = self.settle_completion_index_access(
+                uri,
+                (line, character),
+                doc_owned.as_ref(),
+                captured_generation,
+                &|| token.is_cancelled_relaxed(),
+            )?
+            else {
+                return Ok(Some(Self::superseded_completion_list()));
+            };
 
             // RAII span: covers the whole analysis attempt via `Drop`, so it
             // emits `provider.completion.analyze` on every exit path --
@@ -2380,7 +2486,7 @@ impl LspServer {
 
                 let (completions, is_incomplete) =
                     sort_and_cap_completions(completions, completion_cap());
-                let is_incomplete = is_incomplete || pending_parse_gap;
+                let is_incomplete = is_incomplete || pending_parse_gap || index_catching_up;
 
                 if token.is_cancelled_relaxed() {
                     return Err(JsonRpcError {
@@ -6517,6 +6623,112 @@ our $single_root_var;
             json!(false),
             "a settled answer must not be marked incomplete: {response}"
         );
+        Ok(())
+    }
+
+    /// Open a caller and a module in another file, let both reach the index,
+    /// then hold the index commit of the edit that types `set` in the caller.
+    #[cfg(feature = "workspace")]
+    fn hold_index_commit_of_a_keystroke(
+        server: &Arc<LspServer>,
+        uri: &str,
+    ) -> Result<std::sync::mpsc::Sender<()>, Box<dyn std::error::Error>> {
+        let wait = std::time::Duration::from_secs(5);
+        server.test_install_parse_worker();
+        let module = "package HeldIndex;\nsub settled_other_file {}\n1;\n";
+        server
+            .test_index_file_in_building_state("file:///workspace/HeldIndex.pm", module)
+            .map_err(std::io::Error::other)?;
+        server.test_apply_did_open(uri, "HeldIndex->s;\n", 1)?;
+        assert!(server.test_wait_for_parse_worker_settled(uri, wait));
+        server.test_simulate_indexing_complete();
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        crate::runtime::readiness::set_indexing_commit_gate(
+            &server.live_index_prepared_gate,
+            held_tx,
+            release_rx,
+        );
+        server.test_apply_did_change(uri, "HeldIndex->set;\n", 2)?;
+        held_rx.recv_timeout(wait).map_err(|_| "the edit's index commit never started")?;
+        assert!(server.workspace_index_stale_for_document(uri));
+        Ok(release_tx)
+    }
+
+    /// The keystroke that asks for completion also makes the index stale. The
+    /// request must wait for that edit's own commit, or no name from another
+    /// file is ever offered while typing.
+    #[cfg(feature = "workspace")]
+    #[test]
+    #[serial_test::serial]
+    fn completion_right_after_a_keystroke_offers_names_from_other_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for cancellable in [false, true] {
+            let server = Arc::new(LspServer::default());
+            let _restore = force_settle_budget(std::time::Duration::from_secs(5));
+            let uri = "file:///workspace/held_index_caller.pl";
+            let release = hold_index_commit_of_a_keystroke(&server, uri)?;
+
+            let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+            set_completion_settle_wait_started_observer(uri, waiting_tx);
+            let requester = Arc::clone(&server);
+            let request = std::thread::spawn(move || {
+                let params = Some(json!({
+                    "textDocument": { "uri": uri, "version": 2 },
+                    "position": { "line": 0, "character": 14 }
+                }));
+                if cancellable {
+                    requester.handle_completion_cancellable(params, Some(&json!("held-index")))
+                } else {
+                    requester.handle_completion(params)
+                }
+            });
+            waiting_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| "completion did not wait for the index commit")?;
+            release.send(())?;
+
+            let response = request
+                .join()
+                .map_err(|_| "completion request thread panicked")??
+                .ok_or("missing completion response")?;
+            let labels = completion_item_labels(&response)?;
+            assert!(
+                labels.iter().any(|label| label == "settled_other_file"),
+                "cancellable={cancellable}: {labels:?}"
+            );
+            assert_eq!(response["isIncomplete"], json!(false), "cancellable={cancellable}");
+        }
+        Ok(())
+    }
+
+    /// When the wait runs out, the stale index stays withheld (#5016) and the
+    /// list says so, so the client asks again.
+    #[cfg(feature = "workspace")]
+    #[test]
+    #[serial_test::serial]
+    fn completion_without_the_index_is_marked_incomplete() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let server = Arc::new(LspServer::default());
+        let _restore = force_settle_budget(std::time::Duration::ZERO);
+        let uri = "file:///workspace/held_index_expired.pl";
+        let release = hold_index_commit_of_a_keystroke(&server, uri)?;
+        let response = server
+            .handle_completion(Some(json!({
+                "textDocument": { "uri": uri, "version": 2 },
+                "position": { "line": 0, "character": 14 }
+            })))?
+            .ok_or("missing completion response")?;
+        release.send(())?;
+        let labels = completion_item_labels(&response)?;
+        assert!(!labels.iter().any(|label| label == "settled_other_file"), "{labels:?}");
+        for (text, plain) in
+            [("$co", true), ("f(@", true), ("$x->co", false), ("$Foo::co", false), ("co", false)]
+        {
+            assert_eq!(LspServer::completes_plain_variable(text, text.len()), plain, "{text}");
+        }
+        assert_eq!(response["isIncomplete"], json!(true));
         Ok(())
     }
 
