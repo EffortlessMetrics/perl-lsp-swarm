@@ -2,6 +2,7 @@
 //!
 //! Naming a category must not make unrelated categories look active, and the
 //! two spellings of "everything" (bare and `'all'`) must stay exact.
+#![deny(clippy::map_err_ignore)] // Cohort C0 activation (#12598): census-clean on all targets; new findings move the crate to C1.
 
 use perl_parser_core::Parser;
 use perl_pragma::{PragmaState, PragmaTracker};
