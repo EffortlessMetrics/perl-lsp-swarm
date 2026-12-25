@@ -403,11 +403,17 @@ fn evaluate_condition(
     let inner = if raw_text.contains("${{") {
         // GitHub evaluates exactly one `${{ ... }}` spanning the whole value.
         // Anything else, even a trailing newline from a block scalar, makes
-        // the value a non-empty string, which is always true. Report it as
-        // a status function too, so a skipped dependency cannot hide it.
+        // the value a non-empty string, which is always true. GitHub still
+        // adds `success() &&` unless a status function appears in it.
         match raw_text.strip_prefix("${{").and_then(|rest| rest.strip_suffix("}}")) {
             Some(body) if !body.contains("${{") && !body.contains("}}") => body.trim().to_string(),
-            _ => return Ok((Some(true), true)),
+            _ => {
+                let lower = raw_text.to_ascii_lowercase();
+                let status = ["always(", "success(", "failure(", "cancelled("]
+                    .iter()
+                    .any(|f| lower.contains(f));
+                return Ok((Some(true), status));
+            }
         }
     } else {
         raw_text.trim().to_string()
@@ -463,39 +469,61 @@ fn secret_refs(text: &str, out: &mut BTreeSet<String>, dynamic: &mut bool) {
     // Secrets resolve only inside `${{ ... }}`; context names are
     // case-insensitive. Any use other than `secrets.NAME`, such as
     // `secrets[...]`, `secrets.*` or the bare context in `toJSON(secrets)`,
-    // can reach every secret and is undecidable.
+    // can reach every secret and is undecidable. Single-quoted literals
+    // (with `''` as the escape) neither end the expression nor name a
+    // secret, so `format('{{x}}', secrets.T)` is still seen.
     let mut rest = text;
     while let Some(open) = rest.find("${{") {
-        let body_start = &rest[open + 3..];
-        let end = body_start.find("}}").unwrap_or(body_start.len());
-        let body = &body_start[..end];
-        rest = &body_start[end..];
-        let lower = body.to_ascii_lowercase();
-        let mut from = 0;
-        while let Some(found) = lower[from..].find("secrets") {
-            let at = from + found;
-            from = at + "secrets".len();
-            let before = lower[..at].chars().next_back();
-            let after = lower[from..].chars().next();
-            let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-            if before.is_some_and(|c| word(c) || c == '.') || after.is_some_and(word) {
-                continue;
+        let body = &rest[open + 3..];
+        let mut code = String::new();
+        let mut in_string = false;
+        let mut end = body.len();
+        let bytes = body.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\'' {
+                in_string = !in_string;
+                code.push(' ');
+            } else if !in_string && b == b'}' && bytes.get(i + 1) == Some(&b'}') {
+                end = i + 2;
+                break;
+            } else {
+                code.push(if in_string { ' ' } else { char::from(b) });
             }
-            let tail = body[from..].trim_start();
-            let name: String = tail
-                .strip_prefix('.')
-                .map(|t| {
-                    t.trim_start()
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect()
-                })
-                .unwrap_or_default();
-            if name.is_empty() {
-                *dynamic = true;
-            } else if !name.eq_ignore_ascii_case("GITHUB_TOKEN") {
-                out.insert(name);
-            }
+            i += 1;
+        }
+        rest = &body[end.min(body.len())..];
+        secrets_in_code(&code, out, dynamic);
+    }
+}
+
+fn secrets_in_code(code: &str, out: &mut BTreeSet<String>, dynamic: &mut bool) {
+    let lower = code.to_ascii_lowercase();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let mut from = 0;
+    while let Some(found) = lower[from..].find("secrets") {
+        let at = from + found;
+        from = at + "secrets".len();
+        let before = lower[..at].chars().next_back();
+        let after = lower[from..].chars().next();
+        if before.is_some_and(|c| word(c) || c == '.') || after.is_some_and(word) {
+            continue;
+        }
+        let name: String = code[from..]
+            .trim_start()
+            .strip_prefix('.')
+            .map(|t| {
+                t.trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect()
+            })
+            .unwrap_or_default();
+        if name.is_empty() {
+            *dynamic = true;
+        } else if !name.eq_ignore_ascii_case("GITHUB_TOKEN") {
+            out.insert(name);
         }
     }
 }
@@ -638,6 +666,9 @@ fn walk_workflow(ctx: &mut GraphCtx<'_>, workflow: &Mapping, scope: &Scope) -> R
         bail!("{} has no jobs mapping", scope.file);
     };
     let mut reach: BTreeMap<String, Reach> = BTreeMap::new();
+    if let Some(key) = jobs.keys().find(|k| k.as_str().is_none()) {
+        bail!("{}: job id {key:?} is not a string", scope.file);
+    }
     let names: Vec<String> = jobs.keys().filter_map(|k| k.as_str().map(str::to_string)).collect();
     // Resolve in dependency order; `needs` cycles are rejected by GitHub, and
     // a job whose needs never resolve is reported as unknown.
@@ -810,8 +841,9 @@ fn classify_job(
             if step_cond == Some(false) {
                 continue;
             }
-            for key in ["env", "with", "run"] {
-                if let Some(value) = get(step, key) {
+            // Any step key can carry a secret (shell, working-directory, ...).
+            for (key, value) in step {
+                if key.as_str() != Some("if") {
                     scan(value);
                 }
             }
@@ -1324,6 +1356,18 @@ permissions:
                 "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: ./finish.sh, env: {T: \"${{ secrets[format('{0}', 'NPM')] }}\"}}]\n",
             ),
             (
+                "brace escape in a format string",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: ./finish.sh, env: {T: \"${{ format('{{\\\"t\\\":\\\"{0}\\\"}}', secrets.NPM_TOKEN) }}\"}}]\n",
+            ),
+            (
+                "brace escape around the whole secrets context",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: ./finish.sh, env: {T: \"${{ format('{{{0}}}', toJSON(secrets)) }}\"}}]\n",
+            ),
+            (
+                "secret in a step shell",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: ./finish.sh, shell: 'env T=${{ secrets.NPM_TOKEN }} bash {0}'}]\n",
+            ),
+            (
                 "dry run then real publish",
                 "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: cargo publish --dry-run && cargo publish}]\n",
             ),
@@ -1361,6 +1405,14 @@ permissions:
                 "jobs:\n  p:\n    if: ${{ inputs.no_publish == false }}\n    runs-on: ubuntu-latest\n    permissions: {contents: write}\n    steps: [{run: gh release create v1}]\n",
             ),
             (
+                "block-scalar if without a status function after a skipped need",
+                "jobs:\n  a:\n    if: ${{ false }}\n    runs-on: ubuntu-latest\n    steps: [{run: 'true'}]\n  p:\n    needs: a\n    if: |\n      ${{ true }}\n    runs-on: ubuntu-latest\n    permissions: {contents: write}\n    steps: [{run: gh release create v1}]\n",
+            ),
+            (
+                "the word secrets inside a string literal",
+                "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: ./finish.sh, env: {H: \"${{ hashFiles('docs/secrets/**') }}\"}}]\n",
+            ),
+            (
                 "dry run only",
                 "jobs:\n  p:\n    runs-on: ubuntu-latest\n    steps: [{run: cargo publish --dry-run}]\n",
             ),
@@ -1385,6 +1437,13 @@ permissions:
             let fixture = Fixture::new(&[("release.yml", &body)])?;
             assert!(fixture.graph(&[]).is_err(), "{on}");
         }
+        let fixture = Fixture::new(&[(
+            "release.yml",
+            &format!(
+                "{HEADER}jobs:\n  true:\n    runs-on: ubuntu-latest\n    permissions: write-all\n    steps: [{{run: 'true'}}]\n"
+            ),
+        )])?;
+        assert!(fixture.graph(&[("no_publish", "true")]).is_err(), "non-string job id");
         Ok(())
     }
 
