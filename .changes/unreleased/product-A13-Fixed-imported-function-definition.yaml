@@ -5,9 +5,10 @@ body: >-
   Go-to-definition on a function imported by a bare `use Module;` (for example
   `croak` after `use Carp;`) now lands on the exporting module's sub, using the
   module's `@EXPORT` facts from the workspace; workspace `%EXPORT_TAGS` imports
-  resolve the same way. An unresolved bare call, such as a helper the module
-  does not export, now answers an honest empty result instead of jumping to
-  the sub that contains the call.
+  resolve the same way. A name exported by two imported modules answers an
+  empty result rather than picking one. An unresolved `name(...)` call, such as
+  a helper the module does not export, now answers an honest empty result
+  instead of jumping to the sub that contains the call.
 time: 2026-12-25T00:00:00Z
 custom:
   PR: "19833"

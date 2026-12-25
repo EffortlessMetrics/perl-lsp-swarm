@@ -282,3 +282,95 @@ fn class_method_through_dynamic_isa_refuses() -> TestResult {
     assert_eq!(def, json!([]), "a runtime-chosen parent must refuse, got: {def}");
     Ok(())
 }
+
+const TAGS_PM: &str = r#"package Tagged;
+use strict;
+use Exporter 'import';
+our @EXPORT_OK = qw(tg);
+our %EXPORT_TAGS = (all => [qw(tg)]);
+
+sub tg {
+    return 1;
+}
+
+1;
+"#;
+
+const A1_PM: &str =
+    "package A1;\nuse Exporter 'import';\nour @EXPORT = qw(dup);\nsub dup { 1 }\n1;\n";
+const B1_PM: &str =
+    "package B1;\nuse Exporter 'import';\nour @EXPORT = qw(dup);\nsub dup { 2 }\n1;\n";
+
+const IMPORT_SHAPES_PM: &str = r#"package Shapes;
+use strict;
+use Tagged ':all';
+use Carp ();
+use A1;
+use B1;
+
+sub run {
+    tg();
+    croak "suppressed";
+    dup();
+    late();
+    return run();
+}
+
+use Late;
+
+1;
+"#;
+
+const LATE_PM: &str =
+    "package Late;\nuse Exporter 'import';\nour @EXPORT = qw(late);\nsub late { 1 }\n1;\n";
+
+/// Import shapes around the default-export lookup: a workspace export tag
+/// resolves; `use Carp ()` imports nothing; a name exported by two imported
+/// modules refuses; a `use` after the call does not apply; same-name
+/// recursion still lands on its own sub.
+#[test]
+fn import_shapes_resolve_or_refuse_honestly() -> TestResult {
+    let mut fx = open(
+        &[
+            ("lib/Tagged.pm", TAGS_PM),
+            ("lib/Carp.pm", CARP_PM),
+            ("lib/A1.pm", A1_PM),
+            ("lib/B1.pm", B1_PM),
+            ("lib/Late.pm", LATE_PM),
+            ("lib/Shapes.pm", IMPORT_SHAPES_PM),
+        ],
+        ("late", "lib/Late.pm"),
+    )?;
+    let uri = fx.workspace.uri("lib/Shapes.pm");
+
+    let (line, character) = pos_of(IMPORT_SHAPES_PM, "tg();")?;
+    let def = request(&mut fx.harness, "textDocument/definition", &uri, line, character)?;
+    assert!(
+        lands_on(&def, "lib/Tagged.pm", pos_of(TAGS_PM, "sub tg")?.0),
+        "a workspace export tag must resolve, got: {def}"
+    );
+
+    for (needle, label) in [
+        ("croak \"suppressed", "`use Carp ()` imports nothing"),
+        ("dup();", "a name exported by two imported modules"),
+        ("late();", "a `use` after the call"),
+    ] {
+        let (line, character) = pos_of(IMPORT_SHAPES_PM, needle)?;
+        let def = request(&mut fx.harness, "textDocument/definition", &uri, line, character + 1)?;
+        assert_eq!(def, json!([]), "{label} must refuse, got: {def}");
+    }
+
+    let (line, character) = pos_of(IMPORT_SHAPES_PM, "return run()")?;
+    let def = request(
+        &mut fx.harness,
+        "textDocument/definition",
+        &uri,
+        line,
+        character + "return ".len() as u32,
+    )?;
+    assert!(
+        lands_on(&def, "lib/Shapes.pm", pos_of(IMPORT_SHAPES_PM, "sub run")?.0),
+        "same-name recursion must still navigate, got: {def}"
+    );
+    Ok(())
+}

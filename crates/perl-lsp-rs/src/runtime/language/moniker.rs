@@ -553,7 +553,8 @@ impl LspServer {
     /// workspace's import/export facts can: when the symbol is visible at
     /// `offset` as a default export or a tag member, its exporting module is
     /// the source. A `use Module ()` suppresses defaults and contributes
-    /// nothing.
+    /// nothing, and a name exported by more than one imported module has no
+    /// single source.
     pub(crate) fn find_import_source_at(
         &self,
         uri: &str,
@@ -578,18 +579,28 @@ impl LspServer {
         coordinator
             .index()
             .with_semantic_queries_for_uri(uri, |file_id, queries| {
-                queries.visible_symbols_at(file_id, byte_offset, None).into_iter().find_map(
-                    |symbol| {
-                        (symbol.name == symbol_name
+                let mut modules: Vec<String> = queries
+                    .visible_symbols_at(file_id, byte_offset, None)
+                    .into_iter()
+                    .filter(|symbol| {
+                        symbol.name == symbol_name
                             && matches!(
                                 symbol.source,
                                 perl_semantic_facts::VisibleSymbolSource::DefaultExport
                                     | perl_semantic_facts::VisibleSymbolSource::ExportTag
-                            ))
-                        .then_some(symbol.context?.source_module)
-                        .flatten()
-                    },
-                )
+                            )
+                    })
+                    .filter_map(|symbol| symbol.context?.source_module)
+                    .collect();
+                modules.sort();
+                modules.dedup();
+                // Two modules exporting the same name: which glob wins depends
+                // on import order and Exporter internals, so refuse rather
+                // than pick one.
+                match modules.as_slice() {
+                    [only] => Some(only.clone()),
+                    _ => None,
+                }
             })
             .flatten()
     }
