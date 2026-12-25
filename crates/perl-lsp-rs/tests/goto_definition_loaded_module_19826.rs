@@ -342,3 +342,67 @@ fn an_include_path_through_a_symlink_finds_the_indexed_copy() -> TestResult {
     assert_eq!(targets, target("ws/v2/Foo/Util.pm", 4));
     Ok(())
 }
+
+/// #19838: the `use` line follows the same rule as the call below it, even when
+/// another folder's `lib` comes first or a shadowed copy is open in a tab.
+#[test]
+fn use_line_opens_the_callers_own_copy() -> TestResult {
+    let old = module("Foo::Util", 5);
+    let mut session = Session::start(
+        &["A", "B"],
+        &[
+            ("A/.perl-lsp.toml", &config(&["lib"])),
+            ("A/lib/Foo/Util.pm", &module("Foo::Util", 2)),
+            ("B/.perl-lsp.toml", &config(&["lib", "old"])),
+            ("B/lib/Foo/Util.pm", &module("Foo::Util", 4)),
+            ("B/old/Foo/Util.pm", &old),
+        ],
+        &["A/lib/Foo/Util.pm", "B/lib/Foo/Util.pm", "B/old/Foo/Util.pm"],
+    )?;
+    let own = target("B/lib/Foo/Util.pm", 0);
+    assert_eq!(session.definition("B/one.pl", QUALIFIED, "use Foo::Util")?, own);
+
+    // The ambiguity notice still names the copy that was opened.
+    let start = std::time::Instant::now();
+    let selected = format!("Selected: {}", session.workspace.uri("B/lib/Foo/Util.pm"));
+    let mut announced = false;
+    while !announced && start.elapsed() < Duration::from_secs(5) {
+        announced = session
+            .harness
+            .drain_notifications(Some("window/logMessage"), 100)
+            .iter()
+            .any(|notice| notice["params"]["message"].to_string().contains(&selected));
+    }
+    assert!(announced, "expected an ambiguity notice with {selected}");
+
+    let old_uri = session.workspace.uri("B/old/Foo/Util.pm");
+    session.harness.open(&old_uri, &old)?;
+    assert_eq!(session.definition("B/two.pl", QUALIFIED, "use Foo::Util")?, own);
+    Ok(())
+}
+
+/// #19838 controls: with no copy in the caller's folder, another folder's module
+/// and an unsaved open module are still found.
+#[test]
+fn use_line_still_reaches_other_folders_and_unsaved_modules() -> TestResult {
+    let mut session = Session::start(
+        &["A", "B"],
+        &[
+            ("A/.perl-lsp.toml", &config(&["lib"])),
+            ("A/lib/Foo/Util.pm", &module("Foo::Util", 2)),
+            ("B/.perl-lsp.toml", &config(&["lib"])),
+        ],
+        &["A/lib/Foo/Util.pm"],
+    )?;
+    assert_eq!(
+        session.definition("B/one.pl", QUALIFIED, "use Foo::Util")?,
+        target("A/lib/Foo/Util.pm", 0)
+    );
+    let unsaved = session.workspace.uri("B/lib/Fresh.pm");
+    session.harness.open(&unsaved, &module("Fresh", 2))?;
+    assert_eq!(
+        session.definition("B/two.pl", "use Fresh;\n", "use Fresh")?,
+        target("B/lib/Fresh.pm", 0)
+    );
+    Ok(())
+}

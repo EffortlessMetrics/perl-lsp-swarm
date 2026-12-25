@@ -121,8 +121,58 @@ fn canonical_module_cache_name(module_name: &str) -> String {
     perl_module::module_path_to_name(&relative_path)
 }
 
+/// Resolve `module_name` as Perl would for a document in `own_folder_uri`,
+/// then widen to the rest of the editor session (#19838).
+///
+/// Perl walks one `@INC`: relative roots belong to the caller's own folder, and
+/// an open editor tab changes nothing. Only when that finds no file do open
+/// documents (such as an unsaved new module) and the other workspace folders
+/// get a say.
+fn resolve_module_uri_for_folder(
+    module_name: &str,
+    own_folder_uri: &str,
+    open_document_uris: &[String],
+    workspace_folder_uris: &[String],
+    effective_roots: &[perl_module::IncRoot],
+    timeout: Duration,
+) -> ModuleUriResolution {
+    let has_open_match = open_documents_can_satisfy_module(module_name, open_document_uris);
+    let own_folder = [own_folder_uri.to_string()];
+    let own = resolve_module_uri_with_effective_inc(
+        module_name,
+        &[],
+        &own_folder,
+        effective_roots,
+        timeout,
+    );
+    match own {
+        ModuleUriResolution::Resolved(uri) => {
+            // Keep the client's spelling when it already has this file open.
+            let path = crate::runtime::source_path_from_uri(&uri);
+            let open = open_document_uris
+                .iter()
+                .find(|open| path.is_some() && crate::runtime::source_path_from_uri(open) == path);
+            return ModuleUriResolution::Resolved(open.cloned().unwrap_or(uri));
+        }
+        // Matching an open document needs no filesystem budget.
+        ModuleUriResolution::TimedOut if !has_open_match => return ModuleUriResolution::TimedOut,
+        ModuleUriResolution::TimedOut | ModuleUriResolution::NotFound => {}
+    }
+    if !has_open_match && workspace_folder_uris.iter().all(|folder| folder == own_folder_uri) {
+        return ModuleUriResolution::NotFound;
+    }
+    resolve_module_uri_with_effective_inc(
+        module_name,
+        open_document_uris,
+        workspace_folder_uris,
+        effective_roots,
+        timeout,
+    )
+}
+
 fn resolve_module_uri_with_negative_cache_proof(
     module_name: &str,
+    own_folder_uri: &str,
     open_document_uris: &[String],
     workspace_folder_uris: &[String],
     effective_roots: &[perl_module::IncRoot],
@@ -137,8 +187,9 @@ fn resolve_module_uri_with_negative_cache_proof(
             return result;
         }
     }
-    resolve_module_uri_with_effective_inc(
+    resolve_module_uri_for_folder(
         module_name,
+        own_folder_uri,
         open_document_uris,
         workspace_folder_uris,
         effective_roots,
@@ -265,18 +316,24 @@ impl ModuleAmbiguityObservation {
             let _ = entered.send(());
             let _ = resume.recv();
         }
-        let report = collect_module_uri_candidates_with_effective_inc(
+        let mut report = collect_module_uri_candidates_with_effective_inc(
             &self.module_name,
             &self.open_document_uris,
             &self.workspace_folder_uris,
             &self.effective_roots,
             self.timeout,
         );
-        if report.timed_out
-            || report.candidates.first().is_none_or(|first| first.uri != self.selected)
-        {
+        // The selection follows the caller's folder first, so it need not lead
+        // this session-wide report. It must still be one of the candidates.
+        if report.timed_out {
             return;
         }
+        let Some(selected) =
+            report.candidates.iter().position(|candidate| candidate.uri == self.selected)
+        else {
+            return;
+        };
+        report.candidates[..=selected].rotate_right(1);
         let distinct = distinct_report_uris(&report);
         if distinct.len() < 2 {
             return;
@@ -960,6 +1017,10 @@ impl LspServer {
         };
         let timeout = Duration::from_millis(context.resolution_timeout_ms);
         let inc_fingerprint = context.negative_cache_fingerprint();
+        let own_folder_uri = context.folder_uri.clone().unwrap_or_else(|| {
+            url::Url::from_directory_path(&context.root)
+                .map_or_else(|()| context.root.to_string_lossy().into_owned(), String::from)
+        });
 
         let open_document_uris: Vec<String> = {
             let documents = self.documents.lock();
@@ -981,6 +1042,7 @@ impl LspServer {
             // block inside filesystem metadata beyond the configured timeout.
             let selected = match resolve_module_uri_with_negative_cache_proof(
                 module_name,
+                &own_folder_uri,
                 &open_document_uris,
                 &workspace_folder_uris,
                 &context.effective_roots,
@@ -1027,6 +1089,7 @@ impl LspServer {
 
         match resolve_module_uri_with_negative_cache_proof(
             module_name,
+            &own_folder_uri,
             &open_document_uris,
             &workspace_folder_uris,
             &context.effective_roots,
@@ -2878,6 +2941,7 @@ use Overlay::OpenDoc;
         reset_resolve_uri_proof_calls();
         let _ = resolve_module_uri_with_negative_cache_proof(
             "Example::Module",
+            "",
             &[],
             &[],
             &[],
