@@ -7,8 +7,10 @@
 //! framework projection anchored to its source declaration.
 
 use super::facts::CanonicalDancer2FileFacts;
+use perl_parser_core::Node;
+use perl_semantic_analyzer::analysis::symbol::source_admitted_dancer2_route_declarations;
 use perl_semantic_facts::hook::HookNameSelection;
-use perl_semantic_facts::route::RouteMethodSet;
+use perl_semantic_facts::route::{RouteDeclaration, RouteMethodSet};
 
 /// Route display suffix marking framework provenance.
 pub const DANCER2_ROUTE_LABEL: &str = "[Dancer2 route]";
@@ -38,19 +40,8 @@ pub struct Dancer2DocumentSymbol {
 pub fn dancer2_document_symbols(facts: &CanonicalDancer2FileFacts) -> Vec<Dancer2DocumentSymbol> {
     let mut symbols = Vec::new();
     for route in &facts.routes {
-        let methods = match &route.route.methods {
-            RouteMethodSet::Exact(names) => names.join(", "),
-            RouteMethodSet::Dynamic { .. } => "ANY(computed)".to_string(),
-            _ => "ANY".to_string(),
-        };
-        let pattern =
-            route.route.pattern.value.clone().unwrap_or_else(|| route.route.keyword.clone());
-        let name = match route.route.route_name_literal_value() {
-            Some(route_name) => format!("{methods} {pattern} — {route_name} {DANCER2_ROUTE_LABEL}"),
-            None => format!("{methods} {pattern} {DANCER2_ROUTE_LABEL}"),
-        };
         symbols.push(Dancer2DocumentSymbol {
-            name,
+            name: route_display_name(&route.route),
             detail: format!("Dancer2 {} route (canonical framework fact)", route.framework_version),
             start: route.envelope.anchor.start_byte,
             end: route.envelope.anchor.end_byte,
@@ -75,6 +66,46 @@ pub fn dancer2_document_symbols(facts: &CanonicalDancer2FileFacts) -> Vec<Dancer
     }
     symbols.sort_by_key(|symbol| symbol.start);
     symbols
+}
+
+/// Display name shared by confirmed and source-only route symbols.
+fn route_display_name(route: &RouteDeclaration) -> String {
+    let methods = match &route.methods {
+        RouteMethodSet::Exact(names) => names.join(", "),
+        RouteMethodSet::Dynamic { .. } => "ANY(computed)".to_string(),
+        _ => "ANY".to_string(),
+    };
+    let pattern = route.pattern.value.as_deref().unwrap_or(&route.keyword);
+    match route.route_name_literal_value() {
+        Some(route_name) => format!("{methods} {pattern} — {route_name} {DANCER2_ROUTE_LABEL}"),
+        None => format!("{methods} {pattern} {DANCER2_ROUTE_LABEL}"),
+    }
+}
+
+/// Route symbols read from source alone, for a document with no exact
+/// `Dancer2` activation: the module is not installed, lies outside the
+/// include paths, or its version is not read or not accepted (CPAN's
+/// `$Dancer2::VERSION = '...'` line and 2.x releases both land here today,
+/// so this also covers real installs).
+///
+/// The symbol extractor retires the plain route symbols for these
+/// declarations, and the canonical facts that replace them need an exact
+/// activation, so without this the routes vanish from the outline (#19942).
+/// Each entry keeps the route label; its detail says only that it comes from
+/// source. Hooks are not listed: the extractor never retired them.
+#[must_use]
+pub fn dancer2_source_route_document_symbols(ast: &Node) -> Vec<Dancer2DocumentSymbol> {
+    source_admitted_dancer2_route_declarations(ast)
+        .into_iter()
+        .map(|declaration| Dancer2DocumentSymbol {
+            name: route_display_name(&declaration.route),
+            detail: "Dancer2 route (from source)".to_string(),
+            start: declaration.declaration_start_byte,
+            end: declaration.declaration_end_byte,
+            exact: false,
+            is_route: true,
+        })
+        .collect()
 }
 
 /// One workspace-level entity projection for the generated-symbol index.
