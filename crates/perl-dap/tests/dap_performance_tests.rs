@@ -92,8 +92,11 @@ mod dap_performance {
     /// Uses 20 measurement samples after 5 warm-up runs so that p95 is a genuine
     /// 95th-percentile (8 samples yields p95 = max, which is meaningless).
     /// Two bounds are checked:
-    ///   1. Relative: p95 must not exceed the warm-up median × 5, guarding against
-    ///      accumulating per-call overhead (e.g. unbounded Vec growth).
+    ///   1. Relative: the fastest of the last 10 calls must not exceed the fastest
+    ///      warm-up call × 5, guarding against accumulating per-call overhead (e.g.
+    ///      unbounded Vec growth). Such overhead slows every late call, while a
+    ///      busy machine only slows some of them, so the fastest call shows the
+    ///      first and not the second.
     ///   2. Absolute: p95 must stay under 2 s, guarding against full regression
     ///      independent of warm-up timing variance.
     #[tokio::test]
@@ -124,8 +127,7 @@ mod dap_performance {
             }
             warmup.push(elapsed);
         }
-        warmup.sort_unstable();
-        let warmup_median = warmup[warmup.len() / 2];
+        let fastest_warmup = warmup.iter().min().copied().unwrap_or_default();
 
         // 20 measurement samples — enough for p95 to be distinct from the maximum.
         let mut samples = Vec::with_capacity(20);
@@ -140,13 +142,13 @@ mod dap_performance {
             samples.push(elapsed);
         }
 
+        let fastest_late = samples[10..].iter().min().copied().unwrap_or(Duration::MAX);
         let p95_latency = p95(samples);
 
-        // Relative guard: p95 must not exceed 5× the warm median.
-        // (Catches accumulating-state bugs; 5× is generous enough for CI jitter.)
+        // Relative guard: late calls must not cost more than 5× an early one.
         assert!(
-            p95_latency <= warmup_median.saturating_mul(5),
-            "breakpoint verification latency regressed: warmup_median={warmup_median:?}, p95={p95_latency:?}"
+            fastest_late <= fastest_warmup.saturating_mul(5),
+            "breakpoint verification latency regressed: fastest_warmup={fastest_warmup:?}, fastest_late={fastest_late:?}"
         );
         // Absolute guard: hard ceiling independent of warmup timing.
         assert!(
