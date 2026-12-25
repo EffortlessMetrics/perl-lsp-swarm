@@ -134,14 +134,18 @@ impl ImportExportIndex {
 
     /// Remove the export sets of several files in one pass over the index.
     pub(crate) fn remove_exports_from(&mut self, source_uris: &HashSet<&str>) {
-        let exports_by_module = &mut self.exports_by_module;
-        self.module_to_source_uri.retain(|module, uri| {
-            let removed = source_uris.contains(uri.as_str());
-            if removed {
-                exports_by_module.remove(module);
-            }
-            !removed
-        });
+        // Find which module name(s) came from these URIs and remove them.
+        let modules_to_remove: Vec<String> = self
+            .module_to_source_uri
+            .iter()
+            .filter(|(_, uri)| source_uris.contains(uri.as_str()))
+            .map(|(module, _)| module.clone())
+            .collect();
+
+        for module in &modules_to_remove {
+            self.exports_by_module.remove(module);
+            self.module_to_source_uri.remove(module);
+        }
     }
 
     /// Look up the export set for a given module name.
