@@ -164,6 +164,34 @@ pub fn dancer2_workspace_entities(
     entities
 }
 
+/// Workspace route entities read from source alone, for a document with no
+/// exact `Dancer2` activation: the same routes as
+/// [`dancer2_source_route_document_symbols`], so route search by name finds
+/// them whatever Dancer2 is installed (#19942). Hooks are not listed.
+#[must_use]
+pub fn dancer2_source_route_workspace_entities(ast: &Node) -> Vec<Dancer2WorkspaceEntity> {
+    source_admitted_dancer2_route_declarations(ast)
+        .into_iter()
+        .map(|declaration| {
+            let package = declaration.package.as_deref().unwrap_or("main");
+            let route = &declaration.route;
+            let bare = route
+                .route_name_literal_value()
+                .or(route.pattern.value.as_deref())
+                .unwrap_or(&route.keyword)
+                .to_string();
+            Dancer2WorkspaceEntity {
+                canonical_name: format!("{package}::{bare}"),
+                bare_name: bare,
+                start: declaration.declaration_start_byte,
+                end: declaration.declaration_end_byte,
+                exact: false,
+                is_route: true,
+            }
+        })
+        .collect()
+}
+
 /// LSP `SymbolKind` numeric value for one Dancer2 document symbol.
 ///
 /// Routes and hooks are navigable function-like framework entries; the
