@@ -67,7 +67,11 @@ pub(crate) fn verify<A: Authorities>(
     let mut assembled = assemble(evaluation)?;
     // Where the receipt was produced is provenance, not a freeze proposition.
     assembled.packet.event = supplied.event;
-    compare(&supplied, &assembled.packet)?;
+    compare(
+        &supplied,
+        &assembled.packet,
+        &located(evaluation.base, &evaluation.inputs.swarm.path),
+    )?;
     ensure(canonical(&supplied)?.as_bytes() == packet, RefusalCode::NonCanonicalBytes, || {
         "packet bytes are not the canonical serialization of their content".to_string()
     })?;
@@ -627,25 +631,37 @@ fn lineage(
 }
 
 /// Name how a supplied packet differs from the packet its inputs support.
-fn compare(supplied: &ReleaseScopeV2, expected: &ReleaseScopeV2) -> Result<(), Refusal> {
-    ensure(
-        supplied.frozen_product_sha == expected.frozen_product_sha,
-        RefusalCode::StaleFrozenSubject,
-        || {
-            format!(
-                "packet froze {}, the inputs declare {}",
-                supplied.frozen_product_sha, expected.frozen_product_sha
-            )
-        },
-    )?;
+fn compare(
+    supplied: &ReleaseScopeV2,
+    expected: &ReleaseScopeV2,
+    swarm: &Path,
+) -> Result<(), Refusal> {
+    // Inputs older than the packet cannot show that the packet is stale.
+    let staleness = |packet: &str, inputs: &str, stale: RefusalCode| match is_reachable(
+        swarm,
+        inputs,
+        packet,
+        "packet subject",
+    ) {
+        Ok(false) => stale,
+        Ok(true) | Err(_) => RefusalCode::PacketMismatch,
+    };
+    let (packet, inputs) = (&supplied.frozen_product_sha, &expected.frozen_product_sha);
+    if packet != inputs {
+        return Err(Refusal::new(
+            staleness(packet, inputs, RefusalCode::StaleFrozenSubject),
+            format!("packet froze {packet}, the inputs declare {inputs}"),
+        ));
+    }
     if supplied.prepared_swarm_sha != expected.prepared_swarm_sha {
         let name = |sha: &Option<String>| sha.clone().unwrap_or_else(|| "none".to_string());
         return Err(Refusal::new(
-            // Inputs that predate preparation cannot show that a preparation is stale.
-            if expected.prepared_swarm_sha.is_some() {
-                RefusalCode::StalePreparedSubject
-            } else {
-                RefusalCode::PacketMismatch
+            match (&supplied.prepared_swarm_sha, &expected.prepared_swarm_sha) {
+                (Some(packet), Some(inputs)) => {
+                    staleness(packet, inputs, RefusalCode::StalePreparedSubject)
+                }
+                (None, Some(_)) => RefusalCode::StalePreparedSubject,
+                (_, None) => RefusalCode::PacketMismatch,
             },
             format!(
                 "packet prepared {}, the inputs declare {}",

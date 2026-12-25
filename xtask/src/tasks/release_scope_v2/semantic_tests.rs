@@ -692,6 +692,51 @@ fn a_ready_installed_bundle_is_consistent_but_still_unproven() -> TestResult {
         RefusalCode::TopologyMismatch,
         "shipped target without installed coverage",
     )?;
+    let mut three_targets = requirements.clone();
+    three_targets["required_preparation_targets"] = json!(["linux", "macos", "windows"]);
+    for role in ["perllsp", "perl_dap"] {
+        // The macOS target is prepared, but only with the other artifacts.
+        let mut partial = packet.clone();
+        let subject = partial["subject"].clone();
+        let mut ids = Vec::new();
+        for kept in ["perllsp", "perl_dap", "vsix"].into_iter().filter(|kept| *kept != role) {
+            let id = format!("macos-{kept}");
+            array(&mut partial, "artifacts")?.push(json!({
+                "id": id, "role": kept, "target": "macos", "path": format!("synthetic/{id}"),
+                "subject": subject, "sha256": "9".repeat(64), "provenance": "release_shaped"
+            }));
+            ids.push(id);
+        }
+        let mut row = partial["preparation"][0].clone();
+        row["target"] = json!("macos");
+        row["artifact_ids"] = json!(ids);
+        row["evidence"][0]["artifact_ids"] = json!(ids);
+        array(&mut partial, "preparation")?.push(row);
+        for mechanism in array(&mut partial, "mechanisms")? {
+            array(&mut mechanism["evidence"][0], "artifact_ids")?
+                .extend(ids.iter().map(|id| json!(id)));
+        }
+        let refusal = expect_refusal(
+            landed.installed_acceptance(
+                &encode(&partial)?,
+                &encode(&three_targets)?,
+                &topology(&["linux", "macos", "windows"])?,
+            ),
+            RefusalCode::TopologyMismatch,
+            "shipped target without a server or debugger",
+        )?;
+        let named = role.replace('_', "-");
+        require(refusal.detail.starts_with(&format!("installed {named} covers")), refusal.detail)?;
+    }
+    let mut other_architecture = shipped.clone();
+    for target in &mut other_architecture.binary_targets {
+        target.architecture = "aarch64".to_string();
+    }
+    expect_refusal(
+        judge(&packet, &other_architecture)?,
+        RefusalCode::TopologyMismatch,
+        "Arm build presented as an x64 journey",
+    )?;
     let mut mislabelled = shipped.clone();
     for target in &mut mislabelled.binary_targets {
         target.os = "linux".to_string();
@@ -1091,7 +1136,14 @@ fn rewritten_history_proves_nothing() -> TestResult {
     world.git(&["replace", "--graft", &sibling, &world.frozen])?;
     world.git(&["merge-base", "--is-ancestor", &world.frozen, &sibling])?;
     expect_refusal(world.emit()?, RefusalCode::NotProven, "grafted preparation")?;
-    Ok(())
+
+    // A legacy graft file rewrites the same ancestry without any ref.
+    world.git(&["replace", "--delete", &sibling])?;
+    let grafts = world.repository().join(".git/info/grafts");
+    fs::create_dir_all(grafts.parent().ok_or("no info directory")?).map_err(text)?;
+    fs::write(&grafts, format!("{sibling} {}\n", world.frozen)).map_err(text)?;
+    let refusal = expect_refusal(world.emit()?, RefusalCode::NotProven, "graft file")?;
+    require(refusal.detail.contains("replace refs or grafts"), refusal.detail)
 }
 
 #[test]
@@ -1151,7 +1203,13 @@ fn preparation_cannot_carry_a_product_change() -> TestResult {
 
 #[test]
 fn unadmitted_metadata_refuses_without_condemning_the_freeze() -> TestResult {
-    for path in ["README.md", "vscode-extension/package-lock.json", "other/Cargo.toml"] {
+    for path in [
+        "README.md",
+        "vscode-extension/package-lock.json",
+        "other/Cargo.toml",
+        "book/src/installation.md",
+        "crates/perl-lsp-rs/src/NOTES.md",
+    ] {
         let mut world = World::new()?;
         let mut files = version_files("0.18.0");
         files.push((path, "version = '0.18.0'\n".into()));
@@ -1280,7 +1338,7 @@ fn a_refused_command_leaves_no_receipt() -> TestResult {
     fs::write(&output, packet).map_err(text)?;
     require(super::verify(&output, &inputs).is_err(), "verify skipped the landed authorities")?;
 
-    // The landed checker must have judged the preparation, not merely failed to start.
+    // The landed checker ran and refused. This fixture has no schema for it to judge by.
     world.prepare(&version_files("0.18.0"))?;
     let frozen: TopologyManifest =
         serde_json::from_value(world.documents["topology.json"].clone()).map_err(text)?;
@@ -1355,21 +1413,43 @@ fn subject_movement_invalidates_only_its_own_downstream() -> TestResult {
         "metadata movement must not invalidate the freeze",
     )?;
 
+    // Going back to an earlier preparation proves nothing about the later packet.
+    let mut world = World::new()?;
+    world.prepare(&version_files("0.18.0"))?;
+    let earlier = world.inputs["prepared_swarm_sha"].as_str().unwrap_or_default().to_string();
+    world.git(&["checkout", "--quiet", "--detach", &earlier])?;
+    world.git(&["commit", "--quiet", "--allow-empty", "--message", "chore: prepare again"])?;
+    let later = world.git(&["rev-parse", "HEAD"])?;
+    world.select_prepared(&later)?;
+    let newest = world.accepted()?;
+    world.select_prepared(&earlier)?;
+    let refusal =
+        expect_refusal(world.verify(&newest)?, RefusalCode::PacketMismatch, "older preparation")?;
+    require(refusal.invalidates().is_empty(), "older inputs condemned a later preparation")?;
+
     // A new frozen product invalidates everything, even when it is itself valid.
     let mut moved = World::new()?;
     let stale = moved.accepted()?;
+    let before = (moved.frozen.clone(), moved.observed.clone());
     moved.git(&["checkout", "--quiet", "main"])?;
     let product = moved.commit(&[("src/lib.rs", "pub fn fixed() {}\n".into())], "fix: product")?;
     (moved.frozen, moved.observed) = (product.clone(), product);
     moved.describe()?;
-    moved.accepted()?;
+    let current = moved.accepted()?;
     let refusal =
         expect_refusal(moved.verify(&stale)?, RefusalCode::StaleFrozenSubject, "product moved")?;
     require(refusal.invalidates() == PRODUCT_INVALIDATIONS, "product movement kept the freeze")?;
     require(
         refusal.to_string().contains("(invalidates: freeze, preparation,"),
         format!("the operator is not told what to redo: {refusal}"),
-    )
+    )?;
+
+    // The reverse direction, older inputs against the newer packet, condemns nothing.
+    (moved.frozen, moved.observed) = before;
+    moved.describe()?;
+    let refusal =
+        expect_refusal(moved.verify(&current)?, RefusalCode::PacketMismatch, "older inputs")?;
+    require(refusal.invalidates().is_empty(), "older inputs condemned a newer freeze")
 }
 
 #[test]

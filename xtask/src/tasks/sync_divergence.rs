@@ -659,7 +659,16 @@ fn verify_changed_paths(entry: &LedgerEntry, directory: Option<&Path>, errors: &
 
 fn commit_changed_paths(commit: &str, directory: Option<&Path>) -> Result<Vec<String>> {
     let output = git_output_in(
-        ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit],
+        // A worktree `.gitmodules` must not hide a changed submodule pointer.
+        [
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "--root",
+            "--ignore-submodules=none",
+            commit,
+        ],
         directory,
     )?;
     let mut paths: Vec<String> =
@@ -1045,6 +1054,23 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selected_repository_ignores_inherited_git_context() {
+        let environment = |command: Command| -> Vec<(String, Option<String>)> {
+            command
+                .get_envs()
+                .map(|(key, value)| {
+                    let owned = |text: &std::ffi::OsStr| text.to_string_lossy().into_owned();
+                    (owned(key), value.map(owned))
+                })
+                .collect()
+        };
+        let selected = environment(git_command_in(Some(Path::new("."))));
+        assert!(selected.contains(&("GIT_DIR".to_string(), None)));
+        assert!(selected.contains(&("GIT_NO_LAZY_FETCH".to_string(), Some("1".to_string()))));
+        assert!(environment(git_command_in(None)).is_empty());
+    }
 
     #[test]
     fn only_plus_lines_are_target_unique() -> Result<()> {

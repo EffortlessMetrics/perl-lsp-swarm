@@ -109,6 +109,11 @@ pub(crate) fn require_reachable(
     })
 }
 
+/// The shared path rule reads `book/src/` as source; prose there ships no product.
+fn demonstrates_product_change(path: &str) -> bool {
+    is_product_or_test_path(path) && !path.starts_with("book/") && !path.ends_with(".md")
+}
+
 /// Hold the complete frozen→prepared tree difference to in-place edits of
 /// version-bearing files. Field-level edits inside them belong to the topology
 /// checker; no caller-supplied path widens this set.
@@ -156,7 +161,7 @@ pub(crate) fn require_version_only_paths(
             inadmissible.push(path);
         }
     }
-    if let Some(path) = inadmissible.iter().find(|path| is_product_or_test_path(path)) {
+    if let Some(path) = inadmissible.iter().find(|path| demonstrates_product_change(path)) {
         return Err(Refusal::new(
             RefusalCode::PreparationProductChange,
             format!("preparation changes product or test file {path}"),

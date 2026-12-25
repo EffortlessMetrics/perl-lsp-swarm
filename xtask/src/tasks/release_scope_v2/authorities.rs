@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use xtask::pre_freeze_public_beta_acceptance::{
-    InstalledQualification, Recommendation, TopologyRequirements, parse_v2, validate_v2,
+    InstalledQualification, Recommendation, Role, TopologyRequirements, parse_v2, validate_v2,
 };
 
 /// Facts one leaf authority established. The engine compares the subject and
@@ -195,13 +195,29 @@ impl Authorities for LandedAuthorities {
         }
         // The packet author cannot drop a target that the pinned topology ships:
         // each needs preparation proof, whether or not a full journey ran on it.
-        let covered: BTreeSet<&str> =
+        // The bundle validator accepts a target with any one artifact, so hold the
+        // server and debugger inventories to the same targets.
+        let of_role = |role: Role| -> BTreeSet<&str> {
+            packet
+                .artifacts
+                .iter()
+                .filter(|artifact| artifact.role == role)
+                .map(|artifact| artifact.target.as_str())
+                .collect()
+        };
+        let prepared: BTreeSet<&str> =
             packet.preparation.iter().map(|row| row.target.as_str()).collect();
         let shipped: BTreeSet<&str> =
             topology.binary_targets.iter().map(|target| target.target.as_str()).collect();
-        ensure(covered == shipped, RefusalCode::TopologyMismatch, || {
-            format!("installed preparation covers {covered:?}, topology ships {shipped:?}")
-        })?;
+        for (subject, covered) in [
+            ("preparation", prepared),
+            ("perllsp", of_role(Role::Perllsp)),
+            ("perl-dap", of_role(Role::PerlDap)),
+        ] {
+            ensure(covered == shipped, RefusalCode::TopologyMismatch, || {
+                format!("installed {subject} covers {covered:?}, topology ships {shipped:?}")
+            })?;
+        }
         let failure = (report.bundle_recommendation == Recommendation::Blocked)
             .then(|| "installed acceptance is blocked".to_string());
         // No landed adapter turns a consistent bundle into executed proof.
@@ -240,12 +256,13 @@ impl Authorities for LandedAuthorities {
 /// Separate a demonstrated product change from a checker that merely refused.
 ///
 /// The checker reports both through one exit status, but only the first may
-/// tell an operator that the freeze itself is invalid.
+/// tell an operator that the freeze itself is invalid. A prepared manifest that
+/// disagrees with the frozen one is not such a demonstration: the document may
+/// be wrong while the source is unchanged.
 pub(crate) fn as_product_change(refusal: Refusal) -> Refusal {
     let product_change = [
         "prepared source changed outside version metadata",
         "prepared source changed workspace-inherited package membership",
-        "prepared topology changes an immutable frozen product subject",
     ]
     .into_iter()
     .any(|message| refusal.detail.contains(message));
