@@ -6703,6 +6703,51 @@ our $single_root_var;
         Ok(())
     }
 
+    /// An edit or a cancellation during the wait ends it at once.
+    #[cfg(feature = "workspace")]
+    #[test]
+    #[serial_test::serial]
+    fn the_wait_for_the_index_ends_on_a_newer_edit_or_a_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for cancel in [false, true] {
+            let server = Arc::new(LspServer::default());
+            let _restore = force_settle_budget(std::time::Duration::from_secs(60));
+            let uri = "file:///workspace/held_index_interrupted.pl";
+            let release = hold_index_commit_of_a_keystroke(&server, uri)?;
+            let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+            set_completion_settle_wait_started_observer(uri, waiting_tx);
+            let requester = Arc::clone(&server);
+            let request = std::thread::spawn(move || {
+                requester.handle_completion_cancellable(
+                    Some(json!({
+                        "textDocument": { "uri": uri, "version": 2 },
+                        "position": { "line": 0, "character": 14 }
+                    })),
+                    Some(&json!("held-index-interrupted")),
+                )
+            });
+            waiting_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| "completion did not wait for the index commit")?;
+            if cancel {
+                let id = JsonRpcId::try_from_value(&json!("held-index-interrupted"))
+                    .ok_or("missing request id")?;
+                GLOBAL_CANCELLATION_REGISTRY.cancel_request(&id)?;
+            } else {
+                server.test_apply_did_change(uri, "HeldIndex->sett;\n", 3)?;
+            }
+            // Joined before the commit is released: nothing else can end the wait.
+            let outcome = request.join().map_err(|_| "completion request thread panicked")?;
+            release.send(())?;
+            if cancel {
+                assert_eq!(outcome.err().map(|error| error.code), Some(REQUEST_CANCELLED));
+            } else {
+                assert_eq!(outcome?, Some(LspServer::superseded_completion_list()));
+            }
+        }
+        Ok(())
+    }
+
     /// When the wait runs out, the stale index stays withheld (#5016) and the
     /// list says so, so the client asks again.
     #[cfg(feature = "workspace")]
