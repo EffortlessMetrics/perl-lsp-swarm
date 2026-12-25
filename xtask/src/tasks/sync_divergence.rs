@@ -659,7 +659,16 @@ fn verify_changed_paths(entry: &LedgerEntry, directory: Option<&Path>, errors: &
 
 fn commit_changed_paths(commit: &str, directory: Option<&Path>) -> Result<Vec<String>> {
     let output = git_output_in(
-        ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit],
+        // A worktree `.gitmodules` must not hide a changed submodule pointer.
+        [
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "--root",
+            "--ignore-submodules=none",
+            commit,
+        ],
         directory,
     )?;
     let mut paths: Vec<String> =
@@ -669,7 +678,7 @@ fn commit_changed_paths(commit: &str, directory: Option<&Path>) -> Result<Vec<St
     Ok(paths)
 }
 
-fn is_product_or_test_path(path: &str) -> bool {
+pub(crate) fn is_product_or_test_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     if normalized.split('/').any(|segment| PRODUCT_PATH_SEGMENTS.contains(&segment)) {
         return true;
@@ -1002,12 +1011,20 @@ fn fail_with_receipt(config: &CheckConfig, subjects: &Subjects, error: Report) -
     ))
 }
 
-fn git_output_in<const N: usize>(args: [&str; N], directory: Option<&Path>) -> Result<String> {
+/// An explicitly selected repository must not be overridden by inherited Git
+/// context, and a missing object must fail rather than be fetched.
+fn git_command_in(directory: Option<&Path>) -> Command {
     let mut command = Command::new("git");
-    command.args(args);
     if let Some(directory) = directory {
-        command.current_dir(directory);
+        command = xtask::git_environment::isolate(command);
+        command.current_dir(directory).env("GIT_NO_LAZY_FETCH", "1");
     }
+    command
+}
+
+fn git_output_in<const N: usize>(args: [&str; N], directory: Option<&Path>) -> Result<String> {
+    let mut command = git_command_in(directory);
+    command.args(args);
     let output = command.output().context("running git for sync-divergence preflight")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1017,11 +1034,8 @@ fn git_output_in<const N: usize>(args: [&str; N], directory: Option<&Path>) -> R
 }
 
 fn git_stderr_in<const N: usize>(args: [&str; N], directory: Option<&Path>) -> Result<String> {
-    let mut command = Command::new("git");
+    let mut command = git_command_in(directory);
     command.args(args);
-    if let Some(directory) = directory {
-        command.current_dir(directory);
-    }
     let output = command.output().context("running git for sync-divergence preflight")?;
     Ok(String::from_utf8_lossy(&output.stderr).to_string())
 }
@@ -1040,6 +1054,23 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selected_repository_ignores_inherited_git_context() {
+        let environment = |command: Command| -> Vec<(String, Option<String>)> {
+            command
+                .get_envs()
+                .map(|(key, value)| {
+                    let owned = |text: &std::ffi::OsStr| text.to_string_lossy().into_owned();
+                    (owned(key), value.map(owned))
+                })
+                .collect()
+        };
+        let selected = environment(git_command_in(Some(Path::new("."))));
+        assert!(selected.contains(&("GIT_DIR".to_string(), None)));
+        assert!(selected.contains(&("GIT_NO_LAZY_FETCH".to_string(), Some("1".to_string()))));
+        assert!(environment(git_command_in(None)).is_empty());
+    }
 
     #[test]
     fn only_plus_lines_are_target_unique() -> Result<()> {
