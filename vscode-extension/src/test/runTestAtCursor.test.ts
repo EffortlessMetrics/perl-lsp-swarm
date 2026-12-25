@@ -117,12 +117,12 @@ describe('describeTestCommandResult', () => {
     [
       'a runner that never started',
       { success: false, error: "Cannot detect source of '--'! at x\n\tmore", tap: { total: 0 } },
-      { ok: false, message: "The Perl test could not run: Cannot detect source of '--'! at x" },
+      { ok: false, message: "The Perl test did not complete: Cannot detect source of '--'! at x" },
     ],
     [
       'a launch failure without TAP',
       { success: false, error: 'Failed to run prove: not found' },
-      { ok: false, message: 'The Perl test could not run: Failed to run prove: not found' },
+      { ok: false, message: 'The Perl test did not complete: Failed to run prove: not found' },
     ],
     ['a passing subtest', focused(true), { ok: true, message: 'Subtest "alpha" passed.' }],
     [
@@ -139,6 +139,11 @@ describe('describeTestCommandResult', () => {
       'a subtest that reported no result of its own',
       { ...whole, requestedSubtest: 'alpha', subtestFocus: { found: false } },
       { ok: true, message: 'The Perl test file passed.' },
+    ],
+    [
+      'a file that skipped all its tests',
+      { success: true, tap: { total: 0, skipAll: 'needs a database' } },
+      { ok: true, message: 'The Perl test file was skipped: needs a database' },
     ],
     [
       'failed assertions',
@@ -163,7 +168,7 @@ describe('describeTestCommandResult', () => {
     [
       'a rejected test ID',
       { status: 'error', message: 'Invalid test ID' },
-      { ok: false, message: 'The Perl test could not run: Invalid test ID' },
+      { ok: false, message: 'The Perl test did not complete: Invalid test ID' },
     ],
     ['an unknown reply', { other: true }, undefined],
     ['no reply', undefined, undefined],

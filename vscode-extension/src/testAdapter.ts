@@ -398,6 +398,8 @@ export function runBoundedProcess(
     });
     proc.on('exit', () => {
       parentExited = true;
+      // `close` can come much later. Forget the group now if it ended with its leader.
+      signalProcessGroup(0);
     });
     if (stdin !== undefined && proc.stdin !== null) {
       proc.stdin.once('error', (error: Error) => {

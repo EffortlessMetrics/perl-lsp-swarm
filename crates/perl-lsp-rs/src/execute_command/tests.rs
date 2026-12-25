@@ -1947,6 +1947,26 @@ fn test_prove_runs_the_requested_file() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
+fn test_stopped_test_run_is_a_result_not_a_reason_to_run_again()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempdir()?;
+    let test_file = temp_dir.path().join("slow.t");
+    fs::write(&test_file, "sleep 5;\n")?;
+    let provider = provider_with_execute_perl(vec![temp_dir.path().to_path_buf()]);
+    if !provider.command_exists("perl") {
+        return Ok(());
+    }
+
+    // The runner fallbacks move on to the next runner only on `Err`.
+    let result = provider.run_test_command_within("perl", &test_file, 1)?;
+
+    assert_eq!(result["success"], false, "{result}");
+    assert!(result["error"].as_str().unwrap_or("").contains("timed out"), "{result}");
+    assert!(provider.run_test_command_within("no-such-runner", &test_file, 1).is_err());
+    Ok(())
+}
+
+#[test]
 fn test_prove_file_argument_is_never_an_option() {
     assert_eq!(prove_file_argument(Path::new("/w/t/a.t")), Path::new("/w/t/a.t"));
     assert_eq!(prove_file_argument(Path::new("t/a.t")), Path::new("t/a.t"));

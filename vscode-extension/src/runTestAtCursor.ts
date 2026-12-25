@@ -106,7 +106,15 @@ export function describeTestCommandResult(result: unknown): TestCommandSummary |
     const reason = firstLine(reply.error);
     const detail = reason === '' ? '' : `: ${reason}`;
     if (!reply.success && total === 0) {
-      return { ok: false, message: `The Perl test could not run${detail}` };
+      return { ok: false, message: `The Perl test did not complete${detail}` };
+    }
+
+    if (reply.success && typeof tap.skipAll === 'string') {
+      const why = firstLine(tap.skipAll);
+      return {
+        ok: true,
+        message: `The Perl test file was skipped${why === '' ? '.' : `: ${why}`}`,
+      };
     }
 
     const focus = record(reply.subtestFocus);
@@ -136,7 +144,7 @@ export function describeTestCommandResult(result: unknown): TestCommandSummary |
     const reason = firstLine(reply.message);
     return {
       ok: false,
-      message: `The Perl test could not run${reason === '' ? '' : `: ${reason}`}`,
+      message: `The Perl test did not complete${reason === '' ? '' : `: ${reason}`}`,
     };
   }
   if (reply.status === 'success' && Array.isArray(reply.results)) {
