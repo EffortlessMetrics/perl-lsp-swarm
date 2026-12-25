@@ -733,6 +733,11 @@ async function mappedPackageFixture(extraFile = '') {
       publisher: topology.vsix.publisher,
       name: topology.vsix.name,
       version: topology.vsix.version,
+      extensionKind: ['workspace'],
+      capabilities: {
+        virtualWorkspaces: { supported: false },
+        untrustedWorkspaces: { supported: false },
+      },
     }),
   );
   fs.writeFileSync(path.join(root, 'package.json'), packageBytes);
