@@ -1,7 +1,8 @@
 use crate::ast::{Node, NodeKind};
 use perl_test_facts::{TapAssertion, TapAssertionOutcome, parse_tap};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Test item representing a test that can be run
@@ -89,12 +90,26 @@ pub struct TestRunner {
     source: String,
     /// URI of the test file being analyzed
     uri: String,
+    /// Directories passed to `prove` and `perl` with `-I`
+    include_dirs: Vec<PathBuf>,
 }
 
 impl TestRunner {
     /// Creates a new test runner for the given source code and file URI.
     pub fn new(source: String, uri: String) -> Self {
-        Self { source, uri }
+        Self { source, uri, include_dirs: Vec::new() }
+    }
+
+    /// Searches these directories for modules when a test runs.
+    #[must_use]
+    pub fn with_include_dirs(mut self, include_dirs: Vec<PathBuf>) -> Self {
+        self.include_dirs = include_dirs;
+        self
+    }
+
+    /// The include directories as `-I` arguments for `prove` or `perl`.
+    fn include_args(&self) -> impl Iterator<Item = &OsStr> {
+        self.include_dirs.iter().flat_map(|directory| [OsStr::new("-I"), directory.as_os_str()])
     }
 
     /// Discover tests in the AST
@@ -475,6 +490,7 @@ impl TestRunner {
         // seam remains out of scope for this TDD fixture hardening slice.
         let output = Command::new("prove")
             .arg("-v")
+            .args(self.include_args())
             .arg(&safe_prove_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -489,6 +505,7 @@ impl TestRunner {
                 // SECURITY: Use -- to separate options from script file.
                 match self
                     .hermetic_perl_command("perl")
+                    .args(self.include_args())
                     .arg("--")
                     .arg(file_path)
                     .stdout(Stdio::piped())
@@ -530,6 +547,7 @@ impl TestRunner {
         let output = match self
             .hermetic_perl_command("perl")
             .arg("-Ilib")
+            .args(self.include_args())
             .arg("--")
             .arg(file_path)
             .stdout(Stdio::piped())

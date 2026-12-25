@@ -566,6 +566,14 @@ impl ExecuteCommandProvider {
             .collect()
     }
 
+    /// [`Self::project_include_dirs`] for a file named by its URI.
+    pub(crate) fn project_include_dirs_for_uri(&self, uri: &str) -> Vec<PathBuf> {
+        crate::workspace_index::uri_to_fs_path(uri)
+            .and_then(|path| path.canonicalize().ok())
+            .map(|path| self.project_include_dirs(&normalize_path_for_external_command(&path)))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn run_test_command_within(
         &self,
         command: &str,
