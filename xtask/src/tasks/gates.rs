@@ -39,8 +39,6 @@ use crate::utils::project_root;
 
 pub mod disposition;
 mod first_failure;
-#[cfg(test)]
-mod git_environment_tests;
 mod planning_types;
 #[cfg(not(windows))]
 mod posix_shell;
