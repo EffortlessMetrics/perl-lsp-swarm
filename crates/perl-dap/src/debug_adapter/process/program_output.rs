@@ -128,6 +128,12 @@ const PRELUDE: &str = r#"BEGIN {
         return $flag eq '1';
     };
 
+    # A report is one line, whatever separators the program has set.
+    my $tell = sub {
+        local ($,, $\);
+        print $OUT @_;
+    };
+
     # Name the exception to the adapter, just before the stop it belongs to.
     my $report = sub {
         my ($message, $sub) = @_;    # No sub in the main program.
@@ -135,7 +141,7 @@ const PRELUDE: &str = r#"BEGIN {
         $message = '' if !defined $message;
         utf8::downgrade($message, 1) or utf8::encode($message);
         $sub = '-' if !defined $sub || $sub !~ /\A\w[\w:']*\z/;
-        print $OUT "\x1eraised $sub ", unpack('H*', $message), "\n";
+        $tell->("\x1eraised $sub ", unpack('H*', $message), "\n");
     };
 
     # These replace perl5db's handlers, which add a stack trace to the
@@ -147,11 +153,18 @@ const PRELUDE: &str = r#"BEGIN {
         # Raised while answering a query, so not the program's. In package DB
         # only a bare `caller` is safe here: with an argument it refills the
         # @DB::args that perl5db is using.
-        return print $OUT @_ if (caller)[1] =~ /(?:perl5db|dumpvar)\.pl(?::\d+\])?\z/;
-        CORE::warn(@_);
+        my @from = caller;
+        return $tell->(@_) if $from[1] =~ /(?:perl5db|dumpvar)\.pl(?::\d+\])?\z/;
+
+        # Turning an object into text can run the program's code, which a step
+        # must not enter. Perl adds the place to an object only now, and would
+        # name this line.
+        my $text = do { local $single = 0; "$_[0]" };
+        $text .= " at $from[1] line $from[2].\n" if ref $_[0] && $text !~ /\n\z/;
+        CORE::warn($text);
         return if $level || !$wanted->(1);
         $single = 0;
-        $report->($_[0], do { package DB::Caller; (caller 1)[3] });
+        $report->($text, do { package DB::Caller; (caller 1)[3] });
         @_      = ();
         $single = 1;
         goto &DB;
@@ -178,7 +191,7 @@ const PRELUDE: &str = r#"BEGIN {
     # Compiled after perl5db's END, so it runs just before that one. It runs
     # after the program's own, which can still change the exit code.
     eval q{END {
-        print $OUT "\x1eexit ", ($^O eq 'MSWin32' ? $? : $? & 255), "\n" if $$ == $process;
+        $tell->("\x1eexit ", ($^O eq 'MSWin32' ? $? : $? & 255), "\n") if $$ == $process;
     }};
 }
 "#;
