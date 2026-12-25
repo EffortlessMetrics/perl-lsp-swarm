@@ -1989,9 +1989,19 @@ impl DebugAdapter {
                         {
                             framed_reader_marker = Some((end, super::RECENT_OUTPUT_MAX_LINES));
                             suppress_prompt_after_frame = false;
-                            continue;
-                        }
-                        if let Some((end, remaining)) = framed_reader_marker.as_mut() {
+                            // perl5db leaves its prompt unterminated, so a query sent
+                            // right after launch can put the entry prompt and the
+                            // begin marker on one line. That prompt is still the only
+                            // completion signal for the pending entry stop: let it
+                            // reach the prompt branch instead of dropping it (#19431).
+                            let completes_entry_stop = prompt_has_native_context
+                                && lock_or_recover(&session, "debug_adapter.frame_entry_prompt")
+                                    .as_ref()
+                                    .is_some_and(|session| session.entry_stop_pending);
+                            if !completes_entry_stop {
+                                continue;
+                            }
+                        } else if let Some((end, remaining)) = framed_reader_marker.as_mut() {
                             if super::operation_broker::OperationBroker::line_contains_full_marker(
                                 &analysis_text,
                                 end,
@@ -8188,6 +8198,13 @@ mod tests {
                 } elsif ($mode eq 'context_retained') {
                     print STDERR "main::(entry_fixture.pl:2):\tuse strict;\n";
                     print STDERR "ENTRY_FIXTURE_BOOTSTRAP_DONE\n";
+                } elsif ($mode eq 'prompt_joined_to_query') {
+                    print STDERR "main::(entry_fixture.pl:2):\tuse strict;\n";
+                    while (<STDIN>) {
+                        next unless /DAP_BEGIN_(\d+)/;
+                        print STDERR "  DB<1>   DB<2> DAP_BEGIN_$1\n  DB<3> DAP_BP:31\n";
+                        last;
+                    }
                 } elsif ($mode eq 'eof_before_stop') {
                     print STDERR "bootstrap chatter without any debugger context\n";
                     exit 0;
@@ -8316,6 +8333,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #19431 regression: a breakpoint query sent right after launch puts the
+    /// entry prompt and the query's begin marker on one line. The entry stop must
+    /// still be published once, with its frame, and survive the query.
+    #[test]
+    fn entry_prompt_joined_to_a_framed_query_still_publishes_the_entry_stop() -> Result<(), String>
+    {
+        let (adapter, receiver) = entry_stop_fixture("prompt_joined_to_query", true, false)?;
+
+        // The fixture stays at its context line until this query arrives.
+        adapter
+            .acknowledge_engine_breakpoint("entry_fixture.pl", 4, Duration::from_secs(5))
+            .map_err(|error| format!("breakpoint was not acknowledged: {error:?}"))?;
+
+        let reasons = stopped_reasons_within(&receiver, Duration::from_millis(500))?;
+        assert_eq!(reasons, ["entry"]);
+        {
+            let guard = lock_or_recover(&adapter.session, "test.joined_entry_prompt");
+            let session = guard.as_ref().ok_or("missing debugger session")?;
+            assert!(matches!(session.state, DebugState::Stopped));
+            assert!(!session.entry_stop_pending);
+            let frame = session.stack_frames.first().ok_or("entry stop has no frame")?;
+            assert_eq!((frame.source.path.as_str(), frame.line), ("entry_fixture.pl", 2));
+        }
+        Ok(())
     }
 
     /// #15637 regression: a `stopOnEntry` launch must NOT emit its entry stop
