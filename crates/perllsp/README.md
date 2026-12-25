@@ -9,8 +9,8 @@ It is one self-contained binary built on its own Perl parser. The language serve
 need a Perl interpreter, `perltidy`, or `perlcritic`.
 
 `perllsp` is the server from the [perl-lsp project](https://github.com/EffortlessMetrics/perl-lsp).
-It is public beta software: the features above work today, but expect rough edges in large
-or highly dynamic codebases.
+It is public beta software: some features are more complete than others, and you should expect
+rough edges in large or highly dynamic codebases.
 
 ## Install
 
