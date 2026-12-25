@@ -83,8 +83,19 @@ pub(super) fn handle_variable<'a>(
         if strict_vars_mode {
             analyzer.push_undeclared_variable_issue(issues, context, node, sigil, name);
         }
-    } else if !is_initialized && !is_whole_aggregate_use(node, ancestors, sigil, lookup_sigil) {
-        analyzer.push_uninitialized_variable_issue(issues, context, node, sigil, name);
+    } else if !is_initialized
+        && !is_whole_aggregate_use(node, ancestors, sigil, lookup_sigil)
+        && !is_undef_tolerant_use(node, ancestors)
+    {
+        analyzer.report_or_defer_uninitialized(
+            node,
+            (sigil, name),
+            (lookup_sigil, lookup_name),
+            scope,
+            ancestors,
+            issues,
+            context,
+        );
     }
     false
 }
@@ -112,6 +123,28 @@ fn is_whole_aggregate_use(
         | NodeKind::KeyValueSlice { target, .. } => std::ptr::eq(target.as_ref(), node),
         _ => false,
     })
+}
+
+/// Whether the read is the operand of `defined`, `exists`, `delete` or `undef`,
+/// directly or as the container of one element. Those never warn about `undef`.
+fn is_undef_tolerant_use(node: &Node, ancestors: &[&Node]) -> bool {
+    let mut operand = node;
+    for ancestor in ancestors.iter().rev() {
+        match &ancestor.kind {
+            NodeKind::Binary { op, left, .. }
+                // The parser reads `exists $h{x} && ...` as `exists($h{x} && ...)`.
+                if matches!(op.as_str(), "[]" | "{}" | "&&" | "||" | "//")
+                    && std::ptr::eq(left.as_ref(), operand) =>
+            {
+                operand = ancestor;
+            }
+            NodeKind::FunctionCall { name, .. } => {
+                return matches!(name.as_str(), "defined" | "exists" | "delete" | "undef");
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Split a braced typeglob body into a single simple variable use — one sigil

@@ -396,3 +396,88 @@ fn misspelled_qualified_calls_into_whole_packages_are_reported() {
         assert_eq!(unresolved_calls(code), [name], "{code}");
     }
 }
+
+fn uninitialized(code: &str) -> Vec<String> {
+    analyze(code)
+        .into_iter()
+        .filter(|issue| issue.kind == IssueKind::UninitializedVariable)
+        .map(|issue| issue.variable_name)
+        .collect()
+}
+
+// Perl runs each of these without a "Use of uninitialized value" warning.
+#[test]
+fn stores_that_perl_accepts_on_unset_variables_are_not_uninitialized_reads() {
+    for code in [
+        // Element updates create the element.
+        "my %count; $count{lc $_}++ for qw(a b); print $count{a};",
+        "my %n; --$n{x}; $n{y} += 1; $n{z} .= 'a'; $n{w} ||= 1; $n{v} //= 1; print $n{x};",
+        "my @a; $a[0]++; print $a[0];",
+        "my %h; push @{$h{x}}, 1; print $h{x}[0];",
+        "my %h; push(@{$h{x}{y}}, 1); print $h{x}{y}[0];",
+        "my %h; unshift @{$h{x}}, 1; print $h{x}->[0];",
+        "my %h; $h{x}->[0]++; print $h{x}[0];",
+        "my $r; $r->{x}++; print $r->{x};",
+        "my $r; push @$r, 1; print $r->[0];",
+        "my $n; $n++; print $n;",
+        // A later pass of a loop sees what an earlier one stored.
+        "my %seen; for (qw(a b a)) { next if $seen{$_}; $seen{$_} = 1; }",
+        "my %seen; my @u = grep { !$seen{$_}++ } qw(a b a); print @u;",
+        "my $last; for my $x (1, 2) { print $last if $last; $last = $x; }",
+        // A sub runs after the file has set the variable.
+        "my %h; sub get { return $h{x} } $h{x} = 1; print get();",
+        "my $x; sub show { print $x } $x = 1; show();",
+        // Filled in through a reference or an alias.
+        "my %h; sub fill { $_[0]{x} = 1 } fill(\\%h); print $h{x};",
+        "my $x; my $r = \\$x; $$r = 1; print $x;",
+        "my $x; sub set { $_[0] = 1 } set($x); print $x;",
+        "my $o = bless {}; my $x; sub put { $_[1] = 1 } $o->put($x); print $x;",
+        "my $b; open(my $fh, '<', $0) or die; read($fh, $b, 3); print $b;",
+        "my $fh; open($fh, '<', $0) or die; print scalar <$fh>;",
+        // Asking is not using.
+        "my %h; print 'none' if !exists $h{x} && !defined $h{x}; delete $h{x};",
+        "my $x; print 'unset' unless defined $x;",
+    ] {
+        assert_eq!(uninitialized(code), Vec::<String>::new(), "{code}");
+    }
+}
+
+#[test]
+fn reads_that_no_store_can_precede_are_still_reported() {
+    for (code, name) in [
+        ("my $x; print $x; $x = 1;", "$x"),
+        ("my %h; print $h{x};", "$h"),
+        ("my @items; print $items[0];", "$items"),
+        ("my %h; my $k = 'x'; for (1) { print $h{$k}; }", "$h"),
+        ("my %h; my $k; $h{$k}++;", "$k"),
+        ("my %h; my $k; push @{$h{$k}}, 1;", "$k"),
+        ("sub f { my $x; print $x; $x = 1; }", "$x"),
+        ("for (1, 2) { my $x; print $x; $x = 1; }", "$x"),
+        ("my $x; sub show { print $x } show();", "$x"),
+    ] {
+        assert_eq!(uninitialized(code), [name], "{code}");
+    }
+}
+
+#[test]
+fn elements_in_strings_count_as_uses_of_their_container() {
+    for code in [
+        "my %h = (x => 1); print \"$h{x}\\n\";",
+        "my @a = (1); print \"first: $a[0]\\n\";",
+        "my %h = (x => 1); print \"@h{'x'}\\n\";",
+        "my %h = (x => [1]); print \"${h}{x} $h{x}[0]\\n\"; our $h;",
+    ] {
+        let unused: Vec<_> = analyze(code)
+            .into_iter()
+            .filter(|issue| issue.kind == IssueKind::UnusedVariable)
+            .map(|issue| issue.variable_name)
+            .collect();
+        assert_eq!(unused, Vec::<String>::new(), "{code}");
+    }
+    let unused: Vec<_> = analyze("my %h = (x => 1); my $h = {}; print \"$h->{x}\\n\";")
+        .into_iter()
+        .filter(|issue| issue.kind == IssueKind::UnusedVariable)
+        .map(|issue| issue.variable_name)
+        .collect();
+    assert_eq!(unused, ["%h"]);
+}
