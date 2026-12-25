@@ -4,6 +4,6 @@ kind: Fixed
 body: '`perl-lsp.includePaths` now works in VS Code when a folder is open. The server discarded every answer to its settings request, so modules in those folders were reported as not found and go-to-definition returned nothing. Each folder uses its own value, falling back to the workspace and then the user setting. Other editors that answer `workspace/configuration` benefit too.'
 time: 2026-12-25T03:30:00Z
 custom:
-  PR: 17338
+  PR: 19895
   Slug: include-paths-setting
   Breaking: "no"
