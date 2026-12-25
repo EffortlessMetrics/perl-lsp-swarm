@@ -629,7 +629,7 @@ fn check_two_arg_open(name: &str, args: &[Node], node: &Node, diagnostics: &mut 
         args
     };
 
-    if effective_args.len() != 2 {
+    if effective_args.len() != 2 || opens_no_named_file(&effective_args[1]) {
         return;
     }
 
@@ -647,6 +647,46 @@ fn check_two_arg_open(name: &str, args: &[Node], node: &Node, diagnostics: &mut 
         critic_observation: None,
         suggestion: Some("Replace with 3-arg form: open(my $fh, '>', $file)".to_string()),
     });
+}
+
+/// Whether the second argument of a two-argument `open` can only name an
+/// already open handle, so no file name is combined with the mode.
+///
+/// - `">&STDERR"`, `"<&=$fd"`, `">&" . fileno($fh)`: Perl reads the leading
+///   mode first, so the rest can only be a handle name or a descriptor number,
+///   whatever is interpolated or appended.
+/// - `"-"`, `"<-"`, `">-"`: standard input or output, which only the
+///   two-argument form can express.
+/// - `"-|"`, `"|-"`: fork with a pipe to the child, with no command.
+fn opens_no_named_file(mode: &Node) -> bool {
+    match &mode.kind {
+        NodeKind::String { value, .. } => {
+            let text = value.trim_matches(['"', '\'']).trim();
+            matches!(text, "-" | "<-" | ">-" | "-|" | "|-") || starts_with_dup_mode(text)
+        }
+        NodeKind::Binary { op, left, .. } if op == "." => starts_with_literal_dup_mode(left),
+        _ => false,
+    }
+}
+
+/// Whether a concatenation's leftmost operand is a literal duplication mode.
+fn starts_with_literal_dup_mode(node: &Node) -> bool {
+    match &node.kind {
+        NodeKind::String { value, .. } => {
+            starts_with_dup_mode(value.trim_matches(['"', '\'']).trim_start())
+        }
+        NodeKind::Binary { op, left, .. } if op == "." => starts_with_literal_dup_mode(left),
+        _ => false,
+    }
+}
+
+/// Whether `text` starts with `<&`, `>&` or `>>&`, optionally after `+`.
+fn starts_with_dup_mode(text: &str) -> bool {
+    let mode = text.strip_prefix('+').unwrap_or(text);
+    [">>", ">", "<"]
+        .into_iter()
+        .find_map(|direction| mode.strip_prefix(direction))
+        .is_some_and(|rest| rest.starts_with('&'))
 }
 
 /// Detect string `eval` calls.
@@ -1569,6 +1609,41 @@ mod tests {
             diags.iter().any(|d| d.code.as_deref() == Some("PL401")),
             "parenthesized 2-arg open with lexical fh should be flagged as PL401: {diags:?}"
         );
+    }
+
+    #[test]
+    fn two_arg_open_without_a_file_name_is_not_flagged() {
+        for source in [
+            r#"open(my $olderr, ">&STDERR") or die;"#,
+            r#"open STDOUT, '>&SAVEOUT' or die;"#,
+            r#"open(my $in, "<&=$fd");"#,
+            r#"open(my $log, ">>&STDOUT");"#,
+            r#"open(my $both, "+<&SOCK");"#,
+            r#"open(STDERR, '>&' . fileno($fh)) or die;"#,
+            r#"open(my $in, "<-");"#,
+            r#"open(my $in, '-');"#,
+            r#"open(my $child, "-|");"#,
+        ] {
+            let diags = security_diags(source);
+            assert!(!has_code(&diags, "PL401"), "{source} names no file: {diags:?}");
+        }
+    }
+
+    #[test]
+    fn two_arg_open_with_a_file_name_or_command_stays_flagged() {
+        for source in [
+            r#"open(OUT, ">$file") or die;"#,
+            r#"open(OUT, ">>$file") or die;"#,
+            r#"open(OUT, '>' . $file) or die;"#,
+            r#"open(OUT, $mode . '>&STDERR') or die;"#,
+            r#"open(IN, "$cmd |") or die;"#,
+            r#"open(IN, "$file&") or die;"#,
+            r#"open(IN, "-$file") or die;"#,
+            r#"open IN, $path or die;"#,
+        ] {
+            let diags = security_diags(source);
+            assert!(has_code(&diags, "PL401"), "{source} must stay flagged: {diags:?}");
+        }
     }
 
     #[test]
