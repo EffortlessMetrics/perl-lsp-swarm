@@ -1,10 +1,29 @@
 use super::{Arc, AtomicU32, JsonRpcError, LspServer, NonZeroU32, Value, invalid_params, json};
 #[cfg(feature = "workspace")]
+use crate::runtime::file_discovery::DiscoveryConfig;
+#[cfg(feature = "workspace")]
 use crate::runtime::source_path_from_uri;
 #[cfg(feature = "workspace")]
-use crate::runtime::workspace::{OpenDocumentsHandle, read_perl_source_file};
+use crate::runtime::workspace::{
+    OpenDocumentsHandle, path_is_in_current_workspace, read_perl_source_file,
+};
 #[cfg(feature = "workspace")]
 use perl_workspace::workspace_index::{SourceCommit, SourceCommitOutcome};
+#[cfg(feature = "workspace")]
+use std::path::Path;
+
+/// Read a closed document's file. `None` means that nothing on disk belongs
+/// in the index; an error means that it is not known, for example because
+/// another program has the file locked.
+#[cfg(feature = "workspace")]
+fn read_closed_file(path: &Path, admission: &DiscoveryConfig) -> std::io::Result<Option<String>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
+    match read_perl_source_file(path, admission) {
+        Err(error) if matches!(error.kind(), NotFound | NotADirectory) => Ok(None),
+        text => text,
+    }
+}
 
 impl LspServer {
     /// Handle didClose notification
@@ -21,14 +40,10 @@ impl LspServer {
             tracing::debug!("Document closed: {}", uri);
 
             #[cfg(feature = "workspace")]
-            let disk_text = source_path_from_uri(uri).and_then(|path| {
+            let disk_text = source_path_from_uri(uri).map_or(Ok(None), |path| {
                 // Read under the startup scan's rules, before taking any lock:
                 // a file it would not index is not kept after a close either.
-                let admission = self.discovery_admission_config(&path);
-                read_perl_source_file(&path, &admission).unwrap_or_else(|error| {
-                    tracing::debug!(uri, %error, "Closed document has no readable backing file");
-                    None
-                })
+                read_closed_file(&path, &self.discovery_admission_config(&path))
             });
             #[cfg(feature = "workspace")]
             if let Some(coordinator) = self.coordinator() {
@@ -57,8 +72,17 @@ impl LspServer {
                     // edits that the user discarded (#17740), and the buffer's
                     // last text can't tell: its indexing runs behind the edits.
                     let index = coordinator.index();
-                    let current =
-                        disk_text.as_ref().is_some_and(|text| index.is_indexed_text(uri, text));
+                    let current = match &disk_text {
+                        Ok(text) => {
+                            text.as_ref().is_some_and(|text| index.is_indexed_text(uri, text))
+                        }
+                        // Without the disk to compare with, keep the facts
+                        // until a later event confirms the content.
+                        Err(error) => {
+                            tracing::debug!(uri, %error, "Could not read the closed document");
+                            true
+                        }
+                    };
                     for key in Self::uri_key_variants(uri) {
                         if current {
                             // Keep disk-backed symbols, but let a reopened
@@ -69,7 +93,7 @@ impl LspServer {
                         }
                     }
                     if !current {
-                        reload = disk_text;
+                        reload = disk_text.ok().flatten();
                     }
                 }
             }
@@ -129,19 +153,34 @@ impl LspServer {
         let documents = OpenDocumentsHandle { documents: Arc::clone(&self.documents) };
         let transition_lock = Arc::clone(&self.indexing_transition_lock);
         let admission = self.discovery_admission_config(&path);
+        let workspace_folders = Arc::clone(&self.workspace_folders);
+        // A file outside every folder was never the folders' to remove.
+        let was_in_workspace = path_is_in_current_workspace(&path, &workspace_folders.lock());
         let uri = uri.to_string();
         let reload = move || {
             for _ in 0..MAX_ATTEMPTS {
                 if documents.is_open(&uri) {
                     return;
                 }
-                if let Err(error) = index.index_initial_file_if_absent(url.clone(), content) {
-                    tracing::warn!("Failed to re-index {} on close: {}", uri, error);
-                    return;
+                let imported = index.index_initial_file_if_absent(url.clone(), content, || {
+                    let transition = transition_lock.lock();
+                    let left_workspace = was_in_workspace
+                        && !path_is_in_current_workspace(&path, &workspace_folders.lock());
+                    (!documents.is_open(&uri) && !left_workspace).then_some(transition)
+                });
+                match imported {
+                    None => return,
+                    Some(Err(error)) => {
+                        tracing::warn!("Failed to re-index {} on close: {}", uri, error);
+                        return;
+                    }
+                    Some(Ok(())) => {}
                 }
                 // The file may have changed or gone while it was parsed, and
                 // its watcher event may have come before these facts did.
-                let latest = read_perl_source_file(&path, &admission).ok().flatten();
+                let Ok(latest) = read_closed_file(&path, &admission) else {
+                    return;
+                };
                 if latest.as_ref().is_some_and(|text| index.is_indexed_text(&uri, text)) {
                     return;
                 }

@@ -448,7 +448,10 @@ fn release_indexing_slot(
 }
 
 #[cfg(feature = "workspace")]
-fn path_is_in_current_workspace(path: &Path, workspace_folders: &[WorkspaceFolderState]) -> bool {
+pub(super) fn path_is_in_current_workspace(
+    path: &Path,
+    workspace_folders: &[WorkspaceFolderState],
+) -> bool {
     workspace_folders.iter().any(|folder| {
         let Some(root) = folder.path.clone().or_else(|| uri_to_fs_path(&folder.uri)) else {
             return false;

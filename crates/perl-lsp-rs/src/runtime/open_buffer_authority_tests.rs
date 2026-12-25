@@ -656,6 +656,59 @@ fn indexing_a_closed_file_follows_the_disk_and_never_an_open_buffer() {
     assert_eq!(index_symbols(&server, "reopened").len(), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn closing_a_file_that_cannot_be_read_keeps_its_facts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let uri = file_uri(&dir, "locked.pl");
+    let source = "sub locked { }\n";
+    write_file(&dir, "locked.pl", source);
+    let server = LspServer::new();
+    did_open(&server, &uri, source);
+    let path = dir.path().join("locked.pl");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    // Root can read it anyway; then the facts stay because the text matches.
+    did_close(&server, &uri);
+    assert_eq!(index_symbols(&server, "locked").len(), 1);
+}
+
+#[test]
+fn a_closed_file_does_not_come_back_after_its_workspace_folder_is_removed() {
+    let dir = TempDir::new().expect("tempdir");
+    let uri = file_uri(&dir, "removed.pl");
+    write_file(&dir, "removed.pl", "sub on_disk { }\n");
+    let server = LspServer::new();
+    let root = url::Url::from_directory_path(dir.path()).expect("folder URI").to_string();
+    let change_folders = |added: serde_json::Value, removed: serde_json::Value| {
+        server
+            .handle_did_change_workspace_folders(Some(
+                json!({ "event": { "added": added, "removed": removed } }),
+            ))
+            .expect("folder change must succeed");
+    };
+    change_folders(json!([{ "uri": root, "name": "project" }]), json!([]));
+    did_open(&server, &uri, "sub unsaved { }\n");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    let _entered = runtime.enter();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    runtime.spawn_blocking(move || {
+        let _ = held.recv();
+    });
+    server
+        .handle_did_close(Some(json!({ "textDocument": { "uri": uri } })))
+        .expect("didClose must succeed");
+    change_folders(json!([]), json!([{ "uri": root, "name": "project" }]));
+    drop(release);
+    wait_for_index_tasks(&server);
+    assert!(index_symbols(&server, "on_disk").is_empty());
+}
+
 #[test]
 fn closing_a_file_leaves_its_parse_to_the_background() {
     let dir = TempDir::new().expect("tempdir");

@@ -2323,10 +2323,25 @@ impl WorkspaceIndex {
 
     /// Import disk content after a close removed the old buffer. A newer
     /// live commit or watcher may have populated the URI during the read.
-    /// Check for that under the same per-URI guard as publication, so the
-    /// caller need not serialize the read and parse with unrelated documents.
-    pub fn index_initial_file_if_absent(&self, uri: Url, text: String) -> Result<(), String> {
-        self.index_file_with_generation_outcome(uri, text, 0, true, None).map(|_| ())
+    /// Check for that under the same per-URI guard as publication.
+    ///
+    /// `acquire` returns the owner's guard, or `None` when the import is no
+    /// longer wanted. It runs after the parse and without index locks, so a
+    /// slow parse holds up neither other documents nor a re-open of this one.
+    pub fn index_initial_file_if_absent<G>(
+        &self,
+        uri: Url,
+        text: String,
+        acquire: impl FnOnce() -> Option<G>,
+    ) -> Option<Result<(), String>> {
+        let content_hash = Self::source_hash(&text);
+        let candidate = LiveCandidate {
+            content_hash,
+            file: self.prepare_file(uri.as_str(), &text, 0, content_hash),
+        };
+        let _owner = acquire()?;
+        let outcome = self.index_file_with_generation_outcome(uri, text, 0, true, Some(candidate));
+        Some(outcome.map(|_| ()))
     }
 
     /// Index one live source commit after the owner has checked currentness.
@@ -12813,7 +12828,7 @@ sub other_sub {
                      our @EXPORT_OK = qw(shared);\nsub shared {{ only_{name}() }}\n\
                      sub only_{name} {{ A::shared(); D::shared(); $x->unknown }}\n1;\n"
                     );
-                    must(index.index_file(
+                    must(index.index_initial_file(
                         must(url::Url::parse(&format!("file:///lib/{name}.pm"))),
                         source,
                     ));
@@ -16702,6 +16717,29 @@ sub bar { return $greeting; }
     }
 
     #[test]
+    fn a_close_import_holds_no_lock_while_its_owner_is_acquired() {
+        let index = WorkspaceIndex::new();
+        let uri = must(Url::parse("file:///api/reopened.pl"));
+        let disk = "sub disk { 1 }".to_owned();
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        let imported = index.index_initial_file_if_absent(uri.clone(), disk.clone(), || {
+            // The re-opened buffer takes the same URI's lifecycle lock.
+            assert_eq!(
+                index.index_live_file(uri.clone(), "sub reopened { 2 }".to_owned(), commit),
+                SourceCommitOutcome::Accepted
+            );
+            Some(())
+        });
+        assert_eq!(imported, Some(Ok(())));
+        assert!(index.find_definition("reopened").is_some(), "the buffer wins");
+        assert!(index.find_definition("disk").is_none());
+
+        index.remove_file(uri.as_str());
+        assert_eq!(index.index_initial_file_if_absent(uri, disk, || None::<()>), None);
+        assert_eq!(index.file_count(), 0, "a refused import leaves nothing");
+    }
+
+    #[test]
     fn delayed_close_import_preserves_newer_live_and_watched_content() {
         let index = WorkspaceIndex::new();
         let uri = must(url::Url::parse("file:///api/close-reload.pl"));
@@ -16709,8 +16747,12 @@ sub bar { return $greeting; }
         let live = "package Reload; sub live { 2 } 1;".to_string();
         let stale = "package Reload; sub stale { 3 } 1;".to_string();
 
-        must(index.index_initial_file_if_absent(uri.clone(), disk));
-        must(index.index_initial_file_if_absent(uri.clone(), stale.clone()));
+        must(must_some(index.index_initial_file_if_absent(uri.clone(), disk, || Some(()))));
+        must(must_some(index.index_initial_file_if_absent(
+            uri.clone(),
+            stale.clone(),
+            || Some(()),
+        )));
         assert!(index.find_definition("Reload::disk").is_some());
         assert_eq!(
             index.index_live_file(
@@ -16720,7 +16762,7 @@ sub bar { return $greeting; }
             ),
             SourceCommitOutcome::Accepted
         );
-        must(index.index_initial_file_if_absent(uri.clone(), stale));
+        must(must_some(index.index_initial_file_if_absent(uri.clone(), stale, || Some(()))));
         assert_eq!(index.indexed_generation(uri.as_str()), Some(1));
         assert!(index.find_definition("Reload::live").is_some());
         assert!(index.find_definition("Reload::stale").is_none());
