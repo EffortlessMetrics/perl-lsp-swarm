@@ -5,6 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { requestedInstalledJourneys, runInstalledJourneys } = require('./installed-journeys');
 
 const root = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(root, '..');
@@ -644,6 +645,7 @@ function writeJsonAtomic(destination, value) {
  *     package_inventory: SmokeStage,
  *     behavioral_smoke: SmokeStage,
  *     test_explorer_journey?: SmokeStage,
+ *     installed_journeys?: SmokeStage,
  *     activation_failure_journey: SmokeStage,
  *     crash_recovery_journey: SmokeStage,
  *   },
@@ -763,6 +765,14 @@ function computeOverallStatus(stages, instrumentFailure = null, cleanupFailure =
   }
   const testExplorer = stages.test_explorer_journey;
   if (testExplorer && testExplorer.status !== 'pass' && testExplorer.status !== 'not_run') {
+    return 'not_proven';
+  }
+  const installedJourneys = stages.installed_journeys;
+  if (
+    installedJourneys &&
+    installedJourneys.status !== 'pass' &&
+    installedJourneys.status !== 'not_run'
+  ) {
     return 'not_proven';
   }
   const crashRecovery = stages.crash_recovery_journey;
@@ -1484,6 +1494,7 @@ const CHECK_STAGE_ORDER = [
   'package_inventory',
   'behavioral_smoke',
   'test_explorer_journey',
+  'installed_journeys',
   'activation_failure_journey',
   'crash_recovery_journey',
 ];
@@ -1493,14 +1504,16 @@ const CHECK_STAGE_LABELS = {
   package_inventory: 'package inventory',
   behavioral_smoke: 'behavioral smoke',
   test_explorer_journey: 'Test Explorer journey',
+  installed_journeys: 'installed journeys',
   activation_failure_journey: 'activation-failure journey',
   crash_recovery_journey: 'crash-recovery journey',
 };
 
+/** Stages a run opts into; their absence means "not requested", not "missing". */
+const CHECK_OPTIONAL_STAGES = ['test_explorer_journey', 'installed_journeys'];
+
 function checkStageOrder(stages) {
-  return stages.test_explorer_journey
-    ? CHECK_STAGE_ORDER
-    : CHECK_STAGE_ORDER.filter((key) => key !== 'test_explorer_journey');
+  return CHECK_STAGE_ORDER.filter((key) => stages[key] || !CHECK_OPTIONAL_STAGES.includes(key));
 }
 
 /** The receipt's typed stage vocabulary, rendered as English. */
@@ -1524,6 +1537,7 @@ const CHECK_PACKAGE_STAGES = ['package_creation', 'package_inventory'];
  */
 const CHECK_JOURNEY_STAGES = [
   'test_explorer_journey',
+  'installed_journeys',
   'activation_failure_journey',
   'crash_recovery_journey',
 ];
@@ -1631,7 +1645,7 @@ function checkHeadline(receipt) {
   for (const key of CHECK_JOURNEY_STAGES) {
     const stage = stages[key];
     if (!stage) {
-      if (key === 'test_explorer_journey') continue;
+      if (CHECK_OPTIONAL_STAGES.includes(key)) continue;
       segments.push(`${CHECK_STAGE_LABELS[key]} absent from the receipt`);
       continue;
     }
@@ -3046,6 +3060,9 @@ function main() {
   if (testExplorerRequested) {
     receipt.stages.test_explorer_journey = { status: 'not_run', reason: 'not_started' };
   }
+  if (process.env.PERL_LSP_INSTALLED_JOURNEYS?.trim()) {
+    receipt.stages.installed_journeys = { status: 'not_run', reason: 'not_started' };
+  }
   persistReceipt(destination, receipt);
 
   const failInstrument = (error) => {
@@ -3089,7 +3106,10 @@ function main() {
     return concludeRun(receipt);
   }
 
+  /** @type {string[]} */
+  let installedJourneyNames = [];
   try {
+    installedJourneyNames = requestedInstalledJourneys();
     ensureCleanWorkingTree();
     if (revision === 'unknown') {
       throw new Error('Extension source revision is not available.');
@@ -3393,6 +3413,39 @@ function main() {
           status: 'not_run',
           reason: 'package_not_behavior_safe',
         };
+      }
+
+      if (installedJourneyNames.length > 0) {
+        receipt.stages.installed_journeys = shouldRunBehavioralSmoke(receipt.stages)
+          ? runInstalledJourneys({
+              names: installedJourneyNames,
+              baseEnv: packageEnv,
+              subject: {
+                revision,
+                serverSourceRevision,
+                serverSha256: sha256File(serverPath),
+                vsixPath,
+                vsixSha256: receipt.vsix.sha256 ?? '',
+                sourceLabel: smokeSourceLabel(),
+              },
+              receiptsDir: path.join(
+                receiptsRoot(),
+                `${smokeSourceLabel()}-installed-journeys`,
+                smokePlatformLabel(),
+              ),
+              beforeEach: () => fs.rmSync(hostResolutionFailurePath(), { force: true }),
+              run: (env) => runPublishedSmoke(env),
+              interpretFailure: (result, env) =>
+                interpretBehavioralSmokeExit({
+                  status: result.status,
+                  spawnError: result.error,
+                  candidateBound: hasCandidateIdentity(env),
+                  completeCandidateIdentity: hasCompleteCandidateIdentity(env),
+                  platform: process.platform,
+                  receiptsRoot: receiptsRoot(),
+                }),
+            })
+          : { status: 'not_run', reason: 'package_not_behavior_safe' };
       }
 
       // The packaged activation-failure journey (#7856): two legs against the
