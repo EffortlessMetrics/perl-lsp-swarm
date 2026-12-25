@@ -35,7 +35,8 @@ use crate::reload::RuntimeModuleGenerationClock;
 use perl_info::detect_perl_info;
 use perl_spawn::{format_perl_spawn_error, is_valid_perl_interpreter};
 use program_output::{
-    LabelledStderr, OutputForwarder, OutputLabel, StderrRecord, StdoutProgress, forward_stdout,
+    LabelledStderr, OutputForwarder, OutputLabel, RaisedException, StderrRecord, StdoutProgress,
+    forward_stdout,
 };
 
 fn emit_event_safe(
@@ -132,52 +133,6 @@ impl StderrReader {
                 )
             }
         }
-    }
-}
-
-/// An uncaught `die` or a `warn` the client asked to stop on.
-struct RaisedException {
-    message: String,
-    file: String,
-    line: i32,
-}
-
-/// Recognises exceptions in the program's own stderr.
-#[derive(Default)]
-struct ProgramExceptions {
-    /// Latest line of the form `<text> at FILE line N`.
-    last_message: String,
-}
-
-impl ProgramExceptions {
-    /// An uncaught `die` prints its message and then, under perl5db, a bare
-    /// ` at FILE line N.` line carrying the location.
-    fn observe(
-        &mut self,
-        text: &str,
-        break_on_die: bool,
-        break_on_warn: bool,
-    ) -> Option<RaisedException> {
-        let text = text.trim();
-        let suffix = die_suffix_re().and_then(|re| re.captures(text));
-        let is_suffix = suffix.is_some();
-        let location = suffix.or_else(|| error_re().and_then(|re| re.captures(text)))?;
-        if !is_suffix {
-            self.last_message = text.to_string();
-        }
-        let is_die = is_suffix || exception_re().is_some_and(|re| re.is_match(text));
-        let is_warning = !is_die && warning_re().is_some_and(|re| re.is_match(text));
-        if !(is_die && break_on_die || is_warning && break_on_warn) {
-            return None;
-        }
-        let message = if is_suffix && !self.last_message.is_empty() {
-            self.last_message.clone()
-        } else {
-            text.to_string()
-        };
-        let file = location.name("file")?.as_str().to_string();
-        let line = location.name("line")?.as_str().parse().ok()?;
-        Some(RaisedException { message, file, line })
     }
 }
 
@@ -2015,58 +1970,11 @@ impl DebugAdapter {
             let mut published_stop_awaits_prompt = false;
             // The debugger has prompted, so its implicit first stop is over.
             let mut startup_stop_over = false;
-            let mut program_exceptions = ProgramExceptions::default();
 
             loop {
                 line.clear();
                 match reader.next_record(&mut line, native_context_pending_prompt) {
                     Ok(StderrRecord::Abandoned) => break,
-                    Ok(StderrRecord::Program) => {
-                        let text = line.trim_end();
-                        let Some(raised) = program_exceptions.observe(
-                            text,
-                            lock_or_recover(&exception_break_on_die, "break_on_die").to_owned(),
-                            lock_or_recover(&exception_break_on_warn, "break_on_warn").to_owned(),
-                        ) else {
-                            continue;
-                        };
-                        *lock_or_recover(&last_exception_message, "last_exception_message") =
-                            Some(raised.message);
-                        // Later prompts report this location.
-                        current_file = raised.file;
-                        current_line = raised.line;
-                        let stopped_thread = {
-                            let mut guard = lock_or_recover(&session, "exception_stop.session");
-                            guard
-                                .as_mut()
-                                .filter(|_| {
-                                    operation_broker.current_session_generation()
-                                        == broker_session_generation
-                                })
-                                .and_then(|s| {
-                                    stop_for_exception(
-                                        s,
-                                        &current_func,
-                                        &current_file,
-                                        current_line,
-                                    )
-                                })
-                        };
-                        if let (Some(thread_id), Some(sender)) = (stopped_thread, sender.as_ref())
-                            && !emit_event_safe(
-                                sender,
-                                &seq,
-                                "stopped",
-                                Some(json!({
-                                    "reason": "exception",
-                                    "threadId": thread_id,
-                                    "allThreadsStopped": true
-                                })),
-                            )
-                        {
-                            break;
-                        }
-                    }
                     Ok(StderrRecord::End) => {
                         tracing::debug!("Perl debugger process terminated");
                         // Settle every pending framed operation first (#8564):
@@ -2107,6 +2015,54 @@ impl DebugAdapter {
                             != broker_session_generation
                         {
                             break;
+                        }
+                        if labelled && let Some(raised) = RaisedException::parse(&line) {
+                            let wanted = if raised.is_die {
+                                &exception_break_on_die
+                            } else {
+                                &exception_break_on_warn
+                            };
+                            if !*lock_or_recover(wanted, "exception_filter") {
+                                continue;
+                            }
+                            *lock_or_recover(&last_exception_message, "last_exception_message") =
+                                Some(raised.message);
+                            // Later prompts report this location.
+                            current_file = raised.file;
+                            current_line = raised.line;
+                            let stopped_thread = {
+                                let mut guard = lock_or_recover(&session, "exception_stop.session");
+                                guard
+                                    .as_mut()
+                                    .filter(|_| {
+                                        operation_broker.current_session_generation()
+                                            == broker_session_generation
+                                    })
+                                    .and_then(|s| {
+                                        stop_for_exception(
+                                            s,
+                                            &current_func,
+                                            &current_file,
+                                            current_line,
+                                        )
+                                    })
+                            };
+                            if let (Some(thread_id), Some(sender)) =
+                                (stopped_thread, sender.as_ref())
+                                && !emit_event_safe(
+                                    sender,
+                                    &seq,
+                                    "stopped",
+                                    Some(json!({
+                                        "reason": "exception",
+                                        "threadId": thread_id,
+                                        "allThreadsStopped": true
+                                    })),
+                                )
+                            {
+                                break;
+                            }
+                            continue;
                         }
                         // Strip only the transport delimiters here. A logpoint value
                         // may legitimately end in spaces or tabs, and `trim_end()`
@@ -2480,7 +2436,7 @@ impl DebugAdapter {
                         // perl5db stream and stays with the residual #9081 warn
                         // claim. The suffix carries the authoritative die location,
                         // so attribute file/line from it. Labelled sessions see the
-                        // program's errors as `StderrRecord::Program` instead.
+                        // program's errors as a `RaisedException` instead.
                         if !labelled
                             && !context_updated
                             && let Some(re) = die_suffix_re()

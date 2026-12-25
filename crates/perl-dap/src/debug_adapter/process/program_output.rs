@@ -58,11 +58,6 @@ const PRELUDE: &str = r#"BEGIN {
         return 1 unless length $text;
         local ($!, $,, $\);
 
-        # perl5db reports the program's own warnings through this handle too.
-        my $warning = $program_warning;
-        undef $program_warning;
-        my $is_warning = defined $warning && index($text, $warning) == 0;
-
         # What perl writes for such text, minus its "Wide character" warning.
         utf8::downgrade($text, 1) or utf8::encode($text);
         my ($control, $mark, $label, $pid) = @$self;
@@ -73,8 +68,6 @@ const PRELUDE: &str = r#"BEGIN {
         $| = 1;
         $| = $autoflush;
         select($selected);
-
-        return print $control $text if $is_warning;
 
         # Mark this point in STDOUT too, so the adapter can keep the order.
         # A forked child shares the count, so only the first process marks.
@@ -105,16 +98,39 @@ const PRELUDE: &str = r#"BEGIN {
     tie *DB::OUT, 'DB', [$control, $mark, "\x1e@LABEL@", $$, 0];
     require 'perl5db.pl';
 
-    # Tell the program's warnings from those raised while answering a query.
-    # Only a bare `caller` is safe in package DB: with an argument it refills
-    # the @DB::args that perl5db is using. The `goto` keeps this sub out of the
-    # stack trace perl5db adds to the warning.
-    my $warn = \&dbwarn;
-    my $wrap = sub {
-        $program_warning = $_[0] if (caller)[1] !~ /(?:perl5db|dumpvar)\.pl(?::\d+\])?\z/;
-        goto &$warn;
+    # Name a warning or death to the adapter, which may have to stop there.
+    my $process = $$;
+    my $raised  = sub {
+        my ($kind, $text, $package, $file, $line) = @_;
+
+        # `croak` and `carp` name their caller in the text instead.
+        ($file, $line) = ($1, $2)
+            if $package =~ /^Carp\b/ && $text =~ / at (.+?) line (\d+)/;
+        my @fields = ($file, substr("$text", 0, 4096));
+        for (@fields) { utf8::downgrade($_, 1) or utf8::encode($_) }
+        sprintf "\x1eraised %s %d %s\n", $kind, $line, join ' ', map { unpack 'H*', $_ } @fields;
     };
-    $SIG{__WARN__} = $wrap if ref $SIG{__WARN__} && $SIG{__WARN__} == $warn;
+
+    # These replace perl5db's handlers, which add a stack trace to the
+    # program's text. Only a bare `caller` is safe in package DB: with an
+    # argument it refills the @DB::args that perl5db is using.
+    $SIG{__WARN__} = sub {
+        my @from = caller;
+
+        # Raised while answering a query, so not the program's.
+        return print $OUT @_ if $from[1] =~ /(?:perl5db|dumpvar)\.pl(?::\d+\])?\z/;
+        CORE::warn(@_);
+        print $OUT $raised->('warn', $_[0], @from) if $$ == $process;
+    };
+
+    # Perl prints the message after this handler, so report it at the end.
+    my $death;
+    $SIG{__DIE__} = sub {
+        $death = $raised->('die', $_[0], caller) if defined $^S && !$^S;
+    };
+
+    # Compiled after perl5db's END, so it runs before that one.
+    eval 'END { print $OUT $death if defined $death && $$ == $process }';
 
     # Breakpoints the client wants, by source path, loaded or not (#1742).
     # `use`, `require` and `eval "require ..."` announce each file to
@@ -206,10 +222,6 @@ const PRELUDE: &str = r#"BEGIN {
 "#;
 const LABEL_LEAD: u8 = 0x1e;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
-/// Longest program line kept for exception detection. Longer lines are still
-/// sent to the client in full.
-const MAX_ANALYSED_LINE_BYTES: usize = 64 * 1024;
-/// How long the stderr reader tolerates a stdout reader that makes no progress.
 const STDOUT_STALL_LIMIT: Duration = Duration::from_millis(500);
 
 /// The per-session label separating debugger text from program output.
@@ -564,11 +576,39 @@ pub(super) fn forward_stdout(
 pub(super) enum StderrRecord {
     /// A line or an unterminated prompt printed by perl5db.
     Debugger,
-    /// A line printed by the program. It has already been sent to the client.
-    Program,
     /// The client is gone, or the session was replaced.
     Abandoned,
     End,
+}
+
+/// An uncaught `die` or a `warn` in the program, as the prelude reports it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RaisedException {
+    pub(super) is_die: bool,
+    pub(super) message: String,
+    pub(super) file: String,
+    pub(super) line: i32,
+}
+
+impl RaisedException {
+    pub(super) fn parse(debugger_line: &str) -> Option<Self> {
+        let (_, report) = debugger_line.split_once("\x1eraised ")?;
+        let mut fields = report.trim_end().split(' ');
+        let is_die = fields.next()? == "die";
+        let line = fields.next()?.parse().ok()?;
+        let file = decode_hex(fields.next()?)?;
+        let message = decode_hex(fields.next().unwrap_or_default())?.trim_end().to_string();
+        Some(Self { is_die, message, file, line })
+    }
+}
+
+fn decode_hex(text: &str) -> Option<String> {
+    let bytes = text
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Reads a labelled stderr pipe: sends program text on, returns debugger text.
@@ -583,8 +623,6 @@ pub(super) struct LabelledStderr {
     /// Everything in `debugger_text` came from complete prints, so an
     /// unterminated prompt there is not the start of a longer line.
     at_frame_end: bool,
-    program_line: Vec<u8>,
-    program_lines: VecDeque<Vec<u8>>,
     ended: bool,
 }
 
@@ -604,8 +642,6 @@ impl LabelledStderr {
             chunk: vec![0_u8; READ_CHUNK_BYTES],
             debugger_text: Vec::new(),
             at_frame_end: false,
-            program_line: Vec::new(),
-            program_lines: VecDeque::new(),
             ended: false,
         }
     }
@@ -616,10 +652,6 @@ impl LabelledStderr {
         allow_unterminated_prompt: bool,
     ) -> std::io::Result<StderrRecord> {
         loop {
-            if let Some(program_line) = self.program_lines.pop_front() {
-                set_line(line, &program_line);
-                return Ok(StderrRecord::Program);
-            }
             if let Some(end) = self.debugger_text.iter().position(|byte| *byte == b'\n') {
                 let rest = self.debugger_text.split_off(end + 1);
                 set_line(line, &std::mem::replace(&mut self.debugger_text, rest));
@@ -639,10 +671,6 @@ impl LabelledStderr {
                 continue;
             }
             if self.ended {
-                if !self.program_line.is_empty() {
-                    self.program_lines.push_back(std::mem::take(&mut self.program_line));
-                    continue;
-                }
                 if !self.debugger_text.is_empty() {
                     set_line(line, &std::mem::take(&mut self.debugger_text));
                     return Ok(StderrRecord::Debugger);
@@ -678,16 +706,7 @@ impl LabelledStderr {
     /// Returns `false` when nobody is left to receive program output.
     fn take_piece(&mut self, piece: Piece) -> bool {
         match piece {
-            Piece::Program(bytes) => {
-                for part in bytes.split_inclusive(|byte| *byte == b'\n') {
-                    let room = MAX_ANALYSED_LINE_BYTES.saturating_sub(self.program_line.len());
-                    self.program_line.extend(part.iter().take(room));
-                    if part.ends_with(b"\n") {
-                        self.program_lines.push_back(std::mem::take(&mut self.program_line));
-                    }
-                }
-                return self.forwarder.send(&bytes);
-            }
+            Piece::Program(bytes) => return self.forwarder.send(&bytes),
             Piece::Debugger(bytes) => {
                 self.at_frame_end = false;
                 self.debugger_text.extend_from_slice(&bytes);
@@ -811,6 +830,19 @@ mod tests {
         assert!(start.elapsed() >= STDOUT_STALL_LIMIT * 2);
     }
 
+    #[test]
+    fn a_report_survives_spaces_newlines_and_leftover_prompts() {
+        let parsed = RaisedException::parse("  DB<1> \x1eraised die 7 2f6120622e706c 610a620a\n");
+        let expected = RaisedException {
+            is_die: true,
+            message: "a\nb".to_string(),
+            file: "/a b.pl".to_string(),
+            line: 7,
+        };
+        assert_eq!(parsed, Some(expected));
+        assert_eq!(RaisedException::parse("raised die 7 61 61"), None);
+    }
+
     /// Text outside a label is the program's, even where it looks like a prompt.
     #[test]
     fn records_carry_their_origin() -> std::io::Result<()> {
@@ -832,10 +864,8 @@ mod tests {
         assert_eq!(
             records,
             [
-                (StderrRecord::Program, "DB<9> \n".to_string()),
                 (StderrRecord::Debugger, "main::(x:1):\t1\n".to_string()),
                 (StderrRecord::Debugger, "  DB<1> ".to_string()),
-                (StderrRecord::Program, "half".to_string()),
             ]
         );
         Ok(())
