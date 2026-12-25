@@ -208,6 +208,15 @@ fn run_perlcritic_compat_report(profile: &str) -> i32 {
     0
 }
 
+/// The server's async runtime, with room for recursive walks of the deepest
+/// tree the parser returns on every worker and blocking thread.
+fn analysis_runtime() -> std::io::Result<Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(crate::runtime::ANALYSIS_STACK_BYTES)
+        .build()
+}
+
 /// Spawn a blocking reader thread that reads LSP messages from `reader` and
 /// forwards them to `tx`. The thread exits when the channel closes or the
 /// reader returns EOF or an error.
@@ -439,7 +448,7 @@ fn run_server(command_name: &str, launch_config: LaunchConfig) {
 
     match launch_config.transport {
         TransportMode::Stdio => {
-            let rt = match Runtime::new() {
+            let rt = match analysis_runtime() {
                 Ok(rt) => rt,
                 Err(e) => {
                     eprintln!(
@@ -504,7 +513,7 @@ fn run_server(command_name: &str, launch_config: LaunchConfig) {
             let addr = format!("127.0.0.1:{port}");
             let feature_profile = launch_config.feature_profile;
             let runtime_tuning = launch_config.runtime_tuning;
-            let rt = match Runtime::new() {
+            let rt = match analysis_runtime() {
                 Ok(rt) => rt,
                 Err(e) => {
                     eprintln!(

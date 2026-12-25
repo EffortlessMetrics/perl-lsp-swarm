@@ -322,7 +322,7 @@ fn test_recursion_depth_limiting() {
     // Test that deeply nested blocks are rejected with NestingTooDeep error.
 
     // Create a string with nested blocks below the nesting limit
-    let safe_depth = 50; // Well below MAX_BLOCK_NESTING_DEPTH (512)
+    let safe_depth = 50; // Well below MAX_BLOCK_NESTING_DEPTH (192)
     let mut safe_code = String::new();
     for _ in 0..safe_depth {
         safe_code.push('{');
@@ -339,9 +339,9 @@ fn test_recursion_depth_limiting() {
 
     // Create a string with nested blocks that exceeds the limit. A statement
     // that starts with `{` skips the 128-deep recursion guard, so nested
-    // blocks are bounded only by `MAX_BLOCK_NESTING_DEPTH = 512`
-    // (perl-parser-core/src/engine/parser/mod.rs:196).
-    let unsafe_depth = 600; // Above MAX_BLOCK_NESTING_DEPTH (512)
+    // blocks are bounded only by `MAX_BLOCK_NESTING_DEPTH = 192`
+    // (perl-parser-core/src/engine/parser/mod.rs).
+    let unsafe_depth = 600; // Above MAX_BLOCK_NESTING_DEPTH (192)
     let mut unsafe_code = String::new();
     for _ in 0..unsafe_depth {
         unsafe_code.push('{');

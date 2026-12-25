@@ -3089,7 +3089,7 @@ impl LspServer {
         #[cfg(any(test, feature = "expose_lsp_test_api"))]
         let readiness_observer_id = resources.readiness_observer_id;
 
-        std::thread::spawn(move || {
+        let index_workspace = move || {
             // Declare first so exit is observed after the indexing/cancellation
             // guards have completed their cleanup, including early returns.
             #[cfg(test)]
@@ -3639,7 +3639,14 @@ impl LspServer {
                     send_index_ready_notification(&outbound, &coordinator.state());
                 }
             }
-        });
+        };
+        let spawned = std::thread::Builder::new()
+            .name("workspace-indexer".to_string())
+            .stack_size(super::ANALYSIS_STACK_BYTES)
+            .spawn(index_workspace);
+        if let Err(error) = spawned {
+            tracing::error!(%error, "Could not start the workspace indexing thread");
+        }
     }
 }
 

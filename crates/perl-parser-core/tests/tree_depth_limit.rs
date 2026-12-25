@@ -1,0 +1,182 @@
+//! No input may produce a tree too deep for its recursive consumers, and no
+//! input may overflow the parser's own stack.
+//!
+//! Every parse here runs on a 2 MiB thread, the default for a Rust thread.
+//! An overflow aborts the whole test process.
+
+use perl_parser_core::{Node, NodeKind, ParseError, ParseStopCause, Parser};
+use std::thread;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const DEFAULT_STACK: usize = 2 * 1024 * 1024;
+const MAX_TREE_DEPTH: usize = 1024;
+
+fn on_default_stack<T: Send + 'static>(
+    run: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let worker = thread::Builder::new().stack_size(DEFAULT_STACK).spawn(run)?;
+    worker.join().map_err(|_| "parser thread panicked".into())
+}
+
+fn parse(source: String) -> Result<Result<Node, ParseError>, Box<dyn std::error::Error>> {
+    on_default_stack(move || {
+        let mut parser = Parser::new(&source);
+        let ast = parser.parse()?;
+        match parser.errors().first() {
+            Some(error) => Err(error.clone()),
+            None => Ok(ast),
+        }
+    })
+}
+
+fn depth(root: &Node) -> usize {
+    let mut deepest = 0;
+    let mut stack = vec![(root, 1)];
+    while let Some((node, level)) = stack.pop() {
+        deepest = deepest.max(level);
+        stack.extend(node.children().into_iter().map(|child| (child, level + 1)));
+    }
+    deepest
+}
+
+fn chain(operator: &str, terms: usize) -> String {
+    format!("my $x = {};", vec!["$v"; terms].join(operator))
+}
+
+#[test]
+fn a_chain_is_refused_exactly_beyond_the_limit() -> TestResult {
+    // Program, declaration, then one level per operator and one for the operand.
+    let longest = MAX_TREE_DEPTH - 2;
+    let ast = parse(chain(" . ", longest))??;
+    assert_eq!(depth(&ast), MAX_TREE_DEPTH);
+
+    let refused = parse(chain(" . ", longest + 1))?;
+    assert_eq!(
+        refused.err(),
+        Some(ParseError::TreeDepthExceeded {
+            depth: MAX_TREE_DEPTH + 1,
+            max_depth: MAX_TREE_DEPTH,
+            location: "my $x = ".len(),
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn every_looping_operator_family_is_bounded() -> TestResult {
+    for operator in [
+        " . ", " + ", " * ", " << ", " & ", " | ", " ^ ", " && ", " || ", " // ", " and ", " or ",
+        " xor ", " x ",
+    ] {
+        let result = parse(chain(operator, 50_000))?;
+        assert!(
+            matches!(result, Err(ParseError::TreeDepthExceeded { .. })),
+            "{operator:?}: {:?}",
+            result.err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_tree_is_reported_as_a_resource_limit() -> TestResult {
+    let output = on_default_stack(|| Parser::new(&chain(" . ", 5_000)).parse_with_recovery())?;
+    assert!(matches!(
+        output.stop_cause(),
+        Some(ParseStopCause::NestingOrDepthBudgetExhausted { limit: MAX_TREE_DEPTH, .. })
+    ));
+    assert_eq!(output.diagnostics.len(), 1);
+    assert!(output.diagnostics[0].is_recursion_limit());
+    Ok(())
+}
+
+#[test]
+fn self_nesting_constructs_hit_a_limit_instead_of_the_stack() -> TestResult {
+    let n = 5_000;
+    let nest = |open: &str, close: &str| format!("{}1{};", open.repeat(n), close.repeat(n));
+    for (name, source) in [
+        ("blocks", nest("{", "}")),
+        ("assignments", nest("$a = ", "")),
+        ("logical assignments", nest("$a ||= ", "")),
+        ("then-branches", nest("$a ? ", " : 1")),
+        ("else-branches", nest("$a ? 1 : ", "")),
+        ("returns", nest("return ", "")),
+    ] {
+        let result = parse(source)?;
+        assert!(
+            result.as_ref().is_err_and(ParseError::is_recursion_limit),
+            "{name}: {:?}",
+            result.err()
+        );
+    }
+
+    // A failed `*{...}` body is dropped without its own diagnostic, so only
+    // survival is observable here.
+    let _ = parse(nest("*{", "}"))?;
+    Ok(())
+}
+
+#[test]
+fn long_else_chains_parse_and_stay_right_associative() -> TestResult {
+    let arms = 400;
+    let source: String = (0..arms).map(|i| format!("$x == {i} ? 'v{i}' : ")).collect();
+    let ast = parse(format!("{source} 'last';"))??;
+
+    let NodeKind::Program { statements } = &ast.kind else { return Err("not a program".into()) };
+    let NodeKind::ExpressionStatement { expression } = &statements[0].kind else {
+        return Err("not an expression statement".into());
+    };
+    let mut node: &Node = expression;
+    let mut seen = 0;
+    while let NodeKind::Ternary { then_expr, else_expr, .. } = &node.kind {
+        let NodeKind::String { value, .. } = &then_expr.kind else {
+            return Err(format!("arm {seen} lost its value").into());
+        };
+        assert_eq!(value.trim_matches('\''), format!("v{seen}"));
+        assert_eq!(node.location.end, ast.location.end - 1);
+        node = else_expr;
+        seen += 1;
+    }
+    assert_eq!(seen, arms);
+    Ok(())
+}
+
+/// `perl -MO=Deparse,-p` prints `(($c ? 1 : 2), ($d ? 3 : 4))`. Nesting the rest
+/// of the list in the else-branch made tree depth grow with list length.
+#[test]
+fn a_ternary_leaves_the_rest_of_the_list_to_the_list() -> TestResult {
+    let ast = parse("my @a = ($c ? 1 : 2, $d ? 3 : 4, 5);".to_owned())??;
+    let mut stack = vec![&ast];
+    let mut lists = Vec::new();
+    while let Some(node) = stack.pop() {
+        if let NodeKind::ArrayLiteral { elements } = &node.kind {
+            lists.push(elements.iter().map(|e| e.kind.kind_name()).collect::<Vec<_>>());
+        }
+        stack.extend(node.children());
+    }
+    assert_eq!(lists, [["Ternary", "Ternary", "Number"]]);
+
+    let pairs = "$k => $c ? 1 : 2, ".repeat(5_000);
+    assert!(depth(&parse(format!("my %h = ({pairs});"))??) < 10);
+    Ok(())
+}
+
+/// `perl -MO=Deparse,-p` prints `(($c ? $x : 'key'), 5)`.
+#[test]
+fn a_bareword_else_branch_before_a_fat_arrow_is_quoted() -> TestResult {
+    let ast = parse("my %h = ($c ? $x : key => 5);".to_owned())??;
+    let mut stack = vec![&ast];
+    while let Some(node) = stack.pop() {
+        if let NodeKind::Ternary { else_expr, .. } = &node.kind {
+            assert!(
+                matches!(&else_expr.kind, NodeKind::String { value, .. } if value == "key"),
+                "{:?}",
+                else_expr.kind.kind_name()
+            );
+            return Ok(());
+        }
+        stack.extend(node.children());
+    }
+    Err("no ternary in the tree".into())
+}

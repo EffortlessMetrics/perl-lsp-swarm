@@ -28,10 +28,9 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 /// Tests feature spec: ROADMAP.md#deep-nesting-boundedness
 #[test]
 fn parser_hang_risk_nested_blocks_exceed_limit() -> TestResult {
-    // Create nested blocks beyond the limit. MAX_BLOCK_NESTING_DEPTH is 512
-    // (perl-parser-core/src/engine/parser/mod.rs:174) - it was raised from the
-    // 256 these depths were originally calibrated against (#15432): keep the
-    // test depth above the current constant, not a stale magic number.
+    // Create nested blocks beyond the limit. MAX_BLOCK_NESTING_DEPTH is 192
+    // (perl-parser-core/src/engine/parser/mod.rs): keep the test depth above
+    // the current constant, not a stale magic number (#15432).
     let depth = 600;
     let mut code = String::new();
 
@@ -256,7 +255,7 @@ fn parser_hang_risk_mixed_blocks_expressions() {
 /// Tests feature spec: ROADMAP.md#deep-nesting-boundedness
 #[test]
 fn parser_hang_risk_nested_ternary_operators() {
-    // Ternary might be right-associative iterative
+    // Then-branches nest; only else-chains are iterative.
     let depth = 300;
     let mut code = String::new();
 
@@ -271,13 +270,11 @@ fn parser_hang_risk_nested_ternary_operators() {
     let mut parser = Parser::new(&code);
     let result = parser.parse();
 
-    if let Err(e) = result {
-        assert!(
-            matches!(e, ParseError::RecursionLimit | ParseError::NestingTooDeep { .. }),
-            "Expected RecursionLimit/NestingTooDeep, got {:?}",
-            e
-        );
-    }
+    assert!(
+        result.as_ref().is_err_and(ParseError::is_recursion_limit),
+        "Expected a depth-limit stop, got {:?}",
+        result.err()
+    );
 }
 
 /// Test deeply nested regex capture groups
@@ -459,8 +456,8 @@ fn parser_hang_risk_boundary_just_below_limit() {
 /// Tests feature spec: ROADMAP.md#deep-nesting-boundedness
 #[test]
 fn parser_hang_risk_boundary_just_above_limit() -> TestResult {
-    // Just above MAX_BLOCK_NESTING_DEPTH (512, was 256 when authored - #15432)
-    let depth = 513;
+    // Just above MAX_BLOCK_NESTING_DEPTH (192)
+    let depth = 193;
     let mut code = String::new();
 
     for _ in 0..depth {
@@ -493,7 +490,7 @@ fn parser_hang_risk_boundary_just_above_limit() -> TestResult {
 /// Tests feature spec: ROADMAP.md#deep-nesting-boundedness
 #[test]
 fn parser_hang_risk_mixed_control_flow_nesting() {
-    // Deep enough to exceed MAX_BLOCK_NESTING_DEPTH (512) so the boundedness
+    // Deep enough to exceed MAX_BLOCK_NESTING_DEPTH (192) so the boundedness
     // error fires; 100 was calibrated against the old 256-block regime - and
     // even then it asserted an error the current limit never produces (#15432).
     let depth = 600;

@@ -64,6 +64,13 @@ mod workspace_folder;
 #[cfg(feature = "workspace")]
 mod workspace_progress;
 
+/// Stack for every thread that parses or walks Perl source.
+///
+/// The parser caps tree depth, and the hungriest walk needs about 1.5 KiB per
+/// level at that cap. Rust's 2 MiB default would leave little margin for a
+/// platform or build with larger frames.
+pub(crate) const ANALYSIS_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 #[cfg(test)]
 mod active_document_readiness_tests;
 #[cfg(test)]

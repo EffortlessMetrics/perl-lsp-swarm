@@ -23,7 +23,7 @@ fn is_recursion_guard_family(error: &ParseError) -> bool {
 }
 
 fn is_structural_nesting_error(error: &ParseError) -> bool {
-    matches!(error, ParseError::NestingTooDeep { depth: 513, max_depth: 512 })
+    matches!(error, ParseError::NestingTooDeep { depth: 193, max_depth: 192 })
 }
 
 fn is_structural_nesting_family(error: &ParseError) -> bool {
@@ -90,7 +90,7 @@ fn has_recursion_stop_cause(output: &ParseOutput) -> bool {
 fn has_structural_nesting_stop_cause(output: &ParseOutput) -> bool {
     matches!(
         output.stop_cause(),
-        Some(ParseStopCause::NestingOrDepthBudgetExhausted { limit: 512, usage: 513 })
+        Some(ParseStopCause::NestingOrDepthBudgetExhausted { limit: 192, usage: 193 })
     )
 }
 
@@ -114,9 +114,9 @@ fn parse_error_oracle_rejects_swapped_field_direct_recorded_contradictions() -> 
         "recursion oracle accepted a structural contradiction with recursion fields",
     )?;
 
-    let structural = ParseError::NestingTooDeep { depth: 513, max_depth: 512 };
+    let structural = ParseError::NestingTooDeep { depth: 193, max_depth: 192 };
     let recursion_with_structural_fields =
-        ParseError::RecursionDepthExhausted { depth: 513, max_depth: 512 };
+        ParseError::RecursionDepthExhausted { depth: 193, max_depth: 192 };
     require(
         !has_exclusive_error_family(
             Some(&structural),
@@ -147,8 +147,8 @@ fn recovery_oracle_rejects_swapped_structural_fields() -> Result<(), String> {
 #[test]
 fn recovery_oracle_rejects_swapped_recursion_fields() -> Result<(), String> {
     let diagnostics = [
-        ParseError::NestingTooDeep { depth: 513, max_depth: 512 },
-        ParseError::RecursionDepthExhausted { depth: 513, max_depth: 512 },
+        ParseError::NestingTooDeep { depth: 193, max_depth: 192 },
+        ParseError::RecursionDepthExhausted { depth: 193, max_depth: 192 },
     ];
     require(
         !has_exclusive_diagnostic_family(
@@ -164,7 +164,7 @@ fn recovery_oracle_rejects_swapped_recursion_fields() -> Result<(), String> {
 fn parse_error_oracle_rejects_contradictory_guard_families() -> Result<(), String> {
     let errors = [
         ParseError::RecursionDepthExhausted { depth: 129, max_depth: 128 },
-        ParseError::NestingTooDeep { depth: 513, max_depth: 512 },
+        ParseError::NestingTooDeep { depth: 193, max_depth: 192 },
     ];
     let [recursion, structural] = &errors;
     require(
@@ -213,7 +213,7 @@ fn recursion_oracle_rejects_lifted_limit_signature() -> Result<(), String> {
         "recursion oracle accepted a lifted limit signature",
     )?;
 
-    let lifted_structural_limit = ParseError::NestingTooDeep { depth: 513, max_depth: 513 };
+    let lifted_structural_limit = ParseError::NestingTooDeep { depth: 193, max_depth: 193 };
     require(
         !is_structural_nesting_error(&lifted_structural_limit),
         "structural oracle accepted a lifted limit signature",
