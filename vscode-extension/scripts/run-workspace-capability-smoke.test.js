@@ -169,7 +169,7 @@ void test('real wrapper refuses exit zero without a fresh observer receipt and f
           fs.writeFileSync(receiptFile, JSON.stringify(receipt));
           return { status: 9 };
         }),
-      /exit 9; two-root definitions passed/,
+      /exit 9; the editor receipt reports two-root definitions passed/,
       'a passing observation must not hide a failed child',
     );
   } finally {

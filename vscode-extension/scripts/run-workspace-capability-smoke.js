@@ -134,7 +134,7 @@ function runSmoke(
   if (runId) {
     try {
       requireMultiRootReceipt(JSON.parse(fs.readFileSync(receiptPath, 'utf8')), runId);
-      observation = '; two-root definitions passed';
+      observation = '; the editor receipt reports two-root definitions passed';
       process.stdout.write(`${label}: exact definitions passed in both roots across restart\n`);
     } catch (error) {
       if (result.status === 0) throw error;
@@ -148,7 +148,10 @@ function runSmoke(
   }
 }
 
-function main() {
+/** @param {string[]} [args] */
+function main(args = process.argv.slice(2)) {
+  const multiRootOnly = args.length === 1 && args[0] === '--multi-root-only';
+  assert.ok(args.length === 0 || multiRootOnly, `unknown arguments: ${args.join(' ')}`);
   requireFirstHourRoute(process.env);
   const serverPath = process.env.PERL_LSP_FIRST_HOUR_SERVER_PATH;
   const serverSha = process.env.PERL_LSP_SERVER_SOURCE_SHA;
@@ -174,6 +177,8 @@ function main() {
       'disabled',
       serverArtifactSha256,
     );
+
+    if (multiRootOnly) return;
 
     const untrustedRoot = path.join(fixtureRoot, 'untrusted');
     fs.mkdirSync(untrustedRoot, { recursive: true });

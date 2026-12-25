@@ -103,7 +103,7 @@ void test('Linux first-hour byte leaf uses one standalone stable leg and retains
   const source = readWorkflow('vscode-current-source-linux-smoke.yml');
   assertManualSmoke(source);
   const start = source.indexOf('- name: Run installed first-hour byte leaf under Xvfb');
-  const end = source.indexOf('- name: Run two-root and untrusted workspace smoke', start);
+  const end = source.indexOf('- name: Run two-root definition smoke', start);
   assert.ok(start > 0 && end > start);
   const step = source.slice(start, end);
   assert.match(step, /matrix\.vscode_version == 'stable'/);
@@ -125,7 +125,7 @@ void test('Linux first-hour byte leaf uses one standalone stable leg and retains
 
 void test('Linux smoke runs the two-root definition observer on every VS Code leg', () => {
   const source = readWorkflow('vscode-current-source-linux-smoke.yml');
-  const start = source.indexOf('- name: Run two-root and untrusted workspace smoke under Xvfb');
+  const start = source.indexOf('- name: Run two-root definition smoke under Xvfb');
   const end = source.indexOf('- name: Record exact-subject scheduling result', start);
   assert.ok(start > 0 && end > start);
   const step = source.slice(start, end);
@@ -136,7 +136,7 @@ void test('Linux smoke runs the two-root definition observer on every VS Code le
     step,
     /PERL_LSP_SMOKE_RECEIPTS_DIR:.*\/target\/receipts\/vscode-smoke\/workspace-capabilities/,
   );
-  assert.match(step, /run: xvfb-run -a npm run test:workspace-capabilities/);
+  assert.match(step, /run: xvfb-run -a npm run test:workspace-capabilities -- --multi-root-only/);
   // The runner refuses selectors that replace the first-hour suite.
   assert.doesNotMatch(step, /PERL_LSP_(?:CONSTRUCT_CANDIDATE_MANIFEST|\w+_SMOKE):/);
 });

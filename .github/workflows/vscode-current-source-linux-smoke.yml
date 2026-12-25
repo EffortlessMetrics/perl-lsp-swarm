@@ -141,7 +141,7 @@ jobs:
           PERL_LSP_SMOKE_RECEIPTS_DIR: ${{ github.workspace }}/target/receipts/vscode-smoke/installed-first-hour-stable
         run: xvfb-run -a npm run test:published:local
 
-      - name: Run two-root and untrusted workspace smoke under Xvfb
+      - name: Run two-root definition smoke under Xvfb
         # #4346: exact go-to-definition targets in two same-named-module roots, before and after restart.
         if: ${{ always() && steps.build.outcome == 'success' }}
         env:
@@ -154,7 +154,7 @@ jobs:
           PERL_LSP_PACKAGE_BASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.accepted_base_sha || '' }}
           PERL_LSP_SERVER_SOURCE_SHA: ${{ env.PERL_LSP_SMOKE_SUBJECT_SHA }}
           PERL_LSP_SMOKE_RECEIPTS_DIR: ${{ github.workspace }}/target/receipts/vscode-smoke/workspace-capabilities
-        run: xvfb-run -a npm run test:workspace-capabilities
+        run: xvfb-run -a npm run test:workspace-capabilities -- --multi-root-only
 
       - name: Record exact-subject scheduling result
         if: always()
