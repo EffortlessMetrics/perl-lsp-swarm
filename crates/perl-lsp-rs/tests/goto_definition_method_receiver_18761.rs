@@ -782,3 +782,56 @@ fn constructor_chain_resolves_to_constructor_class() -> TestResult {
     );
     Ok(())
 }
+
+const DIRECT_INVOCANT_PM: &str = r#"package Mini::DOM;
+use strict;
+
+sub ancestors { return $_[0]->_collect('ancestors'); }
+
+sub following { return shift->_collect('following'); }
+
+sub wrap {
+    my $cb = sub { return $_[0]->_collect('cb'); };
+    return $cb;
+}
+
+sub _collect {
+    my ($self, $kind) = @_;
+    return $kind;
+}
+
+1;
+"#;
+
+/// `$_[0]->m` and `shift->m` in a named sub read the invocant, the way Mojo::DOM
+/// writes its helpers, and land on the package's own sub. Inside an anonymous
+/// sub `$_[0]` is the closure's argument, so it stays an honest empty answer.
+#[test]
+fn direct_invocant_receivers_navigate_to_own_package() -> TestResult {
+    let workspace = TempWorkspace::new()?;
+    workspace.write("lib/Mini/DOM.pm", DIRECT_INVOCANT_PM)?;
+
+    let mut harness = LspHarness::new();
+    harness.initialize_with_root(&workspace.root_uri, None)?;
+    open_files(&mut harness, &workspace, &[("lib/Mini/DOM.pm", DIRECT_INVOCANT_PM)])?;
+    wait_ready(&mut harness, &workspace, "_collect", "lib/Mini/DOM.pm")?;
+
+    let uri = workspace.uri("lib/Mini/DOM.pm");
+    let (decl_line, _) = pos_of(DIRECT_INVOCANT_PM, "sub _collect", 0)?;
+    for (occurrence, label) in [(0, "$_[0]->_collect"), (1, "shift->_collect")] {
+        let (line, character) = pos_of(DIRECT_INVOCANT_PM, "->_collect", occurrence)?;
+        let result = goto_def(&mut harness, &uri, line, character + 2)?;
+        let lands = result.as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item.pointer("/range/start/line").and_then(Value::as_u64)
+                    == Some(u64::from(decl_line))
+            })
+        });
+        assert!(lands, "{label} must land on `sub _collect`, got: {}", describe(&result));
+    }
+
+    let (line, character) = pos_of(DIRECT_INVOCANT_PM, "->_collect", 2)?;
+    let result = goto_def(&mut harness, &uri, line, character + 2)?;
+    assert_refusal(&result, "$_[0] inside an anonymous sub");
+    Ok(())
+}

@@ -8,7 +8,10 @@ body: >-
   resolve the same way. A name exported by two imported modules answers an
   empty result rather than picking one. An unresolved `name(...)` call, such as
   a helper the module does not export, now answers an honest empty result
-  instead of jumping to the sub that contains the call.
+  instead of jumping to the sub that contains the call. Method calls on
+  `$_[0]` or `shift` inside a named sub (`$_[0]->_collect(...)`) navigate to
+  the sub's own package, as `$self->...` does; inside an anonymous sub they
+  stay unresolved.
 time: 2026-12-25T00:00:00Z
 custom:
   PR: "19833"
