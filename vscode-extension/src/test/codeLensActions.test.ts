@@ -50,12 +50,15 @@ describe('links above the code', () => {
     });
   });
 
-  test('a reference count resolved later points at the name in its own document', () => {
+  test.each([
+    ['total', 6],
+    ['b', 6],
+  ])('a reference count resolved later points at the name in its document: %s', (name, column) => {
     const actions = new CodeLensActions();
-    const document = documentWith('  sub total { }');
+    const document = documentWith(`  sub ${name} { }`);
     const unresolved: { range: vscode.Range; data: unknown; command?: vscode.Command } = {
       range: new vscode.Range(0, 2, 0, 15),
-      data: { name: 'total', kind: 'subroutine' },
+      data: { name, kind: 'subroutine' },
     };
     const [provided] = actions.fromDocument([unresolved], document);
     if (!provided) {
@@ -66,7 +69,7 @@ describe('links above the code', () => {
     const resolved = actions.resolved(answer, provided);
 
     expect(resolved.command?.command).toBe(VSCODE_SHOW_REFERENCES_COMMAND);
-    expect(resolved.command?.arguments).toEqual([document.uri, new vscode.Position(0, 6)]);
+    expect(resolved.command?.arguments).toEqual([document.uri, new vscode.Position(0, column)]);
   });
 
   test('showing references hands the found places to the references view', async () => {

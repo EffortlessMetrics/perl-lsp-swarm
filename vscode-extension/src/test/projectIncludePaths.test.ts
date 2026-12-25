@@ -77,6 +77,29 @@ describe('where a failed test is marked', () => {
     ["#   Failed test 'total'\n#   at t/cart.t line 15.\n#   at t/cart.t line 20.", 14],
     [`Died at ${path.join(cwd, 'lib', 'Cart.pm')} line 3.\nfailed at ${file} line 4.`, 3],
     ['Died at lib/Cart.pm line 3.', 0],
+    // A warning before the failed check, with and without a name.
+    [
+      "Use of uninitialized value at t/cart.t line 2.\n\n#   Failed test 'total'\n#   at t/cart.t line 4.",
+      3,
+    ],
+    ['odd at t/cart.t line 2.\n#   Failed test at t/cart.t line 4.', 3],
+    // The check failed in a helper; the next one failed here.
+    [
+      "#   Failed test 'a'\n#   at t/lib/H.pm line 9.\n#   Failed test 'b'\n#   at t/cart.t line 6.",
+      5,
+    ],
+    // `die` ends the output, and its text may contain "at".
+    ['odd at t/cart.t line 2.\nno data at start at t/cart.t line 3.', 2],
+    // A stack trace names the nearest call in the test first.
+    [
+      'bad at lib/Cart.pm line 3.\n\tCart::add(1) called at t/cart.t line 5\n\tmain::go() called at t/cart.t line 9',
+      4,
+    ],
+    // The first of several errors in a file that does not compile.
+    [
+      'Global symbol "$a1" at t/cart.t line 3.\nGlobal symbol "$a2" at t/cart.t line 7.\nExecution of t/cart.t aborted due to compilation errors.',
+      2,
+    ],
     ['', 0],
   ])('%j', (stderr, line) => {
     expect(failureLine(stderr, file, cwd)).toBe(line);

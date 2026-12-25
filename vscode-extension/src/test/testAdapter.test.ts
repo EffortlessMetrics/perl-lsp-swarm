@@ -207,6 +207,64 @@ describe('bounded prove process execution', () => {
     30_000,
   );
 
+  test('shows what a failed run printed and marks the line of the failed check', async () => {
+    if (process.platform === 'win32') {
+      return; // The stand-in for prove is a shell script.
+    }
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-output-'));
+    const uri = vscode.Uri.file(path.join(root, 'cart.t'));
+    fs.writeFileSync(
+      path.join(root, 'prove'),
+      [
+        '#!/bin/sh',
+        'echo "not ok 1 - total"',
+        'echo "1..1"',
+        `echo "#   Failed test 'total'" >&2`,
+        `echo "#   at ${uri.fsPath} line 4." >&2`,
+        'exit 1',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    // `prove` is looked for beside the `perl` that is found first.
+    const childProcess = require('child_process') as { execFileSync: () => string };
+    const original = childProcess.execFileSync;
+    childProcess.execFileSync = () => path.join(root, 'perl');
+    const adapter = new PerlTestAdapter();
+    const controller = (vscode.tests.createTestController as jest.Mock).mock.results.at(-1)
+      ?.value as { createRunProfile: jest.Mock; createTestRun: jest.Mock };
+    const profile = controller.createRunProfile.mock.calls[0]?.[2] as (
+      request: unknown,
+      token: unknown,
+    ) => Promise<void>;
+    const child = { id: `${uri}::total`, label: 'total', uri };
+    const fileItem = {
+      id: uri.toString(),
+      label: 'cart.t',
+      uri,
+      children: { size: 1, forEach: (callback: (item: typeof child) => void) => callback(child) },
+    };
+    try {
+      await profile(
+        { include: [fileItem] },
+        { isCancellationRequested: false, onCancellationRequested: () => ({ dispose: jest.fn() }) },
+      );
+
+      const run = controller.createTestRun.mock.results[0]?.value;
+      expect(run.appendOutput).toHaveBeenCalledWith(
+        expect.stringMatching(/not ok 1 - total\r\n[^]*Failed test 'total'\r\n/),
+        undefined,
+        fileItem,
+      );
+      expect(run.failed).toHaveBeenCalledTimes(1);
+      expect(run.failed.mock.calls[0][1].location.range).toEqual(new vscode.Position(3, 0));
+    } finally {
+      childProcess.execFileSync = original;
+      adapter.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('marks the selected file and subtest errored when the registered profile cannot resolve Perl', async () => {
     if (process.platform !== 'win32') {
       return;

@@ -414,7 +414,8 @@ export function addModulePathToLaunch(
   const ownEntries = typeof own === 'string' && own !== '' ? own.split(path.delimiter) : [];
 
   let directories: string[] = [];
-  if (Array.isArray(config.includePaths)) {
+  // Launch files that this extension wrote before contain an empty list.
+  if (Array.isArray(config.includePaths) && config.includePaths.length > 0) {
     directories = (config.includePaths as unknown[])
       .filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')
       .map((entry) =>

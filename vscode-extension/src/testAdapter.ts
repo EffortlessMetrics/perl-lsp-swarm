@@ -599,16 +599,50 @@ export function proveArguments(testFile: vscode.Uri, isWindows: boolean): string
   return ['-v', '--nocolor', ...projectIncludeArgs(testFile), isWindows ? '-' : testFile.fsPath];
 }
 
-/**
- * The zero-based line of the first problem that Perl reports in `testFile`, or
- * the first line when it names none. Both failed checks and `die` end with
- * "at FILE line N.".
- */
-export function failureLine(stderr: string, testFile: string, cwd: string): number {
-  for (const match of stderr.matchAll(/\bat (.+?) line (\d+)\b/g)) {
+/** The zero-based line that an "at FILE line N" in `text` gives for `testFile`. */
+function lineReportedIn(text: string, testFile: string, cwd: string): number | undefined {
+  // The look-ahead lets a message that itself contains "at" be tried again further on.
+  for (const match of text.matchAll(/\bat (?=(.+?) line (\d+)\b)/g)) {
     const [, file, line] = match;
     if (file && line && path.resolve(cwd, file) === path.resolve(testFile)) {
       return Math.max(0, Number(line) - 1);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The zero-based line in `testFile` to mark for a failed run, or the first line
+ * when the output names none: the first failed check, else the error that ended
+ * the test. Warnings use the same "at FILE line N." and come before both.
+ */
+export function failureLine(stderr: string, testFile: string, cwd: string): number {
+  const lines = stderr.split(/\r?\n/);
+
+  for (const [index, text] of lines.entries()) {
+    if (!/^\s*#\s+Failed test\b/.test(text)) {
+      continue;
+    }
+    // A named check has its location on a line of its own, after the name.
+    const location = /Failed test at /.test(text)
+      ? text
+      : lines.slice(index + 1).find((next) => /^\s*#\s+at .+ line \d+/.test(next));
+    const line = lineReportedIn(location ?? '', testFile, cwd);
+    if (line !== undefined) {
+      return line;
+    }
+  }
+
+  // A stack trace continues its message on indented lines.
+  const messages = stderr.split(/\r?\n(?=\S)/);
+  // `die` ends the output; a file that does not compile starts with its first error.
+  if (!/compilation errors/.test(stderr)) {
+    messages.reverse();
+  }
+  for (const message of messages) {
+    const line = lineReportedIn(message, testFile, cwd);
+    if (line !== undefined) {
+      return line;
     }
   }
   return 0;

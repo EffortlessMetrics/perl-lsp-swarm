@@ -90,8 +90,11 @@ function symbolPosition(
     return undefined;
   }
   const name = (data as { name?: unknown } | undefined)?.name;
+  // After the keyword, so that `sub b` does not find the `b` of `sub`.
+  const text = document.lineAt(start.line).text;
+  const keyword = /^\S+\s+/.exec(text.slice(start.character))?.[0] ?? '';
   const found =
-    typeof name === 'string' ? document.lineAt(start.line).text.indexOf(name, start.character) : -1;
+    typeof name === 'string' ? text.indexOf(name, start.character + keyword.length) : -1;
   return found < 0 ? start : new vscode.Position(start.line, found);
 }
 

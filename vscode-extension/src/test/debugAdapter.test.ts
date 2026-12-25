@@ -200,7 +200,7 @@ describe('PerlDebugConfigurationProvider', () => {
         expect(env({})).toEqual({ PERL5LIB: lib });
         expect(env({ env: { A: '1' } })).toEqual({ A: '1', PERL5LIB: lib });
         expect(env({ env: { PERL5LIB: '/mine' } })).toEqual({ PERL5LIB: '/mine' });
-        expect(env({ includePaths: [] })).toBeUndefined();
+        expect(env({ includePaths: [] })).toEqual({ PERL5LIB: lib });
         expect(env({ includePaths: ['inc', '${workspaceFolder}/x'] })).toEqual({
           PERL5LIB: joined(path.join(root, 'inc'), '${workspaceFolder}/x'),
         });
