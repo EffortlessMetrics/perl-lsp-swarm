@@ -378,6 +378,10 @@ pub struct LspServer {
     trace_level: Arc<Mutex<String>>,
     /// Stream session manager for progressive inline completion.
     stream_session_manager: stream_session::StreamSessionManager,
+    /// Opaque identity of this server instance, reported by
+    /// `perl/binaryIdentity` so a client can tell that an earlier report came
+    /// from a previous process or connection (#6854).
+    server_instance_id: String,
     /// Session-keyed resolve-envelope authenticator owned by this connection
     /// (#8342). Constructed at the connection boundary with fresh
     /// process-random keys; taken and destroyed by the `shutdown` request so

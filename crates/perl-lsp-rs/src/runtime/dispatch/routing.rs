@@ -265,6 +265,7 @@ impl LspServer {
                     self.handle_outgoing_calls_dispatch(request.params)
                 });
             }
+            "perl/binaryIdentity" => self.handle_binary_identity_dispatch(request.params),
             "perl/showAst" => self.handle_show_ast_dispatch(request.params),
             "experimental/testDiscovery" => self.handle_test_discovery_dispatch(request.params),
             "workspace/didChangeWatchedFiles" => {

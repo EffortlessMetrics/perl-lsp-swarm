@@ -30,11 +30,26 @@ static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 /// leaves the server fail-closed (no envelope can be issued) rather than
 /// panicking at the connection boundary.
 pub(crate) fn new_session_authenticator() -> Option<SessionResolveAuthenticator> {
+    ResolveIdentityRef::new(process_random_reference("session"))
+        .ok()
+        .map(SessionResolveAuthenticator::new)
+}
+
+/// Identity of one `LspServer` instance as reported by `perl/binaryIdentity`.
+///
+/// It is separate from the resolve-session identity because it outlives
+/// `shutdown` teardown and must not reveal which resolve session is live.
+pub(crate) fn new_server_instance_id() -> String {
+    process_random_reference("server")
+}
+
+/// `<kind>:` followed by 16 hex characters that differ between processes and
+/// between calls. Carries no pid, path, or time.
+fn process_random_reference(kind: &str) -> String {
     let sequence = SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u64(sequence);
-    let reference = format!("session:{:016x}", hasher.finish());
-    ResolveIdentityRef::new(reference).ok().map(SessionResolveAuthenticator::new)
+    format!("{kind}:{:016x}", hasher.finish())
 }
 
 impl LspServer {

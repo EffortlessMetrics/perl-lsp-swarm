@@ -398,6 +398,15 @@ const OWNERSHIP: &[OwnershipRow] = &[
         "#8386"
     ),
     row!(
+        "server_instance_id",
+        ClientTransport,
+        "immutable",
+        "server instance drop",
+        "connection",
+        false,
+        "#6854"
+    ),
+    row!(
         "resolve_session_authenticator",
         ClientTransport,
         "Mutex",
