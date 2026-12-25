@@ -1513,10 +1513,15 @@ impl LspServer {
     /// - Lock hold time: O(n) where n is the number of documents (just cloning strings)
     /// - Memory usage: ~1x total text size (only text is cloned, not AST/rope)
     /// - Use case: Text-based reference searches, regex scans across workspace
+    ///
+    /// Documents awaiting a full resync are omitted: their retained text cannot
+    /// place an answer in the editor's buffer (#9382).
     #[inline]
     pub(crate) fn documents_text_snapshot(&self) -> Vec<(String, String)> {
         let docs = self.documents_guard();
-        docs.iter().map(|(k, v)| (k.clone(), v.text_arc.to_string())).collect()
+        docs.iter()
+            .filter_map(|(k, v)| Some((k.clone(), v.text_for_user_answers()?.to_string())))
+            .collect()
     }
 
     /// Create a snapshot for scan operations that may need AST access
@@ -1530,14 +1535,19 @@ impl LspServer {
     /// - Lock hold time: O(n) where n is the number of documents
     /// - Memory usage: ~1x text size + Arc refs (AST is shared, not cloned)
     /// - Use case: Code lens resolve, reference counting across workspace
+    ///
+    /// Documents awaiting a full resync are omitted, as in
+    /// [`Self::documents_text_snapshot`].
     #[inline]
     pub(crate) fn documents_scan_snapshot(&self) -> Vec<DocumentScanView> {
         let docs = self.documents_guard();
         docs.iter()
-            .map(|(k, v)| DocumentScanView {
-                uri: k.clone(),
-                text: v.text_arc.to_string(),
-                ast: v.current_parsed().and_then(|p| p.ast().cloned()),
+            .filter_map(|(k, v)| {
+                Some(DocumentScanView {
+                    uri: k.clone(),
+                    text: v.text_for_user_answers()?.to_string(),
+                    ast: v.current_parsed().and_then(|p| p.ast().cloned()),
+                })
             })
             .collect()
     }

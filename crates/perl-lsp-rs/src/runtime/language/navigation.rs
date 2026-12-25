@@ -1978,6 +1978,15 @@ impl LspServer {
             let req_version =
                 params["textDocument"]["version"].as_i64().and_then(|n| i32::try_from(n).ok());
             self.ensure_latest(uri, req_version)?;
+            // Module, label, and template targets below are read from raw text,
+            // so a missing parse alone does not stop them (#9382).
+            let desynchronized = {
+                let documents = self.documents_guard();
+                self.get_document(&documents, uri).is_some_and(|doc| doc.full_sync_required())
+            };
+            if desynchronized {
+                return Ok(Some(json!([])));
+            }
             #[cfg(feature = "workspace")]
             let workspace_index_is_fresh = || !self.workspace_index_stale_for_any_open_document();
             #[cfg(not(feature = "workspace"))]
@@ -5387,6 +5396,62 @@ mod tests {
             Some(1),
             "goto-def on `check` must land on its declaration, got {known:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn definition_does_not_resolve_text_targets_from_a_desynchronized_document()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::new();
+        let uri = "file:///workspace/desync-label.pl";
+        let source = "goto DONE;\nDONE: print 1;\n";
+        let definition = |server: &LspServer| {
+            server.handle_definition(Some(json!({
+                "textDocument": { "uri": uri }, "position": { "line": 0, "character": 6 }
+            })))
+        };
+        server.test_apply_did_open(uri, source, 1)?;
+        let before = definition(&server)?.ok_or("definition must answer")?;
+        assert!(!before.as_array().is_none_or(Vec::is_empty), "vacuous baseline: {before}");
+
+        server.handle_did_change(Some(json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": "\n", "range": {
+                "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 0 }
+            } }]
+        })))?;
+        assert_eq!(definition(&server)?, Some(json!([])), "predecessor label was offered");
+
+        server.test_apply_did_change(uri, source, 3)?;
+        assert_eq!(definition(&server)?, Some(before));
+        Ok(())
+    }
+
+    #[test]
+    fn type_definition_ignores_a_desynchronized_sibling() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let server = LspServer::new();
+        let caller = "file:///workspace/desync-type-caller.pl";
+        let target = "file:///workspace/DesyncShape.pm";
+        let source = "package DesyncShape;\nsub new { bless {}, shift }\n1;\n";
+        let type_definition = |server: &LspServer| {
+            server.handle_type_definition(Some(json!({
+                "textDocument": { "uri": caller }, "position": { "line": 0, "character": 10 }
+            })))
+        };
+        server.test_apply_did_open(caller, "my $s = DesyncShape->new;\n", 1)?;
+        server.test_apply_did_open(target, source, 1)?;
+        let before = type_definition(&server)?.ok_or("type definition must answer")?;
+        assert!(before.to_string().contains(target), "vacuous baseline: {before}");
+
+        server.handle_did_change(Some(json!({
+            "textDocument": { "uri": target, "version": 2 },
+            "contentChanges": [{ "text": "x", "rangeLength": 1 }]
+        })))?;
+        assert_eq!(type_definition(&server)?, Some(json!([])), "sibling's old text answered");
+
+        server.test_apply_did_change(target, source, 3)?;
+        assert_eq!(type_definition(&server)?, Some(before));
         Ok(())
     }
 
