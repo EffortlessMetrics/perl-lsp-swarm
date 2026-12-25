@@ -453,12 +453,7 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
         }
         if let Some((terminator, indented)) = heredoc_queue.front().cloned() {
             lines.insert(index);
-            let closes = if indented {
-                body.trim_start().trim_end() == terminator.as_str()
-            } else {
-                !body.starts_with(char::is_whitespace) && body.trim_end() == terminator.as_str()
-            };
-            if closes {
+            if closes_heredoc(body, &terminator, indented) {
                 heredoc_queue.pop_front();
             }
             continue;
@@ -495,7 +490,7 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
         // Full-line comments cannot open a heredoc; markers inside them
         // must not suppress formatting of later code. Real heredoc bodies
         // are also covered by HeredocBody tokens above.
-        if !trimmed.starts_with('#') && contains_likely_heredoc_start(body) {
+        if !trimmed.starts_with('#') {
             heredoc_queue.extend(heredoc_openers(body));
         }
     }
@@ -504,24 +499,43 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
 
 /// Every heredoc opener queued on one code line, in order, as
 /// `(terminator, indented)` pairs.
+///
+/// A quoted terminator can hold any text, and none at all: `<<"--"`, `<<""`.
+/// Text that only looks like an opener is reported too, which preserves more
+/// lines than needed but never too few.
 fn heredoc_openers(line: &str) -> Vec<(String, bool)> {
     let mut openers = Vec::new();
     let mut rest = line;
     while let Some((_, after_marker)) = rest.split_once("<<") {
+        rest = after_marker;
         let after_space = after_marker.trim_start();
         let (indented, marker) = match after_space.strip_prefix('~') {
             Some(stripped) => (true, stripped.trim_start()),
             None => (false, after_space),
         };
-        let marker = marker.strip_prefix(['\'', '"', '`']).unwrap_or(marker);
+        if let Some(quote) = marker.chars().next().filter(|ch| matches!(ch, '\'' | '"' | '`')) {
+            if let Some((terminator, after_terminator)) = marker[1..].split_once(quote) {
+                openers.push((terminator.to_string(), indented));
+                rest = after_terminator;
+            }
+            continue;
+        }
+        let marker = marker.strip_prefix('\\').unwrap_or(marker);
         let name: String =
-            marker.chars().take_while(|ch| *ch == '_' || ch.is_ascii_alphanumeric()).collect();
-        if !name.is_empty() {
+            marker.chars().take_while(|ch| *ch == '_' || ch.is_alphanumeric()).collect();
+        if name.starts_with(|ch: char| !ch.is_numeric()) {
             openers.push((name, indented));
         }
-        rest = after_marker;
     }
     openers
+}
+
+/// Whether `line`, without its line ending, ends the heredoc opened with
+/// `terminator`. Perl allows nothing else on that line, except indentation
+/// for `<<~`.
+fn closes_heredoc(line: &str, terminator: &str, indented: bool) -> bool {
+    line.strip_suffix(terminator)
+        .is_some_and(|before| before.is_empty() || (indented && before.trim().is_empty()))
 }
 
 /// Line indices (0-based) covered by a multiline literal token, excluding
@@ -1999,16 +2013,35 @@ fn may_read_as_indirect_object(tokens: &[perl_parser_core::Token], first: usize)
     else {
         return false;
     };
-    let operand = tokens.get(after_first + 1);
-    let touches_operand = operand.is_some_and(|token| token.start() == next.end());
+    let opens_apart = next.kind() == TokenKind::LeftParen && argument.end() != next.start();
+    opens_apart || operator_may_start_term(tokens, after_first)
+}
+
+/// Whether `token` is a name without a sigil, which may be a sub, a
+/// filehandle, or a class.
+fn is_bareword(token: &perl_parser_core::Token) -> bool {
+    token.kind() == perl_parser_core::TokenKind::Identifier
+        && !token.text.starts_with(['$', '@', '%', '&', '*'])
+}
+
+/// Whether the operator at `index`, which follows a filehandle candidate or a
+/// bareword, is spaced so that Perl may read it as the start of a term: the
+/// `-` of `$fh -1`, or the `.` of `foo .5`.
+fn operator_may_start_term(tokens: &[perl_parser_core::Token], index: usize) -> bool {
+    use perl_parser_core::TokenKind;
+
+    let (Some(operator), Some(operand)) = (tokens.get(index), tokens.get(index + 1)) else {
+        return false;
+    };
+    let touches_operand = operand.start() == operator.end();
     // `.` starts a term only as part of a number such as `.5`, and after a
     // bareword Perl reads it that way even without a space in between.
-    if next.kind() == TokenKind::Dot {
-        return touches_operand && operand.is_some_and(|token| token.kind() == TokenKind::Number);
+    if operator.kind() == TokenKind::Dot {
+        return touches_operand && operand.kind() == TokenKind::Number;
     }
-    argument.end() != next.start()
-        && (next.kind() == TokenKind::LeftParen
-            || (touches_operand && simple_binary_operator_text(next).is_some()))
+    touches_operand
+        && tokens[index - 1].end() != operator.start()
+        && simple_binary_operator_text(operator).is_some()
 }
 
 fn format_simple_module_tokens(
@@ -2343,6 +2376,13 @@ fn format_simple_expression_tokens(
         return Some(left);
     }
 
+    // `foo -1` calls the sub `foo` with `-1`; `foo - 1` subtracts.
+    if next_index == start + 1
+        && is_bareword(&tokens[start])
+        && operator_may_start_term(tokens, next_index)
+    {
+        return None;
+    }
     let operator = simple_binary_operator_text(tokens.get(next_index)?)?;
     let right_column = advance_column(start_column, &left) + operator.chars().count() + 2;
     let (right, final_index) =
@@ -2961,17 +3001,7 @@ fn is_pod_start(trimmed_line: &str) -> bool {
 }
 
 fn contains_likely_heredoc_start(line: &str) -> bool {
-    let Some((_, after_marker)) = line.split_once("<<") else {
-        return false;
-    };
-    if after_marker.starts_with('<') {
-        return false;
-    }
-
-    let after_indent = after_marker.trim_start();
-    let marker = after_indent.strip_prefix('~').unwrap_or(after_indent).trim_start();
-    let marker = marker.strip_prefix(['\'', '"', '`']).unwrap_or(marker);
-    marker.chars().next().is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
+    !heredoc_openers(line).is_empty()
 }
 
 fn is_format_declaration_start(trimmed_line: &str) -> bool {

@@ -1442,3 +1442,39 @@ fn native_formatter_keeps_spacing_that_selects_a_comparator() {
         "my @a = sort $x - 1, 2;\n"
     );
 }
+
+#[test]
+fn native_formatter_keeps_spacing_that_makes_an_argument_of_a_term() {
+    // With `sub foo;` in scope, `foo -2` is `foo(-2)` and `foo.2` is `foo(.2)`.
+    for source in ["my $x = foo -2;\n", "my $x = foo .5;\n", "bar(foo.2);\n", "bar(1, foo -2);\n"] {
+        let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
+        assert_eq!(result.formatted, source);
+    }
+    assert_eq!(
+        format_to_fixed_point("my $x = foo-2;\n", &FormatConfig::default()),
+        "my $x = foo - 2;\n"
+    );
+}
+
+#[test]
+fn native_formatter_never_formats_heredoc_text() {
+    let openers = [
+        ("my $t = <<\\EOT;", "EOT"),
+        ("my $t = <<\"\";", ""),
+        ("my $t = <<'--';", "--"),
+        ("my $t = <<\"123\";", "123"),
+        ("my $t = <<\"END OF TEXT\";", "END OF TEXT"),
+        ("my $t = <<\"=pod\";", "=pod"),
+        ("my $t = <<~XYZ;", "XYZ"),
+        ("my $t = 1<<2 . <<EOT;", "EOT"),
+        ("my $t = '<<' . <<EOT;", "EOT"),
+        ("my $t = <<\"--\" . <<'';", "--\n$b=3;\n"),
+    ];
+    for (opener, terminator) in openers {
+        // `EOT ` with a trailing space does not end the text.
+        let text = format!("{opener}\n$a=1;\nEOT \n$a=2;\n{terminator}\n");
+        let result = NativeFormatter::new()
+            .format_document(&format!("{text}$c=4;\n"), &FormatConfig::default());
+        assert_eq!(result.formatted, format!("{text}$c = 4;\n"));
+    }
+}
