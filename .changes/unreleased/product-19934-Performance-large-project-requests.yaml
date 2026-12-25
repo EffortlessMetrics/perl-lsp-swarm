@@ -1,0 +1,9 @@
+project: product
+component: Performance and reliability
+kind: Performance
+body: "On large projects, Find References, hover and go-to-definition no longer have occasional waits of up to a second, small requests no longer wait up to 5 ms for their answer to be sent, and project indexing is slightly faster (#17247, #19238, #19242)."
+time: 2026-12-25T07:30:00Z
+custom:
+  PR: "19934"
+  Slug: large-project-requests
+  Breaking: "no"
