@@ -506,6 +506,270 @@ impl LexicalBindingIndex {
     }
 }
 
+/// The textual reach of the cursor's `my`/`state` binding (#18368).
+///
+/// Every fallback tier below the P8 slice matches variables by sigil and
+/// spelling, so an unrelated `my $x` in another file, or a same-named `my $x`
+/// in another sub of the same file, joins the answer. A file-local lexical
+/// cannot be named from another file, and in its own file it can only be
+/// named between its declaration and the end of the scope that owns it.
+///
+/// The extent is deliberately an over-approximation: HIR records a
+/// condition or C-style `for (my $i ...)` declaration in the enclosing scope,
+/// and inner same-named shadows (#18175) are not subtracted. So the filter can
+/// keep a location that is not a true reference, but it never drops one that
+/// is, whether or not the location has its own lexical fact.
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+pub(super) struct FileLocalLexicalScope {
+    uri_key: String,
+    /// The request document generation the extent was resolved against, so
+    /// result positions convert against the same text.
+    pub(super) doc: crate::state::DocumentState,
+    /// Byte offset of the declaration token.
+    start: usize,
+    /// End byte offset of the declaration token.
+    declaration_end: usize,
+    /// End byte offset of the scope that owns the binding.
+    end: usize,
+    /// Whether the request asked for the declaration itself.
+    include_declaration: bool,
+    /// Occurrence ranges that HIR binds to the cursor's binding inside its
+    /// extent, declaration included. A lower bound of the true set.
+    pub(super) own: Vec<(usize, usize)>,
+    /// Occurrence ranges inside the extent that HIR binds to a different
+    /// same-named binding which reaches them: a nested `my`/`state`, a
+    /// closure's own declaration, a loop variable.
+    shadowed: Vec<(usize, usize)>,
+    /// Where a later same-named, same-sigil binding inside the extent is
+    /// visible: `(visible_from, extent end)`. Covers occurrences HIR does not
+    /// record, such as `"$x"` interpolated inside a nested `my $x` block.
+    shadow_extents: Vec<(usize, usize)>,
+}
+
+/// A highlight for an occurrence the binding owns that the provider missed.
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+fn scope_highlight(
+    start: usize,
+    end: usize,
+    declaration: bool,
+) -> perl_lsp_rs_core::providers::document_highlight::DocumentHighlight {
+    use perl_lsp_rs_core::providers::document_highlight::{
+        DocumentHighlight, DocumentHighlightKind,
+    };
+    DocumentHighlight {
+        location: perl_ast::SourceLocation { start, end },
+        kind: if declaration { DocumentHighlightKind::Write } else { DocumentHighlightKind::Read },
+    }
+}
+
+/// What [`FileLocalLexicalScope::resolve`] establishes about one binding.
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+struct ResolvedLexical {
+    start: usize,
+    declaration_end: usize,
+    end: usize,
+    own: Vec<(usize, usize)>,
+    shadowed: Vec<(usize, usize)>,
+    shadow_extents: Vec<(usize, usize)>,
+}
+
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+impl FileLocalLexicalScope {
+    /// Resolve the binding named at `offset` in `source` to its extent.
+    ///
+    /// A binding is visible from its declaration to the end of its owning
+    /// scope (walking through statement-form `package` frames), and no further
+    /// than the end of the construct whose `if`/`elsif`/`unless`/`while`/
+    /// C-style `for` header declares it, which HIR does not model. The cursor
+    /// takes HIR's binding unless that extent does not reach it; then, and
+    /// for positions HIR records nothing at (such as `$x++`), it takes the
+    /// latest-visible same-named binding whose extent reaches it. Returns
+    /// `None` unless that binding is a `my` or `state`, so `our`, `local` and
+    /// globals keep the cascade's answer.
+    fn resolve(source: &str, offset: usize, sigil: char, name: &str) -> Option<ResolvedLexical> {
+        use perl_parser_core::hir::{ScopeKind, StorageClass, lower_ast};
+        use perl_parser_core::{Node, NodeKind, Parser};
+
+        /// `(header start, header end, construct end)` for every condition or
+        /// C-style `for` init/condition expression.
+        fn collect_headers(node: &Node, headers: &mut Vec<(usize, usize, usize)>) {
+            let end = node.location.end;
+            match &node.kind {
+                NodeKind::If { condition, elsif_branches, .. } => {
+                    headers.push((condition.location.start, condition.location.end, end));
+                    for (elsif_condition, _) in elsif_branches {
+                        headers.push((
+                            elsif_condition.location.start,
+                            elsif_condition.location.end,
+                            end,
+                        ));
+                    }
+                }
+                NodeKind::While { condition, .. } => {
+                    headers.push((condition.location.start, condition.location.end, end));
+                }
+                NodeKind::For { init, condition, .. } => {
+                    for header in [init, condition].into_iter().flatten() {
+                        headers.push((header.location.start, header.location.end, end));
+                    }
+                }
+                _ => {}
+            }
+            for child in node.children() {
+                collect_headers(child, headers);
+            }
+        }
+
+        let mut parser = Parser::new(source);
+        let output = parser.parse_with_recovery();
+        let hir = lower_ast(&output.ast);
+        let graph = &hir.scope_graph;
+        let mut headers = Vec::new();
+        collect_headers(&output.ast, &mut headers);
+        let sigil = sigil.to_string();
+
+        let scope_end = |binding: &perl_parser_core::hir::Binding| -> Option<usize> {
+            let mut scope = graph.scopes.iter().find(|scope| scope.id == binding.scope_id)?;
+            while scope.kind == ScopeKind::Package {
+                let Some(parent) = scope.parent else { break };
+                scope = graph.scopes.iter().find(|candidate| candidate.id == parent)?;
+            }
+            Some(scope.range.end)
+        };
+        let extent_end = |binding: &perl_parser_core::hir::Binding| -> Option<usize> {
+            let scope_end = scope_end(binding)?;
+            let declaration = binding.range.start;
+            let construct_end = headers
+                .iter()
+                .filter(|(start, end, _)| declaration >= *start && declaration < *end)
+                .map(|(_, _, construct_end)| *construct_end)
+                .min();
+            Some(construct_end.map_or(scope_end, |construct_end| construct_end.min(scope_end)))
+        };
+        let reaches = |binding: &perl_parser_core::hir::Binding| {
+            extent_end(binding).is_some_and(|end| offset >= binding.range.start && offset < end)
+        };
+
+        // HIR's own answer comes first: the declaration token under the
+        // cursor, else the reference's resolved binding. That keeps HIR's
+        // handling of `foreach` lists and of `$h{k}` / `$a[0]` naming `%h` /
+        // `@a`. It is overridden only when the binding's extent does not
+        // reach the cursor, which is HIR resolving a later use to a binding
+        // declared in an earlier construct's header.
+        let hir_binding = graph
+            .bindings
+            .iter()
+            .find(|binding| {
+                binding.name == name && offset >= binding.range.start && offset < binding.range.end
+            })
+            .or_else(|| {
+                graph
+                    .references
+                    .iter()
+                    .find(|reference| {
+                        reference.name == name
+                            && offset >= reference.range.start
+                            && offset < reference.range.end
+                    })
+                    .and_then(|reference| reference.resolved_binding)
+                    .and_then(|id| graph.bindings.iter().find(|binding| binding.id == id))
+            });
+        let sigil = hir_binding.map_or(sigil, |binding| binding.sigil.clone());
+        let binding = match hir_binding {
+            Some(binding) if reaches(binding) => binding,
+            _ => graph
+                .bindings
+                .iter()
+                .filter(|binding| {
+                    binding.sigil == sigil
+                        && binding.name == name
+                        && binding.visible_from <= offset
+                        && reaches(binding)
+                })
+                .max_by_key(|binding| binding.visible_from)?,
+        };
+        let end = extent_end(binding)?;
+        if !matches!(binding.storage, StorageClass::LexicalMy | StorageClass::LexicalState) {
+            return None;
+        }
+
+        let in_extent = |position: usize| position >= binding.range.start && position < end;
+        let other_reaches = |other: &perl_parser_core::hir::Binding, position: usize| {
+            extent_end(other)
+                .is_some_and(|other_end| position >= other.range.start && position < other_end)
+        };
+        let mut own = vec![(binding.range.start, binding.range.end)];
+        let mut shadowed = Vec::new();
+        let mut shadow_extents = Vec::new();
+        for other in
+            graph.bindings.iter().filter(|other| other.name == name && other.id != binding.id)
+        {
+            if in_extent(other.range.start) {
+                shadowed.push((other.range.start, other.range.end));
+                if other.sigil == binding.sigil
+                    && other.visible_from > binding.range.start
+                    && let Some(other_end) = extent_end(other)
+                {
+                    shadow_extents.push((other.visible_from, other_end));
+                }
+            }
+        }
+        for reference in graph.references.iter().filter(|reference| reference.name == name) {
+            let position = reference.range.start;
+            if !in_extent(position) {
+                continue;
+            }
+            let Some(resolved) = reference.resolved_binding else { continue };
+            if resolved == binding.id {
+                own.push((reference.range.start, reference.range.end));
+            } else if let Some(other) = graph.bindings.iter().find(|other| other.id == resolved)
+                && other_reaches(other, position)
+            {
+                shadowed.push((reference.range.start, reference.range.end));
+            }
+        }
+        Some(ResolvedLexical {
+            start: binding.range.start,
+            declaration_end: binding.range.end,
+            end,
+            own,
+            shadowed,
+            shadow_extents,
+        })
+    }
+
+    /// Whether a same-file byte position names this binding.
+    ///
+    /// It must be inside the binding's extent. An occurrence HIR binds to
+    /// this binding is then owned; otherwise one HIR binds to another
+    /// binding, or one where a later same-named binding is visible, is not.
+    pub(super) fn owns(&self, location_uri: &str, start_byte: usize) -> bool {
+        let within = |ranges: &[(usize, usize)]| {
+            ranges.iter().any(|(start, end)| start_byte >= *start && start_byte < *end)
+        };
+        self.admits(location_uri, Some(start_byte))
+            && (within(&self.own) || !(within(&self.shadowed) || within(&self.shadow_extents)))
+    }
+
+    /// Whether a reference location may name the cursor's lexical.
+    ///
+    /// Locations in other files never do; same-file locations do only inside
+    /// the binding's extent. With `includeDeclaration:false`, a location on
+    /// the declaration token itself is not a reference either. A location
+    /// whose position cannot be read is kept.
+    fn admits(&self, location_uri: &str, start_byte: Option<usize>) -> bool {
+        if perl_uri::uri_key(location_uri) != self.uri_key {
+            return false;
+        }
+        start_byte.is_none_or(|start_byte| {
+            let on_declaration = start_byte >= self.start && start_byte < self.declaration_end;
+            start_byte >= self.start
+                && start_byte < self.end
+                && (self.include_declaration || !on_declaration)
+        })
+    }
+}
+
 /// An occurrence in another file that the P8 scope gate (#18369) must still
 /// prove is not a file-local lexical before the exact set can be admitted.
 #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
@@ -861,6 +1125,96 @@ impl LspServer {
     /// - `latency_us`: wall-clock microseconds for the full dispatch.
     #[allow(clippy::type_complexity)]
     fn handle_references_inner(
+        &self,
+        params: Option<Value>,
+        request_id: Option<&Value>,
+        deadline: std::time::Duration,
+    ) -> Result<
+        (
+            Option<Value>,
+            ReferencesAnsweringTier,
+            &'static str,
+            usize,
+            usize,
+            u128,
+            Option<SourceBackedReferenceAttempt>,
+            ReferenceTextFallbackReceipt,
+        ),
+        JsonRpcError,
+    > {
+        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+        let lexical_scope =
+            params.as_ref().and_then(|params| self.file_local_lexical_scope(params));
+        #[allow(unused_mut)]
+        let mut outcome = self.handle_references_cascade(params, request_id, deadline)?;
+        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+        if let Some(scope) = lexical_scope.as_ref()
+            && let Some(Value::Array(locations)) = outcome.0.as_mut()
+        {
+            locations.retain(|location| {
+                let Some(location_uri) = location.get("uri").and_then(Value::as_str) else {
+                    return false;
+                };
+                let start_byte = (|| {
+                    let start = location.get("range")?.get("start")?;
+                    let line = u32::try_from(start.get("line")?.as_u64()?).ok()?;
+                    let character = u32::try_from(start.get("character")?.as_u64()?).ok()?;
+                    Some(self.pos16_to_offset(&scope.doc, line, character))
+                })();
+                scope.admits(location_uri, start_byte)
+            });
+        }
+        Ok(outcome)
+    }
+
+    /// Resolve the cursor to a file-local `my`/`state` binding (#18368).
+    ///
+    /// Returns `None` for anything that is not a sigil variable bound to a
+    /// lexical declaration in the request document, including package (`our`)
+    /// variables, whose cross-file references stay with the cascade.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    pub(super) fn file_local_lexical_scope(&self, params: &Value) -> Option<FileLocalLexicalScope> {
+        let uri = req_uri(params).ok()?;
+        let (line, character) = req_position(params).ok()?;
+        let doc = {
+            let documents = self.documents_guard();
+            self.get_document(&documents, uri).cloned()
+        }?;
+        let parsed = doc.current_parsed();
+        let ast = parsed.as_ref().and_then(|parsed| parsed.ast())?;
+        let offset = self.pos16_to_offset(&doc, line, character);
+        let current_package = crate::declaration::current_package_at(ast, offset);
+        let symbol_key = crate::declaration::symbol_at_cursor_with_source(
+            ast,
+            offset,
+            current_package,
+            &doc.text,
+        )?;
+        // A cursor inside an interpolating string has no AST variable symbol,
+        // so it is not resolved here and keeps the cascade's answer.
+        let sigil = symbol_key.sigil?;
+        let name = symbol_key.name.to_string();
+        let ResolvedLexical { start, declaration_end, end, own, shadowed, shadow_extents } =
+            FileLocalLexicalScope::resolve(&doc.text, offset, sigil, &name)?;
+        let include_declaration = params
+            .get("context")
+            .and_then(|context| context["includeDeclaration"].as_bool())
+            .unwrap_or(true);
+        Some(FileLocalLexicalScope {
+            uri_key: perl_uri::uri_key(uri),
+            doc,
+            start,
+            declaration_end,
+            end,
+            include_declaration,
+            own,
+            shadowed,
+            shadow_extents,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn handle_references_cascade(
         &self,
         params: Option<Value>,
         request_id: Option<&Value>,
@@ -2627,7 +2981,31 @@ impl LspServer {
                     let provider = DocumentHighlightProvider::new();
 
                     // Find all highlights at the position
-                    let highlights = provider.find_highlights(ast, &doc.text, offset);
+                    #[allow(unused_mut)]
+                    let mut highlights = provider.find_highlights(ast, &doc.text, offset);
+
+                    // A file-local `my`/`state` highlights only its own binding:
+                    // the provider matches by name, so drop same-named variables
+                    // of other subs, nested blocks and closures, and add uses the
+                    // binding owns that the provider missed (#18175).
+                    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+                    if let Some(scope) = self.file_local_lexical_scope(&params) {
+                        highlights.retain(|highlight| scope.owns(uri, highlight.location.start));
+                        for (start, end) in &scope.own {
+                            let covered = highlights.iter().any(|highlight| {
+                                highlight.location.start >= *start
+                                    && highlight.location.start < *end
+                            });
+                            if !covered {
+                                highlights.push(scope_highlight(
+                                    *start,
+                                    *end,
+                                    *start == scope.start,
+                                ));
+                            }
+                        }
+                        highlights.sort_by_key(|highlight| highlight.location.start);
+                    }
 
                     if !highlights.is_empty() {
                         let lsp_highlights: Vec<Value> = highlights
@@ -5368,6 +5746,584 @@ mod tests {
             ),
             "a foreign member with no text to prove against must decline"
         );
+        Ok(())
+    }
+
+    /// Run one references request and return `(file name, line, character)`
+    /// for each location, sorted, so assertions name occurrences, not spans.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn lexical_reference_points(
+        server: &crate::runtime::LspServer,
+        uri: &str,
+        line: u32,
+        character: u32,
+        include_declaration: bool,
+    ) -> Result<Vec<(String, u64, u64)>, Box<dyn Error>> {
+        let (result, ..) = server.handle_references_inner(
+            Some(json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": line, "character": character},
+                "context": {"includeDeclaration": include_declaration}
+            })),
+            None,
+            reference_search_deadline(),
+        )?;
+        let mut points = result
+            .ok_or("missing references result")?
+            .as_array()
+            .ok_or("references result is not an array")?
+            .iter()
+            .map(|location| {
+                let uri = location["uri"].as_str().ok_or("missing uri")?;
+                let file = uri.rsplit('/').next().unwrap_or(uri).to_owned();
+                Ok((
+                    file,
+                    location["range"]["start"]["line"].as_u64().ok_or("start line")?,
+                    location["range"]["start"]["character"].as_u64().ok_or("start character")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        points.sort();
+        points.dedup();
+        Ok(points)
+    }
+
+    /// #18368: a file-local `my $x` never gains another file's unrelated
+    /// `my $x`, whether that file is open or only indexed, and whether or not
+    /// the two files share a package name.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn references_on_file_local_lexical_exclude_same_named_lexicals_in_other_files()
+    -> Result<(), Box<dyn Error>> {
+        let main_text = "use strict;\nuse warnings;\nmy $x = 1;\nmy $y = $x + 1;\n";
+        let noise_text =
+            "package Noise;\nuse strict;\nuse warnings;\nmy $x = 2;\nmy $alien = $x + 2;\n1;\n";
+        // Same package name in both files: package filtering alone cannot pass.
+        let twin_main = "package Twin;\nmy $x = 1;\nmy $y = $x + 1;\n1;\n";
+        let twin_other = "package Twin;\nmy $x = 2;\nmy $z = $x + 2;\n1;\n";
+
+        for noise_open in [true, false] {
+            let server = crate::runtime::LspServer::default();
+            let main_uri = "file:///F:/refs18368/main.pl";
+            let noise_uri = "file:///F:/refs18368/lib/Noise.pm";
+            server.test_apply_did_open(main_uri, main_text, 1)?;
+            if noise_open {
+                server.test_apply_did_open(noise_uri, noise_text, 1)?;
+            }
+            for (uri, text) in [(main_uri, main_text), (noise_uri, noise_text)] {
+                server
+                    .test_index_file_in_building_state(uri, text)
+                    .map_err(std::io::Error::other)?;
+            }
+            server.test_simulate_indexing_complete();
+
+            let with_decl = lexical_reference_points(&server, main_uri, 2, 4, true)?;
+            assert_eq!(
+                with_decl,
+                vec![("main.pl".to_owned(), 2, 3), ("main.pl".to_owned(), 3, 8)],
+                "includeDeclaration:true must answer main.pl's declaration and use only \
+                 (Noise.pm open: {noise_open})"
+            );
+            let without_decl = lexical_reference_points(&server, main_uri, 3, 9, false)?;
+            assert_eq!(
+                without_decl,
+                vec![("main.pl".to_owned(), 3, 8)],
+                "includeDeclaration:false must answer main.pl's one use only \
+                 (Noise.pm open: {noise_open})"
+            );
+
+            let twin_main_uri = "file:///F:/refs18368/twin_main.pl";
+            let twin_other_uri = "file:///F:/refs18368/lib/Twin.pm";
+            server.test_apply_did_open(twin_main_uri, twin_main, 1)?;
+            if noise_open {
+                server.test_apply_did_open(twin_other_uri, twin_other, 1)?;
+            }
+            for (uri, text) in [(twin_main_uri, twin_main), (twin_other_uri, twin_other)] {
+                server
+                    .test_index_file_in_building_state(uri, text)
+                    .map_err(std::io::Error::other)?;
+            }
+            server.test_simulate_indexing_complete();
+            let twin = lexical_reference_points(&server, twin_main_uri, 1, 4, true)?;
+            assert!(
+                twin.iter().all(|(file, ..)| file == "twin_main.pl"),
+                "a same-package lexical in another file must not join: {twin:?}"
+            );
+            assert!(
+                twin.contains(&("twin_main.pl".to_owned(), 2, 8)),
+                "the same-file use must stay: {twin:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// #18368: within one file, a same-named `my` in another sub is a
+    /// different binding and must not join the answer.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn references_on_file_local_lexical_exclude_other_subs_same_named_lexical()
+    -> Result<(), Box<dyn Error>> {
+        let server = crate::runtime::LspServer::default();
+        let uri = "file:///F:/refs18368/subs.pl";
+        let text = "sub first {\n    my $data = 1;\n    return $data + 1;\n}\nsub second {\n    my $data = 2;\n    return $data * 2;\n}\n";
+        server.test_apply_did_open(uri, text, 1)?;
+        server.test_index_file_in_building_state(uri, text).map_err(std::io::Error::other)?;
+        server.test_simulate_indexing_complete();
+
+        let first = lexical_reference_points(&server, uri, 1, 8, true)?;
+        assert!(
+            first.iter().all(|(_, line, _)| *line == 1 || *line == 2),
+            "first's $data must not include second's $data: {first:?}"
+        );
+        assert!(first.contains(&("subs.pl".to_owned(), 2, 11)), "first's use must stay: {first:?}");
+        let second = lexical_reference_points(&server, uri, 6, 12, true)?;
+        assert!(
+            second.iter().all(|(_, line, _)| *line == 5 || *line == 6),
+            "second's $data must not include first's $data: {second:?}"
+        );
+        assert!(
+            second.contains(&("subs.pl".to_owned(), 6, 11)),
+            "second's use must stay: {second:?}"
+        );
+        Ok(())
+    }
+
+    /// #18368: uses that carry no lexical fact of their own (`++`, `.=`,
+    /// interpolation, call arguments, `@{...}`) still stay with their own sub,
+    /// and a cursor on a `++` use still resolves its binding.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn references_on_file_local_lexical_scope_unanchored_uses_by_sub() -> Result<(), Box<dyn Error>>
+    {
+        let server = crate::runtime::LspServer::default();
+        let uri = "file:///F:/refs18368/unanchored.pl";
+        let other_uri = "file:///F:/refs18368/lib/Other.pm";
+        let text = concat!(
+            "sub first {\n",                             // 0
+            "    my ($self, $c) = @_;\n",                // 1
+            "    $c++;\n",                               // 2
+            "    print \"got $c\\n\";\n",                // 3
+            "}\n",                                       // 4
+            "sub second {\n",                            // 5
+            "    my ($self, $c) = @_;\n",                // 6
+            "    $c .= 'x';\n",                          // 7
+            "    print \"$c\";\n",                       // 8
+            "    return $self->run($c, @{$c->args});\n", // 9
+            "}\n",
+        );
+        let other = "package Other;\nmy $c = 1;\n$c++;\n1;\n";
+        for (uri, text) in [(uri, text), (other_uri, other)] {
+            server.test_apply_did_open(uri, text, 1)?;
+            server.test_index_file_in_building_state(uri, text).map_err(std::io::Error::other)?;
+        }
+        server.test_simulate_indexing_complete();
+
+        let from_decl = lexical_reference_points(&server, uri, 1, 15, true)?;
+        assert!(
+            from_decl.iter().all(|(file, line, _)| file == "unanchored.pl" && *line <= 4),
+            "first's $c must not include second's or Other.pm's $c: {from_decl:?}"
+        );
+        assert!(
+            from_decl.contains(&("unanchored.pl".to_owned(), 2, 4)),
+            "first's `$c++` must stay: {from_decl:?}"
+        );
+        let from_use = lexical_reference_points(&server, uri, 2, 5, true)?;
+        assert!(
+            from_use.iter().all(|(file, line, _)| file == "unanchored.pl" && *line <= 4),
+            "a cursor on `$c++` must resolve to first's $c, not leak: {from_use:?}"
+        );
+        let second = lexical_reference_points(&server, uri, 6, 15, true)?;
+        assert!(
+            second.iter().all(|(file, line, _)| file == "unanchored.pl" && (5..=10).contains(line)),
+            "second's $c must stay inside second: {second:?}"
+        );
+        assert!(
+            second.iter().filter(|(_, line, _)| *line == 9).count() >= 2,
+            "both $c uses on the return line must stay: {second:?}"
+        );
+        assert!(
+            second.contains(&("unanchored.pl".to_owned(), 7, 4)),
+            "second's `$c .=` must stay: {second:?}"
+        );
+
+        Ok(())
+    }
+
+    /// #18368: HIR records a condition or C-style `for` declaration in the
+    /// enclosing scope. The filter must still keep a later use of the outer
+    /// variable, which Perl resolves to the outer binding.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn references_on_file_local_lexical_keep_uses_after_condition_declarations()
+    -> Result<(), Box<dyn Error>> {
+        let server = crate::runtime::LspServer::default();
+        let uri = "file:///F:/refs18368/conditions.pl";
+        let text = concat!(
+            "my $i = 10;\n",                       // 0
+            "for (my $i = 0; $i < 3; $i++) { }\n", // 1
+            "print $i;\n",                         // 2
+            "my $x = 1;\n",                        // 3
+            "if (my $x = shift) { print $x; }\n",  // 4
+            "print $x;\n",                         // 5
+        );
+        server.test_apply_did_open(uri, text, 1)?;
+        server.test_index_file_in_building_state(uri, text).map_err(std::io::Error::other)?;
+        server.test_simulate_indexing_complete();
+
+        let outer_i = lexical_reference_points(&server, uri, 0, 4, true)?;
+        assert!(
+            outer_i.contains(&("conditions.pl".to_owned(), 2, 6)),
+            "the outer $i's use after the C-style for must stay: {outer_i:?}"
+        );
+        let outer_x = lexical_reference_points(&server, uri, 3, 4, true)?;
+        assert!(
+            outer_x.contains(&("conditions.pl".to_owned(), 5, 6)),
+            "the outer $x's use after the if must stay: {outer_x:?}"
+        );
+
+        // A cursor on the later use resolves to the outer binding too, so the
+        // outer declaration stays and the loop's own `$i` does not decide it.
+        let from_later_i = lexical_reference_points(&server, uri, 2, 7, true)?;
+        assert!(
+            from_later_i.contains(&("conditions.pl".to_owned(), 0, 3)),
+            "a cursor after the C-style for must keep the outer declaration: {from_later_i:?}"
+        );
+        let from_later_x = lexical_reference_points(&server, uri, 5, 7, true)?;
+        assert!(
+            from_later_x.contains(&("conditions.pl".to_owned(), 3, 3)),
+            "a cursor after the if must keep the outer declaration: {from_later_x:?}"
+        );
+
+        // After a loop-header `my` goes out of reach, an `our` of the same
+        // spelling is what the later use names: it must not be filtered.
+        let our_uri = "file:///F:/refs18368/our_after_loop.pl";
+        let our_text = "our $count;\nfor (my $count = 0; $count < 3; $count++) {}\nprint $count;\n";
+        server.test_apply_did_open(our_uri, our_text, 1)?;
+        let params = json!({
+            "textDocument": {"uri": our_uri},
+            "position": {"line": 2, "character": 7},
+            "context": {"includeDeclaration": true}
+        });
+        assert!(
+            server.file_local_lexical_scope(&params).is_none(),
+            "a use after the loop names the `our`, not the loop's `my`"
+        );
+        Ok(())
+    }
+
+    /// #18368: the cursor keeps HIR's binding where HIR is right: a
+    /// `foreach` list names the outer variable, `$h{k}` names `%h`, and a
+    /// `my` inside a block within an `if` header ends with that block.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn references_on_file_local_lexical_resolve_matches_perl_binding() -> Result<(), Box<dyn Error>>
+    {
+        let server = crate::runtime::LspServer::default();
+        let cases: [(&str, &str, u32, u32, &str); 4] = [
+            (
+                "foreach_list.pl",
+                "my $node = root();\nfor my $node ($node->children) { }\n",
+                1,
+                15,
+                "my $node = root",
+            ),
+            ("hash_only.pl", "my %h = (k => 1);\nprint $h{k};\n", 1, 7, "my %h"),
+            ("hash_and_scalar.pl", "my %seen;\nmy $seen = 0;\n$seen{x}++;\n", 2, 1, "my %seen"),
+            (
+                "block_in_header.pl",
+                "my $t = 1;\nif (grep { my $t = $_; $t } @list) {\n    print $t;\n}\n",
+                2,
+                11,
+                "my $t = 1",
+            ),
+        ];
+        for (file, text, line, character, declaration) in cases {
+            let uri = format!("file:///F:/refs18368/{file}");
+            server.test_apply_did_open(&uri, text, 1)?;
+            let params = json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": line, "character": character},
+                "context": {"includeDeclaration": true}
+            });
+            let scope = server
+                .file_local_lexical_scope(&params)
+                .ok_or_else(|| format!("{file}: cursor must resolve to a file-local lexical"))?;
+            let expected = text.find(declaration).ok_or("fixture declaration")? + 3;
+            assert_eq!(
+                scope.start, expected,
+                "{file}: cursor must resolve to the binding Perl uses ({declaration})"
+            );
+        }
+        Ok(())
+    }
+
+    /// #18368 positive control: a package (`our`) variable is shared across
+    /// files, so it never resolves to a file-local scope and its cross-file
+    /// references keep the cascade's answer.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn references_on_package_variable_keep_cross_file_uses() -> Result<(), Box<dyn Error>> {
+        let server = crate::runtime::LspServer::default();
+        let lib_uri = "file:///F:/refs18368/lib/Shared.pm";
+        let main_uri = "file:///F:/refs18368/uses_shared.pl";
+        let lib_text = "package Shared;\nour $count = 0;\nsub bump { $count++ }\n1;\n";
+        let main_text = "package Shared;\nour $count;\nprint $count;\n";
+        for (uri, text) in [(lib_uri, lib_text), (main_uri, main_text)] {
+            server.test_apply_did_open(uri, text, 1)?;
+            server.test_index_file_in_building_state(uri, text).map_err(std::io::Error::other)?;
+        }
+        server.test_simulate_indexing_complete();
+        let params = json!({
+            "textDocument": {"uri": lib_uri},
+            "position": {"line": 1, "character": 5},
+            "context": {"includeDeclaration": true}
+        });
+        assert!(
+            server.file_local_lexical_scope(&params).is_none(),
+            "an `our` variable must not resolve to a file-local lexical scope"
+        );
+        let refs = lexical_reference_points(&server, lib_uri, 1, 5, true)?;
+        assert!(
+            refs.iter().any(|(file, ..)| file == "uses_shared.pl"),
+            "a package variable's uses in another file must stay: {refs:?}"
+        );
+        Ok(())
+    }
+
+    /// One file with same-named lexicals in nested blocks, closures, separate
+    /// subs and two packages, plus a package variable (#18175).
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    const SAME_NAMED_LEXICALS: &str = concat!(
+        "use strict;\n",
+        "package Alpha;\n",
+        "sub one {\n",
+        "    my $count = 1;\n",
+        "    print $count;\n",
+        "    {\n",
+        "        my $count = 2;\n",
+        "        print $count;\n",
+        "    }\n",
+        "    print $count;\n",
+        "    my $cb = sub { my $count = 3; return $count; };\n",
+        "    my $cl = sub { return $count + 1; };\n",
+        "    return $count;\n",
+        "}\n",
+        "sub two {\n",
+        "    my $count = 10;\n",
+        "    return $count * 2;\n",
+        "}\n",
+        "package Beta;\n",
+        "my $count = 99;\n",
+        "sub three { return $count; }\n",
+        "for my $count (1..3) { print $count; }\n",
+        "print $count;\n",
+        "our $total = 1;\n",
+        "print $total;\n",
+    );
+
+    /// Interpolation, `my $x = $x`, header declarations and block packages.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    const SHADOWED_INTERPOLATION: &str = concat!(
+        "use strict;\n",
+        "my %h = (a => 1);\n",
+        "my @list = (1, 2);\n",
+        "sub uses { my %h; $h{x} = 1; return scalar keys %h; }\n",
+        "print $h{a}, $list[0], scalar(@list);\n",
+        "my $x = 5;\n",
+        "{ my $x = $x + 1; print \"inner $x\\n\"; }\n",
+        "print \"outer $x\\n\";\n",
+        "if ((my $n = 3) > 1) { print $n; }\n",
+        "my $n = 7;\n",
+        "print $n;\n",
+        "package Gamma {\n",
+        "    my $x = 'g';\n",
+        "    sub g { my $f = sub { my $g = sub { return $x; }; return $g->(); }; return $f->(); }\n",
+        "}\n",
+        "sub counter { state $calls = 0; $calls++; return $calls; }\n",
+        "print $x;\n",
+    );
+
+    /// `(cursor line, cursor character, expected start points)` for both
+    /// rename and highlight on [`SAME_NAMED_LEXICALS`].
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    const SAME_NAMED_LEXICAL_CASES: &[(u32, u32, &[(u64, u64)])] = &[
+        // sub one's outer `my $count`, from its declaration and from a closure use
+        (3, 9, &[(3, 7), (4, 10), (9, 10), (11, 26), (12, 11)]),
+        (11, 26, &[(3, 7), (4, 10), (9, 10), (11, 26), (12, 11)]),
+        // the nested block's own `my $count`
+        (6, 13, &[(6, 11), (7, 14)]),
+        // a closure's own `my $count`
+        (10, 22, &[(10, 22), (10, 41)]),
+        // another sub's `my $count`
+        (15, 7, &[(15, 7), (16, 11)]),
+        // package Beta's file-level `my $count`, from its declaration and uses
+        (19, 4, &[(19, 3), (20, 19), (22, 6)]),
+        (20, 19, &[(19, 3), (20, 19), (22, 6)]),
+        (22, 7, &[(19, 3), (20, 19), (22, 6)]),
+        // a `foreach` loop variable
+        (21, 8, &[(21, 7), (21, 29)]),
+        // a package variable keeps its existing answer
+        (23, 5, &[(23, 4), (24, 6)]),
+    ];
+
+    /// The same cases on [`SHADOWED_INTERPOLATION`].
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    const SHADOWED_INTERPOLATION_CASES: &[(u32, u32, &[(u64, u64)])] = &[
+        // the outer `$x` owns the right-hand `$x` of `my $x = $x + 1` and its
+        // own interpolation, not the inner block's `"inner $x"`
+        (16, 8, &[(5, 3), (6, 10), (7, 13), (16, 6)]),
+        (6, 6, &[(6, 5), (6, 31)]),
+        // a header declaration and a later same-named `my`
+        (8, 9, &[(8, 8), (8, 29)]),
+        (9, 4, &[(9, 3), (10, 6)]),
+        // a block package's `my $x`, used from a nested closure
+        (12, 7, &[(12, 7), (13, 47)]),
+        // a file `my %h` against a sub's own `my %h`
+        (1, 4, &[(1, 3), (4, 6)]),
+    ];
+
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn rename_points(
+        server: &crate::runtime::LspServer,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Result<Vec<(u64, u64)>, JsonRpcError>, Box<dyn Error>> {
+        let outcome = server.handle_rename_workspace(Some(json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": character},
+            "newName": "renamed"
+        })));
+        let edit = match outcome {
+            Ok(edit) => edit.ok_or("missing rename result")?,
+            Err(error) => return Ok(Err(error)),
+        };
+        let mut points = Vec::new();
+        let mut push = |file_uri: &str, edits: &Value| -> Result<(), Box<dyn Error>> {
+            if file_uri != uri {
+                return Err(format!("rename edited another file: {file_uri}").into());
+            }
+            for text_edit in edits.as_array().ok_or("edits is not an array")? {
+                points.push((
+                    text_edit["range"]["start"]["line"].as_u64().ok_or("start line")?,
+                    text_edit["range"]["start"]["character"].as_u64().ok_or("start character")?,
+                ));
+            }
+            Ok(())
+        };
+        if let Some(changes) = edit.get("changes").and_then(Value::as_object) {
+            for (file_uri, edits) in changes {
+                push(file_uri, edits)?;
+            }
+        }
+        if let Some(document_changes) = edit.get("documentChanges").and_then(Value::as_array) {
+            for change in document_changes {
+                let file_uri = change["textDocument"]["uri"].as_str().ok_or("change uri")?;
+                push(file_uri, &change["edits"])?;
+            }
+        }
+        points.sort();
+        Ok(Ok(points))
+    }
+
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn highlight_points(
+        server: &crate::runtime::LspServer,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Vec<(u64, u64)>, Box<dyn Error>> {
+        let result = server
+            .handle_document_highlight(Some(json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": line, "character": character}
+            })))?
+            .ok_or("missing highlight result")?;
+        let mut points = result
+            .as_array()
+            .ok_or("highlight result is not an array")?
+            .iter()
+            .map(|highlight| {
+                Ok((
+                    highlight["range"]["start"]["line"].as_u64().ok_or("start line")?,
+                    highlight["range"]["start"]["character"].as_u64().ok_or("start character")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        points.sort();
+        Ok(points)
+    }
+
+    /// #18175: renaming a file-local `my`/`state` edits only that binding's
+    /// occurrences, never a same-named variable of another sub, nested block,
+    /// closure or package, in either an open neighbour file or this one. A
+    /// rename that would leave an occurrence HIR binds to the variable
+    /// unrenamed is refused. Occurrences HIR does not record are not checked.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn rename_on_file_local_lexical_edits_only_its_binding() -> Result<(), Box<dyn Error>> {
+        let server = crate::runtime::LspServer::new();
+        let uri = "file:///workspace/same_named.pl";
+        let neighbour = "file:///workspace/neighbour.pl";
+        server.test_apply_did_open(uri, SAME_NAMED_LEXICALS, 1)?;
+        server.test_apply_did_open(neighbour, "my $count = 0;\nprint $count;\n", 1)?;
+        let interpolation_uri = "file:///workspace/interpolation.pl";
+        server.test_apply_did_open(interpolation_uri, SHADOWED_INTERPOLATION, 1)?;
+        for (case_uri, cases) in
+            [(uri, SAME_NAMED_LEXICAL_CASES), (interpolation_uri, SHADOWED_INTERPOLATION_CASES)]
+        {
+            for (line, character, expected) in cases {
+                match rename_points(&server, case_uri, *line, *character)? {
+                    Ok(points) => assert_eq!(
+                        points, *expected,
+                        "rename at {line}:{character} in {case_uri} must edit exactly its binding"
+                    ),
+                    Err(error) => {
+                        return Err(format!(
+                            "rename at {line}:{character} in {case_uri} was refused: {error:?}"
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+
+        // From the outer `my $x` declaration the rename tier misses the
+        // right-hand `$x` in `my $x = $x + 1`. Renaming without it would bind
+        // that use to the inner `$x`, so the rename must be refused unless it
+        // is complete.
+        match rename_points(&server, interpolation_uri, 5, 4)? {
+            Ok(points) => assert_eq!(points, vec![(5, 3), (6, 10), (7, 13), (16, 6)]),
+            Err(error) => assert_eq!(error.code, crate::protocol::REQUEST_FAILED),
+        }
+        Ok(())
+    }
+
+    /// #18175: document highlight on a file-local `my`/`state` marks exactly
+    /// that binding's occurrences.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn document_highlight_on_file_local_lexical_marks_only_its_binding()
+    -> Result<(), Box<dyn Error>> {
+        let server = crate::runtime::LspServer::new();
+        let uri = "file:///workspace/same_named_highlight.pl";
+        let interpolation_uri = "file:///workspace/interpolation_highlight.pl";
+        server.test_apply_did_open(uri, SAME_NAMED_LEXICALS, 1)?;
+        server.test_apply_did_open(interpolation_uri, SHADOWED_INTERPOLATION, 1)?;
+        let outer_from_declaration: &[(u64, u64)] = &[(5, 3), (6, 10), (7, 13), (16, 6)];
+        for (case_uri, cases) in [
+            (uri, SAME_NAMED_LEXICAL_CASES),
+            (interpolation_uri, SHADOWED_INTERPOLATION_CASES),
+            (interpolation_uri, &[(5, 4, outer_from_declaration)][..]),
+        ] {
+            for (line, character, expected) in cases {
+                assert_eq!(
+                    highlight_points(&server, case_uri, *line, *character)?,
+                    *expected,
+                    "highlight at {line}:{character} in {case_uri} must mark exactly its binding"
+                );
+            }
+        }
         Ok(())
     }
 }
