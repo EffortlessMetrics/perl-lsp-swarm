@@ -217,6 +217,13 @@ const MODULES: &[ModuleRow] = &[
         "#9508"
     ),
     module_row!(
+        "partial_result",
+        GenericProtocol,
+        "effortless-lsp",
+        "extract generic LSP 3.17 partial-result array streaming",
+        "#7386"
+    ),
+    module_row!(
         "readiness",
         PerlApplication,
         "perl-code-intelligence + WorkspaceServices",
