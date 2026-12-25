@@ -538,12 +538,17 @@ impl DebugAdapter {
                 // never fails on code points above 255) and never emits raw
                 // Latin-1 bytes that would break the control reader's UTF-8
                 // line decoding.
-                // A byte string that is not valid UTF-8 (Latin-1 text such as
-                // "caf\xe9", stray continuation bytes) would likewise end the
-                // session at the strict reader; read it as Latin-1 instead, so
-                // the encode below emits valid UTF-8.
-                "  if (defined $v && !ref($v) && !utf8::is_utf8($v)) {{ my $t=$v; utf8::upgrade($v) unless utf8::decode($t) }} ",
-                "  if (defined $v && !ref($v) && utf8::is_utf8($v)) {{ utf8::encode($v) }} ",
+                // The reader is strict UTF-8 and ends the session on a bad
+                // record, so every value leaves as valid UTF-8. A byte string
+                // that Perl decodes is taken as characters; one it does not
+                // (Latin-1 text such as "caf\xe9", stray continuation bytes) is
+                // read as Latin-1. Perl's decoding is lax, so surrogates and
+                // code points above U+10FFFF (from either path) become U+FFFD
+                // before encoding.
+                "  if (defined $v && !ref($v) && !utf8::is_utf8($v)) {{ my $t=$v; if (utf8::decode($t)) {{ $v=$t }} else {{ utf8::upgrade($v) }} }} ",
+                "  if (defined $v && !ref($v) && utf8::is_utf8($v)) {{ ",
+                "    $v=~s/[\\x{{D800}}-\\x{{DFFF}}]|[^\\x{{0}}-\\x{{10FFFF}}]/\\x{{FFFD}}/g; utf8::encode($v) ",
+                "  }} ",
                 // Past the total budget only long text is replaced: numbers,
                 // references, `undef` and aggregate markers (all short) keep
                 // their real value instead of turning into a `...` string.
@@ -1489,6 +1494,10 @@ mod hazard_invariant_tests {
             # Not UTF-8 at all: Latin-1 text and stray continuation bytes.
             my $latin = "caf\xe9";
             my $conts = "\x80\x80";
+            # Encodings Perl's lax decoder accepts but strict UTF-8 does not.
+            my $surrogate_bytes = "\xed\xa0\x80";
+            my $above_range = "\xf4\x90\x80\x80";
+            my $surrogate_char = "\x{D800}";
             __MANY__
             my $last_number = 424242;
             my $out = eval $ENV{LOCALS_CMD}; die $@ if $@;
@@ -1549,6 +1558,10 @@ mod hazard_invariant_tests {
         }
         assert!(dump.lines().any(|l| l == "$latin = caf\u{e9}"), "Latin-1 bytes read as Latin-1");
         assert!(dump.lines().any(|l| l == "$conts = \u{80}\u{80}"));
+        for name in ["$surrogate_bytes", "$above_range", "$surrogate_char"] {
+            let row = format!("{name} = \u{FFFD}");
+            assert!(dump.lines().any(|l| l == row), "missing {row:?}");
+        }
         assert!(
             dump.lines().any(|l| l == "$last_number = 424242"),
             "a short value past the total budget keeps its real value"
