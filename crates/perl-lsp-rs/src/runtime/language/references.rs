@@ -520,11 +520,11 @@ impl LexicalBindingIndex {
 /// keep a location that is not a true reference, but it never drops one that
 /// is, whether or not the location has its own lexical fact.
 #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-struct FileLocalLexicalScope {
+pub(super) struct FileLocalLexicalScope {
     uri_key: String,
     /// The request document generation the extent was resolved against, so
     /// result positions convert against the same text.
-    doc: crate::state::DocumentState,
+    pub(super) doc: crate::state::DocumentState,
     /// Byte offset of the declaration token.
     start: usize,
     /// End byte offset of the declaration token.
@@ -533,6 +533,44 @@ struct FileLocalLexicalScope {
     end: usize,
     /// Whether the request asked for the declaration itself.
     include_declaration: bool,
+    /// Occurrence ranges that HIR binds to the cursor's binding inside its
+    /// extent, declaration included. A lower bound of the true set.
+    pub(super) own: Vec<(usize, usize)>,
+    /// Occurrence ranges inside the extent that HIR binds to a different
+    /// same-named binding which reaches them: a nested `my`/`state`, a
+    /// closure's own declaration, a loop variable.
+    shadowed: Vec<(usize, usize)>,
+    /// Where a later same-named, same-sigil binding inside the extent is
+    /// visible: `(visible_from, extent end)`. Covers occurrences HIR does not
+    /// record, such as `"$x"` interpolated inside a nested `my $x` block.
+    shadow_extents: Vec<(usize, usize)>,
+}
+
+/// A highlight for an occurrence the binding owns that the provider missed.
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+fn scope_highlight(
+    start: usize,
+    end: usize,
+    declaration: bool,
+) -> perl_lsp_rs_core::providers::document_highlight::DocumentHighlight {
+    use perl_lsp_rs_core::providers::document_highlight::{
+        DocumentHighlight, DocumentHighlightKind,
+    };
+    DocumentHighlight {
+        location: perl_ast::SourceLocation { start, end },
+        kind: if declaration { DocumentHighlightKind::Write } else { DocumentHighlightKind::Read },
+    }
+}
+
+/// What [`FileLocalLexicalScope::resolve`] establishes about one binding.
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+struct ResolvedLexical {
+    start: usize,
+    declaration_end: usize,
+    end: usize,
+    own: Vec<(usize, usize)>,
+    shadowed: Vec<(usize, usize)>,
+    shadow_extents: Vec<(usize, usize)>,
 }
 
 #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
@@ -548,12 +586,7 @@ impl FileLocalLexicalScope {
     /// latest-visible same-named binding whose extent reaches it. Returns
     /// `None` unless that binding is a `my` or `state`, so `our`, `local` and
     /// globals keep the cascade's answer.
-    fn resolve(
-        source: &str,
-        offset: usize,
-        sigil: char,
-        name: &str,
-    ) -> Option<(usize, usize, usize)> {
+    fn resolve(source: &str, offset: usize, sigil: char, name: &str) -> Option<ResolvedLexical> {
         use perl_parser_core::hir::{ScopeKind, StorageClass, lower_ast};
         use perl_parser_core::{Node, NodeKind, Parser};
 
@@ -659,7 +692,63 @@ impl FileLocalLexicalScope {
         if !matches!(binding.storage, StorageClass::LexicalMy | StorageClass::LexicalState) {
             return None;
         }
-        Some((binding.range.start, binding.range.end, end))
+
+        let in_extent = |position: usize| position >= binding.range.start && position < end;
+        let other_reaches = |other: &perl_parser_core::hir::Binding, position: usize| {
+            extent_end(other)
+                .is_some_and(|other_end| position >= other.range.start && position < other_end)
+        };
+        let mut own = vec![(binding.range.start, binding.range.end)];
+        let mut shadowed = Vec::new();
+        let mut shadow_extents = Vec::new();
+        for other in
+            graph.bindings.iter().filter(|other| other.name == name && other.id != binding.id)
+        {
+            if in_extent(other.range.start) {
+                shadowed.push((other.range.start, other.range.end));
+                if other.sigil == binding.sigil
+                    && other.visible_from > binding.range.start
+                    && let Some(other_end) = extent_end(other)
+                {
+                    shadow_extents.push((other.visible_from, other_end));
+                }
+            }
+        }
+        for reference in graph.references.iter().filter(|reference| reference.name == name) {
+            let position = reference.range.start;
+            if !in_extent(position) {
+                continue;
+            }
+            let Some(resolved) = reference.resolved_binding else { continue };
+            if resolved == binding.id {
+                own.push((reference.range.start, reference.range.end));
+            } else if let Some(other) = graph.bindings.iter().find(|other| other.id == resolved)
+                && other_reaches(other, position)
+            {
+                shadowed.push((reference.range.start, reference.range.end));
+            }
+        }
+        Some(ResolvedLexical {
+            start: binding.range.start,
+            declaration_end: binding.range.end,
+            end,
+            own,
+            shadowed,
+            shadow_extents,
+        })
+    }
+
+    /// Whether a same-file byte position names this binding.
+    ///
+    /// It must be inside the binding's extent. An occurrence HIR binds to
+    /// this binding is then owned; otherwise one HIR binds to another
+    /// binding, or one where a later same-named binding is visible, is not.
+    pub(super) fn owns(&self, location_uri: &str, start_byte: usize) -> bool {
+        let within = |ranges: &[(usize, usize)]| {
+            ranges.iter().any(|(start, end)| start_byte >= *start && start_byte < *end)
+        };
+        self.admits(location_uri, Some(start_byte))
+            && (within(&self.own) || !(within(&self.shadowed) || within(&self.shadow_extents)))
     }
 
     /// Whether a reference location may name the cursor's lexical.
@@ -1084,7 +1173,7 @@ impl LspServer {
     /// lexical declaration in the request document, including package (`our`)
     /// variables, whose cross-file references stay with the cascade.
     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-    fn file_local_lexical_scope(&self, params: &Value) -> Option<FileLocalLexicalScope> {
+    pub(super) fn file_local_lexical_scope(&self, params: &Value) -> Option<FileLocalLexicalScope> {
         let uri = req_uri(params).ok()?;
         let (line, character) = req_position(params).ok()?;
         let doc = {
@@ -1105,7 +1194,7 @@ impl LspServer {
         // so it is not resolved here and keeps the cascade's answer.
         let sigil = symbol_key.sigil?;
         let name = symbol_key.name.to_string();
-        let (start, declaration_end, end) =
+        let ResolvedLexical { start, declaration_end, end, own, shadowed, shadow_extents } =
             FileLocalLexicalScope::resolve(&doc.text, offset, sigil, &name)?;
         let include_declaration = params
             .get("context")
@@ -1118,6 +1207,9 @@ impl LspServer {
             declaration_end,
             end,
             include_declaration,
+            own,
+            shadowed,
+            shadow_extents,
         })
     }
 
@@ -2889,7 +2981,31 @@ impl LspServer {
                     let provider = DocumentHighlightProvider::new();
 
                     // Find all highlights at the position
-                    let highlights = provider.find_highlights(ast, &doc.text, offset);
+                    #[allow(unused_mut)]
+                    let mut highlights = provider.find_highlights(ast, &doc.text, offset);
+
+                    // A file-local `my`/`state` highlights only its own binding:
+                    // the provider matches by name, so drop same-named variables
+                    // of other subs, nested blocks and closures, and add uses the
+                    // binding owns that the provider missed (#18175).
+                    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+                    if let Some(scope) = self.file_local_lexical_scope(&params) {
+                        highlights.retain(|highlight| scope.owns(uri, highlight.location.start));
+                        for (start, end) in &scope.own {
+                            let covered = highlights.iter().any(|highlight| {
+                                highlight.location.start >= *start
+                                    && highlight.location.start < *end
+                            });
+                            if !covered {
+                                highlights.push(scope_highlight(
+                                    *start,
+                                    *end,
+                                    *start == scope.start,
+                                ));
+                            }
+                        }
+                        highlights.sort_by_key(|highlight| highlight.location.start);
+                    }
 
                     if !highlights.is_empty() {
                         let lsp_highlights: Vec<Value> = highlights
@@ -5971,6 +6087,243 @@ mod tests {
             refs.iter().any(|(file, ..)| file == "uses_shared.pl"),
             "a package variable's uses in another file must stay: {refs:?}"
         );
+        Ok(())
+    }
+
+    /// One file with same-named lexicals in nested blocks, closures, separate
+    /// subs and two packages, plus a package variable (#18175).
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    const SAME_NAMED_LEXICALS: &str = concat!(
+        "use strict;\n",
+        "package Alpha;\n",
+        "sub one {\n",
+        "    my $count = 1;\n",
+        "    print $count;\n",
+        "    {\n",
+        "        my $count = 2;\n",
+        "        print $count;\n",
+        "    }\n",
+        "    print $count;\n",
+        "    my $cb = sub { my $count = 3; return $count; };\n",
+        "    my $cl = sub { return $count + 1; };\n",
+        "    return $count;\n",
+        "}\n",
+        "sub two {\n",
+        "    my $count = 10;\n",
+        "    return $count * 2;\n",
+        "}\n",
+        "package Beta;\n",
+        "my $count = 99;\n",
+        "sub three { return $count; }\n",
+        "for my $count (1..3) { print $count; }\n",
+        "print $count;\n",
+        "our $total = 1;\n",
+        "print $total;\n",
+    );
+
+    /// Interpolation, `my $x = $x`, header declarations and block packages.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    const SHADOWED_INTERPOLATION: &str = concat!(
+        "use strict;\n",
+        "my %h = (a => 1);\n",
+        "my @list = (1, 2);\n",
+        "sub uses { my %h; $h{x} = 1; return scalar keys %h; }\n",
+        "print $h{a}, $list[0], scalar(@list);\n",
+        "my $x = 5;\n",
+        "{ my $x = $x + 1; print \"inner $x\\n\"; }\n",
+        "print \"outer $x\\n\";\n",
+        "if ((my $n = 3) > 1) { print $n; }\n",
+        "my $n = 7;\n",
+        "print $n;\n",
+        "package Gamma {\n",
+        "    my $x = 'g';\n",
+        "    sub g { my $f = sub { my $g = sub { return $x; }; return $g->(); }; return $f->(); }\n",
+        "}\n",
+        "sub counter { state $calls = 0; $calls++; return $calls; }\n",
+        "print $x;\n",
+    );
+
+    /// `(cursor line, cursor character, expected start points)` for both
+    /// rename and highlight on [`SAME_NAMED_LEXICALS`].
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    const SAME_NAMED_LEXICAL_CASES: &[(u32, u32, &[(u64, u64)])] = &[
+        // sub one's outer `my $count`, from its declaration and from a closure use
+        (3, 9, &[(3, 7), (4, 10), (9, 10), (11, 26), (12, 11)]),
+        (11, 26, &[(3, 7), (4, 10), (9, 10), (11, 26), (12, 11)]),
+        // the nested block's own `my $count`
+        (6, 13, &[(6, 11), (7, 14)]),
+        // a closure's own `my $count`
+        (10, 22, &[(10, 22), (10, 41)]),
+        // another sub's `my $count`
+        (15, 7, &[(15, 7), (16, 11)]),
+        // package Beta's file-level `my $count`, from its declaration and uses
+        (19, 4, &[(19, 3), (20, 19), (22, 6)]),
+        (20, 19, &[(19, 3), (20, 19), (22, 6)]),
+        (22, 7, &[(19, 3), (20, 19), (22, 6)]),
+        // a `foreach` loop variable
+        (21, 8, &[(21, 7), (21, 29)]),
+        // a package variable keeps its existing answer
+        (23, 5, &[(23, 4), (24, 6)]),
+    ];
+
+    /// The same cases on [`SHADOWED_INTERPOLATION`].
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    const SHADOWED_INTERPOLATION_CASES: &[(u32, u32, &[(u64, u64)])] = &[
+        // the outer `$x` owns the right-hand `$x` of `my $x = $x + 1` and its
+        // own interpolation, not the inner block's `"inner $x"`
+        (16, 8, &[(5, 3), (6, 10), (7, 13), (16, 6)]),
+        (6, 6, &[(6, 5), (6, 31)]),
+        // a header declaration and a later same-named `my`
+        (8, 9, &[(8, 8), (8, 29)]),
+        (9, 4, &[(9, 3), (10, 6)]),
+        // a block package's `my $x`, used from a nested closure
+        (12, 7, &[(12, 7), (13, 47)]),
+        // a file `my %h` against a sub's own `my %h`
+        (1, 4, &[(1, 3), (4, 6)]),
+    ];
+
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn rename_points(
+        server: &crate::runtime::LspServer,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Result<Vec<(u64, u64)>, JsonRpcError>, Box<dyn Error>> {
+        let outcome = server.handle_rename_workspace(Some(json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": character},
+            "newName": "renamed"
+        })));
+        let edit = match outcome {
+            Ok(edit) => edit.ok_or("missing rename result")?,
+            Err(error) => return Ok(Err(error)),
+        };
+        let mut points = Vec::new();
+        let mut push = |file_uri: &str, edits: &Value| -> Result<(), Box<dyn Error>> {
+            if file_uri != uri {
+                return Err(format!("rename edited another file: {file_uri}").into());
+            }
+            for text_edit in edits.as_array().ok_or("edits is not an array")? {
+                points.push((
+                    text_edit["range"]["start"]["line"].as_u64().ok_or("start line")?,
+                    text_edit["range"]["start"]["character"].as_u64().ok_or("start character")?,
+                ));
+            }
+            Ok(())
+        };
+        if let Some(changes) = edit.get("changes").and_then(Value::as_object) {
+            for (file_uri, edits) in changes {
+                push(file_uri, edits)?;
+            }
+        }
+        if let Some(document_changes) = edit.get("documentChanges").and_then(Value::as_array) {
+            for change in document_changes {
+                let file_uri = change["textDocument"]["uri"].as_str().ok_or("change uri")?;
+                push(file_uri, &change["edits"])?;
+            }
+        }
+        points.sort();
+        Ok(Ok(points))
+    }
+
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn highlight_points(
+        server: &crate::runtime::LspServer,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Vec<(u64, u64)>, Box<dyn Error>> {
+        let result = server
+            .handle_document_highlight(Some(json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": line, "character": character}
+            })))?
+            .ok_or("missing highlight result")?;
+        let mut points = result
+            .as_array()
+            .ok_or("highlight result is not an array")?
+            .iter()
+            .map(|highlight| {
+                Ok((
+                    highlight["range"]["start"]["line"].as_u64().ok_or("start line")?,
+                    highlight["range"]["start"]["character"].as_u64().ok_or("start character")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        points.sort();
+        Ok(points)
+    }
+
+    /// #18175: renaming a file-local `my`/`state` edits only that binding's
+    /// occurrences, never a same-named variable of another sub, nested block,
+    /// closure or package, in either an open neighbour file or this one. A
+    /// rename that would leave an occurrence HIR binds to the variable
+    /// unrenamed is refused. Occurrences HIR does not record are not checked.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn rename_on_file_local_lexical_edits_only_its_binding() -> Result<(), Box<dyn Error>> {
+        let server = crate::runtime::LspServer::new();
+        let uri = "file:///workspace/same_named.pl";
+        let neighbour = "file:///workspace/neighbour.pl";
+        server.test_apply_did_open(uri, SAME_NAMED_LEXICALS, 1)?;
+        server.test_apply_did_open(neighbour, "my $count = 0;\nprint $count;\n", 1)?;
+        let interpolation_uri = "file:///workspace/interpolation.pl";
+        server.test_apply_did_open(interpolation_uri, SHADOWED_INTERPOLATION, 1)?;
+        for (case_uri, cases) in
+            [(uri, SAME_NAMED_LEXICAL_CASES), (interpolation_uri, SHADOWED_INTERPOLATION_CASES)]
+        {
+            for (line, character, expected) in cases {
+                match rename_points(&server, case_uri, *line, *character)? {
+                    Ok(points) => assert_eq!(
+                        points, *expected,
+                        "rename at {line}:{character} in {case_uri} must edit exactly its binding"
+                    ),
+                    Err(error) => {
+                        return Err(format!(
+                            "rename at {line}:{character} in {case_uri} was refused: {error:?}"
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+
+        // From the outer `my $x` declaration the rename tier misses the
+        // right-hand `$x` in `my $x = $x + 1`. Renaming without it would bind
+        // that use to the inner `$x`, so the rename must be refused unless it
+        // is complete.
+        match rename_points(&server, interpolation_uri, 5, 4)? {
+            Ok(points) => assert_eq!(points, vec![(5, 3), (6, 10), (7, 13), (16, 6)]),
+            Err(error) => assert_eq!(error.code, crate::protocol::REQUEST_FAILED),
+        }
+        Ok(())
+    }
+
+    /// #18175: document highlight on a file-local `my`/`state` marks exactly
+    /// that binding's occurrences.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    #[test]
+    fn document_highlight_on_file_local_lexical_marks_only_its_binding()
+    -> Result<(), Box<dyn Error>> {
+        let server = crate::runtime::LspServer::new();
+        let uri = "file:///workspace/same_named_highlight.pl";
+        let interpolation_uri = "file:///workspace/interpolation_highlight.pl";
+        server.test_apply_did_open(uri, SAME_NAMED_LEXICALS, 1)?;
+        server.test_apply_did_open(interpolation_uri, SHADOWED_INTERPOLATION, 1)?;
+        let outer_from_declaration: &[(u64, u64)] = &[(5, 3), (6, 10), (7, 13), (16, 6)];
+        for (case_uri, cases) in [
+            (uri, SAME_NAMED_LEXICAL_CASES),
+            (interpolation_uri, SHADOWED_INTERPOLATION_CASES),
+            (interpolation_uri, &[(5, 4, outer_from_declaration)][..]),
+        ] {
+            for (line, character, expected) in cases {
+                assert_eq!(
+                    highlight_points(&server, case_uri, *line, *character)?,
+                    *expected,
+                    "highlight at {line}:{character} in {case_uri} must mark exactly its binding"
+                );
+            }
+        }
         Ok(())
     }
 }

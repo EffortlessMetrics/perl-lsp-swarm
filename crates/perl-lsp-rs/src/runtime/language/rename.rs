@@ -1423,14 +1423,100 @@ impl LspServer {
             return Err(crate::protocol::method_not_advertised());
         }
 
-        self.handle_rename_workspace_inner(params, true)
+        self.handle_rename_workspace_scoped(params, true)
     }
 
     pub(crate) fn handle_rename_workspace_for_receipt_noise(
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_rename_workspace_inner(params, false)
+        self.handle_rename_workspace_scoped(params, false)
+    }
+
+    /// Keep a file-local `my`/`state` rename to its own binding (#18175).
+    ///
+    /// The rename tiers match such a variable by name, so they also edit
+    /// same-named variables in other subs, nested blocks and closures, but not
+    /// those variables' declarations, which breaks the code. When the cursor
+    /// names a file-local lexical, edits outside its binding's extent, in
+    /// other files, or on an occurrence that a shadowing binding owns are
+    /// dropped. If an occurrence the binding is known to own would then be
+    /// left unrenamed, the rename is refused rather than applied partially.
+    fn handle_rename_workspace_scoped(
+        &self,
+        params: Option<Value>,
+        package_local_live_pilot_enabled: bool,
+    ) -> Result<Option<Value>, JsonRpcError> {
+        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+        let lexical_scope =
+            params.as_ref().and_then(|params| self.file_local_lexical_scope(params));
+        #[allow(unused_mut)]
+        let mut outcome =
+            self.handle_rename_workspace_inner(params, package_local_live_pilot_enabled)?;
+        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+        if let Some(scope) = lexical_scope.as_ref()
+            && let Some(edit) = outcome.as_mut()
+            && edit.is_object()
+        {
+            let mut kept_starts = Vec::new();
+            let mut keep = |uri: &str, text_edit: &Value| -> bool {
+                let start_byte = (|| {
+                    let start = text_edit.get("range")?.get("start")?;
+                    let line = u32::try_from(start.get("line")?.as_u64()?).ok()?;
+                    let character = u32::try_from(start.get("character")?.as_u64()?).ok()?;
+                    Some(self.pos16_to_offset(&scope.doc, line, character))
+                })();
+                let Some(start_byte) = start_byte else { return false };
+                let kept = scope.owns(uri, start_byte);
+                if kept {
+                    kept_starts.push(start_byte);
+                }
+                kept
+            };
+            if let Some(Value::Object(changes)) = edit.get_mut("changes") {
+                for (uri, edits) in changes.iter_mut() {
+                    if let Value::Array(edits) = edits {
+                        edits.retain(|text_edit| keep(uri, text_edit));
+                    }
+                }
+                changes.retain(|_, edits| edits.as_array().is_none_or(|edits| !edits.is_empty()));
+            }
+            if let Some(Value::Array(document_changes)) = edit.get_mut("documentChanges") {
+                for change in document_changes.iter_mut() {
+                    let Some(uri) = change
+                        .get("textDocument")
+                        .and_then(|document| document.get("uri"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    if let Some(Value::Array(edits)) = change.get_mut("edits") {
+                        edits.retain(|text_edit| keep(&uri, text_edit));
+                    }
+                }
+                document_changes.retain(|change| {
+                    change
+                        .get("edits")
+                        .and_then(Value::as_array)
+                        .is_none_or(|edits| !edits.is_empty())
+                });
+            }
+            let complete = scope
+                .own
+                .iter()
+                .all(|(start, end)| kept_starts.iter().any(|kept| kept >= start && kept < end));
+            if !complete {
+                return Err(JsonRpcError {
+                    code: REQUEST_FAILED,
+                    message: "Cannot rename this variable safely: some of its uses could not \
+                              be matched to the rename"
+                        .to_string(),
+                    data: None,
+                });
+            }
+        }
+        Ok(outcome)
     }
 
     fn workspace_edit_change_count(workspace_edit: &Value) -> usize {
