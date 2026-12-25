@@ -139,8 +139,12 @@ in_new_shell() {
 server_reports() {
     [ "$REAL" = 1 ] || return 0
     in_new_shell 'python3 -I -c '"'"'
-import json, subprocess, sys
+import json, subprocess, sys, threading
 server = subprocess.Popen(["perllsp", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+# Ends every wait below: a killed server closes its output.
+deadline = threading.Timer(60, server.kill)
+deadline.daemon = True
+deadline.start()
 def send(message):
     body = json.dumps(dict(message, jsonrpc="2.0")).encode()
     server.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
@@ -163,35 +167,37 @@ send({"method": "initialized", "params": {}})
 send({"id": 2, "method": "shutdown"})
 answer(2)
 send({"method": "exit"})
-server.wait(20)
+if server.wait():
+    sys.exit("the server did not stop cleanly")
 print(version)
 '"'"
 }
 
-# The user's shell runs `version`, as one pair, and the server itself agrees.
+# The user's shell runs `version`, as one pair, and the server itself agrees. The
+# install before it must have succeeded, or failed if the third argument is `failed`.
 expect_running() {
-    local label="$1" version="$2" shown started=""
+    local label="$1" version="$2" shown started="" result=succeeded
+    [ "$STATUS" -eq 0 ] || result=failed
     shown="$(in_new_shell 'command -v perllsp; perllsp --version | sed -n 1p; perl-dap --version | sed -n 1p')" || true
     if [ "$REAL" = 1 ]; then
         started="$(server_reports 2>&1 || true)"
     fi
     if [ "$shown" = "$BIN/perllsp
 perllsp $version
-perl-dap $version" ] && { [ "$REAL" = 0 ] || [ "$started" = "$version" ]; }; then
+perl-dap $version" ] && [ "$result" = "${3:-succeeded}" ] && { [ "$REAL" = 0 ] || [ "$started" = "$version" ]; }; then
         pass "$label"
     else
         fail_case "$label" "wanted $version; new shell: $shown; server: $started; installer ($STATUS): $OUTPUT"
     fi
 }
 
-previous_server() {
-    "$BIN/.perl-lsp/previous/perllsp" --version | sed -n 1p
-}
-
 expect_previous() {
     local label="$1" version="$2" shown
-    shown="$(previous_server 2>&1 || true)"
-    if [ "$shown" = "perllsp $version" ]; then
+    shown="$(for member in perllsp perl-dap; do
+        "$BIN/.perl-lsp/previous/$member" --version || echo "$member failed"
+    done 2>&1 | grep -E '^(perllsp|perl-dap) ')" || true
+    if [ "$shown" = "perllsp $version
+perl-dap $version" ]; then
         pass "$label"
     else
         fail_case "$label" "wanted $version; previous unit: $shown"
@@ -218,7 +224,7 @@ if [ "$STATUS" -ne 0 ] && [[ "$OUTPUT" == *"checksum mismatch"* ]]; then
 else
     fail_case "a download that was cut short is refused" "status=$STATUS output=$OUTPUT"
 fi
-expect_running "the refused download leaves $OLD running" "$OLD"
+expect_running "the refused download leaves $OLD running" "$OLD" failed
 
 install_version "$NEW"
 expect_running "upgrading replaces both programs with $NEW" "$NEW"
@@ -345,7 +351,7 @@ if [ "$STATUS" -ne 0 ] && [[ "$OUTPUT" == *"before_commit"* ]] \
 else
     fail_case "a failed rollback after manifest damage keeps both selections" "$OUTPUT"
 fi
-expect_running "the current pair still runs after a failed rollback" "$NEW"
+expect_running "the current pair still runs after a failed rollback" "$NEW" failed
 install_version "$NEW"
 if [ "$STATUS" -eq 0 ] && cmp -s "$TMP/manifest" "$store/current/product_unit.v1" \
     && [ "$(selections)" = "$original" ]; then

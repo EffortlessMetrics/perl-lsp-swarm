@@ -530,6 +530,31 @@ else
         "status=$LAST_STATUS dap=$(ls -l "$(path_dap)" 2>&1 || true)"
 fi
 
+# Only the record of a source build is damaged, then the next install fails.
+setup_root
+stage_executable_pair "$EXTRACT_DIR" "perllsp 1" "perl-dap 1"
+run_promote release
+stage_executable_pair "$EXTRACT_DIR" "perllsp 2" "perl-dap 2"
+rm "$EXTRACT_DIR/$DAP_BIN_NAME"
+run_promote source
+store="$INSTALL_DIR/.perl-lsp"
+selected="$(readlink "$store/current") $(readlink "$store/previous")"
+record="$(cat "$store/current/product_unit.v1")"
+printf '%s\n' "${record/server_sha256=/server_sha256=damaged}" > "$store/current/product_unit.v1"
+stage_executable_pair "$EXTRACT_DIR" "perllsp 3" "perl-dap 3"
+PERL_LSP_INSTALL_FAULT=before_commit
+run_promote release
+unset PERL_LSP_INSTALL_FAULT
+if [ "$LAST_STATUS" -ne 0 ] \
+    && [ "$(readlink "$store/current") $(readlink "$store/previous")" = "$selected" ] \
+    && [ "$(cat "$store/current/product_unit.v1")" = "$record" ] \
+    && [ "$("$(path_server)")" = "perllsp 2" ]; then
+    pass "a damaged source-build record is repaired without changing either selection"
+else
+    fail_case "a damaged source-build record is repaired without changing either selection" \
+        "status=$LAST_STATUS was=$selected now=$(readlink "$store/current") $(readlink "$store/previous") output=$LAST_OUTPUT"
+fi
+
 setup_root
 stage_pair "$EXTRACT_DIR" "server-a" "dap-a"
 run_promote release

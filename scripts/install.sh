@@ -1665,6 +1665,10 @@ rehome_overwritten_current_if_needed() {
     elif grep -qx 'disposition=archive_pair_required' "$_current/product_unit.v1"; then
         # The old installer copies both members. A missing adapter is damage.
         return 0
+    elif grep -qx 'disposition=advanced_source_server_only' "$_current/product_unit.v1"; then
+        # The kind is part of the name: keep it, or a damaged record would file
+        # an unchanged source build as a different unit.
+        _disposition="advanced_source_server_only"
     fi
     _overwritten="$(readlink "$_current")"
     _id="$(publish_immutable_candidate "$_current" "$_disposition" 0)" || return

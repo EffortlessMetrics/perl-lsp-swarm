@@ -145,9 +145,13 @@ VS Code:
 3. Turn off **Auto Update** for the extension, or VS Code will upgrade it again.
 4. Reload the window.
 
-Going back also brings the older server back. On Linux x64 it is inside the package; on
-other platforms the extension finds the copy it downloaded before the upgrade, or
-downloads one.
+On Linux x64 the older server is inside the package, so you are done. On other platforms
+the extension downloads its server, and takes the newest release unless you pin one:
+
+1. Set `perl-lsp.channel` to `tag` and `perl-lsp.versionTag` to `v0.17.0`.
+2. Run **Reinstall Server Binary** from the Command Palette.
+
+Set `perl-lsp.channel` back to `latest` when you upgrade again.
 
 ## 5. If something still looks wrong
 
