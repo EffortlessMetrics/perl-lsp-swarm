@@ -114,14 +114,19 @@ impl LspServer {
             .search_symbols(&item.name)
             .into_iter()
             .filter(|symbol| is_callable_symbol(symbol) && symbol.uri == item.uri)
+            // An indexed symbol's range covers the whole declaration, so compare
+            // it with the item's own range, not with the name inside it.
             .find(|symbol| {
-                symbol.range.start.line == item.selection_range.start.line
-                    && symbol.range.start.column == item.selection_range.start.character
+                symbol.range.start.line == item.range.start.line
+                    && symbol.range.start.column == item.range.start.character
             })
             .map(|symbol| {
-                let mut enriched = workspace_symbol_to_item(&symbol);
-                enriched.detail = item.detail.clone();
-                enriched
+                let indexed = workspace_symbol_to_item(&symbol);
+                crate::call_hierarchy_provider::CallHierarchyItem {
+                    package_name: indexed.package_name,
+                    qualified_name: indexed.qualified_name,
+                    ..item.clone()
+                }
             })
             .unwrap_or(item)
     }
