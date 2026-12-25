@@ -6,15 +6,6 @@
 #[cfg(feature = "legacy-runner")]
 use super::TestRunner;
 use super::{JsonRpcError, LspServer, Value, document_not_found_error, json};
-use std::path::PathBuf;
-
-/// The file a URI names, as the path `prove` and `perl` take. The runner itself
-/// only drops `file://`, which leaves `%20` for a space and `/C:` on Windows.
-#[cfg(feature = "legacy-runner")]
-fn test_file_path(uri: &str) -> String {
-    crate::workspace_index::uri_to_fs_path(uri)
-        .map_or_else(|| uri.to_string(), |path| path.to_string_lossy().into_owned())
-}
 
 impl LspServer {
     /// Run an operation with a cloned document snapshot.
@@ -39,7 +30,7 @@ impl LspServer {
     pub(crate) fn run_test(
         &self,
         test_id: &str,
-        _include_dirs: Vec<PathBuf>,
+        _include_dirs: Vec<std::path::PathBuf>,
     ) -> Result<Option<Value>, JsonRpcError> {
         Err(JsonRpcError::new(
             crate::protocol::METHOD_NOT_FOUND,
@@ -51,7 +42,7 @@ impl LspServer {
     pub(crate) fn run_test(
         &self,
         test_id: &str,
-        include_dirs: Vec<PathBuf>,
+        include_dirs: Vec<std::path::PathBuf>,
     ) -> Result<Option<Value>, JsonRpcError> {
         tracing::debug!(test_id, "Running test");
 
@@ -117,7 +108,7 @@ impl LspServer {
     pub(crate) fn run_test_file(
         &self,
         uri: &str,
-        _include_dirs: Vec<PathBuf>,
+        _include_dirs: Vec<std::path::PathBuf>,
     ) -> Result<Option<Value>, JsonRpcError> {
         Err(JsonRpcError::new(
             crate::protocol::METHOD_NOT_FOUND,
@@ -129,7 +120,7 @@ impl LspServer {
     pub(crate) fn run_test_file(
         &self,
         uri: &str,
-        include_dirs: Vec<PathBuf>,
+        include_dirs: Vec<std::path::PathBuf>,
     ) -> Result<Option<Value>, JsonRpcError> {
         tracing::debug!(uri, "Running test file");
 
@@ -159,6 +150,14 @@ impl LspServer {
 
         Ok(Some(document_not_found_error()))
     }
+}
+
+/// The file a URI names, as the path `prove` and `perl` take. The runner itself
+/// only drops `file://`, which leaves `%20` for a space and `/C:` on Windows.
+#[cfg(feature = "legacy-runner")]
+fn test_file_path(uri: &str) -> String {
+    crate::workspace_index::uri_to_fs_path(uri)
+        .map_or_else(|| uri.to_string(), |path| path.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
