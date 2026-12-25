@@ -282,9 +282,9 @@ pub(super) struct VisibleSubs {
     loads_modules_from: Option<usize>,
     /// Bareword filehandles the file opens or names as a glob (`*OUT`).
     filehandles: HashSet<String>,
-    /// End offsets of the words `goto` and `import` where the parser split
-    /// `|| goto LABEL` or `import Some::Class` into two statements.
-    split_keyword_ends: HashSet<usize>,
+    /// End offsets of the words `goto` and `import`, whose operand is a label or
+    /// class name rather than a bareword.
+    keyword_ends: HashSet<usize>,
 }
 
 /// The first word of an argument list, which the parser wraps for
@@ -351,9 +351,9 @@ impl VisibleSubs {
 
     /// Whether `node` is the label or class name that belongs to a `goto` or
     /// `import` just before it.
-    pub(super) fn follows_split_keyword(&self, code: &str, node: &Node) -> bool {
+    pub(super) fn follows_label_keyword(&self, code: &str, node: &Node) -> bool {
         code.get(..node.location.start)
-            .is_some_and(|before| self.split_keyword_ends.contains(&before.trim_end().len()))
+            .is_some_and(|before| self.keyword_ends.contains(&before.trim_end().len()))
     }
 
     pub(super) fn is_filehandle(&self, name: &str) -> bool {
@@ -383,6 +383,17 @@ impl VisibleSubs {
     }
 
     fn visit<'a>(&mut self, node: &'a Node, mut at: Position<'a>, code: &str) {
+        // The parser keeps `goto LABEL` or `import Some::Class` in one call, or
+        // makes the keyword a statement of its own.
+        match &node.kind {
+            NodeKind::Identifier { name } if matches!(name.as_str(), "goto" | "import") => {
+                self.keyword_ends.insert(node.location.end);
+            }
+            NodeKind::FunctionCall { name, .. } if matches!(name.as_str(), "goto" | "import") => {
+                self.keyword_ends.insert(node.location.start + name.len());
+            }
+            _ => {}
+        }
         match &node.kind {
             NodeKind::Program { statements } | NodeKind::Block { statements } => {
                 if matches!(&node.kind, NodeKind::Block { .. }) {
@@ -407,7 +418,7 @@ impl VisibleSubs {
             }
             // `import Fcntl 'SEEK_SET', 'SEEK_END'` parses as a call of `Fcntl`.
             NodeKind::FunctionCall { .. }
-                if at.in_begin && self.follows_split_keyword(code, node) =>
+                if at.in_begin && self.follows_label_keyword(code, node) =>
             {
                 self.mark_opaque(at.package, node.location.end);
             }
@@ -417,11 +428,8 @@ impl VisibleSubs {
                     self.loads_modules_from.get_or_insert(node.location.end);
                 }
             }
-            NodeKind::Identifier { name } if matches!(name.as_str(), "goto" | "import") => {
-                self.split_keyword_ends.insert(node.location.end);
-            }
             NodeKind::Identifier { name }
-                if at.in_begin && self.follows_split_keyword(code, node) =>
+                if at.in_begin && self.follows_label_keyword(code, node) =>
             {
                 let rest = code.get(node.location.end..).unwrap_or_default();
                 self.record_indirect_import(name, rest, at.package, node.location.end);
