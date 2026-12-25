@@ -188,7 +188,7 @@ describe('two-root installed definition observation', () => {
     const h = harness();
     h.probes[0]!.request.mockResolvedValueOnce([]);
     await expect(h.observer.collect('before_restart')).rejects.toThrow(
-      /^workspace-a before_restart: .*observed=\[\]; later=\[\{/,
+      /^workspace-a before_restart: [\s\S]*observed=\[\]; later=\[\{/,
     );
     expect(h.observer.receipt()).toMatchObject({
       status: 'failed',
