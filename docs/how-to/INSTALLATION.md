@@ -185,7 +185,7 @@ default:
 INSTALL_DIR="$HOME/.local/bin" bash install.sh --uninstall
 ```
 
-This needs `python3`, both when installing and when uninstalling. It removes the
+This needs `python3` 3.8 or newer, both when installing and when uninstalling. It removes the
 `perllsp` and `perl-dap` links and every release recorded in
 `INSTALL_DIR/.perl-lsp`, including the one kept for rollback. Restart any editor
 that is still running the server afterwards.

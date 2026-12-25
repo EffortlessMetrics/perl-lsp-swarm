@@ -200,6 +200,17 @@ for victim in CURRENT_DIR PREVIOUS_DIR; do
 done
 
 install_two_releases
+mv "$CURRENT_DIR/perllsp" "$CASE_ROOT/same-bytes"
+ln -s "$CASE_ROOT/same-bytes" "$CURRENT_DIR/perllsp"
+expect_refusal "member swapped for a link to the same bytes" "identity_drift:candidates/"
+
+# The refusal's own advice must work.
+mv "$CURRENT_DIR" "$CASE_ROOT/kept"
+run_uninstall
+expect_result "moving the changed directory away unblocks uninstall" 0 "result=removed"
+expect_gone "nothing remains after following the advice" "$STORE"
+
+install_two_releases
 ln -sfn "candidates/elsewhere" "${STORE}/current"
 expect_refusal "retargeted current" "identity_drift:current"
 
@@ -207,7 +218,7 @@ expect_refusal "retargeted current" "identity_drift:current"
 
 install_two_releases
 rm "${MANIFEST:?}"
-expect_refusal "missing manifest" "legacy_install_without_owned_manifest"
+expect_refusal "missing manifest" "install_store_without_record"
 
 install_two_releases
 printf '{' > "$MANIFEST"
@@ -256,7 +267,56 @@ expect_exists "misnamed release copy is not claimed" "$MISNAMED/perllsp"
 expect_exists "empty user directory survives" "${STORE}/user-notes"
 expect_exists "foreign link at a command name survives" "${INSTALL_DIR}/perl-dap"
 expect_gone "recorded release is still removed" "$CURRENT_DIR"
+
+install_two_releases
+rm "${INSTALL_DIR:?}/perl-dap"
+printf 'my own adapter\n' > "${INSTALL_DIR}/perl-dap"
+run_uninstall
+expect_result "a user's own command file is kept" 0 "preserved_unrecorded=1"
+expect_exists "user's perl-dap file survives" "${INSTALL_DIR}/perl-dap"
 expect_gone "installer command link is still removed" "${INSTALL_DIR}/perllsp"
+
+# ── install directory spellings and older layouts ─────────────────────────────
+
+setup_case
+printf 'server-flat\n' > "${INSTALL_DIR}/perllsp"
+printf 'dap-flat\n' > "${INSTALL_DIR}/perl-dap"
+stage_pair "$EXTRACT_DIR" "server-a" "dap-a"
+install_binaries release >/dev/null
+ln -s "$INSTALL_DIR" "$CASE_ROOT/alias"
+set +e
+LAST_OUT="$(cd "$CASE_ROOT" && python3 -I "$HELPER" uninstall --install-dir=alias 2>&1)"
+LAST_STATUS=$?
+set -e
+expect_result "promoted flat layout is removed through a relative symlinked path" 0 "result=removed"
+expect_gone "promoted flat layout leaves no store" "${INSTALL_DIR}/.perl-lsp"
+
+# ── permissions ───────────────────────────────────────────────────────────────
+
+install_two_releases
+chmod 555 "$PREVIOUS_DIR"
+if [ "$(id -u)" -ne 0 ]; then
+    expect_refusal "unwritable release" "missing_write_permission"
+elif command -v setpriv >/dev/null 2>&1; then
+    # Root ignores mode bits, so ask as an unprivileged user.
+    chmod 755 "$TMP"
+    cp "$HELPER" "$TMP/helper.py"
+    chown -R 65534:65534 "$CASE_ROOT"
+    BEFORE="$(snapshot)"
+    set +e
+    LAST_OUT="$(setpriv --reuid=65534 --regid=65534 --clear-groups \
+        python3 -I "$TMP/helper.py" uninstall --install-dir="$INSTALL_DIR" 2>&1)"
+    LAST_STATUS=$?
+    set -e
+    expect_result "unwritable release: refuses" 2 "reason=missing_write_permission"
+    if [ "$BEFORE" = "$(snapshot)" ]; then
+        pass "unwritable release: nothing changed"
+    else
+        fail_case "unwritable release: nothing changed" "tree was mutated"
+    fi
+else
+    printf 'NOT PROVEN  unwritable release (running as root without setpriv)\n'
+fi
 
 # ── interrupted removal resumes ───────────────────────────────────────────────
 
@@ -320,6 +380,61 @@ for state in changed missing; do
     expect_exists "$state helper removes nothing" "$CURRENT_DIR/perllsp"
 done
 
+# Recording problems must not fail an install that already succeeded.
+for broken in python helper; do
+    setup_case
+    stage_pair "$EXTRACT_DIR" "server-a" "dap-a"
+    set +e
+    LAST_OUT="$(
+        set -e
+        if [ "$broken" = "python" ]; then
+            uninstall_python_is_usable() { return 1; }
+        else
+            STANDALONE_UNINSTALL_SHA256="mismatch"
+        fi
+        install_binaries release 2>&1
+    )"
+    LAST_STATUS=$?
+    set -e
+    expect_result "install succeeds without a usable $broken" 0 "install record not written"
+    expect_exists "install without a usable $broken is complete" "${INSTALL_DIR}/perllsp"
+    expect_gone "no record is claimed without a usable $broken" "${INSTALL_DIR}/.perl-lsp/owned_state.v1.json"
+done
+
+# The remote bootstrap must deliver a helper the verified installer accepts.
+install_two_releases
+mkdir -p "$TMP/fakebin"
+cat > "$TMP/fakebin/curl" <<'CURL'
+#!/usr/bin/env bash
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output) out="$2"; shift 2 ;;
+        https://*) url="$1"; shift ;;
+        *) shift ;;
+    esac
+done
+cp "$TEST_REPO/scripts/${url##*/scripts/}" "$out" && printf '200'
+CURL
+chmod +x "$TMP/fakebin/curl"
+set +e
+LAST_OUT="$(PATH="$TMP/fakebin:$PATH" TEST_REPO="$ROOT" INSTALL_DIR="$INSTALL_DIR" \
+    PERL_LSP_INSTALLER_LIBRARY_ONLY=0 \
+    PERL_LSP_INSTALLER_REF="$(printf 'a%.0s' {1..40})" \
+    PERL_LSP_INSTALLER_SHA256="$(calculate_sha256 "$(select_sha256_tool)" "$INSTALLER")" \
+    bash -s -- --uninstall < "$ROOT/install.sh" 2>&1)"
+LAST_STATUS=$?
+set -e
+expect_result "remote bootstrap uninstalls with the fetched helper" 0 "result=removed"
+
+install_two_releases
+set +e
+LAST_OUT="$(cd "$ROOT" && CDPATH=. INSTALL_DIR="$INSTALL_DIR" \
+    PERL_LSP_INSTALLER_LIBRARY_ONLY=0 bash scripts/install.sh --uninstall 2>&1)"
+LAST_STATUS=$?
+set -e
+expect_result "exported CDPATH does not hide the helper" 0 "result=removed"
+
+install_two_releases
 run_cli "$ROOT/install.sh" --uninstall
 expect_result "install.sh --uninstall removes the install" 0 "result=removed"
 expect_gone "command-line uninstall removes the store" "$STORE"

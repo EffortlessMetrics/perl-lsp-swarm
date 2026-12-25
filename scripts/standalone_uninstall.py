@@ -349,12 +349,31 @@ def verify_row(store: Path, relative_path: str, digest: str) -> None:
         # An interrupted uninstall can stop between the last unlink and rmdir.
         intact = intact or (is_real_dir(path) and not os.listdir(path))
     if not intact:
+        advice = (
+            "Run the installer again to refresh the install record, then retry."
+            if relative_path in SELECTORS
+            else "Undo the change, or move that directory somewhere else to keep it, then retry."
+        )
         raise Refusal(
             "root_or_manifest_mismatch",
             f"identity_drift:{relative_path}",
-            f"{path} changed after it was installed. Move your changes elsewhere, or run the "
-            "installer again to refresh the install record, then retry.",
+            f"{path} changed after it was installed. {advice}",
         )
+
+
+def verify_writable(install_dir: Path, store: Path, rows: dict[str, str]) -> None:
+    """Catch the common missing-sudo case before the first removal."""
+    parents = [store, store / "candidates", *(store / row for row in rows if row not in SELECTORS)]
+    if owned_path_selectors(install_dir):
+        parents.insert(0, install_dir)
+    for parent in parents:
+        if is_real_dir(parent) and not os.access(parent, os.W_OK | os.X_OK):
+            raise Refusal(
+                "not_proven",
+                "missing_write_permission",
+                f"You do not have permission to change {parent}. Retry as the user who installed "
+                "Perl LSP, or with sudo if you installed it with sudo.",
+            )
 
 
 def preflight(install_dir: Path, store: Path) -> dict[str, str] | None:
@@ -374,7 +393,7 @@ def preflight(install_dir: Path, store: Path) -> dict[str, str] | None:
     if not is_real_file(store / MANIFEST_FILENAME):
         raise Refusal(
             "not_proven",
-            "legacy_install_without_owned_manifest",
+            "install_store_without_record",
             f"{store} has no install record. If Perl LSP is still installed here, run the installer "
             "again to create one, then retry. Otherwise review the directory and delete it yourself.",
         )
@@ -387,6 +406,7 @@ def preflight(install_dir: Path, store: Path) -> dict[str, str] | None:
     rows = load_recorded_rows(store)
     for relative_path, digest in rows.items():
         verify_row(store, relative_path, digest)
+    verify_writable(install_dir, store, rows)
     return rows
 
 

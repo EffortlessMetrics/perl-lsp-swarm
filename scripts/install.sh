@@ -45,12 +45,13 @@ CLAUDE_SETUP_RESULT="not_requested"
 # The uninstall helper is a separate file, so its bytes are pinned here. A remote
 # bootstrap verifies only this script's digest; the pin extends that identity to
 # the helper. Update it whenever scripts/standalone_uninstall.py changes.
-STANDALONE_UNINSTALL_SHA256="e87e87b6dc949cfc4d6af6477b7cb4b5dc22ff147156fc6bbabb401ea2aff70b"
+STANDALONE_UNINSTALL_SHA256="cb67687fb0690256dffd6d63bdd71ccc011de69cdb9c12c8f6684b1e7f61874d"
 
 # Prints the helper path only when its bytes match the pin.
 standalone_uninstall_helper() {
     local _helper _tool _actual
-    _helper="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/standalone_uninstall.py"
+    # An exported CDPATH would make cd print the directory into _helper.
+    _helper="$(CDPATH="" cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/standalone_uninstall.py"
     if [ ! -f "$_helper" ]; then
         warn "standalone uninstall helper is missing: $_helper"
         return 1
@@ -64,6 +65,11 @@ standalone_uninstall_helper() {
     printf '%s\n' "$_helper"
 }
 
+uninstall_python_is_usable() {
+    command -v python3 >/dev/null 2>&1 \
+        && python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1
+}
+
 # Recording never fails an install that already succeeded. Without a current
 # record, uninstall refuses instead of guessing.
 record_owned_state_manifest() {
@@ -72,8 +78,8 @@ record_owned_state_manifest() {
         warn "install record not written; --uninstall will refuse until the installer is rerun"
         return 0
     fi
-    if ! command -v python3 >/dev/null 2>&1; then
-        warn "python3 not found, so the install record was not written; --uninstall needs python3 and will refuse until the installer is rerun with it"
+    if ! uninstall_python_is_usable; then
+        warn "install record not written because python3 (3.8 or newer) was not found; --uninstall will refuse until the installer is rerun with it"
         return 0
     fi
     if ! _out="$(python3 -I "$_helper" record --install-dir="$INSTALL_DIR" 2>&1)"; then
@@ -86,7 +92,7 @@ record_owned_state_manifest() {
 run_standalone_uninstall() {
     local _helper
     _helper="$(standalone_uninstall_helper)" || err "cannot uninstall without a verified helper; nothing was removed"
-    command -v python3 >/dev/null 2>&1 || err "python3 is required for --uninstall; nothing was removed"
+    uninstall_python_is_usable || err "python3 (3.8 or newer) is required for --uninstall; nothing was removed"
     python3 -I "$_helper" uninstall --install-dir="$INSTALL_DIR"
 }
 
@@ -242,7 +248,7 @@ Options:
   --print-target                         Print selected release target and exit.
   --uninstall                            Remove what this installer put in
                                          INSTALL_DIR and leave everything else.
-                                         Requires python3.
+                                         Requires python3 3.8 or newer.
   --with-claude                          After installing/verifying perllsp, run
                                          `perllsp setup claude` through the exact
                                          installed binary.
