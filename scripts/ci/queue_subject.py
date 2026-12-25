@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO = "EffortlessMetrics/perl-lsp-swarm"
@@ -21,6 +22,8 @@ REPO_ID = 1244101844
 RESULT = "Perl LSP CI Result"
 WORKFLOW = ".github/workflows/native-queue.yml"
 APP = 15368
+READ_ATTEMPTS = 3
+READ_DELAY = 10  # total seconds of waiting allowed for one read
 PR_ACTIONS = {
     "opened",
     "synchronize",
@@ -85,19 +88,56 @@ def git(*args):
     ).stdout.strip()
 
 
-def api(*args):
-    operation = "native queue query" if args[0] == "graphql" else "current PR read"
+def read_once(args):
+    """Return (value, None, None) or (None, safe reason, retry delay or None)."""
     try:
         result = subprocess.run(
-            ["gh", "api", "--hostname", "github.com", *args],
+            ["gh", "api", "--hostname", "github.com", *args, "--include"],
             capture_output=True,
-            check=True,
             timeout=30,
             encoding="utf-8",
         )
-        return json.loads(result.stdout)
+    except subprocess.TimeoutExpired:
+        return None, "timeout", 1
     except (OSError, subprocess.SubprocessError, ValueError) as error:
-        raise Unavailable(f"{operation} failed ({type(error).__name__})") from error
+        return None, type(error).__name__, None
+    head, _, body = result.stdout.partition("\n\n")
+    match = re.match(r"HTTP/[0-9.]+ ([0-9]{3})\b", head)
+    if not match:
+        # gh exits 1 without any response on a network error, 4 without a login.
+        return None, f"no HTTP response, exit {result.returncode}", 1 if result.returncode == 1 else None
+    status = int(match[1])
+    headers = {k.lower(): v.strip() for k, _, v in (line.partition(":") for line in head.splitlines()[1:])}
+    request_id = headers.get("x-github-request-id", "")
+    if not re.fullmatch(r"[0-9A-Fa-f:]{1,80}", request_id):
+        request_id = "unknown"
+    reason = f"HTTP {status}, request {request_id}"
+    if result.returncode == 0:
+        try:
+            return json.loads(body), None, None
+        except ValueError:
+            return None, f"{reason}, malformed JSON", None
+    if status not in {403, 429} and not 500 <= status < 600:
+        return None, reason, None
+    after = headers.get("retry-after")
+    if after is None:
+        # A 403 without Retry-After can be a definite denial or exhausted quota.
+        return None, reason, 1 if status >= 500 else None
+    return None, reason, int(after) if re.fullmatch("[0-9]{1,4}", after) else None
+
+
+def api(*args):
+    """Read GitHub, retrying only transient failures. Never send a mutation here."""
+    operation = "native queue query" if args[0] == "graphql" else "GitHub read"
+    waited = 0
+    for attempt in range(1, READ_ATTEMPTS + 1):
+        value, reason, delay = read_once(args)
+        if reason is None:
+            return value
+        if delay is None or attempt == READ_ATTEMPTS or waited + delay * attempt > READ_DELAY:
+            raise Unavailable(f"{operation} failed ({reason}, attempt {attempt})")
+        time.sleep(delay * attempt)
+        waited += delay * attempt
 
 
 def title_kind(title, author, skip):
@@ -312,13 +352,13 @@ def verify_attempt_job(read, job):
     )
 
 
-def completion_time(value):
+def utc_time(value):
     if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value):
         try:
             return datetime.datetime.fromisoformat(value)
         except ValueError:
             pass
-    raise Refused("missing or invalid admission completion time")
+    raise Refused("missing or invalid native timestamp")
 
 
 def validate_admission(
@@ -371,7 +411,7 @@ def validate_admission(
         and workflow["display_title"] == f"Admission PR {n} @ {head}",
         "wrong admission producer, event or PR",
     )
-    completion_time(job["completed_at"])
+    utc_time(job["completed_at"])
     verify_attempt_job(read, job)
     return {"run": run_id, "attempt": job["run_attempt"], "job": job_id}
 
@@ -382,8 +422,10 @@ def repository_api(path):
 
 def bound_admission(n, head, source_id, enqueued_at, workflow_id):
     """A reproducible squash tree alone cannot distinguish a same-tree push."""
+    # List every attempt. filter=latest would let a rerun after enqueue hide
+    # the earlier attempt, and so expose an older success behind a failure.
     data = repository_api(
-        f"commits/{head}/check-runs?check_name=Perl%20LSP%20CI%20Result&filter=latest&per_page=100"
+        f"commits/{head}/check-runs?check_name=Perl%20LSP%20CI%20Result&filter=all&per_page=100"
     )
     rows = data["check_runs"]
     require(
@@ -392,13 +434,22 @@ def bound_admission(n, head, source_id, enqueued_at, workflow_id):
         and all(c["name"] == RESULT and c["app"]["id"] == APP and c["head_sha"] == head for c in rows),
         f"PR #{n} missing or ambiguous admission on queued head",
     )
-    # Same-head metadata events create separate check suites. Never fall back
-    # to an older successful check when a more recent one is incomplete.
-    check = max(rows, key=lambda c: c["id"])
+    # Same-head metadata events create separate check suites. One that started
+    # after enqueue did not authorize this entry, so it cannot revoke it either:
+    # the live metadata reads cover later edits. Among the rest, never fall
+    # back to an older success when the newest one failed or is incomplete.
+    enqueued = utc_time(enqueued_at)
+    prior = [c for c in rows if utc_time(c.get("started_at")) <= enqueued]
+    require(prior, f"PR #{n} has no admission started before enqueue")
+    check = max(prior, key=lambda c: c["id"])
     require(type(check["id"]) is int and check["id"] > 0, "invalid check id")
     job = repository_api(f"actions/jobs/{check['id']}")
-    require(type(job["run_id"]) is int and job["run_id"] > 0, "invalid admission run id")
-    run = repository_api(f"actions/runs/{job['run_id']}")
+    require(
+        all(type(job[k]) is int and job[k] > 0 for k in ("run_id", "run_attempt")),
+        "invalid admission run or attempt",
+    )
+    # The bare run describes its latest attempt, possibly a rerun after enqueue.
+    run = repository_api(f"actions/runs/{job['run_id']}/attempts/{job['run_attempt']}")
     proof = validate_admission(
         n,
         head,
@@ -411,7 +462,7 @@ def bound_admission(n, head, source_id, enqueued_at, workflow_id):
         workflow_id=workflow_id,
     )
     require(
-        completion_time(check["completed_at"]) <= datetime.datetime.fromisoformat(enqueued_at),
+        utc_time(check["completed_at"]) <= enqueued,
         f"PR #{n} admission must have completed on this head before enqueue",
     )
     return proof
