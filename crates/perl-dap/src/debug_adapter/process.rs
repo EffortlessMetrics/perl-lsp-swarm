@@ -2247,7 +2247,12 @@ impl DebugAdapter {
                                         continue;
                                     }
                                     let was_running = matches!(s.state, DebugState::Running);
-                                    let current_frame_id = current_stopped_frame_id(s, was_running);
+                                    // Warnings from a running program are not
+                                    // suspensions and must not use up frame ids.
+                                    let may_suspend =
+                                        native_context_updated || exception_match || warning_match;
+                                    let current_frame_id =
+                                        current_stopped_frame_id(s, was_running && may_suspend);
                                     if !current_file.is_empty()
                                         && current_line > 0
                                         && (!s.entry_stop_pending || native_context_has_source)
