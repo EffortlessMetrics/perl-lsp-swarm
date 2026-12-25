@@ -228,6 +228,14 @@ try {
     } else {
         Fail-Case "upgrade retains previous complete unit and selects the new pair" "status=$LastStatus output=$LastOutput"
     }
+    $prevBefore = (Get-Content -LiteralPath $prev -Raw).Trim()
+    Invoke-Promote
+    $prevAfter = (Get-Content -LiteralPath $prev -Raw).Trim()
+    if (($LastStatus -eq 0) -and (Assert-CompletePair -Server "server-b" -Dap "dap-b") -and ($prevAfter -eq $prevBefore)) {
+        Pass-Case "installing the same pair again keeps the previous unit"
+    } else {
+        Fail-Case "installing the same pair again keeps the previous unit" "status=$LastStatus before=$prevBefore after=$prevAfter output=$LastOutput"
+    }
 
     Setup-Root
     Stage-Pair -Dest $ExtractDir -Server "server-a" -Dap "dap-a"

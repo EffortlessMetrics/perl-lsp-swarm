@@ -617,7 +617,8 @@ async function main(): Promise<void> {
     };
     if (
       process.env.PERL_LSP_TEST_EXPLORER_SMOKE !== '1' &&
-      process.env.PERL_LSP_UPDATE_CLOSURE_SMOKE !== '1'
+      process.env.PERL_LSP_UPDATE_CLOSURE_SMOKE !== '1' &&
+      process.env.PERL_LSP_VERSION_TRANSITION_SMOKE !== '1'
     ) {
       extensionTestsEnv.PERL_LSP_EXTENSION_TEST_SKIP_STARTUP = '1';
     } else {

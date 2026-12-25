@@ -1422,9 +1422,16 @@ atomic_symlink_replace() {
     err "atomic current-pointer replace requires GNU mv -T or perl rename"
 }
 
+product_unit_matches() {
+    local _dir="$1" _server_hash="$2" _dap_hash="$3"
+    [ -f "${_dir}/product_unit.v1" ] || return 1
+    [ "$(path_visible_member_hash "${_dir}/${BIN_NAME}")" = "$_server_hash" ] || return 1
+    [ "$(path_visible_member_hash "${_dir}/${DAP_BIN_NAME}")" = "$_dap_hash" ]
+}
+
 publish_immutable_candidate() {
     local _src="$1" _disposition="$2" _allow_fault="${3:-1}"
-    local _store _server_src _server_hash _dap_src _dap_hash="-" _id _dest _attempt _existing_dap
+    local _store _server_src _server_hash _dap_src _dap_hash="-" _id _dest _attempt
     _store="$(product_store_dir)"
     _server_src="${_src}/${BIN_NAME}"
     _server_hash="$(hash_product_member "$_server_src")" || return
@@ -1435,16 +1442,7 @@ publish_immutable_candidate() {
     _id="$(product_unit_candidate_id "$_disposition" "$_server_hash" "$_dap_hash")" || return
     _dest="${_store}/candidates/${_id}"
     mkdir -p "${_store}/candidates" "${_store}/attempts"
-    if [ -d "$_dest" ]; then
-        if [ "$(hash_product_member "${_dest}/${BIN_NAME}")" != "$_server_hash" ]; then
-            err "immutable candidate already exists with different perllsp bytes"
-        fi
-        if [ "$_disposition" = "archive_pair_required" ]; then
-            _existing_dap="$(hash_product_member "${_dest}/${DAP_BIN_NAME}")" || return
-            if [ "$_existing_dap" != "$_dap_hash" ]; then
-                err "immutable candidate already exists with different perl-dap bytes"
-            fi
-        fi
+    if product_unit_matches "$_dest" "$_server_hash" "$_dap_hash"; then
         printf '%s\n' "$_id"
         return 0
     fi
@@ -1459,6 +1457,9 @@ publish_immutable_candidate() {
         chmod 755 "${_attempt}/${DAP_BIN_NAME}"
     fi
     write_product_unit_manifest "$_attempt" "$_disposition" "$_id" "$_server_hash" "$_dap_hash"
+    # A directory still at this name holds other bytes than the name promises.
+    # Replace it: refusing would block this version on this machine for good.
+    rm -rf -- "$_dest"
     mv "$_attempt" "$_dest"
     printf '%s\n' "$_id"
 }
@@ -1473,7 +1474,11 @@ commit_current_selection() {
     fi
     if [ -L "$_current" ]; then
         _old="$(readlink "$_current")"
-        atomic_symlink_replace "${_store}/previous" "$_old"
+        # Installing the selected unit again must not overwrite the record of
+        # the unit before it, or there is nothing left to go back to.
+        if [ "$_old" != "candidates/${_id}" ]; then
+            atomic_symlink_replace "${_store}/previous" "$_old"
+        fi
     fi
     atomic_symlink_replace "$_current" "candidates/${_id}"
     if [ "$_allow_fault" = "1" ]; then
@@ -1615,6 +1620,41 @@ promote_legacy_layout_if_needed() {
     ensure_path_visible_selectors 0 || return
 }
 
+# PATH names are links into the selected unit, so `cp` over them writes through
+# into it. The v0.17.0 installer does exactly that when a user goes back to
+# v0.17.0. File those bytes under their own identity and select them there, so
+# the user keeps what they are running and the overwritten name is free again.
+rehome_overwritten_current_if_needed() {
+    local _store _current _manifest _want_server _want_dap _tmp _disposition _id _overwritten
+    _store="$(product_store_dir)"
+    _current="${_store}/current"
+    _manifest="${_current}/product_unit.v1"
+    [ -L "$_current" ] && [ -f "$_manifest" ] && [ -f "${_current}/${BIN_NAME}" ] || return 0
+    _want_server="$(awk -F= '/^server_sha256=/ {print $2; exit}' "$_manifest")"
+    _want_dap="$(awk -F= '/^dap_sha256=/ {print $2; exit}' "$_manifest")"
+    if product_unit_matches "$_current" "$_want_server" "$_want_dap"; then
+        return 0
+    fi
+    _overwritten="$(readlink "$_current")"
+    _tmp="$(mktemp -d)"
+    cp "${_current}/${BIN_NAME}" "${_tmp}/${BIN_NAME}"
+    _disposition="historical_server_only"
+    if [ -f "${_current}/${DAP_BIN_NAME}" ]; then
+        cp "${_current}/${DAP_BIN_NAME}" "${_tmp}/${DAP_BIN_NAME}"
+        _disposition="archive_pair_required"
+    fi
+    _id="$(publish_immutable_candidate "$_tmp" "$_disposition" 0)" || return
+    rm -rf "$_tmp"
+    commit_current_selection "$_id" 0 || return
+    # The commit recorded the overwritten unit as the previous one; it is not
+    # usable, and the unit it was overwritten with is the one before this install.
+    atomic_symlink_replace "${_store}/previous" "candidates/${_id}"
+    case "$_overwritten" in
+        candidates/*/*|candidates/.*) ;;
+        candidates/?*) rm -rf -- "${_store:?}/${_overwritten}" ;;
+    esac
+}
+
 # ── Install ────────────────────────────────────────────────────────────────────
 
 install_binaries() {
@@ -1635,6 +1675,7 @@ Try one of:
     mkdir -p "$_store"
 
     promote_legacy_layout_if_needed || return
+    rehome_overwritten_current_if_needed || return
 
     _id="$(publish_immutable_candidate "$EXTRACT_DIR" "$_disposition")" || return
     _incoming_pair=0
@@ -1712,10 +1753,24 @@ verify_install() {
     fi
 }
 
+# Being in PATH is not enough: an older copy in an earlier directory (a cargo
+# install, for example) still wins, and the upgrade then appears to do nothing.
+warn_if_shadowed() {
+    local _name="$1" _found
+    [ -e "$INSTALL_DIR/$_name" ] || return 0
+    _found="$(type -P "$_name" 2>/dev/null || true)"
+    if [ -n "$_found" ] && [ ! "$_found" -ef "$INSTALL_DIR/$_name" ]; then
+        warn "another $_name comes first in PATH and will run instead: $_found
+Remove it, or put $INSTALL_DIR earlier in PATH."
+    fi
+}
+
 check_path() {
     case ":${PATH}:" in
         *":${INSTALL_DIR}:"*)
             info "$INSTALL_DIR is in PATH"
+            warn_if_shadowed "$BIN_NAME"
+            warn_if_shadowed "$DAP_BIN_NAME"
             ;;
         *)
             warn "$INSTALL_DIR is not in PATH"
