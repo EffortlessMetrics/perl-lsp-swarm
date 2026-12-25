@@ -942,12 +942,58 @@ fn build_parse_error_suggestion(error: &ParseError, source: &str) -> Option<Stri
 
 /// Build an actionable hint for a parse error.
 ///
-/// Delegates to the parser-owned hint table in `perl-parser-core` (#16610).
+/// This is the shared implementation used by both the AST-present and fallback diagnostic
+/// paths. `base_message` is the human-readable error text already derived from the error
+/// variant; it is used for pattern-matching on `SyntaxError` cases where the variant's
+/// `message` field may differ from what was already formatted for display.
+///
+/// Returns `None` when no targeted hint is available for this error pattern.
+///
+/// # Arguments
+///
+/// * `error` - The parse error to explain.
+/// * `base_message` - The message already shown for `error`; may be empty.
+///
+/// # Returns
+///
+/// A suggested fix, or `None` when no targeted hint applies.
+///
+/// # Examples
+///
+/// ```rust
+/// use perl_lsp_rs_core::providers::diagnostics::build_parse_error_hint;
+/// use perl_parser_core::ParseError;
+///
+/// let error = ParseError::unexpected("expression", ";", 8);
+/// assert!(build_parse_error_hint(&error, "").is_some());
+/// ```
 pub fn build_parse_error_hint(error: &ParseError, base_message: &str) -> Option<String> {
     perl_parser_core::syntax::error::build_parse_error_hint(error, base_message)
 }
 
 /// Source-aware hint for parse errors when the document text is available.
+///
+/// # Arguments
+///
+/// * `error` - The parse error to explain.
+/// * `base_message` - The message already shown for `error`; may be empty.
+/// * `source` - The document text the error was found in.
+///
+/// # Returns
+///
+/// A suggested fix, or `None` when no targeted hint applies.
+///
+/// # Examples
+///
+/// ```rust
+/// use perl_lsp_rs_core::providers::diagnostics::build_parse_error_hint_with_source;
+/// use perl_parser_core::ParseError;
+///
+/// let source = "my $m = $s =~ m/abc;";
+/// let error = ParseError::unexpected("expression", "unknown token", 14);
+/// let hint = build_parse_error_hint_with_source(&error, "", source);
+/// assert!(hint.is_some_and(|hint| hint.contains("closing '/'")));
+/// ```
 pub fn build_parse_error_hint_with_source(
     error: &ParseError,
     base_message: &str,

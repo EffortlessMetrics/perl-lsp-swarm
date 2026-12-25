@@ -3,12 +3,51 @@
 use super::ParseError;
 
 /// Build an actionable hint for a parse error without source context.
+///
+/// # Arguments
+///
+/// * `error` - The parse error to explain.
+/// * `base_message` - The message already shown for `error`; may be empty.
+///
+/// # Returns
+///
+/// A suggested fix, or `None` when no targeted hint applies.
+///
+/// # Examples
+///
+/// ```rust
+/// use perl_parser_core::error::{ParseError, build_parse_error_hint};
+///
+/// let error = ParseError::unexpected("expression", ";", 8);
+/// assert!(build_parse_error_hint(&error, "").is_some());
+/// ```
 #[must_use]
 pub fn build_parse_error_hint(error: &ParseError, base_message: &str) -> Option<String> {
     build_parse_error_hint_with_source(error, base_message, None)
 }
 
 /// Build an actionable hint, optionally using source text for delimiter-aware messages.
+///
+/// # Arguments
+///
+/// * `error` - The parse error to explain.
+/// * `base_message` - The message already shown for `error`; may be empty.
+/// * `source` - The text the error was found in, when available.
+///
+/// # Returns
+///
+/// A suggested fix, or `None` when no targeted hint applies.
+///
+/// # Examples
+///
+/// ```rust
+/// use perl_parser_core::error::{ParseError, build_parse_error_hint_with_source};
+///
+/// let source = "my $m = $s =~ m/abc;";
+/// let error = ParseError::unexpected("expression", "unknown token", 14);
+/// let hint = build_parse_error_hint_with_source(&error, "", Some(source));
+/// assert!(hint.is_some_and(|hint| hint.contains("closing '/'")));
+/// ```
 #[must_use]
 pub fn build_parse_error_hint_with_source(
     error: &ParseError,

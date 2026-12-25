@@ -976,6 +976,7 @@ pub use completion::{
     ParseCompletion, ParseCompletionClass, ParseCompletionRange, ParseCompletionStage,
     ParseCompletionValidationError,
 };
+/// Actionable hints for parse errors, shared by `--check` and LSP diagnostics.
 pub use hints::{build_parse_error_hint, build_parse_error_hint_with_source};
 
 use perl_ast::Node;
