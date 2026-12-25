@@ -123,10 +123,13 @@ flip the one constant.
 ## Important Runtime Rules
 
 - The output reader in `debug_adapter/process.rs` is the sole consumer of the debugger control stream.
+- A launch labels everything perl5db prints (`debug_adapter/process/program_output.rs`), so debugger text and program output are told apart by origin, never by what a line looks like. Program stdout has its own reader; stops and program end wait for it.
+- The same start-up defines `DB::dap_breakpoints`, which holds the wanted breakpoints inside the debugger and sets them when Perl loads a file (`debug_adapter/breakpoints/engine.rs`). Its reports are the only source of `verified: true` in such a launch. A launch with the user's own `PERL5DB` has no such start-up: there `debug_adapter/breakpoints/line.rs` sends `b LINE` and probes the line, for the main program only, because a bare `b LINE` applies to whichever file the debugger is in.
 - Reader-thread work must not block waiting on output that the same reader must produce.
 - Other threads use framed debugger commands and bounded capture helpers for synchronous queries.
 - Platform-specific process control stays behind `cfg(unix)` / `cfg(windows)`.
 - Regex initialization must degrade safely rather than panic.
+- An exception stop is a real suspension: the launch prelude enters the debugger from its `__DIE__`/`__WARN__` handler (`debug_adapter/process/exception_stops.rs`). Never report one from what a line of output looks like.
 - Breakpoint and source decisions should consume the parser-backed oracle rather than duplicate line heuristics.
 - External-peer capabilities must be negotiated and intersected honestly; unsupported control remains a visible refusal.
 - Runtime values must be observed for the current session/stop; fabricated placeholders are forbidden.
