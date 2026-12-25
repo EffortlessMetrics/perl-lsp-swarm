@@ -464,8 +464,8 @@ function recordPackagedDapEvidence(
     );
     limitations.push(
       breakpoint
-        ? 'DAP startup, one fixture breakpoint and ordinary Stop are exercised; stepping, variables and evaluation remain not proven.'
-        : 'DAP startup and ordinary Stop are exercised; breakpoint, stepping, variables and evaluation semantics remain not proven.',
+        ? 'DAP startup, one fixture breakpoint and ordinary Stop are exercised; stepping, variables, evaluation and program output remain not proven.'
+        : 'DAP startup and ordinary Stop are exercised; breakpoint, stepping, variables, evaluation and program output remain not proven.',
     );
     receipt.known_limitations = limitations;
   }
