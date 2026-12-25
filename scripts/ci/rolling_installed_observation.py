@@ -1379,7 +1379,7 @@ def fan_in(args: argparse.Namespace) -> int:
         "missing_rows": missing_rows,
         "expected_beta_limitations": [
             "Current-stable selectors do not establish concrete VS Code versions.",
-            "DAP remains preview and requires exact installed evidence from #6694.",
+            "DAP remains preview; a pass covers one installed breakpoint session (#6694), not stepping or evaluation.",
             "Native Critic requires exact installed evidence from #6992.",
             "FULL/UTF-16 installed behavior requires the #9378-#9389 train.",
             "Other retained topology targets require bounded archive/launch rows.",
