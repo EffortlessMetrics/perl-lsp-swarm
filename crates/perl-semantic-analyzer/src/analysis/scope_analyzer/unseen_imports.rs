@@ -166,11 +166,14 @@ fn visit<'a>(
         NodeKind::Use { module, args, .. } => {
             if !(args.is_empty() && has_empty_import_list(code, node)) {
                 let source = code.get(node.location.start..node.location.end).unwrap_or_default();
-                if module != "if" {
+                if !matches!(module.as_str(), "if" | "unless") {
                     let list = source.split_once(module_name(module)).map_or(source, |(_, l)| l);
                     record(module, requested_exports(args, list));
                 } else if let Some((module, args, list)) = conditional_import(args, source) {
                     record(module, requested_exports(args, list));
+                } else {
+                    // The module is not in sight, so its exports are not either.
+                    record("if", Some(ImportRequest::Unknown));
                 }
             }
         }
@@ -198,27 +201,40 @@ fn visit<'a>(
 }
 
 /// The module of `use if COND, Module => LIST`, the arguments for `LIST`, and the
-/// source text that holds them. The parser keeps every `=>` here, but no comma.
+/// source text that holds them. The parser keeps every `=>` here, but not the
+/// commas, so those are read from `source`.
 fn conditional_import<'a>(
-    args: &'a [String],
+    mut args: &'a [String],
     source: &'a str,
 ) -> Option<(&'a str, &'a [String], &'a str)> {
-    let mut depth = 0;
-    let mut rest = source.split_once("if")?.1;
-    let mut args = args;
-    if let Some(list) = args.strip_prefix(&["(".to_string()]) {
+    let mut rest = source;
+    if let [first, list @ .., _] = args
+        && first == "("
+        && closing_parenthesis(args) == Some(args.len() - 1)
+    {
         rest = rest.split_once('(')?.1;
         args = list;
     }
+    let mut depth = 0;
+    let mut starts_item = false;
     for (index, arg) in args.iter().enumerate() {
         let (before, after) = rest.split_once(arg.as_str())?;
         rest = after;
-        let follows_separator = before.trim_end().ends_with(',')
-            || index.checked_sub(1).is_some_and(|previous| args[previous] == "=>");
+        starts_item |= without_comments(before).ends_with(',');
         match arg.as_str() {
+            "=>" => {
+                starts_item = true;
+                continue;
+            }
+            // `use if COND, (Module => LIST)` is the same flat list.
+            "(" if depth == 0 && starts_item => continue,
             "(" | "[" | "{" => depth += 1,
             ")" | "]" | "}" => depth -= 1,
-            _ if depth == 0 && follows_separator => {
+            _ if depth == 0 && starts_item => {
+                // Not a name: the module is computed.
+                if !unquoted(arg).split("::").all(is_word) {
+                    return None;
+                }
                 // The module's own `=>` does not make an option of it.
                 let list = &args[index + 1..];
                 return Some(match list.strip_prefix(&["=>".to_string()]) {
@@ -228,8 +244,29 @@ fn conditional_import<'a>(
             }
             _ => {}
         }
+        starts_item = false;
     }
     None
+}
+
+/// The index of the `)` that closes the `(` at the start of `args`.
+fn closing_parenthesis(args: &[String]) -> Option<usize> {
+    let mut depth = 0;
+    args.iter().position(|arg| {
+        match arg.as_str() {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    })
+}
+
+/// The text between two arguments, without comments and trailing space.
+fn without_comments(gap: &str) -> String {
+    let code: String =
+        gap.lines().map(|line| line.split_once('#').map_or(line, |(code, _)| code)).collect();
+    code.trim_end().to_string()
 }
 
 fn unquoted(arg: &str) -> &str {
@@ -253,7 +290,7 @@ fn requested_exports(args: &[String], source: &str) -> Option<ImportRequest> {
         let is_option_value = match rest.split_once(arg) {
             Some((before, after)) => {
                 rest = after;
-                follows_arrow || before.trim_end().ends_with("=>")
+                follows_arrow || without_comments(before).ends_with("=>")
             }
             None => follows_arrow,
         };

@@ -1,7 +1,8 @@
 //! PL103 on variables that a `use` line or another file declares (#19922).
 //!
 //! `perl -c` (5.38) accepts every snippet that expects no report and rejects
-//! every other one, except where a test says that the module is not known.
+//! every other one, except where a test says that the module is not known. The one
+//! with `use unless` needs the `unless` module, which 5.38 does not include.
 
 use perl_lsp_rs_core::providers::diagnostics::DiagnosticsProvider;
 use perl_parser_core::Parser;
@@ -93,6 +94,12 @@ fn variables_of_an_imported_tag_are_declared() {
         "BEGIN { require Levels; Levels->import(':levels') }\nprint $LOW;",
         "BEGIN { require Levels; Levels->import('$OTHER', qw($LOW)) }\nprint $LOW, $OTHER;",
         "use if $] > 5, Levels => ':levels';\nprint $LOW;",
+        "use if ($] > 5), Levels => ':levels';\nprint $LOW;",
+        "use if ($] > 5) && 1, 'Levels', ':levels';\nprint $LOW;",
+        "use if ($] > 5, Levels => ':levels');\nprint $LOW;",
+        "use if $] > 5, (Levels => ':levels');\nprint $LOW;",
+        "use if $] > 5, # Newer\n  Levels => # tags\n  ':levels';\nprint $LOW;",
+        "use unless $] < 5, Levels => ':levels';\nprint $LOW;",
         "use Levels ':levels';\nprint %$LOW{a}, %$LOW[0], @$LOW{a}, $$LOW[0], $LOW->{a};",
     ] {
         assert_eq!(in_script(body), [""; 0], "{body}");
@@ -134,6 +141,7 @@ fn unknown_tag_members_are_not_reported() {
         "use Not::Indexed qw(/^LOW/);\nprint $LOW;",
         "my @list; BEGIN { @list = ('$LOW') }\nuse Computed @list;\nprint $LOW;",
         "use if 1, 'Not::Indexed' => ':all';\nprint $LOW;",
+        "my $m; BEGIN { $m = 'Levels' }\nuse if 1, $m => ':levels';\nprint $LOW;",
         "use vars map { \"\\$$_\" } qw(LOW);\nprint $LOW;",
         "use Not::Indexed title => 'Hello World', ':all';\nprint $LOW;",
         "use if (1, 'Not::Indexed' => 'Some::Class');\nprint $CLASS;",
@@ -158,6 +166,7 @@ fn a_misspelled_variable_is_reported_when_no_import_can_declare_it() {
         "use Sub::Exporter -setup => { exports => ['x'] };\nprint $LOWW;",
         "use if $] > 5, 'Not::Indexed';\nprint $LOWW;",
         "use if $] > 5, feature => ':5.10';\nprint $LOWW;",
+        "use if ($] > 5), feature => ':5.10';\nprint $LOWW;",
         "use if $^O eq 'MSWin32', feature => ':5.10';\nprint $LOWW;",
         "use if $] > 5, 'Levels' => ':levels';\nprint $LOWW;",
         "use if index('a', 'b') < 0, 'Fcntl', ':flock';\nprint $LOWW;",
