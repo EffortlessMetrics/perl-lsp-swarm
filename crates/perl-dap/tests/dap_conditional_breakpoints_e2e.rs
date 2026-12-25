@@ -379,7 +379,9 @@ close $out;
         json!([{ "line": 10, "condition": format!("{clobber} 1") }]),
     ] {
         let Some((session, _)) = run(main, breakpoints.clone(), "1")? else { return Ok(()) };
-        results.push((breakpoints, fs::read_to_string(session.root.join("result"))?));
+        // Perl on Windows writes `\r\n`.
+        let result = fs::read_to_string(session.root.join("result"))?.replace("\r\n", "\n");
+        results.push((breakpoints, result));
         session.disconnect()?;
     }
     assert_eq!(results[0].1, "p-b-2-5-E-1-7-8!\nq-b-2-5-E-2-7-8!\n");
