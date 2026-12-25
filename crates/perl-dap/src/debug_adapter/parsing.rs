@@ -10,7 +10,83 @@ use super::{
     is_internal_frame_name_and_path, prompt_re,
 };
 use crate::parse_origin::{DebuggerOutputOrigin, OriginatedParseInput, ParseIdentity};
+use crate::stack::parse_frame_arguments;
 use crate::value::PerlValue;
+
+/// One line of perl5db's `T` report.
+struct TReportCall {
+    /// The called sub with its arguments, or an `eval`/`require` description.
+    what: String,
+    file: String,
+    line: i32,
+}
+
+/// Split a `T` report into its calls, innermost first.
+///
+/// The text of an `eval "..."` may span several lines, so a call ends at its
+/// ` called from ` tail rather than at the end of a line. Until then, a line of
+/// that text may look like the start of a call.
+fn t_report_calls(report: &str) -> Vec<TReportCall> {
+    let mut calls = Vec::new();
+    let mut open: Option<String> = None;
+    for line in report.lines() {
+        let start = ["$ = ", "@ = ", ". = "]
+            .iter()
+            .find_map(|mark| line.trim().strip_prefix(mark))
+            .filter(|_| open.as_ref().is_none_or(|text| text.contains(" called from ")));
+        let what = match (start, open.take()) {
+            (Some(start), _) => start.to_string(),
+            (None, Some(previous)) => format!("{previous}\n{line}"),
+            (None, None) => continue,
+        };
+        match split_call_site(&what) {
+            Some(call) => calls.push(call),
+            None => open = Some(what),
+        }
+    }
+    calls
+}
+
+/// Split `SUB(ARGS) called from file 'FILE' line N`.
+fn split_call_site(text: &str) -> Option<TReportCall> {
+    let (what, site) = text.rsplit_once(" called from file ")?;
+    let (file, line) = site.rsplit_once(" line ")?;
+    let file = file.strip_prefix(['\'', '`'])?.strip_suffix(['\'', '`'])?;
+    let line = line.trim().parse::<i32>().ok().filter(|line| *line > 0)?;
+    Some(TReportCall { what: what.to_string(), file: file.to_string(), line })
+}
+
+/// Split a called sub into its name and the text between its parentheses.
+///
+/// perl5db writes an anonymous sub as `main::__ANON__[FILE:LINE](ARGS)`, omits
+/// the parentheses for `&sub;`, and cuts a long argument list off with `...`
+/// before the closing parenthesis.
+fn split_called_sub(what: &str) -> (&str, &str) {
+    if what.starts_with("require ") {
+        return (what, "");
+    }
+    let name_end = what.find(['(', '[']).unwrap_or(what.len());
+    let (name, rest) = what.split_at(name_end);
+    let arguments = match rest.strip_prefix('[') {
+        Some(definition) => definition.split_once("](").map_or("", |(_, arguments)| arguments),
+        None => rest.strip_prefix('(').unwrap_or(rest),
+    };
+    (name.trim_end(), arguments.strip_suffix(')').unwrap_or(arguments))
+}
+
+fn call_stack_frame(id: i32, name: &str, (path, line): (String, i32)) -> StackFrame {
+    let file_name =
+        std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).map(ToString::to_string);
+    StackFrame {
+        id,
+        name: name.to_string(),
+        source: Source { name: file_name, path, source_reference: None },
+        line,
+        column: 1,
+        end_line: None,
+        end_column: None,
+    }
+}
 
 impl DebugAdapter {
     /// Normalize debugger output lines for deterministic parsing by:
@@ -22,21 +98,22 @@ impl DebugAdapter {
     /// (e.g. `  DB<1>   DB<2> main::(/path/file.pl:5):`). All prompts must
     /// be stripped so that the context pattern can match the tail of the line.
     pub(super) fn normalize_debugger_output_line(line: &str) -> String {
-        let mut normalized = if let Some(re) = ansi_escape_re() {
+        let normalized = if let Some(re) = ansi_escape_re() {
             re.replace_all(line, "").into_owned()
         } else {
             line.to_string()
         };
 
         // Strip all occurrences of DB<N> prompt tokens from the line.
-        while let Some(prompt_start) = normalized.find("DB<")
-            && let Some(prompt_end) = normalized[prompt_start..].find('>')
+        let mut remaining = normalized.as_str();
+        while let Some(prompt_start) = remaining.find("DB<")
+            && let Some(prompt_end) = remaining[prompt_start..].find('>')
         {
             let content_start = prompt_start + prompt_end + 1;
-            normalized = normalized[content_start..].to_string();
+            remaining = &remaining[content_start..];
         }
 
-        normalized.trim().to_string()
+        remaining.trim().to_string()
     }
 
     /// Normalize one debugger output line for `x`-dump parsing.
@@ -133,6 +210,15 @@ impl DebugAdapter {
             if indent > 0 || ordinal != Some(top_level.len() as u64) {
                 return None;
             }
+            // Evaluate dumps strings in the dumper's `"` mode, where every
+            // control character is escaped, so a complete `"..."` payload is
+            // one whole string. It is shown the way the dumper's default mode
+            // showed it, except that a newline, tab or CR is now written as
+            // `\n`, `\t`, `\r` instead of breaking the line (#19900).
+            if payload.starts_with('"') {
+                top_level.push(Self::display_dumpvar_double_quoted(&payload)?);
+                continue;
+            }
             // An odd number of unescaped quotes means the payload's string
             // continues on the next output line; the following lines would
             // be continuations masquerading as further elements. An escaped
@@ -151,6 +237,105 @@ impl DebugAdapter {
             }
             _ => Some((format!("({})", top_level.join(", ")), "array".to_string())),
         }
+    }
+
+    /// Decode one complete `"..."` string written by perl5db's dumper in its
+    /// double-quote mode: `\\`, `\"`, `\$`, `\@`, `\e`, `\cX` (control
+    /// character X^64, `\c?` for DEL) and `\x{HHHH}` (code points above 255).
+    /// Returns `None` for anything else, including a payload that does not
+    /// end at its closing quote, so a cut or unknown string is never guessed.
+    pub(super) fn decode_dumpvar_double_quoted(payload: &str) -> Option<String> {
+        let body = payload.strip_prefix('"')?;
+        let mut out = String::new();
+        let mut chars = body.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return chars.next().is_none().then_some(out),
+                '\\' => match chars.next()? {
+                    c @ ('\\' | '"' | '$' | '@') => out.push(c),
+                    'e' => out.push('\u{1b}'),
+                    'c' => match chars.next()? {
+                        '?' => out.push('\u{7f}'),
+                        '\\' => {
+                            if chars.next()? != '\\' {
+                                return None;
+                            }
+                            out.push('\u{1c}');
+                        }
+                        c if ('@'..='_').contains(&c) => {
+                            out.push(char::from_u32(u32::from(c) ^ 64)?);
+                        }
+                        _ => return None,
+                    },
+                    'x' => {
+                        if chars.next()? != '{' {
+                            return None;
+                        }
+                        let hex: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                        out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                    }
+                    _ => return None,
+                },
+                c => out.push(c),
+            }
+        }
+        None
+    }
+
+    /// Display text for a dumper `"..."` payload. A string with no control
+    /// character keeps the single-quoted form perl5db's default mode gives
+    /// (`'it\'s'`). Otherwise it stays double-quoted, with `\n`, `\t`, `\r`,
+    /// `\e` and `\cX` for controls and `\$`/`\@` escaped, so the text is a
+    /// Perl literal for the same string.
+    pub(super) fn display_dumpvar_double_quoted(payload: &str) -> Option<String> {
+        let value = Self::decode_dumpvar_double_quoted(payload)?;
+        let wide = |c: char, out: &mut String| {
+            // The reader already replaced a byte it could not decode with
+            // U+FFFD; writing that as an escape would claim it is the value.
+            if u32::from(c) > 255 && c != char::REPLACEMENT_CHARACTER {
+                out.push_str(&format!("\\x{{{:04X}}}", u32::from(c)));
+            } else {
+                out.push(c);
+            }
+        };
+        let mut out = String::new();
+        if !value.chars().any(|c| c.is_control() && u32::from(c) < 0x80) {
+            out.push('\'');
+            for c in value.chars() {
+                if c == '\'' || c == '\\' {
+                    out.push('\\');
+                }
+                wide(c, &mut out);
+            }
+            out.push('\'');
+            return Some(out);
+        }
+        out.push('"');
+        for c in value.chars() {
+            match c {
+                '"' | '\\' | '$' | '@' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\u{1b}' => out.push_str("\\e"),
+                '\u{7f}' => out.push_str("\\c?"),
+                c if u32::from(c) < 0x20 => {
+                    out.push_str("\\c");
+                    let escaped = char::from_u32(u32::from(c) ^ 64).unwrap_or('?');
+                    if escaped == '\\' {
+                        out.push_str("\\\\");
+                    } else {
+                        out.push(escaped);
+                    }
+                }
+                c => wide(c, &mut out),
+            }
+        }
+        out.push('"');
+        Some(out)
     }
 
     /// Count single quotes that are not escaped: a quote preceded by an
@@ -265,52 +450,61 @@ impl DebugAdapter {
             .collect()
     }
 
-    /// Capture the suspension-position authority from a framed `T` parse.
+    /// Build the call stack from perl5db's `T` report.
     ///
-    /// perl5db's `T` report opens with the debugger's own `DB::DB` frame when
-    /// execution is suspended inside called code; that frame's position is
-    /// the line the debuggee will execute next. Every user frame in the same
-    /// report carries only its *caller's* position (`called from`), so
-    /// without this authority the topmost user frame would report the call
-    /// site instead of the suspension line (#17171). `None` when the report
-    /// does not open with the debugger frame (e.g. a top-level stop).
+    /// Each report line names a sub and where that sub was *called from*, which
+    /// is a position inside its caller. The report opens with the debugger's
+    /// own `DB::DB` frame, called from the statement the program is suspended
+    /// at. So every sub is executing at the position on the line before its
+    /// own, and the position on the last line belongs to the main program,
+    /// which has no line of its own (#17171, #19877).
     ///
-    /// The capture is deliberately narrower than
-    /// [`Self::filter_user_visible_frames`]'s internal predicate: it requires
-    /// the leading frame to be named exactly `DB::DB` **and** its `called
-    /// from` source to be non-debugger plumbing. A shim-internal leading
-    /// frame (`Devel::TSPerlDAP::…`, or a `DB::*` frame inside `perl5db.pl`)
-    /// carries shim positions, not the user's suspension line, and must
-    /// never be projected onto a user frame (CodeRabbit follow-up on
-    /// #17171).
-    pub(super) fn suspension_position_from_internal_frames(
-        frames: &[StackFrame],
-    ) -> Option<StackFrame> {
-        let first = frames.first()?;
-        if first.name != "DB::DB" {
+    /// `eval` is not a function call: its line only moves the enclosing frame.
+    /// Code inside `eval "..."` has no file to open, so the enclosing frame
+    /// stands at the `eval` statement there.
+    ///
+    /// Returns `None` when the text is not such a report, and an empty list
+    /// when the program is suspended outside any sub. The caller already holds
+    /// the frame for that case.
+    pub(super) fn parse_call_stack_from_t_report(
+        input: OriginatedParseInput<'_>,
+    ) -> Option<(Vec<StackFrame>, HashMap<i32, Vec<String>>)> {
+        let mut calls = t_report_calls(input.text()).into_iter();
+        let suspension = calls.next().filter(|call| split_called_sub(&call.what).0 == "DB::DB")?;
+        let mut position = (suspension.file, suspension.line);
+        // A leading frame inside the debugger's own source carries shim
+        // positions, not the user's suspension point.
+        if is_internal_frame_name_and_path("", Some(&position.0))
+            || position.0.contains("Devel::TSPerlDAP")
+        {
             return None;
         }
-        let path = first.source.path.as_str();
-        if path.contains("perl5db.pl") || path.contains("Devel::TSPerlDAP") {
-            return None;
-        }
-        Some(first.clone())
-    }
 
-    /// Reattach the suspension position to the topmost user-visible frame.
-    ///
-    /// The T-derived frame keeps its identity, arguments, and caller chain;
-    /// only its current source position is reconciled to the position the
-    /// debugger's own frame reported for this suspension (#17171).
-    pub(super) fn reconcile_top_frame_with_suspension_position(
-        mut frames: Vec<StackFrame>,
-        suspension: Option<&StackFrame>,
-    ) -> Vec<StackFrame> {
-        if let (Some(suspended), Some(top)) = (suspension, frames.first_mut()) {
-            top.line = suspended.line;
-            top.source = suspended.source.clone();
+        let mut frames = Vec::new();
+        let mut arguments = HashMap::new();
+        for call in calls {
+            if call.what.starts_with("eval {") {
+                continue;
+            }
+            let called_from = (call.file, call.line);
+            if call.what.starts_with("eval '") {
+                position = called_from;
+                continue;
+            }
+            let id = i32::try_from(frames.len()).unwrap_or(i32::MAX);
+            let (name, raw_arguments) = split_called_sub(&call.what);
+            let values = parse_frame_arguments(raw_arguments);
+            if !values.is_empty() {
+                arguments.insert(id, values);
+            }
+            frames.push(call_stack_frame(id, name, position));
+            position = called_from;
         }
-        frames
+        if !frames.is_empty() {
+            let id = i32::try_from(frames.len()).unwrap_or(i32::MAX);
+            frames.push(call_stack_frame(id, "main", position));
+        }
+        Some((frames, arguments))
     }
 
     /// Parse variables from debugger output lines using microcrate parser/renderer.
@@ -887,6 +1081,93 @@ mod tests {
         assert_eq!(DebugAdapter::parse_evaluate_result_from_x_dump(&list_with_multiline), None);
     }
 
+    /// #19900: with the dumper in `"` mode, a string holding newlines is one
+    /// dump line, and evaluate shows the whole value, not its last fragment.
+    #[test]
+    pub(super) fn x_dump_shows_whole_multiline_string_in_double_quote_mode() {
+        let one = |line: &str| DebugAdapter::parse_evaluate_result_from_x_dump(&[line.to_string()]);
+        assert_eq!(
+            one(r#"0  "ab\cJcd\cJ""#),
+            Some((r#""ab\ncd\n""#.to_string(), "string".to_string()))
+        );
+        assert_eq!(one(r#"0  "\cJ\cJ""#), Some((r#""\n\n""#.to_string(), "string".to_string())));
+        // A string with no control character keeps the default-mode form.
+        assert_eq!(one(r#"0  "hello""#), Some(("'hello'".to_string(), "string".to_string())));
+        assert_eq!(
+            one(r#"0  "it's \$5 \@x \"q\"""#),
+            Some((r#"'it\'s $5 @x "q"'"#.to_string(), "string".to_string()))
+        );
+        assert_eq!(one("0  42"), Some(("42".to_string(), "integer".to_string())));
+        let list = vec![r#"0  1"#.to_string(), r#"1  "x\cJy""#.to_string()];
+        assert_eq!(
+            DebugAdapter::parse_evaluate_result_from_x_dump(&list),
+            Some((r#"(1, "x\ny")"#.to_string(), "array".to_string()))
+        );
+        // A payload that does not end at its closing quote, or an unknown
+        // escape, is not guessed at.
+        assert_eq!(one(r#"0  "ab"#), None);
+        assert_eq!(one(r#"0  "ab"c""#), None);
+        assert_eq!(one(r#"0  "a\qb""#), None);
+        // The mark the reader leaves for an undecodable byte stays a mark.
+        assert_eq!(
+            one("0  \"caf\u{FFFD}\""),
+            Some(("'caf\u{FFFD}'".to_string(), "string".to_string()))
+        );
+    }
+
+    /// The decoder is checked against perl's own dumper: every string printed
+    /// by `dumpvar::stringify` in `"` mode decodes back to the original.
+    #[test]
+    pub(super) fn dumpvar_double_quote_decoding_round_trips_under_perl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if std::process::Command::new("perl").arg("-e").arg("1").output().is_err() {
+            return Ok(());
+        }
+        let values: Vec<String> = vec![
+            "ab\ncd\n".into(),
+            "\n\n".into(),
+            "it's $5 @x \"q\"\nend".into(),
+            "a\tb\r".into(),
+            "\u{1b}[1m\u{7f}\u{1c}\u{0}".into(),
+            "back\\slash \\c".into(),
+            "smile \u{263A}\n".into(),
+            "caf\u{e9}".into(),
+            "plain".into(),
+            "".into(),
+        ];
+        let script = r#"
+            binmode STDOUT, ':utf8'; require 'dumpvar.pl'; $dumpvar::tick = '"';
+            local $/; my $in = <STDIN>; utf8::decode($in);
+            for my $v (split /<<SEP>>/, $in, -1) { print dumpvar::stringify($v), "\n" }
+        "#;
+        let mut child = std::process::Command::new("perl")
+            .arg("-e")
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        {
+            use std::io::Write as _;
+            let mut stdin = child.stdin.take().ok_or("perl stdin")?;
+            stdin.write_all(values.join("<<SEP>>").as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        assert!(output.status.success());
+        let printed = String::from_utf8(output.stdout)?.replace("\r\n", "\n");
+        let lines: Vec<&str> = printed.lines().collect();
+        assert_eq!(lines.len(), values.len(), "one dump line per value: {printed}");
+        for (line, value) in lines.iter().zip(&values) {
+            assert_eq!(
+                DebugAdapter::decode_dumpvar_double_quoted(line).as_deref(),
+                Some(value.as_str()),
+                "dumper wrote {line}"
+            );
+            let shown = DebugAdapter::display_dumpvar_double_quoted(line).ok_or("display")?;
+            assert!(!shown.contains('\n'), "shown on one line: {shown}");
+        }
+        Ok(())
+    }
+
     /// Quoted string payloads keep their exact perl5db rendering; `undef` and
     /// floats keep their coarse types after the prefix strip (#17244).
     #[test]
@@ -1189,43 +1470,113 @@ mod tests {
         );
     }
 
-    /// Only a leading `DB::DB` frame pointing at non-debugger source carries
-    /// the suspension position. Shim-internal leading frames
-    /// (`Devel::TSPerlDAP::…`, or anything inside `perl5db.pl`) must not be
-    /// projected onto the user frame (CodeRabbit follow-up on #17171).
+    fn call_stack(report: &str) -> Option<Vec<(String, String, i32)>> {
+        let input = OriginatedParseInput::new(FIXTURE, ParseIdentity::new(), report);
+        let (frames, _) = DebugAdapter::parse_call_stack_from_t_report(input)?;
+        Some(frames.into_iter().map(|f| (f.name, f.source.path, f.line)).collect())
+    }
+
+    fn expected(frames: &[(&str, &str, i32)]) -> Option<Vec<(String, String, i32)>> {
+        Some(frames.iter().map(|(n, p, l)| (n.to_string(), p.to_string(), *l)).collect())
+    }
+
+    /// #19877: each position belongs to the caller, and the main program is
+    /// the outermost frame. The callers live in different files.
     #[test]
-    pub(super) fn test_suspension_position_requires_leading_db_db_frame() {
-        fn frame(id: i32, name: &str, path: &str) -> StackFrame {
-            StackFrame {
-                id,
-                name: name.to_string(),
-                source: Source { name: None, path: path.to_string(), source_reference: None },
-                line: 9,
-                column: 1,
-                end_line: None,
-                end_column: None,
-            }
-        }
-        let db_frame = [frame(1, "DB::DB", "F:/dbg/hello.pl")];
-        assert!(
-            DebugAdapter::suspension_position_from_internal_frames(&db_frame).is_some(),
-            "the debugger's own frame over user code is the suspension authority"
+    fn t_report_positions_belong_to_the_calling_frame() {
+        assert_eq!(
+            call_stack(
+                "@ = DB::DB called from file '/w/lib/My/Mod.pm' line 6\n\
+                 $ = My::Mod::twice(21) called from file '/w/main.pl' line 7\n\
+                 . = main::middle(2) called from file '/w/main.pl' line 9"
+            ),
+            expected(&[
+                ("My::Mod::twice", "/w/lib/My/Mod.pm", 6),
+                ("main::middle", "/w/main.pl", 7),
+                ("main", "/w/main.pl", 9),
+            ])
         );
-        let shim_frame = [frame(1, "Devel::TSPerlDAP::handle_break", "F:/dbg/hello.pl")];
-        assert!(
-            DebugAdapter::suspension_position_from_internal_frames(&shim_frame).is_none(),
-            "a shim frame must not become the suspension position"
+    }
+
+    /// A call the parser cannot name must not shift its position onto the wrong
+    /// frame, so anonymous subs, `&sub;` calls and cut-off arguments all count.
+    #[test]
+    fn t_report_keeps_anonymous_bare_and_truncated_calls() {
+        assert_eq!(
+            call_stack(
+                "@ = DB::DB called from file 'm.pl' line 2\n\
+                 $ = main::long('a^Jb', 'yyy... called from file 'm.pl' line 3\n\
+                 $ = main::bare called from file 'm.pl' line 4\n\
+                 . = main::__ANON__[m (1).pl:9](9, ref(HASH)) called from file 'm.pl' line 5\n\
+                 . = require 'My/Mod.pm' called from file 'm.pl' line 6"
+            ),
+            expected(&[
+                ("main::long", "m.pl", 2),
+                ("main::bare", "m.pl", 3),
+                ("main::__ANON__", "m.pl", 4),
+                ("require 'My/Mod.pm'", "m.pl", 5),
+                ("main", "m.pl", 6),
+            ])
         );
-        let perl5db_frame = [frame(1, "DB::DB", "/usr/lib/perl5/perl5db.pl")];
-        assert!(
-            DebugAdapter::suspension_position_from_internal_frames(&perl5db_frame).is_none(),
-            "a DB::DB frame pointing inside perl5db.pl is shim plumbing, not user suspension"
+        let anonymous = "main::__ANON__[m (1).pl:9](9, ref(HASH))";
+        assert_eq!(super::split_called_sub(anonymous), ("main::__ANON__", "9, ref(HASH)"));
+    }
+
+    #[test]
+    fn t_report_folds_eval_into_the_enclosing_frame() {
+        assert_eq!(
+            call_stack(
+                "@ = DB::DB called from file 'm.pl' line 2\n\
+                 . = main::inner(5) called from file '(eval 9)[m.pl:11]' line 1\n\
+                 . = eval 'inner(5);\n1' called from file 'm.pl' line 11\n\
+                 . = main::mid() called from file 'm.pl' line 16\n\
+                 $ = eval {...} called from file 'm.pl' line 15"
+            ),
+            expected(&[
+                ("main::inner", "m.pl", 2),
+                ("main::mid", "m.pl", 11),
+                ("main", "m.pl", 16),
+            ])
         );
-        let user_frame = [frame(1, "main::add", "F:/dbg/hello.pl")];
-        assert!(
-            DebugAdapter::suspension_position_from_internal_frames(&user_frame).is_none(),
-            "a report without a leading debugger frame carries no suspension authority"
+    }
+
+    /// A line of the evaluated text can look like the start of a call. A call
+    /// whose position cannot be read must still not hide the ones after it.
+    #[test]
+    fn t_report_starts_a_call_only_after_the_previous_one_ended() {
+        assert_eq!(
+            call_stack(
+                "@ = DB::DB called from file 'm.pl' line 2\n\
+                 . = main::inner(5) called from file '(eval 9)[m.pl:11]' line 4\n\
+                 $ = eval 'my $t = q(\n$ = payload\n);\ninner(5)' called from file 'm.pl' line 11\n\
+                 . = main::odd() called from file 'm.pl' line 0\n\
+                 . = main::mid() called from file 'm.pl' line 16"
+            ),
+            expected(&[
+                ("main::inner", "m.pl", 2),
+                ("main::mid", "m.pl", 11),
+                ("main", "m.pl", 16),
+            ])
         );
+    }
+
+    /// Only a leading `DB::DB` call from user source describes a suspension.
+    #[test]
+    fn t_report_requires_a_leading_debugger_frame_over_user_source() {
+        let report = |what: &str, file: &str| {
+            call_stack(&format!(
+                "@ = {what} called from file '{file}' line 9\n\
+                 $ = main::add(1) called from file 'm.pl' line 12"
+            ))
+        };
+        assert_eq!(
+            report("DB::DB", "F:/dbg/hello.pl"),
+            expected(&[("main::add", "F:/dbg/hello.pl", 9), ("main", "m.pl", 12)])
+        );
+        assert_eq!(report("Devel::TSPerlDAP::handle_break", "F:/dbg/hello.pl"), None);
+        assert_eq!(report("DB::DB", "/usr/lib/perl5/perl5db.pl"), None);
+        assert_eq!(report("main::sub", "F:/dbg/hello.pl"), None);
+        assert_eq!(call_stack("@ = DB::DB called from file 'm.pl' line 9"), Some(Vec::new()));
     }
 
     #[test]

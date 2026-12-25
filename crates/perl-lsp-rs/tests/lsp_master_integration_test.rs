@@ -13,8 +13,9 @@ use serde_json::json;
 /// Master test that validates the entire LSP lifecycle
 #[test]
 fn test_complete_lsp_integration() {
-    // Initialize server
-    let server = LspServer::new();
+    // The default policy answers `exit` by ending the process, which here is the
+    // whole test harness: it would report success with tests still unrun.
+    let server = LspServer::new().exit_ends_connection();
 
     // Step 1: Initialize
     let init_request = JsonRpcRequest {
@@ -170,7 +171,7 @@ fn test_complete_lsp_integration() {
         method: "exit".to_string(),
         params: None,
     };
-    server.handle_request(exit_request);
+    assert!(server.handle_request(exit_request).is_none(), "`exit` is a notification");
 }
 
 /// Test that validates all test suites are properly integrated
