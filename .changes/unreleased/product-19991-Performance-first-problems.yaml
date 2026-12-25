@@ -4,6 +4,6 @@ kind: Performance
 body: "Problems in a file you just opened no longer wait up to two seconds for project indexing; those that need the whole project follow when indexing ends (#19988)."
 time: 2026-12-25T11:20:00Z
 custom:
-  PR: "19988"
+  PR: "19991"
   Slug: first-problems
   Breaking: "no"
