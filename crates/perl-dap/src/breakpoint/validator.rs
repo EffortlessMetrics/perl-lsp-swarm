@@ -810,13 +810,22 @@ mod lf_source_line_tests {
     #[test]
     fn non_lf_separator_on_its_own_row_does_not_shift_later_breakpoints() {
         for (name, sep) in NON_LF_BREAKS {
-            let source = format!("my $a = 1;\n{sep}\nmy $b = 2;\nprint $b;\n");
+            // The separator sits inside a comment row, so Ropey would split that
+            // row in two while Perl keeps one row.
+            let source = format!("my $a = 1;\n# a{sep}# b\nmy $b = 2;\nprint $b;\n");
             let validator = must(AstBreakpointValidator::new(&source));
             // Perl line 3 is `my $b = 2;` and line 4 is `print $b;`.
             assert!(validator.validate(3).verified, "{name}: line 3 is code");
             assert!(validator.validate(4).verified, "{name}: line 4 is code");
-            // Line 2 holds only the separator: whitespace or content, never code.
+            // Line 2 is one comment row containing the separator.
             assert!(!validator.validate(2).verified, "{name}: line 2 is not code");
+            // The empty terminal row after the final LF exists (unlike
+            // `str::lines()`), and nothing lies past it.
+            assert_eq!(
+                validator.validate(5).reason,
+                Some(ValidationReason::BlankLine),
+                "{name}: line 5 is the empty row after the final LF"
+            );
             // Five LF rows: four lines plus the empty row after the final LF.
             assert_eq!(
                 validator.validate(6).reason,

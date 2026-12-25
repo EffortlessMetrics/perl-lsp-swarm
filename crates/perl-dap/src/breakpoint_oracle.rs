@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn non_lf_separators_do_not_shift_oracle_lines() {
         for sep in ["\u{000C}", "\u{000B}", "\r", "\u{0085}", "\u{2028}", "\u{2029}"] {
-            let text = format!("my $a = 1;\n{sep}\nsub f {{\n  return 1;\n}}\nf();\n");
+            let text = format!("my $a = 1;\n# a{sep}# b\nsub f {{\n  return 1;\n}}\nf();\n");
             let o = oracle(&text);
             let subs = o.function_candidates();
             assert_eq!(subs.len(), 1, "{sep:?}");
@@ -191,6 +191,7 @@ mod tests {
             assert!(lines.contains(&6), "{sep:?}: `f();` is Perl line 6: {lines:?}");
             assert!(!lines.contains(&7), "{sep:?}: no row past the final LF holds code");
             assert!(!lines.contains(&2), "{sep:?}: the separator row is not code");
+            assert_eq!(o.line_count, 7, "{sep:?}: six LF rows plus the empty terminal row");
         }
     }
 }
