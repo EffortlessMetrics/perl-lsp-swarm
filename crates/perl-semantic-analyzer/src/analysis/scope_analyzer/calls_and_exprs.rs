@@ -101,12 +101,14 @@ pub(super) fn handle_function_call<'a>(
                 analyzer.mark_stored(arg, scope, context);
             }
         }
-    } else {
-        mark_arguments_stored(analyzer, args, scope, context);
     }
     ancestors.push(node);
-    for arg in args {
-        analyzer.analyze_node(arg, scope, ancestors, issues, context);
+    if is_known_function(name) {
+        for arg in args {
+            analyzer.analyze_node(arg, scope, ancestors, issues, context);
+        }
+    } else {
+        analyze_sub_arguments(analyzer, args, scope, ancestors, issues, context);
     }
     // Parenthesized builtins wrap a comma or fat-comma list as one ArrayLiteral
     // or HashLiteral argument (`build_list_or_hash`). Consume by the inner
@@ -126,15 +128,32 @@ pub(super) fn handle_function_call<'a>(
 
 /// A sub gets aliases of its arguments, so it can fill in an unset variable
 /// (`$file->read($buffer, 10)`), and passing one never warns.
-fn mark_arguments_stored(
+fn analyze_sub_arguments<'a>(
     analyzer: &ScopeAnalyzer,
-    args: &[Node],
+    args: &'a [Node],
     scope: &Rc<Scope>,
-    context: &AnalysisContext<'_>,
+    ancestors: &mut Vec<&'a Node>,
+    issues: &mut Vec<ScopeIssue>,
+    context: &AnalysisContext<'a>,
 ) {
     for arg in args {
-        analyzer.mark_stored(arg, scope, context);
+        analyze_stored(analyzer, arg, scope, ancestors, issues, context);
     }
+}
+
+/// Analyze a node that is stored into. A variable declared inside it exists only
+/// once it has been analyzed, so mark it again then.
+fn analyze_stored<'a>(
+    analyzer: &ScopeAnalyzer,
+    node: &'a Node,
+    scope: &Rc<Scope>,
+    ancestors: &mut Vec<&'a Node>,
+    issues: &mut Vec<ScopeIssue>,
+    context: &AnalysisContext<'a>,
+) {
+    analyzer.mark_stored(node, scope, context);
+    analyzer.analyze_node(node, scope, ancestors, issues, context);
+    analyzer.mark_stored(node, scope, context);
 }
 
 /// Argument list used for builtin declaration-slot consumption.
@@ -196,11 +215,8 @@ pub(super) fn handle_amper_call<'a>(
             var_name,
         );
     }
-    mark_arguments_stored(analyzer, args, scope, context);
     ancestors.push(node);
-    for arg in args {
-        analyzer.analyze_node(arg, scope, ancestors, issues, context);
-    }
+    analyze_sub_arguments(analyzer, args, scope, ancestors, issues, context);
     ancestors.pop();
 }
 
@@ -231,10 +247,7 @@ pub(super) fn handle_method_call<'a>(
             var_name,
         );
     }
-    mark_arguments_stored(analyzer, args, scope, context);
-    for arg in args {
-        analyzer.analyze_node(arg, scope, ancestors, issues, context);
-    }
+    analyze_sub_arguments(analyzer, args, scope, ancestors, issues, context);
     ancestors.pop();
 }
 
@@ -250,11 +263,12 @@ pub(super) fn handle_unary<'a>(
     context: &AnalysisContext<'a>,
 ) {
     // `$n++` counts from an unset variable, and `\$x` lets other code set it.
-    if matches!(op, "++" | "--" | "\\") {
-        analyzer.mark_stored(operand, scope, context);
-    }
     ancestors.push(node);
-    analyzer.analyze_node(operand, scope, ancestors, issues, context);
+    if matches!(op, "++" | "--" | "\\") {
+        analyze_stored(analyzer, operand, scope, ancestors, issues, context);
+    } else {
+        analyzer.analyze_node(operand, scope, ancestors, issues, context);
+    }
     ancestors.pop();
 }
 

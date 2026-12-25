@@ -599,6 +599,12 @@ impl Scope {
     }
 }
 
+/// Whether an arrow follows the variable `node`. `$self->${\ ...}` parses like the
+/// subscript `$self{...}`, but it uses the scalar.
+fn is_arrow_dereferenced(node: &Node, context: &AnalysisContext<'_>) -> bool {
+    context.code.get(node.location.end..).is_some_and(|after| after.trim_start().starts_with("->"))
+}
+
 /// Helper to split a full variable name into sigil and name parts.
 pub(super) fn split_variable_name(full_name: &str) -> (&str, &str) {
     if !full_name.is_empty() {
@@ -1502,8 +1508,7 @@ impl ScopeAnalyzer {
                 "[]" => return Some(("@", name)),
                 "->[]" | "->{}" => return Some(("$", name)),
                 "{}" if self.is_dynamic_method_deref_rhs(right)
-                    || self.is_dynamic_method_deref_context(parent, ancestors)
-                    || self.is_braced_dynamic_method_call(parent, context) =>
+                    || is_arrow_dereferenced(node, context) =>
                 {
                     return Some(("$", name));
                 }
@@ -1596,42 +1601,6 @@ impl ScopeAnalyzer {
                         NodeKind::String { .. } | NodeKind::Identifier { .. }
                     )
         )
-    }
-
-    pub(super) fn is_dynamic_method_deref_context<'a>(
-        &self,
-        node: &'a Node,
-        ancestors: &[&'a Node],
-    ) -> bool {
-        let Some(grandparent) = ancestors.iter().rev().nth(1).copied() else {
-            return false;
-        };
-
-        match &grandparent.kind {
-            NodeKind::MethodCall { object, .. } => std::ptr::eq(object.as_ref(), node),
-            NodeKind::FunctionCall { name, args } if name == "->()" => {
-                args.first().is_some_and(|arg| std::ptr::eq(arg, node))
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn is_braced_dynamic_method_call(
-        &self,
-        node: &Node,
-        context: &AnalysisContext<'_>,
-    ) -> bool {
-        let Some(selector_text) = context.code.get(node.location.start..node.location.end) else {
-            return false;
-        };
-        if !selector_text.contains("->${") {
-            return false;
-        }
-
-        let Some(suffix) = context.code.get(node.location.end..) else {
-            return false;
-        };
-        suffix.trim_start().starts_with("()")
     }
 
     pub(super) fn record_variable_use(

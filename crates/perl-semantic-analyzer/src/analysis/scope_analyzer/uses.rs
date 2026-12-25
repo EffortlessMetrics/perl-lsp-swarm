@@ -280,6 +280,8 @@ pub(super) fn handle_assignment<'a>(
     // Recurse into LHS to trigger UndeclaredVariable checks
     // Note: 'use_variable' marks as used, which is technically correct for assignment too (write usage)
     analyzer.analyze_node(lhs, scope, ancestors, issues, context);
+    // `($x, my $y) = ...` declares `$y` only now.
+    analyzer.mark_initialized(lhs, scope, context);
     false
 }
 
