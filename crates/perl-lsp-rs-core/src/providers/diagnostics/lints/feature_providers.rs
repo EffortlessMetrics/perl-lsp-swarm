@@ -53,7 +53,8 @@ const NOT_EXPORTERS: [&str; 16] = [
     "warnings",
 ];
 
-/// `class` blocks of Object::Pad also enable signatures.
+/// The `class` keyword of Object::Pad also enables signatures, unless the file
+/// asks for version 0.821 or later.
 const CLASS_SIGNATURES: &str = "Object::Pad class";
 
 /// Moops loads Try::Tiny into each class it declares.
@@ -177,7 +178,9 @@ fn collect(node: &Node, source: &str, block_end: usize, found: &mut Found) {
             let body = body.location.start;
             found.packages.push(PackageRegion { name: name.clone(), start: body, end });
             if found.supplies(CLASS_SIGNATURES, start) {
-                found.add(vec!["signatures"], start, end, None);
+                // The keyword imports the pragma before it opens the body, so it
+                // outlasts the class.
+                found.add(vec!["signatures"], start, block_end, None);
             }
             if found.supplies(CLASS_TRY, start) {
                 found.add(vec!["try"], start, end, Some(name.clone()));
@@ -269,6 +272,7 @@ fn known_module(name: &str, version: Option<&str>, words: &[&str]) -> Option<Imp
         "syntax" if words.contains(&"try") => vec!["try"],
         "Syntax::Keyword::Defer" | "Feature::Compat::Defer" => vec!["defer"],
         "Feature::Compat::Class" => vec!["class"],
+        "Object::Pad" if version.is_some_and(is_object_pad_without_signatures) => vec!["class"],
         "Object::Pad" => vec!["class", CLASS_SIGNATURES],
         "MooseX::Declare" => vec!["class", "try"],
         "Switch" if words.iter().any(|word| word.eq_ignore_ascii_case("perl6")) => vec!["switch"],
@@ -317,6 +321,12 @@ fn known_module(name: &str, version: Option<&str>, words: &[&str]) -> Option<Imp
         _ => return None,
     };
     Some(Imports::block(features))
+}
+
+/// Whether `use Object::Pad VERSION` asks for 0.821 or later, whose `class` no
+/// longer enables signatures.
+fn is_object_pad_without_signatures(version: &str) -> bool {
+    version.replace('_', "").parse::<f64>().is_ok_and(|version| version >= 0.821)
 }
 
 /// The bundle that `use Modern::Perl 'YEAR'` imports.
@@ -414,6 +424,9 @@ mod tests {
             "use 5.008001;\nuse Mojo::Base -strict;\nsay 'hello';\n",
             "use 5.014;\nuse Syntax::Keyword::Defer;\n{ defer { f() } g(); }\n",
             "use 5.018;\nuse Object::Pad;\nclass Point { sub f ($x) { $x } }\n",
+            "use 5.018;\nuse Object::Pad;\nclass Point { }\nsub f ($x) { $x }\n",
+            "use 5.018;\nuse Object::Pad 0.66;\nclass Point { sub f ($x) { $x } }\n",
+            "use 5.018;\nuse Object::Pad 0.821;\nclass Point { method f ($x) { $x } }\n",
             "use 5.018;\nuse Object::Pad;\nclass Point;\nsub f ($x) { $x }\n",
             "use 5.010;\nuse Catmandu::Sane;\ntry { f() } catch { 1 };\n",
             "use 5.010;\nuse Moops;\nclass Foo { sub f { try { g() } catch { 1 }; } }\n",
@@ -463,7 +476,9 @@ mod tests {
             ),
             ("use 5.010;\nuse Moops;\ntry { f() } catch ($e) { }\n", "try/catch"),
             ("use Object::Pad;\nsub f ($x) { $x }\n", "signatures"),
-            ("use Object::Pad;\nclass Point { }\nsub f ($x) { $x }\n", "signatures"),
+            ("use Object::Pad;\nsub f ($x) { $x }\nclass Point { }\n", "signatures"),
+            ("use Object::Pad;\n{ class Point { } }\nsub f ($x) { $x }\n", "signatures"),
+            ("use Object::Pad 0.821;\nclass Point { sub f ($x) { $x } }\n", "signatures"),
             ("use 5.008001;\nuse Perl6::Say;\nstate $x = 1;\n", "'state'"),
         ] {
             let found = messages(source);
