@@ -319,6 +319,49 @@ export const V018_CONFIGURATION_MIGRATIONS: ConfigurationMigrationRegistry = {
       expiry_owner_issue: 7119,
       installed_proof_requirement: '#7841',
     },
+    {
+      // The language server never reads this path (#9072): native rule profiles are
+      // chosen with `perl-lsp.critic.profile`, and a `.perlcriticrc` path is not a native
+      // profile name. It once configured an external Perl::Critic process, so it keeps
+      // that trust class even though it now confers nothing.
+      migration_id: 'v017_perlcritic_profile_ignored',
+      old_key: 'perl-lsp.perlcritic.profile',
+      old_value_shape: 'string(path)',
+      introduced_version: '0.17.0',
+      last_supported_version: '0.17.x',
+      new_key_or_authority: null,
+      old_scope: 'resource',
+      new_scope: null,
+      migration_disposition: 'removed_inert',
+      automatic_read_compatibility: false,
+      explicit_write_allowed: false,
+      old_plus_new_conflict_policy: 'not_applicable',
+      security_trust_class: 'process_execution',
+      warning_reason_code: 'legacy_perlcritic_profile_path_ignored',
+      compatibility_window: { kind: 'no_expiry' },
+      expiry_owner_issue: 9072,
+      installed_proof_requirement: '#7214',
+    },
+    {
+      // A placeholder label that never had an effect (#9072).
+      migration_id: 'v017_perlcritic_theme_removed',
+      old_key: 'perl-lsp.perlcritic.theme',
+      old_value_shape: 'string',
+      introduced_version: '0.17.0',
+      last_supported_version: '0.17.x',
+      new_key_or_authority: null,
+      old_scope: 'resource',
+      new_scope: null,
+      migration_disposition: 'removed_inert',
+      automatic_read_compatibility: false,
+      explicit_write_allowed: false,
+      old_plus_new_conflict_policy: 'not_applicable',
+      security_trust_class: 'ordinary',
+      warning_reason_code: 'legacy_perlcritic_theme_no_effect',
+      compatibility_window: { kind: 'no_expiry' },
+      expiry_owner_issue: 9072,
+      installed_proof_requirement: '#7214',
+    },
   ],
 };
 

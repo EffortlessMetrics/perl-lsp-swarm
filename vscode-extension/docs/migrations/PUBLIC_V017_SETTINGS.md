@@ -64,8 +64,11 @@ rename value constraints/defaults (including a retained old-key alias), and chan
 `unchanged` rows fail with named subjects.
 `removed_inert` rows use canonical no-authority/no-read/no-write validation.
 
-The thirteen exclusions in `v017-manifest-exclusions.json` deliberately retain
-unresolved review boundaries. Five refer to #14968; the others to #7837. They are
+The eleven exclusions in `v017-manifest-exclusions.json` deliberately retain
+unresolved review boundaries. Three refer to #14968; the others to #7837.
+`perlcritic.profile` and `perlcritic.theme` left the exclusion list through #9072:
+the language server reads neither, so each has a `removed_inert` row and no value
+crosses a scope. Users who still carry one get an output-channel notice instead. They are
 not compatibility dispositions, alias implementations, runtime proof, or permission
 to move configured choices. Any further drift invalidates their exact definitions.
 Only unchanged, inert retirement and contributed rename relationships have static
