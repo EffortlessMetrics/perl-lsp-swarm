@@ -330,7 +330,7 @@ impl IndexCoordinator {
             if let IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. }
                 = self.state()
             {
-                self.restore_state_before_parse_storm();
+                self.settle_parse_storm();
             }
         }
     }

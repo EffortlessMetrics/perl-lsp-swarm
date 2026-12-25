@@ -554,20 +554,28 @@ impl IndexCoordinator {
     /// complete as it was before. Put that state back: an idle Building state
     /// with no scan behind it would leave requests on partial answers (#10332).
     fn settle_parse_storm(&self) {
+        let in_storm = |state: &IndexState| {
+            matches!(
+                state,
+                IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. }
+            )
+        };
+        if !in_storm(&self.state.read()) {
+            return;
+        }
+        // Counting waits for index writers, so do it before taking the state
+        // lock that every request reads.
+        let symbol_count = self.index.symbol_count();
+        let file_count = self.index.file_count();
+
         let mut state = self.state.write();
-        if !matches!(
-            &*state,
-            IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. }
-        ) || self.metrics.pending_count() > 0
-        {
+        if !in_storm(&state) || self.metrics.pending_count() > 0 {
             return;
         }
         let restored = match self.before_parse_storm.lock().take() {
-            Some(IndexState::Ready { .. }) => IndexState::Ready {
-                symbol_count: self.index.symbol_count(),
-                file_count: self.index.file_count(),
-                completed_at: Instant::now(),
-            },
+            Some(IndexState::Ready { .. }) => {
+                IndexState::Ready { symbol_count, file_count, completed_at: Instant::now() }
+            }
             Some(interrupted) => interrupted,
             None => IndexState::Building {
                 phase: IndexPhase::Idle,
