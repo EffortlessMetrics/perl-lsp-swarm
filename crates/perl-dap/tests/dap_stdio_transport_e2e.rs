@@ -33,11 +33,10 @@ const DAP_SMOKE_CLAIM_BOUNDARY: &str = concat!(
     "prove launch/debug-session semantics or platform-wide process cleanup"
 );
 
-// Stop oracle for a broken client stdout (#15804, #18468). Once a write has
-// failed, shutdown is bounded by the 1s event drain plus the 1s broken-path
-// writer join (~2.1s with the intake poll). The pre-#18468 path waited the
-// full 5s healthy-session join (~6.1s), so this 5s bound is what fails on that
-// regression; #15804 forbids widening it.
+// Stop oracle for a broken client stdout (#15804, #18468); #15804 forbids
+// widening it. Once the transport is flagged broken, the event-writer join is
+// capped at 1s instead of the healthy 5s. This test does not force a slow
+// writer, so it does not by itself discriminate that cap.
 const CLIENT_STDOUT_CLOSE_STOP_DEADLINE: Duration = Duration::from_secs(5);
 
 #[test]

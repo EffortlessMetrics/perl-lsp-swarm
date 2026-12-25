@@ -538,9 +538,6 @@ impl DebugAdapter {
                     tracing::error!(
                         "Transport is broken; a transport writer detected persistent write failure"
                     );
-                    // Unblock the event consumer promptly so shutdown does not sit
-                    // behind an idle `rx.recv()` until the scoped worker finishes.
-                    event_sender.close();
                     break 'transport Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "Transport writer detected persistent write failure; transport is broken",
