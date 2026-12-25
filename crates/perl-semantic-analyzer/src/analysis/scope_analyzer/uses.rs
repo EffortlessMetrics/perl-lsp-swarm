@@ -384,7 +384,7 @@ fn is_legal_bareword_position(
         return true;
     }
 
-    if context.visible_subs.follows_split_keyword(code, node) {
+    if context.visible_subs.follows_label_keyword(code, node) {
         return true;
     }
 
