@@ -53,83 +53,160 @@ const NOT_EXPORTERS: [&str; 16] = [
     "warnings",
 ];
 
-/// How far an import reaches.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reach {
+/// `class` blocks of Object::Pad also enable signatures.
+const CLASS_SIGNATURES: &str = "Object::Pad class";
+
+/// Moops loads Try::Tiny into each class it declares.
+const CLASS_TRY: &str = "Moops class";
+
+/// What one `use` statement supplies.
+#[derive(Default)]
+struct Imports {
     /// Until the end of the enclosing block, like a pragma.
-    Block,
-    /// The rest of the file: an exported function belongs to the package.
-    File,
+    block: Vec<&'static str>,
+    /// Functions exported into the current package.
+    package: Vec<&'static str>,
+}
+
+impl Imports {
+    fn block(features: Vec<&'static str>) -> Self {
+        Self { block: features, package: Vec::new() }
+    }
+
+    fn package(features: Vec<&'static str>) -> Self {
+        Self { block: Vec::new(), package: features }
+    }
 }
 
 struct Supply {
     features: Vec<&'static str>,
     start: usize,
     end: usize,
+    /// The only package this reaches, for an exported function or an own sub.
+    package: Option<String>,
+}
+
+struct PackageRegion {
+    name: String,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Default)]
+struct Found {
+    supplies: Vec<Supply>,
+    packages: Vec<PackageRegion>,
+}
+
+impl Found {
+    /// The package at `offset`: the latest declaration whose region covers it.
+    fn package_at(&self, offset: usize) -> &str {
+        self.packages
+            .iter()
+            .filter(|region| region.start <= offset && offset < region.end)
+            .max_by_key(|region| region.start)
+            .map_or("main", |region| region.name.as_str())
+    }
+
+    fn supplies(&self, feature: &str, offset: usize) -> bool {
+        self.supplies.iter().any(|supply| {
+            supply.start <= offset
+                && offset < supply.end
+                && supply.features.contains(&feature)
+                && supply
+                    .package
+                    .as_deref()
+                    .is_none_or(|package| package == self.package_at(offset))
+        })
+    }
+
+    fn add(
+        &mut self,
+        features: Vec<&'static str>,
+        start: usize,
+        end: usize,
+        package: Option<String>,
+    ) {
+        if !features.is_empty() {
+            self.supplies.push(Supply { features, start, end, package });
+        }
+    }
 }
 
 /// The features that a file's modules and own subs supply, found on first use.
 ///
 /// Most files give PL900 nothing to report, so the tree is walked only when a
 /// construct is about to be flagged.
-pub(super) struct FeatureProviders<'a> {
+pub(in super::super) struct FeatureProviders<'a> {
     root: &'a Node,
     source: &'a str,
-    supplies: OnceCell<Vec<Supply>>,
+    found: OnceCell<Found>,
 }
 
 impl<'a> FeatureProviders<'a> {
-    pub(super) fn new(root: &'a Node, source: &'a str) -> Self {
-        Self { root, source, supplies: OnceCell::new() }
+    pub(in super::super) fn new(root: &'a Node, source: &'a str) -> Self {
+        Self { root, source, found: OnceCell::new() }
     }
 
     /// Whether a module import or a sub of the file supplies `feature` at `offset`.
-    pub(super) fn supplies(&self, feature: &str, offset: usize) -> bool {
-        self.supplies
+    pub(in super::super) fn supplies(&self, feature: &str, offset: usize) -> bool {
+        self.found
             .get_or_init(|| {
-                let mut found = Vec::new();
-                collect(self.root, self.source, self.root.location.end, &mut found);
+                let mut found = Found::default();
+                collect(self.root, self.source, usize::MAX, &mut found);
                 found
             })
-            .iter()
-            .any(|supply| {
-                supply.start <= offset && offset < supply.end && supply.features.contains(&feature)
-            })
+            .supplies(feature, offset)
     }
 }
 
-fn collect(node: &Node, source: &str, block_end: usize, found: &mut Vec<Supply>) {
+fn collect(node: &Node, source: &str, block_end: usize, found: &mut Found) {
     let block_end = match &node.kind {
         NodeKind::Block { .. } => node.location.end,
         _ => block_end,
     };
+    let start = node.location.start;
     match &node.kind {
-        NodeKind::Use { module, args, .. } => {
-            let text = source.get(node.location.start..node.location.end).unwrap_or_default();
-            if let Some((features, reach)) = supplied_by_use(module, args, text)
-                && !features.is_empty()
-            {
-                let end = if reach == Reach::Block { block_end } else { usize::MAX };
-                found.push(Supply { features, start: node.location.end, end });
+        NodeKind::Package { name, block, .. } => {
+            let end = if block.is_some() { node.location.end } else { block_end };
+            found.packages.push(PackageRegion { name: name.clone(), start, end });
+        }
+        NodeKind::Class { name, body, .. } => {
+            // The `class` keyword itself is still in the enclosing package.
+            let end = node.location.end;
+            let body = body.location.start;
+            found.packages.push(PackageRegion { name: name.clone(), start: body, end });
+            if found.supplies(CLASS_SIGNATURES, start) {
+                found.add(vec!["signatures"], start, end, None);
+            }
+            if found.supplies(CLASS_TRY, start) {
+                found.add(vec!["try"], start, end, Some(name.clone()));
             }
         }
-        // `sub try (&;@) { ... }`: the file calls its own function.
-        NodeKind::Subroutine { name: Some(name), .. } => {
-            let features = replaceable_keywords(std::slice::from_ref(&name.as_str()));
-            if !features.is_empty() {
-                found.push(Supply { features, start: 0, end: usize::MAX });
+        // The parser has no `class Name;` form and leaves an error in its place.
+        // It is the only sign that a class may last to the end of the block.
+        NodeKind::Error { .. } if found.supplies(CLASS_SIGNATURES, start) => {
+            found.add(vec!["signatures"], start, block_end, None);
+        }
+        NodeKind::Use { module, args, .. } => {
+            let text = source.get(start..node.location.end).unwrap_or_default();
+            if let Some(imports) = supplied_by_use(module, args, text) {
+                let package = found.package_at(start).to_string();
+                found.add(imports.block, node.location.end, block_end, None);
+                found.add(imports.package, node.location.end, usize::MAX, Some(package));
             }
+        }
+        // `sub try (&;@) { ... }`: the package calls its own function.
+        NodeKind::Subroutine { name: Some(name), .. } => {
+            let package = found.package_at(start).to_string();
+            found.add(replaceable_keywords(&[name.as_str()]), 0, usize::MAX, Some(package));
         }
         _ => {}
     }
     node.for_each_child(|child| collect(child, source, block_end, found));
 }
 
-fn supplied_by_use(
-    module: &str,
-    args: &[String],
-    text: &str,
-) -> Option<(Vec<&'static str>, Reach)> {
+fn supplied_by_use(module: &str, args: &[String], text: &str) -> Option<Imports> {
     // `use Module ();` never calls `import`. The parser drops the empty list.
     let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
     if compact.trim_end_matches(';').ends_with("()") {
@@ -154,34 +231,33 @@ fn supplied_by_use(
         return None;
     }
     if words.contains(&"-signatures") {
-        return Some((vec!["signatures"], Reach::Block));
+        return Some(Imports::block(vec!["signatures"]));
     }
-    Some((replaceable_keywords(&words), Reach::File))
+    Some(Imports::package(replaceable_keywords(&words)))
 }
 
 /// What a module with a known `import` supplies, or `None` for other modules.
-fn known_module(
-    name: &str,
-    version: Option<&str>,
-    words: &[&str],
-) -> Option<(Vec<&'static str>, Reach)> {
+fn known_module(name: &str, version: Option<&str>, words: &[&str]) -> Option<Imports> {
     let features = match name {
         // Plain exporters: `try` is a function in the importing package.
         "Try::Tiny"
         | "Try::Tiny::Retry"
+        | "Try::Tiny::ByClass"
         | "Try::Catch"
         | "Try::Lite"
         | "Try"
         | "Exception::Class::TryCatch" => {
             let imported = words.is_empty()
                 || words.iter().any(|word| *word == "try" || word.starts_with(':'));
-            return Some((if imported { vec!["try"] } else { vec![] }, Reach::File));
+            return Some(Imports::package(if imported { vec!["try"] } else { vec![] }));
         }
         "Error" => {
             let imported = words.iter().any(|word| matches!(*word, "try" | ":try"));
-            return Some((if imported { vec!["try"] } else { vec![] }, Reach::File));
+            return Some(Imports::package(if imported { vec!["try"] } else { vec![] }));
         }
-        "Perl6::Say" | "Say::Compat" => return Some((vec!["say"], Reach::File)),
+        "Perl6::Say" => return Some(Imports::package(vec!["say"])),
+        // Enables the feature on Perl 5.10 and later.
+        "Say::Compat" => vec!["say"],
 
         // Keyword plugins and source filters.
         "TryCatch"
@@ -193,8 +269,7 @@ fn known_module(
         "syntax" if words.contains(&"try") => vec!["try"],
         "Syntax::Keyword::Defer" | "Feature::Compat::Defer" => vec!["defer"],
         "Feature::Compat::Class" => vec!["class"],
-        // Its `class` keyword also imports `signatures` for the class body.
-        "Object::Pad" => vec!["class", "signatures"],
+        "Object::Pad" => vec!["class", CLASS_SIGNATURES],
         "MooseX::Declare" => vec!["class", "try"],
         "Switch" if words.iter().any(|word| word.eq_ignore_ascii_case("perl6")) => vec!["switch"],
         "Syntax::Infix::Smartmatch" => vec![INFIX_SMARTMATCH],
@@ -205,17 +280,30 @@ fn known_module(
         "common::sense" => vec!["say", "state", "switch"],
         "experimentals" => ALL_FEATURES.to_vec(),
         "stable" => ALL_FEATURES.into_iter().filter(|name| words.contains(name)).collect(),
-        "Catmandu::Sane" | "latest" => features_enabled_by_version(PerlVersion::new(5, 10)),
+        // Imports the bundle of the Perl that runs it, which may be a recent one.
+        "latest" => {
+            let mut features = features_enabled_by_version(PerlVersion::new(5, 10));
+            features.extend(features_enabled_by_version(PerlVersion::new(5, 40)));
+            features
+        }
+        // Also exports the functions of Try::Tiny::ByClass.
+        "Catmandu::Sane" => {
+            return Some(Imports {
+                block: features_enabled_by_version(PerlVersion::new(5, 10)),
+                package: vec!["try"],
+            });
+        }
         "Moops" => {
             let mut features = features_enabled_by_version(PerlVersion::new(5, 14));
-            features.push("class");
+            features.extend(["class", CLASS_TRY]);
             features
         }
         "Modern::Perl" => modern_perl_features(version.or(words.first().copied())),
         "perl5i::1" | "perl5i::2" | "perl5i::latest" => {
-            let mut features = features_enabled_by_version(PerlVersion::new(5, 10));
-            features.push("try");
-            features
+            return Some(Imports {
+                block: features_enabled_by_version(PerlVersion::new(5, 10)),
+                package: vec!["try"],
+            });
         }
         // `Mojo::Base::import` returns at once without a flag or parent class.
         "Mojo::Base" if words.is_empty() => vec![],
@@ -228,7 +316,7 @@ fn known_module(
         }
         _ => return None,
     };
-    Some((features, Reach::Block))
+    Some(Imports::block(features))
 }
 
 /// The bundle that `use Modern::Perl 'YEAR'` imports.
@@ -326,8 +414,15 @@ mod tests {
             "use 5.008001;\nuse Mojo::Base -strict;\nsay 'hello';\n",
             "use 5.014;\nuse Syntax::Keyword::Defer;\n{ defer { f() } g(); }\n",
             "use 5.018;\nuse Object::Pad;\nclass Point { sub f ($x) { $x } }\n",
+            "use 5.018;\nuse Object::Pad;\nclass Point;\nsub f ($x) { $x }\n",
+            "use 5.010;\nuse Catmandu::Sane;\ntry { f() } catch { 1 };\n",
+            "use 5.010;\nuse Moops;\nclass Foo { sub f { try { g() } catch { 1 }; } }\n",
+            "use latest;\nsub f ($x) { $x }\n",
+            "package Lg;\nuse 5.008001;\nsub say { print @_ }\nsay('x');\n",
+            "use 5.008001;\npackage A1;\nuse Perl6::Say;\npackage B1;\npackage A1;\nsay 'x';\n",
             "use 5.018;\nuse Feature::Compat::Class;\nclass Point { }\n",
             "use 5.042;\nuse Syntax::Infix::Smartmatch;\nmy $r = $x ~~ $y;\n",
+            "use 5.010;\nsub class { 1 }\nclass Point { }\n",
             "use 5.010;\nuse builtin::compat;\nmy $x = builtin::true();\n",
         ] {
             let found = messages(source);
@@ -359,6 +454,16 @@ mod tests {
             ("use 5.008001;\nuse Perl6::Say ();\nsay 'hello';\n", "'say'"),
             ("use 5.008001;\nuse Mojo::Base;\nsay 'hello';\n", "'say'"),
             ("use 5.008001;\nuse Try::Tiny;\nsay 'hello';\n", "'say'"),
+            ("use 5.008001;\npackage A1;\nuse Perl6::Say;\npackage B1;\nsay 'x';\n", "'say'"),
+            ("use 5.008001;\npackage A1 { use Perl6::Say; }\nsay 'x';\n", "'say'"),
+            ("use 5.008001;\npackage Lg;\nsub say { 1 }\npackage main;\nsay 'x';\n", "'say'"),
+            (
+                "use 5.010;\npackage A1;\nuse Try::Tiny;\npackage B1;\ntry { f() } catch { 1 };\n",
+                "try/catch",
+            ),
+            ("use 5.010;\nuse Moops;\ntry { f() } catch ($e) { }\n", "try/catch"),
+            ("use Object::Pad;\nsub f ($x) { $x }\n", "signatures"),
+            ("use Object::Pad;\nclass Point { }\nsub f ($x) { $x }\n", "signatures"),
             ("use 5.008001;\nuse Perl6::Say;\nstate $x = 1;\n", "'state'"),
         ] {
             let found = messages(source);

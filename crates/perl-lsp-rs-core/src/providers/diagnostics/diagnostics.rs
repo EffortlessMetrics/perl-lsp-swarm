@@ -19,6 +19,7 @@ use super::lints::common_mistakes::check_common_mistakes;
 use super::lints::deprecated::check_deprecated_syntax;
 use super::lints::duplicate_hash_keys::check_duplicate_hash_keys;
 use super::lints::eval_error_flow::check_eval_error_flow;
+use super::lints::feature_providers::FeatureProviders;
 use super::lints::ffi_checklib::check_ffi_checklib;
 use super::lints::goto_label::check_goto_labels;
 use super::lints::loop_control_label::check_loop_control_labels;
@@ -723,11 +724,19 @@ impl DiagnosticsProvider {
             // is not deep-cloned (two `String`s per issue) on every
             // evaluation, which is the cost sharing the analysis is meant to
             // remove rather than relocate.
-            diagnostics.extend(scope_issues_to_diagnostics_with_semantics_ref(
+            let mut scope_diagnostics = scope_issues_to_diagnostics_with_semantics_ref(
                 analysis.scope_issues(),
                 file_id,
                 semantic_queries,
-            ));
+            );
+            // The scope pass reports `say` in a file with no version. Like the
+            // version lint, it must accept a `say` that a loaded module supplies.
+            let feature_providers = FeatureProviders::new(ast, source);
+            scope_diagnostics.retain(|diagnostic| {
+                diagnostic.code.as_deref() != Some(DiagnosticCode::VersionIncompatFeature.as_str())
+                    || !feature_providers.supplies("say", diagnostic.range.0)
+            });
+            diagnostics.extend(scope_diagnostics);
 
             // Detect heredoc anti-patterns
             let heredoc_diags = super::heredoc_antipatterns::detect_heredoc_antipatterns(source);
