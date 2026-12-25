@@ -1425,3 +1425,20 @@ fn native_formatter_keeps_the_alignment_of_a_continued_statement() {
     let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
     assert_eq!(result.formatted, source);
 }
+
+#[test]
+fn native_formatter_keeps_spacing_that_selects_a_comparator() {
+    for source in [
+        "my @a = sort $cmp -1,2;\n",
+        "my @a = sort $cmp .5,2;\n",
+        "my @a = sort($cmp -1,2);\n",
+        "system($shell -1,2);\n",
+    ] {
+        let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
+        assert_eq!(result.formatted, source);
+    }
+    assert_eq!(
+        format_to_fixed_point("my @a = sort $x-1,2;\n", &FormatConfig::default()),
+        "my @a = sort $x - 1, 2;\n"
+    );
+}

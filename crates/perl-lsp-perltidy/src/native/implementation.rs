@@ -128,7 +128,7 @@ impl NativeFormatter {
         // are literal bytes, not code: never reindent them and never let
         // their contents move the block stack.
         let literal_lines = preserve_region_lines(source);
-        let line_statements = line_statements(source);
+        let line_statements = line_statements(source, &newline_line_starts(source));
 
         for (line_index, line) in source.split_inclusive('\n').enumerate() {
             processed_lines = processed_lines.saturating_add(1);
@@ -240,7 +240,7 @@ impl NativeFormatter {
         let mut indent_stack: Vec<String> = Vec::new();
         let unit = indent_unit(config);
         let literal_lines = preserve_region_lines(source);
-        let line_statements = line_statements(source);
+        let line_statements = line_statements(source, &newline_line_starts(source));
 
         for (line_index, line) in source.split_inclusive('\n').enumerate() {
             processed_lines = processed_lines.saturating_add(1);
@@ -566,12 +566,41 @@ pub(super) enum LineStatement {
     Continued,
 }
 
-/// The [`LineStatement`] of every line that is not [`LineStatement::Whole`].
-pub(super) fn line_statements(source: &str) -> std::collections::HashMap<usize, LineStatement> {
+/// Byte offsets at which the lines of `source` start, counting only `\n` as a
+/// line ending, as the formatting walks do.
+fn newline_line_starts(source: &str) -> Vec<usize> {
+    std::iter::once(0).chain(source.match_indices('\n').map(|(index, _)| index + 1)).collect()
+}
+
+/// Whether a `{` after a token of this kind opens a hash or a subscript, so
+/// that its `}` ends an expression and not a statement.
+///
+/// Tokens alone do not settle every brace. The others count as blocks.
+fn opens_expression_brace(previous: perl_parser_core::TokenKind) -> bool {
     use perl_parser_core::TokenKind;
 
-    let line_starts: Vec<usize> =
-        std::iter::once(0).chain(source.match_indices('\n').map(|(index, _)| index + 1)).collect();
+    matches!(
+        previous,
+        TokenKind::Return
+            | TokenKind::Assign
+            | TokenKind::Comma
+            | TokenKind::FatArrow
+            | TokenKind::Arrow
+            | TokenKind::LeftParen
+            | TokenKind::LeftBracket
+    )
+}
+
+/// The [`LineStatement`] of every line that is not [`LineStatement::Whole`].
+///
+/// `line_starts` holds the byte offset of each line, so the caller chooses
+/// which line endings count. It must begin with 0.
+pub(super) fn line_statements(
+    source: &str,
+    line_starts: &[usize],
+) -> std::collections::HashMap<usize, LineStatement> {
+    use perl_parser_core::TokenKind;
+
     let line_of = |offset: usize| line_starts.partition_point(|start| *start <= offset) - 1;
     // `:` ends a statement label.
     let ends_statement = |kind: TokenKind| {
@@ -583,15 +612,17 @@ pub(super) fn line_statements(source: &str) -> std::collections::HashMap<usize, 
 
     let mut statements = std::collections::HashMap::new();
     let mut stream = perl_parser_core::TokenStream::new(source);
-    let mut previous: Option<(TokenKind, usize)> = None;
+    // The kind and line of the last token, and whether a statement ends there.
+    let mut previous: Option<(TokenKind, usize, bool)> = None;
+    // For every open `{`, whether it belongs to an expression.
+    let mut expression_braces = Vec::new();
     while let Ok(token) = stream.next() {
         if token.kind() == TokenKind::Eof {
             break;
         }
         let line = line_of(token.start());
-        if let Some((kind, previous_line)) = previous
+        if let Some((_, previous_line, false)) = previous
             && previous_line != line
-            && !ends_statement(kind)
         {
             if token.kind() == TokenKind::RightBrace {
                 statements.entry(previous_line).or_insert(LineStatement::Unterminated);
@@ -599,7 +630,20 @@ pub(super) fn line_statements(source: &str) -> std::collections::HashMap<usize, 
                 statements.insert(line, LineStatement::Continued);
             }
         }
-        previous = Some((token.kind(), line_of(token.end().saturating_sub(1).max(token.start()))));
+        let closes_expression = match token.kind() {
+            TokenKind::LeftBrace => {
+                expression_braces
+                    .push(previous.is_some_and(|(kind, ..)| opens_expression_brace(kind)));
+                false
+            }
+            TokenKind::RightBrace => expression_braces.pop().unwrap_or(false),
+            _ => false,
+        };
+        previous = Some((
+            token.kind(),
+            line_of(token.end().saturating_sub(1).max(token.start())),
+            ends_statement(token.kind()) && !closes_expression,
+        ));
     }
     statements
 }
@@ -1917,7 +1961,7 @@ fn format_simple_list_operator_tokens(
         return Some(format!("{};", operator.text));
     }
     let first_argument = 1 + usize::from(tokens[1].kind() == TokenKind::LeftParen);
-    if may_read_as_filehandle(tokens, first_argument) {
+    if may_read_as_indirect_object(tokens, first_argument) {
         return None;
     }
     // A second bare identifier/variable argument would be the filehandle
@@ -1926,14 +1970,22 @@ fn format_simple_list_operator_tokens(
     Some(format!("{} {};", operator.text, args.join(", ")))
 }
 
-/// Whether the first argument of `print`, `printf`, or `say`, at `first`, is a
-/// scalar or bareword that Perl may take for a filehandle because of the
-/// spacing after it.
+/// Builtins that accept a scalar in front of their list without a comma: the
+/// filehandle of `print`, the comparator of `sort`, the program of `exec`.
+fn takes_indirect_object(token: &perl_parser_core::Token) -> bool {
+    matches!(token.text.as_ref(), "print" | "printf" | "say" | "sort" | "system" | "exec")
+}
+
+/// Whether the first argument of an operator that
+/// [takes an indirect object](takes_indirect_object), at `first`, is a scalar
+/// or bareword that Perl may take for that object because of the spacing after
+/// it.
 ///
 /// `print $fh -1` prints `-1` to `$fh`, while `print $fh - 1` prints a
 /// difference; `printf OUT ("x")` prints to `OUT`, while `printf OUT("x")`
-/// calls it. The tokens are the same, so respacing would change the program.
-fn may_read_as_filehandle(tokens: &[perl_parser_core::Token], first: usize) -> bool {
+/// calls it. `sort $cmp -1, 2` sorts with `$cmp`, while `sort $cmp - 1, 2`
+/// sorts a difference. The tokens are the same, so respacing would change the program.
+fn may_read_as_indirect_object(tokens: &[perl_parser_core::Token], first: usize) -> bool {
     use perl_parser_core::TokenKind;
 
     let after_first = match format_variable_tokens(tokens, first) {
@@ -2404,6 +2456,7 @@ fn format_list_operator_expression_tokens(
         let block = format_simple_items(tokens, start + 2, close, &config, 0)?.join(", ");
         (format!("{} {{ {block} }}", operator.text), close + 1)
     } else if is_prefix_operator(operator)
+        && !(takes_indirect_object(operator) && may_read_as_indirect_object(tokens, start + 1))
         && (format_variable_tokens(tokens, start + 1).is_some() || is_prefix_operator(operand))
     {
         (operator.text.to_string(), start + 1)
@@ -2537,9 +2590,7 @@ fn format_simple_call_tokens(
     {
         return None;
     }
-    if matches!(name.text.as_ref(), "print" | "printf" | "say")
-        && may_read_as_filehandle(tokens, start + 2)
-    {
+    if takes_indirect_object(name) && may_read_as_indirect_object(tokens, start + 2) {
         return None;
     }
 
