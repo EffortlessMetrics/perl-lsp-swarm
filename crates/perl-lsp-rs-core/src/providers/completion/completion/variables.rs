@@ -11,6 +11,7 @@
 use super::lexical_visibility::{admit, select_exact_identities};
 use super::scope_distance::compute_scope_sort_key;
 use super::{context::CompletionContext, items::CompletionItem, items::InsertTextFormat};
+use crate::providers::completion_item::CompletionItemLabelDetails;
 use perl_semantic_analyzer::symbol::{ScopeId, Symbol, SymbolKind, SymbolTable};
 use std::borrow::Cow;
 
@@ -133,6 +134,122 @@ pub fn add_variable_completions(
             completions.push(item);
         }
     }
+
+    if context.prefix.starts_with('$') {
+        add_element_completions(completions, context, symbol_table, source, edit_end);
+    }
+}
+
+/// Offer `$name` for the elements of a visible `@name` or `%name`.
+///
+/// Perl spells one element with the scalar sigil (`$config{path}`,
+/// `$lines[0]`), so a container is as much a completion of `$co` as a scalar
+/// is. Only the name is inserted: the subscript is still to be typed, or
+/// already follows the cursor. A `[` or `{` that does follow decides which
+/// container is meant, and then outranks a scalar of the same name.
+fn add_element_completions(
+    completions: &mut Vec<CompletionItem>,
+    context: &CompletionContext,
+    symbol_table: &SymbolTable,
+    source: &str,
+    edit_end: usize,
+) {
+    let name_prefix = context.prefix.trim_start_matches('$');
+    let following = source.get(edit_end..).and_then(|rest| rest.chars().next());
+
+    for (kind, open, subscript) in
+        [(SymbolKind::array(), '[', "[…]"), (SymbolKind::hash(), '{', "{…}")]
+    {
+        let sort_tier = match following {
+            Some(next) if next == open => '1',
+            Some('[' | '{') => continue,
+            _ => '2',
+        };
+        let container_sigil = kind.sigil().unwrap_or("");
+
+        for (name, description) in ELEMENT_SPECIAL_VARIABLES {
+            if name.starts_with(container_sigil) && name[1..].starts_with(name_prefix) {
+                completions.push(element_item(
+                    context,
+                    edit_end,
+                    &name[1..],
+                    name,
+                    subscript,
+                    format!("{sort_tier}z_{name}"),
+                    Some(Cow::Borrowed(description)),
+                ));
+            }
+        }
+
+        for (name, symbols) in &symbol_table.symbols {
+            if !name.starts_with(name_prefix) {
+                continue;
+            }
+            let selected = admitted_symbols(
+                symbol_table,
+                context.cursor_scope_id,
+                context.position,
+                symbols.iter().filter(|symbol| symbol.kind == kind),
+            );
+            for symbol in selected {
+                // `$name` alone already names a visible scalar; only a
+                // following subscript proves that the container is meant.
+                if sort_tier == '2'
+                    && completions.iter().any(|item| item.label.strip_prefix('$') == Some(name))
+                {
+                    continue;
+                }
+                let scope_sort_key =
+                    compute_scope_sort_key(symbol_table, context.cursor_scope_id, symbol.scope_id);
+                completions.push(element_item(
+                    context,
+                    edit_end,
+                    name,
+                    &format!("{container_sigil}{name}"),
+                    subscript,
+                    format!("{sort_tier}{scope_sort_key}_{name}"),
+                    symbol.documentation.clone().map(Cow::Owned),
+                ));
+            }
+        }
+    }
+}
+
+/// Predefined containers whose elements are everyday Perl.
+const ELEMENT_SPECIAL_VARIABLES: &[(&str, &str)] = &[
+    ("@ARGV", "Command-line arguments to the script"),
+    ("%ENV", "Environment variables (read/write)"),
+    ("%INC", "Map of loaded module file paths keyed by module name"),
+    ("%SIG", "Signal handlers keyed by signal name"),
+];
+
+fn element_item(
+    context: &CompletionContext,
+    edit_end: usize,
+    name: &str,
+    container: &str,
+    subscript: &str,
+    sort_text: String,
+    documentation: Option<Cow<'static, str>>,
+) -> CompletionItem {
+    let label = format!("${name}");
+    CompletionItem {
+        label: Cow::Owned(label.clone()),
+        kind: super::items::CompletionItemKind::Variable,
+        detail: Some(Cow::Owned(format!("element of {container}"))),
+        documentation,
+        insert_text: Some(Cow::Owned(label.clone())),
+        sort_text: Some(Cow::Owned(sort_text)),
+        filter_text: Some(Cow::Owned(label)),
+        additional_edits: vec![],
+        text_edit_range: Some((context.prefix_start, edit_end)),
+        commit_characters: None,
+        insert_text_format: InsertTextFormat::PlainText,
+        label_details: Some(CompletionItemLabelDetails {
+            detail: Some(subscript.to_string()),
+            description: Some(container.to_string()),
+        }),
+    }
 }
 
 /// Add special Perl variables
@@ -226,7 +343,9 @@ pub fn add_special_variables(
                 detail: Some(Cow::Borrowed("special variable")),
                 documentation: Some(Cow::Owned(description.to_string())),
                 insert_text: Some(Cow::Owned(var.to_string())),
-                sort_text: Some(Cow::Owned(format!("0_{}", var))), // Special vars have highest priority
+                // A bare sigil lists the document's own variables first (#11858);
+                // the forty punctuation variables follow.
+                sort_text: Some(Cow::Owned(format!("3_{}", var))),
                 filter_text: Some(Cow::Owned(var.to_string())),
                 additional_edits: vec![],
                 text_edit_range: Some((context.prefix_start, context.suffix_end)),
@@ -323,6 +442,115 @@ mod tests {
             documentation: None,
             attributes: vec![],
         }
+    }
+
+    /// Items offered at `|` in `marked`, in display order.
+    fn offered(marked: &str) -> Vec<CompletionItem> {
+        let position = marked.find('|').unwrap_or(marked.len());
+        let source = marked.replacen('|', "", 1);
+        let ast = perl_tdd_support::must(perl_parser_core::Parser::new(&source).parse());
+        crate::providers::completion::CompletionProvider::new_with_index_and_source(
+            &ast, &source, None,
+        )
+        .get_completions(&source, position)
+    }
+
+    fn labels(items: &[CompletionItem]) -> Vec<&str> {
+        items.iter().map(|item| item.label.as_ref()).collect()
+    }
+
+    #[test]
+    fn elements_of_visible_containers_complete_with_the_scalar_sigil() {
+        let declared = "my %config = (a => 1);\nmy @cones = (1);\n";
+        for (typed, expected) in [
+            ("print $co|;\n", vec!["$cones", "$config"]),
+            ("print $co|{a};\n", vec!["$config"]),
+            ("print $co|[0];\n", vec!["$cones"]),
+            ("print \"$co|{a}\";\n", vec!["$config"]),
+            ("print @co|;\n", vec!["@cones"]),
+        ] {
+            let items = offered(&format!("{declared}{typed}"));
+            let mut found = labels(&items);
+            found.sort_unstable();
+            let mut expected = expected;
+            expected.sort_unstable();
+            assert_eq!(found, expected, "{typed}");
+        }
+    }
+
+    #[test]
+    fn element_completion_replaces_the_whole_name_and_keeps_the_subscript() {
+        let marked = "my %config;\nprint $co|nf{a};\n";
+        let items = offered(marked);
+        assert_eq!(labels(&items), ["$config"]);
+        let (start, end) = perl_tdd_support::must_some(items[0].text_edit_range);
+        let source = marked.replacen('|', "", 1);
+        assert_eq!(&source[start..end], "$conf");
+        assert_eq!(items[0].insert_text.as_deref(), Some("$config"));
+        let details = perl_tdd_support::must_some(items[0].label_details.clone());
+        assert_eq!(details.detail.as_deref(), Some("{…}"));
+        assert_eq!(details.description.as_deref(), Some("%config"));
+    }
+
+    #[test]
+    fn a_scalar_of_the_same_name_is_listed_once_as_itself() {
+        let items = offered("my $row = 1; my @row = (1);\nprint $ro|;\n");
+        assert_eq!(labels(&items), ["$row"]);
+        assert!(items[0].label_details.is_none(), "{:?}", items[0]);
+    }
+
+    #[test]
+    fn out_of_scope_and_later_containers_offer_no_elements() {
+        assert!(offered("sub f { my %config; }\nprint $co|;\nmy @cones;\n").is_empty());
+    }
+
+    #[test]
+    fn predefined_containers_offer_elements() {
+        assert_eq!(labels(&offered("print $EN|{HOME};\n")), ["$ENV"]);
+        assert_eq!(labels(&offered("print $ARG|;\n")), ["$ARGV"]);
+        assert!(offered("print $EN|[0];\n").is_empty());
+    }
+
+    #[test]
+    fn a_bare_sigil_lists_own_variables_before_punctuation() {
+        let items = offered("my $total = 1; my %seen;\nprint $|;\n");
+        assert_eq!(&labels(&items)[..2], ["$total", "$seen"]);
+        assert!(labels(&items).contains(&"$!"));
+    }
+
+    #[test]
+    fn a_function_is_offered_after_a_closed_package_block() {
+        for declaration in ["package Foo;", "package Foo; use Moo;"] {
+            let items = offered(&format!(
+                "sub run_for {{ 1 }}\n{{\n    {declaration}\n    sub run_foo {{ 1 }}\n}}\n\
+                 sub run_fast {{ 1 }}\nrun_f|\n"
+            ));
+            let labels = labels(&items);
+            for name in ["run_for", "run_fast"] {
+                assert!(labels.contains(&name), "{declaration} {labels:?}");
+            }
+            assert!(!labels.contains(&"run_foo"), "{declaration} {labels:?}");
+        }
+        // Still inside the block, the block's own package is current.
+        let items = offered(
+            "sub run_for { 1 }\n{\n    package Foo;\n    sub run_foo { 1 }\n    run_f|;\n}\n",
+        );
+        assert_eq!(labels(&items), ["run_foo"]);
+    }
+
+    #[test]
+    fn elsif_variables_are_offered_only_inside_their_block() {
+        let source = |second: &str, last: &str| {
+            format!(
+                "if (my $value0 = f()) {{ my $value1; }}\nelsif (1) {{ my $value2; }}\n\
+                 elsif (2) {{ my $value3; {second} }}\nelse {{ my $value4; {last} }}\n"
+            )
+        };
+        let second = offered(&source("$valu|;", ""));
+        // `my` in the `if` condition stays visible in every later branch.
+        assert_eq!(labels(&second), ["$value3", "$value0"]);
+        let last = offered(&source("", "$valu|;"));
+        assert_eq!(labels(&last), ["$value4", "$value0"]);
     }
 
     #[test]
