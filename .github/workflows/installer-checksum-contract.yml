@@ -26,7 +26,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 
       - name: Parse shell sources
-        run: bash -n scripts/install.sh scripts/tests/test-installer-checksum-required.sh scripts/tests/test-installer-archive-safety.sh scripts/tests/test-installer-product-unit-promotion.sh scripts/tests/test-installer-verify-install.sh scripts/tests/test-install-version-transition.sh
+        run: bash -n scripts/install.sh scripts/tests/test-installer-checksum-required.sh scripts/tests/test-installer-archive-safety.sh scripts/tests/test-installer-product-unit-promotion.sh scripts/tests/test-installer-verify-install.sh
 
       - name: Run checksum negative controls
         run: bash scripts/tests/test-installer-checksum-required.sh
@@ -64,12 +64,12 @@ jobs:
           PERL_LSP_REQUIRE_TAR_PROFILES: '1'
         run: bash scripts/tests/test-installer-archive-safety.sh
 
+      # #5903: install, upgrade and go back, as a user of v0.17.0 would.
+      - name: Run upgrade and rollback controls
+        run: bash scripts/tests/test-install-version-transition.sh
+
       - name: Run product-unit promotion controls
         run: bash scripts/tests/test-installer-product-unit-promotion.sh
 
       - name: Run verify-install fail-closed controls
         run: bash scripts/tests/test-installer-verify-install.sh
-
-      # #5903: install, upgrade and go back, as a user of v0.17.0 would.
-      - name: Run upgrade and rollback controls
-        run: bash scripts/tests/test-install-version-transition.sh
