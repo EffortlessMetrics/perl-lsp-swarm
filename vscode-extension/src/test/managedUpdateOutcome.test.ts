@@ -32,6 +32,7 @@ function baseFacts(overrides: Record<string, unknown> = {}) {
     localBinaryPresent: true,
     scopedStateKey: SCOPED_KEY,
     lastCheckMs: 0,
+    extensionVersionUnchecked: false,
     nowMs: NOW,
     ...overrides,
   };

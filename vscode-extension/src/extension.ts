@@ -1389,7 +1389,7 @@ async function runExtensionActivation(
       // guard reads the compatibility-scoped key, so a recent background
       // check silently no-op'd this command for up to a day. `force` bypasses
       // the interval guards and reports the outcome to the user.
-      await downloader.checkForUpdateSilent(true);
+      await downloader.checkForUpdateSilent(true, currentServerPath);
     },
   });
   // Onboarding/What's New and support surfaces are intentionally usable after
@@ -1849,7 +1849,7 @@ async function startLanguageServerOnDemand(context: vscode.ExtensionContext): Pr
   // Gherkin-only session no longer downloads a server it will never launch.
   if (vscode.workspace.isTrusted) {
     const updateDownloader = new BinaryDownloader(context, outputChannel);
-    updateDownloader.checkForUpdateSilent().catch((err: unknown) => {
+    updateDownloader.checkForUpdateSilent(false, currentServerPath).catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
       outputChannel.error(`[update-check] Error: ${msg}`);
     });
