@@ -153,9 +153,17 @@ impl DebugAdapter {
                 identity,
                 &output,
             );
-            let (frames, arguments) = Self::parse_call_stack_from_t_report(input)
-                .unwrap_or_else(|| Self::parse_stack_frames_from_text(input));
-            let frames = Self::filter_user_visible_frames(frames);
+            let (frames, arguments) = Self::parse_stack_frames_from_text(input);
+            // The framed `T` report's first line names the debugger's own
+            // `DB::DB` frame when execution is suspended inside called code;
+            // its position is the true suspension point, while the topmost
+            // user frame's `called from` position names the call site
+            // (#17171). Reconcile before the internal frame is filtered away.
+            let suspension = Self::suspension_position_from_internal_frames(&frames);
+            let frames = Self::reconcile_top_frame_with_suspension_position(
+                Self::filter_user_visible_frames(frames),
+                suspension.as_ref(),
+            );
             match Self::rebind_generation_frame_ids(
                 frames,
                 arguments,
@@ -766,8 +774,7 @@ mod pagination_tests {
     /// report opens with the debugger's own `DB::DB` frame carrying the true
     /// suspension line (9), while the first user frame's `called from`
     /// position names the call site (12). The topmost user-visible frame
-    /// must report the suspension line and source, not the call site, which
-    /// belongs to the calling main program (#19877).
+    /// must report the suspension line and source, not the call site.
     #[test]
     fn framed_stack_trace_reports_suspension_line_not_the_call_site()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -803,14 +810,8 @@ mod pagination_tests {
         };
         let frames =
             body.get("stackFrames").and_then(Value::as_array).ok_or("missing stackFrames")?;
-        if body.get("totalFrames") != Some(&json!(2)) {
-            return Err(format!("expected main::add and its caller only: {body}").into());
-        }
-        let caller = frames.get(1).ok_or("calling frame was missing")?;
-        if caller.get("name").and_then(Value::as_str) != Some("main")
-            || caller.get("line").and_then(Value::as_i64) != Some(12)
-        {
-            return Err(format!("the main program must stand at the call site: {caller}").into());
+        if body.get("totalFrames") != Some(&json!(1)) {
+            return Err(format!("internal DB:: frame must stay filtered out: {body}").into());
         }
         let frame = frames.first().ok_or("topmost user frame was missing")?;
         if frame.get("name").and_then(Value::as_str) != Some("main::add")

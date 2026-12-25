@@ -3,8 +3,7 @@
 use super::{
     AstBreakpointValidator, BreakpointValidator, CancelArguments, ContinueResponseBody, DapMessage,
     DebugAdapter, DebugState, GotoArguments, GotoTarget, GotoTargetsArguments,
-    GotoTargetsResponseBody, Instant, ResumeMode, Value, Write, catalog_has_feature, json,
-    lock_or_recover,
+    GotoTargetsResponseBody, ResumeMode, Value, Write, catalog_has_feature, json, lock_or_recover,
 };
 impl DebugAdapter {
     /// Synthetic execution-context id exposed for TCP-attach sessions, which
@@ -161,7 +160,6 @@ impl DebugAdapter {
             let _ = stdin.flush();
             session.state = DebugState::Running;
             session.last_resume_mode = ResumeMode::Continue;
-            *lock_or_recover(&self.resumed_at, "debug_adapter.resumed_at") = Some(Instant::now());
             session.variable_cache.clear();
             session.stack_frames.clear();
             thread_id = session.thread_id;
@@ -230,7 +228,6 @@ impl DebugAdapter {
             let _ = stdin.flush();
             session.state = DebugState::Running;
             session.last_resume_mode = ResumeMode::Next;
-            *lock_or_recover(&self.resumed_at, "debug_adapter.resumed_at") = Some(Instant::now());
             session.variable_cache.clear();
             session.stack_frames.clear();
             let t_id = session.thread_id;
@@ -312,7 +309,6 @@ impl DebugAdapter {
             let _ = stdin.flush();
             session.state = DebugState::Running;
             session.last_resume_mode = ResumeMode::StepIn;
-            *lock_or_recover(&self.resumed_at, "debug_adapter.resumed_at") = Some(Instant::now());
             session.variable_cache.clear();
             session.stack_frames.clear();
             let t_id = session.thread_id;
@@ -372,7 +368,6 @@ impl DebugAdapter {
             let _ = stdin.flush();
             session.state = DebugState::Running;
             session.last_resume_mode = ResumeMode::StepOut;
-            *lock_or_recover(&self.resumed_at, "debug_adapter.resumed_at") = Some(Instant::now());
             session.variable_cache.clear();
             session.stack_frames.clear();
             let t_id = session.thread_id;
@@ -447,54 +442,49 @@ impl DebugAdapter {
             };
         }
 
-        // Deliver pause while the launched-session guard is held, so cleanup
-        // cannot race between the cache clear and the signal. On Unix,
-        // `send_interrupt_signal` does not re-lock the session.
-        //
-        // Windows is refused before any state changes: perl5db only stops a
-        // running program from its `INT` handler, and nothing here can raise
-        // that signal in another process. Bytes written to stdin do not
-        // interrupt; the program or a later prompt would read them as input.
+        // Deliver pause while the launched-session guard is held when possible:
+        // - Windows: write interrupt to debugger stdin under this lock. Do not
+        //   call `send_interrupt_signal` here — it re-locks `self.session` and
+        //   deadlocks on the non-reentrant mutex.
+        // - Unix: SIGINT via `send_interrupt_signal` does not re-lock session,
+        //   so keep the guard across the call to avoid a cleanup race between
+        //   cache clear and signal delivery.
         let (signal_sent, failure_message) = {
             let mut session_guard = lock_or_recover(&self.session, "debug_adapter.session");
             if let Some(ref mut session) = *session_guard {
+                session.variable_cache.clear();
+                session.stack_frames.clear();
                 #[cfg(windows)]
                 {
-                    let _ = session;
-                    (false, "Pause is not supported on Windows; set a breakpoint instead")
+                    let sent = match session.process.stdin.as_mut() {
+                        Some(stdin) => match stdin.write_all(b"\x03\n") {
+                            Ok(()) => {
+                                let _ = stdin.flush();
+                                true
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    "Failed to send interrupt via stdin: {}. \
+                                     Pause delivery failed — session left intact.",
+                                    e
+                                );
+                                false
+                            }
+                        },
+                        None => {
+                            tracing::warn!("No stdin handle for launched session pause");
+                            false
+                        }
+                    };
+                    (sent, "Failed to pause debugger")
                 }
                 #[cfg(unix)]
                 {
-                    session.variable_cache.clear();
-                    session.stack_frames.clear();
-                    // Until the reader has seen perl5db's startup stop, the
-                    // queued `c` would discard the interrupt, and an earlier
-                    // one could kill an interpreter that has no handler yet.
-                    let starting = session.state == DebugState::Running
-                        && session.reader_stop_epoch == 0
-                        && (session.initial_stop_pending
-                            || session.entry_stop_pending
-                            || session.last_resume_mode == ResumeMode::RunToBreakpoint);
-                    if starting {
-                        (false, "The program is still starting; pause again in a moment")
-                    } else {
-                        let sent = self.send_interrupt_signal(session.process.id());
-                        // Tell the reader what the next stop means. Without
-                        // this, a stop outside a breakpoint is skipped while
-                        // the program runs to its first breakpoint (#19878).
-                        if sent && session.state == DebugState::Running {
-                            let repeated = session.last_resume_mode == ResumeMode::Pause;
-                            session.last_resume_mode = ResumeMode::Pause;
-                            if !repeated {
-                                self.repeat_interrupt_lost_to_resume(session.process.id());
-                            }
-                        }
-                        (sent, "Failed to pause debugger")
-                    }
+                    let pid = session.process.id();
+                    (self.send_interrupt_signal(pid), "Failed to pause debugger")
                 }
                 #[cfg(not(any(unix, windows)))]
                 {
-                    let _ = session;
                     (false, "Failed to pause debugger")
                 }
             } else {

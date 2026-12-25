@@ -123,7 +123,6 @@ flip the one constant.
 ## Important Runtime Rules
 
 - The output reader in `debug_adapter/process.rs` is the sole consumer of the debugger control stream.
-- A launch labels everything perl5db prints (`debug_adapter/process/program_output.rs`), so debugger text and program output are told apart by origin, never by what a line looks like. Program stdout has its own reader; stops and program end wait for it.
 - Reader-thread work must not block waiting on output that the same reader must produce.
 - Other threads use framed debugger commands and bounded capture helpers for synchronous queries.
 - Platform-specific process control stays behind `cfg(unix)` / `cfg(windows)`.

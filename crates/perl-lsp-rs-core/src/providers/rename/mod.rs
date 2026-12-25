@@ -710,22 +710,8 @@ mod tests {
     /// Correctness: deeply nested blocks with a variable reference at the innermost level.
     /// The iterative BFS must collect all descendant scopes from the declaration scope.
     /// Uses 50 levels to stay within the parser's MAX_RECURSION_DEPTH of 128.
-    ///
-    /// Unoptimized parsing at this depth overflows libtest's default 2 MiB thread
-    /// stack and aborts the whole suite, so the case runs on a larger one. This
-    /// proves scope collection, not production stack safety (#18537).
     #[test]
-    fn test_collect_descendant_scopes_deep_nesting_correctness() -> std::io::Result<()> {
-        let case = std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn(assert_deeply_nested_rename_reaches_every_scope)?;
-        if let Err(panic) = case.join() {
-            std::panic::resume_unwind(panic);
-        }
-        Ok(())
-    }
-
-    fn assert_deeply_nested_rename_reaches_every_scope() {
+    fn test_collect_descendant_scopes_deep_nesting_correctness() {
         // Build: my $x = 1; if(1){if(1){...50 levels...{$x = 2;}...}}
         let mut code = "my $x = 1;\n".to_string();
         for _ in 0..50 {

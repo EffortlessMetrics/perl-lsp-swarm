@@ -1,9 +1,8 @@
 # E1 case manifest: ground truth + provenance for the precision/recall oracle.
 kind = "gate"
-description = "Zero counted gaps and no guidance receipt; advisory guidance is not required, passes."
-ground_truth = "no-seam"
+description = "Zero counted gaps but no guidance receipt; the missing input blocks."
+ground_truth = "unprovable"
 inputs = ["ripr-plus.json", "repo-exposure.json"]
 base_case = "clean-zero"
 mutation = "comments.json absent"
-mutant_verdict = "dropped-cannot-fail"
-drop_reason = "missing guidance cannot fail at zero counted gaps: guidance is advisory and the raw receipt alone proves the zero count (#19383)"
+mutant_verdict = "kill"
