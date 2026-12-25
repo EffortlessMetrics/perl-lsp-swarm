@@ -239,6 +239,11 @@ pub fn requires_windows_runner(files: &[String]) -> bool {
             // Reader lifecycle fixtures and bounded child cleanup are a
             // demonstrated Windows startup/termination seam (#17757).
             || normalized == "crates/perl-dap/src/debug_adapter/process.rs"
+            // The cmd.exe batch-wrapper path (`.bat`/`.cmd` resolution, the
+            // `/C` payload and its `%NAME%` guard, #17371/#17437) and its
+            // in-crate Windows tests compile only on Windows.
+            || normalized.starts_with("crates/perl-subprocess-runtime/src/os_runtime/")
+            || normalized == "crates/perl-subprocess-runtime/src/tests.rs"
             || normalized.starts_with("crates/perl-uri/")
             || normalized.contains("workspace-index")
             || normalized.contains("workspace_index")
@@ -1286,6 +1291,9 @@ mod tests {
             "crates/perl-dap/src/reload/measurement.rs",
             "crates/perl-dap/src/security/launch_authority.rs",
             "crates/perl-uri/src/fs.rs",
+            "crates/perl-subprocess-runtime/src/os_runtime/invocation.rs",
+            "crates/perl-subprocess-runtime/src/os_runtime/cmd_quote.rs",
+            "crates/perl-subprocess-runtime/src/tests.rs",
             "crates/perl-workspace/src/workspace-index.rs",
             "crates/perl-workspace/src/platform/windows.rs",
             "xtask/tests/release_artifact_size_smoke_script.rs",
@@ -1314,6 +1322,9 @@ mod tests {
             "crates/perl-dap/src/lib.rs".to_string(),
             "crates/perl-dap/src/debug_adapter/protocol.rs".to_string(),
             "crates/perl-dap/src/security/mod.rs".to_string(),
+            // Only the OS runtime and the crate's test module are Windows seams.
+            "crates/perl-subprocess-runtime/src/lib.rs".to_string(),
+            "crates/perl-subprocess-runtime/README.md".to_string(),
         ];
         assert!(!requires_windows_runner(&files));
     }
@@ -1807,6 +1818,26 @@ mod tests {
             let output = classify_files(&[file.to_string()], &metadata, "/workspace")?;
             assert!(output.platform_overrides.windows_runner, "{file} must execute on Windows");
             assert_eq!(output.platform_overrides.windows_test_crates, expected, "{file}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn classify_cmd_guard_selects_subprocess_runtime_for_windows_smoke() -> Result<()> {
+        let metadata =
+            fake_metadata(&[("perl-subprocess-runtime", "crates/perl-subprocess-runtime")]);
+        for file in [
+            "crates/perl-subprocess-runtime/src/os_runtime/invocation.rs",
+            "crates/perl-subprocess-runtime/src/os_runtime/cmd_quote.rs",
+            "crates/perl-subprocess-runtime/src/tests.rs",
+        ] {
+            let output = classify_files(&[file.to_string()], &metadata, "/workspace")?;
+            assert!(output.platform_overrides.windows_runner, "{file} must execute on Windows");
+            assert_eq!(
+                output.platform_overrides.windows_test_crates,
+                vec!["perl-subprocess-runtime"],
+                "{file}"
+            );
         }
         Ok(())
     }
