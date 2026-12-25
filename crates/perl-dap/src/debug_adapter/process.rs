@@ -1831,7 +1831,9 @@ impl DebugAdapter {
         thread::spawn(move || {
             // Perl's debugger prompt and evaluation output are emitted on stderr.
             // Prefer stderr as the control stream, with stdout as a fallback.
-            let control_stream: Option<Box<dyn Read + Send>> = {
+            // Take both streams at once, so that a replacement session cannot
+            // lose its stdout to this reader in between.
+            let streams = {
                 if let Ok(mut guard) = session.lock() {
                     guard.as_mut().and_then(|s| {
                         if operation_broker.current_session_generation()
@@ -1839,13 +1841,11 @@ impl DebugAdapter {
                         {
                             return None;
                         }
+                        let stdout = s.process.stdout.take();
                         if let Some(stderr) = s.process.stderr.take() {
-                            Some(Box::new(stderr) as Box<dyn Read + Send>)
+                            Some((Box::new(stderr) as Box<dyn Read + Send>, stdout))
                         } else {
-                            s.process
-                                .stdout
-                                .take()
-                                .map(|stdout| Box::new(stdout) as Box<dyn Read + Send>)
+                            stdout.map(|stdout| (Box::new(stdout) as Box<dyn Read + Send>, None))
                         }
                     })
                 } else {
@@ -1854,7 +1854,7 @@ impl DebugAdapter {
                 }
             };
 
-            let Some(control_stream) = control_stream else {
+            let Some((control_stream, program_stdout)) = streams else {
                 tracing::warn!(
                     "No debugger output stream available - output reader thread exiting"
                 );
@@ -1881,11 +1881,6 @@ impl DebugAdapter {
                 return;
             };
 
-            // Left in place above when it had to serve as the control stream.
-            let program_stdout = session
-                .lock()
-                .ok()
-                .and_then(|mut guard| guard.as_mut().and_then(|s| s.process.stdout.take()));
             let output_forwarder = |category| {
                 let operation_broker = operation_broker.clone();
                 OutputForwarder::new(

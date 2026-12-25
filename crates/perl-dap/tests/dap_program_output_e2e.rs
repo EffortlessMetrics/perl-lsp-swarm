@@ -117,11 +117,15 @@ impl Client {
     /// Start the program, and read nothing more until `hold` is dropped.
     fn run_held(&mut self, breakpoint_lines: &[u64]) -> Result<()> {
         let program = self.program.clone();
+        // The interpreter that `skip_without_perl` checked.
+        let perl = common::resolve_launch_perl_path()
+            .map_err(|reason| anyhow!("{reason}"))?
+            .context("perl disappeared")?;
         self.request(
             "launch",
             json!({
                 "program": program, "cwd": self.directory.path(), "stopOnEntry": false,
-                "env": self.env
+                "env": self.env, "perlPath": perl.to_string_lossy()
             }),
         )?;
         let lines: Vec<_> = breakpoint_lines.iter().map(|line| json!({ "line": line })).collect();
