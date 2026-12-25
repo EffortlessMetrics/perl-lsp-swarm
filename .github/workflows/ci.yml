@@ -497,6 +497,11 @@ jobs:
           # Missing tools must fail these suites, not skip them quietly.
           PERL_LSP_DAP_REQUIRE_PERL: '1'
           PERL_LSP_UX_REQUIRE_BINARY: '1'
+          # The runner's own TEMP is an 8.3 short path (C:\Users\RUNNER~1). The
+          # server answers with long paths, so path comparisons would fail here
+          # for a reason ordinary Windows accounts do not have.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           if ($env:WINDOWS_TEST_CRATE -match '^(perl-lsp|perllsp|perl-dap)') {
             # The end-to-end suites start these programs; Cargo builds only the
