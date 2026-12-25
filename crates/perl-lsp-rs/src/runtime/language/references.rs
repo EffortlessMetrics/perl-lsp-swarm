@@ -1946,8 +1946,8 @@ impl LspServer {
             if key == current_key {
                 out.push((uri.clone(), current_text.to_owned()));
                 saw_current = true;
-            } else {
-                out.push((uri.clone(), state.text.clone()));
+            } else if let Some(text) = state.text_for_user_answers() {
+                out.push((uri.clone(), text.to_owned()));
             }
         }
         if !saw_current && want.contains(&current_key) {
@@ -2052,8 +2052,8 @@ impl LspServer {
         let mut candidate_overflowed = false;
         {
             let documents = self.documents_guard();
-            for uri in documents.keys() {
-                if uri.as_str() == current_uri {
+            for (uri, document) in documents.iter() {
+                if uri.as_str() == current_uri || document.full_sync_required() {
                     continue;
                 }
                 self.check_references_cancellation(request_id, receipt)?;
@@ -2108,10 +2108,14 @@ impl LspServer {
                 let Some(document) = documents.get(&document_uri) else {
                     continue;
                 };
-                if receipt.scanned_bytes.saturating_add(document.text.len()) > budget.max_bytes {
+                // Text awaiting a full resync cannot place a reference (#9382).
+                let Some(text) = document.text_for_user_answers() else {
+                    continue;
+                };
+                if receipt.scanned_bytes.saturating_add(text.len()) > budget.max_bytes {
                     None
                 } else {
-                    Some(document.text_arc.to_string())
+                    Some(text.to_string())
                 }
             };
             let Some(document_text) = document_text else {

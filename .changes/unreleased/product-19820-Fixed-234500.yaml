@@ -5,9 +5,10 @@ body: >-
   When the editor and server lose sync on a file, renaming a symbol from
   another file is now refused instead of returning edits based on
   out-of-date text, and renaming a module file skips the affected file with a
-  warning. Workspace symbols, selection ranges, inline values, signature help
-  and type hierarchy also stop answering from the old text until the file is
-  resent or reopened.
+  warning. Go to definition, type definition, workspace symbols, selection
+  ranges, inline values, signature help and type hierarchy also stop answering
+  from the old text until the file is resent or reopened. Edits sent with a
+  version that is not a 32-bit integer are now refused.
 time: 2026-12-24T23:45:00Z
 custom:
   PR: 19820

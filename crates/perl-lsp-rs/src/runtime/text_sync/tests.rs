@@ -3324,7 +3324,7 @@ fn refused_did_open_withdraws_the_already_open_predecessor()
         json!({ "uri": uri, "languageId": "perl", "version": 1 }),
     ] {
         let server = LspServer::new();
-        server.test_apply_did_open(uri, "my $x = 1;\n", 2)?;
+        server.test_apply_did_open(uri, "my $x = 1;\n", 9)?;
         assert!(server.did_open(json!({ "textDocument": refused })).is_err());
         assert!(
             matches!(
@@ -3334,9 +3334,11 @@ fn refused_did_open_withdraws_the_already_open_predecessor()
             "a refused reopen left predecessor text current"
         );
 
-        server.test_apply_did_open(uri, "my $x = 3;\n", 3)?;
+        // The refused open restarted the version sequence at 1 or 2, below the
+        // stored 9, so the next valid replacement must not look stale.
+        server.test_apply_did_change(uri, "my $x = 3;\n", 3)?;
         assert_eq!(
-            server.snapshot_user_answer_text(uri).ok_or("reopen must recover")?.text,
+            server.snapshot_user_answer_text(uri).ok_or("replacement must recover")?.text,
             "my $x = 3;\n"
         );
     }

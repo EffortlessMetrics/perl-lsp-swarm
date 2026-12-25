@@ -1980,10 +1980,11 @@ impl LspServer {
             self.ensure_latest(uri, req_version)?;
             // Module, label, and template targets below are read from raw text,
             // so a missing parse alone does not stop them (#9382).
-            if matches!(
-                self.lookup_user_answer_text(uri),
-                crate::runtime::document_access::UserAnswerTextLookup::Unavailable
-            ) {
+            let desynchronized = {
+                let documents = self.documents_guard();
+                self.get_document(&documents, uri).is_some_and(|doc| doc.full_sync_required())
+            };
+            if desynchronized {
                 return Ok(Some(json!([])));
             }
             #[cfg(feature = "workspace")]
@@ -5398,10 +5399,6 @@ mod tests {
         Ok(())
     }
 
-    /// Cross-file definition must not consume predecessor workspace facts while
-    /// a Full-sync violation is outstanding, and must recover after an admitted
-    /// full replacement plus index catch-up (#8129).
-    #[cfg(feature = "workspace")]
     #[test]
     fn definition_does_not_resolve_text_targets_from_a_desynchronized_document()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -5430,6 +5427,38 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn type_definition_ignores_a_desynchronized_sibling() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let server = LspServer::new();
+        let caller = "file:///workspace/desync-type-caller.pl";
+        let target = "file:///workspace/DesyncShape.pm";
+        let source = "package DesyncShape;\nsub new { bless {}, shift }\n1;\n";
+        let type_definition = |server: &LspServer| {
+            server.handle_type_definition(Some(json!({
+                "textDocument": { "uri": caller }, "position": { "line": 0, "character": 10 }
+            })))
+        };
+        server.test_apply_did_open(caller, "my $s = DesyncShape->new;\n", 1)?;
+        server.test_apply_did_open(target, source, 1)?;
+        let before = type_definition(&server)?.ok_or("type definition must answer")?;
+        assert!(before.to_string().contains(target), "vacuous baseline: {before}");
+
+        server.handle_did_change(Some(json!({
+            "textDocument": { "uri": target, "version": 2 },
+            "contentChanges": [{ "text": "x", "rangeLength": 1 }]
+        })))?;
+        assert_eq!(type_definition(&server)?, Some(json!([])), "sibling's old text answered");
+
+        server.test_apply_did_change(target, source, 3)?;
+        assert_eq!(type_definition(&server)?, Some(before));
+        Ok(())
+    }
+
+    /// Cross-file definition must not consume predecessor workspace facts while
+    /// a Full-sync violation is outstanding, and must recover after an admitted
+    /// full replacement plus index catch-up (#8129).
+    #[cfg(feature = "workspace")]
     #[test]
     fn definition_skips_workspace_index_while_full_sync_required()
     -> Result<(), Box<dyn std::error::Error>> {

@@ -154,7 +154,14 @@ impl LspServer {
                         // dropped version must still raise it so a delayed
                         // intermediate replacement cannot land afterwards.
                         if let Some(version) = incoming_version {
-                            doc.observe_change_version(version);
+                            if has_stale_gate {
+                                doc.observe_change_version(version);
+                            } else {
+                                // An open starts a new version sequence, so an
+                                // old high watermark must not hide the edits
+                                // that would resynchronize the document.
+                                doc.version = version;
+                            }
                         }
                         if doc.full_sync_required() {
                             // Already desynchronized: the generation bump and
