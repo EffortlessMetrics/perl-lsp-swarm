@@ -3592,6 +3592,27 @@ print "result: $final\n";
         Ok(())
     }
 
+    /// Pause cannot interrupt a running program on Windows. It must say so and
+    /// leave the session alone, not report success or write to the debugger's
+    /// input.
+    #[cfg(windows)]
+    #[test]
+    fn test_pause_on_windows_is_refused_without_touching_the_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let adapter = DebugAdapter::new();
+        adapter.seed_session_for_test()?;
+        adapter.inject_stack_frames_for_test(vec![make_test_frame(1), make_test_frame(2)]);
+
+        let refused = adapter.handle_pause(1, 1, Some(json!({"threadId": 1})));
+        let DapMessage::Response { success: false, message: Some(message), .. } = refused else {
+            return Err(format!("pause was not refused on Windows: {refused:?}").into());
+        };
+        assert!(message.contains("not supported on Windows"), "{message}");
+        assert_eq!(adapter.stack_frames_snapshot_for_test().len(), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn test_handle_pause_clears_stack_frames() -> Result<(), Box<dyn std::error::Error>> {
         let adapter = DebugAdapter::new();

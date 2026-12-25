@@ -447,44 +447,26 @@ impl DebugAdapter {
             };
         }
 
-        // Deliver pause while the launched-session guard is held when possible:
-        // - Windows: write interrupt to debugger stdin under this lock. Do not
-        //   call `send_interrupt_signal` here — it re-locks `self.session` and
-        //   deadlocks on the non-reentrant mutex.
-        // - Unix: SIGINT via `send_interrupt_signal` does not re-lock session,
-        //   so keep the guard across the call to avoid a cleanup race between
-        //   cache clear and signal delivery.
+        // Deliver pause while the launched-session guard is held, so cleanup
+        // cannot race between the cache clear and the signal. On Unix,
+        // `send_interrupt_signal` does not re-lock the session.
+        //
+        // Windows is refused before any state changes: perl5db only stops a
+        // running program from its `INT` handler, and nothing here can raise
+        // that signal in another process. Bytes written to stdin do not
+        // interrupt; the program or a later prompt would read them as input.
         let (signal_sent, failure_message) = {
             let mut session_guard = lock_or_recover(&self.session, "debug_adapter.session");
             if let Some(ref mut session) = *session_guard {
-                session.variable_cache.clear();
-                session.stack_frames.clear();
                 #[cfg(windows)]
                 {
-                    let sent = match session.process.stdin.as_mut() {
-                        Some(stdin) => match stdin.write_all(b"\x03\n") {
-                            Ok(()) => {
-                                let _ = stdin.flush();
-                                true
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    "Failed to send interrupt via stdin: {}. \
-                                     Pause delivery failed — session left intact.",
-                                    e
-                                );
-                                false
-                            }
-                        },
-                        None => {
-                            tracing::warn!("No stdin handle for launched session pause");
-                            false
-                        }
-                    };
-                    (sent, "Failed to pause debugger")
+                    let _ = session;
+                    (false, "Pause is not supported on Windows; set a breakpoint instead")
                 }
                 #[cfg(unix)]
                 {
+                    session.variable_cache.clear();
+                    session.stack_frames.clear();
                     // Until the reader has seen perl5db's startup stop, the
                     // queued `c` would discard the interrupt, and an earlier
                     // one could kill an interpreter that has no handler yet.
@@ -512,6 +494,7 @@ impl DebugAdapter {
                 }
                 #[cfg(not(any(unix, windows)))]
                 {
+                    let _ = session;
                     (false, "Failed to pause debugger")
                 }
             } else {

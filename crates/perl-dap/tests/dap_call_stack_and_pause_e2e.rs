@@ -9,7 +9,9 @@ use perl_dap::{DapMessage, DebugAdapter};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, sync_channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 use tempfile::{TempDir, tempdir};
 
 mod common;
@@ -97,6 +99,7 @@ impl Session {
     }
 
     /// Wait until the running program has printed `text`.
+    #[cfg(unix)]
     fn wait_for_output(&self, text: &str) -> TestResult {
         let deadline = Instant::now() + timeout();
         while Instant::now() < deadline {
