@@ -42,6 +42,7 @@ use super::lints::wantarray_branch::check_irrelevant_wantarray_branches;
 use super::parse_errors::{parse_error_code, parse_error_severity};
 use super::regex_canonical::project_canonical_regex_diagnostics;
 use super::scope::scope_issues_to_diagnostics_with_semantics_ref;
+use super::unseen_declarations::UnseenDeclarations;
 
 // ── NullSemanticQueries ──
 
@@ -724,8 +725,10 @@ impl DiagnosticsProvider {
             // is not deep-cloned (two `String`s per issue) on every
             // evaluation, which is the cost sharing the analysis is meant to
             // remove rather than relocate.
+            let unseen = UnseenDeclarations::new(ast, source, semantic_queries);
             diagnostics.extend(scope_issues_to_diagnostics_with_semantics_ref(
                 analysis.scope_issues(),
+                &|issue| unseen.may_declare(issue),
                 file_id,
                 semantic_queries,
             ));

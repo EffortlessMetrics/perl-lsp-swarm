@@ -85,6 +85,10 @@ fn exported_variables(module: &str, has_import_list: bool) -> &'static [&'static
         "Config" | "ExtUtils::MakeMaker::Config" if !has_import_list => &["%Config"],
         "Test::More" => &["$TODO"],
         "Getopt::Long" if !has_import_list => &["$REQUIRE_ORDER", "$PERMUTE", "$RETURN_IN_ORDER"],
+        "Compress::Zlib" if !has_import_list => &["$gzerrno"],
+        "ExtUtils::MakeMaker" if !has_import_list => &["$Verbose"],
+        "Net::Config" if !has_import_list => &["%NetConfig"],
+        "Text::Tabs" if !has_import_list => &["$tabstop"],
         _ => &[],
     }
 }
@@ -171,14 +175,14 @@ fn default_exported_subs(module: &str) -> Option<&'static [&'static str]> {
 
 /// The module name of a `use` node; the parser keeps a leading version
 /// (`use Foo 1.2`) in the same string.
-fn module_name(module: &str) -> &str {
+pub(super) fn module_name(module: &str) -> &str {
     module.split_whitespace().next().unwrap_or(module)
 }
 
 /// Pragmas, which are lowercase by convention, and version requirements
 /// (`use 5.010`) do not export subs. `if` forwards to an arbitrary module, so
 /// it does not count.
-fn is_pragma(module: &str) -> bool {
+pub(super) fn is_pragma(module: &str) -> bool {
     module != "if"
         && !module.contains("::")
         && module.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
@@ -192,7 +196,7 @@ pub(super) fn has_empty_import_list(code: &str, node: &Node) -> bool {
 }
 
 /// Words of one `qw` argument, for any delimiter, or `None` for other arguments.
-fn qw_words(arg: &str) -> Option<std::str::SplitWhitespace<'_>> {
+pub(super) fn qw_words(arg: &str) -> Option<std::str::SplitWhitespace<'_>> {
     let rest = arg.strip_prefix("qw")?.trim();
     let open = rest.chars().next().filter(|c| !c.is_alphanumeric() && *c != '_')?;
     let body = &rest[open.len_utf8()..];

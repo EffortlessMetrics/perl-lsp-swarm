@@ -29,9 +29,10 @@
 
 use perl_semantic_facts::{
     AnchorFact, AnchorId, Confidence, DefinitionCandidate, DefinitionRank, DefinitionRankReason,
-    EntityFact, EntityId, EntityKind, FileId, OccurrenceFact, OccurrenceKind, PlanBlocker,
-    PlanBlockerReason, PlanWarning, PlannedEdit, PlannedEditCategory, Provenance, RenamePlan,
-    SafeDeletePlan, ScopeId, UseLibFact, ValueShape, VisibleSymbol, VisibleSymbolSource,
+    EntityFact, EntityId, EntityKind, ExportSet, FileId, ImportSymbols, OccurrenceFact,
+    OccurrenceKind, PlanBlocker, PlanBlockerReason, PlanWarning, PlannedEdit, PlannedEditCategory,
+    Provenance, RenamePlan, SafeDeletePlan, ScopeId, UseLibFact, ValueShape, VisibleSymbol,
+    VisibleSymbolSource,
 };
 
 use super::imports::ImportExportIndex;
@@ -40,6 +41,7 @@ use super::references::ReferenceIndex;
 use super::value_shape::ValueShapeIndex;
 use super::visibility;
 use crate::workspace::workspace_index::FileFactShard;
+use std::collections::HashSet;
 
 // ── DynamicCallableEvidence ──
 
@@ -242,6 +244,23 @@ pub trait SemanticQueries {
     /// partial implementations degrade to "stay silent".
     fn known_package(&self, _package: &str) -> Option<bool> {
         None
+    }
+
+    /// Return the exports declared by `module`, when the index has them.
+    ///
+    /// A tag is listed only when its members were read in full, so a tag that is
+    /// missing here is *unknown*, not empty. Defaults to `None`.
+    fn module_exports(&self, _module: &str) -> Option<&ExportSet> {
+        None
+    }
+
+    /// Return the variables, with sigils, that `use vars` declares in the
+    /// indexed files of `package`. They hold in every file of the package.
+    ///
+    /// `our` is not counted, because Perl limits it to the file that says it.
+    /// Defaults to empty.
+    fn package_variables(&self, _package: &str) -> HashSet<String> {
+        HashSet::new()
     }
 
     /// Return `(method_name, origin_role)` pairs for every method provided by
@@ -857,6 +876,37 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
                 || e.canonical_name.strip_prefix(&prefix).is_some_and(|rest| !rest.contains("::"))
         });
         Some(known_in_shards)
+    }
+
+    fn module_exports(&self, module: &str) -> Option<&ExportSet> {
+        self.import_export_index.get_exports_for_module(module)
+    }
+
+    fn package_variables(&self, package: &str) -> HashSet<String> {
+        let declares_package = |shard: &FileFactShard| {
+            shard.entities.iter().any(|entity| {
+                entity.kind == EntityKind::Package && entity.canonical_name == package
+            })
+        };
+        let mut variables = HashSet::new();
+        for shard in self.fact_shards.values() {
+            let mut lists = self
+                .import_export_index
+                .get_imports_for_file(shard.file_id)
+                .iter()
+                .filter(|import| import.module == "vars")
+                .filter_map(|import| match &import.symbols {
+                    ImportSymbols::Explicit(names) | ImportSymbols::Mixed { names, .. } => {
+                        Some(names)
+                    }
+                    _ => None,
+                })
+                .peekable();
+            if lists.peek().is_some() && declares_package(shard) {
+                variables.extend(lists.flatten().cloned());
+            }
+        }
+        variables
     }
 
     fn transitive_role_methods(&self, role_package: &str) -> Vec<(String, String)> {

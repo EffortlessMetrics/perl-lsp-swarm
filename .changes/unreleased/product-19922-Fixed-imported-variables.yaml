@@ -1,0 +1,9 @@
+project: product
+component: Language intelligence
+kind: Fixed
+body: "Variables imported through an export tag, such as `$SEVERITY_LOW` from `use Perl::Critic::Utils ':severities'`, exported by default from a workspace module, or declared with `use vars` in another file of the same package are no longer reported as undeclared (PL103)."
+time: 2026-12-25T07:30:00Z
+custom:
+  PR: "19922"
+  Slug: imported-variables-not-undeclared
+  Breaking: "no"
