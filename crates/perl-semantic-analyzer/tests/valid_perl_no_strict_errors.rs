@@ -210,6 +210,11 @@ fn test_more_plan_is_not_an_import_list() {
         "BEGIN { require Carp; Carp->import; } my $x = croak; print $x;",
         "BEGIN { require Carp; import Carp; } my $x = croak; print $x;",
         "BEGIN { require Carp; import Carp qw(cluck); } my $x = cluck; print $x;",
+        "BEGIN { require Fcntl; import Fcntl qw(SEEK_SET) } my $y = SEEK_SET; print $y;",
+        "BEGIN { require Fcntl; import Fcntl } my $y = O_RDONLY; print $y;",
+        "BEGIN { require Fcntl; import Fcntl # all; of it\n} my $y = O_RDONLY; print $y;",
+        "BEGIN { require Fcntl; import Fcntl qw{SEEK_SET} if $^O; } my $y = SEEK_SET; print $y;",
+        "BEGIN { require Fcntl; import Fcntl 'SEEK_SET', 'SEEK_END'; } my $y = SEEK_END; print $y;",
         "BEGIN { require File::Glob; import File::Glob qw(:glob); } print GLOB_TILDE;",
     ]);
     let issues = analyze("use Test::More tests => 1; { local our $TODO = 'x'; ok(0); }");

@@ -200,6 +200,20 @@ fn qw_words(arg: &str) -> Option<std::str::SplitWhitespace<'_>> {
     Some(body[..end].split_whitespace())
 }
 
+/// Split source that starts with a `qw` list into its words and what follows.
+fn split_qw_list(source: &str) -> Option<(&str, &str)> {
+    let list = source.trim_start().strip_prefix("qw")?.trim_start();
+    let open = list.chars().next().filter(|c| c.is_ascii_punctuation() && *c != '_')?;
+    let close = match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        other => other,
+    };
+    list[open.len_utf8()..].split_once(close)
+}
+
 /// Literal words of an import list, with `qw` lists split and quotes removed.
 fn literal_words(args: &[String]) -> impl Iterator<Item = &str> {
     args.iter().flat_map(|arg| {
@@ -380,6 +394,12 @@ impl VisibleSubs {
                 let end = node.location.end;
                 self.record_use(module_name(module), args, imports_nothing, at.package, end);
             }
+            // `import Fcntl 'SEEK_SET', 'SEEK_END'` parses as a call of `Fcntl`.
+            NodeKind::FunctionCall { .. }
+                if at.in_begin && self.follows_split_keyword(code, node) =>
+            {
+                self.mark_opaque(at.package, node.location.end);
+            }
             // At run time these are too late to affect a bareword.
             NodeKind::FunctionCall { name, args } if at.in_begin && name == "require" => {
                 if !matches!(args.first().map(|arg| &arg.kind), Some(NodeKind::Number { .. })) {
@@ -437,21 +457,27 @@ impl VisibleSubs {
     }
 
     /// Record `import Carp;` or `import Carp qw(croak);`, given the source
-    /// after the class name, because the parser detaches the list.
+    /// after the class name, because the parser detaches the list. Any other
+    /// form may import names that are not known here.
     fn record_indirect_import(&mut self, module: &str, rest: &str, package: &str, end: usize) {
-        let list = rest.split(';').next().unwrap_or_default().trim();
-        if list.is_empty() || list.starts_with('}') {
+        let ends_statement = |text: &str| {
+            let text = text.trim_start();
+            text.is_empty() || text.starts_with([';', '}'])
+        };
+        if ends_statement(rest) {
             self.record_use(module, &[], false, package, end);
             return;
         }
-        let args = [list.to_string()];
-        self.record_use(module, &args, false, package, end);
-        for word in literal_words(&args) {
-            if word.starts_with(':') {
-                self.mark_opaque(package, end);
-            } else {
-                self.declare_package_sub(word, package, end);
+        let words = split_qw_list(rest)
+            .filter(|(words, after)| ends_statement(after) && !words.contains([':', '-', '/', '!']))
+            .map(|(words, _)| words);
+        match words {
+            Some(words) => {
+                for word in words.split_whitespace() {
+                    self.declare_package_sub(word, package, end);
+                }
             }
+            None => self.mark_opaque(package, end),
         }
     }
 
