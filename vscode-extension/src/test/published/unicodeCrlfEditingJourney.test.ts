@@ -212,20 +212,30 @@ suite('Installed Unicode and CRLF editing', function () {
         );
         assert.ok(labels.includes('$tally'), `${phase}: completion was ${labels.join(', ')}`);
         assert.ok(!labels.includes('$count'), `${phase}: completion offered the old name`);
-        const outline = await withTimeout(
-          'document symbols',
-          vscode.commands.executeCommand<vscode.DocumentSymbol[]>(
-            'vscode.executeDocumentSymbolProvider',
-            uri,
-          ),
-          15_000,
-        );
-        const symbols = outline.map((entry) => `${entry.name}@${entry.range.start.line}`);
-        assert.ok(
-          symbols.includes(`$tally@${use - 1}`),
-          `${phase}: document symbols were ${symbols.join(', ')}`,
-        );
-        observations.push({ phase, hover: true, completion: '$tally', symbols });
+        // VS Code answers this from the same cached outline its Outline view shows.
+        // Collected like a late answer, so that the edit after it is still checked.
+        try {
+          await eventually(
+            `${phase}: document symbols`,
+            async () => {
+              const outline = await withTimeout(
+                'document symbols',
+                vscode.commands.executeCommand<vscode.DocumentSymbol[] | undefined>(
+                  'vscode.executeDocumentSymbolProvider',
+                  uri,
+                ),
+                15_000,
+              );
+              return (outline ?? []).map((entry) => `${entry.name}@${entry.range.start.line}`);
+            },
+            ['$wave', '$face', '$tally'].map((name) => `${name}@${use - 1}`),
+            5_000,
+          );
+        } catch (error: unknown) {
+          notAtOnce.push(error instanceof Error ? error.message : String(error));
+          return;
+        }
+        observations.push({ phase, hover: true, completion: '$tally', symbols: true });
       };
       await requireOtherAnswers('saved again', 6);
 
@@ -274,7 +284,7 @@ suite('Installed Unicode and CRLF editing', function () {
       await requireCurrent('reopened', 7, 8, '$tally');
       await requireDiagnostics('reopened', ['PL102@7:3-8']);
 
-      assert.deepEqual(notAtOnce, [], 'the first answer after an edit was not the current one');
+      assert.deepEqual(notAtOnce, [], 'some answers were late or never became current');
       writeInstalledJourneyReceipt(identity, observations);
     } finally {
       await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
