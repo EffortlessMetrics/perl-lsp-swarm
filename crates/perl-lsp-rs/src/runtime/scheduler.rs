@@ -28,15 +28,20 @@
 //!    Useful for the "same cursor position, repeated query" case.
 //!
 //! 2. **Generation freshness** (PR 4 of the 0.15.1 Neovim latency lane):
-//!    at ingress every position-sensitive read captures the document's
-//!    current generation. The dispatcher compares that snapshot to the
+//!    a position-sensitive read describes the text produced by every
+//!    mutation received before it. The dispatcher waits for those mutations,
+//!    takes the resulting generation as the baseline, and compares it to the
 //!    document's current generation before execution and again before
-//!    delivering the handler response. If the document has moved on (i.e. a
-//!    `didChange` bumped the generation while the read was queued or while a
-//!    slow handler was running), the read is cancelled. This is the case that
+//!    delivering the handler response. If a mutation received *after* the
+//!    read has changed the document, the read is cancelled; a mutation
+//!    received before it never cancels it (#19851). This is the case that
 //!    position dedupe misses — normal typing moves the cursor and changes
 //!    the position key on every keystroke, so the dedup map sees only
 //!    unique entries.
+//!
+//! Reads that answer from the syntax tree additionally wait, for a bounded
+//! time, until the edits and opens they follow have been parsed (see
+//! [`answers_from_parse`]).
 //!
 //! The [`Scheduler`] struct manages dedicated worker queues so the ingress loop
 //! never performs heavy work — it only classifies and enqueues.
@@ -99,6 +104,33 @@ pub(crate) fn request_priority(method: &str) -> RequestPriority {
         _ => RequestPriority::Other,
     }
 }
+
+/// Whether the answer to `method` is empty or degraded until the document's
+/// latest edit has been parsed.
+///
+/// Edits are parsed off the mutation path, so a read that follows an edit can
+/// run before there is a syntax tree for the new text. These requests are made
+/// once per user action, and the editor shows an early empty answer as "not
+/// found", so they wait briefly instead. Completion is excluded: it has its own
+/// text fallback, marks that answer incomplete, and is asked again as the user
+/// types.
+fn answers_from_parse(method: &str) -> bool {
+    matches!(
+        method,
+        "textDocument/hover"
+            | "textDocument/definition"
+            | "textDocument/declaration"
+            | "textDocument/typeDefinition"
+            | "textDocument/implementation"
+            | "textDocument/references"
+            | "textDocument/documentHighlight"
+            | "textDocument/signatureHelp"
+    )
+}
+
+/// Upper bound on the wait described at [`answers_from_parse`]. When it
+/// expires the handler runs anyway and answers from what is available.
+const PARSE_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 // =========================================================================
 // Dedup key for stale-request cancellation
@@ -172,13 +204,82 @@ pub(crate) struct ReadFreshness {
     /// `document_generation`.
     #[allow(dead_code)]
     pub document_version: Option<i32>,
+    /// Latest text mutation started for this document, shared with the
+    /// mutation worker. `None` when the read did not enter through
+    /// [`Scheduler::send_read`].
+    text_mutation: Option<TextMutationMark>,
+}
+
+/// Ingress sequence number of the latest text mutation the mutation worker has
+/// *started* applying to one document (0 before the first).
+///
+/// The document generation alone cannot tell an edit received before a read
+/// from one received after it. This mark can: once it exceeds the read's
+/// `wait_for_seq`, the document may contain text the read does not describe.
+type TextMutationMark = Arc<AtomicU64>;
+
+/// Hands out the [`TextMutationMark`] shared by all queued work for a document.
+#[derive(Default)]
+struct TextMutationMarks {
+    by_uri: parking_lot::Mutex<HashMap<String, TextMutationMark>>,
+}
+
+impl TextMutationMarks {
+    /// Entry count above which marks no queued work holds are dropped.
+    const PRUNE_ABOVE: usize = 1024;
+
+    fn mark(&self, normalized_uri: String) -> TextMutationMark {
+        let mut by_uri = self.by_uri.lock();
+        if by_uri.len() >= Self::PRUNE_ABOVE {
+            // A mark only matters while a read or mutation holds it, so an
+            // unshared one can be recreated from zero without losing order.
+            by_uri.retain(|_, mark| Arc::strong_count(mark) > 1);
+        }
+        Arc::clone(by_uri.entry(normalized_uri).or_default())
+    }
+}
+
+/// URIs of the documents whose text or open state a mutation changes.
+fn text_mutation_uris<'a>(method: &str, params: Option<&'a serde_json::Value>) -> Vec<&'a str> {
+    let Some(params) = params else { return Vec::new() };
+    let uris_in = |pointer: &str, uri_pointer: &str| -> Vec<&'a str> {
+        params
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.pointer(uri_pointer)?.as_str())
+            .collect()
+    };
+    match method {
+        // A save can carry the full saved text and replace the document with it.
+        "textDocument/didOpen"
+        | "textDocument/didChange"
+        | "textDocument/didSave"
+        | "textDocument/didClose" => params
+            .pointer("/textDocument/uri")
+            .and_then(serde_json::Value::as_str)
+            .into_iter()
+            .collect(),
+        // Notebook cells are stored as ordinary documents under their own URI.
+        "notebookDocument/didOpen" | "notebookDocument/didClose" => {
+            uris_in("/cellTextDocuments", "/uri")
+        }
+        "notebookDocument/didChange" => [
+            uris_in("/change/cells/structure/didOpen", "/uri"),
+            uris_in("/change/cells/structure/didClose", "/uri"),
+            uris_in("/change/cells/textContent", "/document/uri"),
+        ]
+        .concat(),
+        _ => Vec::new(),
+    }
 }
 
 /// Extract a freshness snapshot for a position-sensitive request, querying
 /// the live document map.
 ///
-/// Mirrors the gating of [`extract_dedup_key`] — non-position requests get
-/// `None`. The returned `document_generation` / `document_version` are
+/// Requests that are neither position-prioritized nor [`answers_from_parse`]
+/// get `None`. The returned `document_generation` / `document_version` are
 /// taken from the live document state at the moment of the call; the
 /// dispatcher later compares those snapshots against the then-current
 /// document generation to decide if the read is stale.
@@ -188,8 +289,9 @@ pub(crate) fn extract_freshness(
     params: Option<&serde_json::Value>,
     priority: RequestPriority,
 ) -> Option<ReadFreshness> {
-    let _ = method;
-    if priority == RequestPriority::Other {
+    // A request that waits for a parse can be overtaken by a later edit while
+    // it waits, so it needs the same protection whatever its priority.
+    if priority == RequestPriority::Other && !answers_from_parse(method) {
         return None;
     }
     let params = params?;
@@ -199,7 +301,13 @@ pub(crate) fn extract_freshness(
         .map_or((None, None, None), |(generation, version, instance)| {
             (Some(generation), Some(version), Some(instance))
         });
-    Some(ReadFreshness { uri, document_generation, document_instance, document_version })
+    Some(ReadFreshness {
+        uri,
+        document_generation,
+        document_instance,
+        document_version,
+        text_mutation: None,
+    })
 }
 
 /// Decide whether a queued read is stale given the document's current
@@ -318,6 +426,8 @@ pub(crate) struct Scheduler {
     workers: Vec<tokio::task::JoinHandle<()>>,
     /// Monotonic sequence assigned to mutations/lifecycle requests at ingress.
     mutation_seq_next: Arc<AtomicU64>,
+    /// Per-document order of text mutations relative to queued reads.
+    text_mutation_marks: TextMutationMarks,
     /// Server reference retained at the scheduler level so ingress paths
     /// (`send_read`) can snapshot document generation without waiting for a
     /// worker. Workers receive their own `Arc` clones via the spawn closures.
@@ -334,6 +444,9 @@ const READ_WORKERS: usize = 4;
 struct QueuedMutation {
     request: JsonRpcRequest,
     seq: u64,
+    /// Marks of the documents this mutation changes, advanced to `seq` just
+    /// before it is applied.
+    text_mutations: Vec<TextMutationMark>,
     /// Wall-clock instant the request was enqueued, used only to measure
     /// `scheduler.mutation_wait` (queue latency) when `PERL_LSP_TIMING` is on.
     enqueued: std::time::Instant,
@@ -362,16 +475,48 @@ struct QueuedRead {
     freshness: Option<ReadFreshness>,
 }
 
-/// Re-capture freshness after prior mutations when ingress could not see the
-/// document yet. This preserves request ordering for `didOpen` followed by a
-/// position request while keeping later opens subject to final delivery checks.
-fn refresh_after_mutation_barrier(queued: &QueuedRead) -> bool {
-    queued.wait_for_seq > 0
-        && (queued.request.method == "textDocument/completion"
-            || queued
-                .freshness
-                .as_ref()
-                .is_some_and(|freshness| freshness.document_generation.is_none()))
+impl QueuedRead {
+    /// Whether a text mutation received after this read has started changing
+    /// its document.
+    fn overtaken_by_later_mutation(&self) -> bool {
+        self.freshness.as_ref().and_then(|freshness| freshness.text_mutation.as_ref()).map_or(
+            // Without a mark, only a read that follows no mutation at all is
+            // known to have been overtaken by whatever changed the document.
+            self.wait_for_seq == 0,
+            |started| started.load(Ordering::SeqCst) > self.wait_for_seq,
+        )
+    }
+
+    /// Capture the document state this read describes, or the reason it can no
+    /// longer be answered.
+    ///
+    /// The state at ingress can predate mutations that were received before
+    /// this read but not yet applied, so it is replaced by the current state
+    /// rather than held against it. That is only sound while no *later*
+    /// mutation has started. Capturing first and checking the mark second
+    /// closes the race: a mutation that starts in between either has not
+    /// changed the document yet, and is caught at delivery, or is seen here.
+    fn current_freshness(&self, server: &LspServer) -> Result<Option<ReadFreshness>, StaleReason> {
+        let Some(ingress) = self.freshness.as_ref() else { return Ok(None) };
+        let current = Scheduler::refresh_read_freshness(server, ingress);
+
+        let same_instance = match (&ingress.document_instance, &current.document_instance) {
+            (Some(ingress), Some(current)) => Arc::ptr_eq(ingress, current),
+            (None, None) => true,
+            _ => false,
+        };
+        let unchanged = same_instance && ingress.document_generation == current.document_generation;
+        if unchanged || !self.overtaken_by_later_mutation() {
+            return Ok(Some(current));
+        }
+
+        Err(match is_read_stale(ingress, current.document_generation) {
+            Some((captured, current)) if same_instance => {
+                StaleReason::DocumentGenerationAdvanced { captured, current }
+            }
+            _ => StaleReason::DocumentInstanceChanged,
+        })
+    }
 }
 
 impl PartialEq for QueuedRead {
@@ -519,7 +664,14 @@ impl Scheduler {
         // mutation worker below only ever text-applies -- it never parses.
         server.install_default_parse_worker();
 
-        Self { mutation_tx, read_tx, workers, mutation_seq_next, server }
+        Self {
+            mutation_tx,
+            read_tx,
+            workers,
+            mutation_seq_next,
+            text_mutation_marks: TextMutationMarks::default(),
+            server,
+        }
     }
 
     /// Send a mutation or lifecycle request to the exclusive worker.
@@ -538,10 +690,14 @@ impl Scheduler {
             id: pending_id.clone(),
             armed: true,
         };
+        let text_mutations = text_mutation_uris(&request.method, request.params.as_ref())
+            .into_iter()
+            .map(|uri| self.text_mutation_marks.mark(self.server.normalize_uri_key(uri)))
+            .collect();
         let permit = self.mutation_tx.reserve().await.map_err(|_| ())?;
         let seq = self.mutation_seq_next.fetch_add(1, Ordering::SeqCst) + 1;
         let enqueued = std::time::Instant::now();
-        permit.send(QueuedMutation { request, seq, enqueued });
+        permit.send(QueuedMutation { request, seq, text_mutations, enqueued });
         admission.armed = false;
         Ok(())
     }
@@ -566,7 +722,14 @@ impl Scheduler {
         let priority = request_priority(&request.method);
         let dedup_key = extract_dedup_key(&request.method, request.params.as_ref(), priority);
         let freshness =
-            extract_freshness(&self.server, &request.method, request.params.as_ref(), priority);
+            extract_freshness(&self.server, &request.method, request.params.as_ref(), priority)
+                .map(|freshness| ReadFreshness {
+                    text_mutation: Some(
+                        self.text_mutation_marks
+                            .mark(self.server.normalize_uri_key(&freshness.uri)),
+                    ),
+                    ..freshness
+                });
         let arrival_seq = READ_ARRIVAL_SEQ.fetch_add(1, Ordering::Relaxed);
         let permit = self.read_tx.reserve().await.map_err(|_| ())?;
         permit.send(QueuedRead {
@@ -641,6 +804,11 @@ impl Scheduler {
             let id = queued.request.id.clone();
             let method = queued.request.method.clone();
             let seq = queued.seq;
+            // Before the handler can touch the document: see
+            // `QueuedRead::current_freshness`.
+            for started in &queued.text_mutations {
+                started.store(seq, Ordering::SeqCst);
+            }
             let pending_guard = PendingRequestGuard { server: Arc::clone(&srv), id: id.clone() };
             let outcome = Self::run_handler(
                 move || {
@@ -824,28 +992,61 @@ impl Scheduler {
         Some(StaleReason::DocumentGenerationAdvanced { captured, current })
     }
 
-    /// Re-capture completion freshness after its ordered mutation barrier.
-    ///
-    /// Completion requests intentionally describe the document produced by
-    /// all preceding `didChange` notifications. Their ingress snapshot can be
-    /// stale by construction while those mutations are still queued, so the
-    /// barrier result becomes the baseline for dispatch and response delivery.
-    fn refresh_read_freshness(
-        server: &LspServer,
-        freshness: Option<&ReadFreshness>,
-    ) -> Option<ReadFreshness> {
-        let freshness = freshness?;
+    /// Re-capture the document state for a read, keeping its identity.
+    fn refresh_read_freshness(server: &LspServer, freshness: &ReadFreshness) -> ReadFreshness {
         let (document_generation, document_version, document_instance) = server
             .document_freshness(&freshness.uri)
             .map_or((None, None, None), |(generation, version, instance)| {
                 (Some(generation), Some(version), Some(instance))
             });
-        Some(ReadFreshness {
+        ReadFreshness {
             uri: freshness.uri.clone(),
             document_generation,
             document_instance,
             document_version,
+            text_mutation: freshness.text_mutation.clone(),
+        }
+    }
+
+    /// Give the edits and opens a read follows a bounded chance to be parsed
+    /// and indexed before the read runs. Cross-file lookups are withheld while
+    /// any open document is missing from the index, so this covers all of them.
+    ///
+    /// Returns early once the read is stale, so a burst of typing does not
+    /// leave superseded reads holding worker slots.
+    async fn wait_for_pending_parses(server: &Arc<LspServer>, freshness: Option<&ReadFreshness>) {
+        /// `didOpen` index tasks signal nothing when they finish.
+        const INDEX_TASK_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+
+        // An edit's index commit is part of its parse job. A `didOpen` is
+        // parsed inline and leaves only its commit pending.
+        let opens_indexed =
+            |server: &LspServer| server.pending_index_task_count.load(Ordering::SeqCst) == 0;
+        let worker = server.parse_worker().filter(|worker| !worker.is_idle());
+        if worker.is_none() && opens_indexed(server) {
+            return;
+        }
+        let srv = Arc::clone(server);
+        let freshness = freshness.cloned();
+        // The wait parks a thread, which must not be an async runtime thread.
+        let waited = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + PARSE_WAIT_BUDGET;
+            let stale = || Self::stale_read_reason(&srv, freshness.as_ref()).is_some();
+            if worker.is_some_and(|worker| !worker.wait_until_idle(PARSE_WAIT_BUDGET, stale)) {
+                return false;
+            }
+            while !opens_indexed(&srv) {
+                if stale() || std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(INDEX_TASK_POLL);
+            }
+            true
         })
+        .await;
+        if !matches!(waited, Ok(true)) {
+            tracing::debug!("read runs before pending parses settled");
+        }
     }
 
     fn send_response(outbound: &OutboundSender, response: JsonRpcResponse) {
@@ -1018,8 +1219,6 @@ impl Scheduler {
         mutation_seq_done: &Arc<AtomicU64>,
         mutation_notify: &Arc<Notify>,
     ) {
-        let refresh_after_barrier = refresh_after_mutation_barrier(&queued);
-
         // Stale check 1: position dedupe — newer same-position request supersedes.
         if let Some(ref key) = queued.dedup_key
             && let Some(&latest) = latest_seq.get(key)
@@ -1037,12 +1236,10 @@ impl Scheduler {
             return;
         }
 
-        // Stale check 2: generation freshness — document moved on between
-        // ingress and dispatch. This catches the typing-storm case where
-        // every keystroke produces a unique position dedup key.
-        if !refresh_after_barrier
-            && let Some(reason) = Self::stale_read_reason(server, queued.freshness.as_ref())
-        {
+        // Stale check 2: generation freshness — a mutation received after this
+        // read has already changed the document. This catches the typing-storm
+        // case where every keystroke produces a unique position dedup key.
+        if let Err(reason) = queued.current_freshness(server) {
             if let Some(id) = queued.request.id.as_ref() {
                 server.clear_request_pending(id);
             }
@@ -1069,7 +1266,6 @@ impl Scheduler {
         // we can attribute the mutation-barrier wait to a concrete read request.
         let read_wait_method =
             crate::runtime::timing::is_enabled().then(|| queued.request.method.clone());
-        let mut freshness = queued.freshness.clone();
         let method = queued.request.method.clone();
         let id = queued.request.id.clone();
 
@@ -1106,17 +1302,27 @@ impl Scheduler {
                 ));
             }
 
-            if refresh_after_barrier {
-                freshness = Self::refresh_read_freshness(&srv, freshness.as_ref());
-            }
-
-            if let Some(reason) = Self::stale_read_reason(&srv, freshness.as_ref()) {
-                if let Some(id) = id.as_ref() {
-                    srv.clear_request_pending(id);
+            // Every mutation this read follows has been applied, so the
+            // document now holds the text the read describes.
+            let mut admitted = queued.current_freshness(&srv);
+            if let Ok(freshness) = &admitted
+                && answers_from_parse(&method)
+            {
+                Self::wait_for_pending_parses(&srv, freshness.as_ref()).await;
+                if let Some(reason) = Self::stale_read_reason(&srv, freshness.as_ref()) {
+                    admitted = Err(reason);
                 }
-                Self::send_cancellation(&srv, id, &method, reason);
-                return;
             }
+            let freshness = match admitted {
+                Ok(freshness) => freshness,
+                Err(reason) => {
+                    if let Some(id) = id.as_ref() {
+                        srv.clear_request_pending(id);
+                    }
+                    Self::send_cancellation(&srv, id, &method, reason);
+                    return;
+                }
+            };
 
             let pending_guard = PendingRequestGuard { server: Arc::clone(&srv), id: id.clone() };
             let outcome = Self::run_handler(
@@ -1142,8 +1348,9 @@ impl Scheduler {
                     // (for example, waiting for an AI completion backend). A
                     // mutation can advance the document generation while that
                     // work is running, so make the final send decision against
-                    // the freshness baseline established before the handler
-                    // (at ingress, or after the ordered completion barrier).
+                    // the freshness baseline established before the handler,
+                    // once every mutation received ahead of the read had been
+                    // applied.
                     if response.error.as_ref().is_some_and(|error| error.code == REQUEST_CANCELLED)
                     {
                         // Preserve a cancellation response that the handler
@@ -1165,7 +1372,7 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perl_tdd_support::must_some;
+    use perl_tdd_support::{must, must_some};
 
     // =====================================================================
     // Existing classification tests
@@ -1506,6 +1713,7 @@ mod tests {
         server.mark_request_pending(&id);
 
         let queued = QueuedMutation {
+            text_mutations: Vec::new(),
             request: JsonRpcRequest {
                 _jsonrpc: "2.0".to_string(),
                 id: Some(id.clone()),
@@ -1531,6 +1739,7 @@ mod tests {
         let (mutation_tx, mut mutation_rx) = tokio::sync::mpsc::channel(1);
         mutation_tx
             .send(QueuedMutation {
+                text_mutations: Vec::new(),
                 request: JsonRpcRequest {
                     _jsonrpc: "2.0".to_string(),
                     id: None,
@@ -1545,6 +1754,7 @@ mod tests {
         let (read_tx, _read_rx) = tokio::sync::mpsc::channel(1);
         let mutation_seq_next = Arc::new(AtomicU64::new(1));
         let scheduler = Scheduler {
+            text_mutation_marks: TextMutationMarks::default(),
             mutation_tx,
             read_tx,
             workers: Vec::new(),
@@ -1799,6 +2009,7 @@ mod tests {
         ReadFreshness {
             uri: uri.to_string(),
             document_generation: generation,
+            text_mutation: None,
             document_instance: None,
             document_version: version,
         }
@@ -1886,10 +2097,8 @@ mod tests {
             freshness: extract_freshness(&server, "textDocument/hover", Some(&params), priority),
         };
 
-        assert!(refresh_after_mutation_barrier(&queued));
         server.test_apply_did_open(uri, "my $value;\n", 1)?;
-        let refreshed =
-            must_some(Scheduler::refresh_read_freshness(&server, queued.freshness.as_ref()));
+        let refreshed = must_some(must(queued.current_freshness(&server)));
         assert_eq!(refreshed.document_generation, Some(1));
         Ok(())
     }
@@ -2130,7 +2339,7 @@ mod tests {
         ));
 
         server.test_apply_did_change(uri, "my $value = 1;\n", 2)?;
-        let refreshed = must_some(Scheduler::refresh_read_freshness(&server, Some(&ingress)));
+        let refreshed = Scheduler::refresh_read_freshness(&server, &ingress);
         assert_eq!(Scheduler::stale_read_reason(&server, Some(&refreshed)), None);
 
         server.test_apply_did_change(uri, "my $value = 12;\n", 3)?;
@@ -2153,6 +2362,311 @@ mod tests {
             "post-handler stale completion result must not be delivered; output={output}"
         );
         Ok(())
+    }
+
+    // =====================================================================
+    // Reads that follow an edit (#19851)
+    // =====================================================================
+
+    const EDIT_URI: &str = "file:///read-after-edit.pl";
+
+    /// `$count` is declared on line `blank_lines` and used on the next line.
+    fn read_after_edit_source(blank_lines: usize) -> String {
+        format!(
+            "{}my $count = 1;\nprint $count;\nsub helper {{ return 1 }}\nhelper($count);\n",
+            "\n".repeat(blank_lines)
+        )
+    }
+
+    fn notification(method: &str, params: serde_json::Value) -> JsonRpcRequest {
+        JsonRpcRequest {
+            _jsonrpc: "2.0".to_string(),
+            id: None,
+            method: method.to_string(),
+            params: Some(params),
+        }
+    }
+
+    fn did_open(blank_lines: usize) -> JsonRpcRequest {
+        notification(
+            "textDocument/didOpen",
+            serde_json::json!({ "textDocument": {
+                "uri": EDIT_URI,
+                "languageId": "perl",
+                "version": 1,
+                "text": read_after_edit_source(blank_lines),
+            }}),
+        )
+    }
+
+    fn did_change(version: i32, blank_lines: usize) -> JsonRpcRequest {
+        notification(
+            "textDocument/didChange",
+            serde_json::json!({
+                "textDocument": { "uri": EDIT_URI, "version": version },
+                "contentChanges": [{ "text": read_after_edit_source(blank_lines) }],
+            }),
+        )
+    }
+
+    fn read_request(id: i64, method: &str, line: usize, character: usize) -> JsonRpcRequest {
+        JsonRpcRequest {
+            _jsonrpc: "2.0".to_string(),
+            id: Some(JsonRpcId::Integer(id)),
+            method: method.to_string(),
+            params: Some(serde_json::json!({
+                "textDocument": { "uri": EDIT_URI },
+                "position": { "line": line, "character": character },
+                "context": { "includeDeclaration": true },
+            })),
+        }
+    }
+
+    /// Poll for a response without blocking the runtime thread that has to
+    /// produce it.
+    async fn response_for(
+        output: &Arc<parking_lot::Mutex<Vec<u8>>>,
+        id: i64,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            let bytes = output.lock().clone();
+            let text = String::from_utf8_lossy(&bytes);
+            for frame in text.split("Content-Length: ").skip(1) {
+                let Some((_, body)) = frame.split_once("\r\n\r\n") else { continue };
+                // The final frame may still be partially written.
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else { continue };
+                if value.get("id").and_then(serde_json::Value::as_i64) == Some(id)
+                    && value.get("method").is_none()
+                {
+                    return Ok(value);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        Err(format!("no response for request {id}").into())
+    }
+
+    /// The single-threaded runtime makes the ordering exact: neither the
+    /// mutation worker nor the dispatcher can run until the test awaits a
+    /// response, so every read is received while the edit is still queued.
+    #[tokio::test(flavor = "current_thread")]
+    async fn reads_sent_right_after_an_edit_are_answered_for_the_new_text()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // (method, line relative to the declaration, character, expected text)
+        let cases = [
+            ("textDocument/hover", 1, 7, "$count"),
+            ("textDocument/definition", 1, 7, "\"line\":3"),
+            ("textDocument/declaration", 1, 7, "\"line\":3"),
+            ("textDocument/references", 1, 7, "\"line\":4"),
+            ("textDocument/documentHighlight", 1, 7, "\"line\":4"),
+            ("textDocument/signatureHelp", 3, 7, "helper"),
+        ];
+        for (index, (method, line, character, expected)) in cases.into_iter().enumerate() {
+            let (server, output) = server_with_captured_output();
+            initialize_scheduler_test_server(&server)?;
+            let scheduler = Scheduler::new(Arc::clone(&server));
+            let id = 100 + i64::try_from(index)?;
+
+            must(scheduler.send_mutation(did_open(0)).await);
+            must(scheduler.send_read(read_request(1000, "textDocument/hover", 0, 4)).await);
+            response_for(&output, 1000).await?;
+
+            // Hold the edit's parse (generation 2) long enough for a read that
+            // does not wait for it to answer from no syntax tree at all.
+            let barrier = must_some(server.parse_worker()).test_barrier();
+            barrier.arm(&server.normalize_uri_key(EDIT_URI), 2);
+            must(scheduler.send_mutation(did_change(2, 3)).await);
+            must(scheduler.send_read(read_request(id, method, 3 + line, character)).await);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            barrier.force_release();
+
+            let response = response_for(&output, id).await?;
+            assert!(response.get("error").is_none(), "{method} was refused: {response}");
+            assert!(
+                response["result"].to_string().contains(expected),
+                "{method} must answer for the edited text ({expected}): {response}"
+            );
+            scheduler.shutdown().await;
+        }
+        Ok(())
+    }
+
+    /// Type definition and implementation answer empty for this fixture, so
+    /// only the absence of a refusal discriminates.
+    #[tokio::test(flavor = "current_thread")]
+    async fn type_definition_and_implementation_are_not_refused_for_a_preceding_edit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for method in ["textDocument/typeDefinition", "textDocument/implementation"] {
+            let (server, output) = server_with_captured_output();
+            initialize_scheduler_test_server(&server)?;
+            let scheduler = Scheduler::new(Arc::clone(&server));
+
+            must(scheduler.send_mutation(did_open(0)).await);
+            must(scheduler.send_read(read_request(1000, "textDocument/hover", 0, 4)).await);
+            response_for(&output, 1000).await?;
+            must(scheduler.send_mutation(did_change(2, 3)).await);
+            must(scheduler.send_read(read_request(200, method, 4, 7)).await);
+
+            let response = response_for(&output, 200).await?;
+            assert!(response.get("error").is_none(), "{method} was refused: {response}");
+            scheduler.shutdown().await;
+        }
+        Ok(())
+    }
+
+    /// Opening a file leaves its index entry pending, which withholds every
+    /// cross-file answer, including ones that do not involve the opened file.
+    #[cfg(feature = "workspace")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_sent_right_after_an_open_waits_for_its_index_entry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (server, output) = server_with_captured_output();
+        initialize_scheduler_test_server(&server)?;
+        let scheduler = Scheduler::new(Arc::clone(&server));
+        must(scheduler.send_mutation(did_open(0)).await);
+        must(scheduler.send_read(read_request(1000, "textDocument/hover", 0, 4)).await);
+        response_for(&output, 1000).await?;
+
+        // Stands in for a commit that has not finished.
+        server.pending_index_task_count.fetch_add(1, Ordering::SeqCst);
+        must(scheduler.send_read(read_request(400, "textDocument/definition", 1, 7)).await);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), response_for(&output, 400))
+                .await
+                .is_err(),
+            "the read must wait while an opened document is not indexed"
+        );
+        server.pending_index_task_count.fetch_sub(1, Ordering::SeqCst);
+        let response = response_for(&output, 400).await?;
+        assert!(response["result"].to_string().contains("\"line\":0"), "{response}");
+        scheduler.shutdown().await;
+        Ok(())
+    }
+
+    /// The edit after the read moves the declaration again. The position in
+    /// the read is only meaningful for the edit before it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_overtaken_by_a_later_edit_while_waiting_for_its_parse_is_refused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (server, output) = server_with_captured_output();
+        initialize_scheduler_test_server(&server)?;
+        let scheduler = Scheduler::new(Arc::clone(&server));
+        let barrier = must_some(server.parse_worker()).test_barrier();
+
+        must(scheduler.send_mutation(did_open(0)).await);
+        must(scheduler.send_read(read_request(1000, "textDocument/hover", 0, 4)).await);
+        response_for(&output, 1000).await?;
+
+        // didOpen is generation 1, so this holds the parse of the first edit.
+        barrier.arm(&server.normalize_uri_key(EDIT_URI), 2);
+        must(scheduler.send_mutation(did_change(2, 3)).await);
+        must(scheduler.send_read(read_request(300, "textDocument/definition", 4, 7)).await);
+        while server.document_generation(EDIT_URI) != Some(2) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), response_for(&output, 300))
+                .await
+                .is_err(),
+            "the read must wait while the edit it follows is unparsed"
+        );
+
+        must(scheduler.send_mutation(did_change(3, 6)).await);
+        let response = response_for(&output, 300).await;
+        barrier.force_release();
+        let response = response?;
+        assert_eq!(
+            response.pointer("/error/code").and_then(serde_json::Value::as_i64),
+            Some(i64::from(REQUEST_CANCELLED)),
+            "a read overtaken by a later edit must be refused: {response}"
+        );
+        scheduler.shutdown().await;
+        Ok(())
+    }
+
+    /// The same generation change means different things depending on which
+    /// side of the read the edit arrived.
+    #[test]
+    fn only_a_mutation_received_after_the_read_makes_it_stale() -> Result<(), JsonRpcError> {
+        for method in ["textDocument/completion", "textDocument/definition"] {
+            let server = crate::LspServer::new();
+            let mark = TextMutationMark::default();
+            server.test_apply_did_open(EDIT_URI, "my $a;\n", 1)?;
+            let mut queued = make_queued_read_with_seq(method, 2, 1);
+            queued.freshness = extract_freshness(
+                &server,
+                method,
+                Some(&position_params(EDIT_URI)),
+                request_priority(method),
+            )
+            .map(|freshness| ReadFreshness { text_mutation: Some(Arc::clone(&mark)), ..freshness });
+
+            mark.store(2, Ordering::SeqCst);
+            server.test_apply_did_change(EDIT_URI, "my $aa;\n", 2)?;
+            let admitted = must_some(must(queued.current_freshness(&server)));
+            assert_eq!(admitted.document_generation, Some(2), "{method}");
+
+            mark.store(3, Ordering::SeqCst);
+            server.test_apply_did_change(EDIT_URI, "my $aaa;\n", 3)?;
+            assert_eq!(
+                queued.current_freshness(&server).err(),
+                Some(StaleReason::DocumentGenerationAdvanced { captured: 1, current: 3 }),
+                "{method}"
+            );
+
+            server.test_apply_did_close(EDIT_URI)?;
+            assert_eq!(
+                queued.current_freshness(&server).err(),
+                Some(StaleReason::DocumentInstanceChanged),
+                "{method}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn text_mutation_uris_name_every_changed_document() {
+        let text_document = serde_json::json!({ "textDocument": { "uri": "file:///a.pl" } });
+        for method in ["didOpen", "didChange", "didSave", "didClose"] {
+            assert_eq!(
+                text_mutation_uris(&format!("textDocument/{method}"), Some(&text_document)),
+                ["file:///a.pl"]
+            );
+        }
+        assert!(text_mutation_uris("textDocument/hover", Some(&text_document)).is_empty());
+
+        let cells =
+            serde_json::json!({ "cellTextDocuments": [{ "uri": "cell:1" }, { "uri": "cell:2" }] });
+        assert_eq!(
+            text_mutation_uris("notebookDocument/didOpen", Some(&cells)),
+            ["cell:1", "cell:2"]
+        );
+        assert_eq!(
+            text_mutation_uris("notebookDocument/didClose", Some(&cells)),
+            ["cell:1", "cell:2"]
+        );
+        let change = serde_json::json!({ "change": { "cells": {
+            "structure": { "didOpen": [{ "uri": "cell:3" }], "didClose": [{ "uri": "cell:1" }] },
+            "textContent": [{ "document": { "uri": "cell:2" }, "changes": [] }],
+        }}});
+        assert_eq!(
+            text_mutation_uris("notebookDocument/didChange", Some(&change)),
+            ["cell:3", "cell:1", "cell:2"]
+        );
+    }
+
+    /// Dropping a mark that queued work still holds would hide a later edit
+    /// from the read that holds it.
+    #[test]
+    fn text_mutation_marks_are_shared_and_pruned_only_when_unused() {
+        let marks = TextMutationMarks::default();
+        let held = marks.mark("file:///held.pl".to_string());
+        for index in 0..=TextMutationMarks::PRUNE_ABOVE {
+            marks.mark(format!("file:///{index}.pl"));
+        }
+        assert!(marks.by_uri.lock().len() < TextMutationMarks::PRUNE_ABOVE);
+        assert!(Arc::ptr_eq(&held, &marks.mark("file:///held.pl".to_string())));
     }
 
     #[test]

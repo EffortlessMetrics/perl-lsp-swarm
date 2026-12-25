@@ -681,6 +681,18 @@ pub(crate) enum BackingFileTransition {
     RenamedOrMoved { new_uri: String },
 }
 
+/// See [`LspServer::backing_file_is_gone`]. Free-standing so deferred index
+/// tasks can ask without holding the server.
+pub(crate) fn backing_file_is_gone(
+    transitions: &Mutex<HashMap<String, BackingFileTransition>>,
+    normalized_uri: &str,
+) -> bool {
+    matches!(
+        transitions.lock().get(normalized_uri),
+        Some(BackingFileTransition::Deleted | BackingFileTransition::RenamedOrMoved { .. })
+    )
+}
+
 // =========================================================================
 // Core accessors and server lifecycle
 // =========================================================================
@@ -1074,6 +1086,34 @@ impl LspServer {
         }
     }
 
+    /// Whether the file behind the open document `uri` was deleted or moved
+    /// away and has not come back.
+    ///
+    /// Such a document stays editable, but it is no longer part of the
+    /// project: it has no workspace-index entry, and none is owed (#19852).
+    pub(crate) fn backing_file_is_gone(&self, uri: &str) -> bool {
+        backing_file_is_gone(&self.backing_file_transitions, &self.normalize_uri_key(uri))
+    }
+
+    /// Record that the file behind the open document `uri` was created or
+    /// changed on disk.
+    ///
+    /// Deletion removed the document's index entry. When the file is back, the
+    /// buffer has to be indexed again here: neither an edit nor a save need
+    /// follow. A create or change event that was debounced past the deletion
+    /// describes a file that no longer exists, and is ignored.
+    pub(crate) fn record_open_document_disk_change(&self, uri: &str) {
+        let was_gone = self.backing_file_is_gone(uri);
+        if was_gone && !source_path_from_uri(uri).is_some_and(|path| path.is_file()) {
+            return;
+        }
+        self.record_backing_file_transition(uri, BackingFileTransition::Changed);
+        #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+        if was_gone {
+            self.reindex_open_buffer(uri);
+        }
+    }
+
     /// Take the pending backing-file transition for `uri`, if any.
     ///
     /// Taking consumes the record: each transition is resolved exactly once
@@ -1151,6 +1191,11 @@ impl LspServer {
     /// unsaved editor source.
     pub(crate) fn evict_deleted_file_state(&self, uri: &str) {
         let uri_keys = Self::uri_key_variants(uri);
+        // Removing the entries and recording why they are missing is one step
+        // to a deferred index commit, which takes this lock and then checks
+        // for the record. Otherwise it could restore what was just removed.
+        #[cfg(feature = "workspace")]
+        let transition = self.indexing_transition_lock.lock();
         #[cfg(feature = "workspace")]
         if let Some(coordinator) = self.coordinator() {
             for key in &uri_keys {
@@ -1177,6 +1222,8 @@ impl LspServer {
             );
             return;
         }
+        #[cfg(feature = "workspace")]
+        drop(transition);
 
         self.evict_open_document_session_state(uri);
     }

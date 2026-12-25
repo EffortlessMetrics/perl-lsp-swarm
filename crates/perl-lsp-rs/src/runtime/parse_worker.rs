@@ -306,6 +306,11 @@ struct QueueState {
 struct Coordinator {
     state: Mutex<QueueState>,
     cvar: Condvar,
+    /// Signalled after every finished job, for threads waiting on completed
+    /// work. Separate from `cvar` because `try_enqueue` wakes a single thread:
+    /// were waiters parked on the same condvar, one of them could absorb the
+    /// wakeup meant for a worker and leave the job unparsed.
+    finished: Condvar,
     shutdown: AtomicBool,
     metrics: Arc<ParseWorkerMetrics>,
     /// Fired synchronously, on the enqueuing thread, exactly when a call to
@@ -360,6 +365,7 @@ impl Coordinator {
                 active: HashSet::new(),
             }),
             cvar: Condvar::new(),
+            finished: Condvar::new(),
             shutdown: AtomicBool::new(false),
             metrics,
             on_activated,
@@ -471,11 +477,11 @@ impl Coordinator {
             state.active.remove(uri);
             true
         };
-        // Notify unconditionally (not just on re-queue) so
-        // `wait_until_settled` waiters wake up on every completion, not
-        // only on jobs that get re-queued.
+        // Notify unconditionally (not just on re-queue) so waiters on
+        // `finished` wake up on every completion.
         drop(state);
         self.cvar.notify_all();
+        self.finished.notify_all();
         settled
     }
 
@@ -531,7 +537,40 @@ impl Coordinator {
                 return false;
             }
             let remaining = deadline - now;
-            self.cvar.wait_for(&mut state, remaining);
+            self.finished.wait_for(&mut state, remaining);
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.state.lock().active.is_empty()
+    }
+
+    /// Block until no document has a pending or in-flight job. Returns `false`
+    /// if `timeout` elapses or `give_up` returns `true` first.
+    ///
+    /// `give_up` runs without `state` held, so it may take the documents lock.
+    /// It is polled because the edit that would satisfy it signals nothing here.
+    fn wait_until_idle(&self, timeout: std::time::Duration, give_up: impl Fn() -> bool) -> bool {
+        const GIVE_UP_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            {
+                let mut state = self.state.lock();
+                if state.active.is_empty() {
+                    return true;
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                self.finished.wait_for(&mut state, remaining.min(GIVE_UP_POLL));
+                if state.active.is_empty() {
+                    return true;
+                }
+            }
+            if give_up() {
+                return false;
+            }
         }
     }
 }
@@ -1153,6 +1192,21 @@ impl ParseWorker {
         self.coordinator.wait_until_settled(normalized_uri, timeout)
     }
 
+    /// Whether every accepted job has finished, including the symbol, index
+    /// and diagnostic updates that follow a published parse.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.coordinator.is_idle()
+    }
+
+    /// Wait for [`Self::is_idle`]. See `Coordinator::wait_until_idle`.
+    pub(crate) fn wait_until_idle(
+        &self,
+        timeout: std::time::Duration,
+        give_up: impl Fn() -> bool,
+    ) -> bool {
+        self.coordinator.wait_until_idle(timeout, give_up)
+    }
+
     #[cfg(any(test, feature = "expose_lsp_test_api"))]
     pub(crate) fn test_barrier(&self) -> Arc<ParseWorkerTestBarrier> {
         Arc::clone(&self.test_barrier)
@@ -1564,6 +1618,28 @@ mod tests {
     }
 
     // ---- Invariant 2: latest generation wins -----------------------------
+
+    #[test]
+    fn wait_until_idle_ends_on_completion_give_up_or_timeout() {
+        let uri = "file:///idle.pl";
+        let (documents, generation) = one_doc(uri, "my $x = 1;\n");
+        generation.fetch_add(1, Ordering::SeqCst);
+        let (callback, _calls) = counting_callback();
+        let worker = ParseWorker::spawn(Arc::clone(&documents), callback);
+        assert!(worker.wait_until_idle(Duration::ZERO, || false), "nothing was enqueued");
+
+        let barrier = worker.test_barrier();
+        barrier.arm(uri, 1);
+        worker.enqueue(uri.to_string(), uri.to_string(), 1, generation, Arc::from("my $x = 1;\n"));
+        barrier.wait_until_paused();
+        assert!(!worker.is_idle());
+        assert!(!worker.wait_until_idle(Duration::from_millis(20), || false), "must time out");
+        assert!(!worker.wait_until_idle(TEST_TIMEOUT, || true), "must give up when asked");
+
+        barrier.release();
+        assert!(worker.wait_until_idle(TEST_TIMEOUT, || false), "must see the job finish");
+        assert!(worker.is_idle());
+    }
 
     #[test]
     fn stale_generation_is_rejected_latest_generation_publishes() {

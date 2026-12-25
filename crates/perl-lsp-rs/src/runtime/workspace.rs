@@ -937,6 +937,7 @@ impl LspServer {
             let documents = self.documents.lock();
             documents
                 .iter()
+                .filter(|(uri, _)| !self.backing_file_is_gone(uri))
                 .map(|(k, v)| {
                     (
                         k.clone(),
@@ -1315,6 +1316,7 @@ impl LspServer {
             let documents = self.documents_guard();
             documents
                 .iter()
+                .filter(|(uri, _)| !self.backing_file_is_gone(uri))
                 .filter_map(|(uri, doc)| {
                     doc.current_parsed()
                         .map(|snapshot| (uri.clone(), snapshot, doc.text_arc.to_string()))
@@ -1449,6 +1451,7 @@ impl LspServer {
             let documents = self.documents.lock();
             documents
                 .iter()
+                .filter(|(uri, _)| !self.backing_file_is_gone(uri))
                 .map(|(k, v)| {
                     (
                         k.clone(),
@@ -2196,12 +2199,22 @@ impl LspServer {
         let Some(coordinator) = self.coordinator() else {
             return;
         };
-        for document in coordinator.index().document_store().all_documents() {
-            let Some(document_path) = uri_to_fs_path(&document.uri) else {
+        // An open document can lack an index entry, for example while its latest
+        // edit is being parsed, and must still learn that its file is gone.
+        let mut subjects: std::collections::BTreeSet<String> = coordinator
+            .index()
+            .document_store()
+            .all_documents()
+            .into_iter()
+            .map(|document| document.uri)
+            .collect();
+        subjects.extend(self.documents.lock().keys().cloned());
+        for document_uri in subjects {
+            let Some(document_path) = uri_to_fs_path(&document_uri) else {
                 continue;
             };
             if document_path != deleted_path && document_path.starts_with(&deleted_path) {
-                if self.document_is_open(&document.uri) {
+                if self.document_is_open(&document_uri) {
                     let transition = match renamed_to {
                         None => BackingFileTransition::Deleted,
                         Some(new_root_uri) => {
@@ -2209,28 +2222,28 @@ impl LspServer {
                                 remap_descendant_uri(&deleted_path, &document_path, new_root_uri)
                             else {
                                 tracing::debug!(
-                                    uri = %document.uri,
+                                    uri = %document_uri,
                                     parent = %uri,
                                     "Could not remap open descendant under renamed directory; \
                                      leaving handoff to a later lifecycle event"
                                 );
-                                coordinator.index().clear_file(&document.uri);
+                                coordinator.index().clear_file(&document_uri);
                                 continue;
                             };
                             BackingFileTransition::RenamedOrMoved { new_uri }
                         }
                     };
-                    self.record_backing_file_transition(&document.uri, transition);
+                    self.record_backing_file_transition(&document_uri, transition);
                     tracing::debug!(
-                        uri = %document.uri,
+                        uri = %document_uri,
                         parent = %uri,
                         "Recorded backing transition for open descendant of deleted or \
                          renamed directory (#8041)"
                     );
                 }
-                coordinator.index().clear_file(&document.uri);
+                coordinator.index().clear_file(&document_uri);
                 tracing::debug!(
-                    uri = %document.uri,
+                    uri = %document_uri,
                     parent = %uri,
                     "Evicted indexed descendant of deleted or renamed directory"
                 );
@@ -2287,7 +2300,7 @@ impl LspServer {
     fn process_file_watcher_uri_immediate(&self, uri: &str) {
         self.invalidate_module_resolution_negative_cache_for_uri(uri);
         if self.document_is_open(uri) {
-            self.record_backing_file_transition(uri, BackingFileTransition::Changed);
+            self.record_open_document_disk_change(uri);
             tracing::debug!(
                 "File watcher event for open document {} — buffer remains authoritative; \
                  disk re-index skipped (#8041)",
@@ -2352,7 +2365,7 @@ impl LspServer {
             // will reconcile the index.
             let _transition = self.indexing_transition_lock.lock();
             if self.document_is_open(uri) {
-                self.record_backing_file_transition(uri, BackingFileTransition::Changed);
+                self.record_open_document_disk_change(uri);
                 tracing::debug!(
                     "Document {} opened while watcher content was in flight — \
                      buffer remains authoritative; disk re-index skipped (#8041)",
@@ -2593,7 +2606,7 @@ impl LspServer {
                 // one disk refresh for a genuinely closed file, which the next
                 // event or scan recovers.
                 if self.document_is_open(uri) {
-                    self.record_backing_file_transition(uri, BackingFileTransition::Changed);
+                    self.record_open_document_disk_change(uri);
                     self.invalidate_module_resolution_negative_cache_for_uri(uri);
                     tracing::debug!(
                         uri,
@@ -2701,6 +2714,12 @@ impl LspServer {
                     // backing handoff as the exact-URI seam (#14074
                     // review).
                     self.evict_index_descendants(&old_uri, Some(&new_uri));
+
+                    // A rename onto a path whose file had gone brings it back
+                    // for a document still open there.
+                    if self.document_is_open(&new_uri) && self.backing_file_is_gone(&new_uri) {
+                        self.record_open_document_disk_change(&new_uri);
+                    }
 
                     // Index new file if it's a Perl file. When a document is
                     // open at the new URI, its buffer — not disk bytes — is
