@@ -56,7 +56,7 @@ If you use another package manager or a manual binary install, update that path 
 Editors usually fail after an upgrade for one of three reasons: the executable path points at an older install, the editor cached a previous language-server process, or the project config changed.
 
 - Re-check the language server path in the editor settings.
-- Restart the editor after reinstalling the binary.
+- Restart the editor after reinstalling the binary. An editor that was open keeps running the server it started.
 - If you use workspace settings, reopen the project root so the language server reindexes with the current config.
 - If the editor still launches the wrong binary, remove stale PATH entries before trying again.
 - In VS Code, upgrading the extension does not always upgrade the server. Where the

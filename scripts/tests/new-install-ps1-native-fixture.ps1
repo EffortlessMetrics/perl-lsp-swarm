@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Path,
     [int]$ExitCode = 0,
     [switch]$Silent,
-    [switch]$Stderr
+    [switch]$Stderr,
+    [switch]$WaitForInput
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,6 +22,9 @@ if (-not $Silent) {
     } elseif ($Stderr) {
         $OutputStatements += 'System.Console.Error.WriteLine("fixture benign stderr");'
     }
+}
+if ($WaitForInput) {
+    $OutputStatements += 'System.Console.In.ReadLine();'
 }
 try {
     [IO.File]::WriteAllText($Source, "class Fixture { static int Main() { $OutputStatements return $ExitCode; } }")

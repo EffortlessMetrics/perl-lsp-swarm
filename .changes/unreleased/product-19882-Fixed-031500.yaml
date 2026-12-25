@@ -5,7 +5,7 @@ body: >-
   Going back to v0.17.0 with its own installer no longer blocks installing the
   newer version again, installing the same version twice keeps the version before
   it, and the Linux and macOS installer names an older copy that comes first in
-  PATH.
+  PATH. On Windows, upgrading works while an editor is still running v0.17.0.
 time: 2026-12-25T03:15:00Z
 custom:
   PR: "19882"
