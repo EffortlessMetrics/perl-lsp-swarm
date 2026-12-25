@@ -419,6 +419,7 @@ fn evaluate_compatibility(
         request.expected_extension.binary_artifact_role,
         &mut mismatch,
         &mut not_proven,
+        &mut partial,
     );
     compare_required_digest(
         state.server.artifact.digest.as_deref(),
@@ -488,6 +489,7 @@ fn evaluate_compatibility(
                 request.expected_extension.binary_artifact_role,
                 &mut mismatch,
                 &mut not_proven,
+                &mut partial,
             );
             compare_required_digest(
                 dap.artifact.digest.as_deref(),
@@ -667,15 +669,26 @@ fn compare_optional(
     }
 }
 
+/// Compare the role a binary reports with the role the client selected.
+///
+/// Release binaries embed `archive` at build time, and both the managed
+/// installer and a user-configured path normally run exactly those binaries.
+/// The binary cannot know how its archive was installed, so an `archive`
+/// report neither contradicts nor confirms either selection: it is partial
+/// evidence, not a mismatch.
 fn compare_artifact_role(
     actual: ArtifactRole,
     expected: ArtifactRole,
     mismatch: &mut Vec<BinaryCompatibilityReason>,
     not_proven: &mut Vec<BinaryCompatibilityReason>,
+    partial: &mut Vec<BinaryCompatibilityReason>,
 ) {
     match (actual, expected) {
         (ArtifactRole::Unknown, _) | (_, ArtifactRole::Unknown) => {
             not_proven.push(BinaryCompatibilityReason::ArtifactRoleNotProven)
+        }
+        (ArtifactRole::Archive, ArtifactRole::Managed | ArtifactRole::UserSupplied) => {
+            partial.push(BinaryCompatibilityReason::ArtifactRoleNotProven)
         }
         (actual, expected) if actual != expected => {
             mismatch.push(BinaryCompatibilityReason::ArtifactRoleMismatch)
@@ -1130,10 +1143,87 @@ mod tests {
     #[test]
     fn artifact_role_mismatch_is_a_distinct_mismatch() {
         let mut state = state();
-        state.server.artifact.role = ArtifactRole::Archive;
+        state.server.artifact.role = ArtifactRole::PackageInstall;
         let response = state.respond(request());
         assert_eq!(response.compatibility, BinaryCompatibilityState::Mismatch);
         assert!(response.reasons.contains(&BinaryCompatibilityReason::ArtifactRoleMismatch));
+    }
+
+    /// Release binaries embed `archive`; a healthy managed or user-configured
+    /// install of one must not be diagnosed as needing repair.
+    #[test]
+    fn release_archive_role_is_partial_for_managed_and_user_supplied_selections() {
+        for expected in [ArtifactRole::Managed, ArtifactRole::UserSupplied] {
+            let mut state = state();
+            state.server.artifact.role = ArtifactRole::Archive;
+            state.dap = state.dap.map(|mut dap| {
+                dap.artifact.role = ArtifactRole::Archive;
+                dap
+            });
+            let mut request = request();
+            request.expected_extension.binary_artifact_role = expected;
+            let response = state.respond(request);
+            assert_eq!(
+                (response.compatibility, response.reasons),
+                (
+                    BinaryCompatibilityState::CompatiblePartial,
+                    vec![BinaryCompatibilityReason::ArtifactRoleNotProven],
+                ),
+                "expected role {expected:?}"
+            );
+        }
+    }
+
+    /// What a shipped server and the current extension actually exchange: an
+    /// executable cannot embed its own digest, and the client sends none. A
+    /// managed install is then not proven, never a repair-worthy mismatch.
+    #[test]
+    fn managed_release_install_without_digests_is_not_proven_rather_than_mismatched() {
+        let mut state = state();
+        state.server.artifact.role = ArtifactRole::Archive;
+        state.server.artifact.digest = None;
+        state.dap = None;
+        let mut request = request();
+        request.expected_extension.package_sha256 = None;
+        request.expected_extension.server_sha256 = None;
+        request.expected_extension.dap_sha256 = None;
+        let response = state.respond(request);
+        assert_eq!(
+            (response.compatibility, response.reasons),
+            (
+                BinaryCompatibilityState::NotProven,
+                vec![
+                    BinaryCompatibilityReason::ExtensionPackageDigestNotProven,
+                    BinaryCompatibilityReason::ArtifactRoleNotProven,
+                    BinaryCompatibilityReason::ArtifactDigestNotProven,
+                    BinaryCompatibilityReason::DapIdentityAbsent,
+                ],
+            )
+        );
+    }
+
+    /// The archive allowance covers only the two install channels that unpack
+    /// release archives, in that direction.
+    #[test]
+    fn archive_role_allowance_does_not_cover_other_role_pairs() {
+        for (actual, expected) in [
+            (ArtifactRole::Archive, ArtifactRole::PackageInstall),
+            (ArtifactRole::Managed, ArtifactRole::Archive),
+            (ArtifactRole::UserSupplied, ArtifactRole::Managed),
+        ] {
+            let mut state = state();
+            state.dap = None;
+            state.server.artifact.role = actual;
+            let mut request = request();
+            request.expected_extension.binary_artifact_role = expected;
+            let response = state.respond(request);
+            assert_eq!(
+                response.compatibility,
+                BinaryCompatibilityState::Mismatch,
+                "{actual:?} reported, {expected:?} expected"
+            );
+            assert!(response.reasons.contains(&BinaryCompatibilityReason::ArtifactRoleMismatch));
+        }
     }
 
     // --- Discriminating tests for reason-union behaviour (#10184) ---
