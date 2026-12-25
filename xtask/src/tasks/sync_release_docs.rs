@@ -150,6 +150,14 @@ fn collect_release_dates(
     let shipped_date = current_index.and_then(|index| releases.get(index)).and_then(|(_, date)| {
         (!date.eq_ignore_ascii_case("unreleased")).then_some((*date).to_string())
     });
+    if let Some(date) = &shipped_date
+        && ledger_marks_unreleased(root, version)?
+    {
+        bail!(
+            "CHANGELOG.md dates {version} as released on {date}, but RELEASE_HISTORY.md still \
+             lists it as pending; use `## [{version}] - Unreleased` until it ships"
+        );
+    }
     let prior_index = current_index.map_or(0, |index| index.saturating_add(1));
     let (prior_version, prior_shipped_date) = releases
         .iter()
@@ -161,6 +169,23 @@ fn collect_release_dates(
         .map_or((None, None), |(version, date)| (Some(version), Some(date)));
 
     Ok((shipped_date, prior_version, prior_shipped_date))
+}
+
+/// Whether the release ledger has a row for `version` whose Released column is
+/// still `pending`. No ledger or no row is no evidence either way.
+fn ledger_marks_unreleased(root: &Path, version: &str) -> Result<bool> {
+    let path = root.join("RELEASE_HISTORY.md");
+    if !path.exists() {
+        return Ok(false);
+    }
+    let ledger =
+        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let row_start = format!("| [{version}] |");
+    Ok(ledger
+        .lines()
+        .find(|line| line.starts_with(&row_start))
+        .and_then(|row| row.split('|').nth(4))
+        .is_some_and(|released| released.trim() == "pending"))
 }
 
 fn parse_changelog_release(line: &str) -> Option<(&str, &str)> {
@@ -828,6 +853,29 @@ mod tests {
         assert_eq!(shipped_date, None);
         assert_eq!(prior_version.as_deref(), Some("0.16.0"));
         assert_eq!(prior_shipped_date.as_deref(), Some("2026-06-06"));
+        Ok(())
+    }
+
+    #[test]
+    fn collect_release_dates_refuses_a_date_the_ledger_has_not_recorded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let row = |released: &str| {
+            format!("| [0.18.0] | `v0.18.0` | pending | {released} | `pending` | x | y |\n")
+        };
+        fs::write(
+            dir.path().join("CHANGELOG.md"),
+            "## [0.18.0] - 2026-11-22\n\n## [0.17.0] - 2026-06-28\n",
+        )?;
+
+        fs::write(dir.path().join("RELEASE_HISTORY.md"), row("pending"))?;
+        let Err(error) = collect_release_dates(dir.path(), "0.18.0") else {
+            bail!("a pending release was reported as shipped");
+        };
+        assert!(error.to_string().contains("still lists it as pending"), "{error}");
+
+        fs::write(dir.path().join("RELEASE_HISTORY.md"), row("2026-11-22"))?;
+        let (shipped_date, _, _) = collect_release_dates(dir.path(), "0.18.0")?;
+        assert_eq!(shipped_date.as_deref(), Some("2026-11-22"));
         Ok(())
     }
 

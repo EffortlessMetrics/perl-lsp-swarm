@@ -8,7 +8,20 @@
 # Committed pointer stubs for generated chapters are excluded -- the committed
 # tree intentionally carries a pointer there, and only publish-time generation
 # writes the full chapter (same pattern as current-status.md).
+#
+# --refresh copies the generated text over each stale committed copy instead of
+# failing. Pointer stubs stay untouched, unlike a plain populate-book.sh run.
 set -euo pipefail
+
+refresh=0
+case "${1:-}" in
+    "") ;;
+    --refresh) refresh=1 ;;
+    *)
+        echo "usage: $0 [--refresh]" >&2
+        exit 2
+        ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -57,7 +70,13 @@ while IFS= read -r generated; do
         continue
     fi
     committed="$REPO_ROOT/book/src/$rel"
-    if [ ! -f "$committed" ]; then
+    if [ "$refresh" -eq 1 ]; then
+        if ! cmp -s "$committed" "$generated"; then
+            mkdir -p "$(dirname "$committed")"
+            cp "$generated" "$committed"
+            echo "refreshed book/src/$rel"
+        fi
+    elif [ ! -f "$committed" ]; then
         echo "DRIFT: generated chapter is not committed: $rel"
         drift=1
     elif ! diff -q "$committed" "$generated" > /dev/null; then
@@ -69,7 +88,7 @@ done < <(find "$SCRATCH" -type f -name '*.md' | sort)
 if [ "$drift" -ne 0 ]; then
     echo ""
     echo "Committed book copies drifted from the canonical docs."
-    echo "Re-run scripts/populate-book.sh and commit the refreshed copies."
+    echo "Run scripts/ci/validate_book_copy_freshness.sh --refresh and commit the result."
     exit 1
 fi
 

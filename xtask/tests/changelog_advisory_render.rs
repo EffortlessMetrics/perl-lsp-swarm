@@ -144,6 +144,38 @@ fn unbound_or_unverified_archive_cannot_qualify() -> Result<()> {
     Ok(())
 }
 
+/// `oxfmt --check` wants one blank line around each heading and one final
+/// newline. The batch text goes into the extension changelog it checks (#4347).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn batch_is_markdown_the_extension_formatter_accepts(root: &Path, bin: &Path) -> Result<()> {
+    let sample = fs::read_to_string(root.join(".changes/samples/product-example.yaml"))?;
+    let second_kind = sample.replace("kind: Added", "kind: Fixed");
+    ensure!(second_kind != sample, "the sample no longer has kind Added");
+    let second = root.join(".changes/unreleased/second-kind.yaml");
+    fs::write(&second, second_kind)?;
+    let text = success(
+        Command::new(bin.join("changie"))
+            .args(["batch", "v9.8.7", "--project", "product", "--dry-run", "--keep"])
+            .current_dir(root)
+            .output()?,
+    )?;
+    fs::remove_file(second)?;
+
+    ensure!(text.starts_with("## [9.8.7] - Unreleased\n\n### "), "{text}");
+    ensure!(text.ends_with('\n') && !text.ends_with("\n\n"), "{text:?}");
+    ensure!(!text.contains("\n\n\n"), "{text:?}");
+    let lines: Vec<&str> = text.lines().collect();
+    let headings: Vec<usize> =
+        lines.iter().enumerate().filter(|(_, l)| l.starts_with('#')).map(|(i, _)| i).collect();
+    ensure!(headings.len() == 4, "expected a version, a component and two kinds: {text}");
+    for index in headings {
+        let before = index.checked_sub(1).and_then(|i| lines.get(i));
+        ensure!(before.is_none_or(|line| line.is_empty()), "no blank line before: {text}");
+        ensure!(lines.get(index + 1) == Some(&""), "no blank line after: {text}");
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "issue #19198 requires CHANGIE_ARCHIVE from the pinned official Linux amd64 release"]
@@ -166,6 +198,8 @@ fn official_renderer_exercises_the_advisory_cli() -> Result<()> {
     // Exercise the disposition route that previously passed only when Changie was absent.
     let text = success(check(root, bin.path(), &["--changed-files", "changed.txt"])?)?;
     ensure!(text.contains("`changie batch --project product --dry-run` rendered OK"), "{text}");
+
+    batch_is_markdown_the_extension_formatter_accepts(root, bin.path())?;
 
     // A setup skip still exits 0. It must never count as a successful render.
     let header = root.join(".changes/header.tpl.md");

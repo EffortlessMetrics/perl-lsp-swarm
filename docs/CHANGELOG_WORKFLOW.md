@@ -32,8 +32,8 @@ Reconstructing a release changelog from hundreds of merged PRs is a release-time
 archaeology exercise. Changie moves the release-note decision to **PR time**:
 the author who made the change writes its note while the context is fresh, as a
 small YAML fragment under `.changes/unreleased/`. At release time
-`changie batch <version> --project <p>` folds every fragment into the project's
-Keep-a-Changelog file.
+`changie batch <version> --project <p>` renders every fragment into one version
+file for the project's changelog.
 
 ### The disposition rule
 
@@ -110,6 +110,32 @@ contract): `0` = policy satisfied or an advisory finding was reported; `1` =
 blocking violation (unreachable today — `blocking_enforced_from` is unset);
 `2` = instrument/config failure (malformed config, unresolvable changed-file
 list, `changie` render crash) — never a policy verdict.
+
+### Batching for a release
+
+Run these on the release-preparation branch, after `cargo xtask bump-version`:
+
+```bash
+changie batch v0.18.0 --project product   # writes .changes/product/v0.18.0.md
+changie batch v0.18.0 --project vscode    # writes .changes/vscode/v0.18.0.md
+```
+
+Copy each file's text into its changelog, directly below an empty
+`## [Unreleased]` heading. Entries already curated under `[Unreleased]` then
+fall under the new version heading.
+
+- **Do not run `changie merge`.** It rewrites the changelog from
+  `.changes/<project>/` alone. Releases before Changie have no version file
+  there, so it deletes their history.
+- The heading reads `- Unreleased` on purpose. Replace it with the publication
+  date only when `RELEASE_HISTORY.md` records one; `cargo xtask
+  sync-release-docs` refuses a dated heading while the ledger says `pending`.
+- `changie batch` does not include a fragment that has no `project:`, and gives
+  no warning. Compare the number of fragments with the number of lines.
+- `oxfmt --check` covers `vscode-extension/CHANGELOG.md`, and that file ships in
+  the VSIX, so its new size needs an inventory update in the same PR. Build the
+  VSIX from the committed bump, then run
+  `node vscode-extension/scripts/propose-vsix-inventory-transition.js`.
 
 ### The three-clock cutoff model
 

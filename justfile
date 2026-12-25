@@ -3039,6 +3039,7 @@ sync-release-docs:
 #   - vscode-extension/package.json (and package-lock.json if present)
 #   - features.toml [meta] version
 #   - Documentation version references (README.md, CLAUDE.md, ROADMAP.md)
+#   - Generated copies: crates/*/features_sot.toml and the book chapters
 #
 # Crate-level Cargo.toml files use `version.workspace = true` and are
 # updated automatically through the workspace, so they are not touched.
@@ -3059,10 +3060,12 @@ bump-version VERSION:
     echo ""
     echo "Next steps:"
     echo "  1. Review the diff: git diff"
-    echo "  2. Commit: git commit -am 'chore(release): bump version to {{VERSION}}'"
-    echo "  3. Push and open PR"
-    echo "  4. After merge, tag: git tag v{{VERSION}} && git push origin v{{VERSION}}"
-    echo "  5. CI publish workflow triggers automatically on the tag"
+    echo "  2. Batch the changelogs (docs/CHANGELOG_WORKFLOW.md, 'Batching for a release')"
+    echo "  3. Stage the new docs/releases/v{{VERSION}}.md too, then commit: chore(release): bump version to {{VERSION}}"
+    echo "  4. Build the VSIX from that commit and add its size update: vscode-extension/scripts/propose-vsix-inventory-transition.js"
+    echo "  5. Push and open PR"
+    echo "  6. After merge, tag: git tag v{{VERSION}} && git push origin v{{VERSION}}"
+    echo "  7. CI publish workflow triggers automatically on the tag"
 
 # Turnkey PR-driven release orchestrator for 0.x.y releases.
 release-turnkey VERSION *ARGS="":
