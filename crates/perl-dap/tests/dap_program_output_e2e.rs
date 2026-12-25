@@ -300,9 +300,49 @@ fn the_console_shows_only_what_the_program_printed() -> Result<()> {
     let place = format!("at {} line 9.\n", client.program.display());
     assert_eq!(
         client.text("stderr"),
-        // perl5db adds its stack trace, here one line, to a warning.
-        format!("DB<1> \nmain::(x.pl:3):\t1;\nDAP_BEGIN_1\n  DB<2> careful {place} {place}")
+        format!("DB<1> \nmain::(x.pl:3):\t1;\nDAP_BEGIN_1\n  DB<2> careful {place}")
     );
+    Ok(())
+}
+
+/// perl5db would add a stack trace to these. The stop must not depend on it.
+#[test]
+fn a_death_or_warning_stops_and_shows_only_its_own_message() -> Result<()> {
+    if skip_without_perl("a_death_or_warning_stops_and_shows_only_its_own_message") {
+        return Ok(());
+    }
+    // (filter, program, line of the stop, message; PLACE is the program's path)
+    let programs = [
+        ("die", "my $x = 1;\ndie \"stopped\";\n", Some(2), "stopped at PLACE line 2.\n"),
+        ("die", "sub f { die \"no line\\n\" }\nf();\n", Some(1), "no line\n"),
+        ("die", "use Carp;\nsub f { croak 'bad call' }\nf();\n", Some(2), CROAKED),
+        ("die", "my $x = 1;\nwarn 'careful';\n", None, "careful at PLACE line 2.\n"),
+        ("die", "eval { die 'caught' };\nprint STDERR \"died at x line 1.\\n\";\n", None, DIED),
+        ("warn", "my $x = 1;\nwarn \"careful\\n\";\n", Some(2), "careful\n"),
+        ("warn", "print STDERR \"a at x line 1.\\n\";\n", None, "a at x line 1.\n"),
+    ];
+    const CROAKED: &str = "bad call at PLACE line 2.\n\tmain::f() called at PLACE line 3\n";
+    const DIED: &str = "died at x line 1.\n";
+    for (filter, source, line, message) in programs {
+        let mut client = Client::start(source)?;
+        client.request("setExceptionBreakpoints", json!({ "filters": [filter] }))?;
+        client.run(&[])?;
+        let message = message.replace("PLACE", &client.program.display().to_string());
+        if let Some(line) = line {
+            let stop = client.wait_event("stopped").context(source)?;
+            assert_eq!(stop["reason"], "exception", "{source}");
+            let thread = stop["threadId"].clone();
+            let info = client.request("exceptionInfo", json!({ "threadId": thread }))?;
+            assert_eq!(info["description"], message.trim_end(), "{source}");
+            let stack = client.request("stackTrace", json!({ "threadId": thread }))?;
+            assert_eq!(stack["stackFrames"][0]["line"], line, "{source}");
+            client.request("continue", json!({ "threadId": thread }))?;
+        }
+        client.wait_event("terminated")?;
+        assert_eq!(client.text("stderr"), message, "{source}");
+        let stops: Vec<_> = line.iter().map(|_| message.clone()).collect();
+        assert_eq!(client.output_at_stops, stops, "{source}");
+    }
     Ok(())
 }
 
