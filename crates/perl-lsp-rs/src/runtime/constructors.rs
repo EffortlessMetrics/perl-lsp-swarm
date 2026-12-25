@@ -123,6 +123,7 @@ impl LspServer {
             notebook_store: notebook::NotebookStore::new(),
             trace_level: Arc::new(Mutex::new("off".to_string())),
             stream_session_manager: super::stream_session::StreamSessionManager::new(),
+            server_instance_id: super::resolve_session::new_server_instance_id(),
             resolve_session_authenticator: Mutex::new(super::resolve_session::new_session_authenticator()),
             feature_profile,
             runtime_tuning,
@@ -165,7 +166,6 @@ impl LspServer {
             #[cfg(feature = "workspace")]
             permission_denied_shown: Arc::new(AtomicBool::new(false)),
             root_undetected_shown: Arc::new(AtomicBool::new(false)),
-            core_module_notice_shown: Arc::new(AtomicBool::new(false)),
             module_ambiguity_notices: Arc::new(Default::default()),
             #[cfg(test)]
             module_ambiguity_probe_gate: Mutex::new(None),
@@ -346,6 +346,7 @@ impl LspServer {
             notebook_store: notebook::NotebookStore::new(),
             trace_level: Arc::new(Mutex::new("off".to_string())),
             stream_session_manager: super::stream_session::StreamSessionManager::new(),
+            server_instance_id: super::resolve_session::new_server_instance_id(),
             resolve_session_authenticator: Mutex::new(super::resolve_session::new_session_authenticator()),
             feature_profile,
             runtime_tuning,
@@ -388,7 +389,6 @@ impl LspServer {
             #[cfg(feature = "workspace")]
             permission_denied_shown: Arc::new(AtomicBool::new(false)),
             root_undetected_shown: Arc::new(AtomicBool::new(false)),
-            core_module_notice_shown: Arc::new(AtomicBool::new(false)),
             module_ambiguity_notices: Arc::new(Default::default()),
             #[cfg(test)]
             module_ambiguity_probe_gate: Mutex::new(None),
@@ -496,6 +496,7 @@ impl LspServer {
             notebook_store: notebook::NotebookStore::new(),
             trace_level: Arc::new(Mutex::new("off".to_string())),
             stream_session_manager: super::stream_session::StreamSessionManager::new(),
+            server_instance_id: super::resolve_session::new_server_instance_id(),
             resolve_session_authenticator: Mutex::new(super::resolve_session::new_session_authenticator()),
             feature_profile,
             runtime_tuning,
@@ -538,7 +539,6 @@ impl LspServer {
             #[cfg(feature = "workspace")]
             permission_denied_shown: Arc::new(AtomicBool::new(false)),
             root_undetected_shown: Arc::new(AtomicBool::new(false)),
-            core_module_notice_shown: Arc::new(AtomicBool::new(false)),
             module_ambiguity_notices: Arc::new(Default::default()),
             #[cfg(test)]
             module_ambiguity_probe_gate: Mutex::new(None),

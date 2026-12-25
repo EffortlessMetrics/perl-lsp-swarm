@@ -65,12 +65,13 @@ That is all most projects need. Everything else has sensible defaults.
 
 ## Where to Put Your Config
 
-perl-lsp accepts configuration from three places, applied in order (later overrides earlier):
+perl-lsp accepts configuration from four places, applied in order (later overrides earlier):
 
 ```
-Priority 1 (lowest): .perl-lsp.toml     — project file, committed to version control
-Priority 2:          initializationOptions — sent by your editor at startup
-Priority 3 (highest): didChangeConfiguration — live editor settings
+Priority 1 (lowest):  initializationOptions — sent by your editor at startup
+Priority 2:           .perl-lsp.toml — project file, committed to version control
+Priority 3:           didChangeConfiguration — settings your editor pushes
+Priority 4 (highest): workspace/configuration — your editor's answers for each folder (`perl.workspace` and `perl.limits` only)
 ```
 
 | File / mechanism | Who sets it | Scope |

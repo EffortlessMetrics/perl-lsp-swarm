@@ -263,11 +263,13 @@ mod dap_performance {
             DapMessage::Response { success, .. } => assert!(success),
             _ => anyhow::bail!("expected setBreakpoints response"),
         }
-        assert!(
-            elapsed < Duration::from_millis(300),
-            "large-file breakpoint operation too slow: {:?}",
-            elapsed
-        );
+        // 300 ms was set for the repository's opt-level 1 profile. The merge
+        // queue exports opt-level 0, where parsing this 19,939-line file alone
+        // takes about that long (280 to 500 ms measured).
+        let unoptimized =
+            std::env::var("CARGO_PROFILE_TEST_OPT_LEVEL").is_ok_and(|level| level == "0");
+        let budget = Duration::from_millis(if unoptimized { 1500 } else { 300 });
+        assert!(elapsed < budget, "large-file breakpoint operation too slow: {:?}", elapsed);
         Ok(())
     }
 

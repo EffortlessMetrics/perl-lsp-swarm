@@ -436,6 +436,35 @@ impl CompletionProvider {
     }
 
     /// Create a completion provider with explicit module completion search roots.
+    ///
+    /// # Arguments
+    ///
+    /// * `ast` - Parsed document the completions are for.
+    /// * `source` - Text `ast` was parsed from.
+    /// * `workspace_index` - Cross-file symbols, when a workspace is open.
+    /// * `include_paths` - Configured module roots to search.
+    /// * `system_inc_paths` - The interpreter's `@INC` roots.
+    /// * `include_system_inc` - Whether `system_inc_paths` are searched.
+    ///
+    /// # Returns
+    ///
+    /// A provider for this document with no scan cache; see [`Self::with_scan_cache`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use perl_lsp_rs_core::providers::completion::CompletionProvider;
+    /// use perl_parser_core::Parser;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let source = "use strict;";
+    /// let ast = Parser::new(source).parse()?;
+    /// let _provider = CompletionProvider::new_with_index_and_source_and_paths(
+    ///     &ast, source, None, vec!["lib".into()], Vec::new(), false,
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn new_with_index_and_source_and_paths(
         ast: &Node,
         source: &str,
@@ -472,6 +501,31 @@ impl CompletionProvider {
     ///
     /// Called by `LspServer` after construction to wire the server-level cache
     /// into the per-request provider without changing the public constructor API.
+    ///
+    /// # Arguments
+    ///
+    /// * `cache` - Short-lived cache of module directory scans, shared across requests.
+    ///
+    /// # Returns
+    ///
+    /// This provider, reading and filling `cache` when it scans module roots.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use perl_lsp_rs_core::providers::completion::{
+    ///     CompletionProvider, module_scan_cache::ModuleCompletionScanCache,
+    /// };
+    /// use perl_parser_core::Parser;
+    /// use std::sync::Arc;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let ast = Parser::new("use strict;").parse()?;
+    /// let cache = Arc::new(ModuleCompletionScanCache::new());
+    /// let _provider = CompletionProvider::new_with_index(&ast, None).with_scan_cache(cache);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_scan_cache(mut self, cache: Arc<ModuleCompletionScanCache>) -> Self {
         self.scan_cache = Some(cache);
         self
@@ -1209,6 +1263,27 @@ impl CompletionProvider {
     /// workspace names after the core provider has selected hash keys.
     /// Returns `None` for double-sigil derefs (`$$ref{...}`) or contexts
     /// where hash key completion is not meaningful.
+    ///
+    /// # Arguments
+    ///
+    /// * `source` - Full document text.
+    /// * `position` - Cursor byte offset; must lie on a character boundary.
+    ///
+    /// # Returns
+    ///
+    /// `Some((variable_name, key_prefix))`, with the name given without its sigil.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use perl_lsp_rs_core::providers::completion::CompletionProvider;
+    ///
+    /// let source = "$config{host}";
+    /// assert_eq!(
+    ///     CompletionProvider::detect_hash_key_context(source, "$config".len() + 3),
+    ///     Some(("config".to_string(), "ho".to_string())),
+    /// );
+    /// ```
     pub fn detect_hash_key_context(source: &str, position: usize) -> Option<(String, String)> {
         if position == 0 || !source.is_char_boundary(position) {
             return None;
@@ -1763,6 +1838,25 @@ impl CompletionProvider {
 ///
 /// Requires a proven markup attribute slot and rejects Perl strings, regex
 /// bodies, comments, POD, and heredocs even when the bytes look like HTML.
+///
+/// # Arguments
+///
+/// * `source` - Full document text.
+/// * `position` - Cursor byte offset.
+///
+/// # Returns
+///
+/// `true` only when the cursor is in an HTML attribute-name slot of live markup.
+///
+/// # Examples
+///
+/// ```rust
+/// use perl_lsp_rs_core::providers::completion::htmx_attribute_name_completion_admitted;
+///
+/// let markup = "<div hx-";
+/// assert!(htmx_attribute_name_completion_admitted(markup, markup.len()));
+/// assert!(!htmx_attribute_name_completion_admitted("my $x", 5));
+/// ```
 #[must_use]
 pub fn htmx_attribute_name_completion_admitted(source: &str, position: usize) -> bool {
     use crate::providers::htmx::htmx_attribute_name_context;

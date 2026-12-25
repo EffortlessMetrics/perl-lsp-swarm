@@ -190,6 +190,10 @@ pub struct DebugAdapter {
     data_breakpoints: Arc<Mutex<Vec<DataBreakpointRecord>>>,
     /// Last exception message captured by the output reader (for exceptionInfo)
     last_exception_message: Arc<Mutex<Option<String>>>,
+    /// When the program was last resumed. perl5db drops an interrupt that
+    /// arrives before it has read the resume command, so a Pause this soon
+    /// after a resume has to be checked and repeated (#19878).
+    resumed_at: Arc<Mutex<Option<Instant>>>,
     /// Stored launch arguments for restart support
     last_launch_args: Arc<Mutex<Option<Value>>>,
     /// Source identity captured at successful launch for breakpoint revision
@@ -337,6 +341,7 @@ impl DebugAdapter {
             debugger_query_count: Arc::new(AtomicU64::new(0)),
             data_breakpoints: Arc::new(Mutex::new(Vec::new())),
             last_exception_message: Arc::new(Mutex::new(None)),
+            resumed_at: Arc::new(Mutex::new(None)),
             last_launch_args: Arc::new(Mutex::new(None)),
             launch_source_identity: Arc::new(Mutex::new(None)),
             goto_targets: Arc::new(Mutex::new(HashMap::new())),
@@ -538,16 +543,22 @@ impl DebugAdapter {
     ///   a reservation still outstanding at delivery time via
     ///   `terminated_delivery_is_current` (an old session's terminal event must
     ///   not leak into a newer client conversation), and
-    /// - re-arms the gate so the *next* client terminal request is acknowledged
-    ///   with its own `terminated` event (#383 terminate-idempotency matrix,
-    ///   re-established by #12082 after the gate landed without moving the
-    ///   matrix).
+    /// - latches the emission gate for the closed terminal generation so a
+    ///   repeated client `terminate`/`disconnect` is idempotent and cannot
+    ///   publish a second `terminated` event (#9765 / #2321 / #8691).
     ///
-    /// Without this close, a second successful `terminate` could never emit:
-    /// the first request left `emitted` latched with no live session left to
-    /// reset it (`clear_active_session_state` does not touch the gate).
+    /// A genuinely new debug session reopens the gate through
+    /// `admit_terminal_lifecycle` after launch or attach. Other generation
+    /// advances (`begin_session_generation_with_reason`,
+    /// `invalidate_session_generation_if_current`) also clear `emitted` while
+    /// `terminal_committed` stays set; that pre-existing path is not closed
+    /// here.
     pub(super) fn close_terminal_session_generation(&self, reason: &'static str) {
         self.begin_session_generation_with_reason(reason);
+        let mut state = lock_or_recover(&self.termination_state, "debug_adapter.termination_state");
+        if state.terminal_committed {
+            state.emitted = true;
+        }
     }
 
     pub(super) fn retire_pending_terminal_before_request(&self, command: &str) {
@@ -562,7 +573,9 @@ impl DebugAdapter {
     }
 
     fn admit_terminal_lifecycle(&self) {
-        lock_or_recover(&self.termination_state, "terminal_lifecycle").terminal_committed = false;
+        let mut state = lock_or_recover(&self.termination_state, "terminal_lifecycle");
+        state.terminal_committed = false;
+        state.emitted = false;
     }
 
     /// Return the current session generation for event-handler threads.
@@ -3587,6 +3600,27 @@ print "result: $final\n";
         Ok(())
     }
 
+    /// Pause cannot interrupt a running program on Windows. It must say so and
+    /// leave the session alone, not report success or write to the debugger's
+    /// input.
+    #[cfg(windows)]
+    #[test]
+    fn test_pause_on_windows_is_refused_without_touching_the_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let adapter = DebugAdapter::new();
+        adapter.seed_session_for_test()?;
+        adapter.inject_stack_frames_for_test(vec![make_test_frame(1), make_test_frame(2)]);
+
+        let refused = adapter.handle_pause(1, 1, Some(json!({"threadId": 1})));
+        let DapMessage::Response { success: false, message: Some(message), .. } = refused else {
+            return Err(format!("pause was not refused on Windows: {refused:?}").into());
+        };
+        assert!(message.contains("not supported on Windows"), "{message}");
+        assert_eq!(adapter.stack_frames_snapshot_for_test().len(), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn test_handle_pause_clears_stack_frames() -> Result<(), Box<dyn std::error::Error>> {
         let adapter = DebugAdapter::new();
@@ -3600,6 +3634,45 @@ print "result: $final\n";
             0,
             "handle_pause must clear stack_frames after pause"
         );
+        Ok(())
+    }
+
+    /// #19878: before perl5db's startup stop has been read, the queued `c`
+    /// would swallow the interrupt, so Pause must say so instead of succeeding.
+    #[cfg(unix)]
+    #[test]
+    fn test_pause_during_startup_is_refused_until_the_startup_stop_is_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let adapter = DebugAdapter::new();
+        adapter.seed_running_session_for_test();
+        let set = |mode: ResumeMode, epoch: u64| -> Result<(), Box<dyn std::error::Error>> {
+            let mut guard = lock_or_recover(&adapter.session, "test.pause_startup");
+            let session = guard.as_mut().ok_or("test session was not seeded")?;
+            session.last_resume_mode = mode;
+            session.reader_stop_epoch = epoch;
+            Ok(())
+        };
+        let mode = || {
+            lock_or_recover(&adapter.session, "test.pause_startup")
+                .as_ref()
+                .map(|session| session.last_resume_mode.clone())
+        };
+
+        set(ResumeMode::RunToBreakpoint, 0)?;
+        let refused = adapter.handle_pause(1, 1, Some(json!({"threadId": 1})));
+        let DapMessage::Response { success: false, message: Some(message), .. } = refused else {
+            return Err(format!("startup pause was not refused: {refused:?}").into());
+        };
+        assert!(message.contains("still starting"), "{message}");
+        assert_eq!(mode(), Some(ResumeMode::RunToBreakpoint));
+
+        set(ResumeMode::RunToBreakpoint, 1)?;
+        let accepted = adapter.handle_pause(2, 2, Some(json!({"threadId": 1})));
+        assert!(
+            matches!(accepted, DapMessage::Response { success: true, .. }),
+            "pause after the startup stop must be delivered: {accepted:?}"
+        );
+        assert_eq!(mode(), Some(ResumeMode::Pause));
         Ok(())
     }
 
@@ -3749,5 +3822,41 @@ print "result: $final\n";
     fn test_u32_to_i32_saturating_above_max() {
         assert_eq!(DebugAdapter::u32_to_i32_saturating(i32::MAX as u32 + 1), i32::MAX);
         assert_eq!(DebugAdapter::u32_to_i32_saturating(u32::MAX), i32::MAX);
+    }
+
+    /// #9765 in the required `--lib` lane: one terminal transition per session
+    /// generation emits at most one `terminated` event, however many terminal
+    /// requests follow. A latch that re-arms on close (the pre-#9765 matrix)
+    /// emits a second event here.
+    #[test]
+    fn repeated_terminal_requests_emit_one_terminated_event() -> Result<(), Box<dyn Error>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let mut adapter = DebugAdapter::new();
+        adapter.set_event_sender(tx);
+        let count_terminated = |rx: &std::sync::mpsc::Receiver<DapMessageWithEpoch>| {
+            let mut n = 0;
+            while let Ok((message, _)) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                if matches!(&message, DapMessage::Event { event, .. } if event == "terminated") {
+                    n += 1;
+                }
+            }
+            n
+        };
+
+        let responses = [
+            adapter.handle_request(1, "terminate", Some(serde_json::json!({ "restart": false }))),
+            adapter.handle_request(2, "terminate", Some(serde_json::json!({ "restart": true }))),
+            adapter.handle_request(3, "disconnect", None),
+        ];
+        for response in &responses {
+            if !matches!(response, DapMessage::Response { success: true, .. }) {
+                return Err(format!("terminal request must still succeed: {response:?}").into());
+            }
+        }
+        let emitted = count_terminated(&rx);
+        if emitted != 1 {
+            return Err(format!("expected exactly one terminated event, got {emitted}").into());
+        }
+        Ok(())
     }
 }

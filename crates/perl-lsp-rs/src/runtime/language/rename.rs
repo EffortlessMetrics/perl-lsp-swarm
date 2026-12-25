@@ -290,6 +290,18 @@ fn add_qualified_document_rename_edits<F>(
     }
 }
 
+/// Every document URI a `WorkspaceEdit` would change, in either wire form.
+fn workspace_edit_target_uris(edit: &Value) -> impl Iterator<Item = &str> {
+    let changes = edit.get("changes").and_then(Value::as_object);
+    let document_changes = edit.get("documentChanges").and_then(Value::as_array);
+    changes.into_iter().flat_map(|changes| changes.keys().map(String::as_str)).chain(
+        document_changes
+            .into_iter()
+            .flatten()
+            .filter_map(|change| change.pointer("/textDocument/uri").and_then(Value::as_str)),
+    )
+}
+
 impl LspServer {
     #[cfg(feature = "workspace")]
     fn package_rename_pilot_entity_id<Q: SemanticQueries>(
@@ -1423,7 +1435,50 @@ impl LspServer {
             return Err(crate::protocol::method_not_advertised());
         }
 
-        self.handle_rename_workspace_inner(params, true)
+        let edit = self.handle_rename_workspace_inner(params, true)?;
+        self.refuse_rename_of_desynchronized_document(edit)
+    }
+
+    /// Refuse a rename whose edits reach an open document that needs a full
+    /// resync (#9382).
+    ///
+    /// Workspace rename plans from the index and from every open buffer, so it
+    /// can target a document other than the requested one whose retained text
+    /// no longer matches the editor. Applying such ranges would corrupt that
+    /// file, and dropping only its edits would leave a half-renamed symbol, so
+    /// the whole rename fails with a reason the editor can show. Checked on the
+    /// finished edit so every planning tier, and a violation that lands while
+    /// planning runs, is covered.
+    fn refuse_rename_of_desynchronized_document(
+        &self,
+        edit: Option<Value>,
+    ) -> Result<Option<Value>, JsonRpcError> {
+        let Some(blocked_uri) = edit.as_ref().and_then(|edit| {
+            let documents = self.documents_guard();
+            workspace_edit_target_uris(edit)
+                .find(|uri| {
+                    self.get_document(&documents, uri).is_some_and(|doc| doc.full_sync_required())
+                })
+                .map(str::to_string)
+        }) else {
+            return Ok(edit);
+        };
+        self.record_rename_provider_decision_trace(
+            Some(&blocked_uri),
+            None,
+            "document_requires_full_sync",
+            0,
+            "no_edit",
+        );
+        let file = blocked_uri.rsplit('/').next().unwrap_or(&blocked_uri);
+        Err(JsonRpcError {
+            code: REQUEST_FAILED,
+            message: format!(
+                "Rename was not applied: {file} is out of sync with the editor. \
+                 Close and reopen it, then try again."
+            ),
+            data: Some(json!({ "uri": blocked_uri, "reason": "full_sync_required" })),
+        })
     }
 
     pub(crate) fn handle_rename_workspace_for_receipt_noise(

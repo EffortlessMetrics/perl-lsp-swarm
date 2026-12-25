@@ -31,6 +31,7 @@ mod lifecycle;
 mod metadata_invalidation;
 mod notebook;
 pub(crate) mod outbound;
+mod partial_result;
 #[allow(unused_imports)]
 use outbound::OutboundSink;
 pub(crate) mod parse_effect_contract;
@@ -131,6 +132,8 @@ use crate::features::{
     type_hierarchy::TypeHierarchyProvider,
 };
 
+#[cfg(feature = "legacy-runner")]
+use crate::protocol::document_not_found_error;
 use crate::{
     // Import fallback implementations
     fallback::text::extract_text_based_code_lenses,
@@ -138,7 +141,7 @@ use crate::{
     // Note: JsonRpcError, JsonRpcRequest, JsonRpcResponse are pub use'd above
     protocol::{
         CONTENT_MODIFIED, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, REQUEST_CANCELLED,
-        cancelled_response_with_method, document_not_found_error, enhanced_error,
+        cancelled_response_with_method, enhanced_error,
     },
     state::{
         ClientCapabilities, DocumentState, ServerConfig, WorkspaceConfig,
@@ -378,6 +381,10 @@ pub struct LspServer {
     trace_level: Arc<Mutex<String>>,
     /// Stream session manager for progressive inline completion.
     stream_session_manager: stream_session::StreamSessionManager,
+    /// Opaque identity of this server instance, reported by
+    /// `perl/binaryIdentity` so a client can tell that an earlier report came
+    /// from a previous process or connection (#6854).
+    server_instance_id: String,
     /// Session-keyed resolve-envelope authenticator owned by this connection
     /// (#8342). Constructed at the connection boundary with fresh
     /// process-random keys; taken and destroyed by the `shutdown` request so
@@ -507,15 +514,6 @@ pub struct LspServer {
     /// process-level `Once`) so that each `LspServer` instance tracks its own
     /// session independently.
     pub(crate) root_undetected_shown: Arc<AtomicBool>,
-    /// Whether the "this is a Perl core module, use hover instead" goto-definition
-    /// notice has already been written to the output channel this session.
-    ///
-    /// Same shape and same reason as `root_undetected_shown`: goto-definition is a
-    /// per-request action, so an unguarded notice repeats on every F12 over
-    /// `use strict` and trains the user to ignore the channel. Instance-level
-    /// rather than a process-level `Once`, so each `LspServer` session is its own
-    /// window (#16551).
-    pub(crate) core_module_notice_shown: Arc<AtomicBool>,
     /// Bounded pending/notified module identities and background scan capacity.
     pub(crate) module_ambiguity_notices:
         Arc<lifecycle::module_resolution::ModuleAmbiguityNoticeState>,
@@ -1513,10 +1511,15 @@ impl LspServer {
     /// - Lock hold time: O(n) where n is the number of documents (just cloning strings)
     /// - Memory usage: ~1x total text size (only text is cloned, not AST/rope)
     /// - Use case: Text-based reference searches, regex scans across workspace
+    ///
+    /// Documents awaiting a full resync are omitted: their retained text cannot
+    /// place an answer in the editor's buffer (#9382).
     #[inline]
     pub(crate) fn documents_text_snapshot(&self) -> Vec<(String, String)> {
         let docs = self.documents_guard();
-        docs.iter().map(|(k, v)| (k.clone(), v.text_arc.to_string())).collect()
+        docs.iter()
+            .filter_map(|(k, v)| Some((k.clone(), v.text_for_user_answers()?.to_string())))
+            .collect()
     }
 
     /// Create a snapshot for scan operations that may need AST access
@@ -1530,14 +1533,19 @@ impl LspServer {
     /// - Lock hold time: O(n) where n is the number of documents
     /// - Memory usage: ~1x text size + Arc refs (AST is shared, not cloned)
     /// - Use case: Code lens resolve, reference counting across workspace
+    ///
+    /// Documents awaiting a full resync are omitted, as in
+    /// [`Self::documents_text_snapshot`].
     #[inline]
     pub(crate) fn documents_scan_snapshot(&self) -> Vec<DocumentScanView> {
         let docs = self.documents_guard();
         docs.iter()
-            .map(|(k, v)| DocumentScanView {
-                uri: k.clone(),
-                text: v.text_arc.to_string(),
-                ast: v.current_parsed().and_then(|p| p.ast().cloned()),
+            .filter_map(|(k, v)| {
+                Some(DocumentScanView {
+                    uri: k.clone(),
+                    text: v.text_for_user_answers()?.to_string(),
+                    ast: v.current_parsed().and_then(|p| p.ast().cloned()),
+                })
             })
             .collect()
     }
@@ -2735,9 +2743,11 @@ model = "gpt-4"
             );
         }
         server.refresh_ai_backend();
-        assert!(
+        assert_eq!(
             server.ai_backend().is_some(),
-            "accepted trusted activation with usable transport must still construct",
+            cfg!(feature = "ai-provider"),
+            "accepted trusted activation with usable transport must still construct, \
+             except in a slim build, which has no provider to construct",
         );
         Ok(())
     }

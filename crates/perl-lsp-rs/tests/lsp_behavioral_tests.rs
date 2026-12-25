@@ -653,6 +653,7 @@ my $cmd = shift;
 system($cmd);
 my $out = `ls`;
 open FH, '<', 'input.txt';
+open(my $in, $cmd);
 print $out if defined $out;
 ";
     let version_two = "use strict;
@@ -660,6 +661,7 @@ use warnings;
 my $v;
 if ($v == undef) { print 1; }
 open LOG, '>', 'out.txt';
+open(my $in, $v);
 ";
     let (mut harness, workspace) = LspHarness::with_workspace(&[("parity.pl", disk_text)])?;
     let uri = workspace.uri("parity.pl");
@@ -715,8 +717,17 @@ open LOG, '>', 'out.txt';
                 "v{version}: pull Critic row {row:?} missing from runCritic: {command_rows:#?}"
             );
         }
-        // Rows the report collapsed into an ordinary `PL*` twin (here
-        // `open()` unchecked) are shown under that twin, not dropped.
+        // An unchecked open has no built-in twin, so it keeps its own code even
+        // where `PL400` or `PL401` reports another problem at the same place.
+        let codes_of = |code: &str| command_rows.iter().filter(|row| row.0 == code).count();
+        assert_eq!(
+            codes_of("native.io.unchecked_open_close"),
+            2,
+            "v{version}: both opens are unchecked: {command_rows:#?}"
+        );
+        // Rows the report collapsed into an ordinary `PL*` twin (here the
+        // two-argument open) are shown under that twin, not dropped.
+        assert_eq!(codes_of("PL401"), 1, "v{version}: {command_rows:#?}");
         assert!(
             command_rows.len() > native_pull_rows.len(),
             "v{version}: collapsed native findings must surface as their pull twin: {command_rows:#?}"
@@ -725,9 +736,7 @@ open LOG, '>', 'out.txt';
     }
 
     // Version one exercises the merged system() overlap row; version two the
-    // merged undef-comparison row. Fixtures avoid facts whose native twin the
-    // full report collapses into an ordinary `PL*` row (e.g. string eval), so
-    // every command row is visible on the pull wire. Distinct row sets prove the second answer
+    // merged undef-comparison row. Distinct row sets prove the second answer
     // is not a replay of the first.
     assert!(
         seen_rows[0].iter().any(|row| row.0 == "PL603"),

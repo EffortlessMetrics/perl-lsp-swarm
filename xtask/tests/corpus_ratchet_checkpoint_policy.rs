@@ -600,25 +600,20 @@ fn unsafe_full_checkpoint_chain_is_explicitly_disabled() -> Result<()> {
     ensure_full_chain_is_fail_closed(&workflow)?;
     ensure_bounded_top_50_is_safe_and_reachable(&workflow)?;
 
-    // The whole workflow keeps its narrow pull_request path triggers: only
-    // distribution-list edits may spawn PR runs; no new PR surface may appear.
-    let trigger_paths =
-        ["'.ci/cpan-top-1000-distributions.txt'", "'.ci/cpan-top-50-distributions.txt'"];
-    let raw = workflow_raw()?;
-    let after_pull_request = raw
-        .split("pull_request:")
-        .nth(1)
-        .ok_or_else(|| anyhow!("workflow must keep a pull_request trigger section"))?;
-    let schedule_anchor = after_pull_request
-        .find("schedule:")
-        .ok_or_else(|| anyhow!("workflow must keep its schedule trigger"))?;
-    let pull_section = &after_pull_request[..schedule_anchor];
-    for expected in trigger_paths {
-        assert!(
-            pull_section.contains(expected),
-            "pull_request path filter drifted: missing {expected}"
-        );
-    }
+    // The queue cutover (#19776) removed the path-filtered pull_request runs.
+    // Only the nightly schedule and an operator may start this workflow.
+    let mut events = workflow
+        .get("on")
+        .and_then(Value::as_mapping)
+        .ok_or_else(|| anyhow!("workflow must declare its triggers as a mapping"))?
+        .keys()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    events.sort_unstable();
+    ensure!(
+        events == ["schedule", "workflow_dispatch"],
+        "corpus workflow triggers drifted: {events:?}"
+    );
     Ok(())
 }
 

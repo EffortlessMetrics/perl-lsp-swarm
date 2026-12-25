@@ -398,6 +398,15 @@ const OWNERSHIP: &[OwnershipRow] = &[
         "#8386"
     ),
     row!(
+        "server_instance_id",
+        ClientTransport,
+        "immutable",
+        "server instance drop",
+        "connection",
+        false,
+        "#6854"
+    ),
+    row!(
         "resolve_session_authenticator",
         ClientTransport,
         "Mutex",
@@ -606,6 +615,17 @@ const OWNERSHIP: &[OwnershipRow] = &[
         true,
         "#7394"
     ),
+    // #19717 added the prepared gate beside the commit gate; same test-gate
+    // ownership and lifecycle as its siblings (#7394).
+    row!(
+        "live_index_prepared_gate",
+        RuntimeServices,
+        "Arc<std::sync::Mutex>",
+        "test gate release / server drop",
+        "test runtime",
+        true,
+        "#7394"
+    ),
     row!(
         "pod_cache",
         AnalysisServices,
@@ -740,15 +760,6 @@ const OWNERSHIP: &[OwnershipRow] = &[
         "client session",
         false,
         "#8386"
-    ),
-    row!(
-        "core_module_notice_shown",
-        ClientSession,
-        "Arc<AtomicBool>",
-        "server session",
-        "server session",
-        false,
-        "#16551"
     ),
     row!(
         "module_ambiguity_notices",

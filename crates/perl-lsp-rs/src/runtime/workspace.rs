@@ -17,6 +17,7 @@ use super::{
 #[cfg(feature = "workspace")]
 use crate::runtime::readiness::{
     IndexReadinessOutcome, IndexReadinessPolicy, ReadinessMilestone, check_readiness,
+    check_readiness_with_cancellation,
 };
 #[cfg(feature = "workspace")]
 use crate::runtime::routing::{IndexAccessMode, route_index_access};
@@ -391,6 +392,31 @@ struct WorkspaceIndexCancellationGuard {
     request_id: JsonRpcId,
 }
 
+/// Test-feature-only barrier for a real stdio client to hold discovery while
+/// exercising references against an empty, still-building workspace index.
+#[cfg(feature = "expose_lsp_test_api")]
+fn hold_index_discovery_for_stdio_proof() -> bool {
+    let Some(directory) = std::env::var_os("PERL_LSP_TEST_INDEX_GATE_DIR") else {
+        return false;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    if let Err(error) = std::fs::write(directory.join("indexing-entered"), b"") {
+        tracing::warn!(%error, "stdio proof index gate could not signal entry");
+        return false;
+    }
+
+    let release = directory.join("release");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !release.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if !release.exists() {
+        let _ = std::fs::write(directory.join("indexing-gate-timed-out"), b"");
+        tracing::warn!("stdio proof index gate timed out");
+    }
+    true
+}
+
 #[cfg(feature = "workspace")]
 impl Drop for WorkspaceIndexCancellationGuard {
     fn drop(&mut self) {
@@ -586,6 +612,8 @@ impl LspServer {
             );
             return;
         };
+        // Cloned before the folder lock, as in `load_and_apply_project_config`.
+        let pushed_settings = self.last_client_settings.lock().clone();
         let mut folders = self.workspace_folders.lock();
         // Snapshot every resolution-relevant effective setting a pulled
         // payload can change, not just include paths: `useSystemInc`,
@@ -622,6 +650,7 @@ impl LspServer {
             results,
             i64::from(id.as_i32()),
             init_options_perl.as_ref(),
+            pushed_settings.as_ref(),
             &|rejected| self.warn_rejected_client_include_paths(rejected),
         );
         let resolution_settings_changed = folders.iter().any(|folder| {
@@ -874,6 +903,34 @@ impl LspServer {
         outcome
     }
 
+    /// Apply the shared provider-readiness policy, interrupting any bounded
+    /// wait as soon as `cancelled` reports the request was cancelled (#16700).
+    #[cfg(feature = "workspace")]
+    pub(in crate::runtime) fn check_index_readiness_with_cancellation(
+        &self,
+        policy: IndexReadinessPolicy,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> IndexReadinessOutcome {
+        let outcome = check_readiness_with_cancellation(
+            self.coordinator(),
+            &self.indexing_in_progress,
+            policy,
+            cancelled,
+        );
+        let index_readiness = outcome.reason();
+        let index_ready = outcome.is_ready();
+        let fallback_safe = outcome.is_fallback_safe();
+        let unsafe_rejected = outcome.is_unsafe_rejected();
+        tracing::trace!(
+            index_readiness,
+            index_ready,
+            fallback_safe,
+            unsafe_rejected,
+            "index readiness evaluated"
+        );
+        outcome
+    }
+
     /// Resolve the best-matching workspace folder URI for a given file URI.
     ///
     /// Used by the open-document fallback path to populate `workspaceFolderUri`
@@ -937,12 +994,14 @@ impl LspServer {
             let documents = self.documents.lock();
             documents
                 .iter()
-                .map(|(k, v)| {
-                    (
+                // Desynchronized documents hold predecessor text only (#9382).
+                .filter_map(|(k, v)| {
+                    let text = v.text_for_user_answers()?;
+                    Some((
                         k.clone(),
-                        v.text_arc.to_string(),
+                        text.to_string(),
                         v.current_parsed().and_then(|p| p.ast().cloned()),
-                    )
+                    ))
                 })
                 .collect()
         };
@@ -1449,12 +1508,14 @@ impl LspServer {
             let documents = self.documents.lock();
             documents
                 .iter()
-                .map(|(k, v)| {
-                    (
+                // Desynchronized documents hold predecessor text only (#9382).
+                .filter_map(|(k, v)| {
+                    let text = v.text_for_user_answers()?;
+                    Some((
                         k.clone(),
-                        v.text_arc.to_string(),
+                        text.to_string(),
                         v.current_parsed().and_then(|p| p.ast().cloned()),
-                    )
+                    ))
                 })
                 .collect()
         };
@@ -2896,9 +2957,9 @@ impl LspServer {
 
             // The old reverse request was discarded with the old topology.
             // Pull the new folder set only after its local config is published.
-            if config_complete {
-                self.request_workspace_configuration_for_folders();
-            }
+            // The rebuild above dropped every folder's pulled answer, so ask
+            // again even when one folder's `.perl-lsp.toml` is malformed.
+            self.request_workspace_configuration_for_folders();
 
             // Pull-capable clients will receive the refresh request below. A
             // push-only client has no refresh protocol, so retry diagnostics
@@ -3115,6 +3176,19 @@ impl LspServer {
             coordinator.transition_to_scanning();
             #[cfg(any(test, feature = "expose_lsp_test_api"))]
             crate::runtime::readiness::notify_workspace_indexing_started(&readiness_start_gate);
+            // Hold only after the index has entered Scanning: while it is still
+            // Building/Idle, the first didOpen commit legitimately promotes the
+            // coordinator to Ready, so a hold there would prove nothing about
+            // the cold workspace-discovery window (#16650).
+            #[cfg(feature = "expose_lsp_test_api")]
+            let budget_start = if hold_index_discovery_for_stdio_proof() {
+                // The injected wait is outside the real discovery time budget.
+                let restarted = Instant::now();
+                readiness_receipt.lock().begin_workspace(restarted);
+                restarted
+            } else {
+                budget_start
+            };
 
             // Send progress begin if client supports work done progress.
             if work_done_progress {
@@ -5379,6 +5453,61 @@ mod tests {
         {
             return Err("new folder did not receive its scoped include paths".into());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn added_folder_repulls_scoped_configuration_despite_a_malformed_project_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (server, _output) = server_with_output_capture();
+        let temp = tempfile::tempdir()?;
+        let mut uris = Vec::new();
+        for name in ["healthy", "broken", "added"] {
+            let path = temp.path().join(name);
+            std::fs::create_dir_all(&path)?;
+            uris.push(
+                url::Url::from_directory_path(&path).map_err(|_| "invalid folder URI")?.to_string(),
+            );
+            if name != "added" {
+                server.workspace_folders.lock().push(
+                    super::WorkspaceFolderState::new(uris[uris.len() - 1].clone()).with_path(path),
+                );
+            }
+        }
+        std::fs::write(temp.path().join("broken/.perl-lsp.toml"), "[perl\n")?;
+        server.client_capabilities.lock().workspace_configuration_support = true;
+        server.initialized.store(true, Ordering::Release);
+
+        let answer_pull = || -> Result<Vec<String>, Box<dyn std::error::Error>> {
+            let (id, folder_uris) = server
+                .pending_workspace_configuration_requests
+                .lock()
+                .iter()
+                .map(|(id, request)| (id.as_i32(), request.folder_uris.clone()))
+                .next()
+                .ok_or("no scoped configuration request is pending")?;
+            server.handle_client_response(Some(json!({
+                "id": id,
+                "result": [{ "workspace": { "includePaths": ["user_lib"] } }, {}, {}, {}]
+            })));
+            Ok(folder_uris)
+        };
+        let healthy_paths =
+            || server.config_for_doc(&uris[0]).map(|config| config.include_paths.clone());
+
+        server.request_workspace_configuration_for_folders();
+        answer_pull()?;
+        assert_eq!(healthy_paths(), Some(vec!["user_lib".to_string()]));
+
+        server.handle_did_change_workspace_folders(Some(json!({
+            "event": { "added": [{ "uri": uris[2], "name": "added" }], "removed": [] }
+        })))?;
+        assert!(
+            !server.workspace_topology_stable.load(std::sync::atomic::Ordering::SeqCst),
+            "the malformed file must still leave the topology unstable"
+        );
+        assert_eq!(answer_pull()?, uris);
+        assert_eq!(healthy_paths(), Some(vec!["user_lib".to_string()]));
         Ok(())
     }
 

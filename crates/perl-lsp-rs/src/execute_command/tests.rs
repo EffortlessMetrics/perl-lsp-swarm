@@ -9,12 +9,14 @@
 )]
 
 use super::get_supported_commands;
-use super::provider::{ExecuteCommandProvider, TestRunner, select_test_runner};
+use super::provider::{
+    ExecuteCommandProvider, TestRunner, prove_file_argument, select_test_runner,
+};
 use super::test_support::mock_status;
 use perl_lsp_rs_core::config::{CriticEngine, WorkspaceConfig};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
 // ============= GO-TO-TEST / GO-TO-IMPLEMENTATION TESTS =============
@@ -1670,6 +1672,133 @@ fn run_critic_severity_threshold_matches_diagnostics_plane_policy()
 }
 
 #[test]
+fn run_critic_unopened_disabled_accepted_state_reports_no_native_findings()
+-> Result<(), Box<dyn std::error::Error>> {
+    // #6969 discriminating proof: the unopened-file path now evaluates
+    // through `NativeCriticService` under the accepted state captured at
+    // provider construction. A `Disabled` accepted state is only
+    // representable through that service route — the previous direct
+    // registry/policy pipeline had no disabled input and always reported
+    // the profile's findings for this source.
+    let source = "use strict;\nuse warnings;\nmy $c = '1';\neval $c;\nmy $out = `ls -la`;\n";
+    let tmp = tempdir()?;
+    let file = tmp.path().join("disabled_unopened.pl");
+    fs::write(&file, source)?;
+
+    // Control: the same file under the default (enabled) provider reports
+    // native findings, so an empty result below is the disabled state at
+    // work, not a fixture that trips nothing.
+    let control = ExecuteCommandProvider::with_workspace_roots(vec![tmp.path().to_path_buf()]);
+    let control_result = control
+        .execute_command("perl.runCritic", vec![json!(file.to_string_lossy().to_string())])?;
+    assert_eq!(control_result["analyzerUsed"], "native");
+    assert!(
+        control_result["violations"]
+            .as_array()
+            .ok_or("violations is not an array")?
+            .iter()
+            .any(|violation| violation["policy"] == "native.security.string_eval"),
+        "control run must report native findings for this fixture: {control_result}"
+    );
+
+    let mut config = perl_lsp_rs_core::config::ServerConfig::default();
+    config.perlcritic_enabled = false;
+    let disabled_snapshot =
+        perl_lsp_rs_core::config::AcceptedCriticSnapshot::capture(&config, None);
+    let provider = ExecuteCommandProvider::with_workspace_roots(vec![tmp.path().to_path_buf()])
+        .with_accepted_critic_snapshot(disabled_snapshot);
+    let result = provider
+        .execute_command("perl.runCritic", vec![json!(file.to_string_lossy().to_string())])?;
+    assert_eq!(result["status"], "success");
+    assert_eq!(result["analyzerUsed"], "native");
+    assert_eq!(
+        result["violationCount"], 0,
+        "disabled accepted state must report no native findings on the unopened path: {result}"
+    );
+    assert!(
+        result["violations"].as_array().ok_or("violations is not an array")?.is_empty(),
+        "disabled accepted state must produce an empty violation list: {result}"
+    );
+    Ok(())
+}
+
+#[test]
+fn run_critic_unopened_live_config_captures_disabled_per_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    // #6969 production-wiring proof: the seam `misc.rs` actually uses is
+    // `with_accepted_critic_config` (live config, captured per request for
+    // the owning root), not an explicitly attached snapshot. A disabled
+    // live config must therefore also yield no native findings on an
+    // unopened file inside the workspace root.
+    let source = "use strict;\nuse warnings;\nmy $c = '1';\neval $c;\n";
+    let tmp = tempdir()?;
+    let file = tmp.path().join("disabled_live_config.pl");
+    fs::write(&file, source)?;
+
+    // Control leg through the same live-config seam: the default
+    // (enabled) config reports the fixture's finding, so the empty
+    // disabled result below is attributable to the accepted state.
+    let enabled = ExecuteCommandProvider::with_workspace_roots(vec![tmp.path().to_path_buf()])
+        .with_accepted_critic_config(perl_lsp_rs_core::config::ServerConfig::default());
+    let control = enabled
+        .execute_command("perl.runCritic", vec![json!(file.to_string_lossy().to_string())])?;
+    assert!(
+        control["violations"]
+            .as_array()
+            .ok_or("violations is not an array")?
+            .iter()
+            .any(|violation| violation["policy"] == "native.security.string_eval"),
+        "enabled live config must report native findings for this fixture: {control}"
+    );
+
+    let mut config = perl_lsp_rs_core::config::ServerConfig::default();
+    config.perlcritic_enabled = false;
+    let provider = ExecuteCommandProvider::with_workspace_roots(vec![tmp.path().to_path_buf()])
+        .with_accepted_critic_config(config);
+    let result = provider
+        .execute_command("perl.runCritic", vec![json!(file.to_string_lossy().to_string())])?;
+    assert_eq!(result["status"], "success");
+    assert_eq!(
+        result["violationCount"], 0,
+        "disabled live config must report no native findings on the unopened path: {result}"
+    );
+    Ok(())
+}
+
+#[test]
+fn run_critic_unopened_accepted_snapshot_applies_exclude_policy()
+-> Result<(), Box<dyn std::error::Error>> {
+    // #6969 accepted-route policy proof: an enabled accepted snapshot
+    // whose state excludes one rule must shape the unopened run (the
+    // excluded row disappears, the sibling row survives). The raw-config
+    // parity tests cannot see this: they never attach a snapshot, so a
+    // regression that dropped the accepted state's policy would pass
+    // them while breaking this one.
+    let source = "use strict;\nuse warnings;\nmy $c = '1';\neval $c;\nmy $out = `ls -la`;\n";
+    let tmp = tempdir()?;
+    let file = tmp.path().join("accepted_exclude.pl");
+    fs::write(&file, source)?;
+
+    let mut config = perl_lsp_rs_core::config::ServerConfig::default();
+    config.native_critic_exclude = vec!["native.security.string_eval".to_string()];
+    let snapshot = perl_lsp_rs_core::config::AcceptedCriticSnapshot::capture(&config, None);
+    let provider = ExecuteCommandProvider::with_workspace_roots(vec![tmp.path().to_path_buf()])
+        .with_accepted_critic_snapshot(snapshot);
+    let result = provider
+        .execute_command("perl.runCritic", vec![json!(file.to_string_lossy().to_string())])?;
+    let violations = result["violations"].as_array().ok_or("violations is not an array")?;
+    assert!(
+        !violations.iter().any(|violation| violation["policy"] == "native.security.string_eval"),
+        "accepted exclude must remove the string_eval row on the unopened route: {result}"
+    );
+    assert!(
+        violations.iter().any(|violation| violation["policy"] == "native.security.backtick_exec"),
+        "the non-excluded sibling row must survive on the unopened route: {result}"
+    );
+    Ok(())
+}
+
+#[test]
 fn external_critic_not_requested_without_config() {
     // The structural guarantee behind "perlcritic on PATH does not change the
     // default": with no config the external branch is never reached, so the
@@ -1920,6 +2049,83 @@ fn test_run_subtest_reports_whole_file_focused_mode() -> Result<(), Box<dyn std:
     // Raw runner fields are preserved from the whole-file run.
     assert!(result["output"].is_string(), "raw output preserved");
     Ok(())
+}
+
+#[test]
+fn test_prove_runs_the_requested_file() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempdir()?;
+    let test_file = temp_dir.path().join("prove run.t");
+    fs::write(
+        &test_file,
+        "use Test::More;\nsubtest 'alpha' => sub { ok(1, 'fine') };\ndone_testing;\n",
+    )?;
+    let provider = provider_with_execute_perl(vec![temp_dir.path().to_path_buf()]);
+    if !provider.command_exists("prove") {
+        return Ok(());
+    }
+
+    // `run_test_command` rather than `run_tests`, which would hide a failing prove behind yath.
+    let result = provider.run_test_command("prove", &test_file)?;
+
+    assert_eq!(result["success"], true, "prove must run the file: {result}");
+    assert_eq!(result["tap"]["failed"], 0, "{result}");
+    assert!(result["output"].as_str().unwrap_or("").contains("# Subtest: alpha"), "{result}");
+    Ok(())
+}
+
+#[test]
+fn test_prove_reports_a_skipped_file_as_skipped() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempdir()?;
+    let provider = provider_with_execute_perl(vec![temp_dir.path().to_path_buf()]);
+    if !provider.command_exists("prove") {
+        return Ok(());
+    }
+    let run = |name: &str, body: &str| -> Result<Value, Box<dyn std::error::Error>> {
+        let file = temp_dir.path().join(name);
+        fs::write(&file, body)?;
+        Ok(provider.run_test_command("prove", &file)?)
+    };
+
+    let skipped = run("skip.t", "use Test::More skip_all => 'needs a database';\n")?;
+    assert_eq!(skipped["success"], true, "{skipped}");
+    assert_eq!(skipped["tap"]["total"], 0, "{skipped}");
+    assert_eq!(skipped["tap"]["skipAll"], "needs a database", "{skipped}");
+
+    // A test may print the same words itself.
+    let ran = run("ran.t", "print qq(1..1\\n# x .. skipped: no\\nok 1\\n);\n")?;
+    assert_eq!(ran["success"], true, "{ran}");
+    assert!(ran["tap"]["skipAll"].is_null(), "{ran}");
+    Ok(())
+}
+
+#[test]
+fn test_stopped_test_run_is_a_result_not_a_reason_to_run_again()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempdir()?;
+    let test_file = temp_dir.path().join("slow.t");
+    fs::write(&test_file, "sleep 5;\n")?;
+    let provider = provider_with_execute_perl(vec![temp_dir.path().to_path_buf()]);
+    if !provider.command_exists("perl") {
+        return Ok(());
+    }
+
+    // The runner fallbacks move on to the next runner only on `Err`.
+    let result = provider.run_test_command_within("perl", &test_file, 1)?;
+
+    assert_eq!(result["success"], false, "{result}");
+    assert!(result["error"].as_str().unwrap_or("").contains("timed out"), "{result}");
+    assert!(provider.run_test_command_within("no-such-runner", &test_file, 1).is_err());
+    Ok(())
+}
+
+#[test]
+fn test_prove_file_argument_is_never_an_option() {
+    assert_eq!(prove_file_argument(Path::new("/w/t/a.t")), Path::new("/w/t/a.t"));
+    assert_eq!(prove_file_argument(Path::new("t/a.t")), Path::new("t/a.t"));
+    for hostile in ["-e.t", "--", "-"] {
+        let argument = prove_file_argument(Path::new(hostile));
+        assert_eq!(argument.as_os_str(), Path::new(".").join(hostile).as_os_str());
+    }
 }
 
 // ============= ADDITIONAL MUTATION KILLER TESTS =============

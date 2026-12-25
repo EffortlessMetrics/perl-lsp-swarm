@@ -270,6 +270,8 @@ use crate::runtime::readiness::IndexReadinessPolicy;
 use crate::runtime::routing::{IndexAccessMode, route_index_access};
 
 mod core_modules;
+#[cfg(feature = "workspace")]
+mod loaded_module;
 // The route recognizer uses only parser facts. Its unit tests do not require
 // the workspace provider. The actual lookup still needs that feature.
 #[cfg(any(test, feature = "workspace"))]
@@ -277,6 +279,8 @@ mod mojolicious_routes;
 mod xs_bootstrap;
 
 use self::core_modules::is_core_perl_module;
+#[cfg(feature = "workspace")]
+use self::loaded_module::LoadedModuleSelector;
 use self::xs_bootstrap::{extract_xs_bootstrap_target, xs_bootstrap_location};
 
 // Ungated with `fqn_component_at_cursor`, which is reached from the rename and
@@ -1029,11 +1033,32 @@ fn semantic_method_definition_lsp_location(
     lsp_types::Location::try_from(wire).ok()
 }
 
+/// Callable definitions of `symbol_key`, with the copy the caller loads first.
+///
+/// The index's QName lookup erases `SymbolKey.kind`, so each location is
+/// revalidated before a Package/Format/container can escape this tier.
+#[cfg(feature = "workspace")]
+fn callable_definition_locations(
+    workspace_index: &crate::workspace_index::WorkspaceIndex,
+    symbol_key: &crate::workspace_index::SymbolKey,
+    loaded: Option<&LoadedModuleSelector<'_>>,
+) -> Vec<crate::workspace_index::Location> {
+    let mut locations = workspace_index.find_defs(symbol_key);
+    locations.retain(|location| {
+        workspace_location_is_callable(workspace_index, location, &symbol_key.pkg, &symbol_key.name)
+    });
+    match loaded {
+        Some(loaded) => loaded.promote(&symbol_key.pkg, locations),
+        None => locations,
+    }
+}
+
 #[cfg(feature = "workspace")]
 fn find_workspace_definition_location(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
     pkg: &str,
     name: &str,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Option<crate::workspace_index::Location> {
     let key = crate::workspace_index::SymbolKey {
         pkg: pkg.to_string().into(),
@@ -1042,15 +1067,7 @@ fn find_workspace_definition_location(
         kind: crate::workspace_index::SymKind::Sub,
     };
 
-    workspace_index
-        .find_defs(&key)
-        .into_iter()
-        .find(|location| workspace_location_is_callable(workspace_index, location, pkg, name))
-        .or_else(|| {
-            workspace_index.find_definition(&format!("{pkg}::{name}")).filter(|location| {
-                workspace_location_is_callable(workspace_index, location, pkg, name)
-            })
-        })
+    callable_definition_locations(workspace_index, &key, loaded).into_iter().next()
 }
 
 #[cfg(feature = "workspace")]
@@ -1058,11 +1075,16 @@ fn autoload_definition_location(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
     receiver_pkg: &str,
     include_receiver: bool,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Option<crate::workspace_index::Location> {
     include_receiver
-        .then(|| find_workspace_definition_location(workspace_index, receiver_pkg, "AUTOLOAD"))
+        .then(|| {
+            find_workspace_definition_location(workspace_index, receiver_pkg, "AUTOLOAD", loaded)
+        })
         .flatten()
-        .or_else(|| inherited_method_definition_location(workspace_index, receiver_pkg, "AUTOLOAD"))
+        .or_else(|| {
+            inherited_method_definition_location(workspace_index, receiver_pkg, "AUTOLOAD", loaded)
+        })
 }
 
 #[cfg(feature = "workspace")]
@@ -1121,11 +1143,38 @@ pub(super) fn workspace_document_text(
     })
 }
 
+/// Parent classes and composed roles that the file at `uri` declares for
+/// `package_name`.
+///
+/// Roles are included so that `with 'Role'` methods resolve alongside
+/// `extends`/`use parent` methods. The caller's breadth-first search handles
+/// diamond and circular inheritance, and only approximates C3 order (#3482).
+#[cfg(feature = "workspace")]
+fn declared_parents_and_roles(
+    workspace_index: &crate::workspace_index::WorkspaceIndex,
+    uri: &str,
+    package_name: &str,
+) -> Vec<String> {
+    let Some(text) = workspace_document_text(workspace_index, uri) else {
+        return Vec::new();
+    };
+    let Ok(ast) = Parser::new(&text).parse() else {
+        return Vec::new();
+    };
+    crate::semantic::SemanticAnalyzer::analyze_with_source(&ast, &text)
+        .class_models
+        .into_iter()
+        .find(|model| model.name == package_name)
+        .map(|model| model.parents.iter().chain(model.roles.iter()).cloned().collect())
+        .unwrap_or_default()
+}
+
 #[cfg(feature = "workspace")]
 fn inherited_method_definition_location(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
     receiver_pkg: &str,
     method_name: &str,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Option<crate::workspace_index::Location> {
     let mut visited = HashSet::from([receiver_pkg.to_string()]);
     let mut queue = VecDeque::new();
@@ -1136,39 +1185,24 @@ fn inherited_method_definition_location(
             let related_packages = related_package_cache
                 .entry(package_name.to_string())
                 .or_insert_with(|| {
-                    let Some(package_location) = workspace_index.find_definition(package_name)
-                    else {
-                        return Vec::new();
-                    };
-                    let Some(text) =
-                        workspace_document_text(workspace_index, &package_location.uri)
-                    else {
-                        return Vec::new();
-                    };
-
-                    let mut parser = Parser::new(&text);
-                    let Ok(ast) = parser.parse() else {
-                        return Vec::new();
-                    };
-
-                    crate::semantic::SemanticAnalyzer::analyze_with_source(&ast, &text)
-                        .class_models
-                        .into_iter()
-                        .find(|model| model.name == package_name)
-                        .map(|model| {
-                            // Include both parent classes and composed roles in the BFS
-                            // so that `with 'Role'` methods are resolved alongside
-                            // `extends`/`use parent` methods.
-                            // NOTE: BFS visited-set (above) handles diamond and circular inheritance.
-                            // NOTE: C3 MRO ordering is a pre-existing approximation; BFS does not
-                            // honour strict C3 order. Filed as follow-up (see issue #3482).
-                            model
-                                .parents
+                    let package_locations = workspace_index.find_definitions(package_name);
+                    let sources = match loaded {
+                        Some(loaded) => {
+                            let uris: Vec<&str> = package_locations
                                 .iter()
-                                .chain(model.roles.iter())
-                                .cloned()
-                                .collect::<Vec<_>>()
+                                .map(|location| location.uri.as_str())
+                                .collect();
+                            loaded.parent_sources(package_name, &uris)
+                        }
+                        None => vec![0],
+                    };
+                    sources
+                        .into_iter()
+                        .filter_map(|index| package_locations.get(index))
+                        .map(|location| {
+                            declared_parents_and_roles(workspace_index, &location.uri, package_name)
                         })
+                        .find(|related| !related.is_empty())
                         .unwrap_or_default()
                 })
                 .clone();
@@ -1188,7 +1222,7 @@ fn inherited_method_definition_location(
         }
 
         if let Some(location) =
-            find_workspace_definition_location(workspace_index, &package_name, method_name)
+            find_workspace_definition_location(workspace_index, &package_name, method_name, loaded)
         {
             tracing::debug!(
                 receiver_pkg,
@@ -1209,6 +1243,7 @@ fn inherited_method_definition_location(
 fn find_symbol_key_definition_locations(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
     symbol_key: &crate::workspace_index::SymbolKey,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Vec<crate::workspace_index::Location> {
     if symbol_key.kind == crate::workspace_index::SymKind::Pack
         && symbol_key.pkg.starts_with("Plack::Middleware::")
@@ -1221,26 +1256,25 @@ fn find_symbol_key_definition_locations(
     if symbol_key.kind == crate::workspace_index::SymKind::Sub && symbol_key.sigil.is_none() {
         // For subroutines, try workspace definitions (may include multiple across packages),
         // then fall back to inherited method resolution (single location).
-        // The index's QName lookup erases SymbolKey.kind. Restore the Sub
-        // requirement before a Package/Format/container can escape this tier.
-        let direct: Vec<_> = workspace_index
-            .find_defs(symbol_key)
-            .into_iter()
-            .filter(|location| {
-                workspace_location_is_callable(
-                    workspace_index,
-                    location,
-                    &symbol_key.pkg,
-                    &symbol_key.name,
-                )
-            })
-            .collect();
+        let mut direct = callable_definition_locations(workspace_index, symbol_key, None);
+        if let Some(loaded) = loaded {
+            let uris: Vec<&str> = direct.iter().map(|location| location.uri.as_str()).collect();
+            if let Some(index) = loaded.select(&symbol_key.pkg, &uris) {
+                let loaded_uri = direct[index].uri.clone();
+                direct.retain(|location| location.uri == loaded_uri);
+            }
+        }
         if !direct.is_empty() {
             return direct;
         }
-        inherited_method_definition_location(workspace_index, &symbol_key.pkg, &symbol_key.name)
-            .into_iter()
-            .collect()
+        inherited_method_definition_location(
+            workspace_index,
+            &symbol_key.pkg,
+            &symbol_key.name,
+            loaded,
+        )
+        .into_iter()
+        .collect()
     } else {
         workspace_index.find_defs(symbol_key)
     }
@@ -1277,6 +1311,62 @@ fn same_file_answer_package_matches(
     }
 }
 
+/// What a same-file DeclarationProvider answer for the cursor's `->method`
+/// selector may do, given what the call's receiver resolves to (#18761).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiverSameFileVerdict {
+    /// Not a method selector, a resolved plain receiver, or a chain whose
+    /// receiver resolves to the package that declares the same-file target:
+    /// the same-file answer stands.
+    Keep,
+    /// The chain's receiver resolves (accessor `isa` facts) to a different
+    /// package: the same-file answer is wrong, but the workspace tier may
+    /// still find the receiver class's method in another file.
+    SkipSameFile,
+    /// The receiver's class is unknown (a sub parameter, an untyped chain):
+    /// no tier can name the right target, so the request is an honest
+    /// refusal rather than "any same-file sub with this name".
+    Refuse,
+}
+
+/// Classify a same-file DeclarationProvider answer for the cursor's
+/// `->method` selector (#18761).
+///
+/// The provider's method arm falls back to "any same-file sub with this
+/// name", so its answer is only as good as the receiver's resolution
+/// (`method_call_receiver_package_at`). An unresolved receiver refuses. A
+/// chained receiver's class is the accessor's `isa`, not the caller's
+/// package, so a chain keeps the answer only when it resolves to the package
+/// declaring the target at `target_offset`; a resolved, mismatched chain
+/// skips the same-file answer so the workspace tier can answer.
+fn method_receiver_same_file_verdict(
+    ast: &crate::ast::Node,
+    offset: usize,
+    selector: Option<&crate::declaration::MethodCallSelector>,
+    target_offset: Option<usize>,
+) -> ReceiverSameFileVerdict {
+    let Some(selector) = selector else {
+        return ReceiverSameFileVerdict::Keep;
+    };
+    let Some(receiver_package) = crate::declaration::method_call_receiver_package_at(ast, offset)
+    else {
+        return ReceiverSameFileVerdict::Refuse;
+    };
+    if !selector.receiver_is_chain {
+        // A resolved plain receiver (`$self`, a bareword class, a
+        // constructor binding) keeps the provider's answer: its package
+        // resolution and same-file inheritance are the provider's business.
+        return ReceiverSameFileVerdict::Keep;
+    }
+    if target_offset.is_some_and(|target| {
+        crate::declaration::current_package_at(ast, target) == receiver_package.as_str()
+    }) {
+        ReceiverSameFileVerdict::Keep
+    } else {
+        ReceiverSameFileVerdict::SkipSameFile
+    }
+}
+
 fn lookup_workspace_definition(
     coordinator: Option<&std::sync::Arc<crate::workspace_index::IndexCoordinator>>,
     pkg: &str,
@@ -1284,6 +1374,7 @@ fn lookup_workspace_definition(
     doc_uri: Option<&str>,
     require_callable: bool,
     allow_semantic_generated_method_fallback: bool,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Option<Value> {
     let coord = coordinator?;
 
@@ -1316,43 +1407,63 @@ fn lookup_workspace_definition(
     // `::`, i.e. the symbol's container is exactly `pkg`, not a subpackage.
     let qualified_exact = format!("{pkg}::{name}");
     let package_prefix = format!("{pkg}::");
-    for symbol in ranked_symbols {
-        if require_callable
-            && (!workspace_symbol_is_callable(workspace_index, &symbol)
-                || !(symbol.qualified_name.as_deref() == Some(qualified_exact.as_str())
-                    || (symbol.name == name && symbol.container_name.as_deref() == Some(pkg))))
-        {
-            continue;
-        }
-        // Check if this symbol matches our package
-        if (symbol.container_name.as_deref() == Some(pkg)
-            || symbol
-                .qualified_name
-                .as_ref()
-                .map(|q| {
+    let mut matches: Vec<_> = ranked_symbols
+        .into_iter()
+        .filter(|symbol| {
+            if require_callable
+                && (!workspace_symbol_is_callable(workspace_index, symbol)
+                    || !(symbol.qualified_name.as_deref() == Some(qualified_exact.as_str())
+                        || (symbol.name == name && symbol.container_name.as_deref() == Some(pkg))))
+            {
+                return false;
+            }
+            // Check if this symbol matches our package
+            symbol.container_name.as_deref() == Some(pkg)
+                || symbol.qualified_name.as_ref().is_some_and(|q| {
                     *q == qualified_exact
                         || q.strip_prefix(package_prefix.as_str())
                             .is_some_and(|rest| !rest.contains("::"))
                 })
-                .unwrap_or(false))
-            && let Some(lsp_location) = crate::workspace_index::lsp_adapter::to_lsp_location(
-                &crate::workspace_index::Location { uri: symbol.uri.clone(), range: symbol.range },
-            )
+        })
+        .collect();
+    // Folder ranking alone cannot tell two copies of a package apart. Among the
+    // definitions of the best-ranked symbol, prefer the one in the file the
+    // caller loads; a differently named neighbour never competes (#19826).
+    if let Some(loaded) = loaded
+        && let Some(best) = matches.first()
+    {
+        let (same_symbol, uris): (Vec<usize>, Vec<&str>) = matches
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| symbol.name == best.name)
+            .map(|(index, symbol)| (index, symbol.uri.as_str()))
+            .unzip();
+        if let Some(index) =
+            loaded.select(pkg, &uris).and_then(|selected| same_symbol.get(selected).copied())
         {
-            return Some(json!([lsp_location]));
+            matches[..=index].rotate_right(1);
         }
+    }
+    if let Some(lsp_location) = matches.into_iter().find_map(|symbol| {
+        crate::workspace_index::lsp_adapter::to_lsp_location(&crate::workspace_index::Location {
+            uri: symbol.uri,
+            range: symbol.range,
+        })
+    }) {
+        return Some(json!([lsp_location]));
     }
 
     // Fallback to original lookup methods for backward compatibility
-    if let Some(def_location) = find_workspace_definition_location(workspace_index, pkg, name)
-        .or_else(|| inherited_method_definition_location(workspace_index, pkg, name))
-        .or_else(|| {
-            if is_universal_method(name) {
-                find_workspace_definition_location(workspace_index, "UNIVERSAL", name)
-            } else {
-                None
-            }
-        })
+    if let Some(def_location) =
+        find_workspace_definition_location(workspace_index, pkg, name, loaded)
+            .or_else(|| inherited_method_definition_location(workspace_index, pkg, name, loaded))
+            .or_else(|| {
+                if is_universal_method(name) {
+                    find_workspace_definition_location(workspace_index, "UNIVERSAL", name, loaded)
+                } else {
+                    None
+                }
+            })
         && let Some(lsp_location) =
             crate::workspace_index::lsp_adapter::to_lsp_location(&def_location)
     {
@@ -1917,27 +2028,39 @@ impl LspServer {
         Ok(Some(json!([])))
     }
 
-    /// Emit the core-module goto-definition notice at most once per server
-    /// session. Returns whether *this* call emitted (#16551).
+    /// Emit the core-module goto-definition notice at most once per module
+    /// per server session. Returns whether *this* call queued it for
+    /// the client (#16551).
     ///
-    /// Extracted from [`Self::handle_definition_inner`] so the once-per-session
-    /// contract is enforced in one place. A test that pokes
-    /// `core_module_notice_shown` directly would stay green if the `swap` guard
-    /// were deleted — it would be testing `AtomicBool` semantics rather than
-    /// the once-per-session behavior, which is the hole this extraction closes.
+    /// Dedup is per module through the typed session-warning store,
+    /// fingerprinted on the module name: F12 on `strict` does not silence
+    /// `warnings`, while a repeat on the same module stays silent. A refused
+    /// send returns `false` and rolls the retention back, so the notice can
+    /// retry next time.
     fn emit_core_module_notice_once(&self, module_name: &str) -> bool {
-        if self.core_module_notice_shown.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            return false;
-        }
-        let _ = self.log_message(
-            crate::runtime::window::MessageType::Info,
-            &format!(
-                "'{module_name}' is a Perl core module. \
-                 No source file is available for goto-definition. \
-                 Use hover (K) to view documentation."
+        let mut queued = false;
+        self.session_warning_dedup.emit_once_with(
+            super::super::session_warning_dedup::SessionWarningFamily::CoreModuleNotice,
+            super::super::session_warning_dedup::SessionWarningIdentity::fingerprinted(
+                super::super::session_warning_dedup::SessionWarningCode::CoreModuleGotoDefNotice,
+                super::super::session_warning_dedup::SessionWarningSubjectTag::CoreModuleName,
+                module_name,
             ),
+            || {
+                queued = self
+                    .log_message(
+                        crate::runtime::window::MessageType::Info,
+                        &format!(
+                            "'{module_name}' is a Perl core module. \
+                             No source file is available for goto-definition. \
+                             Use hover (K) to view documentation."
+                        ),
+                    )
+                    .is_ok();
+                queued
+            },
         );
-        true
+        queued
     }
 
     /// Handle textDocument/definition request
@@ -1978,6 +2101,15 @@ impl LspServer {
             let req_version =
                 params["textDocument"]["version"].as_i64().and_then(|n| i32::try_from(n).ok());
             self.ensure_latest(uri, req_version)?;
+            // Module, label, and template targets below are read from raw text,
+            // so a missing parse alone does not stop them (#9382).
+            let desynchronized = {
+                let documents = self.documents_guard();
+                self.get_document(&documents, uri).is_some_and(|doc| doc.full_sync_required())
+            };
+            if desynchronized {
+                return Ok(Some(json!([])));
+            }
             #[cfg(feature = "workspace")]
             let workspace_index_is_fresh = || !self.workspace_index_stale_for_any_open_document();
             #[cfg(not(feature = "workspace"))]
@@ -1995,7 +2127,8 @@ impl LspServer {
                     }
                     let index = self.coordinator()?.index();
                     let mut version = index.write_version();
-                    let resolve = || find_workspace_definition_location(index, &package, action);
+                    let resolve =
+                        || find_workspace_definition_location(index, &package, action, None);
                     let definition = resolve()?;
                     let location =
                         crate::workspace_index::lsp_adapter::to_lsp_location(&definition)?;
@@ -2058,6 +2191,15 @@ impl LspServer {
                     // later on the line, while a real comment still does.
                     // Without a generation-current snapshot the naive
                     // verdict stands.
+                    //
+                    // #18761: non-code regions with no executable content gate
+                    // through the generation-bound source-region index, the
+                    // same predicate hover already answers under
+                    // (`token_fallback_is_proven_code`): heredoc bodies, POD,
+                    // `__DATA__`/`__END__` tails, and recovery-ambiguous
+                    // partial input are not navigable. String/quote-like/regex
+                    // spans stay navigable because interpolated spans can carry
+                    // real code — the index decides, not a text scan.
                     let text = &doc.text;
                     let current_parsed = doc.current_parsed();
                     if is_in_comment_for_guard(offset, text, current_parsed.as_deref(), false) {
@@ -2074,6 +2216,19 @@ impl LspServer {
                         {
                             return Ok(Some(result));
                         }
+                        return Ok(Some(Value::Null));
+                    }
+                    if matches!(
+                        current_parsed
+                            .as_deref()
+                            .map_or(perl_parser_core::SourceRegionKind::Code, |snapshot| snapshot
+                                .source_region_index()
+                                .kind_at_offset(offset),),
+                        perl_parser_core::SourceRegionKind::Heredoc
+                            | perl_parser_core::SourceRegionKind::Pod
+                            | perl_parser_core::SourceRegionKind::DataSection
+                            | perl_parser_core::SourceRegionKind::RecoveryAmbiguous
+                    ) {
                         return Ok(Some(Value::Null));
                     }
                     let cursor_in_single_quoted_literal =
@@ -2293,13 +2448,12 @@ impl LspServer {
                             // (visible in the VSCode Output panel) so users can discover that
                             // hover (K) shows documentation for core modules.
                             //
-                            // Once per session: goto-definition is a per-request action, so an
-                            // unguarded notice repeats every time the user presses F12 on
-                            // `use strict`, filling the Output panel with a line they have
-                            // already read. The fact - "this module has no source" - does not
-                            // change between invocations, so neither does the need to say so
-                            // (#16551). The per-module detail stays in the debug log, which is
-                            // not user-facing, so nothing is actually lost.
+                            // Once per module per session: goto-definition is a
+                            // per-request action, so an unguarded notice repeats every
+                            // time the user presses F12 on `use strict`, filling the
+                            // Output panel with a line they have already read. A
+                            // different core module still gets its own notice, since
+                            // its name is the subject the user jumped on (#16551).
                             self.emit_core_module_notice_once(&module_name);
                             tracing::debug!(
                                 module = %module_name,
@@ -2393,6 +2547,8 @@ impl LspServer {
                 let _analyze_span =
                     crate::runtime::timing::ScopedSpan::start("provider.navigation.analyze", uri);
                 let offset = self.pos16_to_offset(doc, line, character);
+                #[cfg(feature = "workspace")]
+                let loaded_module = LoadedModuleSelector::new(self, uri, &doc.text, offset);
                 // Use the current parse generation to identify inert quoted
                 // text. Explicit quoted targets (module paths and framework
                 // references) have already had their own routing above.
@@ -2497,12 +2653,14 @@ impl LspServer {
                                             coordinator.index(),
                                             current_package,
                                             method_match.as_str(),
+                                            Some(&loaded_module),
                                         )
                                         .or_else(|| {
                                             autoload_definition_location(
                                                 coordinator.index(),
                                                 current_package,
                                                 false,
+                                                Some(&loaded_module),
                                             )
                                         })
                                     && let Some(lsp_location) =
@@ -2588,6 +2746,7 @@ impl LspServer {
                                         Some(uri),
                                         qualified_role == QualifiedOccurrenceRole::Call,
                                         qualified_role == QualifiedOccurrenceRole::Call,
+                                        Some(&loaded_module),
                                     )
                                     && workspace_index_is_fresh()
                                 {
@@ -2606,24 +2765,25 @@ impl LspServer {
                                 // Restricted to bare subs on purpose: qualified
                                 // package variables (`$Foo::bar`) legitimately
                                 // resolve through the same-file variable path.
-                                let unresolved_bare_sub =
-                                    parsed
-                                        .as_ref()
-                                        .and_then(|snapshot| snapshot.ast())
-                                        .is_some_and(|ast| {
-                                            crate::declaration::symbol_at_cursor_with_source(
-                                                ast,
-                                                offset,
-                                                crate::declaration::current_package_at(ast, offset),
-                                                &doc.text,
-                                            )
-                                            .is_some_and(|key| {
+                                let unresolved_bare_sub = parsed
+                                    .as_ref()
+                                    .and_then(|snapshot| snapshot.ast())
+                                    .is_some_and(|ast| {
+                                        crate::declaration::resolved_symbol_at_cursor_with_source(
+                                            ast,
+                                            offset,
+                                            crate::declaration::current_package_at(ast, offset),
+                                            &doc.text,
+                                        )
+                                        .is_some_and(
+                                            |key| {
                                                 let key = super::to_workspace_symbol_key(&key);
                                                 key.sigil.is_none()
                                                     && key.kind
                                                         == crate::workspace_index::SymKind::Sub
-                                            })
-                                        });
+                                            },
+                                        )
+                                    });
                                 if unresolved_bare_sub {
                                     cross_package_qualified_sub = Some(package);
                                 }
@@ -2652,6 +2812,7 @@ impl LspServer {
                                 Some(uri),
                                 true,
                                 true,
+                                Some(&loaded_module),
                             ) && workspace_index_is_fresh()
                             {
                                 return Ok(Some(result));
@@ -2664,6 +2825,7 @@ impl LspServer {
                                     Some(uri),
                                     true,
                                     true,
+                                    Some(&loaded_module),
                                 )
                                 && workspace_index_is_fresh()
                             {
@@ -2676,6 +2838,7 @@ impl LspServer {
                                         coordinator.index(),
                                         package_name,
                                         true,
+                                        Some(&loaded_module),
                                     )
                                     && let Some(lsp_location) =
                                         crate::workspace_index::lsp_adapter::to_lsp_location(
@@ -2717,6 +2880,7 @@ impl LspServer {
                                         Some(uri),
                                         true,
                                         true,
+                                        Some(&loaded_module),
                                     ) && workspace_index_is_fresh()
                                     {
                                         return Ok(Some(result));
@@ -2729,6 +2893,7 @@ impl LspServer {
                                             Some(uri),
                                             true,
                                             true,
+                                            Some(&loaded_module),
                                         )
                                         && workspace_index_is_fresh()
                                     {
@@ -2741,6 +2906,7 @@ impl LspServer {
                                                 coordinator.index(),
                                                 current_package,
                                                 true,
+                                                Some(&loaded_module),
                                             )
                                             && let Some(lsp_location) =
                                                 crate::workspace_index::lsp_adapter::to_lsp_location(
@@ -2761,6 +2927,7 @@ impl LspServer {
                                     Some(uri),
                                     true,
                                     true,
+                                    Some(&loaded_module),
                                 )
                                 && workspace_index_is_fresh()
                             {
@@ -2844,7 +3011,7 @@ impl LspServer {
                             let current_package =
                                 crate::declaration::current_package_at(ast, offset);
                             let cursor_symbol_key =
-                                crate::declaration::symbol_at_cursor_with_source(
+                                crate::declaration::resolved_symbol_at_cursor_with_source(
                                     ast,
                                     offset,
                                     current_package,
@@ -2894,6 +3061,7 @@ impl LspServer {
                                     Some(uri),
                                     true,
                                     false,
+                                    Some(&loaded_module),
                                 ) && workspace_index_is_fresh()
                                 {
                                     return Ok(Some(result));
@@ -2901,6 +3069,19 @@ impl LspServer {
                             }
                         }
                     }
+
+                    // #18761: the AST classification of the cursor's
+                    // `->method` selector, shared by every same-file tier
+                    // below: the arrow bytes name the call, and a chained
+                    // receiver makes any same-file sub answer wrong.
+                    let ast_selector =
+                        crate::declaration::method_call_selector_at(ast, offset, &doc.text);
+
+                    // #18761: set when the DeclarationProvider's same-file
+                    // answer was skipped for a chained receiver of another
+                    // package; the same-file tiers after the workspace tier
+                    // would only reproduce that wrong target.
+                    let mut chained_receiver_skipped_same_file = false;
 
                     // Try DeclarationProvider first (it handles function calls properly).
                     // `current_parsed()` is guaranteed `Some` here since `ast`
@@ -2952,7 +3133,49 @@ impl LspServer {
                                 )
                             })
                         {
-                            return Ok(Some(json!(result)));
+                            // #18761: the provider's method arm falls back to
+                            // "any same-file sub with this name"
+                            // (`find_method_declaration`), which for an
+                            // unresolved receiver (a sub parameter, an untyped
+                            // chain) is exactly the wrong target the
+                            // current-package fallback used to produce: that is
+                            // a refusal. A chain's class is the accessor's
+                            // `isa`, not this file's package, so a chain that
+                            // resolves to another package skips this answer and
+                            // lets the workspace tier look for its class's
+                            // method.
+                            match method_receiver_same_file_verdict(
+                                ast,
+                                offset,
+                                ast_selector.as_ref(),
+                                location_links.first().map(|link| link.target_selection_range.0),
+                            ) {
+                                ReceiverSameFileVerdict::Keep => {
+                                    return Ok(Some(json!(result)));
+                                }
+                                ReceiverSameFileVerdict::SkipSameFile => {
+                                    tracing::debug!(
+                                        offset,
+                                        method = ast_selector
+                                            .as_ref()
+                                            .map_or("", |selector| selector.method.as_str()),
+                                        "Skipping same-file same-name sub for a chained \
+                                         receiver of another package (#18761)"
+                                    );
+                                    chained_receiver_skipped_same_file = true;
+                                }
+                                ReceiverSameFileVerdict::Refuse => {
+                                    tracing::debug!(
+                                        offset,
+                                        method = ast_selector
+                                            .as_ref()
+                                            .map_or("", |selector| selector.method.as_str()),
+                                        "Refusing same-file same-name sub for an \
+                                         unresolved chained method receiver (#18761)"
+                                    );
+                                    return Ok(Some(json!([])));
+                                }
+                            }
                         }
                     }
 
@@ -2972,18 +3195,21 @@ impl LspServer {
                         let workspace_index = coordinator.index();
                         // Use symbol_at_cursor to get the symbol key
                         let current_package = crate::declaration::current_package_at(ast, offset);
-                        if let Some(symbol_key) = crate::declaration::symbol_at_cursor_with_source(
-                            ast,
-                            offset,
-                            current_package,
-                            &doc.text,
-                        ) {
+                        if let Some(symbol_key) =
+                            crate::declaration::resolved_symbol_at_cursor_with_source(
+                                ast,
+                                offset,
+                                current_package,
+                                &doc.text,
+                            )
+                        {
                             tracing::debug!(symbol_key = ?symbol_key, "looking for definition");
                             let workspace_symbol_key = super::to_workspace_symbol_key(&symbol_key);
 
                             let def_locations = find_symbol_key_definition_locations(
                                 workspace_index,
                                 &workspace_symbol_key,
+                                Some(&loaded_module),
                             );
                             if !def_locations.is_empty() {
                                 tracing::debug!(count = def_locations.len(), "found definition(s)");
@@ -3010,6 +3236,7 @@ impl LspServer {
                                     workspace_index,
                                     &import_source,
                                     &workspace_symbol_key.name,
+                                    Some(&loaded_module),
                                 )
                                 && let Some(lsp_location) =
                                     crate::workspace_index::lsp_adapter::to_lsp_location(
@@ -3028,6 +3255,10 @@ impl LspServer {
                         }
                     }
                     // No coordinator: fall through to same-file semantic model
+
+                    if chained_receiver_skipped_same_file {
+                        return Ok(Some(json!([])));
+                    }
 
                     if cursor_in_single_quoted_literal {
                         return Ok(Some(json!([])));
@@ -3077,39 +3308,74 @@ impl LspServer {
                         // callable both encloses the cursor and does not
                         // carry the method's name (same-name recursion still
                         // navigates to its own declaration).
+                        //
+                        // #18761: the selector identity comes from the AST
+                        // classification first — the arrow bytes name the call
+                        // too (the text regexes find no identifier to capture
+                        // there, so a cursor on `->` used to leak the
+                        // enclosing sub), and a chained receiver makes the
+                        // enclosing sub wrong *even when the names coincide*:
+                        // same-name recursion is only a plausible intent for a
+                        // plain variable receiver, while `$self->order->total`
+                        // resolves — when it resolves at all — to the
+                        // accessor's `isa` class, never to the enclosing sub.
                         let var_method_re = get_var_method_regex()?;
-                        let cursor_method_name = regex_capture_text_at_cursor(
-                            get_arrow_method_regex()?,
-                            &text_around,
-                            cursor_in_text,
-                            2,
-                        )
-                        .or_else(|| {
-                            regex_capture_text_at_cursor(
-                                var_method_re,
-                                &text_around,
-                                cursor_in_text,
-                                2,
-                            )
-                        });
-                        if let Some(method_name) = cursor_method_name
-                            && matches!(
-                                definition.kind,
-                                crate::symbol::SymbolKind::Subroutine
-                                    | crate::symbol::SymbolKind::Method
-                            )
-                            && definition.location.start <= offset
+                        let arrow_method_re = get_arrow_method_regex()?;
+                        let cursor_method_name = ast_selector
+                            .as_ref()
+                            .map(|selector| selector.method.as_str())
+                            .or_else(|| {
+                                regex_capture_text_at_cursor(
+                                    arrow_method_re,
+                                    &text_around,
+                                    cursor_in_text,
+                                    2,
+                                )
+                            })
+                            .or_else(|| {
+                                regex_capture_text_at_cursor(
+                                    var_method_re,
+                                    &text_around,
+                                    cursor_in_text,
+                                    2,
+                                )
+                            });
+                        if matches!(
+                            definition.kind,
+                            crate::symbol::SymbolKind::Subroutine
+                                | crate::symbol::SymbolKind::Method
+                        ) && definition.location.start <= offset
                             && offset <= definition.location.end
-                            && definition.name != method_name
                         {
-                            tracing::debug!(
-                                offset,
-                                method = %method_name,
-                                enclosing = %definition.name,
-                                "Suppressing same-file enclosing-sub fallback for an \
-                                 unresolvable method call (#18110)"
-                            );
-                            return Ok(Some(json!([])));
+                            // Chained receiver: the enclosing sub is never the
+                            // method's declaration, whatever its name.
+                            if ast_selector
+                                .as_ref()
+                                .is_some_and(|selector| selector.receiver_is_chain)
+                            {
+                                tracing::debug!(
+                                    offset,
+                                    method = ast_selector
+                                        .as_ref()
+                                        .map_or("", |selector| selector.method.as_str()),
+                                    enclosing = %definition.name,
+                                    "Suppressing same-file enclosing-sub fallback for a \
+                                     chained method receiver (#18761)"
+                                );
+                                return Ok(Some(json!([])));
+                            }
+                            if let Some(method_name) = cursor_method_name
+                                && definition.name != method_name
+                            {
+                                tracing::debug!(
+                                    offset,
+                                    method = %method_name,
+                                    enclosing = %definition.name,
+                                    "Suppressing same-file enclosing-sub fallback for an \
+                                     unresolvable method call (#18110)"
+                                );
+                                return Ok(Some(json!([])));
+                            }
                         }
                         // #17252: use the typed semantic identity at this tier.
                         // An alias span starts at its assignment, not a declaration
@@ -3441,7 +3707,7 @@ impl LspServer {
         let parsed = doc.current_parsed();
         if let Some(ast) = parsed.as_ref().and_then(|p| p.ast()) {
             let current_package = crate::declaration::current_package_at(ast, offset);
-            if let Some(symbol_key) = crate::declaration::symbol_at_cursor_with_source(
+            if let Some(symbol_key) = crate::declaration::resolved_symbol_at_cursor_with_source(
                 ast,
                 offset,
                 current_package,
@@ -3457,6 +3723,14 @@ impl LspServer {
                 let byte_offset = u32::try_from(offset).ok()?;
                 return Some((symbol, byte_offset));
             }
+        }
+        // #18761: an unresolved `->method` selector has no honest symbol; the
+        // bare-token fallback would let the provider-decision receipt record a
+        // same-named workspace definition the live path refuses.
+        if let Some(ast) = parsed.as_ref().and_then(|p| p.ast())
+            && crate::declaration::method_call_selector_at(ast, offset, &doc.text).is_some()
+        {
+            return None;
         }
         let symbol = token_under_cursor(&doc.text, line as usize, character as usize)?;
         if symbol.is_empty() {
@@ -4036,12 +4310,12 @@ mod tests {
             };
             assert!(!index.find_defs(&key).is_empty(), "{case}: erased-kind lookup premise");
             assert_eq!(
-                find_workspace_definition_location(&index, "Caller", "PI").is_some(),
+                find_workspace_definition_location(&index, "Caller", "PI", None).is_some(),
                 callable,
                 "{case}"
             );
             assert_eq!(
-                !find_symbol_key_definition_locations(&index, &key).is_empty(),
+                !find_symbol_key_definition_locations(&index, &key, None).is_empty(),
                 callable,
                 "{case}"
             );
@@ -4271,6 +4545,7 @@ mod tests {
             server.index_coordinator.as_ref().ok_or("parent coordinator")?.index(),
             "Caller",
             "override",
+            None,
         )
         .and_then(|location| crate::workspace_index::lsp_adapter::to_lsp_location(&location))
         .ok_or("workspace-index Base ancestor target")?;
@@ -4798,10 +5073,18 @@ mod tests {
                     "premise: QName lookup erases Sub kind"
                 );
                 assert!(
-                    find_workspace_definition_location(coordinator.index(), "Other", "compute_0")
-                        .is_none()
+                    find_workspace_definition_location(
+                        coordinator.index(),
+                        "Other",
+                        "compute_0",
+                        None
+                    )
+                    .is_none()
                 );
-                assert!(find_symbol_key_definition_locations(coordinator.index(), &key).is_empty());
+                assert!(
+                    find_symbol_key_definition_locations(coordinator.index(), &key, None)
+                        .is_empty()
+                );
                 assert!(
                     lookup_workspace_definition(
                         Some(coordinator),
@@ -4810,6 +5093,7 @@ mod tests {
                         Some(&caller_uri),
                         true,
                         true,
+                        None
                     )
                     .is_none()
                 );
@@ -5172,6 +5456,74 @@ mod tests {
         assert!(!same_file_answer_package_matches(None, "Scale00::Mod00", "Scale03::Mod00"));
     }
 
+    /// #19042 review: the same-file chained-receiver refusal keeps an answer
+    /// whose package matches the chain's resolved receiver and refuses unknown
+    /// or mismatched receivers. Unit-level because, with a ready workspace
+    /// index, an earlier tier answers the typed chain before this guard runs.
+    #[test]
+    fn method_receiver_same_file_verdict_keeps_skips_or_refuses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ReceiverSameFileVerdict::{Keep, Refuse, SkipSameFile};
+        let typed = "package Store::Order;\nsub total_cents { return 1; }\npackage Store::Receipt;\nuse Moo;\nhas order => (is => 'ro', isa => 'Store::Order');\nsub total_cents { return 2; }\nsub render { my ($self) = @_; return $self->order->total_cents; }\n1;\n";
+        let ast = Parser::new(typed).parse()?;
+        let call = typed.find("->total_cents").ok_or("chain call")? + 2;
+        let selector = crate::declaration::method_call_selector_at(&ast, call, typed)
+            .ok_or("selector at chain call")?;
+        assert!(selector.receiver_is_chain);
+        let order_sub = typed.find("total_cents { return 1").ok_or("Order sub")?;
+        let receipt_sub = typed.find("total_cents { return 2").ok_or("Receipt sub")?;
+        // Matching package: keep the same-file answer.
+        assert_eq!(
+            method_receiver_same_file_verdict(&ast, call, Some(&selector), Some(order_sub)),
+            Keep
+        );
+        // Resolved receiver, mismatched package (the caller's own same-named
+        // sub): skip it so the workspace tier can answer — not a refusal.
+        assert_eq!(
+            method_receiver_same_file_verdict(&ast, call, Some(&selector), Some(receipt_sub)),
+            SkipSameFile
+        );
+        // Resolved receiver, no target location: skip as well.
+        assert_eq!(
+            method_receiver_same_file_verdict(&ast, call, Some(&selector), None),
+            SkipSameFile
+        );
+
+        // Unknown receiver (no `isa`): refuse even when a same-file sub exists.
+        let untyped = typed.replace(", isa => 'Store::Order'", "");
+        let ast = Parser::new(&untyped).parse()?;
+        let call = untyped.find("->total_cents").ok_or("chain call")? + 2;
+        let selector = crate::declaration::method_call_selector_at(&ast, call, &untyped)
+            .ok_or("selector at untyped chain call")?;
+        let order_sub = untyped.find("total_cents { return 1").ok_or("Order sub")?;
+        assert_eq!(
+            method_receiver_same_file_verdict(&ast, call, Some(&selector), Some(order_sub)),
+            Refuse
+        );
+
+        // An unresolved plain receiver (a sub parameter) refuses too: the
+        // caller package's same-named sub is not its method.
+        let param = "package P;\nsub in_stock { 0 }\nsub add { my ($self, $product) = @_; return $product->in_stock; }\n1;\n";
+        let ast = Parser::new(param).parse()?;
+        let call = param.find("->in_stock").ok_or("param call")? + 2;
+        let selector =
+            crate::declaration::method_call_selector_at(&ast, call, param).ok_or("selector")?;
+        let decoy = param.find("in_stock {").ok_or("decoy sub")?;
+        assert_eq!(
+            method_receiver_same_file_verdict(&ast, call, Some(&selector), Some(decoy)),
+            Refuse
+        );
+
+        // A resolved plain receiver keeps the provider's answer.
+        let plain = "package P;\nsub go { my ($self) = @_; return $self->go; }\n1;\n";
+        let ast = Parser::new(plain).parse()?;
+        let call = plain.find("->go").ok_or("plain call")? + 2;
+        let selector =
+            crate::declaration::method_call_selector_at(&ast, call, plain).ok_or("selector")?;
+        assert_eq!(method_receiver_same_file_verdict(&ast, call, Some(&selector), Some(0)), Keep);
+        Ok(())
+    }
+
     fn serde_freshness_spelling(variant: ProviderDecisionFreshness) -> Option<String> {
         serde_json::to_value(variant).ok().and_then(|value| value.as_str().map(str::to_owned))
     }
@@ -5387,6 +5739,62 @@ mod tests {
             Some(1),
             "goto-def on `check` must land on its declaration, got {known:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn definition_does_not_resolve_text_targets_from_a_desynchronized_document()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::new();
+        let uri = "file:///workspace/desync-label.pl";
+        let source = "goto DONE;\nDONE: print 1;\n";
+        let definition = |server: &LspServer| {
+            server.handle_definition(Some(json!({
+                "textDocument": { "uri": uri }, "position": { "line": 0, "character": 6 }
+            })))
+        };
+        server.test_apply_did_open(uri, source, 1)?;
+        let before = definition(&server)?.ok_or("definition must answer")?;
+        assert!(!before.as_array().is_none_or(Vec::is_empty), "vacuous baseline: {before}");
+
+        server.handle_did_change(Some(json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": "\n", "range": {
+                "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 0 }
+            } }]
+        })))?;
+        assert_eq!(definition(&server)?, Some(json!([])), "predecessor label was offered");
+
+        server.test_apply_did_change(uri, source, 3)?;
+        assert_eq!(definition(&server)?, Some(before));
+        Ok(())
+    }
+
+    #[test]
+    fn type_definition_ignores_a_desynchronized_sibling() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let server = LspServer::new();
+        let caller = "file:///workspace/desync-type-caller.pl";
+        let target = "file:///workspace/DesyncShape.pm";
+        let source = "package DesyncShape;\nsub new { bless {}, shift }\n1;\n";
+        let type_definition = |server: &LspServer| {
+            server.handle_type_definition(Some(json!({
+                "textDocument": { "uri": caller }, "position": { "line": 0, "character": 10 }
+            })))
+        };
+        server.test_apply_did_open(caller, "my $s = DesyncShape->new;\n", 1)?;
+        server.test_apply_did_open(target, source, 1)?;
+        let before = type_definition(&server)?.ok_or("type definition must answer")?;
+        assert!(before.to_string().contains(target), "vacuous baseline: {before}");
+
+        server.handle_did_change(Some(json!({
+            "textDocument": { "uri": target, "version": 2 },
+            "contentChanges": [{ "text": "x", "rangeLength": 1 }]
+        })))?;
+        assert_eq!(type_definition(&server)?, Some(json!([])), "sibling's old text answered");
+
+        server.test_apply_did_change(target, source, 3)?;
+        assert_eq!(type_definition(&server)?, Some(before));
         Ok(())
     }
 
@@ -6023,36 +6431,151 @@ mod tests {
     }
 
     /// The core-module goto-definition notice must reach the output channel
-    /// once per server session, not once per F12 (#16551).
+    /// once per module per server session, not once per F12 (#16551).
     ///
     /// `window/logMessage` is a per-request action path, so an unguarded notice
     /// repeats on every jump to `use strict` and trains the user to ignore the
-    /// channel that carries it.
+    /// channel that carries it. A different core module is a different subject
+    /// and must still get its own notice.
     ///
     /// Drives [`LspServer::emit_core_module_notice_once`] — the unit that
-    /// actually enforces the guard — rather than the flag behind it, so deleting
+    /// actually enforces the guard — rather than the store behind it, so deleting
     /// the guard fails this test.
     #[test]
-    fn the_core_module_notice_is_emitted_once_per_server_session() {
+    fn the_core_module_notice_is_emitted_once_per_module() {
         let first = crate::runtime::LspServer::new();
         assert!(
             first.emit_core_module_notice_once("strict"),
-            "the first notice in a session must be emitted"
+            "the first notice for a module must be emitted"
         );
         assert!(
             !first.emit_core_module_notice_once("strict"),
             "a second F12 on the same module must stay silent, not repeat the notice"
         );
         assert!(
-            !first.emit_core_module_notice_once("warnings"),
-            "the guard is per session, not per module: a different core module is also silent"
+            first.emit_core_module_notice_once("warnings"),
+            "the guard is per module, not per session: a different core module must emit"
         );
+        assert!(!first.emit_core_module_notice_once("warnings"));
 
         let second = crate::runtime::LspServer::new();
         assert!(
             second.emit_core_module_notice_once("strict"),
             "the guard is instance-level: a second server session must still emit"
         );
+    }
+
+    // Wire-level falsifiers: drive real `textDocument/definition` requests
+    // through captured output and count `window/logMessage` notices.
+
+    struct CoreModuleCaptureWriter(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CoreModuleCaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn core_module_server_and_notices()
+    -> (crate::runtime::LspServer, std::sync::Arc<parking_lot::Mutex<Vec<u8>>>) {
+        let bytes = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let server =
+            crate::runtime::LspServer::with_output(std::sync::Arc::new(parking_lot::Mutex::new(
+                Box::new(CoreModuleCaptureWriter(std::sync::Arc::clone(&bytes)))
+                    as Box<dyn std::io::Write + Send>,
+            )));
+        (server, bytes)
+    }
+
+    /// A notice refused by the outbound channel is neither reported as sent
+    /// nor retained, so the next request can still emit it.
+    #[test]
+    fn core_module_notice_refused_by_the_channel_is_not_retained() {
+        let server = crate::runtime::LspServer::new();
+        server.outbound.close_admission();
+        assert!(!server.emit_core_module_notice_once("strict"), "a refused send is not a notice");
+        assert_eq!(
+            server.session_warning_dedup_snapshot().core_module_notice.entries,
+            0,
+            "a refused send must not silence the next attempt"
+        );
+    }
+
+    fn core_module_log_messages(
+        bytes: &std::sync::Arc<parking_lot::Mutex<Vec<u8>>>,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let raw = bytes.lock().clone();
+        let mut framer = perl_lsp_rs_core::transport::framing::ContentLengthFramer::new();
+        framer.push(&raw);
+        let mut texts = Vec::new();
+        while let Some(body) = framer.try_next()? {
+            let message: Value = serde_json::from_slice(&body)?;
+            if message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                && let Some(text) = message.pointer("/params/message").and_then(Value::as_str)
+                && text.contains("is a Perl core module")
+            {
+                texts.push(text.to_string());
+            }
+        }
+        Ok(texts)
+    }
+
+    fn goto_core_module(
+        server: &crate::runtime::LspServer,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let result = server.handle_definition(Some(json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": character}
+        })))?;
+        assert!(
+            result.as_ref().is_some_and(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty)),
+            "goto-def on a core module must return empty, got: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn core_module_goto_def_notice_emits_once_across_two_requests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (server, bytes) = core_module_server_and_notices();
+        let uri = "file:///core-module-once.pl";
+        server.test_apply_did_open(uri, "use strict;\nuse warnings;\n1;\n", 1)?;
+        goto_core_module(&server, uri, 0, 5)?;
+        goto_core_module(&server, uri, 0, 5)?;
+        drop(server);
+        let texts = core_module_log_messages(&bytes)?;
+        assert_eq!(texts.len(), 1, "two F12 on strict must emit one notice: {texts:?}");
+        assert!(texts[0].contains("'strict'"), "{texts:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn core_module_notice_is_per_module_not_session_wide() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (server, bytes) = core_module_server_and_notices();
+        let uri = "file:///core-module-per-module.pl";
+        server.test_apply_did_open(uri, "use strict;\nuse warnings;\n1;\n", 1)?;
+        goto_core_module(&server, uri, 0, 5)?;
+        goto_core_module(&server, uri, 0, 5)?;
+        goto_core_module(&server, uri, 1, 5)?;
+        goto_core_module(&server, uri, 1, 5)?;
+        drop(server);
+        let texts = core_module_log_messages(&bytes)?;
+        assert_eq!(
+            texts.len(),
+            2,
+            "strict x2 + warnings x2 must emit exactly 2 notices: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.contains("'strict'")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("'warnings'")), "{texts:?}");
+        Ok(())
     }
 
     /// #17158: goto-definition with the cursor on a hash-key word inside a

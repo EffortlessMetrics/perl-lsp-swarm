@@ -62,7 +62,7 @@ All LSP workspace settings live under the `perl` namespace:
 
 `.perl-lsp.toml` is an optional, editor-agnostic project configuration file that you commit to your repository. It lets you share settings with your whole team without requiring each developer to configure their own editor. The file lives at the **workspace root** (the directory containing your `.git` folder or `Makefile.PL` / `cpanfile`).
 
-For v0.13, this per-folder `.perl-lsp.toml` model is the supported multi-root mechanism. Fully dynamic per-folder scoping through the `workspace/configuration` reverse-request flow is deferred (see [#3515](https://github.com/EffortlessMetrics/perl-lsp/issues/3515)).
+In a multi-root workspace each folder reads its own `.perl-lsp.toml`. Clients that support `workspace/configuration` can also answer with different `perl.workspace` settings for each folder, and those answers override that folder's `.perl-lsp.toml`.
 
 The server silently skips the file if it does not exist. If the file exists but contains invalid TOML, the server emits a `window/showMessage` warning and continues with defaults.
 
@@ -111,8 +111,13 @@ scoping tiers:
 - **Per-folder** — `[perl]` (module resolution: `include_paths`, `use_perl5lib`,
   `perl5lib_precedence`). These are scoped to the owning folder through the
   per-folder effective workspace config, so two folders can have completely
-  different include paths without interacting.
-- **Server-global** — `[diagnostics]`, `[critic]`, `[features]`, `[formatting]`,
+  different include paths without interacting. `[diagnostics]` and `[critic]`
+  (except `engine`) are also per-folder: a file is checked with the critic
+  settings of the most specific workspace folder that contains it, whether or
+  not the file is open. A folder with no project file of its own (including one
+  found by the [parent walk](#discovery-strategy)) does not pick up the critic
+  settings of an unrelated workspace folder. Editor settings still win.
+- **Server-global** — `[critic].engine`, `[features]`, `[formatting]`,
   and `[ai_completion]`. These target the single shared
   `ServerConfig`, so they are inherently server-wide rather than per-folder.
 
@@ -121,7 +126,7 @@ key to **different** values would conflict. perl-lsp resolves this with
 **first-folder-wins** semantics: each key takes the value from the first folder
 (in workspace-folder iteration order) that sets it, and a later folder's
 conflicting value is ignored. Non-conflicting keys from different folders all
-apply (e.g. folder A's `[diagnostics]` and folder B's `[features]` are both
+apply (e.g. folder A's `[formatting]` and folder B's `[features]` are both
 honored).
 
 When one or more keys conflict, the server emits a single `window/showMessage`
@@ -129,7 +134,7 @@ When one or more keys conflict, the server emits a single `window/showMessage`
 overwritten setting becomes visible. The warning lists each conflict as
 `section.key (folderA=valueA, folderB=valueB)`.
 
-If you need genuinely per-folder diagnostics, formatting, or AI completion,
+If you need genuinely per-folder formatting or AI completion,
 configure those per folder through editor settings (`scope: "resource"` VS Code
 settings routed via `workspace/configuration`), which override `.perl-lsp.toml`
 per folder. See [Configuration Precedence](#configuration-precedence).
@@ -249,20 +254,22 @@ An example file is also available at [`.perl-lsp.toml.example`](../../.perl-lsp.
 
 ## Configuration Precedence
 
-The server applies configuration in three layers, last-write-wins:
+The server applies configuration in four layers, last-write-wins:
 
 ```
-.perl-lsp.toml          (lowest priority — project defaults)
+initializationOptions    (lowest priority — sent once when the server starts)
        ↓
-initializationOptions   (set at server startup by your editor)
+.perl-lsp.toml           (project settings)
        ↓
-didChangeConfiguration  (highest priority — live editor settings)
+didChangeConfiguration   (settings your editor pushes)
+       ↓
+workspace/configuration  (highest priority — your editor's answers for each folder; `perl.workspace` and `perl.limits` only)
 ```
 
 This means:
-- Values in `.perl-lsp.toml` act as project-wide defaults.
-- Your editor's `initializationOptions` (set once at startup) override TOML values.
-- `workspace/didChangeConfiguration` updates (live settings changes) always win.
+- Values in `.perl-lsp.toml` override your editor's `initializationOptions`.
+- `workspace/didChangeConfiguration` updates override both.
+- When the server asks for `workspace/configuration`, the answer overrides the other layers for each key it contains. The value for a folder overrides the value sent for all folders.
 
 Only keys **explicitly set** in `.perl-lsp.toml` override the built-in defaults. Absent keys are untouched, not zeroed.
 
@@ -877,6 +884,13 @@ server. `--json` is an output modifier for `--doctor` and the composed
 | `--perltidy-compat-report <profile>` | Report native formatter compatibility for a `.perltidyrc` profile and exit. Mutually exclusive with `--perlcritic-compat-report`. |
 | `--perlcritic-compat-report <profile>` | Report native critic compatibility for a `.perlcriticrc` profile and exit. Mutually exclusive with `--perltidy-compat-report`. |
 
+Ordinary `--doctor` reports external Critic as retired: native Critic requires no
+external executable, and this command neither looks up nor executes `perlcritic`.
+The JSON `perlcritic` row is retained with `source: "retired"` and `binary`,
+`version`, and `error` set to `null`. `retired` describes the product boundary;
+it does not report a missing executable on `PATH`. Perl and `perltidy` probes
+continue normally.
+
 ### Tool mode (no editor required)
 
 | Flag | Description |
@@ -1153,7 +1167,7 @@ launch `perllsp --stdio`.
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
-| `perl-lsp.includePaths` | `string[]` | `["lib", "local/lib/perl5"]` | Additional module search paths (merged with server-side `perl.workspace.includePaths`). |
+| `perl-lsp.includePaths` | `string[]` | `["lib", "local/lib/perl5"]` | Additional module search paths, relative to the workspace folder. Follows VS Code's scopes: a folder value replaces a workspace value, which replaces a user value. The lists are not merged, and any of them replaces `include_paths` in `.perl-lsp.toml`. |
 | `perl-lsp.perltidyConfig` | `string` | `""` | Path to a `.perltidyrc` configuration file for external perltidy compatibility and native-tooling compatibility reports. |
 | `perl-lsp.featureProfile` | `string` | `"auto"` | Feature profile passed to the server at startup (see [Feature Profiles](#feature-profiles)). |
 

@@ -160,7 +160,21 @@ impl LspServer {
         cancellation_token: Option<Arc<AtomicBool>>,
     ) -> Result<(), JsonRpcError> {
         let metadata_uri = Self::text_document_uri_of(params.as_ref());
+        let version = params.as_ref().and_then(|p| p.pointer("/textDocument/version")).cloned();
         let result = self.handle_did_open_with_cancellation_inner(params, cancellation_token);
+        // didOpen is a notification, so the typed error never reaches the
+        // client. When the URI is already open, the refused buffer supersedes
+        // the stored one in the editor: stop answering from the predecessor,
+        // as the pre-dispatch refusal already does (#9382).
+        if result.is_err()
+            && let Some(uri) = metadata_uri.as_deref()
+        {
+            self.mark_text_sync_admission_rejected(
+                "textDocument/didOpen",
+                &json!({ "textDocument": { "uri": uri, "version": version } }),
+                false,
+            );
+        }
         if let Some(uri) = metadata_uri.filter(|_| result.is_ok()) {
             self.refresh_metadata_for_document_uri(&uri);
         }
@@ -748,6 +762,11 @@ impl LspServer {
             let incoming_version_i64 =
                 params.pointer("/textDocument/version").and_then(|v| v.as_i64());
             let incoming_version = incoming_version_i64.and_then(|v| i32::try_from(v).ok());
+            // An absent or null version stays tolerated below. A present one
+            // that is not an LSP integer cannot be ordered against the accepted
+            // version, so it must not be promoted to "the next version" (#9380).
+            let version_unusable = incoming_version.is_none()
+                && params.pointer("/textDocument/version").is_some_and(|v| !v.is_null());
 
             // Stop output based on the editor's predecessor even if the later
             // line bound rejects this buffer. Saves also cancel same-version work.
@@ -831,6 +850,9 @@ impl LspServer {
                 // as evidence and fail-close current answers until a later
                 // acceptable full replacement, reopen, or restart.
                 let admitted_or_unavailable = match admission {
+                    _ if version_unusable => {
+                        Err(("textDocument.version is not a 32-bit integer", None, None))
+                    }
                     super::v0_18_text_sync_envelope::FullDocumentAdmission::Accepted {
                         replacements,
                     } => {

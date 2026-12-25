@@ -67,6 +67,32 @@ created = "2026-10-05"
 review_after = "2026-11-04"
 
 [[allow]]
+id = "non-rust-standalone-uninstall-helper"
+path = "scripts/standalone_uninstall.py"
+kind = "installer"
+language = "python"
+surface = "tooling"
+classification = "tooling"
+owner = "infrastructure/install"
+reason = "POSIX owned-state manifest record and bounded uninstall executor for scripts/install.sh (#8372); removes only manifest-recorded installer-owned rows."
+covered_by = ["bash scripts/tests/test-installer-uninstall.sh", "cargo xtask check-file-policy"]
+created = "2026-11-02"
+review_after = "2027-01-23"
+
+[[allow]]
+id = "non-rust-standalone-uninstall-helper-tests"
+path = "scripts/tests/test-installer-uninstall.sh"
+kind = "installer"
+language = "bash"
+surface = "tooling"
+classification = "test"
+owner = "infrastructure/install"
+reason = "Owned-state uninstall proof: clean and repeated removal, refusal without mutation on drift, bad or missing records, preservation of unrecorded files, helper pinning, and resume after interruption."
+covered_by = ["bash scripts/tests/test-installer-uninstall.sh", "cargo xtask check-file-policy"]
+created = "2026-11-02"
+review_after = "2027-01-23"
+
+[[allow]]
 id = "non-rust-cargo-allow-cadence-capture-tests"
 path = "scripts/tests/test_cargo_allow_cadence.py"
 kind = "ci_tooling"
@@ -2758,7 +2784,7 @@ review_after = "2026-12-02"
 
 [[allow]]
 id = "non-rust-current-upstream-subject-manifest"
-path = "crates/perl-parser-comparison/upstream/ts-parser-perl-2.0.0.toml"
+path = "crates/perl-parser-comparison/upstream/ts-parser-perl-2.0.3.toml"
 kind = "config"
 language = "toml"
 surface = "source"
@@ -5980,3 +6006,107 @@ reason = "Disposable real Git negative-control fixture proves fetch maintenance 
 covered_by = ["python scripts/tests/test_cleanup_fetch_maintenance.py"]
 created = "2026-10-01"
 review_after = "2027-01-01"
+
+[[allow]]
+id = "non-rust-14406-admission-leaf"
+path = "scripts/ci/release_publication_admission.py"
+kind = "release_tooling"
+language = "python"
+surface = "release"
+classification = "tooling"
+owner = "release/ci"
+reason = "Issue #14406 approved pure RC permission and exact-subject leaf; no publication or authenticated eligibility."
+covered_by = ["python -B -m unittest discover -s scripts/ci -p test_release_publication_admission.py"]
+created = "2026-09-20"
+review_after = "2026-12-20"
+
+[[allow]]
+id = "non-rust-14406-admission-tests"
+path = "scripts/ci/test_release_publication_admission.py"
+kind = "release_tooling"
+language = "python"
+surface = "release"
+classification = "tooling"
+owner = "release/ci"
+reason = "Issue #14406 admission tests exercise pure RC permission and exact-subject accept/refuse cases; no publication or authenticated eligibility."
+covered_by = ["python -B -m unittest discover -s scripts/ci -p test_release_publication_admission.py"]
+created = "2026-09-20"
+review_after = "2026-12-20"
+
+[[allow]]
+id = "non-rust-14406-admission-policy"
+path = "policy/release-publication-admission.json"
+kind = "release_tooling"
+language = "json"
+surface = "release"
+classification = "tooling"
+owner = "release/ci"
+reason = "Issue #14406 admission policy declares the pure RC permission boundary consumed by the exact-subject leaf; no publication or authenticated eligibility."
+covered_by = ["python -B -m unittest discover -s scripts/ci -p test_release_publication_admission.py"]
+created = "2026-09-20"
+review_after = "2026-12-20"
+
+[[allow]]
+id = "non-rust-14406-canonical-adapter-17"
+path = "scripts/ci/release_private_candidate.py"
+kind = "release_tooling"
+language = "python"
+surface = "release"
+classification = "tooling"
+owner = "release/ci"
+reason = "Issue #14406 pinned canonical validator closure and private-byte adapter; no publisher activation or source-exception approval."
+covered_by = ["python -B -m unittest discover -s scripts/ci -p test_release_private_candidate.py"]
+created = "2026-09-20"
+review_after = "2026-12-20"
+
+[[allow]]
+id = "non-rust-14406-canonical-adapter-18"
+path = "scripts/ci/test_release_private_candidate.py"
+kind = "release_tooling"
+language = "python"
+surface = "release"
+classification = "tooling"
+owner = "release/ci"
+reason = "Issue #14406 adapter tests exercise the pinned canonical validator closure and private-byte refusals; no publisher activation or source-exception approval."
+covered_by = ["python -B -m unittest discover -s scripts/ci -p test_release_private_candidate.py"]
+created = "2026-09-20"
+review_after = "2026-12-20"
+
+[[allow]]
+id = "non-rust-16762-producer"
+path = "scripts/ci/release_private_producer.py"
+kind = "ci_tooling"
+language = "python"
+surface = "tooling"
+classification = "tooling"
+owner = "release-security"
+reason = "Scoped private producer and actual workflow refusal controls under #16762; no public mutation or qualification authority."
+covered_by = ["python -m unittest discover -s scripts/ci -p test_release_private_producer.py", "python -m unittest discover -s scripts/ci -p test_release_prerequisite_graph.py"]
+created = "2026-09-29"
+review_after = "2026-12-29"
+
+[[allow]]
+id = "non-rust-16762-producer-tests"
+path = "scripts/ci/test_release_private_producer.py"
+kind = "ci_tooling"
+language = "python"
+surface = "tooling"
+classification = "tooling"
+owner = "release-security"
+reason = "Issue #16762 producer tests exercise private input identity and refusal before candidate execution; no public mutation or qualification authority."
+covered_by = ["python -m unittest discover -s scripts/ci -p test_release_private_producer.py", "python -m unittest discover -s scripts/ci -p test_release_prerequisite_graph.py"]
+created = "2026-09-29"
+review_after = "2026-12-29"
+
+[[allow]]
+id = "non-rust-16762-graph-tests"
+path = "scripts/ci/test_release_prerequisite_graph.py"
+kind = "ci_tooling"
+language = "python"
+surface = "tooling"
+classification = "tooling"
+owner = "release-security"
+reason = "Issue #16762 graph tests exercise actual workflow authority and grammar refusal controls; no public mutation or qualification authority."
+covered_by = ["python -m unittest discover -s scripts/ci -p test_release_private_producer.py", "python -m unittest discover -s scripts/ci -p test_release_prerequisite_graph.py"]
+created = "2026-09-29"
+review_after = "2026-12-29"

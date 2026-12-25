@@ -1,5 +1,6 @@
 ---
 source: crates/perl-lsp-rs/tests/lsp_pull_diag_snap.rs
+assertion_line: 167
 expression: workspace_result
 ---
 items:
@@ -114,24 +115,6 @@ items:
             message: "ℹ️ Under 'use strict', all variables must be declared before use. Use 'my' for lexical scope or 'our' for package variables."
         severity: 1
         source: perl-lsp
-      - code: native.testing.require_use_warnings
-        codeDescription:
-          href: "https://docs.perl-lsp.org/errors/PL101"
-        data:
-          category: Syntax
-          code: native.testing.require_use_warnings
-          fixable: true
-          tags: []
-        message: Code does not use warnings
-        range:
-          end:
-            character: 0
-            line: 0
-          start:
-            character: 0
-            line: 0
-        severity: 2
-        source: perl-lsp
     kind: full
     resultId: "<stable-result-id>"
     uri: "file:///workspace-diagnostic-a.pl"
@@ -213,42 +196,6 @@ items:
                   line: 0
               uri: "file:///workspace-diagnostic-b.pl"
             message: "Note: The 'use warnings' pragma enables helpful warning messages about questionable constructs, uninitialized values, and deprecated features."
-        severity: 2
-        source: perl-lsp
-      - code: native.testing.require_use_strict
-        codeDescription:
-          href: "https://docs.perl-lsp.org/errors/PL100"
-        data:
-          category: Syntax
-          code: native.testing.require_use_strict
-          fixable: true
-          tags: []
-        message: Code does not use strict
-        range:
-          end:
-            character: 0
-            line: 0
-          start:
-            character: 0
-            line: 0
-        severity: 2
-        source: perl-lsp
-      - code: native.testing.require_use_warnings
-        codeDescription:
-          href: "https://docs.perl-lsp.org/errors/PL101"
-        data:
-          category: Syntax
-          code: native.testing.require_use_warnings
-          fixable: true
-          tags: []
-        message: Code does not use warnings
-        range:
-          end:
-            character: 0
-            line: 0
-          start:
-            character: 0
-            line: 0
         severity: 2
         source: perl-lsp
     kind: full

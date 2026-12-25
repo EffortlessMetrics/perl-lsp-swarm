@@ -88,6 +88,28 @@ fn unicode_accessor_names_are_static_names() {
 }
 
 #[test]
+fn accessor_names_follow_perl_identifier_rules_not_char_alphanumeric() {
+    // Perl accepts `sub e\u{0301}` and rejects the other two; Rust's
+    // `is_alphabetic`/`is_alphanumeric` answer the opposite for all three.
+    let decomposed = "e\u{0301}";
+    for family in ["reader", "writer", "accessor", "mutator"] {
+        let (model, _) = object_pad_field(&format!("{family}({decomposed})"));
+        assert!(
+            synthesizes(&model, decomposed),
+            "`{family}` must generate the exact decomposed name"
+        );
+
+        for invalid in ["a\u{00B2}", "\u{0345}x"] {
+            let (model, _) = object_pad_field(&format!("{family}({invalid})"));
+            assert!(
+                !model.methods.iter().any(|method| method.synthetic),
+                "`{family}({invalid})` must not generate a method"
+            );
+        }
+    }
+}
+
+#[test]
 fn an_explicit_name_replaces_rather_than_supplements_the_bare_default() {
     for (attribute, explicit, default) in [
         ("reader(read_name)", "read_name", "value"),

@@ -1,19 +1,20 @@
 //! Backend command implementations for run/debug/test and analyzer actions.
 
-use crate::perl_critic::{
-    BuiltInAnalyzer, CriticAnalyzer, CriticConfig, CriticContext, NativeCriticProfile,
-    NativeCriticRegistry,
-};
+use crate::perl_critic::{BuiltInAnalyzer, CriticAnalyzer, CriticConfig};
 use crate::perl_remediation::PERL_REMEDIATION;
+use crate::util::command_timeout::{CommandFailure, run_command_once};
 #[cfg(not(target_arch = "wasm32"))]
 use perl_lsp_rs_core::config::PerlOracleEnv;
-use perl_lsp_rs_core::config::{CriticEngine, WorkspaceConfig};
+use perl_lsp_rs_core::config::{
+    AcceptedCriticSnapshot, CriticEngine, EffectiveCriticState, WorkspaceConfig,
+};
 use perl_lsp_rs_core::providers::{
     ProviderDecisionConfidence, ProviderDecisionCopyablePayload, ProviderDecisionExplanation,
     ProviderDecisionFactSource, ProviderDecisionFallback, ProviderDecisionFreshness,
     ProviderDecisionOutcome, ProviderDecisionProvider, ProviderDecisionReason,
     ProviderDecisionRequestPosition, format_provider_decision_explanation,
 };
+use perl_lsp_rs_core::tooling::perl_critic::NativeCriticRunCompleteness;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -95,6 +96,19 @@ pub struct ExecuteCommandProvider {
     /// native pull-diagnostics path uses, so the command and on-type diagnostics
     /// report the same `NativeCriticRegistry` rule set.
     native_critic_config: NativeCriticCommandConfig,
+    /// Accepted critic snapshot attached explicitly (#6969), used by tests
+    /// and other direct callers. When present it is the policy authority
+    /// for the unopened-file native run: `Disabled` yields no native
+    /// findings, and profile/severity/include/exclude come from the #8253
+    /// accepted state rather than the raw sibling fields above.
+    accepted_critic_snapshot: Option<AcceptedCriticSnapshot>,
+    /// Live `ServerConfig` attached where this provider is constructed
+    /// from the server (#6969). When present (and no explicit snapshot is
+    /// attached), each unopened run captures its accepted snapshot from
+    /// this config at request time, for the workspace root that owns the
+    /// target file, so per-root accepted state and `Disabled` reach the
+    /// native service exactly as the pull-diagnostics path sees them.
+    accepted_critic_config: Option<perl_lsp_rs_core::config::ServerConfig>,
 }
 
 /// Native-critic rule configuration plumbed into [`ExecuteCommandProvider`] from
@@ -245,6 +259,8 @@ impl ExecuteCommandProvider {
             workspace_config: None,
             critic_engine: CriticEngine::Native,
             native_critic_config: NativeCriticCommandConfig::default(),
+            accepted_critic_snapshot: None,
+            accepted_critic_config: None,
         }
     }
 
@@ -255,6 +271,8 @@ impl ExecuteCommandProvider {
             workspace_config: None,
             critic_engine: CriticEngine::Native,
             native_critic_config: NativeCriticCommandConfig::default(),
+            accepted_critic_snapshot: None,
+            accepted_critic_config: None,
         }
     }
 
@@ -283,6 +301,92 @@ impl ExecuteCommandProvider {
         self.native_critic_config =
             NativeCriticCommandConfig { profile, include, exclude, severity };
         self
+    }
+
+    /// Attach the accepted critic snapshot captured from live `ServerConfig`
+    /// where this provider is constructed (#6969).
+    ///
+    /// This is the production seam for the unopened-file `perl.runCritic`
+    /// route: the snapshot is captured in one read of the accepted-state
+    /// authority, so a `Disabled` state (critic switched off) and the
+    /// canonical profile/severity/include/exclude policy reach the native
+    /// service exactly as the pull-diagnostics path sees them. It takes
+    /// precedence over the raw sibling fields set by
+    /// [`Self::with_native_critic_config`].
+    #[cfg(test)]
+    pub(crate) fn with_accepted_critic_snapshot(
+        mut self,
+        snapshot: AcceptedCriticSnapshot,
+    ) -> Self {
+        self.accepted_critic_snapshot = Some(snapshot);
+        self
+    }
+
+    /// Attach the live `ServerConfig` this provider was constructed from
+    /// (#6969). Each unopened run then captures its accepted snapshot at
+    /// request time for the owning workspace root (see
+    /// [`Self::effective_critic_state`]). An explicitly attached snapshot
+    /// takes precedence.
+    pub(crate) fn with_accepted_critic_config(
+        mut self,
+        config: perl_lsp_rs_core::config::ServerConfig,
+    ) -> Self {
+        self.accepted_critic_config = Some(config);
+        self
+    }
+
+    /// The accepted critic state this provider evaluates one unopened file
+    /// under (#6969).
+    ///
+    /// An explicitly attached snapshot wins. Otherwise, when the live
+    /// server config is attached, capture the accepted snapshot now, for
+    /// the deepest canonical workspace root containing `file_path` (or the
+    /// server-global subject when no root contains it), so the run is
+    /// judged against the same per-root accepted state the
+    /// pull-diagnostics path uses, `Disabled` included.
+    ///
+    /// Without either, derive through the same #8253 derivation law
+    /// (`ServerConfig::effective_critic_state`) fed from the raw command
+    /// config. That fallback cannot express `Disabled` — the command
+    /// config carries no enabled flag — which is why server construction
+    /// always attaches the live config.
+    fn effective_critic_state(&self, file_path: &Path) -> EffectiveCriticState {
+        if let Some(snapshot) = &self.accepted_critic_snapshot {
+            return snapshot.state().clone();
+        }
+        if let Some(config) = &self.accepted_critic_config {
+            // `file_path` arrives canonicalized (`resolve_path_from_args`),
+            // which on Windows yields `\\?\`-prefixed paths, while the
+            // registered roots are plain paths: compare canonical forms on
+            // both sides (as `find_workspace_root` does) or the prefix test
+            // silently never matches and the run falls back to the global
+            // subject. Rank containment by canonical depth too: a long
+            // parent alias must not outrank a nested root. Equal canonical
+            // roots retain the existing registered-spelling length tie.
+            // The captured root keeps the registered spelling.
+            let canonical_file = file_path.canonicalize().ok();
+            let owning_root = self
+                .workspace_roots
+                .iter()
+                .filter_map(|root| {
+                    let canonical_root = root.canonicalize().ok()?;
+                    canonical_file
+                        .as_ref()
+                        .is_some_and(|path| path.starts_with(&canonical_root))
+                        .then_some((root, canonical_root.components().count()))
+                })
+                .max_by_key(|(root, depth)| (*depth, root.as_os_str().len()))
+                .map(|(root, _)| root.to_string_lossy().into_owned());
+            return AcceptedCriticSnapshot::capture(config, owning_root.as_deref()).state().clone();
+        }
+        let cfg = &self.native_critic_config;
+        let mut config = perl_lsp_rs_core::config::ServerConfig::default();
+        config.perlcritic_enabled = true;
+        config.native_critic_profile.clone_from(&cfg.profile);
+        config.perlcritic_severity = cfg.severity;
+        config.native_critic_include.clone_from(&cfg.include);
+        config.native_critic_exclude.clone_from(&cfg.exclude);
+        config.effective_critic_state(None)
     }
 
     /// Attach a workspace configuration to enable PerlOracleEnv isolation for
@@ -521,7 +625,19 @@ impl ExecuteCommandProvider {
         }
     }
 
+    /// Run `ext_path` with one runner. `Err` means the runner never started, so the
+    /// caller may try the next one. A run that started and was then stopped is a
+    /// result: trying another runner would execute the test a second time (#19869).
     pub(crate) fn run_test_command(&self, command: &str, ext_path: &Path) -> Result<Value, String> {
+        self.run_test_command_within(command, ext_path, 30)
+    }
+
+    pub(crate) fn run_test_command_within(
+        &self,
+        command: &str,
+        ext_path: &Path,
+        timeout_secs: u64,
+    ) -> Result<Value, String> {
         // Resolve the bare program name to an absolute PATH-searched path before
         // passing it to Command::new.  On Windows, Command::new(bare_name)
         // triggers CreateProcess's CWD-first search — a planted perl.exe/yath.exe/
@@ -535,15 +651,20 @@ impl ExecuteCommandProvider {
         let resolved_command = command.to_string();
 
         let mut cmd = Command::new(&resolved_command);
-        if command == "perl" {
-            cmd.arg("--").arg(ext_path.as_os_str());
-        } else {
-            cmd.arg("-v").arg("--").arg(ext_path.as_os_str());
-        }
+        match command {
+            "perl" => cmd.arg("--").arg(ext_path.as_os_str()),
+            // prove has no `--` separator: it looks for a test named `--` and runs nothing.
+            "prove" => cmd.arg("-v").arg(prove_file_argument(ext_path).as_ref()),
+            _ => cmd.arg("-v").arg("--").arg(ext_path.as_os_str()),
+        };
 
-        crate::util::run_command_with_timeout(cmd, 30)
-            .map(|result| self.format_test_command_result(result, command))
-            .map_err(|error| error.to_string())
+        match run_command_once(cmd, timeout_secs) {
+            Ok(result) => Ok(self.format_test_command_result(result, command)),
+            Err(CommandFailure::NotStarted(error)) => Err(error),
+            Err(CommandFailure::Interrupted(error)) => {
+                Ok(self.format_command_launch_failure(command, error))
+            }
+        }
     }
 
     /// Format a test-runner process result, enriching the raw command output
@@ -563,6 +684,11 @@ impl ExecuteCommandProvider {
         let success = result.status.success();
         let exit_code = result.status.code();
         let report = parse_tap(&stdout);
+        let skip_all = report.plan.as_ref().and_then(|plan| plan.skip_all.clone()).or_else(|| {
+            (command == "prove" && report.summary.total == 0)
+                .then(|| prove_skip_reason(&stdout))
+                .flatten()
+        });
 
         let failures: Vec<Value> = report
             .failures()
@@ -593,7 +719,7 @@ impl ExecuteCommandProvider {
             "exitCode": exit_code,
             "tap": {
                 "planned": report.plan.as_ref().map(|plan| plan.count),
-                "skipAll": report.plan.as_ref().and_then(|plan| plan.skip_all.clone()),
+                "skipAll": skip_all,
                 "total": report.summary.total,
                 "passed": report.summary.passed,
                 "failed": report.summary.failed,
@@ -877,9 +1003,9 @@ impl ExecuteCommandProvider {
         }
     }
 
-    /// Run the native critic rule registry (`NativeCriticRegistry`) — the same
-    /// engine the editor's on-type pull diagnostics use — and format its findings
-    /// into the `perl.runCritic` result shape.
+    /// Run the native critic service (`NativeCriticService`) — the same
+    /// entrypoint the editor's pull diagnostics and code actions use — and
+    /// format its findings into the `perl.runCritic` result shape.
     ///
     /// This is the default `perl.runCritic` path (engine `Native`). Unlike
     /// [`Self::run_builtin_critic`] (which runs the Perl::Critic-compatible
@@ -915,43 +1041,39 @@ impl ExecuteCommandProvider {
             }
         };
 
-        // Build the native critic config from the plumbed server config, mirroring
-        // the editor's native pull-diagnostics path (`add_native_critic_diagnostics`).
-        // The `NativeCriticProfile` selects the rule set; `include`/`exclude`/
-        // `severity` refine it. The rc-file `profile` is an external-perlcritic
-        // concept the native registry does not consult, so it stays `None`.
-        let cfg = &self.native_critic_config;
-        let critic_config = CriticConfig {
-            severity: cfg.severity.clamp(1, 5),
-            profile: None,
-            include: cfg.include.clone(),
-            exclude: cfg.exclude.clone(),
-            ..CriticConfig::default()
-        };
-        let critic_context = CriticContext::new(code_text, &ast, &critic_config);
-        let profile = NativeCriticProfile::parse(&cfg.profile).unwrap_or_default();
-        let registry = NativeCriticRegistry::for_profile_with_config(profile, &critic_config);
-        let file = file_path.to_string_lossy();
-
+        // Route through the one native critic service (#6969/#9062): the
+        // accepted state captured at construction (or derived from the raw
+        // command config) is the sole policy authority, so registry
+        // construction, candidate collection, canonical normalization,
+        // profile/severity/include/exclude policy, and scoped suppression
+        // all happen inside the service exactly as on the pull-diagnostics
+        // and code-action routes. Service normalization supersedes the
+        // hand-rolled registry/policy pipeline this method used before:
+        // where the two differed (canonical rule-ID lists, the disabled
+        // state, completeness accounting), the service behavior wins.
+        // This provider is a synchronous one-shot: the accepted state is
+        // captured for this request (see `effective_critic_state`) and
+        // cannot move underneath the run, so both gates are open. The
+        // result projection still preserves incomplete dispositions:
+        // publishability permits storing Partial, not claiming success.
         use perl_lsp_rs_core::tooling::perl_critic::{
-            CriticSuppressionMap, NativeCriticPolicy, critic_source_identity_for_uri,
-            native_finding_candidates_with_accounting, normalize_with_native_policy,
+            NativeCriticService, NativeCriticSubject, RunGate, critic_source_identity_for_uri,
         };
-        let candidates = native_finding_candidates_with_accounting(
+        let file = file_path.to_string_lossy();
+        let run = NativeCriticService::analyze(NativeCriticSubject::accepted(
             &file,
-            registry.check_unfiltered(&critic_context),
             critic_source_identity_for_uri(&file, 0),
-        );
-        let suppressions = CriticSuppressionMap::from_source(code_text);
-        let policy = NativeCriticPolicy::new(
-            cfg.severity.clamp(1, 5),
-            &critic_config.include,
-            &critic_config.exclude,
-            &suppressions,
-        );
+            &ast,
+            code_text,
+            self.effective_critic_state(file_path),
+            Vec::new(),
+            RunGate::open(),
+            RunGate::open(),
+        ));
 
-        let mut formatted_violations: Vec<_> = normalize_with_native_policy(candidates, &policy)
-            .into_iter()
+        let mut formatted_violations: Vec<_> = run
+            .findings()
+            .iter()
             .map(|finding| {
                 self.format_violation(
                     finding.public_code(),
@@ -978,12 +1100,61 @@ impl ExecuteCommandProvider {
             ));
         }
 
-        Ok(json!({
-            "status": "success",
-            "violations": formatted_violations,
-            "violationCount": formatted_violations.len(),
+        Ok(Self::native_critic_command_result(run.completeness(), formatted_violations))
+    }
+
+    /// Project the service disposition and formatted findings onto the command response.
+    fn native_critic_command_result(
+        completeness: &NativeCriticRunCompleteness,
+        formatted_violations: Vec<Value>,
+    ) -> Value {
+        // Existing command clients inspect `error` before treating an empty
+        // response as a clean run. Preserve the more specific status as well
+        // so callers can distinguish partial, unavailable, and stale work.
+        let (status, error) = match completeness {
+            NativeCriticRunCompleteness::Complete | NativeCriticRunCompleteness::Disabled => {
+                return json!({
+                    "status": "success",
+                    "violations": formatted_violations,
+                    "violationCount": formatted_violations.len(),
+                    "analyzerUsed": "native"
+                });
+            }
+            NativeCriticRunCompleteness::Partial { unresolved_producer_identities } => {
+                return json!({
+                    "status": "partial",
+                    "error": format!(
+                        "native critic evaluation is partial: {unresolved_producer_identities} unresolved producer identities"
+                    ),
+                    "unresolvedProducerIdentities": unresolved_producer_identities,
+                    "violations": formatted_violations,
+                    "violationCount": formatted_violations.len(),
+                    "analyzerUsed": "native"
+                });
+            }
+            NativeCriticRunCompleteness::NotReady => {
+                ("unavailable", "native critic analysis inputs are not ready")
+            }
+            NativeCriticRunCompleteness::Stale => ("stale", "critic evaluation did not complete"),
+            NativeCriticRunCompleteness::Cancelled => {
+                ("cancelled", "native critic evaluation was cancelled")
+            }
+            NativeCriticRunCompleteness::InstrumentFailure => {
+                ("error", "native critic evaluation failed")
+            }
+        };
+
+        let mut result = json!({
+            "status": status,
+            "error": error,
+            "violations": [],
+            "violationCount": 0,
             "analyzerUsed": "native"
-        }))
+        });
+        if matches!(completeness, NativeCriticRunCompleteness::Stale) {
+            result["staleReason"] = json!(error);
+        }
+        result
     }
 
     pub(crate) fn run_builtin_critic(&self, file_path: &Path) -> Result<Value, String> {
@@ -1807,6 +1978,24 @@ fn provider_support_tier_link(_provider: ProviderDecisionProvider) -> &'static s
     "docs/project/status/SUPPORT_TIERS.md#claim-rows"
 }
 
+/// The reason in prove's `file.t .. skipped: reason` line, which replaces the
+/// `1..0 # SKIP` plan that the test itself printed.
+fn prove_skip_reason(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .find_map(|line| line.split_once(".. skipped: "))
+        .map(|(_, reason)| reason.trim().to_string())
+}
+
+/// The form of `path` that `prove` cannot read as an option or as standard input.
+pub(crate) fn prove_file_argument(path: &Path) -> Cow<'_, Path> {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Cow::Owned(Path::new(".").join(path))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
 pub(crate) fn select_test_runner(
     is_test_file: bool,
     yath_available: bool,
@@ -2135,6 +2324,8 @@ pub fn get_supported_commands() -> Vec<String> {
 
 #[cfg(test)]
 mod command_exists_cache_tests;
+#[cfg(test)]
+mod critic_subject_tests;
 #[cfg(test)]
 mod normalize_path_tests;
 #[cfg(test)]

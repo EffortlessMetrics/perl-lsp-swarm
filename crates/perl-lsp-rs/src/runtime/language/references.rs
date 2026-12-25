@@ -42,8 +42,6 @@ use perl_semantic_facts::AnchorId;
 use perl_workspace::semantic::queries::{QueryContext, SemanticQueries};
 
 #[cfg(feature = "workspace")]
-use crate::runtime::readiness::IndexReadinessPolicy;
-#[cfg(feature = "workspace")]
 use crate::runtime::routing::{IndexAccessMode, route_index_access};
 
 const REFERENCE_TEXT_FALLBACK_MAX_DOCUMENTS: usize = 128;
@@ -981,14 +979,22 @@ impl LspServer {
                     #[cfg(not(feature = "workspace"))]
                     let index_state: &'static str = "none";
 
-                    // Wait for the workspace index to finish building before querying it.
-                    // Without this, a references request while the index is in Building state
-                    // routes to Partial and misses cross-file usages in non-open files.
-                    // The text-search fallback masks this in tests (open files are scanned),
-                    // but production users on large workspaces see empty cross-file results.
-                    // Mirrors the pattern used by completion (#3069) and workspace/symbol (#1514).
+                    // Hold until reference-index warm-up completes (or the safety cap).
+                    // Scheduler-side warm-up keeps interactive reads off the four shared
+                    // read workers (#16700); this path covers direct/test handlers.
                     #[cfg(feature = "workspace")]
-                    let _ = self.check_index_readiness(IndexReadinessPolicy::WaitBriefly);
+                    if !crate::runtime::readiness::references_warmup_already_waited() {
+                        let references_cancelled =
+                            || typed_request_id.as_ref().is_some_and(|id| self.is_cancelled(id));
+                        let _ = self.check_index_readiness_with_cancellation(
+                            crate::runtime::readiness::references_index_readiness_policy(),
+                            Some(&references_cancelled),
+                        );
+                        self.check_references_cancellation(
+                            typed_request_id.as_ref(),
+                            &mut fallback_receipt,
+                        )?;
+                    }
 
                     // Sample after the readiness wait and before index/semantic use; do
                     // not call while holding `documents_guard()` (#5016 / #6199 deadlock lesson).
@@ -1946,8 +1952,8 @@ impl LspServer {
             if key == current_key {
                 out.push((uri.clone(), current_text.to_owned()));
                 saw_current = true;
-            } else {
-                out.push((uri.clone(), state.text.clone()));
+            } else if let Some(text) = state.text_for_user_answers() {
+                out.push((uri.clone(), text.to_owned()));
             }
         }
         if !saw_current && want.contains(&current_key) {
@@ -2050,10 +2056,15 @@ impl LspServer {
         let candidate_limit = budget.max_documents.saturating_sub(1);
         let mut candidates = BinaryHeap::with_capacity(candidate_limit);
         let mut candidate_overflowed = false;
+        let mut skipped_desynchronized = false;
         {
             let documents = self.documents_guard();
-            for uri in documents.keys() {
+            for (uri, document) in documents.iter() {
                 if uri.as_str() == current_uri {
+                    continue;
+                }
+                if document.full_sync_required() {
+                    skipped_desynchronized = true;
                     continue;
                 }
                 self.check_references_cancellation(request_id, receipt)?;
@@ -2108,10 +2119,15 @@ impl LspServer {
                 let Some(document) = documents.get(&document_uri) else {
                     continue;
                 };
-                if receipt.scanned_bytes.saturating_add(document.text.len()) > budget.max_bytes {
+                // Text awaiting a full resync cannot place a reference (#9382).
+                let Some(text) = document.text_for_user_answers() else {
+                    skipped_desynchronized = true;
+                    continue;
+                };
+                if receipt.scanned_bytes.saturating_add(text.len()) > budget.max_bytes {
                     None
                 } else {
-                    Some(document.text_arc.to_string())
+                    Some(text.to_string())
                 }
             };
             let Some(document_text) = document_text else {
@@ -2125,7 +2141,11 @@ impl LspServer {
         }
 
         if !receipt.budget_exhausted && !receipt.deadline_exhausted {
-            receipt.fallback_completeness = "complete";
+            if skipped_desynchronized {
+                receipt.fallback_reason = Some("reference_scan_document_out_of_sync".to_owned());
+            } else {
+                receipt.fallback_completeness = "complete";
+            }
         }
         Ok(snapshot)
     }
@@ -2495,7 +2515,9 @@ impl LspServer {
                 })));
             };
 
-            let _ = self.check_index_readiness(IndexReadinessPolicy::WaitBriefly);
+            let _ = self.check_index_readiness(
+                crate::runtime::readiness::references_index_readiness_policy(),
+            );
             let source_backed_receipt_and_cutover = if self
                 .workspace_index_stale_for_any_open_document()
             {
@@ -3440,6 +3462,42 @@ mod tests {
             .into());
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_snapshot_reports_a_skipped_desynchronized_document_as_partial()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::new();
+        let current_uri = "file:///current-desync.pl";
+        let sibling_uri = "file:///sibling-desync.pl";
+        server.test_apply_did_open(current_uri, "cur", 1)?;
+        server.test_apply_did_open(sibling_uri, "sib", 1)?;
+        let budget = ReferenceTextFallbackBudget {
+            max_documents: 8,
+            max_bytes: 64,
+            deadline: Instant::now() + std::time::Duration::from_secs(1),
+        };
+        let scan = || -> Result<_, Box<dyn std::error::Error>> {
+            let mut receipt = ReferenceTextFallbackReceipt::default();
+            let documents = server.bounded_open_document_snapshot(
+                current_uri,
+                "cur",
+                &budget,
+                &mut receipt,
+                None,
+            )?;
+            Ok((documents.len(), receipt.fallback_completeness, receipt.fallback_reason))
+        };
+        let (documents, completeness, _) = scan()?;
+        assert_eq!((documents, completeness), (2, "complete"));
+
+        server.handle_did_change(Some(serde_json::json!({
+            "textDocument": { "uri": sibling_uri, "version": 2 },
+            "contentChanges": [{ "text": "x", "rangeLength": 1 }]
+        })))?;
+        let reason = Some("reference_scan_document_out_of_sync".to_owned());
+        assert_eq!(scan()?, (1, "partial", reason));
         Ok(())
     }
 

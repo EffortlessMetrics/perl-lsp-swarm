@@ -1,8 +1,9 @@
+import * as childProcesses from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import type { ChildProcess } from 'child_process';
+import type { ChildProcess, spawn } from 'child_process';
 import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
 import {
@@ -372,6 +373,34 @@ describe('bounded prove process execution', () => {
     });
   }, 30_000);
 
+  test('spawns metacharacter test paths as literal argv without a command interpreter (#7418)', async () => {
+    const literalPath = 'C:\\repo\\t\\literal&second-command %PATH% !x! ^ (a) [1] {a,b}.t';
+    const child = fakeChildProcess();
+    const spawnProcess = jest.fn(() => child);
+    // A caller that bypasses the `shell?: false` type must still not reach a shell.
+    const smuggled = { shell: true } as unknown as { shell?: false };
+    const pending = runBoundedProcess('perl.exe', ['-x', 'prove.bat', '-v', literalPath], {
+      ...smuggled,
+      timeoutMs: 5_000,
+      maxOutputBytes: 32,
+      terminationGraceMs: 25,
+      spawnProcess: spawnProcess as unknown as typeof spawn,
+    });
+    child.emit('exit', 0, null);
+    child.emit('close', 0, null);
+    await expect(pending).resolves.toMatchObject({ outcome: 'completed' });
+
+    expect(spawnProcess).toHaveBeenCalledTimes(1);
+    const [command, args, options] = spawnProcess.mock.calls[0] as unknown as [
+      string,
+      string[],
+      { shell?: unknown },
+    ];
+    expect(command).toBe('perl.exe');
+    expect(args).toEqual(['-x', 'prove.bat', '-v', literalPath]);
+    expect(options.shell).toBe(false);
+  });
+
   test('reports a closed stdin stream separately from caller cancellation', async () => {
     const result = await runBoundedProcess(
       process.execPath,
@@ -683,6 +712,171 @@ describe('bounded prove process execution', () => {
     expect(result.outcome).toBe('cancelled');
     expect(result.diagnostic).toContain('cancelled');
   }, 30_000);
+
+  /** Whether `pid` still runs. A zombie has ended and only waits to be collected. */
+  function isRunning(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return false;
+    }
+    try {
+      return !/^State:\s+Z/m.test(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
+    } catch {
+      return process.platform !== 'linux';
+    }
+  }
+
+  // The parent stands in for prove. Its child holds none of our pipes, so `close` alone
+  // cannot show that the child ended. An unrelated process must survive the cleanup.
+  test.each([
+    ['cancelled', 'ends on SIGTERM', ''],
+    ['cancelled', 'ignores SIGTERM', 'process.on("SIGTERM", () => {});'],
+    ['timed_out', 'ends on SIGTERM', ''],
+  ])(
+    '%s: ends a started child that %s (#19857)',
+    async (outcome, _name, childSetup) => {
+      if (process.platform === 'win32') {
+        return;
+      }
+
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-process-group-'));
+      const pidFile = path.join(root, 'child.pid');
+      const child = `${childSetup} const fs = require("fs"); fs.writeFileSync(${JSON.stringify(
+        `${pidFile}.tmp`,
+      )}, String(process.pid)); fs.renameSync(${JSON.stringify(`${pidFile}.tmp`)}, ${JSON.stringify(
+        pidFile,
+      )}); setTimeout(() => {}, 30000);`;
+      const parent = `require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(
+        child,
+      )}], { stdio: "ignore" }); setTimeout(() => {}, 30000);`;
+      const unrelated = childProcesses.spawn(
+        process.execPath,
+        ['-e', 'setTimeout(() => {}, 30000)'],
+        {
+          stdio: 'ignore',
+        },
+      );
+      const controller = new AbortController();
+      let childPid: number | undefined;
+      try {
+        const resultPromise = runBoundedProcess(process.execPath, ['-e', parent], {
+          shell: false,
+          signal: controller.signal,
+          timeoutMs: outcome === 'timed_out' ? 3_000 : 20_000,
+          maxOutputBytes: 1_024,
+          terminationGraceMs: 300,
+        });
+        const deadline = Date.now() + 15_000;
+        while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        childPid = Number(fs.readFileSync(pidFile, 'utf8'));
+        expect(isRunning(childPid)).toBe(true);
+        if (outcome === 'cancelled') {
+          controller.abort();
+        }
+
+        expect((await resultPromise).outcome).toBe(outcome);
+        const ended = Date.now() + 2_000;
+        while (isRunning(childPid) && Date.now() < ended) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        expect(isRunning(childPid)).toBe(false);
+        expect(isRunning(unrelated.pid!)).toBe(true);
+      } finally {
+        controller.abort();
+        unrelated.kill('SIGKILL');
+        if (childPid !== undefined && isRunning(childPid)) {
+          process.kill(childPid, 'SIGKILL');
+        }
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  test('disposing the adapter ends the running test', async () => {
+    if (process.platform === 'win32') {
+      return;
+    }
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-dispose-'));
+    const pidFile = path.join(root, 'test.pid');
+    const fixture = path.join(root, 'slow.t');
+    fs.writeFileSync(
+      fixture,
+      `open my $f, '>', '${pidFile}.tmp' or die $!; print {$f} $$; close $f or die $!;\n` +
+        `rename '${pidFile}.tmp', '${pidFile}' or die $!; sleep 30;\n`,
+      'utf8',
+    );
+    const uri = vscode.Uri.file(fixture);
+    const adapter = new PerlTestAdapter();
+    const controller = (vscode.tests.createTestController as jest.Mock).mock.results.at(-1)
+      ?.value as { createRunProfile: jest.Mock };
+    const profile = controller.createRunProfile.mock.calls[0]?.[2] as (
+      request: unknown,
+      token: unknown,
+    ) => Promise<void>;
+    const child = { id: `${uri}::slow`, label: 'slow', uri };
+    const fileItem = {
+      id: uri.toString(),
+      label: 'slow.t',
+      uri,
+      children: { size: 1, forEach: (callback: (item: typeof child) => void) => callback(child) },
+    };
+    let testPid: number | undefined;
+    try {
+      const run = profile(
+        { include: [fileItem] },
+        { isCancellationRequested: false, onCancellationRequested: () => ({ dispose: jest.fn() }) },
+      );
+      const deadline = Date.now() + 15_000;
+      while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      testPid = Number(fs.readFileSync(pidFile, 'utf8'));
+      expect(isRunning(testPid)).toBe(true);
+
+      adapter.dispose();
+      await run;
+      expect(isRunning(testPid)).toBe(false);
+    } finally {
+      if (testPid !== undefined && isRunning(testPid)) {
+        process.kill(testPid, 'SIGKILL');
+      }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('never signals a process group it did not start', async () => {
+    if (process.platform === 'win32') {
+      return;
+    }
+
+    const child = fakeChildProcess();
+    const controller = new AbortController();
+    const kill = jest.spyOn(process, 'kill').mockReturnValue(true);
+    try {
+      const resultPromise = runBoundedProcess(process.execPath, [], {
+        shell: false,
+        signal: controller.signal,
+        timeoutMs: 5_000,
+        maxOutputBytes: 32,
+        terminationGraceMs: 25,
+        spawnProcess: (() => child) as never,
+      });
+      controller.abort();
+      child.emit('close', null, 'SIGTERM');
+
+      expect((await resultPromise).outcome).toBe('cancelled');
+      expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      kill.mockRestore();
+      child.removeAllListeners();
+    }
+  });
 
   test('reports Windows tree-cleanup failure and does not retry after close', async () => {
     if (process.platform !== 'win32') {

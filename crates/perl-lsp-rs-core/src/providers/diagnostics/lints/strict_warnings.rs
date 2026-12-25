@@ -508,6 +508,24 @@ mod tests {
         );
     }
 
+    /// PL101 asks for warnings as a whole (#8450): one named category is not that.
+    #[test]
+    fn missing_warnings_needs_a_global_enable() {
+        for (pragma, missing) in [
+            ("use warnings;", false),
+            ("use warnings 'all';", false),
+            ("use warnings FATAL => 'all';", false),
+            ("use warnings; no warnings 'once';", false),
+            ("use warnings; use warnings FATAL => 'uninitialized';", false),
+            ("use warnings 'uninitialized';", true),
+            ("use warnings; no warnings 'all';", true),
+        ] {
+            let diags = strict_warnings_diags(&format!("use strict;\n{pragma}\nmy $x = 1;\n"));
+            let reported = diags.iter().any(|d| d.code.as_deref() == Some("PL101"));
+            assert_eq!(reported, missing, "{pragma}: {diags:?}");
+        }
+    }
+
     #[test]
     fn version_pragma_suppresses_strict_warnings_diagnostic() {
         let diags = strict_warnings_diags("use v5.40;\nmy $x = 1;\n");

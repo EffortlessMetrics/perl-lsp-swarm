@@ -138,6 +138,17 @@ class SelectionTests(unittest.TestCase):
         status = self.cases(self.selected("docs/project/status/index.md"))
         self.assertEqual(status, {("xtask", "bin", "generated-status-contract", ())})
 
+    def test_dap_source_selects_the_checks_its_wave_h_suite_used_to_nest(self):
+        # wave_h_workspace_verification once ran these through nested Cargo,
+        # which a prepared runtime refuses. The plan must keep running them.
+        plan = self.selected("crates/perl-dap/src/lib.rs")
+        argv = {row["id"]: row["argv"] for row in plan["obligations"]}
+        self.assertLessEqual({"perl-lsp-rs", "perl-lsp-rs-core", "perl-dap"}, set(argv["consumers"]))
+        self.assertIn("build:perl-dap", argv)
+        lint = argv["lint:lib"]
+        self.assertIn("perl-dap", lint)
+        self.assertEqual(lint[lint.index("--") + 1 :][:2], ["-D", "warnings"])
+
     def test_vim_production_and_editor_inputs_prepare_both_normal_binaries_once(self):
         for path in (
             "crates/perl-lsp-perltidy/src/lib.rs",
@@ -158,6 +169,15 @@ class SelectionTests(unittest.TestCase):
             "crates/pkg/tests/a.rs",
         ):
             self.assertFalse(selector.requires_vim([path]))
+
+    def test_parser_source_selects_the_lint_its_occupancy_suite_used_to_nest(self):
+        rows = {r["id"]: r for r in self.selected("crates/perl-parser/src/lib.rs")["obligations"]}
+        argv = rows["lint:collapsible-if"]["argv"]
+        self.assertIn("--all-targets", argv)
+        self.assertEqual(argv[-2:], ["-D", "clippy::collapsible_if"])
+        self.assertNotIn("lint:collapsible-if", {
+            r["id"] for r in self.selected("crates/perl-dap/src/lib.rs")["obligations"]
+        })
 
     def test_rename_delete_and_mixed_helper_widen_the_same_package(self):
         exact = "crates/perl-dap/tests/eval_ref_cache_miss_resume_tests.rs"
@@ -196,6 +216,12 @@ class SelectionTests(unittest.TestCase):
             self.assertIn(expected, cases)
         shared = self.selected("crates/perl-workspace/src/lib.rs")
         self.assertTrue({"perllsp", "perl-dap"} <= set(shared["runtime_packages"]))
+        # The zero-ERROR corpus must gate the crates that can break it, not only its own (#19811).
+        for changed in ("perl-semantic-analyzer", "perl-parser-core"):
+            self.assertIn(
+                ("perl-lsp-rs-core", "test", "idiomatic_perl_zero_errors", ()),
+                self.cases(self.selected(f"crates/{changed}/src/lib.rs")),
+            )
         self.assertIn("xtask", self.ws.affected({"perl-parser"}))
 
     def test_lsp_smoke_requires_the_actual_cases_including_registry_only_edits(self):
@@ -253,6 +279,9 @@ class SelectionTests(unittest.TestCase):
                 plan = self.selected(f"crates/perl-lsp-rs/tests/{name}.rs")
                 actual = [f for pkg, _, target, f in self.cases(plan) if pkg == "perl-lsp-rs" and target == name]
                 self.assertEqual(actual, [features])
+
+    def test_deep_stack_reservations_name_real_targets(self):
+        self.assertLessEqual(runner.DEEP_STACK, self.ws.targets.keys())
 
     def test_supported_portfolio_is_nonempty_without_all_features(self):
         broad = self.selected("Cargo.lock")
@@ -394,6 +423,12 @@ class EvidenceTests(unittest.TestCase):
         def env(kind, name, package="perl-lsp-rs"):
             return runner.suite_env(package, {"kind": kind, "name": name}, base)
 
+        for package, kind, name in runner.DEEP_STACK:
+            with self.subTest(package=package, name=name):
+                reserved = {**base, "RUST_MIN_STACK": str(16 << 20)}
+                self.assertEqual(env(kind, name, package), reserved)
+                self.assertEqual(env("bin", name, package), base)
+                self.assertEqual(env(kind, name, "other"), base)
         library = env("lib", "perl_lsp")
         self.assertEqual(library["RUST_MIN_STACK"], str(16 << 20))
         self.assertEqual(library["RUST_TEST_THREADS"], "2")

@@ -46,6 +46,7 @@ pub(super) fn apply_workspace_configuration_results(
     results: &[Value],
     request_id: i64,
     init_options_perl: Option<&Value>,
+    pushed_settings: Option<&Value>,
     surface_rejected: SurfaceRejectedIncludePaths<'_>,
 ) -> BTreeSet<PathBuf> {
     // Result-array position is not provenance (#4998): no `workspace/configuration`
@@ -111,6 +112,20 @@ pub(super) fn apply_workspace_configuration_results(
             // which is hard to trace back to here.
         }
 
+        // Clients that push settings may answer the pull with `null`. The answer
+        // refines the pushed layer; it must not erase it (#17338).
+        if let Some(pushed_settings) = pushed_settings {
+            apply_workspace_config_layer(
+                &mut effective_config,
+                pushed_settings,
+                folder,
+                ExternalIncludePathAuthority::Untrusted(
+                    UnauthorizedExternalIncludePathSource::DidChangeConfiguration,
+                ),
+                surface_rejected,
+            );
+        }
+
         if let Some(global_settings) = global_settings {
             apply_workspace_config_layer(
                 &mut effective_config,
@@ -174,6 +189,7 @@ mod tests {
             &results,
             45,
             None,
+            None,
             &|_| {},
         );
 
@@ -208,6 +224,7 @@ mod tests {
             &results,
             46,
             None,
+            None,
             &|_| {},
         );
 
@@ -241,6 +258,7 @@ mod tests {
             &results,
             42,
             None,
+            None,
             &|_| {},
         );
 
@@ -265,6 +283,7 @@ mod tests {
             false,
             &results,
             43,
+            None,
             None,
             &|_| {},
         );
@@ -293,6 +312,7 @@ mod tests {
             false,
             &results,
             44,
+            None,
             None,
             &|_| {},
         );

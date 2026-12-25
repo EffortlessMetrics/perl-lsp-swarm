@@ -554,10 +554,14 @@ impl Scope {
                         // Auto-suppress unused $self in plain subs — it's the
                         // dominant Moose/Moo invocant idiom and flagging it is
                         // more noisy than useful (#5060 item 3).
-                        if name == "self" && idx == 0 {
-                            // idx 0 = scalar sigil. Only skip if this scope's
-                            // parent is a subroutine scope (not Method, which
-                            // already pre-marks $self as used).
+                        // `$class` is the same idiom for class methods and
+                        // constructors (`my ($class, %args) = @_;`), where the
+                        // invocant is routinely unused (#18765 item 7).
+                        if (name == "self" || name == "class") && idx == 0 {
+                            // idx 0 = scalar sigil. The skip applies to any
+                            // unused scalar of these names in any scope, not
+                            // only invocants; `method` blocks already pre-mark
+                            // `$self` as used.
                             continue;
                         }
                         let full_name = format!("{}{}", index_to_sigil(idx), name);
@@ -1595,6 +1599,42 @@ impl ScopeAnalyzer {
                     self.initialize_variable_parts_in_context(scope, sigil, name, context);
                 }
             }
+            // An element or slice store (`$h{k} = …`, `$a[0] = …`, `@h{…} = …`)
+            // initializes the subscripted container, so later element reads of a
+            // bare `my %h;` / `my @a;` are no longer uninitialized (#18765).
+            NodeKind::Binary { op, left, .. }
+                if matches!(op.as_str(), "[]" | "{}")
+                    && matches!(&left.kind, NodeKind::Variable { name, .. } if !name.contains("::")) =>
+            {
+                if let NodeKind::Variable { name, .. } = &left.kind {
+                    let container_sigil = if op == "[]" { "@" } else { "%" };
+                    self.initialize_variable_parts_in_context(
+                        scope,
+                        container_sigil,
+                        name,
+                        context,
+                    );
+                }
+                for child in node.children() {
+                    self.mark_initialized(child, scope, context);
+                }
+            }
+            NodeKind::ArraySlice { target, .. } | NodeKind::HashSlice { target, .. } if matches!(&target.kind, NodeKind::Variable { name, .. } if !name.contains("::")) =>
+            {
+                if let NodeKind::Variable { name, .. } = &target.kind {
+                    let container_sigil =
+                        if matches!(node.kind, NodeKind::ArraySlice { .. }) { "@" } else { "%" };
+                    self.initialize_variable_parts_in_context(
+                        scope,
+                        container_sigil,
+                        name,
+                        context,
+                    );
+                }
+                for child in node.children() {
+                    self.mark_initialized(child, scope, context);
+                }
+            }
             // For all other node types (parens, lists, etc.), recurse into children
             // to find any nested variables that should be marked as initialized
             _ => {
@@ -2504,19 +2544,15 @@ pub(super) fn builtin_declaration_arg_positions(name: &str) -> &'static [usize] 
 /// scope; a later `use warnings 'uninitialized'` removes the entry and re-enables
 /// the diagnostic in source order.
 ///
-/// Deliberately scoped to the *specific* category rather than the blanket `all`
-/// marker. Two considerations drive this:
+/// Deliberately scoped to the *specific* category rather than a blanket
+/// disable. Two considerations drive this:
 /// - Gating on explicit category membership — not the global `warnings` flag —
 ///   keeps the analyzer's default behaviour (emit for files with no
 ///   `use warnings`) unchanged; only an explicit per-category opt-out silences it.
-/// - Treating a bare `all` entry as suppression would misfire on re-enable
-///   transitions the flattened `disabled_warning_categories` list cannot express:
-///   after `no warnings 'all'; use warnings 'uninitialized'` the list still holds
-///   `all` even though `uninitialized` is active, so matching `all` would wrongly
-///   suppress a diagnostic Perl emits. The trade-off is that a blanket
-///   `no warnings 'all'` does not suppress this static lint — a conservative
-///   (never a false-negative) choice; use `no warnings 'uninitialized'` to
-///   suppress it explicitly.
+/// - `no warnings 'all'` only turns the global flag off, which looks the same as
+///   a file that never enabled warnings. The trade-off is that it does not
+///   suppress this static lint — a conservative (never a false-negative) choice;
+///   use `no warnings 'uninitialized'` to suppress it explicitly.
 fn uninitialized_warning_suppressed(state: &PragmaState) -> bool {
     state.disabled_warning_categories.iter().any(|category| category == "uninitialized")
 }
@@ -2915,11 +2951,8 @@ mod tests_uninitialized_warning_gate {
         );
     }
 
-    /// Suppression is scoped to the specific `uninitialized` category, not the
-    /// blanket `all` marker. The flattened `disabled_warning_categories` list
-    /// cannot express `all`-minus-a-re-enabled-category transitions, so treating
-    /// a bare `all` entry as suppression would produce false-negatives (see the
-    /// re-enable regression tests below). The deliberate trade-off: a blanket
+    /// Suppression is scoped to the specific `uninitialized` category, not to a
+    /// blanket disable. The deliberate trade-off: a blanket
     /// `no warnings 'all'` does not silence this static lint — a conservative,
     /// never-false-negative choice.
     #[test]
@@ -2946,8 +2979,7 @@ mod tests_uninitialized_warning_gate {
 
     /// Regression (#4803 review, P1): `no warnings 'all'` followed by a specific
     /// `use warnings 'uninitialized'` re-enables the category — Perl emits, so we
-    /// must too. The pragma list still holds `all` here, which is exactly why the
-    /// predicate matches the specific category only, never `all`.
+    /// must too.
     #[test]
     fn all_disable_then_specific_reenable_reports() {
         let issues =
@@ -2972,6 +3004,15 @@ mod tests_uninitialized_warning_gate {
             "use warnings 'all' after no warnings 'uninitialized' must re-enable the diagnostic; got: {:?}",
             issues
         );
+    }
+
+    /// An explicit opt-out survives a nested `no warnings 'all'` (#8450).
+    #[test]
+    fn blanket_disable_keeps_an_earlier_specific_opt_out() {
+        let issues = analyze(
+            "use warnings;\nno warnings 'uninitialized';\n{ no warnings 'all'; my $x; print $x; }\n",
+        );
+        assert!(uninit_for_var(&issues, "$x").is_empty(), "{issues:?}");
     }
 
     /// A later `use warnings 'uninitialized'` re-enables the diagnostic in source
