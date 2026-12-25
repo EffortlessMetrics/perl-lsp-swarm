@@ -136,6 +136,39 @@ mod tests {
     }
 
     #[test]
+    fn statement_form_packages_are_classified_independently()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = "package My::Role;\nuse Moo::Role;\nsub r { 1 }\n\
+                      package My::Plain;\nuse strict;\nsub p { 1 }\n\
+                      package My::User;\nuse Moo;\nwith 'My::Role';\n1;\n";
+        let uri = Url::parse("file:///workspace/lib/My/Mixed.pm")?;
+        let index = WorkspaceIndex::new();
+        index.index_initial_file(uri, source.to_string())?;
+
+        let kind_of = |name: &str| {
+            index
+                .search_symbols(name)
+                .into_iter()
+                .find(|symbol| symbol.name == name && symbol.kind.is_namespace())
+                .map(|symbol| symbol.kind)
+        };
+        assert_eq!(kind_of("My::Role"), Some(SymbolKind::Role));
+        assert_eq!(kind_of("My::Plain"), Some(SymbolKind::Package));
+        assert_eq!(kind_of("My::User"), Some(SymbolKind::Class));
+        Ok(())
+    }
+
+    #[test]
+    fn file_packages_still_lists_framework_packages() -> Result<(), Box<dyn std::error::Error>> {
+        let source = "package My::User;\nuse Moo;\n1;\n";
+        let uri = Url::parse("file:///workspace/lib/My/User.pm")?;
+        let index = WorkspaceIndex::new();
+        index.index_initial_file(uri, source.to_string())?;
+        assert_eq!(index.file_packages("file:///workspace/lib/My/User.pm"), vec!["My::User"]);
+        Ok(())
+    }
+
+    #[test]
     fn plain_package_stays_module_kind_in_workspace_symbols()
     -> Result<(), Box<dyn std::error::Error>> {
         let source = "package age { use strict; sub helper { 1 } }";

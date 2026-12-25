@@ -72,10 +72,8 @@ mod tests {
     #[test]
     fn moo_role_maps_to_role_namespace_kind() {
         assert_eq!(
-            namespace_symbol_kind_for_framework(
-                classify_framework_module("Moo::Role").expect("Moo::Role activates")
-            ),
-            SymbolKind::Role
+            classify_framework_module("Moo::Role").map(namespace_symbol_kind_for_framework),
+            Some(SymbolKind::Role)
         );
     }
 

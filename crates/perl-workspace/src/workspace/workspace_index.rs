@@ -5354,7 +5354,7 @@ impl WorkspaceIndex {
 
         let mut packages = Vec::new();
         for symbol in &file.symbols {
-            if symbol.kind == SymbolKind::Package {
+            if symbol.kind.is_namespace() {
                 packages.push(symbol.name.clone());
             }
         }

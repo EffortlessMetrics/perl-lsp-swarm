@@ -140,8 +140,7 @@ impl ImplementationProvider {
         if let Some(ref index) = self.workspace_index {
             let symbols = index.find_symbols(base_package);
             for symbol in symbols {
-                if (symbol.kind == crate::workspace_index::SymbolKind::Class
-                    || symbol.kind == crate::workspace_index::SymbolKind::Package)
+                if symbol.kind.is_namespace()
                     && let Some(container) = &symbol.container_name
                     && container.contains(base_package)
                 {
