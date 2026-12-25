@@ -475,6 +475,21 @@ impl Scope {
         }
     }
 
+    /// The binding that `sigil` and `name` refer to here.
+    fn find_variable(&self, sigil: &str, name: &str) -> Option<Rc<Variable>> {
+        let idx = sigil_to_index(sigil);
+        let mut scope = Some(self);
+        while let Some(current) = scope {
+            if let Some(var) =
+                current.variables.borrow()[idx].as_ref().and_then(|names| names.get(name))
+            {
+                return Some(Rc::clone(var));
+            }
+            scope = current.parent.as_deref();
+        }
+        None
+    }
+
     fn initialize_variable_parts(&self, sigil: &str, name: &str) {
         let idx = sigil_to_index(sigil);
         let mut current_scope = self;
@@ -667,6 +682,9 @@ pub(super) struct AnalysisContext<'a> {
     pub(super) our_decl_generations: RefCell<HashMap<String, u64>>,
     /// Package variables declared by `use`, as sigil and qualified name.
     pub(super) imported_variables: RefCell<HashSet<String>>,
+    /// Reads of unset variables that a store further down may still precede at
+    /// run time. They are reported only if the file never stores.
+    early_reads: RefCell<Vec<(Rc<Variable>, ScopeIssue)>>,
 }
 
 impl<'a> AnalysisContext<'a> {
@@ -687,6 +705,7 @@ impl<'a> AnalysisContext<'a> {
             package_change_generation: Cell::new(0),
             our_decl_generations: RefCell::new(HashMap::new()),
             imported_variables: RefCell::new(HashSet::new()),
+            early_reads: RefCell::new(Vec::new()),
         }
     }
 
@@ -978,6 +997,15 @@ impl ScopeAnalyzer {
 
         self.analyze_node(ast, &root_scope, &mut ancestors, &mut issues, &context);
 
+        issues.extend(
+            context
+                .early_reads
+                .take()
+                .into_iter()
+                .filter(|(variable, _)| !*variable.is_initialized.borrow())
+                .map(|(_, issue)| issue),
+        );
+
         // Collect all unused variables from all scopes
         self.collect_unused_variables(&root_scope, &mut issues, &context);
 
@@ -1180,9 +1208,9 @@ impl ScopeAnalyzer {
                     strict_vars_mode,
                 );
             }
-            NodeKind::Unary { op: _, operand } => {
+            NodeKind::Unary { op, operand } => {
                 calls_and_exprs::handle_unary(
-                    self, node, operand, scope, ancestors, issues, context,
+                    self, node, op, operand, scope, ancestors, issues, context,
                 );
             }
             NodeKind::String { value, interpolated } => {
@@ -1673,6 +1701,85 @@ impl ScopeAnalyzer {
         });
     }
 
+    /// Report the read `node` of a variable with no store so far, unless a store
+    /// that comes later in the file can still run first: the variable is a
+    /// container, or a sub or loop around the read leaves its declaration out.
+    pub(super) fn report_or_defer_uninitialized(
+        &self,
+        node: &Node,
+        (sigil, name): (&str, &str),
+        lookup: (&str, &str),
+        scope: &Rc<Scope>,
+        ancestors: &[&Node],
+        issues: &mut Vec<ScopeIssue>,
+        context: &AnalysisContext<'_>,
+    ) {
+        let binding = scope.find_variable(lookup.0, lookup.1).or_else(|| {
+            let qualified = self.declared_package_variable(scope, lookup.0, lookup.1, context)?;
+            scope.find_variable(lookup.0, &qualified)
+        });
+        let may_run_after_later_store = |variable: &Variable| {
+            matches!(lookup.0, "@" | "%")
+                || ancestors.iter().any(|ancestor| {
+                    matches!(
+                        ancestor.kind,
+                        NodeKind::Subroutine { .. }
+                            | NodeKind::Method { .. }
+                            | NodeKind::While { .. }
+                            | NodeKind::For { .. }
+                            | NodeKind::Foreach { .. }
+                    ) && ancestor.location.start > variable.declaration_offset
+                })
+        };
+        match binding.filter(|variable| may_run_after_later_store(variable)) {
+            Some(variable) => {
+                let mut read = Vec::new();
+                self.push_uninitialized_variable_issue(&mut read, context, node, sigil, name);
+                let reads = read.into_iter().map(|issue| (Rc::clone(&variable), issue));
+                context.early_reads.borrow_mut().extend(reads);
+            }
+            None => self.push_uninitialized_variable_issue(issues, context, node, sigil, name),
+        }
+    }
+
+    /// Mark the variable that `node` stores into, or hands to code that can
+    /// store into it. Subscripts are only read, so they keep their state.
+    pub(super) fn mark_stored(
+        &self,
+        node: &Node,
+        scope: &Rc<Scope>,
+        context: &AnalysisContext<'_>,
+    ) {
+        let mark = |sigil: &str, target: &Node| {
+            if let NodeKind::Variable { name, .. } = &target.kind {
+                self.initialize_variable_parts_in_context(scope, sigil, name, context);
+            } else {
+                self.mark_stored(target, scope, context);
+            }
+        };
+        match &node.kind {
+            NodeKind::Variable { sigil, .. } => mark(sigil, node),
+            NodeKind::VariableDeclaration { .. } => self.mark_initialized(node, scope, context),
+            NodeKind::Binary { op, left, .. } => match op.as_str() {
+                "[]" => mark("@", left),
+                "{}" => mark("%", left),
+                "->[]" | "->{}" => self.mark_stored(left, scope, context),
+                _ => {}
+            },
+            NodeKind::ArraySlice { target, .. } => mark("@", target),
+            NodeKind::HashSlice { target, .. } => mark("%", target),
+            NodeKind::Unary { op, operand } if op.contains(['@', '%', '$']) => {
+                self.mark_stored(operand, scope, context);
+            }
+            NodeKind::ArrayLiteral { elements } => {
+                for element in elements {
+                    self.mark_stored(element, scope, context);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Marks variables as initialized when they appear on the left-hand side of an assignment.
     /// Handles scalar variables, list assignments like `($x, $y) = ...`, and nested structures.
     pub(super) fn mark_initialized(
@@ -1868,6 +1975,17 @@ impl ScopeAnalyzer {
                 && !name.contains("::")
             {
                 let _ = self.use_variable_parts_in_context(scope, sigil, name, context);
+                // `"$h{x}"` and `"$a[0]"` read the container. A `[` can also start
+                // a character class, so the scalar above counts as used too.
+                let after = if requires_closing_brace { end + 1 } else { end };
+                let container = match bytes.get(after) {
+                    Some(b'[') => Some("@"),
+                    Some(b'{') => Some("%"),
+                    _ => None,
+                };
+                if let Some(container) = container.filter(|container| *container != sigil) {
+                    let _ = self.use_variable_parts_in_context(scope, container, name, context);
+                }
             }
 
             index = if requires_closing_brace { end + 1 } else { end };

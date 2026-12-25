@@ -2,8 +2,8 @@
 
 use super::{
     AnalysisContext, IssueKind, Scope, ScopeAnalyzer, ScopeIssue,
-    builtin_declaration_arg_positions, feature_for_keyword, is_topic_defaulting_builtin,
-    is_topic_modifying_builtin,
+    builtin_declaration_arg_positions, feature_for_keyword, is_known_function,
+    is_topic_defaulting_builtin, is_topic_modifying_builtin,
 };
 use crate::ast::{Node, NodeKind};
 use crate::pragma_tracker::PragmaState;
@@ -89,12 +89,22 @@ pub(super) fn handle_function_call<'a>(
     // reads of a bare `my @out;` are no longer uninitialized (#18765).
     if matches!(name, "push" | "unshift" | "splice")
         && let Some(target) = parenthesized_list_args(args, context.code).first()
-        && matches!(&target.kind, NodeKind::Variable { sigil, .. } if sigil == "@")
     {
-        analyzer.mark_initialized(target, scope, context);
+        analyzer.mark_stored(target, scope, context);
+    }
+    let declaration_arg_positions = builtin_declaration_arg_positions(name);
+    if is_known_function(name) {
+        // `open($fh, ...)` and `read($fh, $buffer, 10)` set these arguments.
+        for (arg_index, arg) in parenthesized_list_args(args, context.code).into_iter().enumerate()
+        {
+            if declaration_arg_positions.contains(&arg_index) {
+                analyzer.mark_stored(arg, scope, context);
+            }
+        }
+    } else {
+        mark_arguments_stored(analyzer, args, scope, context);
     }
     ancestors.push(node);
-    let declaration_arg_positions = builtin_declaration_arg_positions(name);
     for arg in args {
         analyzer.analyze_node(arg, scope, ancestors, issues, context);
     }
@@ -112,6 +122,19 @@ pub(super) fn handle_function_call<'a>(
         }
     }
     ancestors.pop();
+}
+
+/// A sub gets aliases of its arguments, so it can fill in an unset variable
+/// (`$file->read($buffer, 10)`), and passing one never warns.
+fn mark_arguments_stored(
+    analyzer: &ScopeAnalyzer,
+    args: &[Node],
+    scope: &Rc<Scope>,
+    context: &AnalysisContext<'_>,
+) {
+    for arg in args {
+        analyzer.mark_stored(arg, scope, context);
+    }
 }
 
 /// Argument list used for builtin declaration-slot consumption.
@@ -173,6 +196,7 @@ pub(super) fn handle_amper_call<'a>(
             var_name,
         );
     }
+    mark_arguments_stored(analyzer, args, scope, context);
     ancestors.push(node);
     for arg in args {
         analyzer.analyze_node(arg, scope, ancestors, issues, context);
@@ -207,6 +231,7 @@ pub(super) fn handle_method_call<'a>(
             var_name,
         );
     }
+    mark_arguments_stored(analyzer, args, scope, context);
     for arg in args {
         analyzer.analyze_node(arg, scope, ancestors, issues, context);
     }
@@ -217,12 +242,17 @@ pub(super) fn handle_method_call<'a>(
 pub(super) fn handle_unary<'a>(
     analyzer: &ScopeAnalyzer,
     node: &'a Node,
+    op: &str,
     operand: &'a Node,
     scope: &Rc<Scope>,
     ancestors: &mut Vec<&'a Node>,
     issues: &mut Vec<ScopeIssue>,
     context: &AnalysisContext<'a>,
 ) {
+    // `$n++` counts from an unset variable, and `\$x` lets other code set it.
+    if matches!(op, "++" | "--" | "\\") {
+        analyzer.mark_stored(operand, scope, context);
+    }
     ancestors.push(node);
     analyzer.analyze_node(operand, scope, ancestors, issues, context);
     ancestors.pop();
