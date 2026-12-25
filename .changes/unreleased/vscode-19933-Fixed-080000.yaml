@@ -1,7 +1,7 @@
 project: vscode
 component: Editor behavior
 kind: Fixed
-body: "The first steps in a new project work without setup. Tests and debug sessions find modules in the project's include paths (`lib/` by default), so a standard `lib/` and `t/` layout no longer stops at \"Can't locate ... in @INC\", and `includePaths` in `launch.json` now takes effect. The links above the code work: Run Script opens a terminal, the reference count lists the references, and Run All Tests, Run Subtest and Debug Test File run the test file. Test Results shows what a test printed, and a failed test is marked on the line that failed. Code after `split /\\s+/` keeps its colours. A `.perltidyrc` in the project no longer opens a warning."
+body: "The first steps in a new project work without setup. Tests and debug sessions find modules in the project's include paths (`lib/` by default), so a standard `lib/` and `t/` layout no longer stops at \"Can't locate ... in @INC\", and `includePaths` in `launch.json` now takes effect. The links above the code work: Run Script opens a terminal, the reference count lists the references, and Run All Tests, Run Subtest and Debug Test File run the test file. Test Results shows what a test printed, and a failed test is marked on the line that failed. Code after `split /\\s+/` keeps its colours. A `.perltidyrc` in the project no longer opens a warning. When the language server cannot be downloaded, one message says why, and `Perl: Run Health Check` no longer warns about the optional `perltidy` and says when Perl is too old to debug."
 time: 2026-12-25T08:00:00Z
 custom:
   PR: 19933
