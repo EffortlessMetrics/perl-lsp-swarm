@@ -1411,7 +1411,7 @@ fn document_symbols_runtime_quality_receipt_includes_post_projection_budget_rece
 
     assert_eq!(
         projection.get("budgetIdentity").and_then(Value::as_str),
-        Some("document_symbol_recursive_node_budget.v1")
+        Some("document_symbol_recursive_node_budget.v2")
     );
     assert!(
         projection.get("visibleTotal").and_then(Value::as_u64).is_some(),
