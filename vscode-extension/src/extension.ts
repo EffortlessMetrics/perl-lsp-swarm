@@ -40,6 +40,7 @@ import {
 } from './managedCandidateRuntime';
 import { OnboardingManager } from './onboarding';
 import { ProcessBoundLanguageClient } from './processBoundLanguageClient';
+import { ServerStartGate } from './serverStartGate';
 import {
   openDemoProjectCommand,
   registerIncludePathGuidanceWorkspaceListener,
@@ -543,6 +544,8 @@ export function serverNotRunningMessage(): string {
   }
   return 'Perl Language Server is not running. Run the Health Check (Command Palette: "Perl: Run Health Check") to diagnose the issue.';
 }
+
+const serverStartGate = new ServerStartGate(() => languageClientLifecycle?.snapshot);
 
 function syncLifecycleProjection(): void {
   client = languageClientLifecycle?.client;
@@ -2329,6 +2332,7 @@ function createLanguageClientLifecycle(
     onStateChange: (snapshot) => {
       languageClientStartupMetrics.setLifecycleState(snapshot.state);
       syncLifecycleProjection();
+      serverStartGate.onStateChange();
       healthWidget?.onStateChange(clientStateForLifecycle(snapshot.state));
       if (snapshot.state === 'running') {
         // A language client can emit Running before onStarted finishes. The
@@ -2652,7 +2656,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         configuration: perlConfigurationMiddleware(),
       },
       provideCompletionItem: async (document, position, context, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleMiddlewareProviderCall(
@@ -2666,8 +2670,8 @@ export function createLanguageClient(serverPath: string): LanguageClient {
       // Installing the owner as middleware keeps it on the language client's
       // own provider registration, so no second provider competes for the same
       // document selector.
-      provideInlineCompletionItems: (document, position, context, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+      provideInlineCompletionItems: async (document, position, context, token, next) => {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return inlineCompletionOwner.provideInlineCompletionItems(
@@ -2679,7 +2683,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideDefinition: async (document, position, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleMiddlewareProviderCall(
@@ -2690,7 +2694,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideHover: async (document, position, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleMiddlewareProviderCall(
@@ -2701,7 +2705,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideReferences: async (document, position, options, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleMiddlewareProviderCall(
@@ -2712,7 +2716,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideDocumentSymbols: async (document, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleMiddlewareProviderCall(
@@ -2723,7 +2727,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideRenameEdits: async (document, position, newName, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleMiddlewareProviderCall(
@@ -2735,7 +2739,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideCodeLenses: async (document, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return [];
         }
         try {
@@ -2773,13 +2777,13 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideDocumentFormattingEdits: async (document, options, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleFormattingProviderCall(async () => next(document, options, token), null);
       },
       provideDocumentRangeFormattingEdits: async (document, range, options, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         return settleFormattingProviderCall(
@@ -2789,7 +2793,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         );
       },
       provideFoldingRanges: async (document, context, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return [];
         }
         try {
@@ -2808,7 +2812,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideInlayHints: async (document, range, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return [];
         }
         try {
@@ -2827,7 +2831,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideDocumentSemanticTokens: async (document, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         try {
@@ -2845,7 +2849,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideDocumentRangeSemanticTokens: async (document, range, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         try {
@@ -2863,7 +2867,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideDocumentSemanticTokensEdits: async (document, previousResultId, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return null;
         }
         try {
@@ -2881,7 +2885,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideCodeActions: async (document, range, context, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return [];
         }
         try {
@@ -2918,7 +2922,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
         }
       },
       provideDocumentLinks: async (document, token, next) => {
-        if (languageClientLifecycle?.snapshot.state !== 'running') {
+        if (!(await serverStartGate.ready(token))) {
           return [];
         }
         try {

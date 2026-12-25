@@ -302,6 +302,70 @@ describe('deferred language-server startup (#8180)', () => {
     expect(prompts).toHaveLength(1);
   });
 
+  test('requests during a restart wait for the server instead of answering empty (#19883)', async () => {
+    mockConfig(process.execPath);
+    setOpenDocuments([fakeDocument('perl')]);
+    await activate(makeContext(path.resolve(__dirname, '../..')));
+    await waitForStarts(1);
+    await settle();
+
+    let release!: () => void;
+    let held = false;
+    const barrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mockLanguageClientSendNotification.mockImplementation(async () => {
+      held = true;
+      await barrier;
+    });
+    const restart = vscode.commands.executeCommand('perl-lsp.restart');
+    try {
+      await waitUntil(() => held);
+      // VS Code asks every provider as soon as the new client registers it.
+      const token = {
+        isCancellationRequested: false,
+        onCancellationRequested: () => ({ dispose: () => undefined }),
+      };
+      const middleware = mockClientOptions!.middleware as unknown as Record<
+        string,
+        (...args: unknown[]) => Promise<unknown>
+      >;
+      const providers = Object.keys(middleware).filter((name) => name.startsWith('provide'));
+      expect(providers).toContain('provideDocumentSymbols');
+      const answered: string[] = [];
+      const answers = providers.map(async (name) => {
+        // Arguments before the token differ per provider; the last two never do.
+        const leading = {
+          provideCompletionItem: 3,
+          provideInlineCompletionItems: 3,
+          provideDocumentSymbols: 1,
+          provideCodeLenses: 1,
+          provideDocumentSemanticTokens: 1,
+          provideDocumentLinks: 1,
+          provideReferences: 3,
+          provideRenameEdits: 3,
+          provideDocumentRangeFormattingEdits: 3,
+          provideCodeActions: 3,
+        }[name];
+        const args = [fakeDocument('perl'), ...Array((leading ?? 2) - 1).fill({})];
+        const result = await middleware[name]!(...args, token, async () => [{ name }]);
+        answered.push(name);
+        return [name, result];
+      });
+      await settle();
+      expect(answered).toEqual([]);
+
+      release();
+      await restart;
+      for (const [name, result] of await Promise.all(answers)) {
+        expect(result).toEqual([expect.objectContaining({ name })]);
+      }
+    } finally {
+      release();
+      mockLanguageClientSendNotification.mockImplementation(async () => undefined);
+    }
+  });
+
   test('activation without a Perl document does not start the language server', async () => {
     await activate(makeContext(makeExtensionRoot()));
     await settle();
