@@ -254,6 +254,9 @@ class SelectionTests(unittest.TestCase):
                 actual = [f for pkg, _, target, f in self.cases(plan) if pkg == "perl-lsp-rs" and target == name]
                 self.assertEqual(actual, [features])
 
+    def test_deep_stack_reservations_name_real_targets(self):
+        self.assertLessEqual(runner.DEEP_STACK, self.ws.targets.keys())
+
     def test_supported_portfolio_is_nonempty_without_all_features(self):
         broad = self.selected("Cargo.lock")
         expected = self.cases(broad)
@@ -394,12 +397,12 @@ class EvidenceTests(unittest.TestCase):
         def env(kind, name, package="perl-lsp-rs"):
             return runner.suite_env(package, {"kind": kind, "name": name}, base)
 
-        for name in runner.PARSER_STACK:
-            self.assertTrue(Path(f"crates/perl-parser-core/tests/{name}.rs").is_file())
-            reserved = env("test", name, "perl-parser-core")
-            self.assertEqual(reserved, {**base, "RUST_MIN_STACK": str(16 << 20)})
-            self.assertEqual(env("lib", name, "perl-parser-core"), base)
-            self.assertEqual(env("test", name, "perl-parser"), base)
+        for package, kind, name in runner.DEEP_STACK:
+            with self.subTest(package=package, name=name):
+                reserved = {**base, "RUST_MIN_STACK": str(16 << 20)}
+                self.assertEqual(env(kind, name, package), reserved)
+                self.assertEqual(env("bin", name, package), base)
+                self.assertEqual(env(kind, name, "other"), base)
         library = env("lib", "perl_lsp")
         self.assertEqual(library["RUST_MIN_STACK"], str(16 << 20))
         self.assertEqual(library["RUST_TEST_THREADS"], "2")

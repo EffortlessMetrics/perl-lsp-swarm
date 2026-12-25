@@ -231,20 +231,35 @@ def verify_test_path(relative, pkg, name):
         raise ValueError(f"wrong prepared executable for {pkg}:{name}")
 
 
-# Deep-nesting fixtures in these perl-parser-core harnesses overflow the default
-# libtest thread stack in the unoptimized worker build (#19799).
-PARSER_STACK = {
-    "fix_when_modifier_in_given_1356",
-    "guard_bypass_regression",
-    "hash_list_resources",
-    "parse_stop_cause_tests",
-    "retained_regex_session_tests",
+# Deep-nesting fixtures in these harnesses overflow the default libtest thread
+# stack in the unoptimized worker build (#9159, #19799). Name each exactly.
+DEEP_STACK = {
+    *(
+        (package, "lib", package.replace("-", "_"))
+        for package in (
+            "perl-lsp-rs-core",
+            "perl-parser",
+            "perl-parser-core",
+            "perl-ripr-facts",
+            "perl-tree-sitter-compat",
+            "perl-workspace",
+            "perl-workspace-core",
+        )
+    ),
+    ("perl-parser", "test", "facade_pattern_edge_cases"),
+    ("perl-parser-core", "test", "fix_when_modifier_in_given_1356"),
+    ("perl-parser-core", "test", "guard_bypass_regression"),
+    ("perl-parser-core", "test", "hash_list_resources"),
+    ("perl-parser-core", "test", "parse_stop_cause_tests"),
+    ("perl-parser-core", "test", "retained_regex_session_tests"),
+    ("tree-sitter-perl-rs", "test", "behavior_spec_tests"),
+    ("tree-sitter-perl-rs", "test", "parse_failure_taxonomy"),
 }
 
 
 def suite_env(pkg, suite, env):
     """Apply per-harness limits without changing the shared product environment."""
-    if pkg == "perl-parser-core" and suite["kind"] == "test" and suite["name"] in PARSER_STACK:
+    if (pkg, suite["kind"], suite["name"]) in DEEP_STACK:
         return dict(env, RUST_MIN_STACK=str(16 << 20))
     if pkg != "perl-lsp-rs":
         return env
