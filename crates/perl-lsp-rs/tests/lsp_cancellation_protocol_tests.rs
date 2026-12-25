@@ -144,11 +144,12 @@ const CANCEL_PROBE_READ: Duration = Duration::from_secs(2);
 /// A cancellation notification the server processes after the request already
 /// finished is a no-op: the id is answered with its normal result, and LSP
 /// allows both outcomes. Asserting on whichever same-id response arrives first
-/// therefore races. Each probe instead pairs a fresh request id with an
-/// immediate cancellation, so the server marks the id pending at ingress
-/// before the cancellation notification is processed; the durable invariant
-/// (cancellation before dispatch yields -32800) is asserted, and the retry
-/// only absorbs the narrow request-completed-first race. A server that never
+/// therefore races, and requests over these small files usually win that race.
+/// Each probe instead opens a large document first and sends it, the request
+/// and the cancellation together. Reads wait for earlier document changes, so
+/// the id is still pending when the server reads the cancellation. The durable
+/// invariant (cancellation before dispatch yields -32800) is asserted, and the
+/// retry only absorbs a request that completed first all the same. A server that never
 /// answers a pending cancellation with -32800 fails after
 /// [`CANCEL_PROBE_ATTEMPTS`]. Disconnects and malformed frames fail
 /// immediately. `cancel_context` is carried in the `$/cancelRequest` params
@@ -185,6 +186,21 @@ fn classify_probe_response(response: &Value) -> ProbeVerdict {
     }
 }
 
+/// Write several messages in one call, so that this process cannot be paused
+/// between a request and its cancellation.
+fn send_together(server: &LspServer, messages: &[Value]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut frames = Vec::new();
+    for message in messages {
+        let body = message.to_string();
+        write!(frames, "Content-Length: {}\r\n\r\n{body}", body.len())?;
+    }
+    let mut writer = server.stdin_writer();
+    writer.write_all(&frames)?;
+    writer.flush()
+}
+
 fn probe_pending_request_cancellation(
     fixture: &mut CancellationTestFixture,
     base_request_id: i64,
@@ -192,30 +208,45 @@ fn probe_pending_request_cancellation(
     params: Value,
     cancel_context: Value,
 ) -> Result<Value, Box<dyn std::error::Error>> {
+    // About 260 kB, which takes the server around 100 ms to open.
+    let held_open_text = (0..5000)
+        .map(|n| format!("sub s{n} {{ my ($self, $x) = @_; return $x + {n} }}\n"))
+        .collect::<String>();
     for attempt in 0..CANCEL_PROBE_ATTEMPTS {
         let request_id = fixture.track_request_id(base_request_id + attempt as i64);
-        send_request_no_wait(
-            &fixture.server,
-            json!({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "method": method,
-                "params": params.clone()
-            }),
-        );
         let cancel_params = if cancel_context.is_null() {
             json!({ "id": request_id })
         } else {
             json!({ "id": request_id, "context": cancel_context })
         };
-        send_notification(
+        send_together(
             &fixture.server,
-            json!({
-                "jsonrpc": "2.0",
-                "method": "$/cancelRequest",
-                "params": cancel_params
-            }),
-        );
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": format!("file:///hold_{request_id}.pl"),
+                            "languageId": "perl",
+                            "version": 1,
+                            "text": held_open_text
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": method,
+                    "params": params
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/cancelRequest",
+                    "params": cancel_params
+                }),
+            ],
+        )?;
 
         match read_response_matching_outcome(&fixture.server, &json!(request_id), CANCEL_PROBE_READ)
         {
