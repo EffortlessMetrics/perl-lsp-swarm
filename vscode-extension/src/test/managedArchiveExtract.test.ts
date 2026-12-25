@@ -304,6 +304,25 @@ describe('extractManagedArchive', () => {
     assertOutsideUnchanged();
   });
 
+  test.each([
+    ['a cut gzip trailer', (gz: Buffer) => gz.subarray(0, gz.length - 4)],
+    [
+      'a corrupt gzip CRC',
+      (gz: Buffer) => {
+        const bad = Buffer.from(gz);
+        bad.writeUInt8(bad.readUInt8(bad.length - 8) ^ 0xff, bad.length - 8);
+        return bad;
+      },
+    ],
+  ])('rejects %s after a complete tar stream', async (_label, damage) => {
+    const archivePath = path.join(tmpDir, 'trailer.tar.gz');
+    fs.writeFileSync(archivePath, damage(zlib.gzipSync(tarBytes(VALID_POSIX))));
+    await expect(
+      extractManagedArchive({ archivePath, extractDir, format: 'tar.gz', windows: false }),
+    ).rejects.toThrow(/malformed tar.gz archive/i);
+    assertOutsideUnchanged();
+  });
+
   test('checks the decompression ratio before writing a tar executable', async () => {
     const archivePath = path.join(tmpDir, 'ratio.tar.gz');
     writeTarGz(archivePath, [{ name: 'perllsp', type: '0', content: 'x'.repeat(128 * 1024) }]);
