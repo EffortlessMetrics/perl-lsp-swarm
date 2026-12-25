@@ -2899,9 +2899,9 @@ impl LspServer {
 
             // The old reverse request was discarded with the old topology.
             // Pull the new folder set only after its local config is published.
-            if config_complete {
-                self.request_workspace_configuration_for_folders();
-            }
+            // The rebuild above dropped every folder's pulled answer, so ask
+            // again even when one folder's `.perl-lsp.toml` is malformed.
+            self.request_workspace_configuration_for_folders();
 
             // Pull-capable clients will receive the refresh request below. A
             // push-only client has no refresh protocol, so retry diagnostics
@@ -5382,6 +5382,61 @@ mod tests {
         {
             return Err("new folder did not receive its scoped include paths".into());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn added_folder_repulls_scoped_configuration_despite_a_malformed_project_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (server, _output) = server_with_output_capture();
+        let temp = tempfile::tempdir()?;
+        let mut uris = Vec::new();
+        for name in ["healthy", "broken", "added"] {
+            let path = temp.path().join(name);
+            std::fs::create_dir_all(&path)?;
+            uris.push(
+                url::Url::from_directory_path(&path).map_err(|_| "invalid folder URI")?.to_string(),
+            );
+            if name != "added" {
+                server.workspace_folders.lock().push(
+                    super::WorkspaceFolderState::new(uris[uris.len() - 1].clone()).with_path(path),
+                );
+            }
+        }
+        std::fs::write(temp.path().join("broken/.perl-lsp.toml"), "[perl\n")?;
+        server.client_capabilities.lock().workspace_configuration_support = true;
+        server.initialized.store(true, Ordering::Release);
+
+        let answer_pull = || -> Result<Vec<String>, Box<dyn std::error::Error>> {
+            let (id, folder_uris) = server
+                .pending_workspace_configuration_requests
+                .lock()
+                .iter()
+                .map(|(id, request)| (id.as_i32(), request.folder_uris.clone()))
+                .next()
+                .ok_or("no scoped configuration request is pending")?;
+            server.handle_client_response(Some(json!({
+                "id": id,
+                "result": [{ "workspace": { "includePaths": ["user_lib"] } }, {}, {}, {}]
+            })));
+            Ok(folder_uris)
+        };
+        let healthy_paths =
+            || server.config_for_doc(&uris[0]).map(|config| config.include_paths.clone());
+
+        server.request_workspace_configuration_for_folders();
+        answer_pull()?;
+        assert_eq!(healthy_paths(), Some(vec!["user_lib".to_string()]));
+
+        server.handle_did_change_workspace_folders(Some(json!({
+            "event": { "added": [{ "uri": uris[2], "name": "added" }], "removed": [] }
+        })))?;
+        assert!(
+            !server.workspace_topology_stable.load(std::sync::atomic::Ordering::SeqCst),
+            "the malformed file must still leave the topology unstable"
+        );
+        assert_eq!(answer_pull()?, uris);
+        assert_eq!(healthy_paths(), Some(vec!["user_lib".to_string()]));
         Ok(())
     }
 

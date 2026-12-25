@@ -249,20 +249,22 @@ An example file is also available at [`.perl-lsp.toml.example`](../../.perl-lsp.
 
 ## Configuration Precedence
 
-The server applies configuration in three layers, last-write-wins:
+The server applies configuration in four layers, last-write-wins:
 
 ```
-.perl-lsp.toml          (lowest priority — project defaults)
+initializationOptions    (lowest priority — sent once when the server starts)
        ↓
-initializationOptions   (set at server startup by your editor)
+.perl-lsp.toml           (project settings)
        ↓
-didChangeConfiguration  (highest priority — live editor settings)
+didChangeConfiguration   (settings your editor pushes)
+       ↓
+workspace/configuration  (highest priority — your editor's answers for each folder; `perl.workspace` and `perl.limits` only)
 ```
 
 This means:
-- Values in `.perl-lsp.toml` act as project-wide defaults.
-- Your editor's `initializationOptions` (set once at startup) override TOML values.
-- `workspace/didChangeConfiguration` updates (live settings changes) always win.
+- Values in `.perl-lsp.toml` override your editor's `initializationOptions`.
+- `workspace/didChangeConfiguration` updates override both.
+- When the server asks for `workspace/configuration`, the answer overrides the other layers for each key it contains. The value for a folder overrides the value sent for all folders.
 
 Only keys **explicitly set** in `.perl-lsp.toml` override the built-in defaults. Absent keys are untouched, not zeroed.
 
