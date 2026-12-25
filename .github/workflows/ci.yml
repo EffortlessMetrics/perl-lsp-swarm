@@ -494,7 +494,20 @@ jobs:
         timeout-minutes: 45
         env:
           WINDOWS_TEST_CRATE: ${{ matrix.crate }}
-        run: cargo test -p $env:WINDOWS_TEST_CRATE --locked --bins --tests --no-fail-fast
+          # Missing tools must fail these suites, not skip them quietly.
+          PERL_LSP_DAP_REQUIRE_PERL: '1'
+          PERL_LSP_UX_REQUIRE_BINARY: '1'
+        run: |
+          if ($env:WINDOWS_TEST_CRATE -match '^(perl-lsp|perllsp|perl-dap)') {
+            # The end-to-end suites start these programs; Cargo builds only the
+            # binaries of the crate under test.
+            cargo build -p perllsp -p perl-dap --bins --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:PERL_LSP_BIN = (Resolve-Path target/debug/perllsp.exe).Path
+            $env:PERL_DAP_TEST_BINARY = (Resolve-Path target/debug/perl-dap.exe).Path
+          }
+          cargo test -p $env:WINDOWS_TEST_CRATE --locked --bins --tests --no-fail-fast
+          exit $LASTEXITCODE
 
   # Compile the Unix-only integration target on Windows so its cfg boundary
   # cannot silently bit-rot. Unix remains the execution authority for the
