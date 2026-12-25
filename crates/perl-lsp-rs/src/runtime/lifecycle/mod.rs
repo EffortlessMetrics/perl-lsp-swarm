@@ -98,9 +98,16 @@ impl LspServer {
         // This marks the index as available for full queries
         #[cfg(feature = "workspace")]
         if let Some(coordinator) = self.coordinator() {
+            // A claimed workspace scan owns the Ready transition: `has_symbols`
+            // may only mean that its thread has already committed a few files.
+            // The slot is claimed and released under `indexing_transition_lock`.
+            let scan_claimed = {
+                let _transition = self.indexing_transition_lock.lock();
+                self.indexing_in_progress.load(std::sync::atomic::Ordering::Acquire)
+            };
             // Check if workspace folders exist - if not, we're ready immediately
             let folders = self.workspace_folders.lock();
-            if folders.is_empty() || has_symbols {
+            if folders.is_empty() || (has_symbols && !scan_claimed) {
                 coordinator.transition_to_ready(file_count, symbol_count);
                 tracing::debug!(
                     files = file_count,
