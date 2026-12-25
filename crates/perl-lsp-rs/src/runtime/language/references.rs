@@ -537,74 +537,101 @@ struct FileLocalLexicalScope {
 
 #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
 impl FileLocalLexicalScope {
-    /// Resolve the lexical binding named at `offset` in `source`.
+    /// Resolve the binding named at `offset` in `source` to its extent.
     ///
-    /// The cursor resolves through the HIR reference or declaration token it
-    /// sits on. A position HIR does not record as either (for example an
-    /// interpolated or `++` use) falls back to the latest same-named `my` or
-    /// `state` whose scope contains the cursor and that is visible there.
-    /// Anything else, including `our` and `local`, is not a file-local scope.
+    /// Every same-named binding gets a visibility extent: from its declaration
+    /// to the end of the scope that owns it, walking through statement-form
+    /// `package` frames. A declaration in an `if`/`elsif`/`unless`/`while`/
+    /// C-style `for` header is visible only to the end of that construct,
+    /// which HIR does not model (it records the binding in the enclosing
+    /// scope). The cursor names the binding whose declaration token it sits
+    /// on, or else the latest-visible binding whose extent contains it, as
+    /// Perl resolves it. Returns `None` unless that binding is a `my` or
+    /// `state`, so `our`, `local` and globals keep the cascade's answer.
     fn resolve(
         source: &str,
         offset: usize,
         sigil: char,
         name: &str,
     ) -> Option<(usize, usize, usize)> {
-        use perl_parser_core::Parser;
         use perl_parser_core::hir::{ScopeKind, StorageClass, lower_ast};
+        use perl_parser_core::{Node, NodeKind, Parser};
+
+        /// `(header start, header end, construct end)` for every condition or
+        /// C-style `for` init/condition expression.
+        fn collect_headers(node: &Node, headers: &mut Vec<(usize, usize, usize)>) {
+            let end = node.location.end;
+            match &node.kind {
+                NodeKind::If { condition, elsif_branches, .. } => {
+                    headers.push((condition.location.start, condition.location.end, end));
+                    for (elsif_condition, _) in elsif_branches {
+                        headers.push((
+                            elsif_condition.location.start,
+                            elsif_condition.location.end,
+                            end,
+                        ));
+                    }
+                }
+                NodeKind::While { condition, .. } => {
+                    headers.push((condition.location.start, condition.location.end, end));
+                }
+                NodeKind::For { init, condition, .. } => {
+                    for header in [init, condition].into_iter().flatten() {
+                        headers.push((header.location.start, header.location.end, end));
+                    }
+                }
+                _ => {}
+            }
+            for child in node.children() {
+                collect_headers(child, headers);
+            }
+        }
 
         let mut parser = Parser::new(source);
         let output = parser.parse_with_recovery();
         let hir = lower_ast(&output.ast);
         let graph = &hir.scope_graph;
+        let mut headers = Vec::new();
+        collect_headers(&output.ast, &mut headers);
         let sigil = sigil.to_string();
-        let contains = |start: usize, end: usize| offset >= start && offset < end;
-        let same_name = |binding_sigil: &str, binding_name: &str| {
-            binding_sigil == sigil && binding_name == name
+
+        let extent_end = |binding: &perl_parser_core::hir::Binding| -> Option<usize> {
+            let declaration = binding.range.start;
+            if let Some(construct_end) = headers
+                .iter()
+                .filter(|(start, end, _)| declaration >= *start && declaration < *end)
+                .map(|(_, _, construct_end)| *construct_end)
+                .min()
+            {
+                return Some(construct_end);
+            }
+            let mut scope = graph.scopes.iter().find(|scope| scope.id == binding.scope_id)?;
+            while scope.kind == ScopeKind::Package {
+                let Some(parent) = scope.parent else { break };
+                scope = graph.scopes.iter().find(|candidate| candidate.id == parent)?;
+            }
+            Some(scope.range.end)
         };
 
-        let binding = graph
-            .references
+        let candidates: Vec<_> = graph
+            .bindings
             .iter()
-            .find(|reference| {
-                same_name(&reference.sigil, &reference.name)
-                    && contains(reference.range.start, reference.range.end)
-            })
-            .and_then(|reference| reference.resolved_binding)
-            .and_then(|id| graph.bindings.iter().find(|binding| binding.id == id))
+            .filter(|binding| binding.sigil == sigil && binding.name == name)
+            .filter_map(|binding| Some((binding, extent_end(binding)?)))
+            .collect();
+        let (binding, end) = candidates
+            .iter()
+            .find(|(binding, _)| offset >= binding.range.start && offset < binding.range.end)
             .or_else(|| {
-                graph.bindings.iter().find(|binding| {
-                    same_name(&binding.sigil, &binding.name)
-                        && contains(binding.range.start, binding.range.end)
-                })
-            })
-            .or_else(|| {
-                graph
-                    .bindings
+                candidates
                     .iter()
-                    .filter(|binding| {
-                        same_name(&binding.sigil, &binding.name)
-                            && binding.visible_from <= offset
-                            && graph
-                                .scopes
-                                .iter()
-                                .find(|scope| scope.id == binding.scope_id)
-                                .is_some_and(|scope| contains(scope.range.start, scope.range.end))
-                    })
-                    .max_by_key(|binding| binding.visible_from)
+                    .filter(|(binding, end)| binding.visible_from <= offset && offset < *end)
+                    .max_by_key(|(binding, _)| binding.visible_from)
             })?;
         if !matches!(binding.storage, StorageClass::LexicalMy | StorageClass::LexicalState) {
             return None;
         }
-        // A statement-form `package Foo;` frame spans only its own statement
-        // while its bindings stay visible to the end of the enclosing scope,
-        // so extend through package frames to the nearest real scope.
-        let mut scope = graph.scopes.iter().find(|scope| scope.id == binding.scope_id)?;
-        while scope.kind == ScopeKind::Package {
-            let Some(parent) = scope.parent else { break };
-            scope = graph.scopes.iter().find(|candidate| candidate.id == parent)?;
-        }
-        Some((binding.range.start, binding.range.end, scope.range.end))
+        Some((binding.range.start, binding.range.end, *end))
     }
 
     /// Whether a reference location may name the cursor's lexical.
@@ -1046,9 +1073,12 @@ impl LspServer {
             current_package,
             &doc.text,
         )?;
+        // A cursor inside an interpolating string has no AST variable symbol,
+        // so it is not resolved here and keeps the cascade's answer.
         let sigil = symbol_key.sigil?;
+        let name = symbol_key.name.to_string();
         let (start, declaration_end, end) =
-            FileLocalLexicalScope::resolve(&doc.text, offset, sigil, symbol_key.name.as_ref())?;
+            FileLocalLexicalScope::resolve(&doc.text, offset, sigil, &name)?;
         let include_declaration = params
             .get("context")
             .and_then(|context| context["includeDeclaration"].as_bool())
@@ -5707,12 +5737,16 @@ mod tests {
             second.iter().all(|(_, line, _)| *line == 5 || *line == 6),
             "second's $data must not include first's $data: {second:?}"
         );
+        assert!(
+            second.contains(&("subs.pl".to_owned(), 6, 11)),
+            "second's use must stay: {second:?}"
+        );
         Ok(())
     }
 
     /// #18368: uses that carry no lexical fact of their own (`++`, `.=`,
     /// interpolation, call arguments, `@{...}`) still stay with their own sub,
-    /// and a cursor on such a use still resolves its binding.
+    /// and a cursor on a `++` use still resolves its binding.
     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
     #[test]
     fn references_on_file_local_lexical_scope_unanchored_uses_by_sub() -> Result<(), Box<dyn Error>>
@@ -5763,6 +5797,11 @@ mod tests {
             second.iter().filter(|(_, line, _)| *line == 9).count() >= 2,
             "both $c uses on the return line must stay: {second:?}"
         );
+        assert!(
+            second.contains(&("unanchored.pl".to_owned(), 7, 4)),
+            "second's `$c .=` must stay: {second:?}"
+        );
+
         Ok(())
     }
 
@@ -5796,6 +5835,34 @@ mod tests {
         assert!(
             outer_x.contains(&("conditions.pl".to_owned(), 5, 6)),
             "the outer $x's use after the if must stay: {outer_x:?}"
+        );
+
+        // A cursor on the later use resolves to the outer binding too, so the
+        // outer declaration stays and the loop's own `$i` does not decide it.
+        let from_later_i = lexical_reference_points(&server, uri, 2, 7, true)?;
+        assert!(
+            from_later_i.contains(&("conditions.pl".to_owned(), 0, 3)),
+            "a cursor after the C-style for must keep the outer declaration: {from_later_i:?}"
+        );
+        let from_later_x = lexical_reference_points(&server, uri, 5, 7, true)?;
+        assert!(
+            from_later_x.contains(&("conditions.pl".to_owned(), 3, 3)),
+            "a cursor after the if must keep the outer declaration: {from_later_x:?}"
+        );
+
+        // After a loop-header `my` goes out of reach, an `our` of the same
+        // spelling is what the later use names: it must not be filtered.
+        let our_uri = "file:///F:/refs18368/our_after_loop.pl";
+        let our_text = "our $count;\nfor (my $count = 0; $count < 3; $count++) {}\nprint $count;\n";
+        server.test_apply_did_open(our_uri, our_text, 1)?;
+        let params = json!({
+            "textDocument": {"uri": our_uri},
+            "position": {"line": 2, "character": 7},
+            "context": {"includeDeclaration": true}
+        });
+        assert!(
+            server.file_local_lexical_scope(&params).is_none(),
+            "a use after the loop names the `our`, not the loop's `my`"
         );
         Ok(())
     }
