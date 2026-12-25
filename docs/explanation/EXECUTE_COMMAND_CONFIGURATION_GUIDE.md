@@ -10,47 +10,22 @@
 `perl.explainProviderDecision` returns structured trust fields, a readable
 `user_message`, and a local `copyable_payload` that users can paste into bug
 reports without sending telemetry.
-`perl.runCritic` now uses the native critic path by default. The native path
+`perl.runCritic` runs the built-in native critic. It
 shares perl-lsp parser, semantic, diagnostic, suppression, severity, code-action,
 and receipt surfaces with normal editor diagnostics.
 
-External `perlcritic` remains available only as an explicit compatibility
-adapter for migration, comparison, or custom policy stacks that are not native
-yet. You do not need to install `perlcritic` for the default native critic
-workflow.
+Perl LSP never runs the external `perlcritic` program, so you do not need to
+install it.
 
 ## Configuration Problems and Solutions
 
-### Problem: Selecting the Critic Engine
+### Problem: An Old `engine` Setting
 
-**Scenario**: You want to confirm whether `perl.runCritic` uses the native critic
-or the explicit legacy adapter.
+**Scenario**: The server warns that `[critic].engine` has no effect.
 
-**Solution Steps**:
-
-1. **Use the native engine for normal development**:
-
-```toml
-[critic]
-engine = "native"
-profile = "recommended"
-```
-
-2. **Select explicit external compatibility only when needed**:
-
-```toml
-[critic]
-engine = "legacy"
-```
-
-3. **Verify the native default policy guard**:
-
-```bash
-cargo xtask native-tooling check-defaults
-```
-
-This check confirms native critic defaults do not silently shell out to
-`perlcritic`.
+**Solution**: Remove the `engine` line from `.perl-lsp.toml`. The values
+`legacy`, `perlcritic`, and `external` used to select the external program; the
+native critic runs instead, and the other critic settings still apply.
 
 ### Problem: Configuring Native Critic Rules
 
@@ -124,7 +99,7 @@ cargo xtask native-tooling perlcritic-compat \
 - `native-superset` - native rule covers the policy and adds parser/LSP context
 - `approximated` - native behavior is close but not identical
 - `unsupported-safe` - unsupported policy has no required runtime effect
-- `external-only` - keep explicit legacy compatibility for this policy
+- `external-only` - no native rule; run `perlcritic` yourself if you need this policy
 
 3. **Check dashboard status**:
 
@@ -147,9 +122,6 @@ single status surface.
 cargo xtask native-tooling check-defaults
 ```
 
-The native path avoids process startup and parser-output translation overhead
-from the legacy adapter.
-
 2. **Use focused runtime tests for diagnostics behavior**:
 
 ```bash
@@ -168,45 +140,7 @@ profile = "recommended"
 perlcritic_severity = 4
 ```
 
-4. **Keep legacy compatibility out of the editor hot path**:
-
-Use `engine = "legacy"` only for migration checks, custom Perl::Critic
-policy stacks, or parity investigations.
-
 ## Troubleshooting Common Issues
-
-### Problem: `perlcritic` Is Missing
-
-**Scenario**: You selected external legacy compatibility and the command fails
-because `perlcritic` is not available.
-
-**Diagnostic Steps**:
-
-```bash
-which perlcritic || echo "perlcritic not found in PATH"
-perlcritic --version
-env PATH="$PATH" which perlcritic
-```
-
-**Solutions**:
-
-- Prefer native critic by removing the explicit external legacy setting.
-- Install `perlcritic` only if you intentionally need compatibility mode.
-- Ensure the editor process inherits the same `PATH` that can find `perlcritic`.
-
-Example compatibility install commands:
-
-```bash
-# Ubuntu/Debian
-sudo apt-get update
-sudo apt-get install perlcritic
-
-# macOS with Homebrew
-brew install perl-critic
-
-# CPAN
-cpan Perl::Critic
-```
 
 ### Problem: Analysis Results Are Missing or Incomplete
 
@@ -397,11 +331,6 @@ cargo xtask native-tooling perlcritic-compat \
   --summary target/receipts/native-tooling/perlcritic-compat.md
 ```
 
-3. **Use external compatibility only for parity checks**:
-
-Install `perlcritic` in CI only when a job intentionally exercises the legacy
-adapter or compares native coverage against a `.perlcriticrc`.
-
 ### Scenario: Multiple Project Configuration
 
 **Problem**: Different projects need different critic policies.
@@ -443,11 +372,11 @@ cargo xtask native-tooling perlcritic-compat \
 
 **Solution**:
 
-1. **Keep custom policies in explicit external legacy mode**:
+1. **Run `perlcritic` outside Perl LSP for those policies**, for example in CI
+   or a pre-commit hook. Perl LSP does not load custom Perl::Critic policies:
 
-```toml
-[critic]
-engine = "legacy"
+```bash
+perlcritic --profile .perlcriticrc lib/
 ```
 
 2. **Document the gap in the compatibility report**:
@@ -500,11 +429,9 @@ This guide covers:
 
 - Native `perl.runCritic` configuration and profiles
 - Compatibility reporting for existing `.perlcriticrc` files
-- Explicit external `perlcritic` adapter troubleshooting
 - Suppressions, severity filters, and missing-result triage
 - CI patterns that match editor diagnostics
 - Maintenance checks for native tooling defaults
 
-The default executeCommand critic path is native. External `perlcritic` is a
-compatibility adapter for migration and custom policy stacks, not an operational
-dependency for normal perl-lsp editing or CI proof.
+The executeCommand critic path is native only. Run `perlcritic` separately if a
+project still needs exact Perl::Critic output.

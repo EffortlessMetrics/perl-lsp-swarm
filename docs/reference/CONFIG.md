@@ -49,7 +49,7 @@ All LSP workspace settings live under the `perl` namespace:
     "inlayHints": { "enabled": true },
     "formatting": { "engine": "native" },
     "perlcritic": { "enabled": false },
-    "critic": { "engine": "legacy" },
+    "critic": { "profile": "strict" },
     "telemetry": { "enabled": false },
     "limits": { "completionCap": 100 }
   }
@@ -111,8 +111,13 @@ scoping tiers:
 - **Per-folder** — `[perl]` (module resolution: `include_paths`, `use_perl5lib`,
   `perl5lib_precedence`). These are scoped to the owning folder through the
   per-folder effective workspace config, so two folders can have completely
-  different include paths without interacting.
-- **Server-global** — `[diagnostics]`, `[critic]`, `[features]`, `[formatting]`,
+  different include paths without interacting. `[diagnostics]` and `[critic]`
+  are also per-folder: a file is checked with the critic
+  settings of the most specific workspace folder that contains it, whether or
+  not the file is open. A folder with no project file of its own (including one
+  found by the [parent walk](#discovery-strategy)) does not pick up the critic
+  settings of an unrelated workspace folder. Editor settings still win.
+- **Server-global** — `[features]`, `[formatting]`,
   and `[ai_completion]`. These target the single shared
   `ServerConfig`, so they are inherently server-wide rather than per-folder.
 
@@ -121,7 +126,7 @@ key to **different** values would conflict. perl-lsp resolves this with
 **first-folder-wins** semantics: each key takes the value from the first folder
 (in workspace-folder iteration order) that sets it, and a later folder's
 conflicting value is ignored. Non-conflicting keys from different folders all
-apply (e.g. folder A's `[diagnostics]` and folder B's `[features]` are both
+apply (e.g. folder A's `[formatting]` and folder B's `[features]` are both
 honored).
 
 When one or more keys conflict, the server emits a single `window/showMessage`
@@ -129,7 +134,7 @@ When one or more keys conflict, the server emits a single `window/showMessage`
 overwritten setting becomes visible. The warning lists each conflict as
 `section.key (folderA=valueA, folderB=valueB)`.
 
-If you need genuinely per-folder diagnostics, formatting, or AI completion,
+If you need genuinely per-folder formatting or AI completion,
 configure those per folder through editor settings (`scope: "resource"` VS Code
 settings routed via `workspace/configuration`), which override `.perl-lsp.toml`
 per folder. See [Configuration Precedence](#configuration-precedence).
@@ -147,32 +152,30 @@ per folder. See [Configuration Precedence](#configuration-precedence).
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `perlcritic` | `boolean` | (unset) | Enable critic diagnostics. When unset, the server default (`true`) applies. The default native engine does not require `perlcritic`; `legacy`, `perlcritic`, and `external` modes use the Perl::Critic-compatible shell-out path. |
+| `perlcritic` | `boolean` | (unset) | Enable critic diagnostics. When unset, the server default (`true`) applies. The critic is built in and never runs the `perlcritic` program. |
 | `perlcritic_severity` | `integer` (1–5) | (unset) | Minimum critic severity to report. Perl::Critic uses `1 = least severe` and `5 = most severe`, so `1` reports everything while `5` reports only the most severe violations. Must be in the range 1–5; values outside this range are clamped to the nearest bound and a warning is logged. |
 
 ##### Diagnostic `source` strings
 
 Every diagnostic the server publishes carries a `source` field that editors use
-for filtering and grouping in the Problems panel. The server uses exactly two
-source strings (see [#4627](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/4627)):
+for filtering and grouping in the Problems panel. The server uses exactly one
+source string (see [#4627](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/4627)):
 
 | `source` | Covers | Example codes |
 |----------|--------|---------------|
 | `perl-lsp` | All built-in diagnostics: parse errors, built-in lints, and native critic findings. | `PL001`, `PL102`, `native.testing.require_use_strict` |
-| `perl-lsp-critic` | Findings from the external `perlcritic` binary (legacy/external engine). | `TestingAndDebugging::RequireUseStrict`, `Variables::ProhibitUnusedVariables` |
 
 The same logical finding carries the same `source` regardless of whether it
 traveled the push or pull transport. Filter the Problems panel with
-`[perl-lsp]` to see all server-produced diagnostics, or `[perl-lsp-critic]` to
-see only external Perl::Critic findings.
+`[perl-lsp]` to see all server-produced diagnostics.
 
-#### `[critic]` — Critic Engine Selection
+#### `[critic]` — Native Critic
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `engine` | `"legacy"`, `"perlcritic"`, `"external"`, or `"native"` | `"native"` | Selects the critic engine. `native` uses the Rust-native rule registry; `legacy`, `perlcritic`, and `external` use the Perl::Critic-compatible shell-out path. Unrecognized values are ignored and a warning is logged. |
+| `engine` | `"native"` | `"native"` | The only engine. The retired external names `legacy`, `perlcritic`, and `external` have no effect: the server shows a one-time warning, applies the other settings, and runs the native critic. Any other value is rejected together with the rest of the `[critic]` and critic `[diagnostics]` settings, and a warning is logged. |
 
-For the native engine, see the [Native Critic Rule Matrix](NATIVE_CRITIC_RULE_MATRIX.md)
+For the rules, see the [Native Critic Rule Matrix](NATIVE_CRITIC_RULE_MATRIX.md)
 for every shipped rule (ID, category, severity, and which of the `recommended` /
 `strict` profiles enables it), plus the `profile` / `severity` / `include` /
 `exclude` knobs.
@@ -227,8 +230,7 @@ perlcritic = true
 perlcritic_severity = 3
 
 [critic]
-# Critic engine: "native" or "legacy" / "perlcritic" / "external".
-engine = "native"
+# Native critic rule bundle: "recommended" or "strict".
 profile = "recommended"
 
 [features]
@@ -632,9 +634,8 @@ before switching a project.
 
 ### perl.perlcritic
 
-Controls critic diagnostics. The default engine is the Rust-native recommended
-profile. The Perl::Critic-compatible shell-out path is selected explicitly with
-`perl.critic.engine = "legacy"`, `"perlcritic"`, or `"external"`.
+Older names for the shared critic switches. They control the built-in native
+critic; nothing here runs the `perlcritic` program.
 
 #### `perl.perlcritic.enabled`
 
@@ -643,12 +644,8 @@ profile. The Perl::Critic-compatible shell-out path is selected explicitly with
 | Type | `boolean` |
 | Default | `true` |
 
-When `true`, the server publishes critic diagnostics. With the default native
-engine, diagnostics come from the Rust-native rule registry and do not require
-the `perlcritic` executable. With the legacy/external engine, the server runs
-`perlcritic` and merges violations into the diagnostic stream. If `perlcritic`
-is missing, profile resolution fails, or the command execution fails, the
-server emits a workspace warning instead of silently skipping.
+When `true`, the server publishes critic diagnostics from the Rust-native rule
+registry. Results are the same whether or not `perlcritic` is installed.
 
 #### `perl.perlcritic.severity`
 
@@ -661,22 +658,16 @@ Minimum severity level to report. Perl::Critic uses `1` for least severe
 violations and `5` for most severe violations. Values are clamped to the
 valid range. Equivalent to `perlcritic --severity N`.
 
-#### `perl.perlcritic.profile`
+#### Removed: `perl.perlcritic.profile` and `perl.perlcritic.theme`
 
-| Property | Value |
-|---|---|
-| Type | `string` |
-| Default | (none — auto-discovery) |
-
-Path to a `.perlcriticrc` profile file. With the legacy engine, passes
-`--profile=<path>` to perlcritic. When absent, perlcritic's standard
-auto-discovery looks for `.perlcriticrc` in the workspace root. Native-tooling
-compatibility reports can also classify this file against native rule coverage.
+These configured the external `perlcritic` program and are ignored. To see how
+an existing `.perlcriticrc` maps to native rules, run
+`perllsp --perlcritic-compat-report .perlcriticrc`. It reads the file without
+running `perlcritic`.
 
 ### perl.critic
 
-Selects the critic engine independently of whether critic diagnostics are
-enabled.
+Configures the native critic.
 
 #### Critic setting precedence
 
@@ -694,23 +685,18 @@ current settings; `perl-lsp.perlcritic.*` is a deprecated compatibility alias,
 and the current namespace wins when both are explicitly configured. Defaults
 that have not been explicitly changed by the user are not sent as overrides.
 
-The LSP and VS Code settings channels can select native critic settings, but
-they cannot enable the external Perl::Critic-compatible engine. To use that
-engine, set `[critic] engine = "legacy"` (or another accepted external alias)
-in the trusted `.perl-lsp.toml` project configuration, then configure the
-compatible profile and enablement settings as needed. Native critic
-diagnostics remain the default and do not require a `perlcritic` executable.
+No settings channel can select an external Perl::Critic engine; Perl LSP does
+not run one.
 
 #### `perl.critic.engine`
 
 | Property | Value |
 |---|---|
-| Type | `"legacy"\|"perlcritic"\|"external"\|"native"` |
+| Type | `"native"` |
 | Default | `"native"` |
 
-Use `native` to route critic diagnostics through the Rust-native rule registry.
-Use `legacy`, `perlcritic`, or `external` to keep the Perl::Critic-compatible
-shell-out path.
+Accepted for compatibility; the native critic always runs. The retired values
+`legacy`, `perlcritic`, and `external` produce a warning and have no effect.
 
 #### `perl.critic.profile`
 
@@ -719,7 +705,7 @@ shell-out path.
 | Type | `"recommended"\|"strict"` |
 | Default | `"recommended"` |
 
-Native-critic rule bundle used when `perl.critic.engine = "native"`.
+Native-critic rule bundle.
 `recommended` selects the lower-noise security/common-mistake/testing profile.
 `strict` enables the full native rule surface. Unrecognized values are ignored
 and a warning is logged.
@@ -753,13 +739,9 @@ specific rule.
 ```json
 {
   "perl": {
-    "perlcritic": {
+    "critic": {
       "enabled": true,
       "severity": 3,
-      "profile": "${workspaceFolder}/.perlcriticrc"
-    },
-    "critic": {
-      "engine": "native",
       "profile": "recommended",
       "exclude": ["native.documentation.require_pod_sections"]
     }

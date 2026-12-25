@@ -645,18 +645,22 @@ impl LspServer {
     /// Configure perlcritic settings directly for test purposes.
     ///
     /// Avoids direct access to `self.config` (which is `pub(crate)`) from
-    /// integration tests.  Equivalent to mutating `config.perlcritic_enabled`,
-    /// `config.perlcritic_severity`, and `config.perlcritic_profile` directly.
-    pub fn test_configure_perlcritic(&self, enabled: bool, severity: u8, profile: Option<String>) {
+    /// integration tests.  Equivalent to mutating `config.perlcritic_enabled`
+    /// and `config.perlcritic_severity` directly.
+    pub fn test_configure_perlcritic(&self, enabled: bool, severity: u8) {
         let mut cfg = self.config.lock();
         cfg.perlcritic_enabled = enabled;
         cfg.perlcritic_severity = severity;
-        cfg.perlcritic_profile = profile;
     }
 
-    /// Configure the critic engine directly for test purposes.
-    pub fn test_configure_critic_engine(&self, engine: perl_lsp_rs_core::config::CriticEngine) {
-        self.config.lock().critic_engine = engine;
+    /// Apply a `.perl-lsp.toml` `[critic] engine` value for test purposes.
+    ///
+    /// The value goes through the real project-config parser, so tests can prove
+    /// that a retired engine name changes nothing (#9068).
+    pub fn test_apply_project_critic_engine(&self, engine: &str) {
+        let mut project = perl_lsp_rs_core::config::ProjectConfig::default();
+        project.critic.engine = Some(engine.to_string());
+        project.apply_to_server_config(&mut self.config.lock());
     }
 
     /// Configure the native critic profile directly for test purposes.

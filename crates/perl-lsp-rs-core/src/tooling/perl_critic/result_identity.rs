@@ -6,13 +6,7 @@
 //! policy digests are collision-resistant SHA-256, and generation counters are
 //! always scoped by the authority that issued them.
 
-use std::collections::BTreeSet;
-
 use perl_source_identity::{ContentDigest, LogicalSourceId, WorkspaceRootId};
-
-use crate::config::CriticEngine;
-
-use super::NativeCriticProfile;
 
 /// Schema version for [`DiagnosticResultIdentity`] composition.
 pub const DIAGNOSTIC_RESULT_IDENTITY_SCHEMA_VERSION: u16 = 3;
@@ -44,31 +38,11 @@ impl DiagnosticSourceIdentity {
     }
 }
 
-/// Accepted critic policy inputs for one document/folder configuration.
-///
-/// `configuration_authority` binds the owning folder/configuration authority;
-/// `configuration_generation` is scoped by it. When `engine` is
-/// [`CriticEngine::Legacy`], `legacy_policy_digest` must carry the digest of
-/// the effective legacy profile/theme/tool policy, because the legacy engine
-/// resolves behavior-bearing inputs that the canonical generations do not
-/// cover.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CriticPolicyIdentity {
-    configuration_authority: WorkspaceRootId,
-    configuration_generation: u64,
-    engine: CriticEngine,
-    profile: NativeCriticProfile,
-    severity: u8,
-    include: BTreeSet<String>,
-    exclude: BTreeSet<String>,
-    legacy_policy_digest: Option<ContentDigest>,
-}
-
 /// Identity of one sealed accepted Critic snapshot.
 ///
 /// The configuration authority is the root captured with the snapshot and the
 /// fingerprint is derived from its complete accepted state. Pull transports
-/// use this instead of independently re-encoding raw engine/profile/severity/
+/// use this instead of independently re-encoding raw profile/severity/
 /// filter observations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedCriticPolicyIdentity {
@@ -87,56 +61,6 @@ impl AcceptedCriticPolicyIdentity {
             configuration_authority,
             accepted_state_fingerprint: accepted_state_fingerprint.into(),
         }
-    }
-}
-
-/// Error returned when a policy identity contradicts its engine's requirements.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum CriticPolicyIdentityError {
-    /// A legacy engine identity without the effective legacy policy digest.
-    #[error("legacy engine identity requires the effective legacy policy digest")]
-    MissingLegacyPolicyDigest,
-    /// A native engine identity carrying a legacy policy digest.
-    #[error("native engine identity must not carry a legacy policy digest")]
-    UnexpectedLegacyPolicyDigest,
-}
-
-impl CriticPolicyIdentity {
-    /// Construct a canonical policy identity.
-    ///
-    /// Include and exclude inputs are set-like: ordering and duplicate entries
-    /// do not change the resulting identity. Construction fails closed when the
-    /// engine's required policy binding is missing or contradictory.
-    pub fn new(
-        configuration_authority: WorkspaceRootId,
-        configuration_generation: u64,
-        engine: CriticEngine,
-        profile: NativeCriticProfile,
-        severity: u8,
-        include: impl IntoIterator<Item = String>,
-        exclude: impl IntoIterator<Item = String>,
-        legacy_policy_digest: Option<ContentDigest>,
-    ) -> Result<Self, CriticPolicyIdentityError> {
-        match (engine, &legacy_policy_digest) {
-            (CriticEngine::Legacy, None) => {
-                return Err(CriticPolicyIdentityError::MissingLegacyPolicyDigest);
-            }
-            (CriticEngine::Native, Some(_)) => {
-                return Err(CriticPolicyIdentityError::UnexpectedLegacyPolicyDigest);
-            }
-            _ => {}
-        }
-        Ok(Self {
-            configuration_authority,
-            configuration_generation,
-            engine,
-            profile,
-            severity,
-            include: include.into_iter().collect(),
-            exclude: exclude.into_iter().collect(),
-            legacy_policy_digest,
-        })
     }
 }
 
@@ -311,12 +235,9 @@ fn push_token(output: &mut String, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AcceptedCriticPolicyIdentity, CriticPolicyIdentity, CriticPolicyIdentityError,
-        DiagnosticFactIdentity, DiagnosticResultIdentityInput, DiagnosticResultSchemaVersions,
-        DiagnosticSourceIdentity,
+        AcceptedCriticPolicyIdentity, DiagnosticFactIdentity, DiagnosticResultIdentityInput,
+        DiagnosticResultSchemaVersions, DiagnosticSourceIdentity,
     };
-    use crate::config::CriticEngine;
-    use crate::tooling::perl_critic::NativeCriticProfile;
     use perl_source_identity::{ContentDigest, LogicalSourceId, ProjectId, WorkspaceRootId};
 
     fn folder(name: &str) -> WorkspaceRootId {
@@ -535,92 +456,6 @@ mod tests {
             baseline_with(source, baseline_policy, facts, schemas).compose(),
             "unchanged schema versions must reproduce the baseline id"
         );
-    }
-
-    #[test]
-    fn legacy_engine_requires_the_effective_legacy_policy_digest() {
-        let root = folder("workspace-a");
-        assert_eq!(
-            CriticPolicyIdentity::new(
-                root.clone(),
-                11,
-                CriticEngine::Legacy,
-                NativeCriticProfile::Recommended,
-                3,
-                Vec::new(),
-                Vec::new(),
-                None,
-            ),
-            Err(CriticPolicyIdentityError::MissingLegacyPolicyDigest)
-        );
-        assert_eq!(
-            CriticPolicyIdentity::new(
-                root.clone(),
-                11,
-                CriticEngine::Native,
-                NativeCriticProfile::Recommended,
-                3,
-                Vec::new(),
-                Vec::new(),
-                Some(digest_of("stray legacy digest")),
-            ),
-            Err(CriticPolicyIdentityError::UnexpectedLegacyPolicyDigest)
-        );
-
-        // Two legacy identities with different effective policies differ even
-        // when every shared generation counter is equal.
-        let legacy_a = CriticPolicyIdentity::new(
-            root.clone(),
-            11,
-            CriticEngine::Legacy,
-            NativeCriticProfile::Recommended,
-            3,
-            Vec::new(),
-            Vec::new(),
-            Some(digest_of("legacy profile A")),
-        )
-        .unwrap_or_else(|error| unreachable!("{error}"));
-        let legacy_b = CriticPolicyIdentity::new(
-            root.clone(),
-            11,
-            CriticEngine::Legacy,
-            NativeCriticProfile::Recommended,
-            3,
-            Vec::new(),
-            Vec::new(),
-            Some(digest_of("legacy profile B")),
-        )
-        .unwrap_or_else(|error| unreachable!("{error}"));
-        assert_ne!(legacy_a, legacy_b);
-    }
-
-    #[test]
-    fn set_order_and_duplicates_do_not_change_the_id() {
-        let root = folder("workspace-a");
-        let first = CriticPolicyIdentity::new(
-            root.clone(),
-            11,
-            CriticEngine::Native,
-            NativeCriticProfile::Recommended,
-            3,
-            vec!["b".to_string(), "a".to_string(), "a".to_string()],
-            vec!["d".to_string(), "c".to_string()],
-            None,
-        )
-        .unwrap_or_else(|error| unreachable!("{error}"));
-        let second = CriticPolicyIdentity::new(
-            root,
-            11,
-            CriticEngine::Native,
-            NativeCriticProfile::Recommended,
-            3,
-            vec!["a".to_string(), "b".to_string()],
-            vec!["c".to_string(), "d".to_string(), "c".to_string()],
-            None,
-        )
-        .unwrap_or_else(|error| unreachable!("{error}"));
-
-        assert_eq!(first, second);
     }
 
     #[test]

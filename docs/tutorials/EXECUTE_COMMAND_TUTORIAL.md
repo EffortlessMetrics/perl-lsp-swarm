@@ -9,7 +9,7 @@ The `workspace/executeCommand` LSP method (Issue #145) adds powerful command exe
 ### What You'll Learn
 
 - How to set up and use `perl.runCritic` for code quality analysis
-- Understanding the native critic path and explicit legacy compatibility
+- Understanding the native critic
 - Integrating executeCommand with your LSP editor workflow
 - Performance optimization and troubleshooting techniques
 - Testing and validating executeCommand functionality
@@ -86,18 +86,18 @@ cargo test -p perl-lsp-rs native_critic_engine --profile agent --locked --lib --
   "status": "success",
   "violations": [
     {
-      "policy": "RequireUseStrict",
-      "description": "Missing 'use strict' pragma",
-      "explanation": "Always use 'use strict' to catch common errors",
+      "policy": "PL100",
+      "description": "Consider adding 'use strict;' for better error checking\nSuggestion: Add 'use strict;' at the top of the file",
+      "explanation": "Always use strict to catch common mistakes",
       "severity": 3,
       "line": 1,
       "column": 1,
       "file": "/tmp/sample_analysis.pl"
     },
     {
-      "policy": "RequireUseWarnings",
-      "description": "Missing 'use warnings' pragma",
-      "explanation": "Always use 'use warnings' to catch potential issues",
+      "policy": "PL101",
+      "description": "Consider adding 'use warnings;' for better error detection\nSuggestion: Add 'use warnings;' at the top of the file",
+      "explanation": "Always use warnings to catch potential issues",
       "severity": 3,
       "line": 1,
       "column": 1,
@@ -105,20 +105,17 @@ cargo test -p perl-lsp-rs native_critic_engine --profile agent --locked --lib --
     }
   ],
   "violationCount": 2,
-  "engine": "native"
+  "analyzerUsed": "native"
 }
 ```
 
-### Step 4: Understanding Native Critic and Legacy Compatibility
+### Step 4: Understanding the Native Critic
 
-The normal editor diagnostic path uses the native critic engine by default.
-`perl.runCritic` remains a compatibility-oriented execute command for projects
-that still compare against legacy Perl::Critic output.
-
-1. **Default Path**: Native critic recommended profile
-2. **Compatibility Path**: External `perlcritic` when explicitly selected
-3. **Migration Support**: Compatibility receipts map legacy policies to native
-   rules
+The editor diagnostic path and `perl.runCritic` both use the built-in native
+critic with its recommended profile. The external `perlcritic` program is never
+run. If you have a `.perlcriticrc`,
+`perllsp --perlcritic-compat-report .perlcriticrc` shows how it maps to native
+rules.
 
 **Test the Native Runtime Path**:
 ```bash
@@ -126,35 +123,10 @@ cargo test -p perl-lsp-rs native_critic_engine --profile agent --locked --lib --
 cargo test -p perl-lsp-rs diagnostics --profile agent --locked --lib -- --nocapture
 ```
 
-**Learning Goal**: Understand that native diagnostics do not depend on external
-tool availability, while the legacy command path remains available for
-compatibility testing.
+**Learning Goal**: Understand that critic results do not depend on which
+external tools are installed.
 
-### Step 5: Install External Perlcritic (Optional Compatibility)
-
-Install external perlcritic only when you need exact legacy policy behavior:
-
-```bash
-# Ubuntu/Debian
-sudo apt-get install perlcritic
-
-# macOS
-brew install perl-critic
-
-# Or via CPAN
-cpan Perl::Critic
-
-# Verify installation
-which perlcritic
-perlcritic --version
-```
-
-**When to use External Perlcritic**:
-- a project requires exact Perl::Critic policy output
-- a `.perlcriticrc` policy is classified as external-only
-- a team is comparing native findings with a legacy baseline during migration
-
-### Step 6: LSP Protocol Integration
+### Step 5: LSP Protocol Integration
 
 #### Manual LSP Request (Advanced)
 
@@ -203,7 +175,7 @@ end, {})
 
 ## Working with Analysis Results
 
-### Step 7: Understanding Violations
+### Step 6: Understanding Violations
 
 Each violation includes key information:
 
@@ -214,7 +186,7 @@ Each violation includes key information:
 - **Location**: Precise line and column numbers
 - **File**: Full file path for multi-file analysis
 
-### Step 8: Fix Common Issues
+### Step 7: Fix Common Issues
 
 Based on the sample file, make these improvements:
 
@@ -237,7 +209,7 @@ sub greet {
 greet($name);
 ```
 
-### Step 9: Re-analyze the Fixed File
+### Step 8: Re-analyze the Fixed File
 
 Save your fixes and re-run analysis:
 
@@ -256,17 +228,17 @@ cargo test -p perl-lsp-rs native_critic_engine --profile agent --locked --lib --
 
 ## Performance and Reliability
 
-### Step 10: Performance Characteristics
+### Step 9: Performance Characteristics
 
 Understanding timing expectations:
 
-| File Size | Native Critic | External Perlcritic Compatibility | Notes |
-|-----------|---------------|------------------------------------|-------|
-| <1KB      | Fast local analysis | Adds process startup | Typical small scripts |
-| 1-10KB    | Parser/runtime bound | Process + output parsing | Standard modules |
-| 10-100KB  | Profile dependent | Process + policy dependent | Large applications |
+| File Size | Native Critic | Notes |
+|-----------|---------------|-------|
+| <1KB      | Fast local analysis | Typical small scripts |
+| 1-10KB    | Parser/runtime bound | Standard modules |
+| 10-100KB  | Profile dependent | Large applications |
 
-### Step 11: Testing Performance
+### Step 10: Testing Performance
 
 ```bash
 # Validate performance targets
@@ -276,7 +248,7 @@ cargo test -p perl-lsp-rs --test lsp_performance_tests -- test_execute_command_l
 RUST_TEST_THREADS=2 cargo test -p perl-lsp-rs --test lsp_execute_command_tests -- --test-threads=2
 ```
 
-### Step 12: Error Handling
+### Step 11: Error Handling
 
 Test error scenarios:
 
@@ -292,7 +264,7 @@ cargo test -p perl-lsp-rs test_parameter_validation_missing_file_path --lib
 
 ## Integration with Code Actions
 
-### Step 13: Combining with Code Actions
+### Step 12: Combining with Code Actions
 
 The executeCommand workflow integrates with textDocument/codeAction for complete development support:
 
@@ -312,7 +284,7 @@ cargo test -p perl-lsp-rs --test lsp_code_actions_tests -- test_modernize_code_a
 
 ## Advanced Usage
 
-### Step 14: Other executeCommand Operations
+### Step 13: Other executeCommand Operations
 
 Explore the full command set:
 
@@ -327,7 +299,7 @@ cargo test -p perl-lsp-rs --test lsp_behavioral_tests -- test_execute_command_ru
 cargo test -p perl-lsp-rs --test lsp_behavioral_tests -- test_execute_command_debug_tests
 ```
 
-### Step 15: Quality Assurance Validation
+### Step 14: Quality Assurance Validation
 
 Validate your setup meets all acceptance criteria:
 
@@ -361,8 +333,7 @@ perllsp --stdio --log
 **Problem**: perl.runCritic timeout or slow response
 **Solutions**:
 - Check file size: `wc -l your_file.pl`
-- Keep the default native engine for editor diagnostics
-- Test external tool directly only when explicit legacy compatibility is selected: `time perlcritic your_file.pl`
+- Use the `recommended` profile, or exclude rules you do not need
 
 ### Issue: No Violations Found
 
@@ -396,7 +367,7 @@ perllsp --stdio --log
 You've successfully learned how to:
 
 ✅ Set up and use perl.runCritic for code quality analysis
-✅ Understand native critic behavior and explicit Perl::Critic compatibility
+✅ Understand native critic behavior and how a `.perlcriticrc` maps to it
 ✅ Integrate executeCommand with your LSP development workflow
 ✅ Handle errors and troubleshoot common issues
 ✅ Validate performance and reliability characteristics

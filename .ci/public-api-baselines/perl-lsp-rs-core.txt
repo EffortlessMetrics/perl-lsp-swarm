@@ -44,15 +44,6 @@ pub fn perl_lsp_rs_core::config::AiActivationAuthority::default() -> perl_lsp_rs
 pub fn perl_lsp_rs_core::config::AiActivationAuthority::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn perl_lsp_rs_core::config::AiActivationAuthority::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 pub fn perl_lsp_rs_core::config::AiActivationAuthority::deserialize<__D>(__deserializer: __D) -> core::result::Result<perl_lsp_rs_core::config::AiActivationAuthority, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
-pub enum perl_lsp_rs_core::config::CriticEngine
-pub perl_lsp_rs_core::config::CriticEngine::Legacy
-pub perl_lsp_rs_core::config::CriticEngine::Native
-pub fn perl_lsp_rs_core::config::CriticEngine::clone(&self) -> perl_lsp_rs_core::config::CriticEngine
-pub fn perl_lsp_rs_core::config::CriticEngine::eq(&self, other: &perl_lsp_rs_core::config::CriticEngine) -> bool
-pub fn perl_lsp_rs_core::config::CriticEngine::default() -> perl_lsp_rs_core::config::CriticEngine
-pub fn perl_lsp_rs_core::config::CriticEngine::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub fn perl_lsp_rs_core::config::CriticEngine::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-pub fn perl_lsp_rs_core::config::CriticEngine::deserialize<__D>(__deserializer: __D) -> core::result::Result<perl_lsp_rs_core::config::CriticEngine, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 #[non_exhaustive] pub enum perl_lsp_rs_core::config::DeclaredDependencySource
 pub perl_lsp_rs_core::config::DeclaredDependencySource::BuildPl
 pub perl_lsp_rs_core::config::DeclaredDependencySource::Cpanfile
@@ -354,6 +345,7 @@ pub perl_lsp_rs_core::config::ProjectCriticConfig::engine: core::option::Option<
 pub perl_lsp_rs_core::config::ProjectCriticConfig::exclude: core::option::Option<alloc::vec::Vec<alloc::string::String>>
 pub perl_lsp_rs_core::config::ProjectCriticConfig::include: core::option::Option<alloc::vec::Vec<alloc::string::String>>
 pub perl_lsp_rs_core::config::ProjectCriticConfig::profile: core::option::Option<alloc::string::String>
+pub fn perl_lsp_rs_core::config::ProjectCriticConfig::retired_engine(&self) -> core::option::Option<&str>
 pub fn perl_lsp_rs_core::config::ProjectCriticConfig::clone(&self) -> perl_lsp_rs_core::config::ProjectCriticConfig
 pub fn perl_lsp_rs_core::config::ProjectCriticConfig::eq(&self, other: &perl_lsp_rs_core::config::ProjectCriticConfig) -> bool
 pub fn perl_lsp_rs_core::config::ProjectCriticConfig::default() -> perl_lsp_rs_core::config::ProjectCriticConfig
@@ -430,7 +422,6 @@ pub fn perl_lsp_rs_core::config::RejectedIncludePath::eq(&self, other: &perl_lsp
 pub fn perl_lsp_rs_core::config::RejectedIncludePath::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct perl_lsp_rs_core::config::ServerConfig
 pub perl_lsp_rs_core::config::ServerConfig::ai_completion: perl_lsp_rs_core::config::AiCompletionConfig
-pub perl_lsp_rs_core::config::ServerConfig::critic_engine: perl_lsp_rs_core::config::CriticEngine
 pub perl_lsp_rs_core::config::ServerConfig::format_on_save: bool
 pub perl_lsp_rs_core::config::ServerConfig::formatting_engine: perl_lsp_perltidy::native::config::FormatterMode
 pub perl_lsp_rs_core::config::ServerConfig::inlay_hints_chained_hints: bool
@@ -442,9 +433,7 @@ pub perl_lsp_rs_core::config::ServerConfig::native_critic_exclude: alloc::vec::V
 pub perl_lsp_rs_core::config::ServerConfig::native_critic_include: alloc::vec::Vec<alloc::string::String>
 pub perl_lsp_rs_core::config::ServerConfig::native_critic_profile: alloc::string::String
 pub perl_lsp_rs_core::config::ServerConfig::perlcritic_enabled: bool
-pub perl_lsp_rs_core::config::ServerConfig::perlcritic_profile: core::option::Option<alloc::string::String>
 pub perl_lsp_rs_core::config::ServerConfig::perlcritic_severity: u8
-pub perl_lsp_rs_core::config::ServerConfig::perlcritic_theme: core::option::Option<alloc::string::String>
 pub perl_lsp_rs_core::config::ServerConfig::perltidy_add_trailing_commas: core::option::Option<bool>
 pub perl_lsp_rs_core::config::ServerConfig::perltidy_block_comment_indentation: core::option::Option<u32>
 pub perl_lsp_rs_core::config::ServerConfig::perltidy_cuddled_else: core::option::Option<bool>
@@ -540,19 +529,6 @@ pub fn perl_lsp_rs_core::config::merge_project_configs_for_server(folders: &[(&s
 pub fn perl_lsp_rs_core::config::normalize_formatter_mode_value(value: &str) -> alloc::string::String
 pub fn perl_lsp_rs_core::config::project_metadata_relative_paths() -> impl core::iter::traits::iterator::Iterator<Item = &'static str>
 pub fn perl_lsp_rs_core::config::recompute_ai_completion_effective(ai: &mut perl_lsp_rs_core::config::AiCompletionConfig)
-pub mod perl_lsp_rs_core::critic_parser
-pub struct perl_lsp_rs_core::critic_parser::ParsedCriticLine
-pub perl_lsp_rs_core::critic_parser::ParsedCriticLine::column: u32
-pub perl_lsp_rs_core::critic_parser::ParsedCriticLine::file: alloc::string::String
-pub perl_lsp_rs_core::critic_parser::ParsedCriticLine::line: u32
-pub perl_lsp_rs_core::critic_parser::ParsedCriticLine::message: alloc::string::String
-pub perl_lsp_rs_core::critic_parser::ParsedCriticLine::policy: alloc::string::String
-pub perl_lsp_rs_core::critic_parser::ParsedCriticLine::severity: u8
-pub fn perl_lsp_rs_core::critic_parser::ParsedCriticLine::clone(&self) -> perl_lsp_rs_core::critic_parser::ParsedCriticLine
-pub fn perl_lsp_rs_core::critic_parser::ParsedCriticLine::eq(&self, other: &perl_lsp_rs_core::critic_parser::ParsedCriticLine) -> bool
-pub fn perl_lsp_rs_core::critic_parser::ParsedCriticLine::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub fn perl_lsp_rs_core::critic_parser::parse_perlcritic_line(line: &str) -> core::option::Option<perl_lsp_rs_core::critic_parser::ParsedCriticLine>
-pub fn perl_lsp_rs_core::critic_parser::parse_perlcritic_output(output: &str) -> alloc::vec::Vec<perl_lsp_rs_core::critic_parser::ParsedCriticLine>
 pub mod perl_lsp_rs_core::external_tool_doctor
 pub struct perl_lsp_rs_core::external_tool_doctor::ExternalToolDoctorEntry
 pub perl_lsp_rs_core::external_tool_doctor::ExternalToolDoctorEntry::allowed_roles: alloc::vec::Vec<&'static str>
@@ -11698,13 +11674,6 @@ pub fn perl_lsp_rs_core::tooling::perl_critic::CriticIdentityRegistryError::clon
 pub fn perl_lsp_rs_core::tooling::perl_critic::CriticIdentityRegistryError::eq(&self, other: &perl_lsp_rs_core::tooling::perl_critic::CriticIdentityRegistryError) -> bool
 pub fn perl_lsp_rs_core::tooling::perl_critic::CriticIdentityRegistryError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn perl_lsp_rs_core::tooling::perl_critic::CriticIdentityRegistryError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-#[non_exhaustive] pub enum perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentityError
-pub perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentityError::MissingLegacyPolicyDigest
-pub perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentityError::UnexpectedLegacyPolicyDigest
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentityError::clone(&self) -> perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentityError
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentityError::eq(&self, other: &perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentityError) -> bool
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentityError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentityError::fmt(&self, __formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum perl_lsp_rs_core::tooling::perl_critic::CriticPolicyRetention
 pub perl_lsp_rs_core::tooling::perl_critic::CriticPolicyRetention::Admitted
 pub perl_lsp_rs_core::tooling::perl_critic::CriticPolicyRetention::StripCritic
@@ -11813,11 +11782,6 @@ pub fn perl_lsp_rs_core::tooling::perl_critic::AssignmentInConditionRule::catego
 pub fn perl_lsp_rs_core::tooling::perl_critic::AssignmentInConditionRule::check(&self, ctx: &perl_lsp_rs_core::tooling::perl_critic::CriticContext<'_>, out: &mut alloc::vec::Vec<perl_lsp_rs_core::tooling::perl_critic::CriticFinding>)
 pub fn perl_lsp_rs_core::tooling::perl_critic::AssignmentInConditionRule::default_severity(&self) -> perl_lsp_rs_core::tooling::perl_critic::Severity
 pub fn perl_lsp_rs_core::tooling::perl_critic::AssignmentInConditionRule::id(&self) -> &'static str
-pub struct perl_lsp_rs_core::tooling::perl_critic::BuiltInAnalyzer
-pub fn perl_lsp_rs_core::tooling::perl_critic::BuiltInAnalyzer::analyze(&self, ast: &perl_ast::ast::Node, content: &str) -> alloc::vec::Vec<perl_lsp_rs_core::tooling::perl_critic::Violation>
-pub fn perl_lsp_rs_core::tooling::perl_critic::BuiltInAnalyzer::get_quick_fix(&self, violation: &perl_lsp_rs_core::tooling::perl_critic::Violation, _content: &str) -> core::option::Option<perl_lsp_rs_core::tooling::perl_critic::QuickFix>
-pub fn perl_lsp_rs_core::tooling::perl_critic::BuiltInAnalyzer::new() -> perl_lsp_rs_core::tooling::perl_critic::BuiltInAnalyzer
-pub fn perl_lsp_rs_core::tooling::perl_critic::BuiltInAnalyzer::default() -> perl_lsp_rs_core::tooling::perl_critic::BuiltInAnalyzer
 pub struct perl_lsp_rs_core::tooling::perl_critic::BuiltInCriticObservation
 pub const fn perl_lsp_rs_core::tooling::perl_critic::BuiltInCriticObservation::byte_range(&self) -> (usize, usize)
 pub fn perl_lsp_rs_core::tooling::perl_critic::BuiltInCriticObservation::explanation(&self) -> core::option::Option<&str>
@@ -11850,24 +11814,10 @@ pub fn perl_lsp_rs_core::tooling::perl_critic::CriticAlias::partial_cmp(&self, o
 pub fn perl_lsp_rs_core::tooling::perl_critic::CriticAlias::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn perl_lsp_rs_core::tooling::perl_critic::CriticAlias::hash<__H: core::hash::Hasher>(&self, state: &mut __H)
 pub fn perl_lsp_rs_core::tooling::perl_critic::CriticAlias::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-pub struct perl_lsp_rs_core::tooling::perl_critic::CriticAnalyzer
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticAnalyzer::analyze_file(&mut self, file_path: &std::path::Path) -> core::result::Result<alloc::vec::Vec<perl_lsp_rs_core::tooling::perl_critic::Violation>, alloc::string::String>
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticAnalyzer::analyze_file_with_hash(&mut self, file_path: &std::path::Path, content_hash: u64, doc_text: core::option::Option<&str>) -> core::result::Result<alloc::vec::Vec<perl_lsp_rs_core::tooling::perl_critic::Violation>, alloc::string::String>
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticAnalyzer::cache_len(&self) -> usize
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticAnalyzer::invalidate_cache(&mut self, file_path: &str)
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticAnalyzer::new(config: perl_lsp_rs_core::tooling::perl_critic::CriticConfig, runtime: alloc::sync::Arc<dyn perl_subprocess_runtime::SubprocessRuntime>) -> perl_lsp_rs_core::tooling::perl_critic::CriticAnalyzer
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticAnalyzer::to_violation_summaries(&self, violations: &[perl_lsp_rs_core::tooling::perl_critic::Violation]) -> alloc::vec::Vec<perl_lsp_rs_core::tooling::perl_critic::ViolationSummary>
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticAnalyzer::with_os_runtime(config: perl_lsp_rs_core::tooling::perl_critic::CriticConfig) -> perl_lsp_rs_core::tooling::perl_critic::CriticAnalyzer
 pub struct perl_lsp_rs_core::tooling::perl_critic::CriticConfig
-pub perl_lsp_rs_core::tooling::perl_critic::CriticConfig::color: bool
 pub perl_lsp_rs_core::tooling::perl_critic::CriticConfig::exclude: alloc::vec::Vec<alloc::string::String>
 pub perl_lsp_rs_core::tooling::perl_critic::CriticConfig::include: alloc::vec::Vec<alloc::string::String>
-pub perl_lsp_rs_core::tooling::perl_critic::CriticConfig::max_cache_entries: usize
-pub perl_lsp_rs_core::tooling::perl_critic::CriticConfig::profile: core::option::Option<alloc::string::String>
 pub perl_lsp_rs_core::tooling::perl_critic::CriticConfig::severity: u8
-pub perl_lsp_rs_core::tooling::perl_critic::CriticConfig::theme: core::option::Option<alloc::string::String>
-pub perl_lsp_rs_core::tooling::perl_critic::CriticConfig::timeout_secs: u64
-pub perl_lsp_rs_core::tooling::perl_critic::CriticConfig::verbose: bool
 pub fn perl_lsp_rs_core::tooling::perl_critic::CriticConfig::clone(&self) -> perl_lsp_rs_core::tooling::perl_critic::CriticConfig
 pub fn perl_lsp_rs_core::tooling::perl_critic::CriticConfig::default() -> perl_lsp_rs_core::tooling::perl_critic::CriticConfig
 pub fn perl_lsp_rs_core::tooling::perl_critic::CriticConfig::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -11989,11 +11939,6 @@ pub fn perl_lsp_rs_core::tooling::perl_critic::CriticObservedIdentityError::clon
 pub fn perl_lsp_rs_core::tooling::perl_critic::CriticObservedIdentityError::eq(&self, other: &perl_lsp_rs_core::tooling::perl_critic::CriticObservedIdentityError) -> bool
 pub fn perl_lsp_rs_core::tooling::perl_critic::CriticObservedIdentityError::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn perl_lsp_rs_core::tooling::perl_critic::CriticObservedIdentityError::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub struct perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentity
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentity::new(configuration_authority: perl_source_identity::ids::WorkspaceRootId, configuration_generation: u64, engine: perl_lsp_rs_core::config::CriticEngine, profile: perl_lsp_rs_core::tooling::perl_critic::NativeCriticProfile, severity: u8, include: impl core::iter::traits::collect::IntoIterator<Item = alloc::string::String>, exclude: impl core::iter::traits::collect::IntoIterator<Item = alloc::string::String>, legacy_policy_digest: core::option::Option<perl_source_identity::digest::ContentDigest>) -> core::result::Result<perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentity, perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentityError>
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentity::clone(&self) -> perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentity
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentity::eq(&self, other: &perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentity) -> bool
-pub fn perl_lsp_rs_core::tooling::perl_critic::CriticPolicyIdentity::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct perl_lsp_rs_core::tooling::perl_critic::CriticRelatedInformation
 pub perl_lsp_rs_core::tooling::perl_critic::CriticRelatedInformation::message: alloc::string::String
 pub perl_lsp_rs_core::tooling::perl_critic::CriticRelatedInformation::range: perl_position_tracking::position::Range
@@ -12192,11 +12137,6 @@ pub fn perl_lsp_rs_core::tooling::perl_critic::PrintfFormatArityRule::category(&
 pub fn perl_lsp_rs_core::tooling::perl_critic::PrintfFormatArityRule::check(&self, ctx: &perl_lsp_rs_core::tooling::perl_critic::CriticContext<'_>, out: &mut alloc::vec::Vec<perl_lsp_rs_core::tooling::perl_critic::CriticFinding>)
 pub fn perl_lsp_rs_core::tooling::perl_critic::PrintfFormatArityRule::default_severity(&self) -> perl_lsp_rs_core::tooling::perl_critic::Severity
 pub fn perl_lsp_rs_core::tooling::perl_critic::PrintfFormatArityRule::id(&self) -> &'static str
-pub struct perl_lsp_rs_core::tooling::perl_critic::QuickFix
-pub perl_lsp_rs_core::tooling::perl_critic::QuickFix::edit: perl_lsp_rs_core::tooling::perl_critic::TextEdit
-pub perl_lsp_rs_core::tooling::perl_critic::QuickFix::title: alloc::string::String
-pub fn perl_lsp_rs_core::tooling::perl_critic::QuickFix::clone(&self) -> perl_lsp_rs_core::tooling::perl_critic::QuickFix
-pub fn perl_lsp_rs_core::tooling::perl_critic::QuickFix::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct perl_lsp_rs_core::tooling::perl_critic::RequirePodSectionsRule
 pub fn perl_lsp_rs_core::tooling::perl_critic::RequirePodSectionsRule::category(&self) -> perl_lsp_rs_core::tooling::perl_critic::CriticCategory
 pub fn perl_lsp_rs_core::tooling::perl_critic::RequirePodSectionsRule::check(&self, ctx: &perl_lsp_rs_core::tooling::perl_critic::CriticContext<'_>, out: &mut alloc::vec::Vec<perl_lsp_rs_core::tooling::perl_critic::CriticFinding>)
@@ -12227,11 +12167,6 @@ pub fn perl_lsp_rs_core::tooling::perl_critic::StaleDollarAtRule::category(&self
 pub fn perl_lsp_rs_core::tooling::perl_critic::StaleDollarAtRule::check(&self, ctx: &perl_lsp_rs_core::tooling::perl_critic::CriticContext<'_>, out: &mut alloc::vec::Vec<perl_lsp_rs_core::tooling::perl_critic::CriticFinding>)
 pub fn perl_lsp_rs_core::tooling::perl_critic::StaleDollarAtRule::default_severity(&self) -> perl_lsp_rs_core::tooling::perl_critic::Severity
 pub fn perl_lsp_rs_core::tooling::perl_critic::StaleDollarAtRule::id(&self) -> &'static str
-pub struct perl_lsp_rs_core::tooling::perl_critic::TextEdit
-pub perl_lsp_rs_core::tooling::perl_critic::TextEdit::new_text: alloc::string::String
-pub perl_lsp_rs_core::tooling::perl_critic::TextEdit::range: perl_position_tracking::position::Range
-pub fn perl_lsp_rs_core::tooling::perl_critic::TextEdit::clone(&self) -> perl_lsp_rs_core::tooling::perl_critic::TextEdit
-pub fn perl_lsp_rs_core::tooling::perl_critic::TextEdit::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct perl_lsp_rs_core::tooling::perl_critic::UndefComparisonRule
 pub fn perl_lsp_rs_core::tooling::perl_critic::UndefComparisonRule::category(&self) -> perl_lsp_rs_core::tooling::perl_critic::CriticCategory
 pub fn perl_lsp_rs_core::tooling::perl_critic::UndefComparisonRule::check(&self, ctx: &perl_lsp_rs_core::tooling::perl_critic::CriticContext<'_>, out: &mut alloc::vec::Vec<perl_lsp_rs_core::tooling::perl_critic::CriticFinding>)
@@ -12345,10 +12280,6 @@ pub fn perl_lsp_rs_core::tooling::perl_critic::UnusedParameterRule::category(&se
 pub fn perl_lsp_rs_core::tooling::perl_critic::UnusedParameterRule::check(&self, ctx: &perl_lsp_rs_core::tooling::perl_critic::CriticContext<'_>, out: &mut alloc::vec::Vec<perl_lsp_rs_core::tooling::perl_critic::CriticFinding>)
 pub fn perl_lsp_rs_core::tooling::perl_critic::UnusedParameterRule::default_severity(&self) -> perl_lsp_rs_core::tooling::perl_critic::Severity
 pub fn perl_lsp_rs_core::tooling::perl_critic::UnusedParameterRule::id(&self) -> &'static str
-pub trait perl_lsp_rs_core::tooling::perl_critic::Policy: core::marker::Send + core::marker::Sync
-pub fn perl_lsp_rs_core::tooling::perl_critic::Policy::analyze(&self, ast: &perl_ast::ast::Node, content: &str) -> alloc::vec::Vec<perl_lsp_rs_core::tooling::perl_critic::Violation>
-pub fn perl_lsp_rs_core::tooling::perl_critic::Policy::name(&self) -> &str
-pub fn perl_lsp_rs_core::tooling::perl_critic::Policy::severity(&self) -> perl_lsp_rs_core::tooling::perl_critic::Severity
 pub fn perl_lsp_rs_core::tooling::perl_critic::account_unresolved_native_identities(subject: &str, unresolved: &[perl_lsp_rs_core::tooling::perl_critic::UnresolvedNativeFindingIdentity]) -> usize
 pub fn perl_lsp_rs_core::tooling::perl_critic::built_in_observation_candidates(observations: impl core::iter::traits::collect::IntoIterator<Item = perl_lsp_rs_core::tooling::perl_critic::BuiltInCriticObservation>, source: &str, source_identity: perl_lsp_rs_core::tooling::perl_critic::CriticSourceIdentity) -> alloc::vec::Vec<perl_lsp_rs_core::tooling::perl_critic::CriticFindingCandidate>
 pub fn perl_lsp_rs_core::tooling::perl_critic::critic_source_identity_for_uri(uri: &str, generation: u32) -> perl_lsp_rs_core::tooling::perl_critic::CriticSourceIdentity

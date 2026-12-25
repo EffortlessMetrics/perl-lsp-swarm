@@ -290,7 +290,7 @@ const CRITIC_PARITY_TEST: &str =
 /// `critic.run_critic_registry_parity` result.
 ///
 /// The parity test lives in `perl-lsp-rs` — it exercises the live
-/// `ExecuteCommandProvider::run_critic` path against the editor's on-type
+/// `ExecuteCommandProvider::run_native_critic` path against the editor's on-type
 /// native pull path (`NativeCriticRegistry`) side by side. The `perl_kwalitee`
 /// crate is deliberately pure (no process spawning), so this wrapper runs the
 /// test as an external command and maps its pass/fail onto the indicator,

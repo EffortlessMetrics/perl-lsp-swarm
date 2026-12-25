@@ -44,6 +44,26 @@ fn to_json_array<T: serde::Serialize>(values: &[T]) -> Value {
     serde_json::to_value(values).unwrap_or(Value::Array(Vec::new()))
 }
 
+/// JSON-RPC error for a failed `workspace/executeCommand` command (LSP 3.17).
+fn execute_command_error(command: &str, error: String) -> JsonRpcError {
+    let code = if error.contains("Missing") || error.contains("argument") {
+        -32602 // InvalidParams
+    } else if error.contains("Unknown command") {
+        -32601 // MethodNotFound
+    } else {
+        -32603 // InternalError
+    };
+    JsonRpcError {
+        code,
+        message: format!("Execute command failed: {error}"),
+        data: Some(json!({
+            "command": command,
+            "errorType": "executeCommand",
+            "originalError": error
+        })),
+    }
+}
+
 /// `data` key carrying an inlay hint's authenticated resolve envelope (#14672).
 const INLAY_HINT_RESOLVE_ENVELOPE_KEY: &str = "resolveEnvelope";
 
@@ -2058,25 +2078,6 @@ impl LspServer {
         Ok(Some(json!([])))
     }
 
-    /// Report the #16550 builtin-fallback fact for one `perl.runCritic` result.
-    ///
-    /// Under an explicitly legacy (`external`) critic engine, a result labeled
-    /// `analyzerUsed: "builtin"` can only mean the external `perlcritic` binary
-    /// was unavailable: a present-but-failing binary now surfaces its own
-    /// bounded error instead of degrading silently. The user-facing warning is
-    /// deduped per session via the bounded Critic warning family.
-    pub(crate) fn note_critic_command_fallback(
-        &self,
-        result: &Value,
-        engine: perl_lsp_rs_core::config::CriticEngine,
-    ) {
-        if matches!(engine, perl_lsp_rs_core::config::CriticEngine::Legacy)
-            && result.get("analyzerUsed").and_then(Value::as_str) == Some("builtin")
-        {
-            self.notify_critic_external_unavailable();
-        }
-    }
-
     /// Run `perl.runCritic` for an open document through
     /// [`NativeCriticService::analyze`] (#6969).
     ///
@@ -2096,7 +2097,9 @@ impl LspServer {
         &self,
         arguments: &[Value],
     ) -> Option<Result<Option<Value>, JsonRpcError>> {
+        use crate::execute_command::ExecuteCommandProvider;
         use crate::features::diagnostics::PullCriticOutcome;
+        use perl_lsp_rs_core::tooling::perl_critic::NativeCriticRunCompleteness;
 
         let raw_target = arguments.first()?.as_str()?;
         // Same argument-length rejection as the provider disk path
@@ -2311,9 +2314,13 @@ impl LspServer {
         let outcome = crate::features::diagnostics::PullDiagnosticsProvider::new()
             .critic_outcome_for_document(&lsp_uri, &doc.text, &context, Some(&doc));
 
-        let findings = match outcome {
-            PullCriticOutcome::Current(findings) if document_is_current() => findings,
-            PullCriticOutcome::Withheld { cancelled: true } => {
+        let (rows, completeness) = match outcome {
+            PullCriticOutcome::Current { rows, completeness } if document_is_current() => {
+                (rows, completeness)
+            }
+            PullCriticOutcome::Withheld {
+                completeness: NativeCriticRunCompleteness::Cancelled,
+            } => {
                 return stale_result(
                     "cancelled",
                     "native critic run is not publishable for current text",
@@ -2322,7 +2329,7 @@ impl LspServer {
             PullCriticOutcome::NotEvaluated => {
                 return stale_result("stale", "open document parse produced no AST");
             }
-            PullCriticOutcome::Current(_) | PullCriticOutcome::Withheld { cancelled: false } => {
+            PullCriticOutcome::Current { .. } | PullCriticOutcome::Withheld { .. } => {
                 return stale_result(
                     "stale",
                     "native critic run is not publishable for current text",
@@ -2330,11 +2337,73 @@ impl LspServer {
             }
         };
 
-        // Each row is exactly the one the pull report shows for the finding
-        // (code, message, position); severity and explanation stay the
-        // finding's native Critic values.
-        let violations: Vec<Value> = findings
-            .iter()
+        Some(Ok(Some(ExecuteCommandProvider::native_critic_command_result(
+            &completeness,
+            Self::critic_command_violations(&rows, &display_file),
+        ))))
+    }
+
+    /// Run `perl.runCritic` for a file that is not open.
+    ///
+    /// The disk text goes through the same pull-diagnostics composition as an
+    /// open buffer ([`Self::run_critic_for_open_document`]), so one source is
+    /// reported under the same rule codes, messages and positions whether or
+    /// not it is open (#6969). Path admission and the owning folder's accepted
+    /// policy stay with the provider.
+    fn run_critic_for_unopened_file(
+        &self,
+        provider: &crate::execute_command::ExecuteCommandProvider,
+        arguments: &[Value],
+    ) -> Result<Value, JsonRpcError> {
+        use crate::execute_command::{CriticTarget, ExecuteCommandProvider};
+        use crate::features::diagnostics::{PullCriticOutcome, PullDiagnosticsProvider};
+
+        let failed = |error: String| execute_command_error("perl.runCritic", error);
+        let path = match provider.resolve_critic_target(arguments).map_err(failed)? {
+            CriticTarget::File(path) => path,
+            CriticTarget::Unavailable(result) => return Ok(result),
+        };
+        let uri = url::Url::from_file_path(&path)
+            .map_err(|()| failed(format!("Path has no file URI: {}", path.display())))?
+            .to_string();
+        let lsp_uri = uri
+            .parse::<lsp_types::Uri>()
+            .map_err(|error| failed(format!("Path has no valid file URI: {error}")))?;
+        let content = crate::util::read_text_file_with_encoding(&path)
+            .map_err(|error| failed(format!("Failed to read file: {error}")))?;
+
+        let mut context = self.pull_diagnostics_orchestrator.build_context(self, &uri)?;
+        // The provider matches folders by canonical path, so a folder
+        // registered through a symlink still owns this canonical target.
+        if let Some(snapshot) = provider.accepted_critic_snapshot_for(&path) {
+            context.accepted_critic_snapshot = snapshot;
+        }
+
+        match PullDiagnosticsProvider::new()
+            .critic_outcome_for_document(&lsp_uri, &content, &context, None)
+        {
+            PullCriticOutcome::Current { rows, completeness } => {
+                Ok(ExecuteCommandProvider::native_critic_command_result(
+                    &completeness,
+                    Self::critic_command_violations(&rows, &path.to_string_lossy()),
+                ))
+            }
+            PullCriticOutcome::Withheld { completeness } => {
+                Ok(ExecuteCommandProvider::native_critic_command_result(&completeness, Vec::new()))
+            }
+            // The parser produced no tree: the provider reports the syntax error.
+            PullCriticOutcome::NotEvaluated => provider.run_native_critic(&path).map_err(failed),
+        }
+    }
+
+    /// Command rows for Critic findings, each exactly as the pull report shows
+    /// it (code, message, position); severity and explanation stay the
+    /// finding's native Critic values.
+    fn critic_command_violations(
+        rows: &[crate::features::diagnostics::PullCriticRow],
+        display_file: &str,
+    ) -> Vec<Value> {
+        rows.iter()
             .map(|row| {
                 let policy = match &row.shown.code {
                     Some(lsp_types::NumberOrString::String(code)) => code.clone(),
@@ -2351,15 +2420,7 @@ impl LspServer {
                     "file": display_file
                 })
             })
-            .collect();
-
-        let violation_count = violations.len();
-        Some(Ok(Some(json!({
-            "status": "success",
-            "violations": violations,
-            "violationCount": violation_count,
-            "analyzerUsed": "native"
-        }))))
+            .collect()
     }
 
     /// Handle execute command request
@@ -2424,28 +2485,42 @@ impl LspServer {
             }
 
             // Snapshot the critic config under a short-lived lock (not held across
-            // the workspace_config lock below) so `perl.runCritic` (engine Native)
+            // the workspace_config lock below) so `perl.runCritic`
             // reports the same rule set as the editor's on-type native pull
             // diagnostics.
-            let (critic_engine, native_profile, native_include, native_exclude, native_severity) = {
+            let (
+                native_profile,
+                native_include,
+                native_exclude,
+                native_severity,
+                accepted_critic_config,
+            ) = {
                 let config = self.config.lock();
+                // #6969: clone the live config in the same single read so
+                // the provider can capture the accepted critic snapshot at
+                // request time, for the workspace root that owns the
+                // target file. The unopened-file `perl.runCritic` route
+                // then evaluates through `NativeCriticService` under the
+                // #8253 accepted state (including `Disabled` and per-root
+                // policy) instead of rebuilding policy from raw siblings.
+                let accepted_critic_config = config.clone();
                 (
-                    config.critic_engine,
                     config.native_critic_profile.clone(),
                     config.native_critic_include.clone(),
                     config.native_critic_exclude.clone(),
                     config.perlcritic_severity,
+                    accepted_critic_config,
                 )
             };
             let provider = ExecuteCommandProvider::with_workspace_roots(workspace_roots)
                 .with_workspace_config(self.workspace_config.lock().clone())
-                .with_critic_engine(critic_engine)
                 .with_native_critic_config(
                     native_profile,
                     native_include,
                     native_exclude,
                     native_severity,
-                );
+                )
+                .with_accepted_critic_config(accepted_critic_config);
 
             match command {
                 // Keep existing test commands for backward compatibility
@@ -2547,36 +2622,13 @@ impl LspServer {
                 | "perl.debugTests"
                 | "perl.debugTestFile"
                 | "perl.explainProviderDecision" => {
-                    match provider.execute_command(command, arguments) {
-                        Ok(result) => {
-                            if command == "perl.runCritic" {
-                                self.note_critic_command_fallback(&result, critic_engine);
-                            }
-                            return Ok(Some(result));
-                        }
-                        Err(e) => {
-                            // Return proper JSON-RPC error according to LSP 3.17 specification
-                            let error_code = if e.contains("Missing") || e.contains("argument") {
-                                -32602 // InvalidParams
-                            } else if e.contains("Unknown command") {
-                                -32601 // MethodNotFound
-                            } else if e.contains("Path traversal") || e.contains("security") {
-                                -32603 // InternalError (security)
-                            } else {
-                                -32603 // InternalError (general)
-                            };
-
-                            return Err(JsonRpcError {
-                                code: error_code,
-                                message: format!("Execute command failed: {}", e),
-                                data: Some(json!({
-                                    "command": command,
-                                    "errorType": "executeCommand",
-                                    "originalError": e
-                                })),
-                            });
-                        }
+                    if command == "perl.runCritic" {
+                        return self.run_critic_for_unopened_file(&provider, &arguments).map(Some);
                     }
+                    return provider
+                        .execute_command(command, arguments)
+                        .map(Some)
+                        .map_err(|error| execute_command_error(command, error));
                 }
                 // Debug file: validate path and launch perl -d
                 "perl.debugFile" => {

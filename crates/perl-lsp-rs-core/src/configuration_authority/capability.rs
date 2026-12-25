@@ -184,7 +184,6 @@ fn validate_row(
                     | ConfigConsumer::AiScheduler
                     | ConfigConsumer::BoundedExecution
                     | ConfigConsumer::ResultCaps
-                    | ConfigConsumer::LegacyCritic
                     | ConfigConsumer::SaveFormatting
                     | ConfigConsumer::ExternalFormatter
                     | ConfigConsumer::PerlToolchain

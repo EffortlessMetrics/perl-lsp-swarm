@@ -612,7 +612,7 @@ fn pull_document_result_id_roundtrip_with_config_supersession() -> TestResult {
     let server = fresh_server();
     let uri = "file:///plsw_7480_roundtrip.pl";
 
-    server.test_configure_perlcritic(true, 3, None);
+    server.test_configure_perlcritic(true, 3);
     server.test_apply_did_open(uri, "my $x = 1;\n", 1)?;
 
     let first = server.test_handle_document_diagnostic(Some(json!({
@@ -642,7 +642,7 @@ fn pull_document_result_id_roundtrip_with_config_supersession() -> TestResult {
     );
 
     // Behavior-bearing configuration movement over identical bytes.
-    server.test_configure_perlcritic(true, 4, None);
+    server.test_configure_perlcritic(true, 4);
     let superseded = server.test_handle_document_diagnostic(Some(json!({
         "textDocument": { "uri": uri },
         "previousResultId": id_a,

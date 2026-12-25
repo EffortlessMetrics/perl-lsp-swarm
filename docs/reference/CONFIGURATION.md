@@ -45,8 +45,7 @@ include_paths = ["lib", "local/lib/perl5"]
 # perlcritic_severity = 3  # 1 = least severe (reports more), 5 = most severe (reports less)
 
 [critic]
-# native = Rust rules; legacy/perlcritic/external = Perl::Critic-compatible shell-out
-# engine = "native"
+# The critic is built in; the perlcritic program is never run.
 # profile = "recommended"
 
 [formatting]
@@ -216,50 +215,29 @@ code .
 
 ### Enable critic diagnostics
 
-Critic diagnostics are opt-in. The default engine is the legacy
-Perl::Critic-compatible path, which runs `perlcritic` on every open file and
-shows violations as diagnostics. The native engine uses the Rust-native critic
-rule registry instead.
+Critic diagnostics are on by default. They come from the built-in Rust-native
+critic, so `perlcritic` does not need to be installed and is never run.
 
-**Legacy requirements**: `perlcritic` must be installed and on `$PATH`:
-
-```bash
-cpanm Perl::Critic
-which perlcritic   # verify
-```
-
-**Enable via `.perl-lsp.toml`** (team-wide):
+**Configure via `.perl-lsp.toml`** (team-wide):
 
 ```toml
 [diagnostics]
 perlcritic = true
 perlcritic_severity = 3   # 1 = least severe (reports more), 5 = most severe (reports less)
-```
-
-To use native critic diagnostics instead of shelling out:
-
-```toml
-[diagnostics]
-perlcritic = true
-perlcritic_severity = 3
 
 [critic]
-engine = "native"
 profile = "recommended"
 exclude = ["native.documentation.require_pod_sections"]
 ```
 
-**Enable via editor settings** (personal preference):
+**Configure via editor settings** (personal preference):
 
 ```json
 {
   "perl": {
-    "perlcritic": {
-      "enabled": true,
-      "severity": 3
-    },
     "critic": {
-      "engine": "native",
+      "enabled": true,
+      "severity": 3,
       "profile": "recommended",
       "exclude": ["native.documentation.require_pod_sections"]
     }
@@ -272,28 +250,14 @@ Native critic `include` and `exclude` lists use native rule IDs such as
 When `include` is non-empty, only listed native IDs run inside the selected
 profile. `exclude` removes native IDs from the selected profile.
 
-**Use a custom `.perlcriticrc` profile**:
+**Move from a `.perlcriticrc` profile**: Perl LSP does not load `.perlcriticrc`.
+Run `perllsp --perlcritic-compat-report .perlcriticrc` to see which policies have
+native rules and to get a suggested `[critic]` block. In this repository,
+`cargo xtask native-tooling perlcritic-compat --profile .perlcriticrc` writes the
+same report as a JSON/Markdown receipt.
 
-```json
-{
-  "perl": {
-    "perlcritic": {
-      "enabled": true,
-      "severity": 2,
-      "profile": "${workspaceFolder}/.perlcriticrc"
-    },
-    "critic": {
-      "engine": "legacy"
-    }
-  }
-}
-```
-
-When `profile` is not set, the legacy engine lets perlcritic auto-discover
-`.perlcriticrc` in the workspace root. Use
-`perllsp --perlcritic-compat-report .perlcriticrc` for an installed-binary
-migration check, or `cargo xtask native-tooling perlcritic-compat --profile
-.perlcriticrc` when you need a JSON/Markdown receipt in this repository.
+The retired `engine` values `legacy`, `perlcritic`, and `external` have no
+effect; the server warns once and runs the native critic.
 
 **Severity levels**:
 
@@ -388,9 +352,8 @@ perllsp --check-project lib/
 perllsp --check-project .
 ```
 
-For a project that also uses critic checks in CI, use the `perl.perlcritic`
-settings. Add `perl.critic.engine = "native"` when
-the project is ready for native critic diagnostics:
+For a project that also uses critic checks in CI, use the `perl.critic`
+settings:
 
 ```json
 {
@@ -398,12 +361,9 @@ the project is ready for native critic diagnostics:
     "workspace": {
       "useSystemInc": false
     },
-    "perlcritic": {
+    "critic": {
       "enabled": true,
       "severity": 3
-    },
-    "critic": {
-      "engine": "native"
     }
   }
 }
@@ -421,7 +381,7 @@ Every `.perl-lsp.toml` setting has a VSCode `settings.json` counterpart. The tab
 | `[perl] version = "5.38"` | — | No LSP equivalent yet; TOML only |
 | `[diagnostics] perlcritic = true` | `"perlcritic": {"enabled": true}` | |
 | `[diagnostics] perlcritic_severity = 3` | `"perlcritic": {"severity": 3}` | Note: LSP key is `severity`, not `perlcritic_severity` |
-| `[critic] engine = "native"` | `"critic": {"engine": "native"}` | Use `"legacy"` or `"external"` for Perl::Critic shell-out compatibility |
+| `[critic] engine = "native"` | `"critic": {"engine": "native"}` | `native` is the only engine; retired external values have no effect |
 | `[critic] profile = "recommended"` | `"critic": {"profile": "recommended"}` | Lower-noise native rule bundle |
 | `[formatting] enabled = true` | `"formatting": {"enabled": true}` | |
 | `[formatting] engine = "native"` | `"formatting": {"engine": "native"}` | Generic LSP settings accept native or off; external-perltidy is project-only |
@@ -456,7 +416,7 @@ Every `.perl-lsp.toml` setting has a VSCode `settings.json` counterpart. The tab
       "severity": 3
     },
     "critic": {
-      "engine": "legacy"
+      "engine": "native"
     },
     "telemetry": {
       "enabled": false
@@ -535,7 +495,7 @@ perllsp --features-json --feature-profile production | python3 -m json.tool
 ### Critic shows no diagnostics
 
 1. Confirm `perlcritic = true` is set or unset. Set `perlcritic = false` only when you want critic diagnostics disabled.
-2. Check the engine. The default native engine does not require Perl::Critic. With `[critic].engine = "legacy"` or `"external"`, confirm `perlcritic` is installed: `which perlcritic && perlcritic --version`.
+2. Check that `[critic].profile`, `include`, and `exclude` hold valid native names. A misspelled `engine` or `profile` rejects the whole critic configuration.
 3. Check the native profile. `recommended` is lower-noise; `strict` enables the full native rule surface.
 4. Check the severity. Severity 1 reports the broadest set; severity 5 restricts output to only the most severe diagnostics.
 

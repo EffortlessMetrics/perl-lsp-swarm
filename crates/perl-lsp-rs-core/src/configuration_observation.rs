@@ -1727,7 +1727,7 @@ mod tests {
         let populate_first = |draft: &mut ConfigurationObservationDraft| {
             must_with(
                 draft.expect_canonical_fields(&[
-                    "critic.engine",
+                    "critic.profile",
                     "formatting.tabs",
                     "telemetry.enabled",
                 ]),
@@ -1751,8 +1751,8 @@ mod tests {
             );
             must_with(
                 draft.record_present(
-                    ObservedFieldIdentity::canonical("critic.engine"),
-                    NormalizedValue::Text("native".to_string()),
+                    ObservedFieldIdentity::canonical("critic.profile"),
+                    NormalizedValue::Text("recommended".to_string()),
                     None,
                 ),
                 "records",
@@ -1763,14 +1763,14 @@ mod tests {
                 draft.expect_canonical_fields(&[
                     "telemetry.enabled",
                     "formatting.tabs",
-                    "critic.engine",
+                    "critic.profile",
                 ]),
                 "known rows",
             );
             must_with(
                 draft.record_present(
-                    ObservedFieldIdentity::canonical("critic.engine"),
-                    NormalizedValue::Text("native".to_string()),
+                    ObservedFieldIdentity::canonical("critic.profile"),
+                    NormalizedValue::Text("recommended".to_string()),
                     None,
                 ),
                 "records",
@@ -2576,7 +2576,7 @@ mod tests {
             },
         )?;
         let empty_optional = project.record_present(
-            ObservedFieldIdentity::canonical("critic.legacy_profile"),
+            ObservedFieldIdentity::canonical("formatting.profile"),
             NormalizedValue::Text(String::new()),
             None,
         );
@@ -2591,7 +2591,7 @@ mod tests {
         // the Absent disposition instead of an empty string.
         project
             .record_present(
-                ObservedFieldIdentity::canonical("critic.legacy_profile"),
+                ObservedFieldIdentity::canonical("formatting.profile"),
                 NormalizedValue::Text("legacy".to_string()),
                 None,
             )

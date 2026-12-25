@@ -5,13 +5,12 @@
 //! Acceptance criteria:
 //! - Server MUST start and accept `initialize`.
 //! - `textDocument/didOpen` MUST succeed.
-//! - Server MUST NOT crash when it tries to run perlcritic and fails.
+//! - Server MUST NOT crash when perlcritic is not installed.
 //! - Server must remain responsive after the diagnostic pass.
 //! - The missing perlcritic MUST be explicitly silent in the default session:
 //!   no `window/showMessage` or `window/logMessage` may name perlcritic. The
-//!   default critic engine is the in-process native critic
-//!   (`ServerConfig::critic_engine` defaults to `CriticEngine::Native`), which
-//!   never probes for a `perlcritic` binary, so a popup naming the tool would
+//!   critic is the in-process native critic (#9068), which never probes for a
+//!   `perlcritic` binary, so a popup naming the tool would
 //!   be a regression that forces a deliberate decision.
 //!
 //! # Environment note

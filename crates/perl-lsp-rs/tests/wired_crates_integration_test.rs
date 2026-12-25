@@ -164,22 +164,6 @@ fn test_wired_formatting_types_accessible() {
 }
 
 // ---------------------------------------------------------------------------
-// perl-lsp-critic-parser
-// ---------------------------------------------------------------------------
-
-/// Critic output parser must be reachable and parse valid output.
-#[test]
-fn test_wired_critic_parser_parses_output() {
-    use perl_lsp_rs_core::critic_parser::parse_perlcritic_output;
-    // Canonical Perl::Critic colon-delimited format: file:line:col:severity:policy:message
-    let output = "test.pl:1:1:5:TestingAndDebugging::RequireUseStrict:no strict\n";
-    let lines = parse_perlcritic_output(output);
-    assert_eq!(lines.len(), 1, "should parse one critic violation");
-    assert_eq!(lines[0].line, 1);
-    assert_eq!(lines[0].severity, 5);
-}
-
-// ---------------------------------------------------------------------------
 // perl-lsp-import-management
 // ---------------------------------------------------------------------------
 

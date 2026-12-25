@@ -5,8 +5,7 @@
 //! end-to-end through a mock subprocess runtime. That production path no longer
 //! exists: after the #9062 cutover, push, document-pull and workspace-pull
 //! diagnostics all route from the accepted `EffectiveCriticState` through
-//! `NativeCriticService`, and no diagnostic transport can launch `perlcritic`
-//! or select `BuiltInAnalyzer`.
+//! `NativeCriticService`, and no diagnostic transport can launch `perlcritic`.
 //!
 //! The external-compatibility assertions those tests carried belong to the
 //! repository conformance harness, which still owns real Perl::Critic
@@ -14,8 +13,8 @@
 //! negative: a deprecated `legacy` / `external` / `perlcritic` engine value is
 //! inert migration input and cannot change the evaluator.
 //!
-//! Retirement of the raw settings themselves is #9072; deletion of the residual
-//! `CriticEngine` / analyzer architecture is #9068. Neither is claimed here.
+//! #9068 deleted the external and `BuiltInAnalyzer` engines, so the value is now
+//! only recognized to be reported and ignored.
 //!
 //! Requires the `expose_lsp_test_api` feature and a non-WASM target.
 //!
@@ -27,17 +26,24 @@
 #![allow(clippy::expect_used)]
 
 use perl_lsp::LspServer;
-use perl_lsp_rs_core::config::CriticEngine;
 use serde_json::json;
 
 /// A source that a real Perl::Critic run would have flagged, so an armed
 /// subprocess would be visible in the output.
 const SOURCE: &str = "my $path = 'f.txt';\nsystem($path);\nopen(FH, '<', 'f.txt');\n";
 
-fn server_with_engine(engine: CriticEngine, uri: &str) -> LspServer {
+fn server_with_engine(engine: &str, uri: &str) -> LspServer {
     let server = LspServer::new();
-    server.test_configure_critic_engine(engine);
-    server.test_configure_perlcritic(true, 3, None);
+    // Pull diagnostics need the position encoding negotiated by `initialize`.
+    server
+        .test_handle_initialize_dispatch(Some(json!({
+            "processId": null,
+            "rootUri": null,
+            "capabilities": {}
+        })))
+        .expect("initialize should succeed");
+    server.test_apply_project_critic_engine(engine);
+    server.test_configure_perlcritic(true, 3);
     server.test_configure_native_critic_profile("strict");
     server
         .test_handle_did_open(Some(json!({
@@ -52,7 +58,7 @@ fn server_with_engine(engine: CriticEngine, uri: &str) -> LspServer {
     server
 }
 
-fn document_pull_text(engine: CriticEngine, uri: &str) -> String {
+fn document_pull_text(engine: &str, uri: &str) -> String {
     let server = server_with_engine(engine, uri);
     let report = server
         .test_handle_document_diagnostic(Some(json!({ "textDocument": { "uri": uri } })))
@@ -61,7 +67,7 @@ fn document_pull_text(engine: CriticEngine, uri: &str) -> String {
     report.to_string()
 }
 
-fn workspace_pull_text(engine: CriticEngine, uri: &str) -> String {
+fn workspace_pull_text(engine: &str, uri: &str) -> String {
     let server = server_with_engine(engine, uri);
     let report = server
         .test_handle_workspace_diagnostic(Some(json!({ "previousResultIds": [] })))
@@ -93,13 +99,13 @@ fn assert_no_external_rows(text: &str, transport: &str) {
 
 #[test]
 fn deprecated_engine_cannot_arm_the_subprocess_on_document_pull() {
-    let text = document_pull_text(CriticEngine::Legacy, "file:///deprecated_doc_pull.pl");
+    let text = document_pull_text("legacy", "file:///deprecated_doc_pull.pl");
     assert_no_external_rows(&text, "document pull");
 }
 
 #[test]
 fn deprecated_engine_cannot_arm_the_subprocess_on_workspace_pull() {
-    let text = workspace_pull_text(CriticEngine::Legacy, "file:///deprecated_ws_pull.pl");
+    let text = workspace_pull_text("legacy", "file:///deprecated_ws_pull.pl");
     assert_no_external_rows(&text, "workspace pull");
 }
 
@@ -110,8 +116,8 @@ fn deprecated_engine_cannot_arm_the_subprocess_on_workspace_pull() {
 #[test]
 fn deprecated_engine_value_does_not_change_document_pull_output() {
     let uri = "file:///deprecated_engine_equivalence.pl";
-    let deprecated = document_pull_text(CriticEngine::Legacy, uri);
-    let native = document_pull_text(CriticEngine::Native, uri);
+    let deprecated = document_pull_text("legacy", uri);
+    let native = document_pull_text("native", uri);
     assert_eq!(
         deprecated, native,
         "a deprecated raw engine value must not change document-pull output"
@@ -121,8 +127,8 @@ fn deprecated_engine_value_does_not_change_document_pull_output() {
 #[test]
 fn deprecated_engine_value_does_not_change_workspace_pull_output() {
     let uri = "file:///deprecated_engine_equivalence_ws.pl";
-    let deprecated = workspace_pull_text(CriticEngine::Legacy, uri);
-    let native = workspace_pull_text(CriticEngine::Native, uri);
+    let deprecated = workspace_pull_text("legacy", uri);
+    let native = workspace_pull_text("native", uri);
     assert_eq!(
         deprecated, native,
         "a deprecated raw engine value must not change workspace-pull output"
@@ -133,7 +139,7 @@ fn deprecated_engine_value_does_not_change_workspace_pull_output() {
 /// the assertions above cannot pass merely because nothing ran.
 #[test]
 fn the_native_service_still_produces_rows_on_document_pull() {
-    let text = document_pull_text(CriticEngine::Native, "file:///native_still_runs.pl");
+    let text = document_pull_text("native", "file:///native_still_runs.pl");
     assert!(
         text.contains("native."),
         "the native service must still supply rows through document pull; got: {text}"

@@ -406,11 +406,8 @@ impl NativeCriticService {
 
         let critic_config = CriticConfig {
             severity: accepted.severity_threshold,
-            profile: None,
-            theme: None,
             include: accepted.include.clone(),
             exclude: accepted.exclude.clone(),
-            ..CriticConfig::default()
         };
         // #7286: when the caller offered a generation-owned analysis, share
         // its pragma/scope facts into the rule context — but only after the
@@ -911,25 +908,5 @@ mod tests {
         assert!(partial.is_publishable(), "partial rows are real values");
         assert!(!NativeCriticRunCompleteness::NotReady.is_publishable());
         assert!(!NativeCriticRunCompleteness::InstrumentFailure.is_publishable());
-    }
-
-    #[test]
-    fn service_result_carries_no_engine_or_external_process_surface() {
-        // The accepted state family cannot represent an engine, executable, or
-        // profile path; the fingerprint of a contaminated raw configuration
-        // equals a clean one because derivation ignores those fields (#8253).
-        use crate::config::{CriticEngine, ServerConfig};
-
-        let clean = ServerConfig::default();
-        let contaminated = ServerConfig {
-            critic_engine: CriticEngine::Legacy,
-            perlcritic_profile: Some("/discovered/.perlcriticrc".to_string()),
-            ..ServerConfig::default()
-        };
-
-        assert_eq!(
-            clean.effective_critic_state(Some("root")).fingerprint(),
-            contaminated.effective_critic_state(Some("root")).fingerprint()
-        );
     }
 }

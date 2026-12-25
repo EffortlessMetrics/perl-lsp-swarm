@@ -358,7 +358,6 @@ RUST_TEST_THREADS=4 cargo test -p perl-lsp-rs              # High-performance de
 ```bash
 # Optional external dependencies for compatibility adapters
 export PERLTIDY_PATH="/usr/local/bin/perltidy"      # explicit external formatter mode
-export PERLCRITIC_PATH="/usr/local/bin/perlcritic"  # explicit legacy critic mode
 
 # Override adaptive test timeouts
 LSP_TEST_TIMEOUT_MS=20000 cargo test -p perl-lsp-rs
@@ -370,17 +369,17 @@ LSP_TEST_ECHO_STDERR=1 cargo test -p perl-lsp-rs -- --nocapture
 
 ### LSP executeCommand Integration (*Diataxis: How-to Guide* - Execute command usage)
 
-The LSP server supports `workspace/executeCommand` with native critic analysis,
-legacy perlcritic compatibility, and advanced code actions.
+The LSP server supports `workspace/executeCommand` with native critic analysis
+and advanced code actions.
 
 #### perl.runCritic Command Usage
 
-**Native Critic and Legacy Compatibility Overview** (*Diataxis: Explanation* - Architecture design):
+**Native Critic Overview** (*Diataxis: Explanation* - Architecture design):
 
-The normal diagnostic path uses the native critic engine by default. The
-`perl.runCritic` execute command still supports legacy compatibility behavior,
-but external `perlcritic` should be treated as an explicit adapter rather than
-the default editor path.
+`perl.runCritic` runs the same built-in native critic as the editor's
+diagnostics. It never runs the external `perlcritic` program.
+Each finding has the code, message and position the editor shows for it, whether
+or not the file is open.
 
 **Basic Usage** (*Diataxis: Tutorial* - Getting started with code quality analysis):
 ```bash
@@ -394,7 +393,7 @@ cargo test -p perl-lsp-rs --test lsp_execute_command_tests
 cargo test -p perl-lsp-rs native_critic_engine --profile agent --locked --lib -- --nocapture
 
 # Test execute-command critic behavior in the core provider
-cargo test -p perl-lsp-rs test_execute_command_run_critic_builtin --lib
+cargo test -p perl-lsp-rs test_execute_command_run_critic --lib
 
 # Test with missing files (error handling)
 cargo test -p perl-lsp-rs test_execute_command_run_critic_missing_file --lib
@@ -409,23 +408,7 @@ perlcritic = true
 perlcritic_severity = 3
 
 [critic]
-engine = "native"
 profile = "recommended"
-```
-
-**External Perlcritic Compatibility Setup**:
-```bash
-# Install perlcritic only when exact legacy policy output is required
-sudo apt-get install perlcritic         # Ubuntu/Debian
-brew install perl-critic                # macOS
-cpan Perl::Critic                      # CPAN installation
-
-# Verify perlcritic availability
-which perlcritic                        # Should return path if installed
-perlcritic --version                    # Check version
-
-# Test external analyzer detection
-cargo test -p perl-lsp-rs test_command_exists_behavior --profile agent --locked --lib -- --nocapture
 ```
 
 **Native Critic Capabilities** (*Diataxis: Reference* - Policy coverage):
@@ -444,31 +427,17 @@ cargo test -p perl-lsp-rs test_command_exists_behavior --profile agent --locked 
 |---------------|-----------|---------------|-----------------|--------------|
 | Native critic | <10KB | <0.1s | Recommended native profile | 100% availability |
 | Native critic | <100KB | <0.3s | Recommended native profile | Parse-error resilient |
-| External perlcritic | <10KB | <0.5s | Legacy policy catalog | Explicit compatibility mode |
-| External perlcritic | <100KB | <1.5s | Legacy policy catalog | Configurable severity |
 
 **Troubleshooting** (*Diataxis: How-to Guide* - Common issues and solutions):
-
-**Issue: External perlcritic not found in legacy mode**
-```bash
-# Problem: explicit legacy compatibility mode cannot launch perlcritic
-# Solution: use native critic, or install perlcritic and verify PATH
-which perlcritic || echo "perlcritic not found in PATH"
-echo $PATH | grep -o '/usr/local/bin\|/usr/bin\|/opt/perl/bin'
-
-# Alternative: use the native critic path
-cargo test -p perl-lsp-rs test_execute_command_run_critic_builtin --profile agent --locked --lib -- --nocapture
-```
 
 **Issue: Analysis timeout or slow performance**
 ```bash
 # Problem: Large files cause timeout
 # Solution: Verify file size and complexity
 wc -l your_file.pl                     # Check line count
-time perlcritic your_file.pl           # Test external tool directly
 
 # Native critic performance validation
-cargo test -p perl-lsp-rs test_run_builtin_critic_with_valid_file --profile agent --locked --lib -- --nocapture
+cargo test -p perl-lsp-rs public_critic_reports_native_findings --profile agent --locked --lib -- --nocapture
 ```
 
 **Issue: Parse errors prevent analysis**
@@ -476,7 +445,7 @@ cargo test -p perl-lsp-rs test_run_builtin_critic_with_valid_file --profile agen
 # Problem: Syntax errors stop analysis
 # Solution: Native critic keeps executeCommand isolated from parser failures
 perl -c your_file.pl                   # Check syntax separately
-cargo test -p perl-lsp-rs test_execute_command_run_critic_builtin --profile agent --locked --lib -- --nocapture
+cargo test -p perl-lsp-rs test_execute_command_run_critic --profile agent --locked --lib -- --nocapture
 ```
 
 **Integration with LSP Diagnostics** (*Diataxis: How-to Guide* - Diagnostic workflow):
@@ -509,19 +478,20 @@ cargo test -p perl-lsp-rs --test lsp_performance_tests -- test_execute_command_l
   "jsonrpc": "2.0",
   "id": 1,
   "result": {
-    "success": true,
+    "status": "success",
     "violations": [
       {
-        "policy": "Subroutines::RequireFinalReturn",
-        "severity": "medium",
-        "message": "Subroutine does not end with explicit return",
-        "line": 15,
-        "column": 1
+        "policy": "PL100",
+        "description": "Consider adding 'use strict;' for better error checking\nSuggestion: Add 'use strict;' at the top of the file",
+        "explanation": "Always use strict to catch common mistakes",
+        "severity": 3,
+        "line": 1,
+        "column": 1,
+        "file": "/path/to/file.pl"
       }
     ],
-    "analyzer_used": "external",
-    "execution_time": "0.125s",
-    "file_path": "/path/to/file.pl"
+    "violationCount": 1,
+    "analyzerUsed": "native"
   }
 }
 ```
@@ -544,7 +514,7 @@ cargo test -p perl-lsp-rs --test lsp_behavioral_tests -- test_execute_command_de
 - ✅ `perl.runFile` - Execute single Perl file with output capture
 - ✅ `perl.runTestSub` - Execute specific test subroutine with isolation
 - ✅ `perl.debugTests` - Debug test execution with breakpoint support
-- ✅ `perl.runCritic` - Native critic analysis with explicit Perl::Critic compatibility
+- ✅ `perl.runCritic` - Native critic analysis; never runs `perlcritic`
 - ✅ `perl.explainProviderDecision` - Return a structured provider decision explanation, a user-readable `user_message`, and a local `copyable_payload` for bug reports. The v1 command is conservative: it attaches current provider-matrix receipt anchors for known surfaces, includes the additive `provider_decision.v1` schema version, preserves caller-provided receipt/scenario IDs, accepts an optional object-valued `request_receipt` for request-local bug reports, and accepts an optional typed `request_id` selector for the latest matching references runtime receipt. Numeric and string selectors are distinct; a selector with no matching latest receipt (including a provider trace without a recorded request ID) returns no request evidence, and cannot be combined with a caller-supplied `request_receipt`. It normalizes attached receipts with shared fallback/source-backed/dynamic-boundary fields while preserving provider-specific fields, redacts workspace roots to class/hash metadata in the copyable payload, can replay persisted provider-local request receipts for covered live rename and refactor proof surfaces, and returns a low-confidence `missing_fact` / `no_result` fallback for unknown surfaces. Latest-only selection does not guarantee identity across reused request IDs or bind a receipt to every accepted-state or terminal-response identity.
 - ✅ `perl.workspaceTrustReport` - Return a read-only workspace trust report from current server state, including workspace roots, module-resolution configuration, advisory setup hints, the perldoc oracle contract, sanitized caller-supplied VS Code DAP/perldoc runtime state, launch-configuration/module-path counts and path classes, subprocess probe boundaries, index status, support tiers, provider-decision trace keys, and the report claim boundary. It does not copy raw launch paths, run perldoc, start DAP, inspect debug-session internals, probe Perl, refresh parser receipts, or promote provider support tiers.
 - ✅ `perl.agentContext` - Return a read-only agent orientation envelope containing the workspace trust report, current advertised custom command IDs, and pointers to existing setup-hint, explanation, and edit-preview commands. The standard LSP `arguments` property is optional: omit it or send `[]` for no client runtime state, or send one object to supply caller-owned runtime state. If initialization disables `lsp.execute_command`, `execute_commands` is empty and command-backed next actions are omitted for that session. It does not scan files, probe Perl, run perldoc, launch DAP, apply edits, or execute follow-up commands.

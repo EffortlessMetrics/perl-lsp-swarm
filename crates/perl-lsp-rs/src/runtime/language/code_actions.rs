@@ -1716,7 +1716,6 @@ mod tests {
     /// Build a server with one open document and the native critic armed.
     fn server_with_document(uri: &str) -> crate::runtime::LspServer {
         let server = crate::runtime::LspServer::new();
-        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
         server.test_configure_native_critic_profile("strict");
         server
             .test_handle_did_open(Some(json!({
@@ -3659,7 +3658,7 @@ unambiguous_builtin_alias_code("native.testing.require_use_strict")
         // Both rows are Harsh (= 3); threshold 5 must gate the quickfix off
         // exactly like the diagnostics plane's policy application.
         let server = LspServer::new();
-        server.test_configure_perlcritic(true, 5, None);
+        server.test_configure_perlcritic(true, 5);
         let uri = "file:///critic_parity_severity.pl";
         open_test_document(&server, uri, PARITY_DOC);
 
