@@ -113,7 +113,8 @@ pub fn parameter_hints_with_resolver(
     method_resolver: Option<&dyn Fn(&str) -> Option<Vec<String>>>,
 ) -> Vec<Value> {
     let mut output_function_args = HashSet::new();
-    let mut user_output_subs = HashSet::new();
+    let mut user_say_subs = false;
+    let mut declared_barewords = HashSet::new();
 
     walk_ast(ast, &mut |node| match &node.kind {
         NodeKind::FunctionCall { name, args } if output_builtin(name).is_some() => {
@@ -122,8 +123,14 @@ pub fn parameter_hints_with_resolver(
                 output_function_args.insert((line, character, name.clone()));
             }
         }
-        NodeKind::Subroutine { name: Some(name), .. } if output_builtin(name).is_some() => {
-            user_output_subs.insert(name.clone());
+        NodeKind::Subroutine { name: Some(name), .. } => {
+            if output_builtin(name) == Some(OutputBuiltin::Say) {
+                user_say_subs = true;
+            }
+            declared_barewords.insert(name.clone());
+        }
+        NodeKind::Use { module, args, .. } if module == "constant" => {
+            declared_barewords.extend(args.iter().filter(|arg| is_identifier(arg)).cloned());
         }
         _ => {}
     });
@@ -161,22 +168,25 @@ pub fn parameter_hints_with_resolver(
             let Some(kind) = output_builtin(method) else {
                 return;
             };
-            if !is_core_qualified(method) && user_output_subs.contains(method) {
+            // `print` and `printf` cannot be overridden, but without the `say`
+            // feature `say FH LIST` is an indirect call to a user `say`.
+            if kind == OutputBuiltin::Say && !is_core_qualified(method) && user_say_subs {
+                return;
+            }
+            if !object_is_proven_handle(object, args, &declared_barewords) {
                 return;
             }
 
             push_role_hint(&mut hints, method, "filehandle", 0, object, to_pos16, range);
             if kind == OutputBuiltin::Printf
                 && let Some(format) = args.first()
+                && !is_parenthesized_list(format)
             {
                 push_role_hint(&mut hints, method, "format", 1, format, to_pos16, range);
             }
         }
         NodeKind::FunctionCall { name, args } => {
             if output_builtin(name) != Some(OutputBuiltin::Printf) {
-                return;
-            }
-            if !is_core_qualified(name) && user_output_subs.contains(name) {
                 return;
             }
             let Some(format) = args.first() else {
@@ -209,6 +219,40 @@ fn output_builtin(name: &str) -> Option<OutputBuiltin> {
         "say" => Some(OutputBuiltin::Say),
         _ => None,
     }
+}
+
+/// The parser also builds `IndirectCall` for ordinary values that are not
+/// handles: a constant (`print USAGE;`, `print PI * 2;`) or a binary
+/// expression split at `*`, `+`, `-` or `%` (`print $a % $b;`). Admit the
+/// object as a handle only when nothing in the file says otherwise.
+fn object_is_proven_handle(object: &Node, args: &[Node], declared: &HashSet<String>) -> bool {
+    if let Some(first) = args.first()
+        && let NodeKind::Unary { op, .. } = &first.kind
+        && matches!(op.as_str(), "*" | "+" | "-" | "%" | "%{}" | "&")
+    {
+        return false;
+    }
+    match &object.kind {
+        NodeKind::Identifier { name } => {
+            if matches!(name.as_str(), "STDOUT" | "STDERR" | "STDIN") {
+                return true;
+            }
+            // A bare word with no list may be a constant from another
+            // module (`print INT_MAX;`); a word declared here is not a handle.
+            !args.is_empty() && !declared.contains(name)
+        }
+        _ => true,
+    }
+}
+
+fn is_parenthesized_list(node: &Node) -> bool {
+    matches!(&node.kind, NodeKind::ArrayLiteral { .. })
+}
+
+fn is_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn is_core_qualified(name: &str) -> bool {

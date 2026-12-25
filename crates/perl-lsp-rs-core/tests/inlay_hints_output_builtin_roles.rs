@@ -149,3 +149,66 @@ fn exact_output_roles_respect_the_requested_range() -> TestResult {
     assert!(labels(&included).contains(&"filehandle:"));
     Ok(())
 }
+
+#[test]
+fn values_parsed_as_indirect_objects_do_not_become_filehandles() -> TestResult {
+    // The parser also builds IndirectCall for these; Perl prints the value.
+    for source in [
+        r#"use constant USAGE => "usage"; print USAGE;"#,
+        r#"use constant { PI => 3, E => 2 }; print PI * 2;"#,
+        r#"print MAX + 1;"#,
+        r#"print $a % $b;"#,
+        r#"print INT_MAX;"#,
+        r#"sub banner { "x" } print banner "y";"#,
+    ] {
+        let ast = ast_for(source)?;
+        let hints = parameter_hints(&ast, &offset_position, None);
+        assert!(
+            !labels(&hints).contains(&"filehandle:"),
+            "{source:?} prints a value, not to a handle: {hints:#?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bareword_and_standard_handles_keep_their_role() -> TestResult {
+    for (source, handle) in [
+        (r#"print STDOUT;"#, "STDOUT"),
+        (r#"print FH $line;"#, "FH"),
+        (r#"my $fh = $out; print $fh "x";"#, "$fh"),
+    ] {
+        let ast = ast_for(source)?;
+        let hints = parameter_hints(&ast, &offset_position, None);
+        let start = source.rfind(handle).ok_or("handle not in source")? as u64;
+        assert_eq!(
+            positions_for_label(&hints, "filehandle:"),
+            vec![(0, start)],
+            "{source:?}: {hints:#?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_user_sub_named_print_does_not_hide_builtin_roles() -> TestResult {
+    // print and printf cannot be overridden, so the builtin still runs.
+    let source = r#"sub print { 1 } print STDERR "x"; printf $out "%s", $v;"#;
+    let ast = ast_for(source)?;
+    let hints = parameter_hints(&ast, &offset_position, None);
+    let actual = labels(&hints);
+    assert_eq!(actual.iter().filter(|label| **label == "filehandle:").count(), 2, "{hints:#?}");
+    assert!(actual.contains(&"format:"), "{hints:#?}");
+    Ok(())
+}
+
+#[test]
+fn parenthesized_printf_list_gets_no_format_role() -> TestResult {
+    let source = r#"printf STDERR ('%s', $x);"#;
+    let ast = ast_for(source)?;
+    let hints = parameter_hints(&ast, &offset_position, None);
+    let actual = labels(&hints);
+    assert!(actual.contains(&"filehandle:"), "{hints:#?}");
+    assert!(!actual.contains(&"format:"), "the format is inside the list: {hints:#?}");
+    Ok(())
+}
