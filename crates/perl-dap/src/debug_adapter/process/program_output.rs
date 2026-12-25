@@ -260,22 +260,39 @@ const PRELUDE: &str = r#"BEGIN {
 
     # Runs code as the current statement would: with its variables, `use strict`
     # and features. The program's own handlers don't see what goes wrong here.
-    # An eval inside package DB uses the scope of the code being debugged.
-    our (@dap_scope, $dap_code, $dap_ran);
-    my $scope = q{BEGIN {
-        ($^H, ${^WARNING_BITS}) = @DB::dap_scope[0, 1];
-        %^H = %{ $DB::dap_scope[2] || {} };
+    # An eval inside package DB uses the scope of the code being debugged. It has
+    # to compile the code each time, because `my` variables can be new ones. The
+    # strict and feature settings come from the code around `eval`, so there is a
+    # sub for each combination of them.
+    our ($dap_scope, $dap_code, $dap_ran, $dap_perldb);
+    my (%scopes, $run);
+    my $runner = q{package DB; sub {
+        BEGIN {
+            ($^H, ${^WARNING_BITS}) = @$DB::dap_scope[0, 1];
+            %^H = %{ $DB::dap_scope->[2] || {} };
+        }
+        eval $DB::dap_code;
     }};
-    my $evaluate = sub { undef $dap_ran; eval "$usercontext $scope \$DB::dap_ran = 1; $dap_code" };
+    my $evaluate = sub {
+        my $code = shift;
+        $dap_code = "(\$@, \$!, \$^E, \$,, \$/, \$\\, \$^W) = \@DB::saved; package $package;"
+            . " \$^P = \$DB::dap_perldb; \$DB::dap_ran = 1; $code";
+        undef $dap_ran;
+
+        # Perl would keep the text of every check for the debugger to show.
+        $dap_perldb = $^P;
+        local $^P = $^P & ~0x402;
+        &$run;
+    };
 
     # Decides about the breakpoints on the current line. Returns whether to stop.
-    *dap_hit = sub {
+    my $decide = sub {
         my $breakpoints = $armed{$filename}{$line} or return 0;
 
-        # The program must not notice that this ran. DB::eval saves these
-        # variables again afterwards.
+        # The program must not notice that this ran.
         my @program = @saved;
         my $status  = $?;
+        my @control = ($single, $trace, $^D);
         local $_ = $_;
         local $.;
         my $unavailable;
@@ -289,15 +306,17 @@ const PRELUDE: &str = r#"BEGIN {
             package DB::Caller;
             my @frame;
             while (@frame = caller $depth++) { last if $frame[3] eq 'DB::DB' }
-            @DB::dap_scope = ($frame[8] | 0x100, $closure_warnings, $frame[10]);
+            $DB::dap_scope = [$frame[8] | 0x100, $closure_warnings, $frame[10]];
         }
+        my $hints = $dap_scope->[2] || {};
+        $run = $scopes{ join "\0", $dap_scope->[0], map { ($_, defined $hints->{$_} ? $hints->{$_} : '') } sort keys %$hints }
+            ||= eval $runner;
         my @hits;
         for my $breakpoint (@$breakpoints) {
             my ($id, undef, $condition, $count, $message) = @$breakpoint;
             if (defined $condition) {
                 undef $unavailable;
-                $dap_code = qq{(do {\n$condition\n}) ? 1 : 0};
-                my $holds = $evaluate->(@_);
+                my $holds = $evaluate->(qq{(do {\n$condition\n}) ? 1 : 0}, @_);
                 my $error = $holds ? undef : $@ || $unavailable;
                 $tell->("DAP_BREAKPOINT ", $dap_ran ? 'failed' : 'rejected', " $id ", unpack('H*', $explain->($error)), "\n")
                     if $error && !$breakpoint->[6]++;
@@ -315,9 +334,8 @@ const PRELUDE: &str = r#"BEGIN {
                     $text .= $message->[$part];
                     next;
                 }
-                $dap_code = qq{join ' ', map { defined \$_ ? "\$_" : 'undef' } do {\n$message->[$part]\n}};
                 undef $unavailable;
-                my $value = $evaluate->(@_);
+                my $value = $evaluate->(qq{join ' ', map { defined \$_ ? "\$_" : 'undef' } do {\n$message->[$part]\n}}, @_);
                 my $error = defined $value ? $unavailable : $@;
                 if ($error) {
                     $text .= '<error: ' . $explain->($error) . '>';
@@ -332,9 +350,29 @@ const PRELUDE: &str = r#"BEGIN {
         }
         $tell->("DAP_BREAKPOINT hit @hits\n") if @hits;
         $? = $status;
-        ($@, $!, $^E, $,, $/, $\, $^W) = @program;
+        ($single, $trace, $^D) = @control;
+        @saved = @program;
+        ($,, $/, $\, $^W) = ('', "\n", '', 0);
         scalar @hits;
     };
+
+    # For use where perl5db evaluates code. It saves the program's variables again.
+    *dap_hit = sub {
+        my $stop = &$decide;
+        ($@, $!, $^E, $,, $/, $\, $^W) = @saved;
+        $stop;
+    };
+
+    # perl5db compiles its stop condition at each arrival. Go around that where
+    # it has a function for it (Perl 5.18 and later).
+    my $stops = 'package DB; &dap_hit';
+    if (my $original = defined &_DB__determine_if_we_should_break && \&_DB__determine_if_we_should_break) {
+        no warnings 'redefine';
+        *_DB__determine_if_we_should_break = sub {
+            goto &$original if ($dbline{$line} || '') ne $stops;
+            $signal |= 1 if &$decide;
+        };
+    }
 
     # Perl stops at the first statement before it looks at breakpoints. Decide
     # about those now, then stop here as usual or run on.
@@ -404,7 +442,7 @@ const PRELUDE: &str = r#"BEGIN {
             if ($state eq 'set') {
                 my $here = $armed{$file}{$line} ||= [];
                 @$here = ((grep { $_ != $breakpoint } @$here), $breakpoint);
-                break_on_filename_line($file, $line, (grep { $decides->($_) } @$here) ? 'package DB; &dap_hit' : 1);
+                break_on_filename_line($file, $line, (grep { $decides->($_) } @$here) ? $stops : 1);
                 push @{ $installed{$path} }, [$file, $line, $breakpoint];
             }
             print OUT "DAP_BREAKPOINT $id $line $state ", unpack('H*', $file), "$reason\n";

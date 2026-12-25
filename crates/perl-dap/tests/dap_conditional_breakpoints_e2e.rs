@@ -366,6 +366,32 @@ close $out;
     Ok(())
 }
 
+/// Perl's debugger keeps the text of code compiled at run time. Checks run on
+/// every pass, so theirs must not pile up in the program's memory. The
+/// program's own code has to stay available for debugging.
+#[test]
+fn checks_do_not_use_up_memory() -> TestResult {
+    let main = "\
+for my $i (1 .. 50) {
+    my $here = 1;
+}
+eval 'sub made { 1 }';
+open my $out, '>', 'result' or die;
+print $out join ',', grep { defined } map { @$_[1] } map { \\@$_ } grep { /^_<\\(eval/ } keys %main::;
+close $out;
+";
+    let breakpoints = json!([
+        { "line": 2, "condition": "$i < 0" },
+        { "line": 2, "condition": "$i > 49", "logMessage": "{$i}" },
+    ]);
+    let Some((session, stops)) = run(main, breakpoints, "1")? else { return Ok(()) };
+    assert_eq!(stops, []);
+    assert_eq!(session.console, ["50"]);
+    let kept = fs::read_to_string(session.root.join("result"))?;
+    assert!(kept.contains("sub made") && !kept.contains("$i"), "{kept}");
+    session.disconnect()
+}
+
 /// The condition sees the state of the program at its line.
 #[test]
 fn a_condition_sees_the_programs_special_variables() -> TestResult {
