@@ -174,7 +174,9 @@ class CodecovTestResultsWorkflowTests(unittest.TestCase):
 
     def test_advisory_workflow_invokes_this_contract(self) -> None:
         text = CONTRACT_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn('      - "scripts/ci/test_codecov_test_results_workflows.py"', text)
+        self.assertIn("  workflow_dispatch: {}", text)
+        self.assertNotIn("  pull_request:", text)
+        self.assertNotIn("  push:", text)
         self.assertIn("python3 -m unittest scripts.ci.test_codecov_test_results_workflows", text)
 
     def test_rejects_old_or_wrong_action(self) -> None:

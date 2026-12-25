@@ -2201,15 +2201,43 @@ mod tests {
         );
     }
 
+    /// Check both the installed event boundary and the real job's save guard
+    /// if a future edit reintroduces a candidate trigger (#17903, #19326).
+    fn with_pr_trigger(name: &str) -> Result<Vec<CacheFamilyRow>> {
+        let source = fs::read_to_string(project_root().join(".github/workflows").join(name))?;
+        let live = classify_workflow(name, &serde_yaml_ng::from_str(&source)?);
+        if live.is_empty() {
+            bail!("no cache rows in {name}");
+        }
+        for row in live {
+            let expected = if row.capability == Capability::RestoreOnly {
+                WriterDisposition::RestoreOnly
+            } else {
+                WriterDisposition::NotCandidateReachable
+            };
+            if row.candidate_event_reachability != CandidateEventReachability::NotCandidateEvent
+                || row.writer_disposition != expected
+            {
+                bail!(
+                    "{name} now permits candidate execution or unexpected cache writes: {row:#?}"
+                );
+            }
+        }
+        let mut doc: Value = serde_yaml_ng::from_str(&source)?;
+        let triggers = doc
+            .get_mut("on")
+            .and_then(Value::as_mapping_mut)
+            .ok_or_else(|| color_eyre::eyre::eyre!("{name} has no trigger mapping"))?;
+        triggers.insert(Value::from("pull_request"), Value::Mapping(Mapping::new()));
+        Ok(classify_workflow(name, &doc))
+    }
+
     #[test]
-    fn ci_nightly_test_coverage_and_fuzz_are_statically_excluded_not_violations() {
-        let root = project_root();
-        let inventory = must_with(
-            derive_families_in_dirs(&root.join(".github/workflows"), None),
-            "derive inventory",
-        );
+    fn ci_nightly_test_coverage_and_fuzz_are_statically_excluded_not_violations_with_pr_trigger()
+    -> Result<()> {
+        let rows = with_pr_trigger("ci-nightly.yml")?;
         for job in ["test-coverage", "fuzz"] {
-            let row = find_row(&inventory.families, "ci-nightly.yml", job);
+            let row = find_row(&rows, "ci-nightly.yml", job);
             assert_eq!(
                 row.candidate_event_reachability,
                 CandidateEventReachability::StaticallyExcluded,
@@ -2221,23 +2249,21 @@ mod tests {
                 "ci-nightly.yml `{job}` must never read as a candidate writer violation: {row:#?}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn ripr_hosted_and_fallback_save_guard_is_reviewed_exception() {
-        let root = project_root();
-        let inventory = must_with(
-            derive_families_in_dirs(&root.join(".github/workflows"), None),
-            "derive inventory",
-        );
+    fn ripr_hosted_and_fallback_save_guard_is_reviewed_exception_with_pr_trigger() -> Result<()> {
+        let rows = with_pr_trigger("ripr.yml")?;
         for job in ["ripr-github", "ripr-fallback"] {
-            let row = find_row(&inventory.families, "ripr.yml", job);
+            let row = find_row(&rows, "ripr.yml", job);
             assert_eq!(
                 row.writer_disposition,
                 WriterDisposition::ReviewedException,
                 "ripr.yml `{job}` save guard must be a reviewed exception, not a violation: {row:#?}"
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -2269,14 +2295,10 @@ mod tests {
     }
 
     #[test]
-    fn em_ci_routed_rust_ref_only_guard_is_trusted_guarded() {
-        let root = project_root();
-        let inventory = must_with(
-            derive_families_in_dirs(&root.join(".github/workflows"), None),
-            "derive inventory",
-        );
+    fn em_ci_routed_rust_ref_only_guard_is_trusted_guarded_with_pr_trigger() -> Result<()> {
+        let rows = with_pr_trigger("em-ci-routed-rust.yml")?;
         for job in ["rust-small-github", "rust-small-fallback"] {
-            let row = find_row(&inventory.families, "em-ci-routed-rust.yml", job);
+            let row = find_row(&rows, "em-ci-routed-rust.yml", job);
             assert_eq!(
                 row.writer_disposition,
                 WriterDisposition::TrustedGuarded,
@@ -2284,6 +2306,7 @@ mod tests {
             );
             assert_eq!(row.save_authority_source, SaveAuthoritySource::RefGuard);
         }
+        Ok(())
     }
 
     #[test]
@@ -2309,28 +2332,23 @@ mod tests {
     }
 
     #[test]
-    fn vscode_current_source_linux_smoke_ref_guard_is_trusted_guarded() {
+    fn vscode_current_source_linux_smoke_ref_guard_is_trusted_guarded_with_pr_trigger() -> Result<()>
+    {
         // #15590 (fixed by #15754) added a canonical default-branch ref
         // guard (`github.ref == 'refs/heads/master' || github.ref ==
         // 'refs/heads/main'`) to the Swatinem step's `save-if`: every
         // top-level `||` branch establishes the equality, so the row
         // carries both dimensions as `trusted_guarded`, not a violation.
-        let root = project_root();
-        let inventory = must_with(
-            derive_families_in_dirs(&root.join(".github/workflows"), None),
-            "derive inventory",
-        );
-        let row = find_row(
-            &inventory.families,
-            "vscode-current-source-linux-smoke.yml",
-            "current-source-linux-smoke",
-        );
+        let rows = with_pr_trigger("vscode-current-source-linux-smoke.yml")?;
+        let row =
+            find_row(&rows, "vscode-current-source-linux-smoke.yml", "current-source-linux-smoke");
         assert_eq!(
             row.writer_disposition,
             WriterDisposition::TrustedGuarded,
             "vscode-current-source-linux-smoke.yml's ref-guarded Swatinem cache must be trusted_guarded: {row:#?}"
         );
         assert_eq!(row.save_authority_source, SaveAuthoritySource::RefGuard);
+        Ok(())
     }
 
     #[test]
@@ -2669,19 +2687,16 @@ jobs:
     /// shape above; pin it so a future ref-guard change cannot silently
     /// downgrade it.
     #[test]
-    fn pr_candidate_set_format_guard_is_trusted_guarded() {
-        let root = project_root();
-        let inventory = must_with(
-            derive_families_in_dirs(&root.join(".github/workflows"), None),
-            "derive inventory",
-        );
-        let row = find_row(&inventory.families, "pr-candidate-set.yml", "reconcile");
+    fn pr_candidate_set_format_guard_is_trusted_guarded_with_pr_trigger() -> Result<()> {
+        let rows = with_pr_trigger("pr-candidate-set.yml")?;
+        let row = find_row(&rows, "pr-candidate-set.yml", "reconcile");
         assert_eq!(
             row.save_authority_source,
             SaveAuthoritySource::EventAndRefGuard,
             "pr-candidate-set.yml guards on schedule/dispatch AND the default-branch ref: {row:#?}"
         );
         assert_eq!(row.writer_disposition, WriterDisposition::TrustedGuarded, "{row:#?}");
+        Ok(())
     }
 
     /// 7. A checked-in row asserting trusted producer state (`trusted_tree` +
@@ -2907,24 +2922,21 @@ jobs:
     // -----------------------------------------------------------------------
 
     #[test]
-    fn candidate_reachable_hashfiles_key_is_not_trusted() {
+    fn candidate_reachable_hashfiles_key_is_not_trusted_with_pr_trigger() -> Result<()> {
         // #9177's own falsifier: a candidate-reachable Swatinem key derived
         // from `hashFiles('**/Cargo.lock')` is candidate-influenced (the
         // candidate controls `Cargo.lock` on its own PR). The literal
         // substrings `pull_request`/`head_ref` are absent from this text, so
         // a text-only check would wrongly call it `trusted`.
-        let root = project_root();
-        let inventory = must_with(
-            derive_families_in_dirs(&root.join(".github/workflows"), None),
-            "derive inventory",
-        );
-        let row = find_row(&inventory.families, "docs-pr-build.yml", "build");
+        let rows = with_pr_trigger("docs-pr-build.yml")?;
+        let row = find_row(&rows, "docs-pr-build.yml", "build");
         assert_eq!(row.candidate_event_reachability, CandidateEventReachability::Reachable);
         assert_ne!(
             row.key_authority,
             KeyAuthority::Trusted,
             "a candidate-reachable hashFiles-derived key must never read as trusted: {row:#?}"
         );
+        Ok(())
     }
 
     #[test]
