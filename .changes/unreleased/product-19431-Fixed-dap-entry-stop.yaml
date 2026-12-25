@@ -7,6 +7,6 @@ body: >-
   empty call stack and a first breakpoint reported as the entry stop.
 time: 2026-12-25T00:00:00Z
 custom:
-  PR: "19431"
+  PR: "19844"
   Slug: dap-entry-stop
   Breaking: "no"
