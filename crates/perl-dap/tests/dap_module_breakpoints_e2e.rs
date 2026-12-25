@@ -94,6 +94,19 @@ impl Session {
         self.request("configurationDone", json!({})).map(|_| ())
     }
 
+    /// Wait until the program has made its `ready` file.
+    fn await_ready(&self) -> TestResult {
+        let ready = self.root.join("ready");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready.exists() {
+            if Instant::now() > deadline {
+                return Err("the program never started".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
     fn resume(&mut self, command: &str) -> TestResult {
         let thread = self.request("threads", json!({}))?["threads"][0]["id"].clone();
         self.request(command, json!({ "threadId": thread })).map(|_| ())
@@ -376,12 +389,7 @@ $x = My::Mod::twice($x);
     session.launch()?;
     session.set("main.pl", &[5])?;
     session.run()?;
-    let ready = session.root.join("ready");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !ready.exists() {
-        assert!(Instant::now() < deadline, "the program never started");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    session.await_ready()?;
 
     let answer = session.set("lib/My/Mod.pm", &[5])?.remove(0);
     assert_eq!(answer["verified"], false, "{answer}");
@@ -431,5 +439,53 @@ fn a_stop_requested_by_the_program_is_reported() -> TestResult {
     let (reason, path, line) = session.stop()?;
     assert_eq!((reason.as_str(), line), ("step", 3));
     assert_eq!(path.file_name(), Path::new("main.pl").file_name());
+    session.disconnect()
+}
+
+/// More commands and more reports than the debugger's pipes hold. Neither side
+/// may wait for the other to read.
+#[test]
+fn many_changes_while_the_program_runs_do_not_block_its_next_stop() -> TestResult {
+    const LINES: usize = 1200;
+    let main = "\
+use lib 'lib';
+use Big;
+open my $ready, '>', 'ready';
+until (-e 'go') { select undef, undef, undef, 0.02 }
+$DB::single = 1;
+my $x = 1;
+";
+    let big = format!("package Big;\nsub run {{\n{}}}\n1;\n", "    $x++;\n".repeat(LINES));
+    let others: Vec<String> =
+        (0..400).map(|n| format!("other/{}/M{n}.pm", "long_name/".repeat(5))).collect();
+    let mut files = vec![("main.pl", main), ("lib/Big.pm", big.as_str())];
+    files.extend(others.iter().map(|name| (name.as_str(), MODULE)));
+    let Some(mut session) = Session::new(&files)? else { return Ok(()) };
+    session.launch()?;
+    session.run()?;
+    session.await_ready()?;
+    let lines: Vec<i64> = (3..).take(LINES).collect();
+    session.set("lib/Big.pm", &lines)?;
+    for name in &others {
+        session.set(name, &[5])?;
+    }
+    fs::write(session.root.join("go"), "")?;
+    assert_eq!(session.stop()?.2, 6);
+    while session.changes.len() < LINES {
+        let (message, _) = session.events.recv_timeout(Duration::from_secs(30))?;
+        if let DapMessage::Event { event, body, .. } = message
+            && event == "breakpoint"
+        {
+            session.changes.extend(body);
+        }
+    }
+    assert!(session.changes.iter().all(|change| change["breakpoint"]["verified"] == true));
+
+    // The last source has been sent too.
+    let last = others.iter().max().ok_or("no files")?;
+    let answer = session.set(last, &[5])?.remove(0);
+    assert!(answer["message"].as_str().is_some_and(|text| text.contains("not loaded")), "{answer}");
+    session.resume("continue")?;
+    session.assert_ends()?;
     session.disconnect()
 }

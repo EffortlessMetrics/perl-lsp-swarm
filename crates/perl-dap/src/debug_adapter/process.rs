@@ -2084,6 +2084,13 @@ impl DebugAdapter {
                             match report {
                                 EngineReport::Done => {
                                     suppress_prompt_after_frame = framed_reader_marker.is_none();
+                                    if suppress_prompt_after_frame
+                                        && let Some(session) =
+                                            lock_or_recover(&session, "breakpoint_report.session")
+                                                .as_mut()
+                                    {
+                                        engine_breakpoints.send_next(session, &breakpoints);
+                                    }
                                 }
                                 EngineReport::Hit(ids) => reported_hits = ids,
                                 report => {
