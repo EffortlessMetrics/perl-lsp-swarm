@@ -625,7 +625,7 @@ impl DebugAdapter {
             }
         };
 
-        let content = match std::fs::read_to_string(&validated_path) {
+        let content = match crate::source_text::read_source_text(&validated_path) {
             Ok(c) => c,
             Err(_) => {
                 let body = GotoTargetsResponseBody { targets: Vec::new() };

@@ -213,6 +213,43 @@ fn breakpoint_in_a_used_module_is_verified_and_stops() -> TestResult {
     session.disconnect()
 }
 
+/// Perl runs files that are not UTF-8, so their breakpoints must work too
+/// (#19901). `0xE9` is a Latin-1 `é`, and is not valid UTF-8 here.
+#[test]
+fn breakpoints_stop_in_files_that_are_not_utf8() -> TestResult {
+    let main = "\
+use lib 'lib';
+use My::Mod;
+my $t = \"\u{e9}\";
+my $x = My::Mod::twice(2); # \u{e9}
+$x++;
+";
+    let module = MODULE.replacen("$v * 2;", "$v * 2; # \u{e9}", 1);
+    let files = [("main.pl", main), ("lib/My/Mod.pm", module.as_str())];
+    let Some(mut session) = Session::new(&files)? else { return Ok(()) };
+    for (name, text) in files {
+        let bytes = text.chars().map(u8::try_from).collect::<Result<Vec<_>, _>>()?;
+        assert!(std::str::from_utf8(&bytes).is_err());
+        fs::write(session.root.join(name), bytes)?;
+    }
+    session.launch()?;
+    for (file, lines) in [("main.pl", &[3, 4][..]), ("lib/My/Mod.pm", &[5, 6])] {
+        let answers = session.set(file, lines)?;
+        assert!(answers.iter().all(|answer| answer["verified"] == true), "{answers:?}");
+    }
+    session.run()?;
+    for (file, line) in [("main.pl", 3), ("main.pl", 4), ("lib/My/Mod.pm", 5), ("lib/My/Mod.pm", 6)]
+    {
+        session.assert_breakpoint_stop(file, line)?;
+        session.resume("continue")?;
+    }
+    session.assert_ends()?;
+    let path = session.root.join("lib/My/Mod.pm");
+    let source = session.request("source", json!({ "source": { "path": path } }))?;
+    assert_eq!(source["content"], module);
+    session.disconnect()
+}
+
 /// Every way Perl loads a file by name while the program runs.
 #[test]
 fn breakpoint_waits_for_the_module_and_reports_once_when_it_loads() -> TestResult {

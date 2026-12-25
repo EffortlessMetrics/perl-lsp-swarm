@@ -640,7 +640,7 @@ impl BreakpointStore {
         // Read source file and parse once for AST validation (AC7).
         #[cfg(test)]
         self.source_read_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let source_content = std::fs::read_to_string(&source_path).ok();
+        let source_content = crate::source_text::read_source_text(&source_path);
         let validator = source_content
             .as_ref()
             .map(|content| AstBreakpointValidator::new(content).map_err(|e| e.to_string()));
@@ -751,14 +751,14 @@ impl BreakpointStore {
                     cached.clone()
                 } else {
                     let computed = match &validator {
-                        Some(Ok(v)) => {
+                        Ok(Ok(v)) => {
                             let result = v.validate_with_column(bp.line, bp.column);
                             (result.verified, result.line, result.message)
                         }
-                        Some(Err(error)) => (false, bp.line, Some(error.clone())),
-                        None => {
-                            // Can't read file - mark as unverified but still create breakpoint.
-                            (false, bp.line, Some("Unable to read source file".to_string()))
+                        Ok(Err(error)) => (false, bp.line, Some(error.clone())),
+                        // Can't read file - mark as unverified but still create breakpoint.
+                        Err(error) => {
+                            (false, bp.line, Some(format!("Unable to read source file: {error}")))
                         }
                     };
                     validation_cache.insert((bp.line, bp.column), computed.clone());
@@ -768,7 +768,7 @@ impl BreakpointStore {
             let mut verified = verified;
             let message = if verified
                 && bp.condition.is_some()
-                && let Some(Ok(v)) = &validator
+                && let Ok(Ok(v)) = &validator
                 && let Some(condition) = bp.condition.as_deref()
             {
                 let condition_validation = v.validate_condition(resolved_line, condition);
@@ -782,7 +782,7 @@ impl BreakpointStore {
                 message
             };
             let invalid_log_expression = bp.log_message.as_deref().and_then(|text| {
-                let Some(Ok(v)) = &validator else { return None };
+                let Ok(Ok(v)) = &validator else { return None };
                 let expressions = log_message_parts(text).into_iter().skip(1).step_by(2);
                 expressions
                     .into_iter()
