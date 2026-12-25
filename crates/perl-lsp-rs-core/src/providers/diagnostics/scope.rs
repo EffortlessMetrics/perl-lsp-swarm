@@ -143,7 +143,7 @@ pub fn scope_issues_to_diagnostics_with_semantics<Q: SemanticQueries>(
     file_id: FileId,
     semantic_queries: &Q,
 ) -> Vec<Diagnostic> {
-    scope_issues_to_diagnostics_with_semantics_ref(&issues, file_id, semantic_queries)
+    scope_issues_to_diagnostics_with_semantics_ref(&issues, &|_| false, file_id, semantic_queries)
 }
 
 /// Borrowing form of [`scope_issues_to_diagnostics_with_semantics`].
@@ -154,8 +154,12 @@ pub fn scope_issues_to_diagnostics_with_semantics<Q: SemanticQueries>(
 /// must not deep-clone the whole issue list per evaluation to call this --
 /// which is free, because nothing here moves out of an issue: every field is
 /// either `Copy` or read through a reference.
+///
+/// `may_be_declared_elsewhere` answers for an `UndeclaredVariable` issue whether
+/// an import or another file may declare the variable; such an issue is dropped.
 pub(crate) fn scope_issues_to_diagnostics_with_semantics_ref<Q: SemanticQueries>(
     issues: &[ScopeIssue],
+    may_be_declared_elsewhere: &dyn Fn(&ScopeIssue) -> bool,
     file_id: FileId,
     semantic_queries: &Q,
 ) -> Vec<Diagnostic> {
@@ -169,6 +173,9 @@ pub(crate) fn scope_issues_to_diagnostics_with_semantics_ref<Q: SemanticQueries>
         // This is deliberately narrow: only positions within the dynamic
         // construct's span are suppressed.
         if issue.kind == IssueKind::UndeclaredVariable {
+            if may_be_declared_elsewhere(issue) {
+                continue;
+            }
             let byte_offset = issue.range.0 as u32;
             // Strip the sigil from the variable name to get the bare symbol.
             let bare_symbol = issue.variable_name.trim_start_matches(['$', '@', '%', '&', '*']);

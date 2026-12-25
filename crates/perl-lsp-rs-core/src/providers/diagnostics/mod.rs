@@ -54,6 +54,8 @@ pub mod regex_canonical;
 pub mod role_graph_scope;
 /// Scope analysis integration
 pub mod scope;
+/// Variables that imports or other files may declare
+mod unseen_declarations;
 /// AST walker utilities
 mod walker;
 

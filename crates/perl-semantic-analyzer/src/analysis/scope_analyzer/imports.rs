@@ -85,6 +85,10 @@ fn exported_variables(module: &str, has_import_list: bool) -> &'static [&'static
         "Config" | "ExtUtils::MakeMaker::Config" if !has_import_list => &["%Config"],
         "Test::More" => &["$TODO"],
         "Getopt::Long" if !has_import_list => &["$REQUIRE_ORDER", "$PERMUTE", "$RETURN_IN_ORDER"],
+        "Compress::Zlib" if !has_import_list => &["$gzerrno"],
+        "ExtUtils::MakeMaker" if !has_import_list => &["$Verbose"],
+        "Net::Config" if !has_import_list => &["%NetConfig"],
+        "Text::Tabs" if !has_import_list => &["$tabstop"],
         _ => &[],
     }
 }
@@ -171,15 +175,15 @@ fn default_exported_subs(module: &str) -> Option<&'static [&'static str]> {
 
 /// The module name of a `use` node; the parser keeps a leading version
 /// (`use Foo 1.2`) in the same string.
-fn module_name(module: &str) -> &str {
+pub(super) fn module_name(module: &str) -> &str {
     module.split_whitespace().next().unwrap_or(module)
 }
 
 /// Pragmas, which are lowercase by convention, and version requirements
-/// (`use 5.010`) do not export subs. `if` forwards to an arbitrary module, so
-/// it does not count.
-fn is_pragma(module: &str) -> bool {
-    module != "if"
+/// (`use 5.010`) do not export subs. `if` and `unless` forward to an
+/// arbitrary module, so they do not count.
+pub(super) fn is_pragma(module: &str) -> bool {
+    !matches!(module, "if" | "unless")
         && !module.contains("::")
         && module.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
 }
@@ -192,7 +196,7 @@ pub(super) fn has_empty_import_list(code: &str, node: &Node) -> bool {
 }
 
 /// Words of one `qw` argument, for any delimiter, or `None` for other arguments.
-fn qw_words(arg: &str) -> Option<std::str::SplitWhitespace<'_>> {
+pub(super) fn qw_words(arg: &str) -> Option<std::str::SplitWhitespace<'_>> {
     let rest = arg.strip_prefix("qw")?.trim();
     let open = rest.chars().next().filter(|c| !c.is_alphanumeric() && *c != '_')?;
     let body = &rest[open.len_utf8()..];
@@ -215,7 +219,7 @@ fn split_qw_list(source: &str) -> Option<(&str, &str)> {
 }
 
 /// Literal words of an import list, with `qw` lists split and quotes removed.
-fn literal_words(args: &[String]) -> impl Iterator<Item = &str> {
+pub(super) fn literal_words(args: &[String]) -> impl Iterator<Item = &str> {
     args.iter().flat_map(|arg| {
         let words = qw_words(arg);
         let single = words.is_none().then(|| arg.trim().trim_matches(['\'', '"']));
@@ -522,7 +526,7 @@ impl VisibleSubs {
             defaults.is_none()
         } else {
             // `HashBase` derives `FOO` constants from the listed field names.
-            module == "if"
+            matches!(module, "if" | "unless")
                 || module.ends_with("::HashBase")
                 || args.iter().any(|arg| is_opaque_import_arg(module, arg))
         };
