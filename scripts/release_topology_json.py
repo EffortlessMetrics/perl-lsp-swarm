@@ -47,8 +47,8 @@ def load_topology_json(raw: bytes | str, *, supported_versions=(1, 2)) -> dict[s
     return load_unique_json(raw) if version == 4 else json.loads(raw, parse_constant=_reject_non_json_constant)
 
 
-def load_unique_json(raw: bytes | str) -> Any:
-    """Decode identity-bearing JSON while rejecting repeated keys at every depth."""
+def load_unique_json(raw: bytes | str, *, exact_numbers: bool = False) -> Any:
+    """Reject repeated keys at every depth. Preserve numeric values exactly on request."""
     def object_unique(pairs):
         value = {}
         for key, item in pairs:
@@ -56,4 +56,13 @@ def load_unique_json(raw: bytes | str) -> Any:
                 raise ValueError(f"duplicate JSON key: {key}")
             value[key] = item
         return value
-    return json.loads(raw, object_pairs_hook=object_unique, parse_constant=_reject_non_json_constant)
+    try:
+        return json.loads(
+            raw,
+            object_pairs_hook=object_unique,
+            parse_constant=_reject_non_json_constant,
+            parse_int=Decimal if exact_numbers else int,
+            parse_float=Decimal if exact_numbers else float,
+        )
+    except InvalidOperation as error:
+        raise ValueError("invalid JSON number") from error
