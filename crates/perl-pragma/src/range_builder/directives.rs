@@ -267,55 +267,56 @@ fn apply_use_warnings(
     push_state(range, state, ranges);
 }
 
+/// Apply `use warnings LIST` in list order, as `warnings->import` does.
+///
+/// A named category never turns on the global flag. Fatality is not modeled:
+/// a list with `FATAL`/`NONFATAL` or a dynamic item claims no category as
+/// enabled, but it still ends an earlier disable of the categories it names.
 fn enable_warnings_categories(args: &[String], state: &mut PragmaState) {
-    if args.is_empty() {
+    let items = warning_list_items(args);
+    if args.is_empty() || matches!(items.as_slice(), [only] if is_fatality_marker(only)) {
         activate_global_warnings(state);
         return;
     }
 
-    let mut categories = Vec::new();
-    let mut requests_global = false;
-    let mut unsupported_shape = false;
+    let claims_exact_subset =
+        items.iter().all(|item| is_warning_category(item.strip_prefix('-').unwrap_or(item)));
 
-    for arg in args {
-        if warning_arg_shape_is_unsupported(arg) {
-            unsupported_shape = true;
-        }
-        for category in pragma_arg_items(arg) {
-            match category.as_str() {
-                "all" => requests_global = true,
-                "FATAL" | "NONFATAL" | "fatal" | "nonfatal" => unsupported_shape = true,
-                "" => {}
-                _ => categories.push(category),
+    for item in &items {
+        if item == "all" {
+            activate_global_warnings(state);
+        } else if let Some(removed) = item.strip_prefix('-') {
+            disable_warning_category(state, removed);
+        } else if is_warning_category(item) {
+            state.disabled_warning_categories.retain(|disabled| disabled != item);
+            if claims_exact_subset && !state.warnings {
+                add_enabled_warning_category(state, item);
             }
         }
     }
+}
 
-    if unsupported_shape && !requests_global {
+/// Apply `no warnings LIST` in list order, as `warnings->unimport` does.
+fn disable_warnings_categories(args: &[String], state: &mut PragmaState) {
+    let items = warning_list_items(args);
+    if args.is_empty() || matches!(items.as_slice(), [only] if only == "FATAL") {
+        deactivate_all_warnings(state);
         return;
     }
 
-    if requests_global {
-        activate_global_warnings(state);
-        return;
+    for item in &items {
+        disable_warning_category(state, item);
     }
+}
 
-    if categories.is_empty() {
-        if !unsupported_shape {
-            activate_global_warnings(state);
-        }
-        return;
-    }
-
-    if state.warnings {
-        for category in categories {
-            state.disabled_warning_categories.retain(|disabled| disabled != &category);
-        }
-        return;
-    }
-
-    for category in categories {
-        add_enabled_warning_category(state, &category);
+fn disable_warning_category(state: &mut PragmaState, category: &str) {
+    if category == "all" {
+        deactivate_all_warnings(state);
+    } else if is_warning_category(category) {
+        state.enabled_warning_categories.retain(|enabled| enabled != category);
+        // Recorded even while the global flag is off: consumers read this list
+        // as an explicit opt-out from a category.
+        add_disabled_warning_category(state, category);
     }
 }
 
@@ -325,34 +326,30 @@ fn activate_global_warnings(state: &mut PragmaState) {
     state.enabled_warning_categories.clear();
 }
 
-fn warning_arg_shape_is_unsupported(arg: &str) -> bool {
-    let trimmed = normalized_pragma_token(arg);
-    trimmed.contains("=>")
-}
-
-fn disable_warnings_categories(args: &[String], state: &mut PragmaState) {
-    if args.is_empty() {
-        deactivate_all_warnings(state);
-        return;
-    }
-
-    for arg in args {
-        for category in pragma_arg_items(arg) {
-            if category == "all" {
-                deactivate_all_warnings(state);
-            } else if state.warnings {
-                add_disabled_warning_category(state, &category);
-            } else {
-                state.enabled_warning_categories.retain(|enabled| enabled != &category);
-            }
-        }
-    }
-}
-
 fn deactivate_all_warnings(state: &mut PragmaState) {
     state.warnings = false;
     state.disabled_warning_categories.clear();
     state.enabled_warning_categories.clear();
+}
+
+/// Flatten a `warnings` argument list, dropping list punctuation.
+fn warning_list_items(args: &[String]) -> Vec<String> {
+    args.iter()
+        .flat_map(|arg| pragma_arg_items(arg))
+        .filter(|item| !matches!(item.as_str(), "" | "," | "=>" | "(" | ")"))
+        .collect()
+}
+
+fn is_fatality_marker(item: &str) -> bool {
+    matches!(item, "FATAL" | "NONFATAL")
+}
+
+/// Whether `item` is a literal category name rather than a fatality marker or
+/// a dynamic expression such as `$category`.
+fn is_warning_category(item: &str) -> bool {
+    !item.is_empty()
+        && !is_fatality_marker(item)
+        && item.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | ':'))
 }
 
 fn apply_no_warnings(
@@ -362,20 +359,14 @@ fn apply_no_warnings(
     ranges: &mut Vec<(Range<usize>, PragmaState)>,
 ) {
     let warnings_before = state.warnings;
-    let had_disabled_before = !state.disabled_warning_categories.is_empty();
-    let had_enabled_before = !state.enabled_warning_categories.is_empty();
-    let before_disabled = state.disabled_warning_categories.len();
-    let before_enabled = state.enabled_warning_categories.len();
+    let disabled_before = state.disabled_warning_categories.clone();
+    let enabled_before = state.enabled_warning_categories.clone();
     disable_warnings_categories(args, state);
 
-    let changed = if args.is_empty() {
-        warnings_before || had_disabled_before || had_enabled_before
-    } else {
-        state.warnings != warnings_before
-            || state.disabled_warning_categories.len() != before_disabled
-            || state.enabled_warning_categories.len() != before_enabled
-    };
-    if changed {
+    if state.warnings != warnings_before
+        || state.disabled_warning_categories != disabled_before
+        || state.enabled_warning_categories != enabled_before
+    {
         push_state(range, state, ranges);
     }
 }

@@ -1,95 +1,124 @@
-//! Warning-subset containment (#8450): positive subsets must not imply global/all warnings.
+//! Warning-subset containment (#8450), driven by parsed Perl source.
+//!
+//! Naming a category must not make unrelated categories look active, and the
+//! two spellings of "everything" (bare and `'all'`) must stay exact.
 
-#![deny(clippy::map_err_ignore)]
+use perl_parser_core::Parser;
+use perl_pragma::{PragmaState, PragmaTracker};
 
-use perl_ast::SourceLocation;
-use perl_ast::ast::{Node, NodeKind};
-use perl_pragma::{PragmaSnapshot, PragmaTracker};
-
-fn loc(start: usize, end: usize) -> SourceLocation {
-    SourceLocation { start, end }
+fn state_after(source: &str) -> PragmaState {
+    let ast = Parser::new(source).parse_with_recovery().ast;
+    PragmaTracker::final_state(&PragmaTracker::build(&ast))
 }
 
-fn use_node(module: &str, args: &[&str], start: usize, end: usize) -> Node {
-    Node::new(
-        NodeKind::Use {
-            module: module.to_string(),
-            args: args.iter().map(|s| (*s).to_string()).collect(),
-            has_filter_risk: false,
-        },
-        loc(start, end),
-    )
-}
-
-fn no_node(module: &str, args: &[&str], start: usize, end: usize) -> Node {
-    Node::new(
-        NodeKind::No {
-            module: module.to_string(),
-            args: args.iter().map(|s| (*s).to_string()).collect(),
-            has_filter_risk: false,
-        },
-        loc(start, end),
-    )
-}
-
-fn program(stmts: Vec<Node>) -> Node {
-    Node::new(NodeKind::Program { statements: stmts }, loc(0, 500))
+/// `(source, global, uninitialized active, deprecated active)`.
+#[track_caller]
+fn check(cases: &[(&str, bool, bool, bool)]) {
+    for (source, global, uninitialized, deprecated) in cases {
+        let state = state_after(source);
+        assert_eq!(
+            (
+                state.warnings,
+                state.is_warning_active("uninitialized"),
+                state.is_warning_active("deprecated"),
+            ),
+            (*global, *uninitialized, *deprecated),
+            "{source}: {state:?}"
+        );
+    }
 }
 
 #[test]
-fn positive_warning_subset_does_not_enable_global_or_unrelated_categories() {
-    let ast = program(vec![use_node("warnings", &["'uninitialized'"], 0, 32)]);
-    let map = PragmaTracker::build(&ast);
-    let state = PragmaTracker::state_for_offset(&map, 20);
-    let snapshot = PragmaSnapshot::from_state(state.clone());
-
-    assert!(
-        !snapshot.warnings_enabled(),
-        "positive subset must not set global/all warnings (#8450)"
-    );
-    assert!(state.is_warning_active("uninitialized"));
-    assert!(
-        !state.is_warning_active("deprecated"),
-        "unrelated categories must not appear active from a subset"
-    );
-}
-
-#[test]
-fn no_warnings_all_disables_global_without_recording_literal_all_category() {
-    let ast =
-        program(vec![use_node("warnings", &[], 0, 15), no_node("warnings", &["'all'"], 16, 35)]);
-    let map = PragmaTracker::build(&ast);
-    let state = PragmaTracker::state_for_offset(&map, 30);
-
-    assert!(!state.warnings);
-    assert!(
-        !state.disabled_warning_categories.iter().any(|c| c == "all"),
-        "no warnings 'all' must not record a literal 'all' disable entry"
-    );
-    assert!(!state.is_warning_active("deprecated"));
-    assert!(!state.is_warning_active("uninitialized"));
-}
-
-#[test]
-fn bare_use_warnings_after_subset_reenables_global_all() {
-    let ast = program(vec![
-        use_node("warnings", &["'uninitialized'"], 0, 32),
-        use_node("warnings", &[], 33, 48),
+fn global_forms_are_exact() {
+    check(&[
+        ("use warnings;", true, true, true),
+        ("use warnings 'all';", true, true, true),
+        ("use warnings qw(all);", true, true, true),
+        ("no warnings;", false, false, false),
+        ("use warnings; no warnings;", false, false, false),
+        ("use warnings; no warnings 'all';", false, false, false),
+        ("use warnings; no warnings qw(all);", false, false, false),
+        ("use warnings; no warnings 'uninitialized'; use warnings 'all';", true, true, true),
+        ("use warnings 'uninitialized'; no warnings; use warnings;", true, true, true),
     ]);
-    let map = PragmaTracker::build(&ast);
-    let state = PragmaTracker::state_for_offset(&map, 40);
-
-    assert!(state.warnings);
-    assert!(state.is_warning_active("deprecated"));
-    assert!(state.is_warning_active("uninitialized"));
+    assert!(state_after("use warnings; no warnings 'all';").disabled_warning_categories.is_empty());
 }
 
 #[test]
-fn unsupported_fatal_shape_does_not_promote_subset_to_global() {
-    let ast = program(vec![use_node("warnings", &["FATAL", "=>", "'deprecated'"], 0, 40)]);
-    let map = PragmaTracker::build(&ast);
-    let state = PragmaTracker::state_for_offset(&map, 20);
+fn a_positive_subset_enables_only_what_it_names() {
+    check(&[
+        ("use warnings 'uninitialized';", false, true, false),
+        ("use warnings qw(uninitialized deprecated);", false, true, true),
+        ("use warnings 'uninitialized'; use warnings 'deprecated';", false, true, true),
+        ("use warnings 'uninitialized'; no warnings 'uninitialized';", false, false, false),
+        ("use warnings 'uninitialized'; no warnings 'all';", false, false, false),
+        ("no warnings 'all'; use warnings 'uninitialized';", false, true, false),
+        ("use warnings; use warnings 'void';", true, true, true),
+    ]);
+    assert!(!state_after("use warnings 'uninitialized';").is_warning_active("void"));
+}
 
-    assert!(!state.warnings);
-    assert!(!state.is_warning_active("deprecated"));
+#[test]
+fn a_negative_subset_disables_only_what_it_names() {
+    check(&[
+        ("use warnings; no warnings 'uninitialized';", true, false, true),
+        (
+            "use warnings; no warnings 'uninitialized'; use warnings 'uninitialized';",
+            true,
+            true,
+            true,
+        ),
+        ("use warnings qw(all -uninitialized);", true, false, true),
+    ]);
+}
+
+/// The analyzer reads this list as an explicit opt-out, with or without
+/// `use warnings` in the file.
+#[test]
+fn a_disable_is_recorded_while_global_warnings_are_off() {
+    let state = state_after("no warnings 'uninitialized';");
+    assert_eq!(state.disabled_warning_categories, ["uninitialized"]);
+    let state = state_after("no warnings 'uninitialized'; use warnings 'uninitialized';");
+    assert!(state.disabled_warning_categories.is_empty());
+}
+
+#[test]
+fn fatality_and_dynamic_lists_claim_no_category() {
+    check(&[
+        ("use warnings FATAL => 'deprecated';", false, false, false),
+        ("use warnings NONFATAL => 'deprecated';", false, false, false),
+        ("use warnings (FATAL => 'deprecated');", false, false, false),
+        ("use warnings qw(FATAL deprecated);", false, false, false),
+        ("use warnings $category;", false, false, false),
+        ("use warnings ($category, 'deprecated');", false, false, false),
+        ("use warnings qw();", false, false, false),
+        // `warnings->import` appends 'all' after a lone marker.
+        ("use warnings 'FATAL';", true, true, true),
+        ("use warnings FATAL => 'all';", true, true, true),
+        ("use warnings; use warnings FATAL => 'deprecated';", true, true, true),
+        // Naming a category here still ends an earlier disable of it.
+        (
+            "use warnings; no warnings 'deprecated'; use warnings FATAL => 'deprecated';",
+            true,
+            true,
+            true,
+        ),
+    ]);
+    let state = state_after("use warnings; no warnings $category;");
+    assert!(state.warnings && state.disabled_warning_categories.is_empty(), "{state:?}");
+}
+
+#[test]
+fn a_subset_ends_with_its_block() {
+    let source = "{ use warnings 'uninitialized'; a(); }\n{ no warnings 'deprecated'; b(); }\nc();";
+    let ast = Parser::new(source).parse_with_recovery().ast;
+    let map = PragmaTracker::build(&ast);
+    let at = |marker: &str| {
+        PragmaTracker::state_for_offset(&map, source.find(marker).unwrap_or(source.len()))
+    };
+    assert!(at("a()").is_warning_active("uninitialized"));
+    assert!(!at("b()").is_warning_active("uninitialized"));
+    assert_eq!(at("b()").disabled_warning_categories, ["deprecated"]);
+    assert!(!at("c()").is_warning_active("uninitialized"));
+    assert!(at("c()").disabled_warning_categories.is_empty());
 }

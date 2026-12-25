@@ -75,16 +75,16 @@ pub struct PragmaState {
     ///
     /// When `no warnings` is used with specific category arguments (e.g.
     /// `no warnings 'uninitialized'`), the global `warnings` flag stays `true`
-    /// and the disabled categories are recorded here. Only bare `no warnings`
-    /// (no arguments) clears the global `warnings` flag.
+    /// and the disabled categories are recorded here. Bare `no warnings` and
+    /// `no warnings 'all'` clear the global `warnings` flag and this list.
     pub disabled_warning_categories: Vec<String>,
-    /// Warning categories enabled by positive subset forms such as
-    /// `use warnings 'uninitialized'` when global/all warnings are not active.
+    /// Warning categories enabled by a positive subset such as
+    /// `use warnings 'uninitialized'` while the global [`Self::warnings`] flag
+    /// is off. Always empty while that flag is on.
     ///
-    /// While this list is non-empty and [`Self::warnings`] is `false`, only
-    /// listed categories are considered active. Final hierarchical policy is
-    /// owned by #8219.
-    pub(crate) enabled_warning_categories: Vec<String>,
+    /// Category names are literal: no hierarchy, fatality, or custom
+    /// registration is modeled. #8219 owns that policy.
+    pub enabled_warning_categories: Vec<String>,
     /// Whether explicit `use feature 'signatures'` currently implies strictness.
     ///
     /// This is tracked separately from the raw strict flags so `no feature
@@ -223,10 +223,10 @@ impl PragmaState {
     /// Returns `true` if warnings are active for the given category.
     ///
     /// In global/all mode ([`Self::warnings`] is `true`), a category is active
-    /// when it is not listed in [`Self::disabled_warning_categories`]. In
-    /// positive-subset mode ([`Self::enabled_warning_categories`] is non-empty
-    /// and global warnings are off), only explicitly listed categories are
-    /// active. Hierarchical warning policy remains owned by #8219.
+    /// when it is not listed in [`Self::disabled_warning_categories`]. While the
+    /// flag is off, only a category listed in
+    /// [`Self::enabled_warning_categories`] is active. Hierarchical warning
+    /// policy remains owned by #8219.
     #[must_use]
     pub fn is_warning_active(&self, category: &str) -> bool {
         if self.warnings {
