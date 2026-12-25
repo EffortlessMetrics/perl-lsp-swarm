@@ -1246,6 +1246,34 @@ fn find_symbol_key_definition_locations(
     }
 }
 
+/// Keep only the declaration that the cursor is on, when there is one.
+///
+/// The index finds variables by name, so a lookup from `my $self` itself
+/// returns every `my $self` in the project. The declaration under the cursor is
+/// the definition. The narrowest range wins, because a declaration can contain
+/// another one of the same name: `my $x = do { my $x = 1 };`.
+#[cfg(feature = "workspace")]
+fn prefer_declaration_at_cursor(
+    mut locations: Vec<crate::workspace_index::Location>,
+    uri: &str,
+    offset: usize,
+) -> Vec<crate::workspace_index::Location> {
+    let here = perl_uri::uri_key(uri);
+    let own = locations
+        .iter()
+        .enumerate()
+        .filter(|(_, location)| {
+            (location.range.start.byte..=location.range.end.byte).contains(&offset)
+                && perl_uri::uri_key(&location.uri) == here
+        })
+        .min_by_key(|(_, location)| location.range.end.byte - location.range.start.byte)
+        .map(|(position, _)| position);
+    match own {
+        Some(position) => vec![locations.swap_remove(position)],
+        None => locations,
+    }
+}
+
 #[cfg(feature = "workspace")]
 /// Decide whether a same-file answer whose declaration name starts at
 /// `declaration_text` may answer a qualified call requesting
@@ -2985,6 +3013,11 @@ impl LspServer {
                                 workspace_index,
                                 &workspace_symbol_key,
                             );
+                            let def_locations = if workspace_symbol_key.sigil.is_some() {
+                                prefer_declaration_at_cursor(def_locations, uri, offset)
+                            } else {
+                                def_locations
+                            };
                             if !def_locations.is_empty() {
                                 tracing::debug!(count = def_locations.len(), "found definition(s)");
                                 let lsp_locations: Vec<serde_json::Value> = def_locations
