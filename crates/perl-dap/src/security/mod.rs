@@ -123,10 +123,12 @@ mod tests {
     fn test_validate_path_parent_traversal() -> Result<()> {
         use perl_tdd_support::must;
         let tempdir = must(tempfile::tempdir());
-        let workspace = tempdir.path();
+        // macOS temporary directories sit behind a link (/var), which would
+        // turn this into the symlink case.
+        let workspace = must(tempdir.path().canonicalize());
 
         let unsafe_path = PathBuf::from("../../../etc/passwd");
-        let result = validate_path(&unsafe_path, workspace);
+        let result = validate_path(&unsafe_path, &workspace);
 
         assert!(result.is_err(), "Parent traversal should be rejected");
 
@@ -151,7 +153,8 @@ mod tests {
         let workspace = tempdir.path();
 
         let tempdir2 = must(tempfile::tempdir());
-        let outside_file = tempdir2.path().join("outside.pl");
+        // Not through a link: macOS temporary directories are behind /var.
+        let outside_file = must(tempdir2.path().canonicalize()).join("outside.pl");
         must(fs::write(&outside_file, "print 'outside';"));
 
         let result = validate_path(&outside_file, workspace);
