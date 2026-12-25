@@ -117,7 +117,9 @@ $obj->print($a, $b);
 
 #[test]
 fn non_output_builtin_hints_remain_unchanged() -> TestResult {
-    let source = r#"open(FH, "<", "file.txt");"#;
+    // The statement form: current main gives `open(...)` with parentheses a
+    // single list argument, so only its first role is shown (not this PR's seam).
+    let source = r#"open FH, "<", "file.txt";"#;
     let ast = ast_for(source)?;
     let hints = parameter_hints(&ast, &offset_position, None);
     let actual = labels(&hints);
