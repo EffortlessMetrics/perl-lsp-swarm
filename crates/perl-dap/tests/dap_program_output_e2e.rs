@@ -448,6 +448,15 @@ mod forked_children {
         Ok((client.text("stdout"), client.text("stderr")))
     }
 
+    /// What the program prints on STDOUT without a debugger.
+    fn plain_stdout(source: &str) -> Result<String> {
+        let directory = TempDir::new()?;
+        let program = directory.path().join("plain.pl");
+        fs::write(&program, source)?;
+        let output = Command::new("perl").arg(&program).stdin(Stdio::null()).output()?;
+        Ok(String::from_utf8(output.stdout)?.replace("\r\n", "\n"))
+    }
+
     #[test]
     fn the_parent_goes_on_after_a_child_ends() -> Result<()> {
         if skip_without_perl("the_parent_goes_on_after_a_child_ends") {
@@ -504,7 +513,10 @@ mod forked_children {
                 continue;
             }
             let output = run_to_end(source).context(name)?;
-            assert_eq!(output, (stdout.to_string(), String::new()), "{name}");
+            assert_eq!(output, (plain_stdout(source)?, String::new()), "{name}");
+            if cfg!(unix) {
+                assert_eq!(output.0, stdout, "{name}");
+            }
         }
         Ok(())
     }

@@ -310,8 +310,11 @@ const PRELUDE: &str = r#"BEGIN {
         for my $file (grep { /^_</ } keys %main::) {
             my $breaks = *{$main::{$file}}{HASH} or next;
 
-            # Perl disarms a line when 0 is stored, not when it is deleted.
-            $_ = 0 for values %$breaks;
+            # Storing 0 disarms the line in the compiled code. On Windows a child
+            # is a thread that shares that code with the parent, so there only
+            # forget the breakpoint. DB::DB then finds none and goes on.
+            if ($$ < 0) { %$breaks = () }
+            else        { $_ = 0 for values %$breaks }
         }
     };
 
