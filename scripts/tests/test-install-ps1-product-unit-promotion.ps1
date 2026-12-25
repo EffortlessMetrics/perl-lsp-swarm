@@ -228,6 +228,14 @@ try {
     } else {
         Fail-Case "upgrade retains previous complete unit and selects the new pair" "status=$LastStatus output=$LastOutput"
     }
+    $prevBefore = (Get-Content -LiteralPath $prev -Raw).Trim()
+    Invoke-Promote
+    $prevAfter = (Get-Content -LiteralPath $prev -Raw).Trim()
+    if (($LastStatus -eq 0) -and (Assert-CompletePair -Server "server-b" -Dap "dap-b") -and ($prevAfter -eq $prevBefore)) {
+        Pass-Case "installing the same pair again keeps the previous unit"
+    } else {
+        Fail-Case "installing the same pair again keeps the previous unit" "status=$LastStatus before=$prevBefore after=$prevAfter output=$LastOutput"
+    }
 
     Setup-Root
     Stage-Pair -Dest $ExtractDir -Server "server-a" -Dap "dap-a"
@@ -333,6 +341,73 @@ try {
         Pass-Case "legacy regular pair is imported then atomically replaced by the new pair"
     } else {
         Fail-Case "legacy regular pair is imported then atomically replaced by the new pair" "status=$LastStatus output=$LastOutput"
+    }
+
+    # The usual upgrade: an editor still runs the v0.17.0 server.
+    Setup-Root
+    Stage-Pair -Dest $InstallDir -Server "legacy-server" -Dap "legacy-dap"
+    $legacyExe = Join-Path $InstallDir "perllsp.exe"
+    Remove-Item -LiteralPath $legacyExe -Force
+    & (Join-Path $PSScriptRoot "new-install-ps1-native-fixture.ps1") -Path $legacyExe -WaitForInput
+    $legacyHash = Hash-BytesFile $legacyExe
+    $attempts = Join-Path $InstallDir ".perl-lsp\attempts"
+    $start = New-Object System.Diagnostics.ProcessStartInfo $legacyExe
+    $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $running = [System.Diagnostics.Process]::Start($start)
+    try {
+        # Printed once it runs; the file is locked from here on.
+        $running.StandardOutput.ReadLine() | Out-Null
+        Stage-Pair -Dest $ExtractDir -Server "server-b" -Dap "dap-b"
+        Invoke-Promote
+        $previousRel = Read-StandalonePointerRelative -Path (Join-Path $InstallDir ".perl-lsp\previous") -Store (Join-Path $InstallDir ".perl-lsp")
+        $previousExe = Join-Path (Join-Path $InstallDir ".perl-lsp") (Join-Path $previousRel "perllsp.exe")
+        if (($LastStatus -eq 0) -and (Assert-CompletePair -Server "server-b" -Dap "dap-b") -and
+            -not (Test-Path -LiteralPath $legacyExe) -and -not $running.HasExited -and
+            ((Hash-BytesFile $previousExe) -eq $legacyHash)) {
+            Pass-Case "an upgrade succeeds while the old server is running and leaves it running"
+        } else {
+            Fail-Case "an upgrade succeeds while the old server is running and leaves it running" "status=$LastStatus exited=$($running.HasExited) output=$LastOutput"
+        }
+    } finally {
+        $running.StandardInput.Close()
+        if (-not $running.WaitForExit(10000)) { $running.Kill() }
+        $running.WaitForExit()
+        $running.Dispose()
+    }
+    Invoke-Promote
+    $left = @(Get-ChildItem -LiteralPath $attempts -Filter "old-*")
+    if (($LastStatus -eq 0) -and ($left.Count -eq 0)) {
+        Pass-Case "the next install deletes the old server that was running"
+    } else {
+        Fail-Case "the next install deletes the old server that was running" "status=$LastStatus left=$($left.Count) output=$LastOutput"
+    }
+
+    # A program that also blocks renaming, such as a virus scanner.
+    Setup-Root
+    Stage-Pair -Dest $InstallDir -Server "legacy-server" -Dap "legacy-dap"
+    Stage-Pair -Dest $ExtractDir -Server "server-b" -Dap "dap-b"
+    $legacyExe = Join-Path $InstallDir "perllsp.exe"
+    $legacyHash = Hash-BytesFile $legacyExe
+    $lock = [IO.File]::Open($legacyExe, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        Invoke-Promote
+        $refused = ($LastStatus -ne 0) -and ($LastOutput -like "*Close your editors*run this installer again*") -and
+            ((Hash-BytesFile $legacyExe) -eq $legacyHash)
+    } finally {
+        $lock.Dispose()
+    }
+    if ($refused) {
+        Pass-Case "a locked old server stops the upgrade with advice and still works"
+    } else {
+        Fail-Case "a locked old server stops the upgrade with advice and still works" "status=$LastStatus output=$LastOutput"
+    }
+    Invoke-Promote
+    if (($LastStatus -eq 0) -and (Assert-CompletePair -Server "server-b" -Dap "dap-b")) {
+        Pass-Case "the upgrade finishes once the old server is free"
+    } else {
+        Fail-Case "the upgrade finishes once the old server is free" "status=$LastStatus output=$LastOutput"
     }
 
     Setup-Root

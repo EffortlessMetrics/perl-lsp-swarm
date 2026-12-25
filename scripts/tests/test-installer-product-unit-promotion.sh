@@ -530,6 +530,188 @@ else
         "status=$LAST_STATUS dap=$(ls -l "$(path_dap)" 2>&1 || true)"
 fi
 
+# A saved executable can lose its execute bit while its digest still matches.
+# Neither a retry nor a rollback may select it as-is or chmod its other links.
+setup_root
+stage_executable_pair "$EXTRACT_DIR" "perllsp 1" "perl-dap 1"
+run_promote release
+stage_executable_pair "$EXTRACT_DIR" "perllsp 2" "perl-dap 2"
+run_promote release
+store="$INSTALL_DIR/.perl-lsp"
+current="$(readlink "$store/current")"
+previous="$(readlink "$store/previous")"
+chmod 600 "$store/current/$DAP_BIN_NAME"
+ln "$store/current/$DAP_BIN_NAME" "$TMP/other-adapter"
+run_promote release
+if [ "$LAST_STATUS" -eq 0 ] && assert_executable_pair "perllsp 2" "perl-dap 2" \
+    && [ "$(readlink "$store/previous")" = "$previous" ] && [ ! -x "$TMP/other-adapter" ] \
+    && cmp -s "$TMP/other-adapter" "$(path_dap)"; then
+    pass "a retry repairs the adapter without chmod on another link"
+else
+    fail_case "a retry repairs the adapter without chmod on another link" "$LAST_OUTPUT"
+fi
+
+setup_root
+stage_executable_pair "$EXTRACT_DIR" "perllsp 1" "perl-dap 1"
+run_promote release
+stage_executable_pair "$EXTRACT_DIR" "perllsp 2" "perl-dap 2"
+run_promote release
+store="$INSTALL_DIR/.perl-lsp"
+current="$(readlink "$store/current")"
+previous="$(readlink "$store/previous")"
+stage_executable_pair "$EXTRACT_DIR" "perllsp 1" "perl-dap 1"
+chmod 600 "$store/previous/$BIN_NAME"
+rm -f "$TMP/unit-during-repair"
+mv() {
+    case "$*" in *'.repair.'*) ls "$store/previous" > "$TMP/unit-during-repair"; return 1 ;; esac
+    command mv "$@"
+}
+run_promote release
+unset -f mv
+if [ "$LAST_STATUS" -ne 0 ] && assert_executable_pair "perllsp 2" "perl-dap 2" \
+    && [ "$(readlink "$store/current")" = "$current" ] \
+    && [ "$(readlink "$store/previous")" = "$previous" ]; then
+    pass "a failed mode repair leaves both selections alone"
+else
+    fail_case "a failed mode repair leaves both selections alone" "$LAST_OUTPUT"
+fi
+# Uninstall refuses a unit that holds anything else, so a killed repair must not
+# leave its copy there.
+if [ "$(LC_ALL=C sort "$TMP/unit-during-repair")" = "$(printf '%s\n' "$DAP_BIN_NAME" "$BIN_NAME" product_unit.v1)" ]; then
+    pass "a repair writes nothing extra into the saved unit"
+else
+    fail_case "a repair writes nothing extra into the saved unit" "$(cat "$TMP/unit-during-repair" 2>&1)"
+fi
+run_promote release
+if [ "$LAST_STATUS" -eq 0 ] && assert_executable_pair "perllsp 1" "perl-dap 1" \
+    && [ "$(readlink "$store/previous")" = "$current" ]; then
+    pass "rollback repairs a non-executable saved server before selecting it"
+else
+    fail_case "rollback repairs a non-executable saved server before selecting it" "$LAST_OUTPUT"
+fi
+
+# Repairing the version in use replaces its directory. If the new copy cannot
+# take over, the damaged one must come back: its server still works.
+setup_root
+stage_executable_pair "$EXTRACT_DIR" "perllsp 1" "perl-dap 1"
+run_promote release
+store="$INSTALL_DIR/.perl-lsp"
+rm "$store/current/$DAP_BIN_NAME"
+mv() {
+    case "$1" in */attempts/att.*) return 1 ;; esac
+    command mv "$@"
+}
+run_promote release
+unset -f mv
+if [ "$LAST_STATUS" -ne 0 ] && [ "$("$(path_server)" 2>&1)" = "perllsp 1" ] \
+    && [ -z "$(ls "$store/attempts")" ]; then
+    pass "a failed repair of the version in use keeps its server"
+else
+    fail_case "a failed repair of the version in use keeps its server" "status=$LAST_STATUS left=$(ls "$store/attempts") output=$LAST_OUTPUT"
+fi
+run_promote release
+if [ "$LAST_STATUS" -eq 0 ] && assert_executable_pair "perllsp 1" "perl-dap 1" && [ -z "$(ls "$store/attempts")" ]; then
+    pass "the next install repairs the version in use and leaves nothing behind"
+else
+    fail_case "the next install repairs the version in use and leaves nothing behind" "status=$LAST_STATUS left=$(ls "$store/attempts") output=$LAST_OUTPUT"
+fi
+
+setup_root
+stage_executable_pair "$EXTRACT_DIR" "perllsp 3" "perl-dap 3"
+run_promote release
+stage_executable_pair "$EXTRACT_DIR" "perllsp 4" "perl-dap 4"
+chmod 600 "$EXTRACT_DIR/$BIN_NAME"
+run_promote source
+store="$INSTALL_DIR/.perl-lsp"
+record="$(cat "$store/current/product_unit.v1")"
+previous="$(readlink "$store/previous")"
+chmod 600 "$store/current/$BIN_NAME"
+run_promote source
+if [ "$LAST_STATUS" -eq 0 ] && [ "$("$(path_server)")" = "perllsp 4" ] \
+    && [ "$(cat "$store/current/product_unit.v1")" = "$record" ] \
+    && [[ "$record" == *"disposition=advanced_source_server_only"* ]] \
+    && [ "$(readlink "$store/previous")" = "$previous" ] && [ ! -e "$(path_dap)" ] \
+    && [ ! -x "$EXTRACT_DIR/$BIN_NAME" ] && [ "$("$EXTRACT_DIR/$DAP_BIN_NAME")" = "perl-dap 4" ]; then
+    pass "a source retry restores the server only and leaves its inputs alone"
+else
+    fail_case "a source retry restores the server only and leaves its inputs alone" "$LAST_OUTPUT"
+fi
+
+# Server-only selection must never discard an unexpected adapter in the store.
+stage_executable_pair "$EXTRACT_DIR" "perllsp 5" "perl-dap 5"
+run_promote release
+current="$(readlink "$store/current")"
+previous="$(readlink "$store/previous")"
+stage_executable_pair "$EXTRACT_DIR" "perllsp 4" "perl-dap 4"
+cp "$EXTRACT_DIR/$DAP_BIN_NAME" "$store/previous/$DAP_BIN_NAME"
+run_promote source
+if [ "$LAST_STATUS" -ne 0 ] && assert_executable_pair "perllsp 5" "perl-dap 5" \
+    && [ "$(readlink "$store/current")" = "$current" ] \
+    && [ "$(readlink "$store/previous")" = "$previous" ] \
+    && cmp -s "$EXTRACT_DIR/$DAP_BIN_NAME" "$store/previous/$DAP_BIN_NAME"; then
+    pass "an unexpected stored adapter is preserved on refusal"
+else
+    fail_case "an unexpected stored adapter is preserved on refusal" "$LAST_OUTPUT"
+fi
+
+# The v0.17.0 installer copies over a source build: the server goes through the
+# link, and the adapter lands beside it because a source build has none.
+old_installer_over_source_build() {
+    setup_root
+    stage_executable_pair "$EXTRACT_DIR" "perllsp 2" "perl-dap 2"
+    rm "$EXTRACT_DIR/$DAP_BIN_NAME"
+    run_promote source
+    stage_executable_pair "$EXTRACT_DIR" "perllsp 1" "perl-dap 1"
+    cp "$EXTRACT_DIR/$BIN_NAME" "$EXTRACT_DIR/$DAP_BIN_NAME" "$INSTALL_DIR/"
+    stage_executable_pair "$EXTRACT_DIR" "perllsp 3" "perl-dap 3"
+}
+
+old_installer_over_source_build
+PERL_LSP_INSTALL_FAULT=before_commit
+run_promote release
+unset PERL_LSP_INSTALL_FAULT
+if [ "$LAST_STATUS" -ne 0 ] && assert_executable_pair "perllsp 1" "perl-dap 1"; then
+    pass "a failed upgrade keeps the old installer's pair over a source build working"
+else
+    fail_case "a failed upgrade keeps the old installer's pair over a source build working" "$LAST_OUTPUT"
+fi
+
+old_installer_over_source_build
+run_promote release
+if [ "$LAST_STATUS" -eq 0 ] && assert_executable_pair "perllsp 3" "perl-dap 3" \
+    && [ "$("$INSTALL_DIR/.perl-lsp/previous/$BIN_NAME")" = "perllsp 1" ] \
+    && [ "$("$INSTALL_DIR/.perl-lsp/previous/$DAP_BIN_NAME" 2>&1)" = "perl-dap 1" ] \
+    && grep -qx 'disposition=archive_pair_required' "$INSTALL_DIR/.perl-lsp/previous/product_unit.v1"; then
+    pass "an old installer's pair over a source build is what to go back to"
+else
+    fail_case "an old installer's pair over a source build is what to go back to" "$LAST_OUTPUT"
+fi
+
+# Only the record of a source build is damaged, then the next install fails.
+setup_root
+stage_executable_pair "$EXTRACT_DIR" "perllsp 1" "perl-dap 1"
+run_promote release
+stage_executable_pair "$EXTRACT_DIR" "perllsp 2" "perl-dap 2"
+rm "$EXTRACT_DIR/$DAP_BIN_NAME"
+run_promote source
+store="$INSTALL_DIR/.perl-lsp"
+selected="$(readlink "$store/current") $(readlink "$store/previous")"
+record="$(cat "$store/current/product_unit.v1")"
+printf '%s\n' "${record/server_sha256=/server_sha256=damaged}" > "$store/current/product_unit.v1"
+stage_executable_pair "$EXTRACT_DIR" "perllsp 3" "perl-dap 3"
+PERL_LSP_INSTALL_FAULT=before_commit
+run_promote release
+unset PERL_LSP_INSTALL_FAULT
+if [ "$LAST_STATUS" -ne 0 ] \
+    && [ "$(readlink "$store/current") $(readlink "$store/previous")" = "$selected" ] \
+    && [ "$(cat "$store/current/product_unit.v1")" = "$record" ] \
+    && [ "$("$(path_server)")" = "perllsp 2" ]; then
+    pass "a damaged source-build record is repaired without changing either selection"
+else
+    fail_case "a damaged source-build record is repaired without changing either selection" \
+        "status=$LAST_STATUS was=$selected now=$(readlink "$store/current") $(readlink "$store/previous") output=$LAST_OUTPUT"
+fi
+
 setup_root
 stage_pair "$EXTRACT_DIR" "server-a" "dap-a"
 run_promote release
