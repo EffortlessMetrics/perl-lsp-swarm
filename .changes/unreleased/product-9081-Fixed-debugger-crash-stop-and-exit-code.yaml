@@ -10,6 +10,6 @@ body: >-
   empties the call stack of a program that is already stopped.
 time: 2026-12-25T05:00:00Z
 custom:
-  PR: "PRNUM"
+  PR: "19902"
   Slug: debugger-crash-stop-and-exit-code
   Breaking: "no"
