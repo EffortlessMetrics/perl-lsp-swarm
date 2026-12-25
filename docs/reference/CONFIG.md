@@ -111,8 +111,13 @@ scoping tiers:
 - **Per-folder** — `[perl]` (module resolution: `include_paths`, `use_perl5lib`,
   `perl5lib_precedence`). These are scoped to the owning folder through the
   per-folder effective workspace config, so two folders can have completely
-  different include paths without interacting.
-- **Server-global** — `[diagnostics]`, `[critic]`, `[features]`, `[formatting]`,
+  different include paths without interacting. `[diagnostics]` and `[critic]`
+  (except `engine`) are also per-folder: a file is checked with the critic
+  settings of the most specific workspace folder that contains it, whether or
+  not the file is open. A folder with no project file of its own (including one
+  found by the [parent walk](#discovery-strategy)) does not pick up the critic
+  settings of an unrelated workspace folder. Editor settings still win.
+- **Server-global** — `[critic].engine`, `[features]`, `[formatting]`,
   and `[ai_completion]`. These target the single shared
   `ServerConfig`, so they are inherently server-wide rather than per-folder.
 
@@ -121,7 +126,7 @@ key to **different** values would conflict. perl-lsp resolves this with
 **first-folder-wins** semantics: each key takes the value from the first folder
 (in workspace-folder iteration order) that sets it, and a later folder's
 conflicting value is ignored. Non-conflicting keys from different folders all
-apply (e.g. folder A's `[diagnostics]` and folder B's `[features]` are both
+apply (e.g. folder A's `[formatting]` and folder B's `[features]` are both
 honored).
 
 When one or more keys conflict, the server emits a single `window/showMessage`
@@ -129,7 +134,7 @@ When one or more keys conflict, the server emits a single `window/showMessage`
 overwritten setting becomes visible. The warning lists each conflict as
 `section.key (folderA=valueA, folderB=valueB)`.
 
-If you need genuinely per-folder diagnostics, formatting, or AI completion,
+If you need genuinely per-folder formatting or AI completion,
 configure those per folder through editor settings (`scope: "resource"` VS Code
 settings routed via `workspace/configuration`), which override `.perl-lsp.toml`
 per folder. See [Configuration Precedence](#configuration-precedence).
