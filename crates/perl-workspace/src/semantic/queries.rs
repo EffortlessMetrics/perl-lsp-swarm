@@ -29,9 +29,9 @@
 
 use perl_semantic_facts::{
     AnchorFact, AnchorId, Confidence, DefinitionCandidate, DefinitionRank, DefinitionRankReason,
-    EntityFact, EntityId, EntityKind, ExportSet, FileId, ImportSymbols, OccurrenceFact,
-    OccurrenceKind, PlanBlocker, PlanBlockerReason, PlanWarning, PlannedEdit, PlannedEditCategory,
-    Provenance, RenamePlan, SafeDeletePlan, ScopeId, UseLibFact, ValueShape, VisibleSymbol,
+    EntityFact, EntityId, EntityKind, ExportSet, FileId, OccurrenceFact, OccurrenceKind,
+    PlanBlocker, PlanBlockerReason, PlanWarning, PlannedEdit, PlannedEditCategory, Provenance,
+    RenamePlan, SafeDeletePlan, ScopeId, UseLibFact, ValueShape, VisibleSymbol,
     VisibleSymbolSource,
 };
 

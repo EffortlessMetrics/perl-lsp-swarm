@@ -1,8 +1,8 @@
 //! PL103 on variables that a `use` line or another file declares (#19922).
 //!
 //! `perl -c` (5.38) accepts every snippet that expects no report and rejects
-//! every other one, except where a test says that the module is not known. The one
-//! with `use unless` needs the `unless` module, which 5.38 does not include.
+//! every other one, except where a test says that the module is not known. The
+//! ones with `use unless` need the `unless` module, which 5.38 does not include.
 
 use perl_lsp_rs_core::providers::diagnostics::DiagnosticsProvider;
 use perl_parser_core::Parser;
@@ -100,6 +100,7 @@ fn variables_of_an_imported_tag_are_declared() {
         "use if $] > 5, (Levels => ':levels');\nprint $LOW;",
         "use if $] > 5, # Newer\n  Levels => # tags\n  ':levels';\nprint $LOW;",
         "use unless $] < 5, Levels => ':levels';\nprint $LOW;",
+        "use unless $] < 5, Levels => qw($LOW);\nprint $LOW;",
         "use Levels ':levels';\nprint %$LOW{a}, %$LOW[0], @$LOW{a}, $$LOW[0], $LOW->{a};",
     ] {
         assert_eq!(in_script(body), [""; 0], "{body}");

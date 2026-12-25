@@ -180,10 +180,10 @@ pub(super) fn module_name(module: &str) -> &str {
 }
 
 /// Pragmas, which are lowercase by convention, and version requirements
-/// (`use 5.010`) do not export subs. `if` forwards to an arbitrary module, so
-/// it does not count.
+/// (`use 5.010`) do not export subs. `if` and `unless` forward to an
+/// arbitrary module, so they do not count.
 pub(super) fn is_pragma(module: &str) -> bool {
-    module != "if"
+    !matches!(module, "if" | "unless")
         && !module.contains("::")
         && module.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
 }
@@ -526,7 +526,7 @@ impl VisibleSubs {
             defaults.is_none()
         } else {
             // `HashBase` derives `FOO` constants from the listed field names.
-            module == "if"
+            matches!(module, "if" | "unless")
                 || module.ends_with("::HashBase")
                 || args.iter().any(|arg| is_opaque_import_arg(module, arg))
         };
