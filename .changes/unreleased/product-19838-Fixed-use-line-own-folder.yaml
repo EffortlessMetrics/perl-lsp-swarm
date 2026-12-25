@@ -8,6 +8,6 @@ body: >-
   new modules and modules that exist only in another folder are still found.
 time: 2026-12-25T00:10:00Z
 custom:
-  Issue: "19838"
+  PR: "19950"
   Slug: use-line-own-folder
   Breaking: "no"
