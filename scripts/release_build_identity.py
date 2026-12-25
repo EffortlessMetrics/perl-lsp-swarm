@@ -28,9 +28,9 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 if __package__:
-    from .release_topology_json import load_topology_json
+    from .release_topology_json import load_topology_json, load_unique_json
 else:
-    from release_topology_json import load_topology_json
+    from release_topology_json import load_topology_json, load_unique_json
 
 INPUT_SCHEMA = "perl_lsp.release_build_identity.v1"
 RECEIPT_SCHEMA = "perl_lsp.release_build_identity_receipt.v1"
@@ -518,9 +518,10 @@ def load_json_object(path: Path, label: str) -> dict[str, Any]:
     return value
 
 
-def validate_product_contract(path: Path, repository: str) -> None:
+def validate_product_contract(path: Path, repository: str) -> str:
     try:
-        value = tomllib.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        value = tomllib.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise BuildIdentityError(
             f"product identity contract is invalid: {path}"
@@ -547,6 +548,7 @@ def validate_product_contract(path: Path, repository: str) -> None:
             "release-build repository is not authorized by product identity "
             "contract"
         )
+    return sha256_bytes(raw)
 
 
 def validate_topology(
@@ -616,7 +618,76 @@ def validate_topology(
             )
 
 
+def mapped_preparation_requested(args: argparse.Namespace) -> bool:
+    inputs = (
+        args.vsix_mapping, args.frozen_root,
+        args.frozen_topology, args.frozen_topology_sha256,
+    )
+    if all(value is None for value in inputs):
+        return False
+    if any(value is None for value in inputs):
+        raise BuildIdentityError(
+            "mapped preparation requires --vsix-mapping, --frozen-root, "
+            "--frozen-topology and --frozen-topology-sha256 together"
+        )
+    if args.github_env is not None:
+        raise BuildIdentityError("offline mapped preparation forbids --github-env")
+    return True
+
+
+def validate_mapped_inputs(
+    args: argparse.Namespace, root: Path, topology: dict[str, Any]
+) -> dict[Path, str]:
+    """Check the independent mapping and both trusted checkouts before building."""
+    if __package__:
+        from .generate_release_topology import validate_manifest
+    else:
+        from generate_release_topology import validate_manifest
+
+    if args.candidate_identity != topology["vsix"]["candidate_id"]:
+        raise BuildIdentityError("candidate identity differs from mapped topology")
+    frozen_root = args.frozen_root.resolve(strict=True)
+    tracked_tree_is_clean(frozen_root)
+    frozen_path = require_regular_file(args.frozen_topology, "frozen topology")
+    mapping_path = require_regular_file(args.vsix_mapping, "VSIX mapping")
+    frozen_raw = frozen_path.read_bytes()
+    mapping_raw = mapping_path.read_bytes()
+    if sha256_bytes(frozen_raw) != args.frozen_topology_sha256:
+        raise BuildIdentityError("frozen topology digest differs from --frozen-topology-sha256")
+    try:
+        # The paired validator also reopens the v3 bytes with the exact schema
+        # loader. Reject ambiguous fields here without altering legacy readers.
+        frozen = load_unique_json(frozen_raw.decode("utf-8"))
+        mapping = load_unique_json(mapping_raw.decode("utf-8"))
+        if not isinstance(frozen, dict) or not isinstance(mapping, dict):
+            raise ValueError("frozen topology and VSIX mapping must be JSON objects")
+        validate_manifest(
+            topology, root,
+            expected_sha=current_revision(frozen_root),
+            expected_prepared_sha=args.source_revision,
+            frozen_topology=frozen,
+            frozen_topology_digest=args.frozen_topology_sha256,
+            frozen_topology_path=frozen_path,
+            frozen_root=frozen_root,
+            vsix_mapping=mapping,
+        )
+    except ValueError as error:
+        raise BuildIdentityError(f"invalid mapped build inputs: {error}") from error
+    inputs = {frozen_path: args.frozen_topology_sha256, mapping_path: sha256_bytes(mapping_raw)}
+    # The transition compares both copies of each schema and the mapping
+    # helper, even though only one side inventories each of those paths.
+    # Each checkout's own hashes take precedence for versioned inputs.
+    for checkout, inventory in (
+        (frozen_root, topology["sources"] | frozen["sources"]),
+        (root, frozen["sources"] | topology["sources"]),
+    ):
+        for name, source in inventory.items():
+            inputs[checkout / name] = source["sha256"]
+    return inputs
+
+
 def prepare_identity(args: argparse.Namespace) -> ReleaseBuildIdentity:
+    mapped = mapped_preparation_requested(args)
     root = args.workspace_root.resolve(strict=True)
     product_path = require_within(
         root, args.product_identity, "product identity contract"
@@ -633,7 +704,10 @@ def prepare_identity(args: argparse.Namespace) -> ReleaseBuildIdentity:
         )
     tree_digest = canonical_tree_digest(root, observed_revision)
     try:
-        topology = load_topology_json(topology_path.read_text(encoding="utf-8"))
+        raw = topology_path.read_bytes()
+        topology = load_topology_json(
+            raw.decode("utf-8"), supported_versions=(4,) if mapped else (1, 2)
+        )
     except (OSError, ValueError) as error:
         raise BuildIdentityError(f"release topology schema or JSON is invalid: {error}") from error
     validate_topology(
@@ -641,11 +715,17 @@ def prepare_identity(args: argparse.Namespace) -> ReleaseBuildIdentity:
         release_version=args.release_version,
         source_revision=observed_revision,
         target=args.target,
+        allow_mapped_rc=mapped,
     )
-    validate_product_contract(product_path, args.repository)
+    product_digest = validate_product_contract(product_path, args.repository)
+    topology_digest = sha256_bytes(raw)
+    inputs = validate_mapped_inputs(args, root, topology) if mapped else {}
     runner = args.runner
     if runner not in ALLOWED_RUNNERS:
         raise BuildIdentityError(f"unsupported build runner: {runner!r}")
+    if mapped and runner == "cross":
+        config = cross_config_path(root)
+        inputs[config] = sha256_file(config)
 
     identity = ReleaseBuildIdentity(
         schema_version=INPUT_SCHEMA,
@@ -657,11 +737,19 @@ def prepare_identity(args: argparse.Namespace) -> ReleaseBuildIdentity:
         profile="release",
         candidate_identity=args.candidate_identity,
         artifact_role=args.artifact_role,
-        product_identity_contract_digest=sha256_file(product_path),
-        release_topology_digest=sha256_file(topology_path),
+        product_identity_contract_digest=product_digest,
+        release_topology_digest=topology_digest,
         toolchain_digest=toolchain_digest(root, runner, args.target),
     )
     identity.validate()
+    if mapped:
+        inputs.update({product_path: product_digest, topology_path: topology_digest})
+        output_exists = args.output.exists()
+        for path, digest in inputs.items():
+            if output_exists and path.samefile(args.output):
+                raise BuildIdentityError(f"output would overwrite a mapped input: {path}")
+            if sha256_file(path) != digest:
+                raise BuildIdentityError(f"mapped input changed during preparation: {path}")
     write_atomic(args.output, canonical_json_bytes(identity.as_dict()))
     if args.github_env is not None:
         append_github_env(
@@ -1107,6 +1195,16 @@ def parser() -> argparse.ArgumentParser:
     prepare.add_argument(
         "--release-topology", type=Path, required=True
     )
+    mapped = prepare.add_argument_group(
+        "offline mapped RC preparation",
+        "Supply all four inputs for prepared topology v4. Use trusted checkouts "
+        "only: validation runs Cargo metadata and the checkout's publish graph helper. "
+        "This mode cannot write --github-env.",
+    )
+    mapped.add_argument("--vsix-mapping", type=Path, help="explicit RC extension mapping")
+    mapped.add_argument("--frozen-root", type=Path, help="exact frozen checkout")
+    mapped.add_argument("--frozen-topology", type=Path, help="reviewed frozen v3 JSON")
+    mapped.add_argument("--frozen-topology-sha256", help="SHA-256 of the frozen JSON bytes")
     prepare.add_argument(
         "--product-identity", type=Path, required=True
     )
