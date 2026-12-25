@@ -1,4 +1,9 @@
 //! Call hierarchy provider types and traversal helpers for LSP requests.
+//!
+//! Implements the lookups behind the LSP protocol's
+//! `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, and
+//! `callHierarchy/outgoingCalls` requests. The server advertises the matching
+//! `callHierarchyProvider` capability; this module does not negotiate it.
 
 use std::collections::HashMap;
 

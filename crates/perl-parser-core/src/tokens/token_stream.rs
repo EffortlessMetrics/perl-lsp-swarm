@@ -4,6 +4,13 @@
 //! statement boundaries. This stream is optimized for parser consumption rather
 //! than full-fidelity token preservation.
 //!
+//! # Performance
+//!
+//! A live stream lexes on demand and caches at most three lookahead tokens, so
+//! the lookahead memory it holds stays bounded, including for large files. A
+//! buffered stream holds the remaining pre-lexed tokens in memory, which grows
+//! with token count, in exchange for skipping the lexer.
+//!
 //! # Basic usage
 //!
 //! ```
@@ -46,6 +53,7 @@ use perl_lexer::{
     TokenType as LexerTokenType,
 };
 use perl_token::TokenSpanError;
+/// Token value and kind types the parser consumes from this stream.
 pub use perl_token::{Token, TokenKind};
 use std::collections::VecDeque;
 
@@ -80,7 +88,7 @@ pub enum ContextualTokenOp {
 }
 
 impl ContextualTokenOp {
-    /// Stable label used in diagnostics that report unapplied operations.
+    /// Stable label used in parse diagnostics that report unapplied operations.
     #[must_use]
     pub fn label(&self) -> &'static str {
         match self {
@@ -92,7 +100,7 @@ impl ContextualTokenOp {
     }
 }
 
-/// Why a buffered stream refused a contextual operation.
+/// Why a buffered stream refused a contextual operation the parser requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextualFallbackReason {
     /// The buffered stream carries no source identity, so no replay authority
@@ -131,7 +139,7 @@ pub enum ContextualOpResult {
     Unsupported,
 }
 
-/// Which backing a [`TokenStream`] consumes from.
+/// Which backing a [`TokenStream`] feeds the parser from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenStreamBacking {
     /// A live lexer producing tokens on demand from source text.
@@ -200,6 +208,8 @@ pub struct TokenStream<'a> {
 
 impl<'a> TokenStream<'a> {
     /// Create a new token stream from source code.
+    ///
+    /// Tokens are lexed on demand as the parser consumes them.
     pub fn new(input: &'a str) -> Self {
         TokenStream {
             inner: TokenStreamInner::Lexer(Box::new(PerlLexer::new(input))),
@@ -289,6 +299,9 @@ impl<'a> TokenStream<'a> {
     }
 
     /// Report which backing this stream consumes from.
+    ///
+    /// The parser and incremental layer use this to tell whether contextual
+    /// operations can be applied live.
     #[must_use]
     pub fn backing(&self) -> TokenStreamBacking {
         match &self.inner {
@@ -342,6 +355,9 @@ impl<'a> TokenStream<'a> {
     }
 
     /// Peek at the next token without consuming it
+    ///
+    /// Repeated calls return the same token until the parser consumes it.
+    /// Returns an error when the lexer cannot produce a token.
     pub fn peek(&mut self) -> ParseResult<&Token> {
         if self.peeked.is_none() {
             let token = self.next_token(true)?;
@@ -403,6 +419,9 @@ impl<'a> TokenStream<'a> {
     }
 
     /// Peek at the second token (two tokens ahead)
+    ///
+    /// The parser uses this to disambiguate constructs that one token of
+    /// lookahead cannot settle. Neither token is consumed.
     pub fn peek_second(&mut self) -> ParseResult<&Token> {
         // First ensure we have a peeked token
         self.peek()?;
@@ -630,8 +649,8 @@ impl<'a> TokenStream<'a> {
     /// Compatibility wrapper over
     /// [`apply_contextual`](Self::apply_contextual) with
     /// [`ContextualTokenOp::EnterFormatBody`] that discards the typed result.
-    /// Production callers should use `apply_contextual` so a buffered stream's
-    /// fallback requirement is observable.
+    /// The parser calls `apply_contextual` directly so a buffered stream's
+    /// fallback requirement is observable; other callers should do the same.
     pub fn enter_format_mode(&mut self) {
         let _ = self.apply_contextual(ContextualTokenOp::EnterFormatBody);
     }
@@ -642,7 +661,8 @@ impl<'a> TokenStream<'a> {
     /// [`apply_contextual`](Self::apply_contextual) with
     /// [`ContextualTokenOp::StatementBoundaryReset`] that discards the typed
     /// result. On a buffered stream the operation is refused (the result is
-    /// [`ContextualOpResult::FallbackRequired`]) and the stream is untouched.
+    /// [`ContextualOpResult::FallbackRequired`]) and the stream is untouched, so
+    /// the parser continues with the cached classification.
     pub fn on_stmt_boundary(&mut self) {
         let _ = self.apply_contextual(ContextualTokenOp::StatementBoundaryReset);
     }
@@ -654,8 +674,8 @@ impl<'a> TokenStream<'a> {
     /// [`ContextualTokenOp::ReclassifyFromBoundary { expected_context:
     /// LexerMode::ExpectTerm }`] that discards the typed result. The live
     /// backing restores the real captured boundary checkpoint; a buffered
-    /// backing refuses without changing state. Production callers should use
-    /// `apply_contextual` so the refusal is observable.
+    /// backing refuses without changing state. The parser calls
+    /// `apply_contextual` directly so the refusal is observable.
     pub fn relex_as_term(&mut self) {
         let _ = self.apply_contextual(ContextualTokenOp::ReclassifyFromBoundary {
             expected_context: LexerMode::ExpectTerm,
@@ -663,11 +683,17 @@ impl<'a> TokenStream<'a> {
     }
 
     /// Pure peek cache invalidation - no mode changes
+    ///
+    /// Drops all cached lookahead without rewinding the lexer, so the parser
+    /// resumes from the lexer's current position rather than re-reading them.
     pub fn invalidate_peek(&mut self) {
         self.clear_lookahead();
     }
 
     /// Convenience method for a one-shot fresh peek
+    ///
+    /// Drops cached lookahead like [`Self::invalidate_peek`], then peeks.
+    /// Returns `None` when the lexer cannot produce a token to parse.
     pub fn peek_fresh_kind(&mut self) -> Option<TokenKind> {
         self.invalidate_peek();
         match self.peek() {
