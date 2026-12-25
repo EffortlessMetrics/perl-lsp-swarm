@@ -173,7 +173,7 @@ pub fn dancer2_source_route_workspace_entities(ast: &Node) -> Vec<Dancer2Workspa
     source_admitted_dancer2_route_declarations(ast)
         .into_iter()
         .map(|declaration| {
-            let package = declaration.package.unwrap_or_else(|| "main".to_string());
+            let package = declaration.package.as_deref().unwrap_or("main");
             let route = &declaration.route;
             let bare = route
                 .route_name_literal_value()

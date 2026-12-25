@@ -724,20 +724,7 @@ impl LspServer {
                 // the stale-index fallback path (#8928).
                 let dancer2_entries = self.dancer2_workspace_symbols_typed(query, cap);
                 let fallback = self.search_open_documents_for_symbols(query, cap)?;
-                let merged = match fallback {
-                    Some(Value::Array(mut items)) => {
-                        for entry in dancer2_entries {
-                            if let Ok(value) = serde_json::to_value(&entry)
-                                && items.len() < cap
-                            {
-                                items.push(value);
-                            }
-                        }
-                        Some(Value::Array(items))
-                    }
-                    other => other,
-                };
-                return Ok(merged);
+                return Ok(merge_dancer2_workspace_entries(fallback, &dancer2_entries, cap));
             }
 
             // Canonical Dancer2 entries (#8928) are computed BEFORE the
@@ -760,10 +747,15 @@ impl LspServer {
                             Some(cap),
                         ),
                     );
+                    // Whether to search open documents is decided by the
+                    // index's own symbols: a Dancer2 match must not hide the
+                    // open-document results (other frameworks' routes) that
+                    // an empty index falls through to (#19942).
+                    let index_found_nothing = symbols.is_empty();
                     // Canonical Dancer2 route entries (#8928): labeled
                     // framework projections from open-document canonical
                     // facts, bounded by the same cap.
-                    symbols.extend(dancer2_entries);
+                    symbols.extend(dancer2_entries.iter().cloned());
 
                     // Convert to LSP format with cooperative yielding.
                     // No .take(cap) needed — the search functions already apply the cap.
@@ -788,7 +780,7 @@ impl LspServer {
                         })
                         .count();
 
-                    if !lsp_symbols.is_empty() {
+                    if !index_found_nothing {
                         tracing::debug!(
                             count = lsp_symbols.len(),
                             "Workspace symbol: returned results from index (Ready state)"
@@ -809,9 +801,13 @@ impl LspServer {
                     // open-doc path only when the partial index is also empty.
                     tracing::debug!(reason, "Workspace symbol: querying partial index");
                     if let Some(coordinator) = self.coordinator() {
-                        let symbols = coordinator
+                        let mut symbols = coordinator
                             .index()
                             .search_source_symbols_with_profile(&query_profile, Some(cap));
+                        let index_found_nothing = symbols.is_empty();
+                        // Routes stay findable while the index is building (#19942).
+                        symbols.extend(dancer2_entries.iter().cloned());
+                        symbols.truncate(cap);
                         let lsp_symbols: Vec<LspWorkspaceSymbol> = symbols
                             .iter()
                             .enumerate()
@@ -822,7 +818,7 @@ impl LspServer {
                                 sym.into()
                             })
                             .collect();
-                        if !lsp_symbols.is_empty() {
+                        if !index_found_nothing {
                             tracing::debug!(
                                 count = lsp_symbols.len(),
                                 "Workspace symbol: returned results from partial index"
@@ -847,10 +843,17 @@ impl LspServer {
                     );
                 }
             }
+
+            // Fallback/degraded path: search open documents, keeping the
+            // Dancer2 route entries, which the open-document search does not
+            // list (#19942).
+            let fallback = self.search_open_documents_for_symbols(query, cap)?;
+            return Ok(merge_dancer2_workspace_entries(fallback, &dancer2_entries, cap));
         }
 
         // Fallback/degraded path: search open documents only
-        self.search_open_documents_for_symbols(query, cap)
+        #[cfg(not(feature = "workspace"))]
+        return self.search_open_documents_for_symbols(query, cap);
     }
 
     /// Apply the shared provider-readiness policy before consulting the index.
@@ -1240,6 +1243,33 @@ fn workspace_symbols_labeled_generated_count(result: Option<&Value>) -> usize {
             .count(),
         _ => 0,
     }
+}
+
+/// Append Dancer2 route entries to an open-document search result, up to
+/// `cap`, in the same LSP shape as the index results (#19942).
+#[cfg(feature = "workspace")]
+fn merge_dancer2_workspace_entries(
+    fallback: Option<Value>,
+    entries: &[perl_workspace::workspace_index::WorkspaceSymbol],
+    cap: usize,
+) -> Option<Value> {
+    if entries.is_empty() {
+        return fallback;
+    }
+    let mut items = match fallback {
+        Some(Value::Array(items)) => items,
+        None => Vec::new(),
+        other => return other,
+    };
+    for entry in entries {
+        if items.len() >= cap {
+            break;
+        }
+        if let Ok(value) = serde_json::to_value(LspWorkspaceSymbol::from(entry)) {
+            items.push(value);
+        }
+    }
+    Some(Value::Array(items))
 }
 
 fn workspace_symbol_has_generated_label(name: &str, container_name: Option<&str>) -> bool {
@@ -7942,6 +7972,88 @@ mod tests {
         assert!(
             named.iter().any(|n| n == "order_show [Dancer2 route]"),
             "route found by its name: {named:?}"
+        );
+        Ok(())
+    }
+
+    /// #19942 review: a Dancer2 match must not hide another framework's
+    /// route that only the open-document search finds, and every entry keeps
+    /// the LSP shape.
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn workspace_symbol_dancer2_routes_do_not_hide_open_document_results()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::default();
+        server.test_apply_did_open(
+            "file:///workspace/dancer_orders.pl",
+            "use Dancer2;\nget '/orders' => sub { 1 };\n",
+            1,
+        )?;
+        server.test_apply_did_open(
+            "file:///workspace/mojo_orders.pl",
+            "use Mojolicious::Lite;\nget '/orders/mojo' => sub { 1 };\n",
+            1,
+        )?;
+        let result = server.handle_workspace_symbols_v2(Some(json!({ "query": "/orders" })))?;
+        let symbols = result.and_then(|value| value.as_array().cloned()).unwrap_or_default();
+        let names: Vec<&str> =
+            symbols.iter().filter_map(|s| s.get("name").and_then(Value::as_str)).collect();
+        assert_eq!(
+            names.iter().filter(|n| **n == "/orders [Dancer2 route]").count(),
+            1,
+            "Dancer2 route found once: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.contains("/orders/mojo")),
+            "Mojolicious route still found beside the Dancer2 one: {names:?}"
+        );
+        assert!(
+            symbols.iter().all(|s| s.get("location").and_then(|l| l.get("uri")).is_some()),
+            "every entry has an LSP location: {symbols:?}"
+        );
+        Ok(())
+    }
+
+    /// #19942 review: while the index is building, Dancer2 routes are still
+    /// found, both when the partial index has no match and when it has one.
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn workspace_symbol_finds_dancer2_routes_while_index_builds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::default();
+        server
+            .test_index_file_in_building_state(
+                "file:///workspace/order_tools.pm",
+                "package OrderTools;\nsub orders_total { 1 }\n1;\n",
+            )
+            .map_err(std::io::Error::other)?;
+        server.test_apply_did_open(
+            "file:///workspace/building_app.pl",
+            "use Dancer2;\nget '/orders' => sub { 1 };\nget '/basket' => sub { 2 };\n",
+            1,
+        )?;
+        let names = |query: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+            let result = server.handle_workspace_symbols_v2(Some(json!({ "query": query })))?;
+            Ok(result
+                .and_then(|value| value.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|symbol| symbol.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect())
+        };
+        let basket = names("basket")?;
+        assert!(
+            basket.iter().any(|n| n == "/basket [Dancer2 route]"),
+            "route found while building, index has no match: {basket:?}"
+        );
+        let orders = names("orders")?;
+        assert!(
+            orders.iter().any(|n| n == "orders_total"),
+            "test setup: the partial index has a match: {orders:?}"
+        );
+        assert!(
+            orders.iter().any(|n| n == "/orders [Dancer2 route]"),
+            "route found while building beside index matches: {orders:?}"
         );
         Ok(())
     }
