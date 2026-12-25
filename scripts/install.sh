@@ -1429,12 +1429,14 @@ product_unit_matches() {
     [ "$(path_visible_member_hash "${_dir}/${DAP_BIN_NAME}")" = "$_dap_hash" ]
 }
 
-# Whether a stored unit still holds the bytes its own manifest records.
+# A rollback unit needs executable programs as well as the recorded bytes.
 product_unit_intact() {
     local _manifest="$1/product_unit.v1" _server_hash _dap_hash
     [ -f "$_manifest" ] || return 1
     _server_hash="$(awk -F= '/^server_sha256=/ {print $2; exit}' "$_manifest")"
     _dap_hash="$(awk -F= '/^dap_sha256=/ {print $2; exit}' "$_manifest")"
+    [ -x "$1/$BIN_NAME" ] || return 1
+    [ "$_dap_hash" = "-" ] || [ -x "$1/$DAP_BIN_NAME" ] || return 1
     product_unit_matches "$1" "$_server_hash" "$_dap_hash"
 }
 
@@ -1446,6 +1448,23 @@ product_member_version() {
         "${1##*/} "*) printf '%s\n' "$_banner" | awk 'NR == 1 {print $2}' ;;
         *) return 1 ;;
     esac
+}
+
+# An executable bit is not part of the digest. Replace only a damaged member
+# from the verified input: chmod on the installed file would affect hard links.
+# The copy is made outside the unit, which may hold nothing but its members.
+repair_product_member_mode() {
+    local _src="$1" _installed="$2" _hash="$3" _tmp
+    if [ ! -f "$_installed" ] || [ -L "$_installed" ]; then
+        err "cannot reuse a non-regular installed program: $_installed"
+    fi
+    [ -x "$_installed" ] && return 0
+    _tmp="$(mktemp "$(product_store_dir)/attempts/${_installed##*/}.repair.XXXXXX")" || return
+    if ! cp "$_src" "$_tmp" || [ "$(hash_product_member "$_tmp")" != "$_hash" ] \
+        || ! chmod 755 "$_tmp" || [ ! -x "$_tmp" ] || ! mv -f "$_tmp" "$_installed"; then
+        rm -f "$_tmp"
+        err "could not restore execute permission: $_installed"
+    fi
 }
 
 publish_immutable_candidate() {
@@ -1461,6 +1480,10 @@ publish_immutable_candidate() {
     _id="$(product_unit_candidate_id "$_disposition" "$_server_hash" "$_dap_hash")" || return
     _dest="${_store}/candidates/${_id}"
     mkdir -p "${_store}/candidates" "${_store}/attempts"
+    if [ "$_dap_hash" = "-" ] && { [ -e "$_dest/$DAP_BIN_NAME" ] || [ -L "$_dest/$DAP_BIN_NAME" ]; }; then
+        err "unexpected adapter in a server-only installation: ${_dest}/${DAP_BIN_NAME}
+Move it away and run the installer again. The installed version was not changed."
+    fi
     if product_unit_matches "$_dest" "$_server_hash" "$_dap_hash"; then
         # The programs are already here. If only the record is wrong, replace it
         # with rename(2) and leave the programs, which may be in use, alone.
@@ -1468,10 +1491,15 @@ publish_immutable_candidate() {
         if [ -L "$_dest" ] || [ -d "$_manifest" ]; then
             err "cannot repair the record of the installed version: $_manifest"
         fi
+        repair_product_member_mode "$_server_src" "$_dest/$BIN_NAME" "$_server_hash" || return
+        if [ "$_disposition" = "archive_pair_required" ]; then
+            repair_product_member_mode "$_dap_src" "$_dest/$DAP_BIN_NAME" "$_dap_hash" || return
+        fi
         _record="$(product_unit_manifest "$_disposition" "$_id" "$_server_hash" "$_dap_hash")"
         if [ -L "$_manifest" ] || [ "$(cat "$_manifest" 2>/dev/null)" != "$_record" ]; then
-            if ! printf '%s\n' "$_record" > "${_manifest}.tmp.$$" || ! mv -f "${_manifest}.tmp.$$" "$_manifest"; then
-                rm -f "${_manifest}.tmp.$$"
+            _attempt="${_store}/attempts/record.$$"
+            if ! printf '%s\n' "$_record" > "$_attempt" || ! mv -f "$_attempt" "$_manifest"; then
+                rm -f "$_attempt"
                 err "could not repair the record of the installed version: $_manifest"
             fi
         fi
@@ -1493,7 +1521,7 @@ publish_immutable_candidate() {
     # by a full disk gets this far. It must not replace anything that works.
     if ! product_unit_matches "$_attempt" "$_server_hash" "$_dap_hash" || ! product_unit_intact "$_attempt"; then
         rm -rf -- "$_attempt"
-        err "could not write a complete copy to ${_store}; is the disk full? The installed version was not changed."
+        err "could not write a complete copy to ${_store}; is the disk full, or mounted noexec? The installed version was not changed."
     fi
     # A directory still at this name holds other bytes than the name promises.
     # Replace it: refusing would block this version on this machine for good.
