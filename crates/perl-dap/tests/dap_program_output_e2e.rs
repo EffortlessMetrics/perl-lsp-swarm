@@ -259,7 +259,6 @@ fn output_just_before_exit_arrives_before_terminated() -> Result<()> {
     Ok(())
 }
 
-/// 200,000 bytes is well past a pipe plus Perl's own buffer.
 /// The debugger waits at a prompt after the program ends, so neither pipe closes.
 #[test]
 fn an_unfinished_character_at_the_end_is_not_lost() -> Result<()> {
@@ -271,6 +270,25 @@ fn an_unfinished_character_at_the_end_is_not_lost() -> Result<()> {
     client.run(&[])?;
     client.wait_event("terminated")?;
     assert_eq!(client.text("stdout"), "out\u{fffd}");
+    assert_eq!(client.text("stderr"), "err\u{fffd}");
+    Ok(())
+}
+
+/// Reading the stack answers a prompt, and the end message follows it on its line.
+#[test]
+fn an_unfinished_character_after_a_viewed_stop_is_not_lost() -> Result<()> {
+    if skip_without_perl("an_unfinished_character_after_a_viewed_stop_is_not_lost") {
+        return Ok(());
+    }
+    let mut client = Client::start("my $x = 1;\nprint STDERR 'err', pack('C', 0xe9);\n")?;
+    client.run(&[2])?;
+    client.wait_event("stopped")?;
+    let stack = client.request("stackTrace", json!({"threadId": 1}))?;
+    let frame = stack["stackFrames"][0]["id"].clone();
+    client.request("scopes", json!({"frameId": frame}))?;
+    client.request("evaluate", json!({"expression": "$x", "frameId": frame}))?;
+    client.request("continue", json!({"threadId": 1}))?;
+    client.wait_event("terminated")?;
     assert_eq!(client.text("stderr"), "err\u{fffd}");
     Ok(())
 }
@@ -290,6 +308,7 @@ fn a_program_named_like_a_debugger_file_keeps_its_warnings() -> Result<()> {
     Ok(())
 }
 
+/// 200,000 bytes is well past a pipe plus Perl's own buffer.
 #[test]
 fn a_program_that_prints_a_lot_finishes() -> Result<()> {
     if skip_without_perl("a_program_that_prints_a_lot_finishes") {
