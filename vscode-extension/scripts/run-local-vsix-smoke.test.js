@@ -432,6 +432,7 @@ void test('verified packaged child receipt hashes and parses one source snapshot
     malformed: [],
     badId: { ...breakpoint, breakpoint_id: '0' },
     badThread: { ...breakpoint, thread_id: 0 },
+    textThread: { ...breakpoint, thread_id: '1' },
     wrongLine: { ...breakpoint, line: 7 },
     wrongFile: { ...breakpoint, source: path.win32.join(workspace, 'other.pl') },
     wrongWorkspace: { ...breakpoint, source: path.win32.join('C:\\other', breakpointFile) },
@@ -440,6 +441,38 @@ void test('verified packaged child receipt hashes and parses one source snapshot
     await t.test(label, () => {
       bindBreakpoint(hit);
       const result = validate(expectedDap);
+      assert.equal(result.ok, false);
+      assert.match(result.violations?.join(' ') ?? '', /breakpoint/);
+    });
+  }
+  const bindLinux = (workspaces, hitWorkspace) =>
+    bindSource(
+      Buffer.from(
+        JSON.stringify({
+          ...dapSource,
+          server_identity: {
+            ...dapSource.server_identity,
+            path: '/extension/bin/linux-x64/perllsp',
+          },
+          workspaces: workspaces.map((folder) => ({ path: folder })),
+          dap_startup: {
+            ...dapSource.dap_startup,
+            vsix_member: linuxDap.vsix_member,
+            breakpoint: { ...breakpoint, source: path.posix.join(hitWorkspace, breakpointFile) },
+          },
+        }),
+      ),
+    );
+  bindLinux(['/fixture'], '/fixture');
+  assert.equal(validate(linuxDap, 'linux').ok, true);
+  for (const [label, workspaces, hitWorkspace] of /** @type {[string, string[], string][]} */ ([
+    ['relative', ['fixture'], 'fixture'],
+    ['second', ['/fixture', '/other'], '/fixture'],
+    ['no', [], '/fixture'],
+  ])) {
+    await t.test(`rejects a Linux breakpoint with a ${label} workspace`, () => {
+      bindLinux(workspaces, hitWorkspace);
+      const result = validate(linuxDap, 'linux');
       assert.equal(result.ok, false);
       assert.match(result.violations?.join(' ') ?? '', /breakpoint/);
     });
@@ -1083,6 +1116,32 @@ void test('rolling staging binds the copied server and DAP to the current row ma
     fs.writeFileSync(adapter, 'built adapter');
     writeManifest({});
     stage()();
+    // Both rolling smoke steps must stage with the label the workflow gives them.
+    /** @type {any} */
+    const workflow = require('js-yaml').load(
+      fs.readFileSync(
+        path.join(
+          __dirname,
+          '../../.github/workflows/rolling-installed-public-beta-observation.yml',
+        ),
+        'utf8',
+      ),
+    );
+    const { steps } = workflow.jobs['installed-row'];
+    const configured = steps
+      .map(({ run }) => /PERL_LSP_SMOKE_SOURCE_LABEL=(\S+)\\n' "\$ROW_ID"/.exec(run ?? '')?.[1])
+      .find(Boolean);
+    assert.ok(configured, 'the workflow must configure a row label');
+    for (const id of ['linux_smoke', 'linux_first_hour']) {
+      const { run } = steps.find((step) => step.id === id);
+      const override = /PERL_LSP_SMOKE_SOURCE_LABEL="?([^"\s]+)/.exec(run)?.[1];
+      const label = (override ?? configured).replace(/%s|\$ROW_ID/, 'linux-minimum');
+      writeManifest({ row_id: 'linux-minimum' });
+      stageServerForPackage(server, extension, adapter, {
+        ...env,
+        PERL_LSP_SMOKE_SOURCE_LABEL: label,
+      })();
+    }
     for (const changes of [
       { row_id: 'other' },
       { source_sha: 'b'.repeat(40) },

@@ -322,14 +322,13 @@ jobs:
 
       # The row above binds the packaged candidate journey. First-hour runs as
       # its own leaf so minimum-supported and stable hosts keep that coverage.
-      # Its receipts stay outside the row's receipt root, and a failure fails
+      # It keeps the configured row label, which staging matches to the product
+      # manifest. Its receipts stay outside the row's receipt root, and a failure fails
       # this job instead of changing a row cell.
       - name: Run installed first-hour leaf under Xvfb
         id: linux_first_hour
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.linux_smoke.outcome != 'skipped' }}
         working-directory: vscode-extension
-        env:
-          ROW_ID: ${{ matrix.row_id }}
         run: >-
           env
           -u PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST
@@ -338,7 +337,6 @@ jobs:
           -u PERL_LSP_ARTIFACT_SET_ID
           -u PERL_LSP_CURRENT_SOURCE_SHA
           PERL_LSP_SMOKE_RECEIPTS_DIR="$GITHUB_WORKSPACE/$ROW_ROOT/first-hour"
-          PERL_LSP_SMOKE_SOURCE_LABEL="rolling-installed-first-hour-$ROW_ID"
           xvfb-run -a npm run test:published:local
 
       - name: Upload row, exact artifacts, and child receipts

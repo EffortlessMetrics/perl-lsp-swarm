@@ -320,13 +320,25 @@ class ObservationTest(unittest.TestCase):
             "other source": session(frozen_product_sha=OTHER_SHA),
             "other artifact set": session(artifact_set_id="other"),
             "no breakpoint": lambda journey: journey["dap_startup"].pop("breakpoint"),
-            "boolean ids": session(
-                breakpoint={"breakpoint_id": True, "thread_id": True, "line": True}
-            ),
+            **{
+                f"breakpoint {field} {value!r}": session(
+                    breakpoint={"breakpoint_id": 1, "thread_id": 1, "line": 8, field: value}
+                )
+                for field, value in (
+                    ("breakpoint_id", True),
+                    ("breakpoint_id", None),
+                    ("thread_id", True),
+                    ("thread_id", 0),
+                    ("line", True),
+                    ("line", 0),
+                )
+            },
             "never launched": session(initialize_then_launch=False),
             "no disconnect": session(correlated_disconnect=False),
             "left running": session(owned_process_cleanup="failed"),
             "bad exit": session(exit={"code": 1}),
+            "boolean exit": session(exit={"code": False}),
+            "no exit": session(exit=None),
             "killed": session(exit={"code": 0, "signal": "SIGKILL"}),
         }
         for label, edit in cases.items():
@@ -354,6 +366,17 @@ class ObservationTest(unittest.TestCase):
         row = self.build_row(receipt=smoke_receipt(self.server), write_verified_child=False)
         self.assertEqual(row["cells"]["packaged_provider_edit_journey"], "not_proven")
         self.assertEqual(row["cells"]["dap_preview_installed"], "not_proven")
+
+    def test_unbound_stage_cannot_reuse_a_verified_child(self) -> None:
+        # The first call leaves a complete, valid child receipt for this row.
+        receipt = smoke_receipt(self.server)
+        self.assertEqual(self.build_row(receipt=receipt)["cells"]["dap_preview_installed"], "pass")
+        for bound in (False, None):
+            with self.subTest(bound=bound):
+                receipt["stages"]["behavioral_smoke"]["candidate_bound"] = bound
+                row = self.build_row(receipt=receipt)
+                self.assertEqual(row["cells"]["packaged_provider_edit_journey"], "not_proven")
+                self.assertEqual(row["cells"]["dap_preview_installed"], "not_proven")
 
     def test_stable_selector_does_not_claim_concrete_host_version(self) -> None:
         row = self.build_row(

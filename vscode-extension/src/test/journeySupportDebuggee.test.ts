@@ -232,6 +232,15 @@ describe('installed editor breakpoint trace', () => {
         ),
       /not verified/,
     );
+    const lost = outgoing({
+      ...verified,
+      body: { reason: 'changed', breakpoint: { id: 7, verified: false } },
+    });
+    assert.throws(
+      () =>
+        requirePackagedBreakpointStop([...trace.slice(0, -1), lost, outgoing(stop)], program, line),
+      /not verified/,
+    );
     const wrongHit = outgoing({ ...stop, body: { ...stop.body, hitBreakpointIds: [42] } });
     assert.throws(
       () => requirePackagedBreakpointStop([...trace.slice(0, -1), wrongHit], program, line),

@@ -338,7 +338,6 @@ env
 -u PERL_LSP_ARTIFACT_SET_ID
 -u PERL_LSP_CURRENT_SOURCE_SHA
 PERL_LSP_SMOKE_RECEIPTS_DIR="$GITHUB_WORKSPACE/$ROW_ROOT/first-hour"
-PERL_LSP_SMOKE_SOURCE_LABEL="rolling-installed-first-hour-$ROW_ID"
 xvfb-run -a npm run test:published:local
 """
 CANDIDATE_EXPORT_MUTATIONS = {
@@ -505,20 +504,25 @@ def validate(document: dict[str, Any]) -> None:
         "rolling_installed_observation.py package",
         "workflow must create the release-shaped product-unit artifact",
     )
-    for name in (
-        "Run exact packaged VSIX journey under Xvfb",
-        "Run exact packaged VSIX journey on Windows",
+    for name, command in (
+        (
+            "Run exact packaged VSIX journey under Xvfb",
+            "xvfb-run -a npm run test:published:local",
+        ),
+        ("Run exact packaged VSIX journey on Windows", "npm run test:published:local"),
     ):
+        journey = _step_named(row, "installed-row", name)
         _require(
-            "npm run test:published:local"
-            in str(_step_named(row, "installed-row", name).get("run")),
-            f"{name} must execute the existing packaged VSIX journey",
+            journey.get("run") == command and "env" not in journey,
+            f"{name} must execute the existing packaged VSIX journey with the "
+            "shared configuration and no overrides",
         )
     first_hour = _step_named(
         row, "installed-row", "Run installed first-hour leaf under Xvfb"
     )
     _require(
         first_hour.get("if") == FIRST_HOUR_CONDITION
+        and "env" not in first_hour
         and "continue-on-error" not in first_hour
         and str(first_hour.get("run")).split() == FIRST_HOUR_COMMAND.split(),
         "Linux rows must keep the installed first-hour leaf, without candidate "
@@ -720,6 +724,23 @@ def expect_failure(text: str, mutation: str) -> None:
         mutated = replace_once(
             text, '$ROW_ROOT/first-hour"', '$ROW_ROOT/vscode"', mutation
         )
+    elif mutation == "first_hour_condition_narrowed":
+        mutated = replace_once(text, FIRST_HOUR_CONDITION, "false", mutation)
+    elif mutation == "journey_overrides_breakpoint":
+        marker = "        id: linux_smoke\n"
+        mutated = replace_once(
+            text,
+            marker,
+            marker + "        env:\n          PERL_LSP_PACKAGED_DAP_BREAKPOINT: '0'\n",
+            mutation,
+        )
+    elif mutation == "journey_command_replaced":
+        mutated = replace_once(
+            text,
+            "        run: xvfb-run -a npm run test:published:local\n",
+            "        run: xvfb-run -a npm run test:published\n",
+            mutation,
+        )
     elif mutation == "first_hour_failure_ignored":
         marker = "        id: linux_first_hour\n"
         mutated = replace_once(
@@ -810,6 +831,9 @@ def main() -> int:
             "windows_only_configuration",
             "first_hour_reuses_row_receipts",
             "first_hour_failure_ignored",
+            "first_hour_condition_narrowed",
+            "journey_overrides_breakpoint",
+            "journey_command_replaced",
             "drop_candidate_cli_identity",
             "drop_artifact_cli_identity",
             "needs_contract_drift",
