@@ -33,16 +33,51 @@ and fail before bind with a `perl-dap --stdio` migration, including when
 combined with `--external-peer`. Do not start `perl-dap` as an ambient DAP
 listener for an editor.
 
-Source breakpoints set before launch remain pending until the launched Perl
-debugger acknowledges the exact source and line. The adapter then reports the
-same breakpoint ID as verified. If the launched source is changed or cannot be
-matched to the recorded source identity, the breakpoint remains unverified.
-This bounded behavior applies to plain line breakpoints on the launched main
-source. Module breakpoints and entries with a condition, hit condition, or log
-message remain unverified in this implementation. If the debugger may have received a
-breakpoint command but does not acknowledge it, the adapter invalidates the
-session and reports the launch or request failure instead of resuming through
-an uncertain breakpoint state.
+A line breakpoint is reported as verified only once the Perl debugger has
+set it. That works in the launched program and in every file Perl loads with
+`use` or `require`, also inside a string `eval`. Files are matched by the real
+file on disk, so symlinks and relative `@INC` entries work.
+
+- Until Perl loads the file, the breakpoint stays unverified with a message that
+  says so. It is set before the file's own code runs, and a `breakpoint` event
+  then reports the same breakpoint ID as verified.
+- Code that runs while the program is still compiling, such as the top level of
+  a file loaded with `use`, cannot be stopped in.
+- A file run with `do FILE` gets its breakpoints only if they are set again
+  after it has been loaded.
+- A change made while the program runs takes effect at its next stop.
+- If the line on disk no longer matches what Perl loaded, the breakpoint stays
+  unverified.
+
+A breakpoint can have a condition, a hit count and a log message, in any
+combination. Perl evaluates them where the breakpoint is, with the variables,
+`use strict` and features of that place.
+
+- A hit count is a number (`3` stops at the third hit) or a comparison: `>= 3`,
+  `> 3`, `<= 3`, `< 3`, `%3`. Only hits for which the condition holds count.
+  Reaching the line by stepping counts too. The count is kept until the
+  breakpoint itself changes or the program restarts.
+- A log message is written to the debug console and never stops the program.
+  Each `{expression}` in it is replaced by its value.
+- An expression with a syntax error is refused, with Perl's message.
+- If a condition fails while the program runs, the program does not stop there.
+  The debug console says why, once for each breakpoint.
+- Perl keeps a sub's outer variables only if the sub uses them. A condition
+  that names another one fails with `Variable "$x" is not available`.
+- Evaluating an expression does not change `$_`, `$@`, `$!`, `$1`, `$.` and the
+  like. What the expression itself changes, such as assigning to a variable of
+  the program or reading from a file, stays changed.
+- Breakpoints inside functions that a condition calls are ignored during that
+  call.
+- Each pass over such a breakpoint costs time: on a recent machine about 0.03 ms
+  for a condition and 0.015 ms for a hit count alone. In a loop that runs
+  millions of times that is noticeable, as in Perl's own debugger.
+
+A launch that sets its own `PERL5DB` replaces the adapter's debugger start-up.
+Breakpoints then work only in the launched program, and those with a condition,
+hit count or log message are refused. There, if the debugger may
+have received a breakpoint command but does not acknowledge it, the adapter
+invalidates the session and reports the failure.
 
 ## External dependencies
 
