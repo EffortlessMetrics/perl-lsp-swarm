@@ -12,6 +12,7 @@ import {
 import { resolveVSCodeTestVersion } from '../vscodeHostVersion';
 import { downloadVsCodeHostOrWriteFailureReceipt } from '../vscodeHostResolution';
 import { runWithoutForcedWorkspaceTrust } from '../runVsCodeTests';
+import { verifyCandidateVsix } from '../installedArtifactObservation';
 import { workspaceSmokeLaunchArgs, workspaceSmokeTrustMode } from '../workspaceSmokeOptions';
 
 const EXTENSION_ID = 'EffortlessMetrics.perl-lsp-rs';
@@ -34,9 +35,10 @@ export function hasCompleteCandidateIdentity(env: NodeJS.ProcessEnv): boolean {
   const artifactSetId = env.PERL_LSP_ARTIFACT_SET_ID?.trim() ?? '';
   const sourceSha = env.PERL_LSP_CURRENT_SOURCE_SHA?.trim() ?? '';
   const manifest = env.PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST?.trim() ?? '';
-  // A source SHA also identifies a standalone first-hour run. Candidate-only
-  // fields opt into the stronger identity contract, which remains all-or-none.
-  if (!candidateId && !artifactSetId && !manifest) {
+  // A source SHA alone is valid for standalone first-hour checks. The packaged
+  // journey treats it as part of a candidate identity and requires all fields.
+  const packagedSource = sourceSha && env.PERL_LSP_PACKAGED_BUNDLE_SMOKE === '1';
+  if (!packagedSource && !candidateId && !artifactSetId && !manifest) {
     return false;
   }
   if (!candidateId || !artifactSetId || !sourceSha || !manifest) {
@@ -118,40 +120,6 @@ function smokeReceiptLabel(): string {
     throw new Error(`Smoke receipt label must be a single safe path component, got ${label}`);
   }
   return label;
-}
-
-function configureInstalledAcceptanceReceipt(
-  extensionTestsEnv: NodeJS.ProcessEnv,
-  receiptsRoot: string,
-): void {
-  if (process.env.PERL_LSP_PACKAGED_BUNDLE_SMOKE !== '1') {
-    return;
-  }
-
-  const candidateId = envValue('PERL_LSP_CANDIDATE_ID');
-  const artifactSetId = envValue('PERL_LSP_ARTIFACT_SET_ID');
-  const frozenProductSha = envValue('PERL_LSP_CURRENT_SOURCE_SHA');
-  const artifactManifest = envValue('PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST');
-  const candidateIdentityPresent = Boolean(
-    candidateId || artifactSetId || frozenProductSha || artifactManifest,
-  );
-  if (
-    candidateIdentityPresent &&
-    (!candidateId || !artifactSetId || !frozenProductSha || !artifactManifest)
-  ) {
-    throw new Error(
-      'Candidate-bound packaged smoke requires candidate ID, frozen product SHA, artifact-set ID, and artifact manifest together.',
-    );
-  }
-  if (candidateIdentityPresent) {
-    const label = smokeReceiptLabel();
-    extensionTestsEnv.PERL_LSP_VERIFIED_OUTPUT = path.join(
-      receiptsRoot,
-      label,
-      smokePlatformLabel(),
-      'verified_child_receipt.json',
-    );
-  }
 }
 
 function toolchainNpmVersion(): string {
@@ -593,6 +561,18 @@ async function main(): Promise<void> {
       await resolveInstallTarget(source, downloadDir),
       downloadDir,
     );
+    if (candidateBound) {
+      verifyCandidateVsix(process.env, smokePlatformLabel(), vsixSha256);
+    }
+    const verifiedOutput =
+      candidateBound && process.env.PERL_LSP_PACKAGED_BUNDLE_SMOKE === '1'
+        ? path.join(
+            receiptsRoot,
+            smokeReceiptLabel(),
+            smokePlatformLabel(),
+            'verified_child_receipt.json',
+          )
+        : undefined;
     configureCurrentSourceSmoke(userDataDir, extensionsDir, workspaceTrustMode);
     configureActivationFailureSmoke(userDataDir);
     configureCrashRecoverySmoke(userDataDir);
@@ -623,7 +603,9 @@ async function main(): Promise<void> {
     } else {
       delete extensionTestsEnv.PERL_LSP_EXTENSION_TEST_SKIP_STARTUP;
     }
-    configureInstalledAcceptanceReceipt(extensionTestsEnv, receiptsRoot);
+    if (verifiedOutput) {
+      extensionTestsEnv.PERL_LSP_VERIFIED_OUTPUT = verifiedOutput;
+    }
     if (vsixSha256 === undefined) {
       delete extensionTestsEnv.PERL_LSP_VSIX_SHA256;
     } else {
