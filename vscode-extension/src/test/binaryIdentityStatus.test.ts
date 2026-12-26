@@ -207,6 +207,8 @@ describe('binary identity status', () => {
     ['null', null],
     ['an empty object', {}],
     ['a wrong feature version', { ...response('exact_match', []), feature_version: 2 }],
+    ['feature version 0', { ...response('exact_match', []), feature_version: 0 }],
+    ['an absent feature version', { ...response('exact_match', []), feature_version: undefined }],
     ['a missing server packet', { ...response('exact_match', []), server: undefined }],
     [
       'a non-string server version',
@@ -245,13 +247,14 @@ describe('binary identity status', () => {
   });
 
   test('oversized and non-token reason codes are bounded', () => {
+    // Unsafe values come first, so the 16-item cap cannot hide a missing filter.
     const reasons = [
+      'x'.repeat(5000),
+      'Not A Code /etc/passwd',
       ...Array.from(
         { length: 40 },
         (_, index) => `future_reason_${String(index).padStart(2, '0')}`,
       ),
-      'x'.repeat(5000),
-      'Not A Code /etc/passwd',
     ];
     const presentation = projectBinaryIdentityStatus(response('mismatch', reasons), 'managed');
     expect(presentation.reasons.length).toBeLessThanOrEqual(16);
@@ -260,6 +263,15 @@ describe('binary identity status', () => {
     );
     expect(presentation.supportPacket).not.toContain('/etc/passwd');
     expect(presentation.detail.length).toBeLessThan(600);
+  });
+
+  test('non-token reason codes are dropped even when under the cap', () => {
+    const presentation = projectBinaryIdentityStatus(
+      response('mismatch', ['Not A Code /etc/passwd', 'version_mismatch', 'x'.repeat(65)]),
+      'managed',
+    );
+    expect(presentation.reasons).toEqual(['version_mismatch']);
+    expect(presentation.detail).not.toContain('/etc/passwd');
   });
 
   test('support packet is a closed, redacted projection without paths or secrets', () => {

@@ -20,6 +20,7 @@ else:
 WORKFLOW = ".github/workflows/native-queue.yml"
 RESULT = "Perl LSP CI Result"
 BUDGET = 20 * 60
+ADMISSION = ["configuration", "conflicts", "formatting"]
 
 
 class Mismatch(ValueError):
@@ -42,6 +43,11 @@ def sha(value):
 def unique(pairs):
     require(len(pairs) == len(dict(pairs)), "duplicate receipt field")
     return dict(pairs)
+
+
+def canonical(value):
+    # Native plan digests and exact JSON comparisons must preserve scalar types.
+    return json.dumps(value, sort_keys=True, allow_nan=False).encode()
 
 
 def receipt(directory, filename, expected=None):
@@ -95,15 +101,19 @@ def native_readers():
             sys.path.remove(local)
 
 
+def verify_step(directory, plan, step, retained):
+    require(
+        step["reports"] == retained.reports(step["id"], plan, directory),
+        "wrong selected reports",
+    )
+
+
 def verify_reports(directory, plan, steps, reports):
     """Use the same trusted readers as the producer, including conditional evidence."""
     with native_readers() as (queue, retained, _):
         for phase in ("admission", "qualification"):
             for step in steps[phase]["results"]:
-                require(
-                    step["reports"] == retained.reports(step["id"], plan, directory),
-                    "wrong selected reports",
-                )
+                verify_step(directory, plan, step, retained)
         queue.validate_editors(plan, reports["product-run.json"], directory)
 
 
@@ -193,6 +203,32 @@ def verify_surface_command(report, head, source):
     )
 
 
+def require_empty_runtime_allowed(paths):
+    # An empty Cargo receipt can be legitimate for documentation. It
+    # cannot establish proof of a changed Rust source or build context.
+    if __package__:
+        from .queue_product_inputs import BUILD, CONTROL
+    else:
+        from queue_product_inputs import BUILD, CONTROL
+
+    require(
+        not any(p.endswith((".rs", "/Cargo.toml", "/Cargo.lock")) or p.startswith(BUILD + CONTROL)
+                for p in paths),
+        "missing runtime for changed Rust or CI inputs",
+    )
+
+
+def product_obligations(plan):
+    selected = plan["obligations"]
+    require(isinstance(selected, list) and names([r["id"] for r in selected]),
+            "invalid or duplicate product obligation")
+    for target in selected:
+        kind = target["kind"]
+        require(kind in ("product", "test", "doc", "check", "lint", "examples"), "unknown product type")
+        require((kind == "product") == target["id"].startswith("build:"), "wrong build obligation")
+    return selected
+
+
 def product(reports, plan, row):
     """Use trusted local verification code. Never import code from a downloaded run."""
     subject = plan["subject"]
@@ -234,19 +270,11 @@ def product(reports, plan, row):
         plan["paths"] and names(plan["paths"]) and record["plan"]["changed_paths"] == sorted(plan["paths"]),
         "stale product plan",
     )
-    selected = record["plan"]["obligations"]
-    require(
-        isinstance(selected, list)
-        and all(isinstance(t["id"], str) and t["id"] for t in selected)
-        and len({t["id"] for t in selected}) == len(selected),
-        "invalid or duplicate product obligation",
-    )
+    selected = product_obligations(record["plan"])
     results = []
     for target, actual in zip(selected, record["results"], strict=True):
         result = {"id": target["id"], "rebuilt": actual.get("rebuilt"), "fresh": actual.get("fresh")}
         kind = target["kind"]
-        require(kind in ("product", "test", "doc", "check", "lint", "examples"), "unknown product type")
-        require((kind == "product") == target["id"].startswith("build:"), "wrong build obligation")
         if kind == "product":
             require(
                 target["package"]
@@ -297,18 +325,7 @@ def product(reports, plan, row):
         extension(reports, identity, results)
     if not record["passed_cases"]:
         require(record["plan"]["runtime_packages"] == [], "missing selected runtime")
-        # An empty Cargo receipt can be legitimate for documentation. It
-        # cannot establish proof of a changed Rust source or build context.
-        if __package__:
-            from .queue_product_inputs import BUILD, CONTROL
-        else:
-            from queue_product_inputs import BUILD, CONTROL
-
-        require(
-            not any(p.endswith((".rs", "/Cargo.toml", "/Cargo.lock")) or p.startswith(BUILD + CONTROL)
-                    for p in plan["paths"]),
-            "missing runtime for changed Rust or CI inputs",
-        )
+        require_empty_runtime_allowed(plan["paths"])
         require(
             not selected or (len(results) == 1 and "extension" in results[0]),
             "zero-case or compile-only result",
@@ -324,7 +341,7 @@ def native(report, row, evidence, read):
     steps = checked_steps(directory, result)
     plan, subject = steps["plan"], steps["subject"]
     reports = {}
-    digest = hashlib.sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    digest = hashlib.sha256(canonical(plan)).hexdigest()
     require(
         plan["schema"] == "native-queue.v1"
         and plan["run_id"] == str(rid)
@@ -361,7 +378,7 @@ def native(report, row, evidence, read):
         )
         if phase == "admission":
             require(
-                [s["id"] for s in items["results"]] == ["configuration", "conflicts", "formatting"],
+                [s["id"] for s in items["results"]] == ADMISSION,
                 "wrong admission sequence",
             )
         for step in items["results"]:
@@ -393,14 +410,14 @@ def native(report, row, evidence, read):
     return subject["members"]
 
 
-def matches_job(row):
+def matches_job(row, conclusion="success"):
     return (
         row["workflow"] == WORKFLOW
         and not row["gaps"]
-        and row["conclusion"] == "success"
+        and row["conclusion"] == conclusion
         and len(row["jobs"]) == 1
         and row["jobs"][0]["name"] == RESULT
-        and row["jobs"][0]["conclusion"] == "success"
+        and row["jobs"][0]["conclusion"] == conclusion
         and row["runner_seconds"] > 0
     )
 
@@ -477,6 +494,12 @@ def landing(report, row, edges, read):
             <= datetime.fromisoformat(report["as_of"]),
             "unverified merge on main",
         )
+        # Optional cost identity must not decide whether the landing qualifies.
+        source = pull["head"].get("repo")
+        if (len(edges) == 1 and isinstance(source, dict)
+                and type(source.get("id")) is int and source["id"] == report["repository_id"]
+                and pull["base"].get("sha") == row["base"]):
+            row["landed_branch"] = pull["head"].get("ref")
         g, m = candidate["sha"], sha(pull["merge_commit_sha"])
         main = candidate if m == g else read(f"git/commits/{m}")
         require(
@@ -567,6 +590,200 @@ def group_costs(report):
         }
 
 
+def prior_admission(row, current, read):
+    """Charge only earlier attempts on the same PR branch and retained history."""
+    if not (
+        row["event"] == "pull_request" and row["branch"]
+        and row["branch"] == current["branch"]
+        and row["conclusion"] in {"success", "failure", "cancelled"}
+        and matches_job(row, row["conclusion"])
+        and row["created_at"] < current["created_at"]
+    ):
+        return False
+    if row["head"] == current["head"]:
+        return True
+    old = row["head"]
+    history = read(f"compare/{old}...{current['head']}?per_page=1")
+    count = history["total_commits"]
+    first, = history["commits"]
+    # The endpoint is paginated at one commit. Only a one-step history
+    # necessarily shows the accepted tip on the first page.
+    return (
+        history["status"] == "ahead" and history["merge_base_commit"]["sha"] == old
+        and history["base_commit"]["sha"] == old and sha(first["sha"]) != old
+        and type(count) is int and count > 0
+        and type(history["ahead_by"]) is int and history["ahead_by"] == count
+        and type(history["behind_by"]) is int and history["behind_by"] == 0
+        and (first["sha"] == current["head"]) == (count == 1)
+    )
+
+
+def verify_rejection_steps(directory, plan):
+    """Match perform()'s complete checkpoint, including work stopped by the failure."""
+    digest = hashlib.sha256(canonical(plan)).hexdigest()
+    require(plan["obligations"][:len(ADMISSION)] == ADMISSION, "wrong rejected admission")
+    selected = plan["obligations"][len(ADMISSION):]
+    passed = []
+    stopped = False
+    for phase, expected in (("admission", ADMISSION), ("qualification", selected)):
+        data = receipt(directory, phase + ".json")
+        steps = data["results"]
+        require(
+            data["phase"] == phase and data["plan_sha256"] == digest
+            and isinstance(steps, list) and len(steps) == len(expected),
+            "incomplete rejection phase",
+        )
+        for name, step in zip(expected, steps, strict=True):
+            if stopped:
+                require(step == {"id": name, "status": "unattempted"}, "work after rejection")
+                continue
+            seconds = step["seconds"]
+            require(
+                step["id"] == name and type(seconds) in (int, float) and 0 <= seconds < float("inf"),
+                "wrong or untimed rejection step",
+            )
+            if step["status"] == "failed":
+                require(
+                    phase == "qualification" and set(step) == {"id", "status", "seconds"},
+                    "invalid failed check",
+                )
+                stopped = True
+            else:
+                require(step["status"] == "passed", "unverified work before rejection")
+                passed.append(step)
+    require(stopped, "missing qualification failure")
+    return passed
+
+
+def verify_rejection_reports(directory, plan, passed):
+    """Check only reports for work that completed before the refusal."""
+    reports = {}
+    with native_readers() as (queue, retained, verifier):
+        from queue_product import SCHEMA
+
+        for step in passed:
+            retain_reports(directory, step, reports)
+            verify_step(directory, plan, step, retained)
+        if "product-plan.json" not in reports:
+            return
+        preview = reports["product-plan.json"]
+        identity = {k: plan["subject"][k] for k in ("base", "head", "tree")}
+        identity.update(run_id=plan["run_id"], run_attempt=plan["run_attempt"])
+        selection = preview["plan"]
+        selected = product_obligations(selection)
+        runtime = selection["runtime_packages"]
+        tested = {item["package"] for item in selected if item["kind"] == "test"}
+        require(
+            preview["schema"] == SCHEMA and preview["status"] == "planned"
+            and preview["subject"] == identity and preview["results"] == []
+            and all(type(preview[k]) is int and preview[k] == 0 for k in ("expected_cases", "passed_cases"))
+            and names(runtime) and tested.issubset(runtime) and bool(runtime) == bool(tested),
+            "wrong rejected product preview",
+        )
+        if not runtime:
+            require_empty_runtime_allowed(plan["paths"])
+        if "merge-suites.json" in reports:
+            source = Path(__file__).with_name(verifier.SCRIPT.name).read_bytes()
+            verify_surface_command(reports["merge-surface.json"], identity["head"], source)
+            verifier.validate(source.decode(), reports["merge-suites.json"])
+        if "product-run.json" in reports:
+            queue.validate_product(plan, preview, reports["product-run.json"])
+
+
+def rejected_singleton(report, row, landing, rows, earlier, read, evidence):
+    """Bind a paid refusal to a subsequent singleton. No passing receipt exists."""
+    head = row["head"]
+    directory = evidence / f"native-{row['run_id']}-1-{head}"
+    subject = receipt(directory, "subject.json")
+    plan = receipt(directory, "plan.json")
+    require(isinstance(subject["members"], list), "invalid failed member")
+    member, = subject["members"]
+    current, = landing["members"]
+    require(
+        not (directory / "result.json").exists()
+        and canonical(subject) == canonical(plan["subject"]) == canonical(receipt(directory, "current.json"))
+        and subject["phase"] == "qualification" and subject["queue_eligible"] is True
+        and subject["base"] == landing["base"] and subject["head"] == head != landing["head"]
+        and member["number"] == current["number"] and member["draft"] is False
+        and member["queue_entry"] != current["queue_entry"] and digest256(member["title_body_sha256"])
+        and member["title_kind"] in {"issue", "exempt"}
+        and plan["obligations"] == landing["selected_and_executed"]
+        and plan["repo"].lower() == report["repository"].lower()
+        and plan["schema"] == "native-queue.v1" and plan["workflow"] == WORKFLOW
+        and plan["run_id"] == str(row["run_id"]) and plan["run_attempt"] == "1"
+        and plan["policy"] == landing["policy"] == read(f"contents/{WORKFLOW}?ref={head}")["sha"],
+        "different failed attempt",
+    )
+    verify_rejection_reports(directory, plan, verify_rejection_steps(directory, plan))
+    attempt = dict(row, base=subject["base"], tree=sha(subject["tree"]))
+    _, _, links = group(attempt, [member], rows, read)
+    link, = links
+    require(earlier.get(link) == member["number"], "missing predecessor admission")
+    verify_paths(subject, plan["paths"], read)
+    return member
+
+
+def prior_costs(report, rows, linked, read, evidence):
+    """Only a fully reconciled singleton can own earlier work. Never add a landing."""
+    if report["sample_completeness"] != "complete" or not evidence:
+        return {}
+    owners = defaultdict(list)
+    for key in linked:
+        for member in rows[key].get("members", ()):
+            owners[member["number"]].append(rows[key])
+    anchors = {}
+    for number, groups in owners.items():
+        if len(groups) != 1 or len(groups[0]["members"]) != 1:
+            continue
+        landed = groups[0]
+        member, = landed["members"]
+        current = rows[member["admission"]["run"], member["admission"]["attempt"]]
+        registration = landed["native_registration"]
+        if (registration and registration == current["native_registration"]
+                and current["branch"] and landed.get("landed_branch") == current["branch"]
+                and type(member.get("head_repository_id")) is int
+                and member["head_repository_id"] == report["repository_id"]):
+            anchors[number] = (current, landed, member["enqueued_at"])
+    earlier = {}
+    for key, row in rows.items():
+        number = row["admission_number"]
+        if key in linked or number not in anchors:
+            continue
+        current, landed, queued = anchors[number]
+        try:
+            if (row["native_registration"] == current["native_registration"]
+                    and datetime.fromisoformat(row["updated_at"]) <= datetime.fromisoformat(queued)
+                    and prior_admission(row, current, read)):
+                earlier[key] = number
+        except (KeyError, TypeError, ValueError, OverflowError, IndexError):
+            continue  # Preserve the original unmatched row.
+
+    branches = {landed["branch"]: n for n, (_, landed, _) in anchors.items()}
+    rejected = defaultdict(list)
+    for key, row in rows.items():
+        if row["event"] != "merge_group" or row["branch"] not in branches:
+            continue
+        number = branches[row["branch"]]
+        _, landed, queued = anchors[number]
+        if (row["native_registration"] != landed["native_registration"]
+                or not matches_job(row, "failure")):
+            continue
+        try:
+            if datetime.fromisoformat(row["updated_at"]) > datetime.fromisoformat(queued):
+                continue
+            member = rejected_singleton(report, row, landed, rows, earlier, read, evidence)
+            require(type(member["head_repository_id"]) is int
+                    and member["head_repository_id"] == report["repository_id"], "foreign head")
+            rejected[number].append(key)
+        except (KeyError, IndexError, ValueError, OSError, TypeError, AttributeError, OverflowError,
+                RecursionError, ImportError):
+            continue
+    for number, keys in rejected.items():
+        if len(keys) == 1:
+            earlier[keys[0]] = number
+    return earlier
+
+
 def attribute(report, read, evidence):
     rows = {(r["run_id"], r["attempt"]): r for r in report["attempts"]}
     unmatched, candidates, histories = {}, [], {}
@@ -609,6 +826,7 @@ def attribute(report, read, evidence):
             OSError,
             AttributeError,
             ImportError,
+            RecursionError,
             TypeError,
             OverflowError,
         ) as error:
@@ -631,6 +849,14 @@ def attribute(report, read, evidence):
         linked.update(links | {key})
         accepted.update(numbers)
         main.update(commits)
+    for key, number in prior_costs(report, rows, linked, read, evidence).items():
+        row = rows[key]
+        row["charged_to_pr"] = number
+        row["attribution"] = (
+            "rejected_singleton" if row["event"] == "merge_group" else "superseded_admission"
+        )
+        unmatched.pop(key, None)
+        linked.add(key)
     for key, row in rows.items():
         if key in linked or (row["bucket"] == "main" and row["head"] in main):
             continue
