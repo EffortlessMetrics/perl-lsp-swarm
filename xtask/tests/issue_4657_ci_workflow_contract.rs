@@ -748,8 +748,10 @@ fn windows_platform_smoke_can_finish_and_keep_its_log() -> Result<(), Box<dyn st
         .and_then(Value::as_str)
         .ok_or("the integration step has no command")?;
     assert!(
-        every_other_test.contains("--features $group.Name @targets"),
-        "Cargo silently skips tests whose required-features are off; run those too"
+        every_other_test.contains("--features $group.Name @targets")
+            && every_other_test.contains("-contains 'test'")
+            && every_other_test.contains("-contains 'bin'"),
+        "Cargo silently skips targets whose required-features are off; run those too"
     );
     Ok(())
 }
