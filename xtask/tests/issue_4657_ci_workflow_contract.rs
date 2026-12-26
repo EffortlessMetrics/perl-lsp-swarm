@@ -738,6 +738,19 @@ fn windows_platform_smoke_can_finish_and_keep_its_log() -> Result<(), Box<dyn st
             .ok_or_else(|| format!("{name} needs its own limit"))?;
     }
     assert!(step_limits < job_limit, "a timed-out step keeps its log; a timed-out job does not");
+
+    let every_other_test = steps
+        .iter()
+        .find(|step| {
+            step.get("name").and_then(Value::as_str) == Some("Run every other test of the crate")
+        })
+        .and_then(|step| step.get("run"))
+        .and_then(Value::as_str)
+        .ok_or("the integration step has no command")?;
+    assert!(
+        every_other_test.contains("--features $group.Name @targets"),
+        "Cargo silently skips tests whose required-features are off; run those too"
+    );
     Ok(())
 }
 

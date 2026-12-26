@@ -566,7 +566,21 @@ jobs:
             $env:PERL_DAP_TEST_BINARY = (Resolve-Path target/debug/perl-dap.exe).Path
           }
           cargo test -p $env:WINDOWS_TEST_CRATE --locked --bins --tests --no-fail-fast
-          exit $LASTEXITCODE
+          $failed = $LASTEXITCODE -ne 0
+          # Cargo skips a test whose required-features are off without saying
+          # so. Run those separately, so the tests above keep the default build.
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $package = $metadata.packages | Where-Object name -eq $env:WINDOWS_TEST_CRATE
+          $gated = $package.targets | Where-Object { $_.kind -contains 'test' } | Where-Object {
+            $_.'required-features' | Where-Object { $_ -notin $package.features.default }
+          }
+          foreach ($group in $gated | Group-Object { $_.'required-features' -join ',' }) {
+            $targets = $group.Group | ForEach-Object { '--test', $_.name }
+            cargo test -p $env:WINDOWS_TEST_CRATE --locked --features $group.Name @targets --no-fail-fast
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+          }
+          exit [int]$failed
 
   # Compile the Unix-only integration target on Windows so its cfg boundary
   # cannot silently bit-rot. Unix remains the execution authority for the
