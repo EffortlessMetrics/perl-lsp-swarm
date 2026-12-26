@@ -829,3 +829,159 @@ fn receipt_clearance_runs_after_the_cache_that_restores_it()
     }
     Ok(())
 }
+
+/// Run one step's shell the way the runner does and return its exit success
+/// with everything it wrote to `GITHUB_OUTPUT`.
+#[cfg(unix)]
+fn run_dispatch_step(
+    job: &str,
+    step_name: &str,
+    env: &[(&str, &str)],
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let root = project_root()?;
+    let workflow: Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(root.join(".github/workflows/ci.yml"))?)?;
+    let run = workflow
+        .get("jobs")
+        .and_then(|jobs| jobs.get(job))
+        .and_then(|job| job.get("steps"))
+        .and_then(Value::as_sequence)
+        .and_then(|steps| {
+            steps.iter().find(|step| step.get("name").and_then(Value::as_str) == Some(step_name))
+        })
+        .and_then(|step| step.get("run"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("ci.yml has no `{step_name}` step in `{job}`"))?
+        .replace("${{ github.event_name }}", "workflow_dispatch");
+    let temp = tempfile::tempdir()?;
+    let output = temp.path().join("output");
+    fs::write(&output, "")?;
+    let result = std::process::Command::new("bash")
+        .args(["-e", "-o", "pipefail", "-c", &run])
+        .current_dir(&root)
+        .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+        .env("GITHUB_OUTPUT", &output)
+        .env("RUNNER_TEMP", temp.path())
+        .envs(env.iter().copied())
+        .output()?;
+    Ok((result.status.success(), fs::read_to_string(&output)?))
+}
+
+/// #17903: a dispatch must state what it buys. Anything unclear stops in the
+/// guard, whose failure skips every job that needs it.
+#[cfg(unix)]
+#[test]
+fn dispatch_guard_requires_an_explicit_consistent_scope() -> Result<(), Box<dyn std::error::Error>>
+{
+    let guard = |scope, crates, all_tests| {
+        run_dispatch_step(
+            "draft-pr-check",
+            "Decide whether full CI should run",
+            &[
+                ("DISPATCH_SCOPE", scope),
+                ("WINDOWS_CRATES", crates),
+                ("WINDOWS_ALL_TESTS", all_tests),
+            ],
+        )
+    };
+    let (ok, output) = guard("full", "", "false")?;
+    assert!(ok && output.contains("run_ci=true"), "full rehearsal must run: {output}");
+    for all_tests in ["false", "true"] {
+        let (ok, output) = guard("windows", "perl-uri", all_tests)?;
+        assert!(ok && output.contains("run_ci=false"), "Windows only must skip Linux: {output}");
+    }
+    for (scope, crates, all_tests) in [
+        ("", "", "false"),
+        ("", "perl-uri", "false"),
+        ("nightly", "", "false"),
+        ("full", "perl-uri", "false"),
+        ("full", "", "true"),
+        ("windows", "", "false"),
+        ("windows", " \n", "true"),
+    ] {
+        let (ok, output) = guard(scope, crates, all_tests)?;
+        assert!(
+            !ok && output.is_empty(),
+            "accepted scope={scope:?} crates={crates:?} all={all_tests}: {output}"
+        );
+    }
+    Ok(())
+}
+
+/// #17903: a bad base, an unknown crate and a crate without a library must be
+/// refused on Linux, before a Windows runner is allocated.
+#[cfg(unix)]
+#[test]
+fn windows_scope_is_validated_before_windows_is_allocated() -> Result<(), Box<dyn std::error::Error>>
+{
+    let root = project_root()?;
+    let revision = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let output = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", name])
+            .current_dir(&root)
+            .output()?;
+        if !output.status.success() {
+            return Err(format!("git cannot resolve {name}").into());
+        }
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    let head = revision("HEAD^{commit}")?;
+    let tree = revision("HEAD^{tree}")?;
+    let scope = |base: &str, subject_head: &str, crates: &str| {
+        run_dispatch_step(
+            "platform-overrides",
+            "Classify platform overrides",
+            &[
+                ("DISPATCH_SCOPE", "windows"),
+                ("SUBJECT_BASE_SHA", base),
+                ("SUBJECT_HEAD_SHA", subject_head),
+                ("GITHUB_SHA", &head),
+                ("WINDOWS_CRATES", crates),
+            ],
+        )
+    };
+    let (ok, output) = scope(&head, &head, "perl-uri  perl-dap perl-uri")?;
+    assert!(
+        ok && output.contains("windows_runner=true\n")
+            && output.contains("windows_test_crates=[\"perl-dap\",\"perl-uri\"]\n"),
+        "the valid request was refused: {output}"
+    );
+    let zero = "0".repeat(40);
+    let absent = "1".repeat(40);
+    for (base, subject_head, crates) in [
+        (tree.as_str(), head.as_str(), "perl-uri"),
+        ("", &head, "perl-uri"),
+        ("main", &head, "perl-uri"),
+        (&head[..12], &head, "perl-uri"),
+        (&zero, &head, "perl-uri"),
+        (&absent, &head, "perl-uri"),
+        (&head, &tree, "perl-uri"),
+        (&head, &head, "no-such-crate"),
+        (&head, &head, "perl-uri no-such-crate"),
+        (&head, &head, "perl-parser-bench"),
+        (&head, &head, "perl-uri;id"),
+    ] {
+        let (ok, output) = scope(base, subject_head, crates)?;
+        assert!(!ok && output.is_empty(), "accepted base={base} crates={crates}: {output}");
+    }
+    Ok(())
+}
+
+/// #17903: `!cancelled()` replaces the implicit `success()`, so the matrix has
+/// to ask for its producer's success itself.
+#[test]
+fn windows_matrix_requires_a_successful_scope_producer() -> Result<(), Box<dyn std::error::Error>> {
+    let ci = fs::read_to_string(project_root()?.join(".github/workflows/ci.yml"))?;
+    let workflow: Value = serde_yaml_ng::from_str(&ci)?;
+    let condition = windows_smoke_job(&workflow)?
+        .get("if")
+        .and_then(Value::as_str)
+        .ok_or("the Windows smoke has no condition")?;
+    assert!(
+        condition
+            .split("&&")
+            .any(|term| term.trim() == "needs.platform-overrides.result == 'success'"),
+        "a failed producer can keep windows_runner=true: {condition}"
+    );
+    Ok(())
+}

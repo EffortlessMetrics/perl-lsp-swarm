@@ -14,13 +14,20 @@ on:
         description: Exact head commit SHA; must equal the GitHub dispatch SHA
         required: true
         type: string
+      scope:
+        description: full rehearses the whole Linux suite, plus Windows when the diff needs it. windows runs only the Windows tests of windows_crates.
+        required: true
+        type: choice
+        options:
+          - full
+          - windows
       windows_all_tests:
-        description: Also run the integration tests of the crates in windows_crates. Ignored when windows_crates is empty.
+        description: Also run the integration tests of the crates in windows_crates. Only valid with scope windows.
         required: false
         default: false
         type: boolean
       windows_crates:
-        description: Optional crate names (space separated). When set, run only the Windows library tests of these crates and skip the rest of CI.
+        description: Crate names (space separated) for scope windows; each must have a library. Leave empty for scope full.
         required: false
         default: ''
         type: string
@@ -59,16 +66,38 @@ jobs:
         id: guard
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISPATCH_SCOPE: ${{ inputs.scope || '' }}
           WINDOWS_CRATES: ${{ inputs.windows_crates || '' }}
+          WINDOWS_ALL_TESTS: ${{ inputs.windows_all_tests && 'true' || 'false' }}
         run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            # #17903: a dispatch says what it buys. Refuse a missing, unknown
+            # or contradictory scope here, before any dependent job starts.
+            case "$DISPATCH_SCOPE" in
+              full)
+                if [ -n "$WINDOWS_CRATES" ] || [ "$WINDOWS_ALL_TESTS" = "true" ]; then
+                  echo "::error::scope full does not take windows_crates or windows_all_tests"
+                  exit 1
+                fi
+                ;;
+              windows)
+                if [ -z "${WINDOWS_CRATES//[[:space:]]/}" ]; then
+                  echo "::error::scope windows needs at least one crate in windows_crates"
+                  exit 1
+                fi
+                # #19867: a Windows question must not also buy the Linux suite.
+                echo "run_ci=false" >> "$GITHUB_OUTPUT"
+                echo "api_scope=false" >> "$GITHUB_OUTPUT"
+                echo "::notice::Windows-only dispatch — skipping the Linux CI jobs"
+                exit 0
+                ;;
+              *)
+                echo "::error::scope must be full or windows"
+                exit 1
+                ;;
+            esac
+          fi
           if [ "${{ github.event_name }}" != "pull_request" ]; then
-            if [ -n "$WINDOWS_CRATES" ]; then
-              # #19867: a Windows question must not also buy the Linux suite.
-              echo "run_ci=false" >> "$GITHUB_OUTPUT"
-              echo "api_scope=false" >> "$GITHUB_OUTPUT"
-              echo "::notice::Windows-only dispatch — skipping the Linux CI jobs"
-              exit 0
-            fi
             echo "run_ci=true" >> "$GITHUB_OUTPUT"
             # api_scope stays a PR-diff selector. Main-push ratcheting is a
             # job-level event gate on public-api-pr, not an overloaded scope
@@ -321,7 +350,7 @@ jobs:
     # so this job must opt out of the implicit success() on its needs.
     if: >-
       !cancelled() && needs.draft-pr-check.result == 'success' &&
-      (inputs.windows_crates != '' ||
+      (inputs.scope == 'windows' ||
       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'))
     outputs:
       # windows_test_crates is a JSON array: it is the Windows job's matrix.
@@ -334,11 +363,10 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
-        if: inputs.windows_crates == ''
         with:
           toolchain: 1.100.0
       - name: Cache cargo dependencies
-        if: inputs.windows_crates == ''
+        if: inputs.scope != 'windows'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           cache-on-failure: true
@@ -351,10 +379,17 @@ jobs:
         env:
           SUBJECT_BASE_SHA: ${{ inputs.base_sha || '' }}
           SUBJECT_HEAD_SHA: ${{ inputs.head_sha || '' }}
+          DISPATCH_SCOPE: ${{ inputs.scope || '' }}
           WINDOWS_CRATES: ${{ inputs.windows_crates || '' }}
         run: |
           set -euo pipefail
-          if [ -n "$WINDOWS_CRATES" ]; then
+          if [ "$DISPATCH_SCOPE" = "windows" ]; then
+            # The same rules as ci-subject, without compiling xtask for them.
+            if [[ ! "$SUBJECT_BASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] \
+              || [ "$(git cat-file -t "$SUBJECT_BASE_SHA" 2>/dev/null || true)" != "commit" ]; then
+              echo "::error::base_sha must be the full SHA of a commit in this repository"
+              exit 1
+            fi
             if [ "$SUBJECT_HEAD_SHA" != "$GITHUB_SHA" ]; then
               echo "::error::head_sha must equal the dispatched commit $GITHUB_SHA"
               exit 1
@@ -362,6 +397,19 @@ jobs:
             windows_test_crates=$(jq -cn --arg names "$WINDOWS_CRATES" '[$names | splits("[[:space:]]+") | select(. != "")] | unique')
             if ! jq -e 'length > 0 and all(test("\\A[A-Za-z0-9_-]+\\z"))' <<<"$windows_test_crates" >/dev/null; then
               echo "::error::windows_crates must be crate names separated by spaces"
+              exit 1
+            fi
+            # The Windows job runs `cargo test --lib` for each crate, so an
+            # unknown or binary-only crate can only fail there. Refuse it here.
+            cargo metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/workspace.json"
+            refused=$(jq -r --argjson names "$windows_test_crates" '
+              [.packages[]
+                | select(any(.targets[].kind[]; . == "lib" or . == "rlib" or . == "dylib"
+                    or . == "cdylib" or . == "staticlib" or . == "proc-macro"))
+                | .name] as $libraries
+              | $names - $libraries | join(" ")' "$RUNNER_TEMP/workspace.json")
+            if [ -n "$refused" ]; then
+              echo "::error::not workspace crates with a library: $refused"
               exit 1
             fi
             echo "windows_runner=true" >> "$GITHUB_OUTPUT"
@@ -401,7 +449,8 @@ jobs:
     needs: [platform-overrides]
     # !cancelled(): a Windows-only dispatch leaves a skipped job (preflight)
     # upstream, and the implicit success() would skip this one with it.
-    if: ${{ !cancelled() && needs.platform-overrides.outputs.windows_runner == 'true' }}
+    # It also drops the check that the producer succeeded, so make that explicit.
+    if: ${{ !cancelled() && needs.platform-overrides.result == 'success' && needs.platform-overrides.outputs.windows_runner == 'true' }}
     # #19867: one job per crate. A single job for the server and debugger
     # crates hit the time limit twice before it reported any result.
     strategy:
@@ -494,7 +543,7 @@ jobs:
       # PowerShell, so the tests see the PATH a Windows user has rather than
       # Git Bash's. Runs even when a library test failed.
       - name: Run every other test of the crate
-        if: ${{ !cancelled() && inputs.windows_crates != '' && inputs.windows_all_tests }}
+        if: ${{ !cancelled() && inputs.scope == 'windows' && inputs.windows_all_tests }}
         shell: pwsh
         timeout-minutes: 45
         env:
@@ -528,7 +577,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 45
     needs: [platform-overrides]
-    if: ${{ needs.platform-overrides.outputs.windows_runner == 'true' && inputs.windows_crates == '' }}
+    if: ${{ needs.platform-overrides.outputs.windows_runner == 'true' && inputs.scope != 'windows' }}
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_OPT_LEVEL: '0'
@@ -2548,11 +2597,11 @@ jobs:
       # A Windows-only dispatch (#19867) asked for none of the jobs above, so
       # there is nothing to aggregate. The Windows jobs report for themselves.
       - name: Windows-only dispatch has no Linux lanes to aggregate
-        if: inputs.windows_crates != ''
+        if: inputs.scope == 'windows' && needs.draft-pr-check.result == 'success'
         run: echo "::notice::Windows-only dispatch; see the Windows jobs for the result."
 
       - name: Gate summary
-        if: always() && inputs.windows_crates == ''
+        if: always() && !(inputs.scope == 'windows' && needs.draft-pr-check.result == 'success')
         shell: bash
         env:
           NEEDS_JSON: ${{ toJson(needs) }}

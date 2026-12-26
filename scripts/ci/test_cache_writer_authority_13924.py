@@ -39,7 +39,7 @@ EXPECTED_CACHES = {
 EXPECTED_JOB_IF = {
     "platform-overrides": (
         "!cancelled() && needs.draft-pr-check.result == 'success' && "
-        "(inputs.windows_crates != '' || "
+        "(inputs.scope == 'windows' || "
         "(needs.draft-pr-check.outputs.run_ci == 'true' && "
         "needs.preflight-latest-check.outputs.is_latest == 'true'))"
     ),
@@ -62,7 +62,7 @@ EXPECTED_JOB_IF = {
     ),
 }
 EXPECTED_STEP_IF = {
-    "platform-overrides": "inputs.windows_crates == ''",
+    "platform-overrides": "inputs.scope != 'windows'",
     "repository-contract": None,
     "public-api-pr": "env.RUN_API_RATCHET == 'true'",
     "semver-pr": "needs.draft-pr-check.outputs.api_scope == 'true'",
