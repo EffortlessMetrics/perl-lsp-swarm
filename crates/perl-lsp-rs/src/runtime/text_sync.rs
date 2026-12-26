@@ -11,7 +11,7 @@
 use super::*;
 use super::{
     Arc, AtomicBool, AtomicU32, DocumentState, HashMap, JsonRpcError, LspServer, Mutex, Node,
-    NonZeroU32, Ordering, Parser, Value,
+    NonZeroU32, Ordering, Parser, Value, backing_file_is_gone,
     diagnostics_sink::{PushDiagnosticIdentity, PushDiagnosticsDisposition},
     document_symbols_sink::DocumentSymbolIdentity as SymbolsIdentity,
     json, parse_worker,
@@ -546,6 +546,7 @@ impl LspServer {
                         parse_worker::DocumentsHandle(Arc::clone(&self.documents));
                     let normalized_uri_owned = normalized_uri.clone();
                     let indexing_transition_lock = Arc::clone(&self.indexing_transition_lock);
+                    let backing_file_transitions = Arc::clone(&self.backing_file_transitions);
                     let task_counter = Arc::clone(&self.pending_index_task_count);
                     task_counter.fetch_add(1, Ordering::SeqCst);
 
@@ -572,6 +573,12 @@ impl LspServer {
                                 SourceCommit::new(FIRST_ACCEPTED_DOCUMENT_GENERATION),
                                 || {
                                     let transition = indexing_transition_lock.lock();
+                                    if backing_file_is_gone(
+                                        &backing_file_transitions,
+                                        &normalized_uri_owned,
+                                    ) {
+                                        return None;
+                                    }
                                     commit_parse_effect_if_current(
                                         &documents_for_task,
                                         &normalized_uri_owned,
@@ -1677,6 +1684,7 @@ impl LspServer {
                 let document_instance = Arc::clone(&ticket.document_instance);
                 let task_counter = Arc::clone(&self.pending_index_task_count);
                 let indexing_transition_lock = Arc::clone(&self.indexing_transition_lock);
+                let backing_file_transitions = Arc::clone(&self.backing_file_transitions);
                 #[cfg(test)]
                 let indexing_commit_gate = Arc::clone(&self.indexing_commit_gate);
                 #[cfg(test)]
@@ -1710,6 +1718,15 @@ impl LspServer {
                                     &prepared_gate,
                                 );
                                 let transition = indexing_transition_lock.lock();
+                                // Deleting the file removed its entry; an edit
+                                // that was still being parsed must not bring
+                                // it back (#19852).
+                                if backing_file_is_gone(
+                                    &backing_file_transitions,
+                                    &normalized_uri_owned,
+                                ) {
+                                    return None;
+                                }
                                 commit_parse_effect_if_current(
                                     &documents_for_task,
                                     &normalized_uri_owned,

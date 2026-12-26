@@ -1153,6 +1153,17 @@ impl ParseWorker {
         self.coordinator.wait_until_settled(normalized_uri, timeout)
     }
 
+    /// Whether a job for `normalized_uri` is queued or running. A job covers
+    /// the symbol, index and diagnostic updates that follow its parse.
+    pub(crate) fn has_unfinished_job(&self, normalized_uri: &str) -> bool {
+        self.coordinator.state.lock().active.contains(normalized_uri)
+    }
+
+    /// Whether no document has a queued or running job.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.coordinator.state.lock().active.is_empty()
+    }
+
     #[cfg(any(test, feature = "expose_lsp_test_api"))]
     pub(crate) fn test_barrier(&self) -> Arc<ParseWorkerTestBarrier> {
         Arc::clone(&self.test_barrier)
@@ -1561,6 +1572,29 @@ mod tests {
         }
         assert_eq!(worker.metrics().jobs_published, 1);
         assert_eq!(calls.lock().as_slice(), &[(uri.to_string(), 1)]);
+    }
+
+    #[test]
+    fn unfinished_jobs_are_reported_per_document() {
+        let uri = "file:///busy.pl";
+        let (documents, generation) = one_doc(uri, "my $x = 1;\n");
+        generation.fetch_add(1, Ordering::SeqCst);
+        let (callback, _calls) = counting_callback();
+        let worker = ParseWorker::spawn(Arc::clone(&documents), callback);
+        assert!(worker.is_idle(), "nothing was enqueued");
+
+        let barrier = worker.test_barrier();
+        barrier.arm(uri, 1);
+        worker.enqueue(uri.to_string(), uri.to_string(), 1, generation, Arc::from("my $x = 1;\n"));
+        barrier.wait_until_paused();
+        assert!(!worker.is_idle());
+        assert!(worker.has_unfinished_job(uri));
+        assert!(!worker.has_unfinished_job("file:///other.pl"));
+
+        barrier.release();
+        assert!(worker.wait_until_settled(uri, TEST_TIMEOUT), "the job must finish");
+        assert!(worker.is_idle());
+        assert!(!worker.has_unfinished_job(uri));
     }
 
     // ---- Invariant 2: latest generation wins -----------------------------

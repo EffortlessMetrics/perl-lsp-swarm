@@ -290,6 +290,36 @@ impl LspServer {
         Ok(())
     }
 
+    /// Index the current buffer of an open document whose file has come back
+    /// after its entry was removed (#19852).
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    pub(crate) fn reindex_open_buffer(&self, uri: &str) {
+        let normalized_uri = self.normalize_uri_key(uri);
+        let current = {
+            let documents = self.documents_guard();
+            self.get_document(&documents, &normalized_uri)
+                .filter(|document| !document.full_sync_required())
+                .and_then(|document| {
+                    let generation = NonZeroU32::new(document.current_generation())?;
+                    Some((generation, document.generation.clone(), document.text_str().to_string()))
+                })
+        };
+        if let Some((generation, instance, text)) = current
+            && let Some(coordinator) = self.coordinator()
+            && let Ok(url) = url::Url::parse(&normalized_uri)
+        {
+            self.commit_live_save_reconciliation(
+                coordinator.index(),
+                &normalized_uri,
+                url,
+                generation,
+                &instance,
+                text,
+                "#19852 backing file returned",
+            );
+        }
+    }
+
     /// Commit one didSave workspace-source reconciliation through the live
     /// source API (#11305).
     ///
