@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 import tomllib
 from collections import defaultdict
@@ -64,7 +65,16 @@ VIM_CONTRACTS = tuple(
     for topic in ("runner", "diagnostics", "freshness", "lifecycle", "recovery", "save_format")
 )
 WORKFLOW_CONTRACTS = ("main_history_event_workflow_contract", "required_context_binding_contract")
+# Inputs read by an xtask contract that no Cargo dependency connects (#19886).
+PUBLICATION_INPUTS = (
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    *(f"{root}/skills/{name}/SKILL.md" for root in (".agents", ".claude") for name in ("publish-pr", "review-pr")),
+)
+ZED_INPUTS = (".ci/fixtures/zed-", "scripts/zed_assets/", "scripts/zed_host/")
+ZED_SCRIPT = re.compile(r"scripts/[^/]*zed[^/]*\.sh")
+ZED_AUTHORITY = ("xtask", "zed_source_authority")
 GUARDED = {
+    **{path: ("shift_left_publication_contract",) for path in PUBLICATION_INPUTS},
     ".ci/schemas/ci-route-plan.v1.schema.json": ("ci_route_plan_canonical",),
     "crates/perl-lsp-rs/tests/core_facade_contract.rs": ("lsp_internal_dependency_layers",),
     "scripts/ci/classify-ripr-lane-termination": (
@@ -198,7 +208,12 @@ CONTEXTS = {
     },
     **{("tree-sitter-perl-rs", name): ("queries",) for name in ("query_tests", "query_conformance_tests")},
 }
-HELPERS = {("perl-ast", "helpers"), ("perl-parser", "test_utils"), ("perl-parser", "prop_test_utils")}
+HELPERS = {
+    ("perl-ast", "helpers"),
+    ("perl-parser", "test_utils"),
+    ("perl-parser", "prop_test_utils"),
+    ("xtask", "git_test_support"),
+}
 UX = "perl-lsp-ux-tests"
 UX_DEEP = {
     "ux_cold_references_first_ask",
@@ -224,6 +239,15 @@ OUTSIDE_DEFAULT = {
     # #18946 adds it. Needs a perllsp built with expose_lsp_test_api, named by
     # PERL_LSP_BIN, so it runs by hand only.
     (UX, "ux_cold_references_first_ask"): "cold-index-proof",
+}
+
+# xtask integration roots that an xtask source change does not run (#17151).
+# Each starts Cargo itself, which a prepared runtime refuses. The plan reports
+# every omission in `outside_source`. Editing a root still selects it, so a
+# repair is proved by its own change and deletes its row here.
+XTASK_OUTSIDE_SOURCE = {
+    "ci_doctor_cli": "starts a nested Cargo build; repaired by #14479",
+    "lsp_jsonrpc_dependency_probe": "resolves and checks a probe crate with nested Cargo",
 }
 
 
@@ -380,6 +404,8 @@ def select(ws, paths, installed, policy_paths=None):
     for path in sorted(paths):
         pkg, relative = ws.source_owner(path)
         scope.tests.update(("xtask", name) for name in GUARDED.get(path, ()))
+        if path.startswith(ZED_INPUTS) or ZED_SCRIPT.fullmatch(path):
+            scope.tests.add(ZED_AUTHORITY)
         if path.startswith("crates/") and path.endswith("/Cargo.toml"):
             scope.xtask_modules.update(MANIFEST_MODULES)
         if path == ".github/workflows/release.yml":
@@ -552,7 +578,7 @@ def plan(ws, scope, portfolio, covered=frozenset()):
     if scope.xtask_modules:
         suite("xtask", "bin", "xtask")
     if scope.wide and "xtask" in all_names:
-        for name in set(WORKFLOW_CONTRACTS).union(*GUARDED.values()):
+        for name in {ZED_AUTHORITY[1], *WORKFLOW_CONTRACTS}.union(*GUARDED.values()):
             integration("xtask", name)
         suite("xtask", "bin", "generated-status-contract")
     if scope.wide and (CHANGIE[0], "test", CHANGIE[1]) in ws.targets:
@@ -582,17 +608,29 @@ def plan(ws, scope, portfolio, covered=frozenset()):
             } or (not ws.members(pkg, "lib") and not ws.members(pkg, "test")):
                 suite(pkg, "bin", binary)
         # Preserve directly affected integrations, plus bounded suites at
-        # behavioral edges. xtask source has its own control-plane suite,
-        # and changed xtask integration roots are always selected above.
-        if pkg in scope.source and pkg != "xtask":
+        # behavioral edges. Changed integration roots are selected above,
+        # including the xtask roots that a source change alone omits.
+        if pkg in scope.source:
             for test in ws.members(pkg, "test"):
-                integration(pkg, test)
+                if pkg != "xtask" or test not in XTASK_OUTSIDE_SOURCE:
+                    integration(pkg, test)
         for package, name in named:
             if package == pkg:
                 integration(pkg, name)
         if pkg in {"tree-sitter-perl-rs", "perl-parser-bench"}:
             for test in ws.members(pkg, "test"):
                 integration(pkg, test)
+
+    # Report an omission only when no other edge of this change selected it.
+    outside_source = {}
+    if "xtask" in scope.source:
+        chosen = {name for (pkg, _), members in selected.items() if pkg == "xtask" for _, name in members}
+        chosen.update(name for pkg, name in filtered if pkg == "xtask")
+        outside_source = {
+            f"xtask:{name}": reason
+            for name, reason in XTASK_OUTSIDE_SOURCE.items()
+            if name not in chosen and ("xtask", "test", name) in ws.targets
+        }
 
     affected = ws.affected(owners)
     workload = owners | {pkg for pkg, _ in selected}
@@ -785,6 +823,7 @@ def plan(ws, scope, portfolio, covered=frozenset()):
         "consumers": sorted(affected),
         "runtime_packages": sorted(workload),
         "outside_default": outside,
+        "outside_source": outside_source,
         "covered_by_merge_surface": [list(pair) for pair in sorted(filtered)],
         "obligations": rows,
     }

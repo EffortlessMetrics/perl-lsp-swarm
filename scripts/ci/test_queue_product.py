@@ -149,6 +149,48 @@ class SelectionTests(unittest.TestCase):
         self.assertIn("perl-dap", lint)
         self.assertEqual(lint[lint.index("--") + 1 :][:2], ["-D", "warnings"])
 
+    def test_xtask_source_runs_its_integration_roots_and_reports_each_omission(self):
+        roots = set(self.ws.members("xtask", "test")) - {n for p, n in selector.HELPERS if p == "xtask"}
+        omitted = set(selector.XTASK_OUTSIDE_SOURCE)
+        self.assertLess(omitted, roots)
+
+        def ran(plan):
+            return {name for pkg, kind, name, _ in self.cases(plan) if (pkg, kind) == ("xtask", "test")}
+
+        source = self.selected("xtask/src/tasks/ci_scope.rs")
+        self.assertEqual(ran(source), roots - omitted)
+        self.assertEqual({k.removeprefix("xtask:") for k in source["outside_source"]}, omitted)
+        self.assertTrue(all(source["outside_source"].values()))
+
+        # A repair of an omitted root must be proved by its own change.
+        for name in sorted(omitted):
+            with self.subTest(name=name):
+                self.assertIn(name, ran(self.selected(f"xtask/tests/{name}.rs")))
+        mixed = self.selected("xtask/src/tasks/ci_scope.rs", "xtask/tests/ci_doctor_cli.rs")
+        self.assertIn("ci_doctor_cli", ran(mixed))
+        self.assertNotIn("xtask:ci_doctor_cli", mixed["outside_source"])
+
+        self.assertEqual(self.selected("crates/perl-token/src/lib.rs")["outside_source"], {})
+
+    def test_contract_inputs_outside_cargo_select_the_test_that_reads_them(self):
+        publication = {("xtask", "test", "shift_left_publication_contract", ())}
+        for path in selector.PUBLICATION_INPUTS:
+            with self.subTest(path=path):
+                self.assertTrue((self.ws.root / path).is_file())
+                self.assertLessEqual(publication, self.cases(self.selected(path)))
+
+        # Read the declared generators from the manifest, so the lists cannot drift.
+        manifests = sorted(self.ws.root.glob(".ci/fixtures/zed-*/source-authority.v1.json"))
+        self.assertTrue(manifests)
+        packets = [path.relative_to(self.ws.root).as_posix() for path in manifests]
+        packets += [str(Path(path).with_name("manifest.toml")) for path in packets]
+        declared = [row["path"] for path in manifests for row in json.loads(path.read_text())["generators"]]
+        self.assertTrue(declared)
+        authority = {("xtask", "test", "zed_source_authority", ())}
+        for path in (*packets, "scripts/zed_host/new_undeclared.py", *declared):
+            with self.subTest(path=path):
+                self.assertLessEqual(authority, self.cases(self.selected(path)))
+
     def test_vim_production_and_editor_inputs_prepare_both_normal_binaries_once(self):
         for path in (
             "crates/perl-lsp-perltidy/src/lib.rs",
