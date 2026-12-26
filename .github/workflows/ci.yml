@@ -48,9 +48,14 @@ jobs:
   draft-pr-check:
     name: Draft PR guard
     runs-on: ubuntu-24.04
-    timeout-minutes: 1
+    # A dispatch checks out the full history to validate its two commits.
+    timeout-minutes: 3
     outputs:
       run_ci: ${{ steps.guard.outputs.run_ci }}
+      # true only when this guard accepted a dispatch with scope windows. Later
+      # jobs read this, never the raw input, so a guard without outputs starts
+      # nothing.
+      windows_only: ${{ steps.guard.outputs.windows_only }}
       # #2266: true when the PR diff touches a published facade crate surface
       # or the committed public-API baseline set. Consumed by the
       # public-api-pr / semver-pr compatibility rails below.
@@ -62,17 +67,28 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Checkout for dispatch validation
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
       - name: Decide whether full CI should run
         id: guard
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUBJECT_BASE_SHA: ${{ inputs.base_sha || '' }}
+          SUBJECT_HEAD_SHA: ${{ inputs.head_sha || '' }}
           DISPATCH_SCOPE: ${{ inputs.scope || '' }}
           WINDOWS_CRATES: ${{ inputs.windows_crates || '' }}
           WINDOWS_ALL_TESTS: ${{ inputs.windows_all_tests && 'true' || 'false' }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             # #17903: a dispatch says what it buys. Refuse a missing, unknown
-            # or contradictory scope here, before any dependent job starts.
+            # or contradictory scope, and a base or head that ci-subject would
+            # refuse later, here: before any dependent job starts.
             case "$DISPATCH_SCOPE" in
               full)
                 if [ -n "$WINDOWS_CRATES" ] || [ "$WINDOWS_ALL_TESTS" = "true" ]; then
@@ -85,17 +101,33 @@ jobs:
                   echo "::error::scope windows needs at least one crate in windows_crates"
                   exit 1
                 fi
-                # #19867: a Windows question must not also buy the Linux suite.
-                echo "run_ci=false" >> "$GITHUB_OUTPUT"
-                echo "api_scope=false" >> "$GITHUB_OUTPUT"
-                echo "::notice::Windows-only dispatch — skipping the Linux CI jobs"
-                exit 0
                 ;;
               *)
                 echo "::error::scope must be full or windows"
                 exit 1
                 ;;
             esac
+            if [[ ! "$SUBJECT_BASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] \
+              || [ "$(git cat-file -t "$SUBJECT_BASE_SHA" 2>/dev/null || true)" != "commit" ]; then
+              echo "::error::base_sha must be the full SHA of a commit on a branch or tag of this repository"
+              exit 1
+            fi
+            if [ "$SUBJECT_HEAD_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::head_sha must equal the dispatched commit $GITHUB_SHA"
+              exit 1
+            fi
+            if ! git merge-base "$SUBJECT_BASE_SHA" "$SUBJECT_HEAD_SHA" >/dev/null; then
+              echo "::error::base_sha and head_sha have no common history"
+              exit 1
+            fi
+            if [ "$DISPATCH_SCOPE" = "windows" ]; then
+              # #19867: a Windows question must not also buy the Linux suite.
+              echo "run_ci=false" >> "$GITHUB_OUTPUT"
+              echo "api_scope=false" >> "$GITHUB_OUTPUT"
+              echo "windows_only=true" >> "$GITHUB_OUTPUT"
+              echo "::notice::Windows-only dispatch — skipping the Linux CI jobs"
+              exit 0
+            fi
           fi
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "run_ci=true" >> "$GITHUB_OUTPUT"
@@ -350,7 +382,7 @@ jobs:
     # so this job must opt out of the implicit success() on its needs.
     if: >-
       !cancelled() && needs.draft-pr-check.result == 'success' &&
-      (inputs.scope == 'windows' ||
+      (needs.draft-pr-check.outputs.windows_only == 'true' ||
       (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'))
     outputs:
       # windows_test_crates is a JSON array: it is the Windows job's matrix.
@@ -366,7 +398,7 @@ jobs:
         with:
           toolchain: 1.100.0
       - name: Cache cargo dependencies
-        if: inputs.scope != 'windows'
+        if: needs.draft-pr-check.outputs.windows_only != 'true'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           cache-on-failure: true
@@ -379,21 +411,12 @@ jobs:
         env:
           SUBJECT_BASE_SHA: ${{ inputs.base_sha || '' }}
           SUBJECT_HEAD_SHA: ${{ inputs.head_sha || '' }}
-          DISPATCH_SCOPE: ${{ inputs.scope || '' }}
+          WINDOWS_ONLY: ${{ needs.draft-pr-check.outputs.windows_only }}
           WINDOWS_CRATES: ${{ inputs.windows_crates || '' }}
         run: |
           set -euo pipefail
-          if [ "$DISPATCH_SCOPE" = "windows" ]; then
-            # The same rules as ci-subject, without compiling xtask for them.
-            if [[ ! "$SUBJECT_BASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] \
-              || [ "$(git cat-file -t "$SUBJECT_BASE_SHA" 2>/dev/null || true)" != "commit" ]; then
-              echo "::error::base_sha must be the full SHA of a commit in this repository"
-              exit 1
-            fi
-            if [ "$SUBJECT_HEAD_SHA" != "$GITHUB_SHA" ]; then
-              echo "::error::head_sha must equal the dispatched commit $GITHUB_SHA"
-              exit 1
-            fi
+          if [ "$WINDOWS_ONLY" = "true" ]; then
+            # The guard has already validated base_sha and head_sha.
             windows_test_crates=$(jq -cn --arg names "$WINDOWS_CRATES" '[$names | splits("[[:space:]]+") | select(. != "")] | unique')
             if ! jq -e 'length > 0 and all(test("\\A[A-Za-z0-9_-]+\\z"))' <<<"$windows_test_crates" >/dev/null; then
               echo "::error::windows_crates must be crate names separated by spaces"
@@ -2611,11 +2634,11 @@ jobs:
       # A Windows-only dispatch (#19867) asked for none of the jobs above, so
       # there is nothing to aggregate. The Windows jobs report for themselves.
       - name: Windows-only dispatch has no Linux lanes to aggregate
-        if: inputs.scope == 'windows' && needs.draft-pr-check.result == 'success'
+        if: needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.windows_only == 'true'
         run: echo "::notice::Windows-only dispatch; see the Windows jobs for the result."
 
       - name: Gate summary
-        if: always() && !(inputs.scope == 'windows' && needs.draft-pr-check.result == 'success')
+        if: always() && !(needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.windows_only == 'true')
         shell: bash
         env:
           NEEDS_JSON: ${{ toJson(needs) }}

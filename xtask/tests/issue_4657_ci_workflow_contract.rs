@@ -880,13 +880,28 @@ fn run_dispatch_step(
     Ok((result.status.success(), fs::read_to_string(&output)?))
 }
 
-/// #17903: a dispatch must state what it buys. Anything unclear stops in the
-/// guard, whose failure skips every job that needs it.
+#[cfg(unix)]
+fn revision(name: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", name])
+        .current_dir(project_root()?)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("git cannot resolve {name}").into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+/// #17903: a dispatch must state what it buys and name two real commits.
+/// Anything else stops in the guard, whose failure skips every job that needs
+/// it.
 #[cfg(unix)]
 #[test]
-fn dispatch_guard_requires_an_explicit_consistent_scope() -> Result<(), Box<dyn std::error::Error>>
-{
-    let guard = |scope, crates, all_tests| {
+fn dispatch_guard_requires_a_consistent_scope_and_two_commits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let head = revision("HEAD^{commit}")?;
+    let tree = revision("HEAD^{tree}")?;
+    let guard = |scope: &str, crates: &str, all_tests: &str, base: &str, subject_head: &str| {
         run_dispatch_step(
             "draft-pr-check",
             "Decide whether full CI should run",
@@ -894,14 +909,23 @@ fn dispatch_guard_requires_an_explicit_consistent_scope() -> Result<(), Box<dyn 
                 ("DISPATCH_SCOPE", scope),
                 ("WINDOWS_CRATES", crates),
                 ("WINDOWS_ALL_TESTS", all_tests),
+                ("SUBJECT_BASE_SHA", base),
+                ("SUBJECT_HEAD_SHA", subject_head),
+                ("GITHUB_SHA", &head),
             ],
         )
     };
-    let (ok, output) = guard("full", "", "false")?;
-    assert!(ok && output.contains("run_ci=true"), "full rehearsal must run: {output}");
+    let (ok, output) = guard("full", "", "false", &head, &head)?;
+    assert!(
+        ok && output.contains("run_ci=true\n") && !output.contains("windows_only"),
+        "full rehearsal must run: {output}"
+    );
     for all_tests in ["false", "true"] {
-        let (ok, output) = guard("windows", "perl-uri", all_tests)?;
-        assert!(ok && output.contains("run_ci=false"), "Windows only must skip Linux: {output}");
+        let (ok, output) = guard("windows", "perl-uri", all_tests, &head, &head)?;
+        assert!(
+            ok && output.contains("run_ci=false\n") && output.contains("windows_only=true\n"),
+            "Windows only must skip Linux: {output}"
+        );
     }
     for (scope, crates, all_tests) in [
         ("", "", "false"),
@@ -912,71 +936,93 @@ fn dispatch_guard_requires_an_explicit_consistent_scope() -> Result<(), Box<dyn 
         ("windows", "", "false"),
         ("windows", " \n", "true"),
     ] {
-        let (ok, output) = guard(scope, crates, all_tests)?;
+        let (ok, output) = guard(scope, crates, all_tests, &head, &head)?;
         assert!(
             !ok && output.is_empty(),
             "accepted scope={scope:?} crates={crates:?} all={all_tests}: {output}"
         );
     }
+    let zero = "0".repeat(40);
+    let absent = "1".repeat(40);
+    for (scope, crates) in [("full", ""), ("windows", "perl-uri")] {
+        for (base, subject_head) in [
+            (tree.as_str(), head.as_str()),
+            ("", &head),
+            ("main", &head),
+            (&head[..12], &head),
+            (&zero, &head),
+            (&absent, &head),
+            (&head, &tree),
+            (&head, &absent),
+            (&head, ""),
+        ] {
+            let (ok, output) = guard(scope, crates, "false", base, subject_head)?;
+            assert!(
+                !ok && output.is_empty(),
+                "scope {scope} accepted base={base} head={subject_head}: {output}"
+            );
+        }
+    }
     Ok(())
 }
 
-/// #17903: a bad base, an unknown crate and a crate without a library must be
-/// refused on Linux, before a Windows runner is allocated.
+/// #17903: an unknown crate and a crate without a library must be refused on
+/// Linux, before a Windows runner is allocated.
 #[cfg(unix)]
 #[test]
-fn windows_scope_is_validated_before_windows_is_allocated() -> Result<(), Box<dyn std::error::Error>>
-{
-    let root = project_root()?;
-    let revision = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
-        let output = std::process::Command::new("git")
-            .args(["rev-parse", "--verify", name])
-            .current_dir(&root)
-            .output()?;
-        if !output.status.success() {
-            return Err(format!("git cannot resolve {name}").into());
-        }
-        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-    };
-    let head = revision("HEAD^{commit}")?;
-    let tree = revision("HEAD^{tree}")?;
-    let scope = |base: &str, subject_head: &str, crates: &str| {
+fn windows_crates_are_validated_before_windows_is_allocated()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scope = |crates: &str| {
         run_dispatch_step(
             "platform-overrides",
             "Classify platform overrides",
-            &[
-                ("DISPATCH_SCOPE", "windows"),
-                ("SUBJECT_BASE_SHA", base),
-                ("SUBJECT_HEAD_SHA", subject_head),
-                ("GITHUB_SHA", &head),
-                ("WINDOWS_CRATES", crates),
-            ],
+            &[("WINDOWS_ONLY", "true"), ("WINDOWS_CRATES", crates)],
         )
     };
-    let (ok, output) = scope(&head, &head, "perl-uri  perl-dap perl-uri")?;
+    let (ok, output) = scope("perl-uri  perl-dap perl-uri")?;
     assert!(
         ok && output.contains("windows_runner=true\n")
             && output.contains("windows_test_crates=[\"perl-dap\",\"perl-uri\"]\n"),
         "the valid request was refused: {output}"
     );
-    let zero = "0".repeat(40);
-    let absent = "1".repeat(40);
-    for (base, subject_head, crates) in [
-        (tree.as_str(), head.as_str(), "perl-uri"),
-        ("", &head, "perl-uri"),
-        ("main", &head, "perl-uri"),
-        (&head[..12], &head, "perl-uri"),
-        (&zero, &head, "perl-uri"),
-        (&absent, &head, "perl-uri"),
-        (&head, &tree, "perl-uri"),
-        (&head, &head, "no-such-crate"),
-        (&head, &head, "perl-uri no-such-crate"),
-        (&head, &head, "perl-parser-bench"),
-        (&head, &head, "perl-uri;id"),
-    ] {
-        let (ok, output) = scope(base, subject_head, crates)?;
-        assert!(!ok && output.is_empty(), "accepted base={base} crates={crates}: {output}");
+    for crates in ["no-such-crate", "perl-uri no-such-crate", "perl-parser-bench", "perl-uri;id"] {
+        let (ok, output) = scope(crates)?;
+        assert!(!ok && output.is_empty(), "accepted crates={crates}: {output}");
     }
+    Ok(())
+}
+
+/// #17903: only the guard's own output may admit work. A guard that succeeds
+/// without outputs must start neither the Linux suite nor Windows.
+#[test]
+fn raw_dispatch_scope_admits_no_job() -> Result<(), Box<dyn std::error::Error>> {
+    let ci = fs::read_to_string(project_root()?.join(".github/workflows/ci.yml"))?;
+    let workflow: Value = serde_yaml_ng::from_str(&ci)?;
+    let jobs = workflow.get("jobs").and_then(Value::as_mapping).ok_or("ci.yml has no jobs")?;
+    let guard = jobs.get("draft-pr-check").ok_or("ci.yml has no guard")?;
+    assert_eq!(
+        guard
+            .get("outputs")
+            .and_then(|outputs| outputs.get("windows_only"))
+            .and_then(Value::as_str),
+        Some("${{ steps.guard.outputs.windows_only }}")
+    );
+    for (name, job) in jobs {
+        let condition = job.get("if").and_then(Value::as_str).unwrap_or_default();
+        assert!(
+            !condition.contains("inputs.scope ==") && !condition.contains("inputs.scope=="),
+            "{name:?} starts from the raw scope: {condition}"
+        );
+    }
+    let condition = jobs
+        .get("platform-overrides")
+        .and_then(|job| job.get("if"))
+        .and_then(Value::as_str)
+        .ok_or("platform-overrides has no condition")?;
+    assert!(
+        condition.contains("needs.draft-pr-check.outputs.windows_only == 'true'"),
+        "platform-overrides ignores the guard: {condition}"
+    );
     Ok(())
 }
 
