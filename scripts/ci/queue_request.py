@@ -91,19 +91,24 @@ def run(args, operation, *, payload=None, accepted=(0,)):
     return result.stdout
 
 
-def api(path, *args):
-    return json.loads(
-        run(["gh", "api", "--hostname", "github.com", f"repos/{REPO}/{path}", *args], "GitHub " + path)
-    )
+def read(operation, *args):
+    """Name a failed read. The shared reader reports quota resets and never sends mutations."""
+    try:
+        return subject.api(*args)
+    except subject.Unavailable as error:
+        raise type(error)(f"{operation}: {error}") from error
+
+
+def api(path):
+    return read(path, f"repos/{REPO}/{path}")
 
 
 def graphql(query, *args):
-    doc = json.loads(
-        run(
-            ["gh", "api", "--hostname", "github.com", "graphql", "-f", "query=" + query, *args],
-            "native queue request" if query == ENQUEUE else "native PR read",
-        )
-    )
+    call = ["graphql", "-f", "query=" + query, *args]
+    if query == ENQUEUE:
+        doc = json.loads(run(["gh", "api", "--hostname", "github.com", *call], "native queue request"))
+    else:
+        doc = read("native PR read", *call)
     if not isinstance(doc, dict) or doc.get("errors"):
         raise subject.Unavailable("GitHub returned GraphQL errors")
     return doc["data"]
@@ -197,12 +202,7 @@ def installer_required(pr, rules):
         and workflows[0]["parameters"] == parameters,
         "installer requires the exact protected branch and pinned workflow rule",
     )
-    rule = json.loads(
-        run(
-            ["gh", "api", "--hostname", "github.com", f"orgs/{org}/rulesets/{GUARD_RULE}"],
-            "installer organization rule",
-        )
-    )
+    rule = read("installer organization rule", f"orgs/{org}/rulesets/{GUARD_RULE}")
     require(
         rule["id"] == GUARD_RULE
         and rule["source_type"] == "Organization"
@@ -222,12 +222,9 @@ def installer_required(pr, rules):
 
 
 def protection(pr):
-    pages = api("rules/branches/main?per_page=100", "--paginate", "--slurp")
-    require(
-        isinstance(pages, list) and pages and all(isinstance(page, list) for page in pages),
-        "missing effective branch rules",
-    )
-    rules = [row for page in pages for row in page]
+    # The shared reader fails when a second page exists, so this list is complete.
+    rules = api("rules/branches/main?per_page=100")
+    require(isinstance(rules, list) and rules, "missing effective branch rules")
     classic = api("branches/main/protection")["required_status_checks"]
     require(
         classic["contexts"] == [] and classic["checks"] == [],
@@ -401,19 +398,20 @@ def bash():
 
 def review(n, head):
     args = [str(n), REPO]
-    semantic = json.loads(
-        run(
-            [
-                sys.executable,
-                "-I",
-                "scripts/ci/check-pr-semantic-review-currentness.py",
-                *args,
-                "--expected-head",
-                head,
-            ],
-            "semantic review currentness",
-        )
-    )
+    command = [sys.executable, "-I", "scripts/ci/check-pr-semantic-review-currentness.py", *args]
+    try:
+        output = run([*command, "--expected-head", head], "semantic review currentness")
+    except subject.Unavailable:
+        # The helper lists reviews over REST but hides the response headers.
+        # One read here can only replace its failure with the quota reset time.
+        try:
+            api(f"pulls/{n}")
+        except subject.QuotaExhausted:
+            raise
+        except subject.Unavailable:
+            pass
+        raise
+    semantic = json.loads(output)
     require(
         semantic["schema_version"] == "semantic_review_currentness.v1"
         and semantic["classification"] == "REVIEW_CURRENT"

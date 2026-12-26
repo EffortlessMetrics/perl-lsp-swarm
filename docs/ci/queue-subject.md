@@ -63,7 +63,9 @@ produce a partial success. Manual dispatch is unsupported.
 Each GitHub read gets at most three attempts and ten seconds of waiting. Only
 timeouts, network errors before a response, HTTP 5xx and a 403 or 429 with a short `Retry-After`
 are retried. Any other answer, including 404 or malformed JSON, is final. A
-failure reports the HTTP status and GitHub request ID, never the payload. The
+failure reports the HTTP status and GitHub request ID, never the payload. When
+the response headers show no remaining requests, the failure names the quota and
+its reset time and is not retried. A response with a further page is refused. The
 enqueue mutation does not use this path and is sent once.
 
 Run `python3 scripts/ci/test_queue_subject.py` to exercise real Git histories

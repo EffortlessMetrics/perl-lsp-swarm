@@ -172,6 +172,9 @@ class NativeRequest(unittest.TestCase):
         self.on_review = lambda: None
         self.on_enqueue = self.acknowledge
         self.override_exit = {}
+        self.headers = {}
+        self.quota_ends_at = None
+        self.exhausted = False
         env = patch.dict(os.environ, {"GH_TOKEN": "fixture-secret"})
         env.start()
         self.addCleanup(env.stop)
@@ -273,6 +276,14 @@ class NativeRequest(unittest.TestCase):
 
     def transport(self, argv, **kwargs):
         self.calls.append(argv)
+        self.exhausted |= self.quota_ends_at in argv
+        if self.exhausted:
+            # REST is refused from here on. GraphQL has a separate quota.
+            if argv[:2] == ["gh", "api"] and "graphql" not in argv:
+                self.assertEqual(argv[-1], "--include")
+                return subprocess.CompletedProcess(argv, 1, stdout=self.spent(403, "core"), stderr="fixture-secret")
+            if "scripts/ci/check-pr-semantic-review-currentness.py" in argv:
+                return subprocess.CompletedProcess(argv, 2, stdout="{}", stderr="fixture-secret")
         if "scripts/ci/classify-pre-merge-status.py" in argv:
             # The status and advisory rule is the production owner, not a
             # green test double. It reads the live-shaped JSON over stdin.
@@ -308,7 +319,7 @@ class NativeRequest(unittest.TestCase):
                 route = route.removeprefix(f"repos/{REPO}/")
                 responses = {
                     **self.installer_api,
-                    "rules/branches/main?per_page=100": [self.rules[:1], self.rules[1:]],
+                    "rules/branches/main?per_page=100": self.rules,
                     "branches/main/protection": {"required_status_checks": self.classic},
                     "check-runs/29": self.check,
                     "actions/jobs/29": self.job,
@@ -318,10 +329,7 @@ class NativeRequest(unittest.TestCase):
                     "collaborators/dev/permission": self.permission,
                     "pulls/7": self.member,
                 }
-                if route.startswith("rules/"):
-                    self.assertEqual(argv[5:], ["--paginate", "--slurp"])
-                else:
-                    self.assertEqual(len(argv), 5)
+                self.assertEqual(len(argv), 5)
                 self.assertIn(route, responses)
                 value = responses[route]
         elif "scripts/ci/check-pr-semantic-review-currentness.py" in argv:
@@ -339,15 +347,24 @@ class NativeRequest(unittest.TestCase):
         code = next((v for k, v in self.override_exit.items() if k in argv), 0)
         prefix = "OK native review\n" if value is self.native else ""
         if argv[:2] == ["gh", "api"] and include:
-            prefix = f"HTTP/2.0 {404 if code else 200} Reason\n\n"
+            extra = "".join(f"{line}\n" for line in self.headers.get(argv[4], ()))
+            prefix = f"HTTP/2.0 {404 if code else 200} Reason\n{extra}\n"
         return subprocess.CompletedProcess(
             argv, code, stdout=prefix + json.dumps(value), stderr="fixture-secret" if code else ""
+        )
+
+    @staticmethod
+    def spent(status, resource):
+        return (
+            f"HTTP/2.0 {status} Reason\nX-Github-Request-Id: AB12:34\nX-Ratelimit-Remaining: 0\n"
+            f"X-Ratelimit-Reset: 1798320805\nX-Ratelimit-Resource: {resource}\n\nfixture-secret"
         )
 
     def invoke(self, *options, status=0, mutations=0, head=H):
         out, err = io.StringIO(), io.StringIO()
         self.calls.clear()
         self.mutations.clear()
+        self.exhausted = False
         with (
             patch.object(request.subprocess, "run", side_effect=self.transport),
             contextlib.redirect_stdout(out),
@@ -549,6 +566,40 @@ class NativeRequest(unittest.TestCase):
         ):
             with self.subTest(path=path), patch.dict(self.override_exit, {path: 1}):
                 self.invoke("--enqueue", status=2)
+
+    def test_quota_exhausted_at_any_rest_read_names_the_reset_and_never_enqueues(self):
+        self.installer()
+        self.invoke()
+        rest = {argv[4] for argv in self.calls if argv[:2] == ["gh", "api"]} - {"graphql"}
+        self.assertEqual(len(rest), 13)
+        with patch.object(request.subject, "time", None):  # any wait would raise
+            for route in sorted(rest):
+                with self.subTest(route=route), patch.object(self, "quota_ends_at", route):
+                    error = self.invoke("--enqueue", status=2)
+                    self.assertIn("NOT_PROVEN: ", error)
+                    self.assertIn("REST quota exhausted until 2026-12-26T21:33:25Z", error)
+                    self.assertEqual(self.calls[-1][4], route)
+
+    def test_review_helper_failure_names_the_quota_only_when_a_read_confirms_it(self):
+        helper = "scripts/ci/check-pr-semantic-review-currentness.py"
+        with patch.object(self, "quota_ends_at", helper):
+            self.assertIn("quota exhausted until 2026-12-26T21:33:25Z", self.invoke("--enqueue", status=2))
+        with patch.dict(self.override_exit, {helper: 2}):
+            error = self.invoke("--enqueue", status=2)
+            self.assertIn("semantic review currentness failed (exit 2)", error)
+            self.assertNotIn("quota", error)
+
+    def test_exhausted_graphql_quota_names_the_reset(self):
+        response = subprocess.CompletedProcess([], 1, stdout=self.spent(200, "graphql"), stderr="fixture-secret")
+        with patch.object(self, "transport", return_value=response) as transport:
+            error = self.invoke("--enqueue", status=2)
+        self.assertIn("graphql quota exhausted until 2026-12-26T21:33:25Z", error)
+        self.assertEqual(transport.call_count, 1)
+
+    def test_a_partial_rule_list_is_not_proven(self):
+        route = f"repos/{REPO}/rules/branches/main?per_page=100"
+        self.headers[route] = ['Link: <https://api.github.com/x?page=2>; rel="next"']
+        self.assertIn("more pages", self.invoke("--enqueue", status=2))
 
     def test_stale_malformed_or_adverse_review_blocks(self):
         for fields in (

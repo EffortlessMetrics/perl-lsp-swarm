@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -291,7 +292,8 @@ class NativeSubject(unittest.TestCase):
             patch.dict(os.environ, self.env),
             contextlib.chdir(self.work),
             patch.object(subject.subprocess, "run", side_effect=self.process),
-            patch.object(subject.time, "sleep", side_effect=self.sleeps.append),
+            # subprocess also calls time.sleep, so replace only this module's clock.
+            patch.object(subject, "time", types.SimpleNamespace(sleep=self.sleeps.append)),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(error),
         ):
@@ -605,6 +607,41 @@ class NativeSubject(unittest.TestCase):
                 self.responses = [response]
                 self.assertIn(f"GitHub read failed ({reason}, attempt 1)", self.invoke(2))
         self.assertEqual(self.sleeps, [])
+
+    def test_exhausted_quota_reports_its_reset_time_without_waiting(self):
+        self.admission()
+        spent, reset = "X-RateLimit-Remaining: 0", "X-RateLimit-Reset: 1798320805"
+        core = "X-RateLimit-Resource: core"
+        for response, message in (
+            (self.http(403, spent, reset, core), "REST quota exhausted until 2026-12-26T21:33:25Z (HTTP 403"),
+            (self.http(429, spent, reset, core, "Retry-After: 1"), "quota exhausted until 2026-12-26T21:33:25Z"),
+            (self.http(403, spent, core), "REST quota exhausted until an unreported reset time"),
+            (
+                self.http(403, spent, "X-RateLimit-Reset: fixture-secret", "X-RateLimit-Resource: fixture-secret"),
+                "API quota exhausted until an unreported reset time",
+            ),
+        ):
+            with self.subTest(message=message):
+                self.responses = [response]
+                self.assertIn(message, self.invoke(2))
+        for response in (
+            self.http(403, "X-RateLimit-Remaining: 9", reset, core),
+            self.http(404, spent, reset, core),
+            self.http(200, spent, reset, core, code=0),
+        ):
+            with self.subTest(response=response):
+                self.responses = [response]
+                self.assertNotIn("quota", self.invoke(2))
+        self.assertEqual(self.sleeps, [])
+
+    def test_a_read_with_a_second_page_is_never_complete(self):
+        self.admission()
+        body = json.dumps(self.pulls[7])
+        link = 'Link: <https://api.github.com/x?page=%d>; rel="%s"'
+        self.responses = [self.http(200, link % (2, "next"), code=0, body=body)]
+        self.assertIn("more pages", self.invoke(2))
+        self.responses = [self.http(200, link % (1, "prev"), code=0, body=body)]
+        self.invoke()
 
     def test_native_entries_must_be_complete_ordered_and_bound(self):
         original = copy.deepcopy(self.entries)

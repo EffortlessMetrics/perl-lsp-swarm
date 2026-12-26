@@ -54,6 +54,12 @@ Missing or conflicting evidence blocks the request or group. The recorded
 admission stays `{run, attempt, job}`. It never substitutes for the
 [group result](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/9159).
 
+A request needs GitHub's REST quota. The runner identity, group and labels in
+the admission job exist only in REST, so GraphQL cannot replace those reads and
+the others stay on REST with them. When the quota is exhausted, the command
+queues nothing and reports `NOT_PROVEN` with the reset time from GitHub's
+response headers. Run it again after that time. It never waits for the reset.
+
 The [subject verifier](queue-subject.md) binds the current PR head H to
 the preview P or to its actual squash edge in a group G on base B. GitHub
 can build several related groups. A merge limit alone cannot combine their
