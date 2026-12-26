@@ -234,8 +234,20 @@ impl DebugAdapter {
             .map(|record| (record.id, record.condition))
             .collect();
 
+        // A labelled launch tracks every source, loaded or not (#1742).
+        let engine_answers = args
+            .source
+            .path
+            .as_deref()
+            .filter(|_| !all_entries_rejected && self.has_engine_breakpoint_sync())
+            .map(|source_path| {
+                self.sync_engine_breakpoints([source_path.to_string()]);
+                self.engine_breakpoint_answers(source_path)
+            });
+
         // If a session is active, also sync the breakpoints to the Perl debugger
         if !all_entries_rejected
+            && engine_answers.is_none()
             && let Ok(mut guard) = self.session.lock()
             && let Some(ref mut session) = *guard
             && let Some(stdin) = session.process.stdin.as_mut()
@@ -268,7 +280,7 @@ impl DebugAdapter {
             }
         }
 
-        let engine_installation = if all_entries_rejected {
+        let engine_installation = if all_entries_rejected || engine_answers.is_some() {
             SourceBreakpointInstallation::default()
         } else {
             args.source
@@ -334,9 +346,13 @@ impl DebugAdapter {
                 // Static AST validity is a pending state.  A client-visible
                 // verified breakpoint requires the current debugger engine's
                 // acknowledgement for this session and source digest.
-                let engine_verified = engine_installation.installed.contains(&bp.id);
-                value["verified"] = Value::Bool(engine_verified);
-                if bp.verified && !engine_verified {
+                let engine_answer = engine_answers.as_ref().and_then(|all| all.get(&bp.id));
+                let engine_verified = engine_installation.installed.contains(&bp.id)
+                    || engine_answer.is_some_and(Option::is_none);
+                value["verified"] = Value::Bool(bp.verified && engine_verified);
+                if let Some(Some(reason)) = engine_answer.filter(|_| bp.verified) {
+                    value["message"] = json!(reason);
+                } else if bp.verified && !engine_verified {
                     let active = self.session.lock().map(|guard| guard.is_some()).unwrap_or(false);
                     value["message"] = Value::String(if active {
                         "Breakpoint is pending acknowledgement by the current debugger engine"

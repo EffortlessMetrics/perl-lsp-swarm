@@ -138,7 +138,7 @@ fn unknown_frame_name_re() -> Option<&'static Regex> {
 }
 
 /// Split a verbose debugger argument list without breaking nested expressions or quotes.
-fn parse_frame_arguments(raw: &str) -> Vec<String> {
+pub(crate) fn parse_frame_arguments(raw: &str) -> Vec<String> {
     let mut arguments = Vec::new();
     let mut current = String::new();
     let mut quote = None;

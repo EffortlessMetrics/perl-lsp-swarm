@@ -1,0 +1,897 @@
+//! Telling the program's output apart from the debugger's own text.
+//!
+//! perl5db talks on the same stderr pipe the program writes to, and the program's
+//! stdout is a second pipe. A launch therefore loads perl5db through a short
+//! prelude ([`PRELUDE`]) that wraps everything the debugger prints in a
+//! label unique to the session:
+//!
+//! - `<label>B<n>;` … `<label>E0;` on stderr encloses debugger text. Anything
+//!   outside a pair was written by the program, whatever it looks like.
+//! - `<label>S<n>;` on stdout marks the point the program had reached when
+//!   debugger text `n` was written. The stderr reader waits for mark `n`, so
+//!   output printed before a stop or before program end is sent before it.
+//!
+//! Output reaches the client through the bounded event queue. When the client
+//! falls behind, the readers wait instead of buffering; the pipes then fill and
+//! the program itself waits, as it would on a slow terminal.
+
+use super::super::sync_utils::{EventSender, OutputDispatch};
+use super::{Arc, Duration, Mutex, Read, is_strict_prompt_candidate, json, lock_or_recover};
+use std::collections::VecDeque;
+use std::sync::Condvar;
+
+/// Runs instead of perl's default `BEGIN { require 'perl5db.pl' }`.
+const PRELUDE: &str = r#"BEGIN {
+    package DB;    # Subs in DB are never stepped into or traced.
+
+    # This text reaches perl through PERL5DB. Hide it from the program and
+    # from any perl the program starts.
+    delete $ENV{PERL5DB};
+
+    # The adapter types the commands, so no interactive line editing.
+    $rl = 0;
+
+    # Private copies, so the program may redirect or close its own handles.
+    open(my $control, '>&', \*main::STDERR) or die "perl-dap: cannot copy STDERR: $!";
+    open(my $mark,    '>&', \*main::STDOUT) or die "perl-dap: cannot copy STDOUT: $!";
+    binmode($control);
+    binmode($mark);
+
+    # Show output as it is printed, as a terminal would.
+    my $selected = select($control);
+    $| = 1;
+    select($mark);
+    $| = 1;
+    select(main::STDOUT);
+    $| = 1;
+    select($selected);
+
+    *TIEHANDLE = sub { bless $_[1], $_[0] };
+    *PRINT     = sub {
+        my $self = shift;
+
+        # perl routes this call through DB::sub. Asked to report a return value
+        # at this depth, DB::sub would print it here, and so call this again.
+        $doret = -2;
+
+        my $text = join(defined $, ? $, : '', @_) . (defined $\ ? $\ : '');
+        return 1 unless length $text;
+        local ($!, $,, $\);
+
+        # What perl writes for such text, minus its "Wide character" warning.
+        utf8::downgrade($text, 1) or utf8::encode($text);
+        my ($control, $mark, $label, $pid) = @$self;
+
+        # Push out what the program printed before this point.
+        my $selected  = select(main::STDOUT);
+        my $autoflush = $|;
+        $| = 1;
+        $| = $autoflush;
+        select($selected);
+
+        # Mark this point in STDOUT too, so the adapter can keep the order.
+        # A forked child shares the count, so only the first process marks.
+        my $count = 0;
+        if ($$ == $pid && print $mark $label, 'S', $self->[4] + 1, ';') {
+            $count = ++$self->[4];
+        }
+        print $control "${label}B$count;$text${label}E0;";
+    };
+    *PRINTF = sub {
+        my ($self, $format, @values) = @_;
+        local ($,, $\);
+        PRINT($self, sprintf($format, @values));
+    };
+    *WRITE = sub {
+        my ($self, $buffer, $length, $offset) = @_;
+        local ($,, $\);
+        $length = length $buffer unless defined $length;
+        PRINT($self, substr($buffer, $offset || 0, $length));
+        $length;
+    };
+    *OPEN = *CLOSE = *BINMODE = sub { 1 };
+    *FILENO = sub { fileno $_[0][0] };
+
+    # Tracing sub calls would trace, and so repeat, every print below.
+    $ENV{PERLDB_OPTS} =~ s/\b(?:frame|f)=\S+// if defined $ENV{PERLDB_OPTS};
+
+    my $output = [$control, $mark, "\x1e@LABEL@", $$, 0];
+    tie *DB::OUT, 'DB', $output;
+
+    # Until perl5db opens DB::OUT it complains on STDERR instead, for example
+    # about having no console on Windows. Only perl5db runs in between.
+    {
+        local ($^W, $@) = 0;
+        tie *main::STDERR, 'DB', $output;
+        my $loaded = eval { require 'perl5db.pl' };
+        untie *main::STDERR;
+        die $@ unless $loaded;
+    }
+
+    # Name a warning or death to the adapter, which may have to stop there.
+    my $process = $$;
+    my $raised  = sub {
+        my ($kind, $text, $package, $file, $line) = @_;
+
+        # `croak` and `carp` name their caller in the text instead.
+        ($file, $line) = ($1, $2)
+            if $package =~ /^Carp\b/ && $text =~ / at (.+?) line (\d+)/;
+        my @fields = ($file, substr("$text", 0, 4096));
+        for (@fields) { utf8::downgrade($_, 1) or utf8::encode($_) }
+        sprintf "\x1eraised %s %d %s\n", $kind, $line, join ' ', map { unpack 'H*', $_ } @fields;
+    };
+
+    # A report is one line, whatever separators the program has set.
+    my $tell = sub {
+        local ($,, $\);
+        print $OUT @_;
+    };
+
+    # These replace perl5db's handlers, which add a stack trace to the
+    # program's text. Only a bare `caller` is safe in package DB: with an
+    # argument it refills the @DB::args that perl5db is using.
+    $SIG{__WARN__} = sub {
+        my @from = caller;
+
+        # Raised while answering a query, so not the program's.
+        return $tell->(@_) if $from[1] =~ /(?:perl5db|dumpvar)\.pl(?::\d+\])?\z/;
+        my $text = "$_[0]";
+
+        # Perl adds the place to an object only now, and would name this line.
+        $text .= " at $from[1] line $from[2].\n" if ref $_[0] && $text !~ /\n\z/;
+        CORE::warn($text);
+        $tell->($raised->('warn', $text, @from)) if $$ == $process;
+    };
+
+    # Perl prints the message after this handler, so report it at the end.
+    my $death;
+    $SIG{__DIE__} = sub {
+        $death = $raised->('die', $_[0], caller) if defined $^S && !$^S;
+    };
+
+    # Compiled after perl5db's END, so it runs before that one.
+    eval 'END { $tell->($death) if defined $death && $$ == $process }';
+
+    # Breakpoints the client wants, by source path, loaded or not (#1742).
+    # `use`, `require` and `eval "require ..."` announce each file to
+    # DB::postponed once it is compiled and before it runs.
+    my (%wanted, %installed, %loaded_from);
+    my $is_source = sub {
+        my ($file, $path) = @_;
+        $file = "$loaded_from{$file}/$file" if exists $loaded_from{$file};
+        return 1 if $file eq $path;
+        my @file = stat $file or return 0;
+        my @path = stat $path or return 0;
+        return $file[0] == $path[0] && $file[1] eq $path[1] if $file[1] && $path[1];
+
+        # Perl before 5.34 has no file ids on Windows.
+        my ($one, $two) = map {
+            my $name = eval { Cwd::realpath($_) };
+            $name = $_ unless defined $name;
+            $name =~ tr{\\}{/};
+            lc $name;
+        } $file, $path;
+        return $one eq $two;
+    };
+    my $install = sub {
+        my ($file, $path) = @_;
+        my @text;
+
+        # The program's last-read handle, which its warnings also name.
+        local $.;
+        if (open(my $source, '<:raw', $path)) {
+            local $/ = "\n";
+            @text = ('', <$source>);
+        }
+        local *dbline = $main::{"_<$file"};
+        for (@{ $wanted{$path} }) {
+            my ($id, $line) = @$_;
+
+            # The program may have loaded an older version of the file.
+            my ($loaded, $now) = map {
+                my $text = defined $_ ? "$_" : '';
+                utf8::encode($text) if utf8::is_utf8($text);
+                $text =~ s/^\xef\xbb\xbf//;
+                $text =~ s/[\r\n]+\z//;
+                $text;
+            } $dbline[$line], $text[$line];
+            my $state = $loaded ne $now ? 'changed' : $dbline[$line] == 0 ? 'unbreakable' : 'set';
+            if ($state eq 'set') {
+                break_on_filename_line($file, $line);
+                push @{ $installed{$path} }, [$file, $line];
+            }
+            print OUT "DAP_BREAKPOINT $id $line $state ", unpack('H*', $file), "\n";
+        }
+    };
+    # Replaces all breakpoints of one source.
+    *dap_breakpoints = sub {
+        my ($path, @breakpoints) = @_;
+        $path = pack 'H*', $path;
+        local ($@, $!, $_, $,, $\);
+        local $SIG{__DIE__};
+        for (@{ delete $installed{$path} || [] }) {
+            my ($file, $line) = @$_;
+            local *dbline     = $main::{"_<$file"};
+            local $filename   = $file;
+            delete_breakpoint($line) if $dbline[$line] != 0 && defined $dbline{$line};
+        }
+        delete $wanted{$path};
+        push @{ $wanted{$path} }, [splice @breakpoints, 0, 2] while @breakpoints;
+        if ($wanted{$path}) {
+            for my $file (map { substr $_, 2 } grep { /^_</ } keys %main::) {
+                $install->($file, $path) if $is_source->($file, $path);
+            }
+        }
+        print OUT "DAP_BREAKPOINT done\n";
+    };
+    my $postponed = \&postponed;
+    local $^W = 0;
+    *postponed = sub {
+        if (ref \$_[0] eq 'GLOB') {
+            local ($@, $!, $_, $,, $\);
+            local $SIG{__DIE__};
+            my $file = ${ *{ $_[0] }{SCALAR} };
+            $file =~ s/^_<//;
+
+            # The program may change directory later.
+            $loaded_from{$file} = Cwd::getcwd() unless $file =~ m{^(?:[/\\]|[A-Za-z]:)};
+            for my $path (keys %wanted) {
+                $install->($file, $path) if $is_source->($file, $path);
+            }
+        }
+        goto &$postponed;
+    };
+}
+"#;
+const LABEL_LEAD: u8 = 0x1e;
+const READ_CHUNK_BYTES: usize = 16 * 1024;
+const STDOUT_STALL_LIMIT: Duration = Duration::from_millis(500);
+
+/// The per-session label separating debugger text from program output.
+#[derive(Clone)]
+pub(super) struct OutputLabel(String);
+
+impl OutputLabel {
+    pub(super) fn new() -> Result<Self, String> {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|error| format!("Cannot create a debug session label: {error}"))?;
+        Ok(Self(bytes.iter().map(|byte| format!("{byte:02x}")).collect()))
+    }
+
+    /// Value for the child's `PERL5DB`: load perl5db with its output labelled.
+    pub(super) fn perl5db_env(&self) -> String {
+        // perl compiles this text as line 0 of the program, so it must stay on
+        // one line to leave the program's line numbers alone.
+        PRELUDE
+            .lines()
+            .map(|line| if line.trim_start().starts_with('#') { "" } else { line })
+            .map(|line| line.split_once("    #").map_or(line, |(code, _)| code).trim())
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace("@LABEL@", &self.0)
+    }
+
+    fn token(&self) -> Vec<u8> {
+        let mut token = vec![LABEL_LEAD];
+        token.extend_from_slice(self.0.as_bytes());
+        token
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Piece {
+    Program(Vec<u8>),
+    Debugger(Vec<u8>),
+    FrameStart(u64),
+    FrameEnd,
+    StdoutMark(u64),
+}
+
+enum LabelMatch {
+    Complete { kind: u8, count: u64, length: usize },
+    NeedMore,
+    No,
+}
+
+/// Splits one pipe's bytes at the session label. Holds back at most one
+/// incomplete label.
+struct LabelScanner {
+    /// `None` for an unlabelled session: every byte is program output.
+    token: Option<Vec<u8>>,
+    held: Vec<u8>,
+    in_frame: bool,
+}
+
+impl LabelScanner {
+    fn new(label: Option<&OutputLabel>) -> Self {
+        Self { token: label.map(OutputLabel::token), held: Vec::new(), in_frame: false }
+    }
+
+    fn text(&self, bytes: &[u8]) -> Piece {
+        if self.in_frame { Piece::Debugger(bytes.to_vec()) } else { Piece::Program(bytes.to_vec()) }
+    }
+
+    fn match_label(token: &[u8], bytes: &[u8]) -> LabelMatch {
+        let Some(rest) = bytes.strip_prefix(token) else {
+            return if token.starts_with(bytes) { LabelMatch::NeedMore } else { LabelMatch::No };
+        };
+        let Some((kind, rest)) = rest.split_first() else {
+            return LabelMatch::NeedMore;
+        };
+        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if !matches!(kind, b'B' | b'E' | b'S') || digits > 20 {
+            return LabelMatch::No;
+        }
+        match rest.get(digits) {
+            None => LabelMatch::NeedMore,
+            Some(b';') => {
+                let count = rest
+                    .get(..digits)
+                    .and_then(|digits| std::str::from_utf8(digits).ok())
+                    .and_then(|digits| digits.parse().ok());
+                count.map_or(LabelMatch::No, |count| LabelMatch::Complete {
+                    kind: *kind,
+                    count,
+                    length: token.len() + digits + 2,
+                })
+            }
+            Some(_) => LabelMatch::No,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8], pieces: &mut VecDeque<Piece>) {
+        let Some(token) = self.token.clone() else {
+            pieces.push_back(Piece::Program(bytes.to_vec()));
+            return;
+        };
+        let mut data = std::mem::take(&mut self.held);
+        data.extend_from_slice(bytes);
+        let mut rest = data.as_slice();
+        let mut from = 0;
+        while let Some(offset) =
+            rest.get(from..).and_then(|tail| tail.iter().position(|byte| *byte == LABEL_LEAD))
+        {
+            let at = from + offset;
+            let (before, candidate) = rest.split_at(at);
+            match Self::match_label(&token, candidate) {
+                LabelMatch::No => from = at + 1,
+                LabelMatch::NeedMore => {
+                    self.held = candidate.to_vec();
+                    rest = before;
+                    break;
+                }
+                LabelMatch::Complete { kind, count, length } => {
+                    if !before.is_empty() {
+                        pieces.push_back(self.text(before));
+                    }
+                    pieces.push_back(match kind {
+                        b'B' => {
+                            self.in_frame = true;
+                            Piece::FrameStart(count)
+                        }
+                        b'E' => {
+                            self.in_frame = false;
+                            Piece::FrameEnd
+                        }
+                        _ => Piece::StdoutMark(count),
+                    });
+                    rest = candidate.get(length..).unwrap_or_default();
+                    from = 0;
+                }
+            }
+        }
+        if !rest.is_empty() {
+            pieces.push_back(self.text(rest));
+        }
+    }
+
+    /// The pipe ended: an incomplete label was ordinary text after all.
+    fn finish(&mut self, pieces: &mut VecDeque<Piece>) {
+        let held = std::mem::take(&mut self.held);
+        if !held.is_empty() {
+            pieces.push_back(self.text(&held));
+        }
+    }
+}
+
+/// Decodes a byte stream as UTF-8 without splitting a character that spans two
+/// reads. Bytes that are not UTF-8 become U+FFFD.
+struct StreamDecoder {
+    carry: Vec<u8>,
+    /// Perl on Windows writes each newline as CR LF; send the newline.
+    crlf: bool,
+}
+
+impl StreamDecoder {
+    fn new() -> Self {
+        Self { carry: Vec::new(), crlf: cfg!(windows) }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> String {
+        let mut data = std::mem::take(&mut self.carry);
+        data.extend_from_slice(bytes);
+        // Only an unfinished character at the very end is worth waiting for.
+        let tail = data.utf8_chunks().last().map_or(0, |chunk| {
+            let invalid = chunk.invalid();
+            let unfinished = std::str::from_utf8(invalid)
+                .is_err_and(|error| error.error_len().is_none() && !invalid.is_empty());
+            if unfinished { invalid.len() } else { 0 }
+        });
+        let tail = if self.crlf && data.ends_with(b"\r") { 1 } else { tail };
+        self.carry = data.split_off(data.len() - tail);
+        let text = String::from_utf8_lossy(&data);
+        if self.crlf { text.replace("\r\n", "\n") } else { text.into_owned() }
+    }
+
+    fn finish(&mut self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.carry)).into_owned()
+    }
+}
+
+/// Sends program output to the client, waiting for queue room.
+pub(super) struct OutputForwarder {
+    sender: Option<EventSender>,
+    seq: Arc<Mutex<i64>>,
+    category: &'static str,
+    decoder: StreamDecoder,
+    is_stale: Box<dyn Fn() -> bool + Send>,
+}
+
+impl OutputForwarder {
+    pub(super) fn new(
+        sender: Option<EventSender>,
+        seq: Arc<Mutex<i64>>,
+        category: &'static str,
+        is_stale: Box<dyn Fn() -> bool + Send>,
+    ) -> Self {
+        Self { sender, seq, category, decoder: StreamDecoder::new(), is_stale }
+    }
+
+    /// Returns `false` once nobody is left to receive output.
+    fn send_text(&self, text: &str) -> bool {
+        let Some(sender) = self.sender.as_ref() else {
+            return true;
+        };
+        if text.is_empty() {
+            return true;
+        }
+        let body = json!({ "category": self.category, "output": text });
+        match sender.send_output_waiting(&self.seq, &body, &*self.is_stale) {
+            OutputDispatch::Sent => true,
+            OutputDispatch::Stale | OutputDispatch::Disconnected => false,
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> bool {
+        let text = self.decoder.push(bytes);
+        self.send_text(&text)
+    }
+
+    fn finish(&mut self) -> bool {
+        let text = self.decoder.finish();
+        self.send_text(&text)
+    }
+}
+
+#[derive(Default)]
+struct StdoutState {
+    mark: u64,
+    /// Changes whenever the stdout reader gets anything done.
+    progress: u64,
+    /// Waiting for the client to take output. Not a stall: the program and
+    /// everything else that reports to the client is waiting as well.
+    sending: bool,
+    /// The stdout reader stopped, or was given up on.
+    finished: bool,
+}
+
+/// How far the stdout reader has got, for the stderr reader to wait on.
+#[derive(Clone, Default)]
+pub(super) struct StdoutProgress(Arc<(Mutex<StdoutState>, Condvar)>);
+
+impl StdoutProgress {
+    fn update(&self, change: impl FnOnce(&mut StdoutState)) {
+        let mut state = lock_or_recover(&self.0.0, "stdout_progress");
+        change(&mut state);
+        state.progress = state.progress.wrapping_add(1);
+        self.0.1.notify_all();
+    }
+
+    fn is_finished(&self) -> bool {
+        lock_or_recover(&self.0.0, "stdout_progress").finished
+    }
+
+    pub(super) fn finish(&self) {
+        self.update(|state| state.finished = true);
+    }
+
+    /// Wait until `done`, or until the stdout reader stops making progress.
+    /// Returns whether `done` was reached.
+    fn wait_until(&self, done: impl Fn(&StdoutState) -> bool) -> bool {
+        let mut state = lock_or_recover(&self.0.0, "stdout_progress");
+        loop {
+            if state.finished || done(&state) {
+                return true;
+            }
+            let seen = state.progress;
+            let (next, wait) = match self.0.1.wait_timeout(state, STDOUT_STALL_LIMIT) {
+                Ok(result) => result,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            state = next;
+            if wait.timed_out() && state.progress == seen && !state.sending {
+                return state.finished || done(&state);
+            }
+        }
+    }
+
+    fn wait_for_mark(&self, mark: u64) {
+        if !self.wait_until(|state| state.mark >= mark) {
+            tracing::warn!(mark, "Program output is not being read; continuing without it");
+        }
+    }
+
+    /// stderr has ended. Take what stdout still holds, but don't wait on a
+    /// background process that inherited the pipe and stays silent.
+    pub(super) fn wait_for_end(&self) {
+        self.wait_until(|_| false);
+        self.finish();
+    }
+}
+
+/// Read the program's stdout until it ends, sending it on as it arrives.
+pub(super) fn forward_stdout(
+    mut stdout: impl Read,
+    label: Option<&OutputLabel>,
+    mut forwarder: OutputForwarder,
+    progress: &StdoutProgress,
+) {
+    let mut scanner = LabelScanner::new(label);
+    let mut pieces = VecDeque::new();
+    let mut chunk = vec![0_u8; READ_CHUNK_BYTES];
+    'read: loop {
+        let length = match stdout.read(&mut chunk) {
+            Ok(length) => length,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                tracing::warn!(%error, "Error reading program stdout");
+                0
+            }
+        };
+        if length == 0 {
+            scanner.finish(&mut pieces);
+        } else {
+            scanner.push(chunk.get(..length).unwrap_or_default(), &mut pieces);
+        }
+        for piece in pieces.drain(..) {
+            match piece {
+                Piece::Program(bytes) | Piece::Debugger(bytes) => {
+                    if progress.is_finished() {
+                        break 'read;
+                    }
+                    progress.update(|state| state.sending = true);
+                    let sent = forwarder.send(&bytes);
+                    progress.update(|state| state.sending = false);
+                    if !sent {
+                        break 'read;
+                    }
+                }
+                Piece::StdoutMark(mark) => {
+                    progress.update(|state| state.mark = state.mark.max(mark));
+                }
+                Piece::FrameStart(_) | Piece::FrameEnd => {}
+            }
+        }
+        if length == 0 {
+            if !progress.is_finished() {
+                forwarder.finish();
+            }
+            break;
+        }
+    }
+    progress.finish();
+}
+
+/// One record from a session's stderr.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StderrRecord {
+    /// A line or an unterminated prompt printed by perl5db.
+    Debugger,
+    /// The client is gone, or the session was replaced.
+    Abandoned,
+    End,
+}
+
+/// An uncaught `die` or a `warn` in the program, as the prelude reports it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RaisedException {
+    pub(super) is_die: bool,
+    pub(super) message: String,
+    pub(super) file: String,
+    pub(super) line: i32,
+}
+
+impl RaisedException {
+    pub(super) fn parse(debugger_line: &str) -> Option<Self> {
+        let (_, report) = debugger_line.split_once("\x1eraised ")?;
+        let mut fields = report.trim_end().split(' ');
+        let is_die = fields.next()? == "die";
+        let line = fields.next()?.parse().ok()?;
+        let file = decode_hex(fields.next()?)?;
+        let message = decode_hex(fields.next().unwrap_or_default())?.trim_end().to_string();
+        Some(Self { is_die, message, file, line })
+    }
+}
+
+fn decode_hex(text: &str) -> Option<String> {
+    let bytes = text
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Reads a labelled stderr pipe: sends program text on, returns debugger text.
+pub(super) struct LabelledStderr {
+    pipe: Box<dyn Read + Send>,
+    scanner: LabelScanner,
+    pieces: VecDeque<Piece>,
+    forwarder: OutputForwarder,
+    stdout: StdoutProgress,
+    chunk: Vec<u8>,
+    debugger_text: Vec<u8>,
+    /// Everything in `debugger_text` came from complete prints, so an
+    /// unterminated prompt there is not the start of a longer line.
+    at_frame_end: bool,
+    ended: bool,
+}
+
+impl LabelledStderr {
+    pub(super) fn new(
+        pipe: Box<dyn Read + Send>,
+        label: &OutputLabel,
+        forwarder: OutputForwarder,
+        stdout: StdoutProgress,
+    ) -> Self {
+        Self {
+            pipe,
+            scanner: LabelScanner::new(Some(label)),
+            pieces: VecDeque::new(),
+            forwarder,
+            stdout,
+            chunk: vec![0_u8; READ_CHUNK_BYTES],
+            debugger_text: Vec::new(),
+            at_frame_end: false,
+            ended: false,
+        }
+    }
+
+    pub(super) fn next_record(
+        &mut self,
+        line: &mut String,
+        allow_unterminated_prompt: bool,
+    ) -> std::io::Result<StderrRecord> {
+        loop {
+            if let Some(end) = self.debugger_text.iter().position(|byte| *byte == b'\n') {
+                let rest = self.debugger_text.split_off(end + 1);
+                set_line(line, &std::mem::replace(&mut self.debugger_text, rest));
+                return Ok(StderrRecord::Debugger);
+            }
+            if allow_unterminated_prompt
+                && self.at_frame_end
+                && is_strict_prompt_candidate(&self.debugger_text)
+            {
+                set_line(line, &std::mem::take(&mut self.debugger_text));
+                return Ok(StderrRecord::Debugger);
+            }
+            if let Some(piece) = self.pieces.pop_front() {
+                if !self.take_piece(piece) {
+                    return Ok(StderrRecord::Abandoned);
+                }
+                continue;
+            }
+            if self.ended {
+                if !self.debugger_text.is_empty() {
+                    set_line(line, &std::mem::take(&mut self.debugger_text));
+                    return Ok(StderrRecord::Debugger);
+                }
+                self.forwarder.finish();
+                self.stdout.wait_for_end();
+                return Ok(StderrRecord::End);
+            }
+            self.fill()?;
+        }
+    }
+
+    fn fill(&mut self) -> std::io::Result<()> {
+        let length = loop {
+            match self.pipe.read(&mut self.chunk) {
+                Ok(length) => break length,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    self.stdout.wait_for_end();
+                    return Err(error);
+                }
+            }
+        };
+        if length > 0 {
+            self.scanner.push(self.chunk.get(..length).unwrap_or_default(), &mut self.pieces);
+            return Ok(());
+        }
+        self.ended = true;
+        self.scanner.finish(&mut self.pieces);
+        Ok(())
+    }
+
+    /// Returns `false` when nobody is left to receive program output.
+    fn take_piece(&mut self, piece: Piece) -> bool {
+        match piece {
+            Piece::Program(bytes) => return self.forwarder.send(&bytes),
+            Piece::Debugger(bytes) => {
+                self.at_frame_end = false;
+                self.debugger_text.extend_from_slice(&bytes);
+            }
+            Piece::FrameStart(count) => {
+                if count > 0 {
+                    self.stdout.wait_for_mark(count);
+                }
+            }
+            Piece::FrameEnd => self.at_frame_end = true,
+            Piece::StdoutMark(_) => {}
+        }
+        true
+    }
+}
+
+fn set_line(line: &mut String, bytes: &[u8]) {
+    line.clear();
+    line.push_str(&String::from_utf8_lossy(bytes));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn label() -> OutputLabel {
+        OutputLabel("0123abcd".to_string())
+    }
+
+    fn scan(chunks: &[&[u8]]) -> Vec<Piece> {
+        let mut scanner = LabelScanner::new(Some(&label()));
+        let mut pieces = VecDeque::new();
+        for chunk in chunks {
+            scanner.push(chunk, &mut pieces);
+        }
+        scanner.finish(&mut pieces);
+        // Join neighbouring text, which depends only on how reads were split.
+        let mut joined: Vec<Piece> = Vec::new();
+        for piece in pieces {
+            match (joined.last_mut(), piece) {
+                (Some(Piece::Program(text)), Piece::Program(more))
+                | (Some(Piece::Debugger(text)), Piece::Debugger(more)) => text.extend(more),
+                (_, piece) => joined.push(piece),
+            }
+        }
+        joined
+    }
+
+    #[test]
+    fn labels_are_found_however_the_reads_are_split() {
+        // Includes a lone lead byte, a wrong label and an unknown kind.
+        let stream = b"a\x1eb\x1e0123abcdB7;  DB<1> \x1e0123abcdE0;\x1e0123abcX\x1e0123abcdQ1;z";
+        let expected = vec![
+            Piece::Program(b"a\x1eb".to_vec()),
+            Piece::FrameStart(7),
+            Piece::Debugger(b"  DB<1> ".to_vec()),
+            Piece::FrameEnd,
+            Piece::Program(b"\x1e0123abcX\x1e0123abcdQ1;z".to_vec()),
+        ];
+        assert_eq!(scan(&[stream]), expected);
+        for split in 0..stream.len() {
+            let (head, tail) = stream.split_at(split);
+            assert_eq!(scan(&[head, tail]), expected, "split at {split}");
+        }
+        let bytes: Vec<&[u8]> = stream.chunks(1).collect();
+        assert_eq!(scan(&bytes), expected);
+    }
+
+    #[test]
+    fn an_unfinished_label_at_the_end_is_text() {
+        assert_eq!(scan(&[b"a\x1e0123"]), vec![Piece::Program(b"a\x1e0123".to_vec())]);
+    }
+
+    #[test]
+    fn decoder_keeps_split_characters_and_replaces_invalid_bytes() {
+        let mut decoder = StreamDecoder { carry: Vec::new(), crlf: false };
+        assert_eq!(decoder.push(b"a\r\n"), "a\r\n");
+        assert_eq!(decoder.push(b"\xe2\x98"), "");
+        assert_eq!(decoder.push(b"\x83 \xe9 \xc3"), "\u{2603} \u{fffd} ");
+        assert_eq!(decoder.push(b"x"), "\u{fffd}x");
+        assert_eq!(decoder.push(b"\xf0\x9f"), "");
+        assert_eq!(decoder.finish(), "\u{fffd}");
+    }
+
+    #[test]
+    fn decoder_turns_windows_newlines_into_newlines() {
+        let mut decoder = StreamDecoder { carry: Vec::new(), crlf: true };
+        assert_eq!(decoder.push(b"a\r\nb\rc\r"), "a\nb\rc");
+        assert_eq!(decoder.push(b"\nd\r"), "\nd");
+        assert_eq!(decoder.finish(), "\r");
+    }
+
+    #[test]
+    fn the_prelude_is_one_line_without_comments() {
+        let text = label().perl5db_env();
+        assert!(!text.contains('\n') && !text.contains('#'), "{text}");
+        assert!(text.contains("\"\\x1e0123abcd\""), "{text}");
+    }
+
+    #[test]
+    fn waiting_for_stdout_ends_when_it_is_reached_or_stalls() {
+        let progress = StdoutProgress::default();
+        progress.update(|state| state.mark = 3);
+        let start = Instant::now();
+        progress.wait_for_mark(3);
+        assert!(start.elapsed() < STDOUT_STALL_LIMIT, "mark 3 was already reached");
+
+        // Nothing reports progress: give up instead of hanging the session.
+        progress.wait_for_mark(4);
+        // Windows timers can fire a little early.
+        assert!(start.elapsed() >= STDOUT_STALL_LIMIT / 2);
+
+        // Waiting for the client is not a stall.
+        progress.update(|state| state.sending = true);
+        let other = progress.clone();
+        let start = Instant::now();
+        let waiter = std::thread::spawn(move || other.wait_until(|state| state.mark >= 5));
+        std::thread::sleep(STDOUT_STALL_LIMIT * 2);
+        progress.update(|state| state.mark = 5);
+        assert!(matches!(waiter.join(), Ok(true)));
+        assert!(start.elapsed() > STDOUT_STALL_LIMIT);
+    }
+
+    #[test]
+    fn a_report_survives_spaces_newlines_and_leftover_prompts() {
+        let parsed = RaisedException::parse("  DB<1> \x1eraised die 7 2f6120622e706c 610a620a\n");
+        let expected = RaisedException {
+            is_die: true,
+            message: "a\nb".to_string(),
+            file: "/a b.pl".to_string(),
+            line: 7,
+        };
+        assert_eq!(parsed, Some(expected));
+        assert_eq!(RaisedException::parse("raised die 7 61 61"), None);
+    }
+
+    /// Text outside a label is the program's, even where it looks like a prompt.
+    #[test]
+    fn records_carry_their_origin() -> std::io::Result<()> {
+        let stream: &[u8] =
+            b"DB<9> \n\x1e0123abcdB0;main::(x:1):\t1\n\x1e0123abcdE0;half\x1e0123abcdB0;  DB<1> \x1e0123abcdE0;";
+        let progress = StdoutProgress::default();
+        progress.finish();
+        let forwarder =
+            OutputForwarder::new(None, Arc::new(Mutex::new(0)), "stderr", Box::new(|| false));
+        let mut stderr = LabelledStderr::new(Box::new(stream), &label(), forwarder, progress);
+        let mut line = String::new();
+        let mut records = Vec::new();
+        loop {
+            match stderr.next_record(&mut line, true)? {
+                StderrRecord::End => break,
+                origin => records.push((origin, line.clone())),
+            }
+        }
+        assert_eq!(
+            records,
+            [
+                (StderrRecord::Debugger, "main::(x:1):\t1\n".to_string()),
+                (StderrRecord::Debugger, "  DB<1> ".to_string()),
+            ]
+        );
+        Ok(())
+    }
+}
