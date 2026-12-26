@@ -318,6 +318,15 @@ fn word_prefix(source: &str, position: usize) -> (String, usize) {
         })
         .map(|p| next_char_boundary_after(source, p))
         .unwrap_or(0);
+    // `@$list`, `%$opts` and `$$ref` dereference a scalar: the name being typed
+    // starts at the last sigil. `$$` alone is the process ID.
+    let word = &source[word_start..position];
+    let sigils = word.len() - word.trim_start_matches(['$', '@', '%', '&']).len();
+    let word_start = if sigils > 1 && word[..sigils].ends_with('$') && word != "$$" {
+        word_start + sigils - 1
+    } else {
+        word_start
+    };
     (source[word_start..position].to_string(), word_start)
 }
 

@@ -840,17 +840,27 @@ impl SymbolExtractor {
             }
 
             NodeKind::Block { statements } => {
+                // `package Foo;` lasts until the end of the enclosing block.
+                let enclosing_package = self.table.current_package.clone();
                 self.table.push_scope(ScopeKind::Block, node.location);
                 self.visit_statement_list(statements);
                 self.table.pop_scope();
+                self.table.current_package = enclosing_package;
             }
 
-            NodeKind::If { condition, then_branch, elsif_branches: _, else_branch, .. } => {
+            NodeKind::If { condition, then_branch, elsif_branches, else_branch, .. } => {
                 self.visit_node(condition);
 
                 self.table.push_scope(ScopeKind::Block, then_branch.location);
                 self.visit_node(then_branch);
                 self.table.pop_scope();
+
+                for (elsif_condition, elsif_body) in elsif_branches {
+                    self.visit_node(elsif_condition);
+                    self.table.push_scope(ScopeKind::Block, elsif_body.location);
+                    self.visit_node(elsif_body);
+                    self.table.pop_scope();
+                }
 
                 if let Some(else_node) = else_branch {
                     self.table.push_scope(ScopeKind::Block, else_node.location);

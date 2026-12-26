@@ -1152,6 +1152,18 @@ pub(super) fn classify_receiver_with_symbol_table(
     type_engine: Option<&TypeInferenceEngine>,
     symbol_table: Option<&SymbolTable>,
 ) -> ReceiverEvidence {
+    // `__PACKAGE__` names the enclosing package. Type inference would report
+    // the token itself as the class, which no file defines.
+    if context.receiver_prefix() == "__PACKAGE__->"
+        && let Some(package) = match symbol_table {
+            Some(symbol_table) => {
+                receiver_package_from_symbol_table_or_source(context, source, symbol_table)
+            }
+            None => receiver_package_from_context_or_source(context, source),
+        }
+    {
+        return ReceiverEvidence::StaticPackage(package);
+    }
     if let Some(evidence) = source_backed_receiver_fact_evidence(context, source, type_engine) {
         if matches!(evidence, ReceiverEvidence::SelfOrThis(_))
             && let Some(pkg) = type_engine_receiver(context, type_engine)
