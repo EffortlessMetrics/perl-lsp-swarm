@@ -666,46 +666,92 @@ fn compile_all_targets_is_owned_by_the_dedicated_job_not_a_shard()
     Ok(())
 }
 
+fn windows_smoke_job(workflow: &Value) -> Result<&Value, Box<dyn std::error::Error>> {
+    workflow
+        .get("jobs")
+        .and_then(|jobs| jobs.get("windows-platform-smoke"))
+        .ok_or_else(|| "ci.yml has no windows-platform-smoke job".into())
+}
+
 /// #14355: the Windows portability lane must admit integration targets.
 ///
 /// The release-artifact smoke target is intentionally Unix-only at runtime,
-/// but its crate-root cfg must still be compiled on Windows. The Windows lane
-/// therefore retains its library execution and adds a narrow compile-only
-/// command for this integration target.
+/// but its crate-root cfg must still be compiled on Windows. That compile is
+/// its own job, because xtask is the longest Windows build and running it
+/// after every crate's tests used up their time limit (#19867).
 #[test]
-fn windows_platform_smoke_compiles_integration_targets_without_running_them()
+fn windows_lane_compiles_integration_targets_without_running_them()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = project_root()?;
-    let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))?.replace("\r\n", "\n");
+    let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))?;
     let workflow: Value = serde_yaml_ng::from_str(&ci)?;
-    let run = workflow
+    let steps = workflow
         .get("jobs")
-        .and_then(|jobs| jobs.get("windows-platform-smoke"))
+        .and_then(|jobs| jobs.get("windows-xtask-compile"))
         .and_then(|job| job.get("steps"))
         .and_then(Value::as_sequence)
-        .and_then(|steps| {
-            steps.iter().find_map(|step| {
-                let name = step.get("name")?.as_str()?;
-                (name == "Run Windows portability smoke")
-                    .then(|| step.get("run")?.as_str().map(str::to_owned))
-                    .flatten()
-            })
-        })
-        .ok_or("windows platform smoke has no named run command")?;
+        .ok_or("ci.yml has no windows-xtask-compile steps")?;
     assert!(
-        !run.contains("Conflict-marker guard"),
-        "run extraction must stop at the end of the YAML block scalar; command: {run}"
+        steps.iter().filter_map(|step| step.get("run")?.as_str()).any(|run| run.trim()
+            == "cargo test -p xtask --test release_artifact_size_smoke_script --locked --no-run"),
+        "the Windows lane must compile the Unix-only integration target without running it"
+    );
+    Ok(())
+}
+
+/// #19867: the server and debugger crates never reported a Windows result,
+/// because one job built them all with full debuginfo and was cancelled
+/// at its limit, which also discards the log.
+#[test]
+fn windows_platform_smoke_can_finish_and_keep_its_log() -> Result<(), Box<dyn std::error::Error>> {
+    let root = project_root()?;
+    let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))?;
+    let workflow: Value = serde_yaml_ng::from_str(&ci)?;
+    let job = windows_smoke_job(&workflow)?;
+
+    let strategy = job.get("strategy").ok_or("the Windows smoke must be a matrix")?;
+    assert_eq!(strategy.get("fail-fast").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        strategy.get("matrix").and_then(|matrix| matrix.get("crate")).and_then(Value::as_str),
+        Some("${{ fromJSON(needs.platform-overrides.outputs.windows_test_crates) }}"),
+        "each selected crate must get its own job"
     );
 
-    assert!(
-        run.contains("cargo test $WINDOWS_TEST_CRATES --locked --lib"),
-        "Windows portability smoke must retain its library execution; command: {run}"
+    let env = job.get("env").ok_or("the Windows smoke must set its build profile")?;
+    assert_eq!(
+        env.get("WINDOWS_TEST_CRATES").and_then(Value::as_str),
+        Some("-p ${{ matrix.crate }}")
     );
+    for name in ["CARGO_PROFILE_TEST_DEBUG", "CARGO_INCREMENTAL"] {
+        assert_eq!(env.get(name).and_then(Value::as_str), Some("0"), "{name}");
+    }
+
+    let job_limit = job.get("timeout-minutes").and_then(Value::as_u64).ok_or("no job limit")?;
+    let steps = job.get("steps").and_then(Value::as_sequence).ok_or("no steps")?;
+    let mut step_limits = 0;
+    for name in ["Run Windows portability smoke", "Run every other test of the crate"] {
+        step_limits += steps
+            .iter()
+            .find(|step| step.get("name").and_then(Value::as_str) == Some(name))
+            .and_then(|step| step.get("timeout-minutes"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{name} needs its own limit"))?;
+    }
+    assert!(step_limits < job_limit, "a timed-out step keeps its log; a timed-out job does not");
+
+    let every_other_test = steps
+        .iter()
+        .find(|step| {
+            step.get("name").and_then(Value::as_str) == Some("Run every other test of the crate")
+        })
+        .and_then(|step| step.get("run"))
+        .and_then(Value::as_str)
+        .ok_or("the integration step has no command")?;
     assert!(
-        run.contains(
-            "cargo test -p xtask --test release_artifact_size_smoke_script --locked --no-run"
-        ),
-        "Windows portability smoke must compile the Unix-only integration target without running it; command: {run}"
+        every_other_test.contains("--features $group.Name @targets")
+            && every_other_test.contains("-contains 'test'")
+            && every_other_test.contains("-contains 'bin'"),
+        "Cargo silently skips targets whose required-features are off; run those too"
     );
     Ok(())
 }
@@ -719,10 +765,8 @@ fn windows_platform_smoke_executes_public_powershell_completion_before_library_s
     let root = project_root()?;
     let ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))?;
     let workflow: Value = serde_yaml_ng::from_str(&ci)?;
-    let run = workflow
-        .get("jobs")
-        .and_then(|jobs| jobs.get("windows-platform-smoke"))
-        .and_then(|job| job.get("steps"))
+    let run = windows_smoke_job(&workflow)?
+        .get("steps")
         .and_then(Value::as_sequence)
         .and_then(|steps| {
             steps.iter().find_map(|step| {
@@ -798,5 +842,207 @@ fn receipt_clearance_runs_after_the_cache_that_restores_it()
              receipt (#12085)"
         );
     }
+    Ok(())
+}
+
+/// Run one step's shell the way the runner does and return its exit success
+/// with everything it wrote to `GITHUB_OUTPUT`.
+#[cfg(unix)]
+fn run_dispatch_step(
+    job: &str,
+    step_name: &str,
+    env: &[(&str, &str)],
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let root = project_root()?;
+    let workflow: Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(root.join(".github/workflows/ci.yml"))?)?;
+    let run = workflow
+        .get("jobs")
+        .and_then(|jobs| jobs.get(job))
+        .and_then(|job| job.get("steps"))
+        .and_then(Value::as_sequence)
+        .and_then(|steps| {
+            steps.iter().find(|step| step.get("name").and_then(Value::as_str) == Some(step_name))
+        })
+        .and_then(|step| step.get("run"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("ci.yml has no `{step_name}` step in `{job}`"))?
+        .replace("${{ github.event_name }}", "workflow_dispatch");
+    let temp = tempfile::tempdir()?;
+    let output = temp.path().join("output");
+    fs::write(&output, "")?;
+    let result = std::process::Command::new("bash")
+        .args(["-e", "-o", "pipefail", "-c", &run])
+        .current_dir(&root)
+        .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+        .env("GITHUB_OUTPUT", &output)
+        .env("RUNNER_TEMP", temp.path())
+        .envs(env.iter().copied())
+        .output()?;
+    Ok((result.status.success(), fs::read_to_string(&output)?))
+}
+
+#[cfg(unix)]
+fn revision(name: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", name])
+        .current_dir(project_root()?)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("git cannot resolve {name}").into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+/// #17903: a dispatch must state what it buys and name two real commits.
+/// Anything else stops in the guard, whose failure skips every job that needs
+/// it.
+#[cfg(unix)]
+#[test]
+fn dispatch_guard_requires_a_consistent_scope_and_two_commits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let head = revision("HEAD^{commit}")?;
+    let tree = revision("HEAD^{tree}")?;
+    let guard = |scope: &str, crates: &str, all_tests: &str, base: &str, subject_head: &str| {
+        run_dispatch_step(
+            "draft-pr-check",
+            "Decide whether full CI should run",
+            &[
+                ("DISPATCH_SCOPE", scope),
+                ("WINDOWS_CRATES", crates),
+                ("WINDOWS_ALL_TESTS", all_tests),
+                ("SUBJECT_BASE_SHA", base),
+                ("SUBJECT_HEAD_SHA", subject_head),
+                ("GITHUB_SHA", &head),
+            ],
+        )
+    };
+    let (ok, output) = guard("full", "", "false", &head, &head)?;
+    assert!(
+        ok && output.contains("run_ci=true\n") && !output.contains("windows_only"),
+        "full rehearsal must run: {output}"
+    );
+    for all_tests in ["false", "true"] {
+        let (ok, output) = guard("windows", "perl-uri", all_tests, &head, &head)?;
+        assert!(
+            ok && output.contains("run_ci=false\n") && output.contains("windows_only=true\n"),
+            "Windows only must skip Linux: {output}"
+        );
+    }
+    for (scope, crates, all_tests) in [
+        ("", "", "false"),
+        ("", "perl-uri", "false"),
+        ("nightly", "", "false"),
+        ("full", "perl-uri", "false"),
+        ("full", "", "true"),
+        ("windows", "", "false"),
+        ("windows", " \n", "true"),
+    ] {
+        let (ok, output) = guard(scope, crates, all_tests, &head, &head)?;
+        assert!(
+            !ok && output.is_empty(),
+            "accepted scope={scope:?} crates={crates:?} all={all_tests}: {output}"
+        );
+    }
+    let zero = "0".repeat(40);
+    let absent = "1".repeat(40);
+    for (scope, crates) in [("full", ""), ("windows", "perl-uri")] {
+        for (base, subject_head) in [
+            (tree.as_str(), head.as_str()),
+            ("", &head),
+            ("main", &head),
+            (&head[..12], &head),
+            (&zero, &head),
+            (&absent, &head),
+            (&head, &tree),
+            (&head, &absent),
+            (&head, ""),
+        ] {
+            let (ok, output) = guard(scope, crates, "false", base, subject_head)?;
+            assert!(
+                !ok && output.is_empty(),
+                "scope {scope} accepted base={base} head={subject_head}: {output}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// #17903: an unknown crate and a crate without a library must be refused on
+/// Linux, before a Windows runner is allocated.
+#[cfg(unix)]
+#[test]
+fn windows_crates_are_validated_before_windows_is_allocated()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scope = |crates: &str| {
+        run_dispatch_step(
+            "platform-overrides",
+            "Classify platform overrides",
+            &[("WINDOWS_ONLY", "true"), ("WINDOWS_CRATES", crates)],
+        )
+    };
+    let (ok, output) = scope("perl-uri  perl-dap perl-uri")?;
+    assert!(
+        ok && output.contains("windows_runner=true\n")
+            && output.contains("windows_test_crates=[\"perl-dap\",\"perl-uri\"]\n"),
+        "the valid request was refused: {output}"
+    );
+    for crates in ["no-such-crate", "perl-uri no-such-crate", "perl-parser-bench", "perl-uri;id"] {
+        let (ok, output) = scope(crates)?;
+        assert!(!ok && output.is_empty(), "accepted crates={crates}: {output}");
+    }
+    Ok(())
+}
+
+/// #17903: only the guard's own output may admit work. A guard that succeeds
+/// without outputs must start neither the Linux suite nor Windows.
+#[test]
+fn raw_dispatch_scope_admits_no_job() -> Result<(), Box<dyn std::error::Error>> {
+    let ci = fs::read_to_string(project_root()?.join(".github/workflows/ci.yml"))?;
+    let workflow: Value = serde_yaml_ng::from_str(&ci)?;
+    let jobs = workflow.get("jobs").and_then(Value::as_mapping).ok_or("ci.yml has no jobs")?;
+    let guard = jobs.get("draft-pr-check").ok_or("ci.yml has no guard")?;
+    assert_eq!(
+        guard
+            .get("outputs")
+            .and_then(|outputs| outputs.get("windows_only"))
+            .and_then(Value::as_str),
+        Some("${{ steps.guard.outputs.windows_only }}")
+    );
+    for (name, job) in jobs {
+        let condition = job.get("if").and_then(Value::as_str).unwrap_or_default();
+        assert!(
+            !condition.contains("inputs.scope ==") && !condition.contains("inputs.scope=="),
+            "{name:?} starts from the raw scope: {condition}"
+        );
+    }
+    let condition = jobs
+        .get("platform-overrides")
+        .and_then(|job| job.get("if"))
+        .and_then(Value::as_str)
+        .ok_or("platform-overrides has no condition")?;
+    assert!(
+        condition.contains("needs.draft-pr-check.outputs.windows_only == 'true'"),
+        "platform-overrides ignores the guard: {condition}"
+    );
+    Ok(())
+}
+
+/// #17903: `!cancelled()` replaces the implicit `success()`, so the matrix has
+/// to ask for its producer's success itself.
+#[test]
+fn windows_matrix_requires_a_successful_scope_producer() -> Result<(), Box<dyn std::error::Error>> {
+    let ci = fs::read_to_string(project_root()?.join(".github/workflows/ci.yml"))?;
+    let workflow: Value = serde_yaml_ng::from_str(&ci)?;
+    let condition = windows_smoke_job(&workflow)?
+        .get("if")
+        .and_then(Value::as_str)
+        .ok_or("the Windows smoke has no condition")?;
+    assert!(
+        condition
+            .split("&&")
+            .any(|term| term.trim() == "needs.platform-overrides.result == 'success'"),
+        "a failed producer can keep windows_runner=true: {condition}"
+    );
     Ok(())
 }

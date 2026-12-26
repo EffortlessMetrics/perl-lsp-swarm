@@ -369,8 +369,23 @@ def source_commit_api_rollback_errors(workflow_text: str) -> list[str]:
         "      head_sha:",
         "        required: true",
         "        type: string",
+        # Full rehearsal or a by-hand Windows-only run, always stated (#17903).
+        "      scope:",
+        "        required: true",
+        "        type: choice",
+        "        options:",
+        "          - full",
+        "          - windows",
+        "      windows_all_tests:",
+        "        required: false",
+        "        default: false",
+        "        type: boolean",
+        "      windows_crates:",
+        "        required: false",
+        "        default: ''",
+        "        type: string",
     ]:
-        errors.append("legacy CI must require a manual base and head only")
+        errors.append("legacy CI must require a manual base, head and scope only")
     try:
         job = workflow_job_block(workflow_text, COMBINED_TREE_JOB)
         shards = workflow_job_block(workflow_text, "merge-gate-shards")
@@ -997,7 +1012,7 @@ class GateShardTests(unittest.TestCase):
                 )
                 self.assertNotEqual(workflow, mutant)
                 self.assertEqual(
-                    ["legacy CI must require a manual base and head only"],
+                    ["legacy CI must require a manual base, head and scope only"],
                     source_commit_api_rollback_errors(mutant),
                 )
 

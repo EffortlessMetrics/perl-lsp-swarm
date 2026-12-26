@@ -14,6 +14,23 @@ on:
         description: Exact head commit SHA; must equal the GitHub dispatch SHA
         required: true
         type: string
+      scope:
+        description: full rehearses the whole Linux suite, plus Windows when the diff needs it. windows runs only the Windows tests of windows_crates.
+        required: true
+        type: choice
+        options:
+          - full
+          - windows
+      windows_all_tests:
+        description: Also run the integration tests of the crates in windows_crates. Only valid with scope windows.
+        required: false
+        default: false
+        type: boolean
+      windows_crates:
+        description: Crate names (space separated) for scope windows; each must have a library. Leave empty for scope full.
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event_name == 'push' && github.sha || github.ref }}
@@ -31,9 +48,14 @@ jobs:
   draft-pr-check:
     name: Draft PR guard
     runs-on: ubuntu-24.04
-    timeout-minutes: 1
+    # A dispatch checks out the full history to validate its two commits.
+    timeout-minutes: 3
     outputs:
       run_ci: ${{ steps.guard.outputs.run_ci }}
+      # true only when this guard accepted a dispatch with scope windows. Later
+      # jobs read this, never the raw input, so a guard without outputs starts
+      # nothing.
+      windows_only: ${{ steps.guard.outputs.windows_only }}
       # #2266: true when the PR diff touches a published facade crate surface
       # or the committed public-API baseline set. Consumed by the
       # public-api-pr / semver-pr compatibility rails below.
@@ -45,11 +67,68 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Checkout for dispatch validation
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
       - name: Decide whether full CI should run
         id: guard
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUBJECT_BASE_SHA: ${{ inputs.base_sha || '' }}
+          SUBJECT_HEAD_SHA: ${{ inputs.head_sha || '' }}
+          DISPATCH_SCOPE: ${{ inputs.scope || '' }}
+          WINDOWS_CRATES: ${{ inputs.windows_crates || '' }}
+          WINDOWS_ALL_TESTS: ${{ inputs.windows_all_tests && 'true' || 'false' }}
         run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            # #17903: a dispatch says what it buys. Refuse a missing, unknown
+            # or contradictory scope, and a base or head that ci-subject would
+            # refuse later, here: before any dependent job starts.
+            case "$DISPATCH_SCOPE" in
+              full)
+                if [ -n "$WINDOWS_CRATES" ] || [ "$WINDOWS_ALL_TESTS" = "true" ]; then
+                  echo "::error::scope full does not take windows_crates or windows_all_tests"
+                  exit 1
+                fi
+                ;;
+              windows)
+                if [ -z "${WINDOWS_CRATES//[[:space:]]/}" ]; then
+                  echo "::error::scope windows needs at least one crate in windows_crates"
+                  exit 1
+                fi
+                ;;
+              *)
+                echo "::error::scope must be full or windows"
+                exit 1
+                ;;
+            esac
+            if [[ ! "$SUBJECT_BASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] \
+              || [ "$(git cat-file -t "$SUBJECT_BASE_SHA" 2>/dev/null || true)" != "commit" ]; then
+              echo "::error::base_sha must be the full SHA of a commit on a branch or tag of this repository"
+              exit 1
+            fi
+            if [ "$SUBJECT_HEAD_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::head_sha must equal the dispatched commit $GITHUB_SHA"
+              exit 1
+            fi
+            if ! git merge-base "$SUBJECT_BASE_SHA" "$SUBJECT_HEAD_SHA" >/dev/null; then
+              echo "::error::base_sha and head_sha have no common history"
+              exit 1
+            fi
+            if [ "$DISPATCH_SCOPE" = "windows" ]; then
+              # #19867: a Windows question must not also buy the Linux suite.
+              echo "run_ci=false" >> "$GITHUB_OUTPUT"
+              echo "api_scope=false" >> "$GITHUB_OUTPUT"
+              echo "windows_only=true" >> "$GITHUB_OUTPUT"
+              echo "::notice::Windows-only dispatch — skipping the Linux CI jobs"
+              exit 0
+            fi
+          fi
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "run_ci=true" >> "$GITHUB_OUTPUT"
             # api_scope stays a PR-diff selector. Main-push ratcheting is a
@@ -299,8 +378,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     needs: [draft-pr-check, preflight-latest-check]
-    if: needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'
+    # A Windows-only dispatch (#19867) turns run_ci off, which skips preflight,
+    # so this job must opt out of the implicit success() on its needs.
+    if: >-
+      !cancelled() && needs.draft-pr-check.result == 'success' &&
+      (needs.draft-pr-check.outputs.windows_only == 'true' ||
+      (needs.draft-pr-check.outputs.run_ci == 'true' && needs.preflight-latest-check.outputs.is_latest == 'true'))
     outputs:
+      # windows_test_crates is a JSON array: it is the Windows job's matrix.
       windows_runner: ${{ steps.scope.outputs.windows_runner }}
       windows_test_crates: ${{ steps.scope.outputs.windows_test_crates }}
     steps:
@@ -313,6 +398,7 @@ jobs:
         with:
           toolchain: 1.100.0
       - name: Cache cargo dependencies
+        if: needs.draft-pr-check.outputs.windows_only != 'true'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           cache-on-failure: true
@@ -325,8 +411,34 @@ jobs:
         env:
           SUBJECT_BASE_SHA: ${{ inputs.base_sha || '' }}
           SUBJECT_HEAD_SHA: ${{ inputs.head_sha || '' }}
+          WINDOWS_ONLY: ${{ needs.draft-pr-check.outputs.windows_only }}
+          WINDOWS_CRATES: ${{ inputs.windows_crates || '' }}
         run: |
           set -euo pipefail
+          if [ "$WINDOWS_ONLY" = "true" ]; then
+            # The guard has already validated base_sha and head_sha.
+            windows_test_crates=$(jq -cn --arg names "$WINDOWS_CRATES" '[$names | splits("[[:space:]]+") | select(. != "")] | unique')
+            if ! jq -e 'length > 0 and all(test("\\A[A-Za-z0-9_-]+\\z"))' <<<"$windows_test_crates" >/dev/null; then
+              echo "::error::windows_crates must be crate names separated by spaces"
+              exit 1
+            fi
+            # The Windows job runs `cargo test --lib` for each crate, so an
+            # unknown or binary-only crate can only fail there. Refuse it here.
+            cargo metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/workspace.json"
+            refused=$(jq -r --argjson names "$windows_test_crates" '
+              [.packages[]
+                | select(any(.targets[].kind[]; . == "lib" or . == "rlib" or . == "dylib"
+                    or . == "cdylib" or . == "staticlib" or . == "proc-macro"))
+                | .name] as $libraries
+              | $names - $libraries | join(" ")' "$RUNNER_TEMP/workspace.json")
+            if [ -n "$refused" ]; then
+              echo "::error::not workspace crates with a library: $refused"
+              exit 1
+            fi
+            echo "windows_runner=true" >> "$GITHUB_OUTPUT"
+            echo "windows_test_crates=$windows_test_crates" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           cargo run -p xtask --locked -- ci-subject \
             --base-sha "$SUBJECT_BASE_SHA" \
             --head-sha "$SUBJECT_HEAD_SHA" \
@@ -343,7 +455,7 @@ jobs:
             echo "::error::ci-scope is missing .platform_overrides.windows_runner (refusing null->true default)"
             exit 1
           fi
-          windows_test_crates=$(jq -r '.platform_overrides.windows_test_crates[]? | "-p \(.)"' "$RUNNER_TEMP/ci-scope.json" | paste -sd' ' -)
+          windows_test_crates=$(jq -c '.platform_overrides.windows_test_crates // []' "$RUNNER_TEMP/ci-scope.json")
           case "$windows_runner" in
             true|false) ;;
             *) echo "::error::ci-scope returned invalid windows_runner=$windows_runner"; exit 1 ;;
@@ -352,23 +464,44 @@ jobs:
           echo "windows_test_crates=$windows_test_crates" >> "$GITHUB_OUTPUT"
 
   windows-platform-smoke:
-    name: Windows platform smoke
+    name: Windows platform smoke (${{ matrix.crate }})
     runs-on: windows-2025
-    # Cold windows-2025 cargo build exceeds 20m — job 108830411767 killed during
-    # compilation ("The job has exceeded the maximum execution time of 20m0s");
-    # same signature on #16624's job 108862152161 at 20m15s.
-    timeout-minutes: 45
+    # Each test step has its own, tighter limit; this only has to exceed their
+    # sum, so that a slow step fails with its log instead of being cancelled.
+    timeout-minutes: 90
     needs: [platform-overrides]
-    if: needs.platform-overrides.outputs.windows_runner == 'true'
+    # !cancelled(): a Windows-only dispatch leaves a skipped job (preflight)
+    # upstream, and the implicit success() would skip this one with it.
+    # It also drops the check that the producer succeeded, so make that explicit.
+    if: ${{ !cancelled() && needs.platform-overrides.result == 'success' && needs.platform-overrides.outputs.windows_runner == 'true' }}
+    # #19867: one job per crate. A single job for the server and debugger
+    # crates hit the time limit twice before it reported any result.
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        crate: ${{ fromJSON(needs.platform-overrides.outputs.windows_test_crates) }}
+    env:
+      WINDOWS_TEST_CRATES: -p ${{ matrix.crate }}
+      # Per-harness limits, matching scripts/ci/queue_product_run.py.
+      RUST_TEST_THREADS: ${{ contains(fromJSON('["perl-dap", "perl-lsp-ux-tests", "xtask"]'), matrix.crate) && '1' || '2' }}
+      # Skip debuginfo and incremental state, as native-queue.yml does. Keep
+      # the workspace opt-level: at 0, four crates' deep-nesting tests overflow
+      # the 2 MiB test-thread stack on Windows, which released builds do not.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          # Some integration tests look up commits in the repository history.
+          fetch-depth: ${{ inputs.windows_all_tests && '0' || '1' }}
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
         with:
           toolchain: 1.100.0
-      # #2908: this lane builds only the ci-scope-selected crate subset
+      # #2908: this lane builds only its own ci-scope-selected crate
       # ($WINDOWS_TEST_CRATES) directly into the cached target tree, so its
       # cache key must carry the scope-crate-set hash, not Cargo.lock alone —
       # otherwise a 2-crate seam build and a 5-crate seam build restore and
@@ -386,8 +519,6 @@ jobs:
       - name: Derive scope-aware cache key component
         id: windows-scope-key
         shell: bash
-        env:
-          WINDOWS_TEST_CRATES: ${{ needs.platform-overrides.outputs.windows_test_crates }}
         run: |
           set -euo pipefail
           python_bin="$(command -v python3 || command -v python)"
@@ -404,21 +535,25 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
       - name: Run Windows portability smoke
         shell: bash
-        env:
-          WINDOWS_TEST_CRATES: ${{ needs.platform-overrides.outputs.windows_test_crates }}
-        # Keep the existing library smoke execution, then compile the
-        # Unix-only integration target on Windows so its cfg boundary cannot
-        # silently bit-rot. Unix remains the execution authority for the
-        # Bash/chmod smoke.
+        # Below the job limit on purpose: a timed-out step still uploads its
+        # log, a timed-out job does not (#19867).
+        timeout-minutes: 38
         run: |
           set -euo pipefail
+          # Git Bash puts its own MSYS perl first on PATH. That is not the perl
+          # Windows users run, and it has no perl5db.pl for the debugger tests.
+          if [ ! -x /c/Strawberry/perl/bin/perl.exe ]; then
+            echo "::error::Strawberry Perl is missing from the runner; the Perl-backed tests would be skipped or misleading"
+            exit 1
+          fi
+          export PATH="/c/Strawberry/perl/bin:$PATH"
+          perl -v | sed -n 2p
           # Execute the public completion target before library smoke so a
           # separate library failure cannot suppress this Windows regression.
           if [[ " $WINDOWS_TEST_CRATES " == *" -p perllsp "* ]]; then
             cargo test -p perllsp --test powershell_completion --locked -- --exact generated_powershell_completion_works_without_profile_namespace_imports --test-threads=1
           fi
           cargo test $WINDOWS_TEST_CRATES --locked --lib
-          cargo test -p xtask --test release_artifact_size_smoke_script --locked --no-run
           if [[ " $WINDOWS_TEST_CRATES " == *" -p perl-ci-hygiene "* ]]; then
             python_bin="$(command -v python3 || command -v python)"
             "$python_bin" scripts/ci/test_check_hygiene_process_tests.py
@@ -428,6 +563,75 @@ jobs:
             cargo test -p perl-ci-hygiene --locked --bin perl-ci-hygiene process::tests:: -- --format pretty --color never | tee "$process_log"
             "$python_bin" scripts/ci/check_hygiene_process_tests.py "$process_log"
           fi
+      # PowerShell, so the tests see the PATH a Windows user has rather than
+      # Git Bash's. Runs even when a library test failed.
+      - name: Run every other test of the crate
+        if: ${{ !cancelled() && inputs.scope == 'windows' && inputs.windows_all_tests }}
+        shell: pwsh
+        timeout-minutes: 45
+        env:
+          WINDOWS_TEST_CRATE: ${{ matrix.crate }}
+          # Missing tools must fail these suites, not skip them quietly.
+          PERL_LSP_DAP_REQUIRE_PERL: '1'
+          PERL_LSP_UX_REQUIRE_BINARY: '1'
+          # The runner's own TEMP is an 8.3 short path (C:\Users\RUNNER~1). The
+          # server answers with long paths, so path comparisons would fail here
+          # for a reason ordinary Windows accounts do not have.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          if ($env:WINDOWS_TEST_CRATE -match '^(perl-lsp|perllsp|perl-dap)') {
+            # The end-to-end suites start these programs; Cargo builds only the
+            # binaries of the crate under test.
+            cargo build -p perllsp -p perl-dap --bins --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:PERL_LSP_BIN = (Resolve-Path target/debug/perllsp.exe).Path
+            $env:PERL_DAP_TEST_BINARY = (Resolve-Path target/debug/perl-dap.exe).Path
+          }
+          cargo test -p $env:WINDOWS_TEST_CRATE --locked --bins --tests --no-fail-fast
+          $failed = $LASTEXITCODE -ne 0
+          # Cargo skips a target whose required-features are off without saying
+          # so. Run those separately, so the tests above keep the default build.
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $package = $metadata.packages | Where-Object name -eq $env:WINDOWS_TEST_CRATE
+          $gated = $package.targets | Where-Object { $_.test -and ($_.kind -contains 'test' -or $_.kind -contains 'bin') } | Where-Object {
+            $_.'required-features' | Where-Object { $_ -notin $package.features.default }
+          }
+          foreach ($group in $gated | Group-Object { $_.'required-features' -join ',' }) {
+            $targets = $group.Group | ForEach-Object { "--$($_.kind[0])", $_.name }
+            cargo test -p $env:WINDOWS_TEST_CRATE --locked --features $group.Name @targets --no-fail-fast
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+          }
+          exit [int]$failed
+
+  # Compile the Unix-only integration target on Windows so its cfg boundary
+  # cannot silently bit-rot. Unix remains the execution authority for the
+  # Bash/chmod smoke. xtask is by far the longest Windows build, so it runs
+  # once here instead of after every crate's tests.
+  windows-xtask-compile:
+    name: Windows xtask compile
+    runs-on: windows-2025
+    timeout-minutes: 45
+    needs: [platform-overrides]
+    if: ${{ needs.platform-overrides.outputs.windows_runner == 'true' && inputs.scope != 'windows' }}
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_OPT_LEVEL: '0'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (master)
+        with:
+          toolchain: 1.100.0
+      - name: Compile the Unix-only integration target
+        shell: bash
+        run: cargo test -p xtask --test release_artifact_size_smoke_script --locked --no-run
 
   # ── Conflict-marker guard: <1s, no toolchain needed ─────────────────
   # Prevents committed conflict markers reaching master (see #7183).
@@ -2427,8 +2631,14 @@ jobs:
             echo "::notice::No replacement run for the live head; the gate stays red."
           fi
 
+      # A Windows-only dispatch (#19867) asked for none of the jobs above, so
+      # there is nothing to aggregate. The Windows jobs report for themselves.
+      - name: Windows-only dispatch has no Linux lanes to aggregate
+        if: needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.windows_only == 'true'
+        run: echo "::notice::Windows-only dispatch; see the Windows jobs for the result."
+
       - name: Gate summary
-        if: always()
+        if: always() && !(needs.draft-pr-check.result == 'success' && needs.draft-pr-check.outputs.windows_only == 'true')
         shell: bash
         env:
           NEEDS_JSON: ${{ toJson(needs) }}
