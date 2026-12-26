@@ -404,8 +404,20 @@ const SNIPPETS: &[Snippet] = &[
 ];
 
 /// Add snippet completions to the completion list.
-pub fn add_snippet_completions(completions: &mut Vec<CompletionItem>, context: &CompletionContext) {
+///
+/// A snippet named after a condition keyword (`until`) is left out when `(`
+/// already follows the replaced word, so the bare keyword item is the one
+/// offered instead of a block that doubles the condition (#19836).
+pub fn add_snippet_completions(
+    completions: &mut Vec<CompletionItem>,
+    context: &CompletionContext,
+    source: &str,
+) {
+    let paren_follows = super::keywords::condition_paren_follows(source, context.suffix_end);
     for snippet in SNIPPETS {
+        if paren_follows && super::keywords::takes_condition(snippet.label) {
+            continue;
+        }
         if context.prefix.is_empty() || snippet.trigger.starts_with(&context.prefix) {
             completions.push(CompletionItem {
                 label: Cow::Borrowed(snippet.label),
@@ -441,7 +453,7 @@ mod tests {
     fn snippets_returned_with_empty_prefix() {
         let ctx = make_context("");
         let mut items = Vec::new();
-        add_snippet_completions(&mut items, &ctx);
+        add_snippet_completions(&mut items, &ctx, "");
         assert!(items.len() >= 50, "expected >=50, got {}", items.len());
     }
 
@@ -449,7 +461,7 @@ mod tests {
     fn snippet_filter_by_prefix() {
         let ctx = make_context("eval");
         let mut items = Vec::new();
-        add_snippet_completions(&mut items, &ctx);
+        add_snippet_completions(&mut items, &ctx, "");
         assert!(items.iter().any(|i| i.label == "evaldo"));
         assert!(!items.iter().any(|i| i.label == "openfile"));
     }
@@ -458,7 +470,7 @@ mod tests {
     fn all_snippets_have_kind_snippet() {
         let ctx = make_context("");
         let mut items = Vec::new();
-        add_snippet_completions(&mut items, &ctx);
+        add_snippet_completions(&mut items, &ctx, "");
         for item in &items {
             assert_eq!(
                 item.kind,
@@ -473,7 +485,7 @@ mod tests {
     fn all_snippets_have_docs_and_tab_stop() {
         let ctx = make_context("");
         let mut items = Vec::new();
-        add_snippet_completions(&mut items, &ctx);
+        add_snippet_completions(&mut items, &ctx, "");
         for item in &items {
             assert!(item.documentation.is_some(), "{}", item.label);
             let t = item.insert_text.as_deref();
@@ -500,7 +512,7 @@ mod tests {
     fn every_snippet_has_a_literal_plaintext_fallback() {
         let ctx = make_context("");
         let mut items = Vec::new();
-        add_snippet_completions(&mut items, &ctx);
+        add_snippet_completions(&mut items, &ctx, "");
 
         for item in &items {
             let fallback = must_some(item.insert_text_format.plain_fallback());
@@ -526,7 +538,7 @@ mod tests {
     fn submethod_unpacks_literal_self() {
         let ctx = make_context("submethod");
         let mut items = Vec::new();
-        add_snippet_completions(&mut items, &ctx);
+        add_snippet_completions(&mut items, &ctx, "");
         let item = must_some(items.iter().find(|i| i.label == "submethod"));
 
         assert_eq!(
@@ -552,7 +564,7 @@ mod tests {
     fn regex_operator_snippets_exist() {
         let ctx = make_context("");
         let mut items = Vec::new();
-        add_snippet_completions(&mut items, &ctx);
+        add_snippet_completions(&mut items, &ctx, "");
         let triggers: Vec<&str> = items.iter().filter_map(|i| i.filter_text.as_deref()).collect();
         // Basic operators
         assert!(triggers.contains(&"mbasic"), "mbasic snippet missing");
@@ -577,7 +589,7 @@ mod tests {
     fn regex_snippet_filter_by_prefix() {
         let ctx = make_context("mba");
         let mut items = Vec::new();
-        add_snippet_completions(&mut items, &ctx);
+        add_snippet_completions(&mut items, &ctx, "");
         assert!(items.iter().any(|i| i.label == "mbasic"), "mbasic not returned for prefix 'mba'");
         assert!(!items.iter().any(|i| i.label == "sbasic"), "sbasic should not match 'mba'");
     }

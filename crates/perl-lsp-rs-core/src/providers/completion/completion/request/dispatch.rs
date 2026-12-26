@@ -670,6 +670,7 @@ fn complete_general_context(
         keywords::add_keyword_completions(
             completions,
             context,
+            source,
             keyword_set,
             in_expression_position,
         );
@@ -698,7 +699,7 @@ fn complete_general_context(
         }
     }
 
-    snippets::add_snippet_completions(completions, context);
+    snippets::add_snippet_completions(completions, context, source);
     if is_cancelled() {
         return CompletionFlow::Cancelled;
     }
