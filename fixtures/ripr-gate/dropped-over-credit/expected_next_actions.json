@@ -1,6 +1,10 @@
 [
   {
-    "kind": "ripr_static_limitation_gaps_cleared",
-    "blocking": false
+    "kind": "new_ripr_gap",
+    "blocking": true,
+    "new_unresolved": 1,
+    "gap_list_proven": false,
+    "guidance_status": "present",
+    "static_limitation_cleared": []
   }
 ]
