@@ -65,8 +65,12 @@ fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<Option<Value>> {
 
 impl Client {
     fn start(program: &str) -> Result<Self> {
+        Self::start_named("program.pl", program)
+    }
+
+    fn start_named(name: &str, program: &str) -> Result<Self> {
         let directory = tempfile::tempdir()?;
-        let path = directory.path().canonicalize()?.join("program.pl");
+        let path = directory.path().canonicalize()?.join(name);
         fs::write(&path, program)?;
         let mut child = Command::new(env!("CARGO_BIN_EXE_perl-dap"))
             .arg("--trusted-root")
@@ -117,11 +121,15 @@ impl Client {
     /// Start the program, and read nothing more until `hold` is dropped.
     fn run_held(&mut self, breakpoint_lines: &[u64]) -> Result<()> {
         let program = self.program.clone();
+        // The interpreter that `skip_without_perl` checked.
+        let perl = common::resolve_launch_perl_path()
+            .map_err(|reason| anyhow!("{reason}"))?
+            .context("perl disappeared")?;
         self.request(
             "launch",
             json!({
                 "program": program, "cwd": self.directory.path(), "stopOnEntry": false,
-                "env": self.env
+                "env": self.env, "perlPath": perl.to_string_lossy()
             }),
         )?;
         let lines: Vec<_> = breakpoint_lines.iter().map(|line| json!({ "line": line })).collect();
@@ -252,6 +260,36 @@ fn output_just_before_exit_arrives_before_terminated() -> Result<()> {
 }
 
 /// 200,000 bytes is well past a pipe plus Perl's own buffer.
+/// The debugger waits at a prompt after the program ends, so neither pipe closes.
+#[test]
+fn an_unfinished_character_at_the_end_is_not_lost() -> Result<()> {
+    if skip_without_perl("an_unfinished_character_at_the_end_is_not_lost") {
+        return Ok(());
+    }
+    let mut client =
+        Client::start("print 'out', pack('C', 0xc3);\nprint STDERR 'err', pack('C', 0xe9);\n")?;
+    client.run(&[])?;
+    client.wait_event("terminated")?;
+    assert_eq!(client.text("stdout"), "out\u{fffd}");
+    assert_eq!(client.text("stderr"), "err\u{fffd}");
+    Ok(())
+}
+
+#[test]
+fn a_program_named_like_a_debugger_file_keeps_its_warnings() -> Result<()> {
+    if skip_without_perl("a_program_named_like_a_debugger_file_keeps_its_warnings") {
+        return Ok(());
+    }
+    for name in ["perl5db.pl", "dumpvar.pl", "my_dumpvar.pl"] {
+        let mut client =
+            Client::start_named(name, "warn \"mine\\n\";\neval 'warn \"eval\\n\"';\n")?;
+        client.run(&[])?;
+        client.wait_event("terminated")?;
+        assert_eq!(client.text("stderr"), "mine\neval\n", "{name}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_program_that_prints_a_lot_finishes() -> Result<()> {
     if skip_without_perl("a_program_that_prints_a_lot_finishes") {

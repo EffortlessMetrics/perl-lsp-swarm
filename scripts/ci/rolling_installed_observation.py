@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import pathlib
+import struct
 import re
 import sys
 import zipfile
@@ -223,6 +224,36 @@ def check_row_axes(
     return True
 
 
+def require_artifact_target(data: bytes, name: str, platform: str, arch: str) -> None:
+    target = None
+    if len(data) >= 64 and data[:6] == b"\x7fELF\x02\x01":
+        phoff = struct.unpack_from("<Q", data, 32)[0]
+        ehsize, phentsize, phnum = struct.unpack_from("<HHH", data, 52)
+        if (ehsize != 64 or phoff < ehsize or phentsize != 56
+                or not 0 < phnum < 0xFFFF or phoff + phentsize * phnum > len(data)):
+            raise ObservationError(f"{name} has an invalid ELF64 program header table")
+        machine = int.from_bytes(data[18:20], "little")
+        target = ("linux", {62: "x64", 183: "arm64"}.get(machine))
+    elif len(data) >= 64 and data[:2] == b"MZ":
+        offset = int.from_bytes(data[60:64], "little")
+        if 64 <= offset <= len(data) - 24 and data[offset:offset + 4] == b"PE\0\0":
+            sections = struct.unpack_from("<H", data, offset + 6)[0]
+            optional_size = struct.unpack_from("<H", data, offset + 20)[0]
+            optional = offset + 24
+            if (optional_size < 112 or optional + optional_size > len(data)
+                    or data[optional:optional + 2] != b"\x0b\x02"):
+                raise ObservationError(f"{name} has an invalid PE32+ optional header")
+            directories = struct.unpack_from("<I", data, optional + 108)[0]
+            if 112 + directories * 8 > optional_size:
+                raise ObservationError(f"{name} has a truncated PE data directory table")
+            if not sections or optional + optional_size + sections * 40 > len(data):
+                raise ObservationError(f"{name} has an invalid PE section table")
+            machine = int.from_bytes(data[offset + 4:offset + 6], "little")
+            target = ("windows", {0x8664: "x64", 0xAA64: "arm64"}.get(machine))
+    if target != (platform, arch):
+        raise ObservationError(f"{name} header does not match expected {platform}/{arch}")
+
+
 def package_artifacts(args: argparse.Namespace) -> int:
     source_sha = require_sha(args.source_sha)
     server = pathlib.Path(args.server).resolve()
@@ -236,6 +267,10 @@ def package_artifacts(args: argparse.Namespace) -> int:
             f"got {server.name!r} for both"
         )
 
+    payloads = {path: path.read_bytes() for path in (server, dap)}
+    for path, data in payloads.items():
+        require_artifact_target(data, path.name, args.platform, args.architecture)
+
     manifest = {
         "schema": PRODUCT_UNIT_SCHEMA,
         "source_sha": source_sha,
@@ -246,14 +281,14 @@ def package_artifacts(args: argparse.Namespace) -> int:
             {
                 "role": "perllsp",
                 "name": server.name,
-                "size": server.stat().st_size,
-                "sha256": sha256(server),
+                "size": len(payloads[server]),
+                "sha256": sha256_bytes(payloads[server]),
             },
             {
                 "role": "perl-dap",
                 "name": dap.name,
-                "size": dap.stat().st_size,
-                "sha256": sha256(dap),
+                "size": len(payloads[dap]),
+                "sha256": sha256_bytes(payloads[dap]),
             },
         ],
     }
@@ -269,7 +304,7 @@ def package_artifacts(args: argparse.Namespace) -> int:
             info = zipfile.ZipInfo(path.name, date_time=(1980, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o100755 << 16
-            archive.writestr(info, path.read_bytes())
+            archive.writestr(info, payloads[path])
         info = zipfile.ZipInfo(
             "artifact-manifest.json", date_time=(1980, 1, 1, 0, 0, 0)
         )
@@ -286,6 +321,8 @@ def package_artifacts(args: argparse.Namespace) -> int:
             "sha256": sha256(output),
         },
     }
+    if args.row_id is not None:
+        receipt["row_id"] = args.row_id
     manifest_output = (
         pathlib.Path(args.manifest_output)
         if args.manifest_output
@@ -1314,6 +1351,7 @@ def parser() -> argparse.ArgumentParser:
     package.add_argument("--dap", required=True)
     package.add_argument("--output", required=True)
     package.add_argument("--manifest-output")
+    package.add_argument("--row-id", choices=REQUIRED_ROWS)
     package.set_defaults(handler=package_artifacts)
 
     row = commands.add_parser("row")
