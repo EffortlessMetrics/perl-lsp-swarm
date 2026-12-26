@@ -34,8 +34,8 @@ use crate::reload::RuntimeModuleGenerationClock;
 use perl_info::detect_perl_info;
 use perl_spawn::{format_perl_spawn_error, is_valid_perl_interpreter};
 use program_output::{
-    LabelledStderr, OutputForwarder, OutputLabel, RaisedException, StderrRecord, StdoutProgress,
-    forward_stdout,
+    LabelledStderr, OutputForwarder, OutputLabel, PROGRAM_END, RaisedException, StderrRecord,
+    StdoutProgress, forward_stdout,
 };
 
 fn emit_event_safe(
@@ -2278,7 +2278,7 @@ impl DebugAdapter {
                         // real program end. Session state intentionally stays
                         // intact so cached frames remain answerable; process
                         // cleanup remains with disconnect/watchdog (#9081).
-                        if analysis_text.starts_with("Debugged program terminated") {
+                        if analysis_text.starts_with(PROGRAM_END) {
                             if let Some(ref sender) = sender {
                                 emit_terminated_event(
                                     sender,

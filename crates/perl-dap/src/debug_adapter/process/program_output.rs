@@ -10,6 +10,8 @@
 //! - `<label>S<n>;` on stdout marks the point the program had reached when
 //!   debugger text `n` was written. The stderr reader waits for mark `n`, so
 //!   output printed before a stop or before program end is sent before it.
+//!   `F` instead of `S` says that the program has ended, so an unfinished
+//!   character is sent as it is.
 //!
 //! Output reaches the client through the bounded event queue. When the client
 //! falls behind, the readers wait instead of buffering; the pipes then fill and
@@ -72,7 +74,8 @@ const PRELUDE: &str = r#"BEGIN {
         # Mark this point in STDOUT too, so the adapter can keep the order.
         # A forked child shares the count, so only the first process marks.
         my $count = 0;
-        if ($$ == $pid && print $mark $label, 'S', $self->[4] + 1, ';') {
+        my $kind  = $text =~ /^@PROGRAM_END@/ ? 'F' : 'S';
+        if ($$ == $pid && print $mark $label, $kind, $self->[4] + 1, ';') {
             $count = ++$self->[4];
         }
         print $control "${label}B$count;$text${label}E0;";
@@ -133,8 +136,10 @@ const PRELUDE: &str = r#"BEGIN {
     $SIG{__WARN__} = sub {
         my @from = caller;
 
-        # Raised while answering a query, so not the program's.
-        return $tell->(@_) if $from[1] =~ /(?:perl5db|dumpvar)\.pl(?::\d+\])?\z/;
+        # Raised while answering a query, so not the program's. Compare whole
+        # paths: a program may have the same file name.
+        my $source = $from[1] =~ /\[(.+):\d+\]\z/ ? $1 : $from[1];
+        return $tell->(@_) if grep { defined && $_ eq $source } @INC{'perl5db.pl', 'dumpvar.pl'};
         my $text = "$_[0]";
 
         # Perl adds the place to an object only now, and would name this line.
@@ -153,6 +158,8 @@ const PRELUDE: &str = r#"BEGIN {
     eval 'END { $tell->($death) if defined $death && $$ == $process }';
 }
 "#;
+/// What perl5db prints when the program has ended.
+pub(super) const PROGRAM_END: &str = "Debugged program terminated";
 const LABEL_LEAD: u8 = 0x1e;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 const STDOUT_STALL_LIMIT: Duration = Duration::from_millis(500);
@@ -181,6 +188,7 @@ impl OutputLabel {
             .collect::<Vec<_>>()
             .join(" ")
             .replace("@LABEL@", &self.0)
+            .replace("@PROGRAM_END@", PROGRAM_END)
     }
 
     fn token(&self) -> Vec<u8> {
@@ -197,6 +205,8 @@ enum Piece {
     FrameStart(u64),
     FrameEnd,
     StdoutMark(u64),
+    /// The mark written once the program has ended.
+    StdoutEnd(u64),
 }
 
 enum LabelMatch {
@@ -231,7 +241,7 @@ impl LabelScanner {
             return LabelMatch::NeedMore;
         };
         let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        if !matches!(kind, b'B' | b'E' | b'S') || digits > 20 {
+        if !matches!(kind, b'B' | b'E' | b'S' | b'F') || digits > 20 {
             return LabelMatch::No;
         }
         match rest.get(digits) {
@@ -285,6 +295,7 @@ impl LabelScanner {
                             self.in_frame = false;
                             Piece::FrameEnd
                         }
+                        b'F' => Piece::StdoutEnd(count),
                         _ => Piece::StdoutMark(count),
                     });
                     rest = candidate.get(length..).unwrap_or_default();
@@ -491,6 +502,20 @@ pub(super) fn forward_stdout(
                 Piece::StdoutMark(mark) => {
                     progress.update(|state| state.mark = state.mark.max(mark));
                 }
+                Piece::StdoutEnd(mark) => {
+                    if progress.is_finished() {
+                        break 'read;
+                    }
+                    progress.update(|state| state.sending = true);
+                    let sent = forwarder.finish();
+                    progress.update(|state| {
+                        state.sending = false;
+                        state.mark = state.mark.max(mark);
+                    });
+                    if !sent {
+                        break 'read;
+                    }
+                }
                 Piece::FrameStart(_) | Piece::FrameEnd => {}
             }
         }
@@ -588,6 +613,9 @@ impl LabelledStderr {
             if let Some(end) = self.debugger_text.iter().position(|byte| *byte == b'\n') {
                 let rest = self.debugger_text.split_off(end + 1);
                 set_line(line, &std::mem::replace(&mut self.debugger_text, rest));
+                if line.starts_with(PROGRAM_END) && !self.forwarder.finish() {
+                    return Ok(StderrRecord::Abandoned);
+                }
                 return Ok(StderrRecord::Debugger);
             }
             if allow_unterminated_prompt
@@ -650,7 +678,7 @@ impl LabelledStderr {
                 }
             }
             Piece::FrameEnd => self.at_frame_end = true,
-            Piece::StdoutMark(_) => {}
+            Piece::StdoutMark(_) | Piece::StdoutEnd(_) => {}
         }
         true
     }
