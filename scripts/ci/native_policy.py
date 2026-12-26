@@ -16,6 +16,7 @@ import tempfile
 import yaml
 
 import native_editors
+import native_public_api
 from queue_product_inputs import BUILD, CONTROL, STATUS
 
 POLICY = ".ci/gate-policy.yaml"
@@ -324,6 +325,18 @@ def facade_scope(paths, base):
     return any(p.startswith(tuple(f"crates/{name}/" for name in names)) for p in paths)
 
 
+# The offline semver fixture checks the driver, both guard version inputs
+# and the failure handling of the workflow that calls it.
+SEMVER_PR_INPUTS = {
+    "scripts/ci/test_semver_pr_check.py",
+    "scripts/ci/semver_pr_check.sh",
+    "scripts/lib/cargo-toolchain-guard.sh",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    ".github/workflows/ci.yml",
+}
+
+
 DAP_TESTS = {
     "test_dap_" + name
     for name in (
@@ -346,7 +359,9 @@ def changed_tests(paths):
         if match:
             chosen.add(match[1])
         if path == "justfile":
-            chosen.update(("test_just_doctor", "test_just_doc_paths"))
+            chosen.update(("test_just_doctor", "test_just_doc_paths", "test_just_agent_nextest"))
+        if path in ("justfile", "scripts/ci/public_api_filter.awk"):
+            chosen.add("test_public_api_canonical_isolation")
         if path == "hooks/pre-push":
             chosen.add("test_pre_push_validation_child")
         if path.startswith("scripts/") and not path.startswith("scripts/tests/"):
@@ -407,6 +422,7 @@ def group_checks(paths, base):
     if touches(DAP):
         scripts.update(DAP_TESTS)
     result.extend("python:" + name for name in sorted(scripts))
+    result.extend(native_public_api.selected(paths))
     if touches(STATUS):
         result.append("generated-status")
     if touches(DAP):
@@ -449,7 +465,7 @@ def reviewed_checks(paths, base):
         # Initial installation is independently restricted to the reviewed tree.
         return candidate
     with tempfile.TemporaryDirectory() as tmp:
-        files = ["native_policy.py", "queue_product_inputs.py", "native_editors.py"]
+        files = ["native_policy.py", "queue_product_inputs.py", "native_editors.py", "native_public_api.py"]
         for name in files:
             path = "scripts/ci/" + name
             if subprocess.check_output(["git", "ls-tree", "--name-only", base, "--", path]):
@@ -542,8 +558,13 @@ def run_control(check, packet, output):
             "test_queue_request",
             "test_native_policy",
             "test_native_editors",
+            "test_native_public_api",
         } <= set(suites):
             raise ValueError("missing native suite")
+        if native_public_api.PRESENCE.intersection(packet["paths"]):
+            suites.append("test_candidate_proof_presence")
+        if SEMVER_PR_INPUTS.intersection(packet["paths"]):
+            suites.append("test_semver_pr_check")
         tests(suites, output / "native-suites.json")
         # Initial installation includes a real broad fixture in test_queue_product.
         # Also project the complete portfolio of the actual repository without building it.
@@ -589,6 +610,8 @@ def run_control(check, packet, output):
             "--receipt",
             output / "docs-contract.json",
         )
+    elif check.startswith("shell:"):
+        native_public_api.execute(check, packet, output)
     elif check.startswith("python:"):
         script_test(check.removeprefix("python:"), output)
     elif check == "generated-status":

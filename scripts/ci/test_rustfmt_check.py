@@ -394,15 +394,17 @@ raise SystemExit(64)
         return json.loads((path or self.receipt).read_text(encoding="utf-8"))
 
     def test_parallel_formatters_keep_order_and_all_failures(self) -> None:
-        # Make the first command wait for the second. Completion order cannot
-        # determine either the order of the receipt or its failure category.
+        # xtask has more targets but comes last in the inventory. Make both
+        # workers start and keep diagnostics independent of submission order.
         self._initialize_git_repository()
+        ready = threading.Barrier(2, timeout=10)
         second = threading.Event()
         execute = rustfmt_check.Runner.run
 
         def controlled(runner, command, **kwargs):
             if command[1] != "fmt":
                 return execute(runner, command, **kwargs)
+            ready.wait()
             if command[3] == "xtask/Cargo.toml":
                 second.set()
                 return rustfmt_check.ProcessResult(
@@ -422,8 +424,13 @@ raise SystemExit(64)
             mock.patch.dict(os.environ, FAKE_METADATA=str(self.metadata), FAKE_ROOT=str(self.root)),
             mock.patch.object(os, "sched_getaffinity", return_value={0, 1}, create=True),
             mock.patch.object(rustfmt_check.Runner, "run", controlled),
+            mock.patch.object(
+                rustfmt_check.ThreadPoolExecutor, "submit", autospec=True,
+                side_effect=rustfmt_check.ThreadPoolExecutor.submit,
+            ) as submit,
         ):
             receipt, code = rustfmt_check.execute(args)
+        self.assertEqual([call.args[2]["package"] for call in submit.call_args_list], ["xtask", "pkg-a"])
         self.assertEqual(code, 2)
         self.assertEqual(receipt["result"], "instrument_failure")
         self.assertEqual([r["manifest"] for r in receipt["runs"]], ["pkg-a/Cargo.toml", "xtask/Cargo.toml"])

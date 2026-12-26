@@ -4,6 +4,7 @@ from collections import Counter
 import hashlib
 import json
 
+import native_public_api
 import native_trusted
 
 
@@ -98,6 +99,8 @@ def reports(name, packet, output):
     elif name == "dap-contract":
         get("dap-protocol-authority")
         check(get("dap-transport")["ok"] is True, name)
+    elif name.startswith("shell:"):
+        native_public_api.verify(name, packet, get(native_public_api.stem(name)))
     elif name.startswith("python:"):
         from native_policy import SCRIPT_PROTOCOLS
 

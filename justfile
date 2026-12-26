@@ -1585,6 +1585,7 @@ ci-policy:
     @python3 scripts/ci/test_validate_cargo_feature_roles.py
     @python3 scripts/ci/validate_cargo_feature_roles.py --repo-root .
     @python3 scripts/ci/test_public_api_filter.py
+    @python3 scripts/tests/test_public_api_canonical_isolation.py
     @python3 scripts/ci/test_semver_pr_check.py
     @cargo xtask check-from-raw
     @cargo xtask check-tautology --check
@@ -2556,7 +2557,7 @@ _public-api-filter raw out:
     # delimiter missing from this set costs a visible phantom diff, never a
     # silently hidden rename -- the failure direction a both-sides fold has
     # to choose (#16119).
-    grep -E '^(pub |(#\[[^]]*\][[:space:]]*)+pub )' "{{raw}}" \
+    grep -E -- '^(pub |(#\[[^]]*\][[:space:]]*)+pub )' {{quote(raw)}} \
         | sed -E \
             -e 's#(^|[ <([&,=?])core::io::(write::|error::)?#\1std::io::#g' \
             -e 's#(^|[ <([&,=?])alloc::io::(buf_read::|read::)?#\1std::io::#g' \
@@ -2573,12 +2574,14 @@ _public-api-filter raw out:
             -e 's#(^|[ <([&,=?])alloc::rcs::rc::Weak(<|::|[][ >(),&;=?]|$)#\1alloc::rc::Weak\2#g' \
             -e 't rc_weak_alias' \
         | awk -f scripts/ci/public_api_filter.awk \
-        > "{{out}}" || true
+        > {{quote(out)}} || true
 
 # Check public API surface of the ratcheted crates against committed baselines
 public-api-check:
     #!/usr/bin/env bash
     set -euo pipefail
+    api_work="$(mktemp -d)"
+    trap 'rm -rf -- "$api_work"' EXIT
     just _public-api-install
     echo "Checking public API surface for ratcheted crates..."
     # Evidence: record the rustdoc-JSON toolchain the comparison runs under
@@ -2587,6 +2590,7 @@ public-api-check:
     FAILED=0
     crates="$(just _api-ratchet-crates)"
     for crate in $crates; do
+        api_crate="$(mktemp -d "$api_work/crate.XXXXXXXX")"
         BASELINE=".ci/public-api-baselines/${crate}.txt"
         if [ ! -f "$BASELINE" ]; then
             echo "FAIL Missing baseline: $BASELINE (run: just public-api-update)"
@@ -2597,16 +2601,16 @@ public-api-check:
         # or empty generation is INSTRUMENT-FAIL, not an API diff (#12861 —
         # CI without a nightly toolchain produced empty surfaces that
         # reported as ~6.6k phantom API removals).
-        if ! ./scripts/cargo-safe public-api -p "$crate" --simplified > "/tmp/${crate}-raw.txt" 2> "/tmp/${crate}-err.txt"; then
+        if ! ./scripts/cargo-safe public-api -p "$crate" --simplified > "${api_crate}/raw.txt" 2> "${api_crate}/err.txt"; then
             echo "INSTRUMENT-FAIL ${crate}: cargo public-api failed; stderr:"
-            cat "/tmp/${crate}-err.txt"
+            cat "${api_crate}/err.txt"
             FAILED=1
             continue
         fi
         # The shared filter owns which generated lines are guarded (#15634);
         # an empty result is classified as INSTRUMENT-FAIL below.
-        just _public-api-filter "/tmp/${crate}-raw.txt" "/tmp/${crate}-current.txt"
-        if [ ! -s "/tmp/${crate}-current.txt" ]; then
+        just _public-api-filter "${api_crate}/raw.txt" "${api_crate}/current.txt"
+        if [ ! -s "${api_crate}/current.txt" ]; then
             echo "INSTRUMENT-FAIL ${crate}: generated API surface is empty (nightly toolchain missing?) — an empty surface is never a diff"
             FAILED=1
             continue
@@ -2620,8 +2624,8 @@ public-api-check:
         # comparison invariant to which toolchain captured it, which is the
         # class #16043 set out to absorb. It is a no-op on a baseline already
         # written by `public-api-update`, which shares this filter.
-        just _public-api-filter "$BASELINE" "/tmp/${crate}-baseline.txt"
-        if [ ! -s "/tmp/${crate}-baseline.txt" ]; then
+        just _public-api-filter "$BASELINE" "${api_crate}/baseline.txt"
+        if [ ! -s "${api_crate}/baseline.txt" ]; then
             echo "INSTRUMENT-FAIL ${crate}: committed baseline $BASELINE normalized to nothing -- a filter that empties a non-empty baseline is never a diff"
             FAILED=1
             continue
@@ -2641,15 +2645,15 @@ public-api-check:
         # verified a no-op on all twelve, 0 differing lines. A baseline that
         # fails this is corrupt or hand-edited, and either way the diff below
         # would be answering the wrong question.
-        if ! cmp -s "$BASELINE" "/tmp/${crate}-baseline.txt"; then
+        if ! cmp -s "$BASELINE" "${api_crate}/baseline.txt"; then
             echo "INSTRUMENT-FAIL ${crate}: committed baseline $BASELINE is not in canonical filtered form -- lines the filter drops would be invisible to this diff (run 'just public-api-update')"
-            diff -u "$BASELINE" "/tmp/${crate}-baseline.txt" | head -20 || true
+            diff -u "$BASELINE" "${api_crate}/baseline.txt" | head -20 || true
             FAILED=1
             continue
         fi
-        if ! diff -u "/tmp/${crate}-baseline.txt" "/tmp/${crate}-current.txt" > "/tmp/${crate}-diff.txt" 2>&1; then
+        if ! diff -u "${api_crate}/baseline.txt" "${api_crate}/current.txt" > "${api_crate}/diff.txt" 2>&1; then
             echo "FAIL Public API changed in ${crate}:"
-            cat "/tmp/${crate}-diff.txt"
+            cat "${api_crate}/diff.txt"
             FAILED=1
         else
             echo "OK ${crate}: API surface unchanged"
@@ -2668,6 +2672,8 @@ public-api-check:
 public-api-baselines-canonical:
     #!/usr/bin/env bash
     set -euo pipefail
+    api_work="$(mktemp -d)"
+    trap 'rm -rf -- "$api_work"' EXIT
     # Fail closed on an empty crate list: a silent vacuous loop would be a
     # green verdict on nothing, which is the one direction this gate may
     # never take.
@@ -2678,17 +2684,18 @@ public-api-baselines-canonical:
     fi
     failed=0
     for crate in $crates; do
+        api_crate="$(mktemp -d "$api_work/crate.XXXXXXXX")"
         baseline=".ci/public-api-baselines/${crate}.txt"
         if [ ! -f "$baseline" ]; then
             echo "FAIL missing baseline: $baseline (run: just public-api-update)"; failed=1; continue
         fi
-        just _public-api-filter "$baseline" "/tmp/${crate}-canonical.txt"
-        if [ ! -s "/tmp/${crate}-canonical.txt" ]; then
+        just _public-api-filter "$baseline" "${api_crate}/canonical.txt"
+        if [ ! -s "${api_crate}/canonical.txt" ]; then
             echo "INSTRUMENT-FAIL ${crate}: baseline normalized to nothing"; failed=1; continue
         fi
-        if ! cmp -s "$baseline" "/tmp/${crate}-canonical.txt"; then
+        if ! cmp -s "$baseline" "${api_crate}/canonical.txt"; then
             echo "INSTRUMENT-FAIL ${crate}: committed baseline $baseline is not in canonical filtered form -- lines the filter drops would be invisible to this diff (run 'just public-api-update')"
-            diff -u "$baseline" "/tmp/${crate}-canonical.txt" | head -20 || true
+            diff -u "$baseline" "${api_crate}/canonical.txt" | head -20 || true
             failed=1
         fi
     done
@@ -2698,27 +2705,30 @@ public-api-baselines-canonical:
 public-api-update:
     #!/usr/bin/env bash
     set -euo pipefail
+    api_work="$(mktemp -d)"
+    trap 'rm -rf -- "$api_work"' EXIT
     just _public-api-install
     echo "Regenerating public API baselines..."
     mkdir -p .ci/public-api-baselines
     crates="$(just _api-ratchet-crates)"
     for crate in $crates; do
+        api_crate="$(mktemp -d "$api_work/crate.XXXXXXXX")"
         # Fail closed: never overwrite a baseline with a failed or empty
         # generation — an empty baseline would make the ratchet vacuous
         # (#12861).
-        if ! ./scripts/cargo-safe public-api -p "$crate" --simplified > "/tmp/${crate}-raw.txt" 2> "/tmp/${crate}-err.txt"; then
+        if ! ./scripts/cargo-safe public-api -p "$crate" --simplified > "${api_crate}/raw.txt" 2> "${api_crate}/err.txt"; then
             echo "INSTRUMENT-FAIL ${crate}: cargo public-api failed; refusing to overwrite the baseline:" >&2
-            cat "/tmp/${crate}-err.txt" >&2
+            cat "${api_crate}/err.txt" >&2
             exit 1
         fi
         # The shared filter owns which generated lines are guarded (#15634);
         # an empty result is rejected by the INSTRUMENT-FAIL check below.
-        just _public-api-filter "/tmp/${crate}-raw.txt" "/tmp/${crate}-new-baseline.txt"
-        if [ ! -s "/tmp/${crate}-new-baseline.txt" ]; then
+        just _public-api-filter "${api_crate}/raw.txt" "${api_crate}/new-baseline.txt"
+        if [ ! -s "${api_crate}/new-baseline.txt" ]; then
             echo "INSTRUMENT-FAIL ${crate}: generated API surface is empty; refusing to overwrite the baseline" >&2
             exit 1
         fi
-        mv "/tmp/${crate}-new-baseline.txt" ".ci/public-api-baselines/${crate}.txt"
+        mv "${api_crate}/new-baseline.txt" ".ci/public-api-baselines/${crate}.txt"
         echo "Updated ${crate}: $(wc -l < .ci/public-api-baselines/${crate}.txt) lines"
     done
     echo "Commit .ci/public-api-baselines/ with your PR."

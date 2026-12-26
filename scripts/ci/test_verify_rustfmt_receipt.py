@@ -125,6 +125,36 @@ else:
     def _digest(self, relative: str) -> str:
         return "sha256:" + hashlib.sha256((self.root / relative).read_bytes()).hexdigest()
 
+    @staticmethod
+    def _success(*command: str) -> dict[str, object]:
+        return {
+            "command": list(command),
+            "exit_code": 0,
+            "signal": None,
+            "spawn_error": None,
+            "timed_out": False,
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+        }
+
+    def _probes(self, *, formatter_only: bool = False) -> list[dict[str, object]]:
+        identity = [
+            self._success("git", "rev-parse", "HEAD^{commit}"),
+            self._success("git", "rev-parse", "HEAD^{tree}"),
+            self._success("git", "status", "--porcelain=v1", "--untracked-files=all"),
+        ]
+        versions = [
+            self._success(str(self.rustfmt), "--version"),
+            self._success(str(self.cargo), "--version"),
+        ]
+        if not formatter_only:
+            versions.append(self._success(str(self.rustc), "-Vv"))
+        metadata = self._success(
+            str(self.cargo), "metadata", "--no-deps", "--locked", "--format-version", "1",
+            "--manifest-path", "Cargo.toml",
+        )
+        return [*identity, *versions, metadata, *copy.deepcopy(identity)]
+
     def _valid_payload(self) -> dict[str, object]:
         payload: dict[str, object] = {
             "schema_version": "rustfmt_check.v1",
@@ -155,7 +185,11 @@ else:
                     }
                 ],
             },
-            "runs": [{"manifest": "pkg/Cargo.toml", "package": "pkg", "status": "pass"}],
+            "commands": self._probes(),
+            "runs": [{
+                "manifest": "pkg/Cargo.toml", "package": "pkg", "status": "pass",
+                **self._success(str(self.cargo), "fmt", "--manifest-path", "pkg/Cargo.toml", "--", "--check"),
+            }],
             "findings": [],
             "instrument_failures": [],
             "findings_truncated": False,
@@ -189,6 +223,11 @@ else:
             verifier.verify(args)
         del self.payload["inputs"]["rustc_version_verbose"]
         self.payload["inputs"]["tool_mode"] = "formatter-only"
+        self._resign(self.payload)
+        self._write(self.payload)
+        with self.assertRaises(verifier.VerificationError):
+            verifier.verify(args)
+        self.payload["commands"] = self._probes(formatter_only=True)
         self._resign(self.payload)
         self._write(self.payload)
         verifier.verify(args)
@@ -398,6 +437,46 @@ else:
         self._resign(self.payload)
         self._write(self.payload)
         with self.assertRaisesRegex(verifier.VerificationError, "manifests do not match"):
+            verifier.verify(self._args())
+
+    def test_recomputed_digest_cannot_hide_bad_process_outcomes(self) -> None:
+        for section in ("runs", "commands"):
+            for field, value in (
+                ("exit_code", 2), ("exit_code", False), ("exit_code", 0.0),
+                ("signal", 9), ("spawn_error", "failed"), ("timed_out", True),
+                ("timed_out", 0), ("stdout_truncated", True), ("stderr_truncated", True),
+            ):
+                with self.subTest(section=section, field=field, value=value):
+                    self.assert_rejected(lambda obj: obj[section][-1].update({field: value}))
+            with self.subTest(section=section, missing="signal"):
+                self.assert_rejected(lambda obj: obj[section][-1].pop("signal"))
+
+    def test_commands_must_cover_the_selected_manifest_tools_and_checkout(self) -> None:
+        for command in (
+            [str(self.cargo), "fmt", "--manifest-path", "other/Cargo.toml", "--", "--check"],
+            [str(self.cargo), "fmt", "--manifest-path", "pkg/Cargo.toml"],
+            ["other-cargo", "fmt", "--manifest-path", "pkg/Cargo.toml", "--", "--check"],
+        ):
+            with self.subTest(command=command):
+                self.assert_rejected(lambda obj: obj["runs"][0].update(command=command))
+        for description, change in (
+            ("missing list", lambda obj: obj.pop("commands")),
+            ("short list", lambda obj: obj["commands"].pop()),
+            ("extra probe", lambda obj: obj["commands"].append(obj["commands"][0])),
+            ("reordered", lambda obj: obj["commands"].reverse()),
+            ("missing compiler", lambda obj: obj.update(commands=self._probes(formatter_only=True))),
+            ("unlocked metadata", lambda obj: obj["commands"][6]["command"].remove("--locked")),
+            ("mistyped manifest count", lambda obj: obj["workspace"].update(manifest_count=True)),
+            ("mistyped target count", lambda obj: obj["workspace"].update(target_count=1.0)),
+        ):
+            with self.subTest(change=description):
+                self.assert_rejected(change)
+
+    def test_duplicate_process_field_must_not_hide_an_exit_status(self) -> None:
+        data = json.dumps(self.payload)
+        self.assertIn('"exit_code": 0', data)
+        self.receipt.write_text(data.replace('"exit_code": 0', '"exit_code": 2, "exit_code": 0', 1))
+        with self.assertRaises(verifier.VerificationError):
             verifier.verify(self._args())
 
     def test_dirty_tree_is_rejected(self) -> None:
