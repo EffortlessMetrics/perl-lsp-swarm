@@ -1,0 +1,9 @@
+project: product
+component: Editor behavior
+kind: Fixed
+body: "Debugging a program that reads STDIN no longer hangs. The program gets end of file, and the debug console says why."
+time: 2026-12-25T07:20:00Z
+custom:
+  PR: "19916"
+  Slug: debugger-program-input
+  Breaking: "no"

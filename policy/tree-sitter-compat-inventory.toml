@@ -469,6 +469,14 @@ removal_condition = "The suppression is deleted when the crate is deleted, or ea
 note = "Suppresses reachability analysis on the grounds that the crate is not wired into any production binary. That stated removal criterion is independent evidence for the zero-consumer finding."
 
 [[consumers]]
+path = "scripts/ci/queue_product_run.py"
+reference_kind = "tooling"
+disposition = "migration_only_entry_point"
+canonical_owner = "#8890"
+removal_condition = "The package's DEEP_STACK entry is removed when the crate is deleted."
+note = "Names the package's adapter test among the merge-queue harnesses that need a deeper stack in an unoptimized build. It runs the test by name; it does not depend on the crate."
+
+[[consumers]]
 path = "xtask/src/main.rs"
 reference_kind = "tooling"
 disposition = "migration_only_entry_point"

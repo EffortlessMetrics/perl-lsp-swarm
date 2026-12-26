@@ -21,6 +21,11 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use support::lsp_harness::LspHarness;
 
+/// Wait for a response to a payload past the one-megabyte params ceiling. An
+/// unoptimized server needs most of a second just to read one, too close to the
+/// harness's load-scaled default. These cases check the error code, not speed.
+const OVERSIZED_RESPONSE_WAIT: Duration = Duration::from_secs(10);
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn error_code(response: &Value) -> Option<i64> {
@@ -228,12 +233,15 @@ fn error_classification_matrix_matches_the_layer_boundaries() -> TestResult {
     // Generic resource bound stays explicit and deterministic: a payload past
     // the flat serialized-params ceiling is refused before routing with -32600.
     let oversized = "a".repeat(1_000_001);
-    let response = harness.request_raw(json!({
-        "jsonrpc": "2.0",
-        "id": 10,
-        "method": "custom/blobSink",
-        "params": {"blob": oversized}
-    }));
+    let response = harness.request_raw_with_timeout(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "custom/blobSink",
+            "params": {"blob": oversized}
+        }),
+        OVERSIZED_RESPONSE_WAIT,
+    );
     assert_eq!(
         error_code(&response),
         Some(-32600),
@@ -244,12 +252,15 @@ fn error_classification_matrix_matches_the_layer_boundaries() -> TestResult {
     // `$/cancelRequest` is still subject to generic resource admission before
     // its special notification handling. The request-shaped envelope makes the
     // -32600 response observable while preserving normal notification behavior.
-    let response = harness.request_raw(json!({
-        "jsonrpc": "2.0",
-        "id": 16,
-        "method": "$/cancelRequest",
-        "params": {"id": 999, "padding": "a".repeat(1_000_001)}
-    }));
+    let response = harness.request_raw_with_timeout(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "$/cancelRequest",
+            "params": {"id": 999, "padding": "a".repeat(1_000_001)}
+        }),
+        OVERSIZED_RESPONSE_WAIT,
+    );
     assert_eq!(
         error_code(&response),
         Some(-32600),

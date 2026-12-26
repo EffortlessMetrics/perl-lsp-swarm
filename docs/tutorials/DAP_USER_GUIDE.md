@@ -136,6 +136,12 @@ Breakpoints are validated against source locations. Move the breakpoint to an
 executable Perl statement if it lands on a comment, blank line, POD block, or
 other non-executable region.
 
+### Program Input Is Empty
+
+A program you debug has no standard input. Reading `STDIN` gives end of file at once, as `perl script.pl < /dev/null` would, and `-t STDIN` is false. If the script itself reads standard input, the debug console says so when it starts. To debug such a script, put the input in a file and open that file, or pass its name in `args` if the script reads with `<>`.
+
+This does not apply when you set your own `PERL5DB` in `env`: that replaces the start-up that gives the program its own input, so there a read waits forever.
+
 ## Command Reference
 
 Run native DAP over stdio (the product editor transport):
