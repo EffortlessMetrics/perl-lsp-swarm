@@ -84,7 +84,16 @@ async function runTests() {
     /** @type {any} */
     const data = {
       payload,
-      package: { publisher: 'fixture-publisher', name: 'fixture-extension', version: '0.19.7' },
+      package: {
+        publisher: 'fixture-publisher',
+        name: 'fixture-extension',
+        version: '0.19.7',
+        extensionKind: ['workspace'],
+        capabilities: {
+          virtualWorkspaces: { supported: false },
+          untrustedWorkspaces: { supported: false },
+        },
+      },
       serverBytes: 'server',
       dapBytes: 'dap',
       xml: '<PackageManifest><Metadata><Identity Id="fixture-extension" Publisher="fixture-publisher" Version="0.19.7"/><Properties><Property Id="Microsoft.VisualStudio.Code.PreRelease" Value="true"/></Properties></Metadata></PackageManifest>',
@@ -115,6 +124,42 @@ async function runTests() {
     await write();
     return { root, archive, topologyBytes: bytes, digest: sha256(fs.readFileSync(archive)) };
   }
+
+  await test('mapped RC enforces the packaged workspace host policy', async () => {
+    /** @type {[string, unknown][]} */
+    const cases = [
+      ['extensionKind', ['workspace', 'ui']],
+      ['extensionKind', 'workspace'],
+      ['extensionKind', ['ui']],
+      ['browser', null],
+      ['browser', false],
+    ];
+    for (const field of ['virtualWorkspaces', 'untrustedWorkspaces']) {
+      for (const value of [
+        undefined,
+        { supported: true },
+        { supported: 0 },
+        { supported: 'limited' },
+      ]) {
+        cases.push([field, value]);
+      }
+    }
+    for (const [field, value] of cases) {
+      const f = await mappedFixture(({ package: pkg }) => {
+        const target = field === 'extensionKind' || field === 'browser' ? pkg : pkg.capabilities;
+        target[field] = value; // JSON serialization omits undefined properties.
+      });
+      try {
+        await assert.rejects(
+          verifyMappedRc(f.archive, f.topologyBytes, f.digest),
+          new RegExp(field),
+          `${field} = ${JSON.stringify(value)}`,
+        );
+      } finally {
+        fs.rmSync(f.root, { recursive: true, force: true });
+      }
+    }
+  });
 
   await test('mapped RC rejects additional root and non-extension metadata members', async () => {
     for (const member of ['unexpected.bin', 'outside/extra.bin']) {
