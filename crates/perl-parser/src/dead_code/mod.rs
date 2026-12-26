@@ -185,7 +185,9 @@ impl DeadCodeDetector {
                 SymbolKind::Subroutine => DeadCodeType::UnusedSubroutine,
                 SymbolKind::Variable(_) => DeadCodeType::UnusedVariable,
                 SymbolKind::Constant => DeadCodeType::UnusedConstant,
-                SymbolKind::Package => DeadCodeType::UnusedPackage,
+                SymbolKind::Package | SymbolKind::Class | SymbolKind::Role => {
+                    DeadCodeType::UnusedPackage
+                }
                 _ => continue,
             };
 

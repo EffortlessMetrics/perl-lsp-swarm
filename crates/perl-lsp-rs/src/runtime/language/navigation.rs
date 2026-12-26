@@ -1074,7 +1074,7 @@ fn find_plack_middleware_definition_location(
         std::path::PathBuf::from(format!("{}.pm", module_name.replace("::", "/")));
 
     for symbol in workspace_index.all_symbols() {
-        if symbol.kind != crate::workspace_index::SymbolKind::Package {
+        if !symbol.kind.is_namespace() {
             continue;
         }
 
@@ -1103,7 +1103,7 @@ fn find_package_definition_location(
         .all_symbols()
         .into_iter()
         .find(|symbol| {
-            symbol.kind == crate::workspace_index::SymbolKind::Package
+            symbol.kind.is_namespace()
                 && (symbol.name == module_name
                     || symbol.qualified_name.as_deref() == Some(module_name))
         })

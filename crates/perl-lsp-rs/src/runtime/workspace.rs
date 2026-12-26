@@ -1597,7 +1597,9 @@ impl LspServer {
                         crate::symbol::SymbolKind::Variable(VarKind::Hash) => {
                             format!("%{}", name)
                         }
-                        crate::symbol::SymbolKind::Package => {
+                        crate::symbol::SymbolKind::Package
+                        | crate::symbol::SymbolKind::Class
+                        | crate::symbol::SymbolKind::Role => {
                             format!("package {}", name)
                         }
                         crate::symbol::SymbolKind::Constant => {

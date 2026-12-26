@@ -2610,6 +2610,44 @@ with 'MyApp::Role::Printable';
     Ok(())
 }
 
+/// `with 'X'` resolves through the indexed package declaration even when the
+/// role is a Moo::Role (indexed as Role, #18342) in a file whose path does not
+/// spell the package, so the `@INC` path fallback cannot find it.
+#[test]
+fn go_to_definition_on_with_moo_role_lands_on_package_line() -> TestResult {
+    let mut harness = LspHarness::new();
+    let workspace = support::lsp_harness::TempWorkspace::new()?;
+    let role_source = "# Roles bundled in one file\n\npackage MyApp::Role::Loud;\nuse Moo::Role;\nsub shout { 1 }\n1;\n";
+    workspace.write("lib/MyApp/Roles.pm", role_source)?;
+    harness.initialize_with_root(&workspace.root_uri, None)?;
+    harness.open(&workspace.uri("lib/MyApp/Roles.pm"), role_source)?;
+
+    let consumer_uri = workspace.uri("lib/MyApp/Speaker.pm");
+    let consumer_code = "package MyApp::Speaker;\nuse Moo;\nwith 'MyApp::Role::Loud';\n1;\n";
+    harness.open(&consumer_uri, consumer_code)?;
+    harness.barrier();
+
+    let result = harness.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": {"uri": consumer_uri},
+            "position": {"line": 2, "character": 12}
+        }),
+    )?;
+    let locations =
+        result.as_array().ok_or_else(|| format!("goto-def returned non-array: {result:?}"))?;
+    let first =
+        locations.first().ok_or("goto-def on a Moo::Role `with` target returned nothing")?;
+    let uri = first["uri"].as_str().ok_or("Expected URI in goto-def result")?;
+    assert!(uri.ends_with("lib/MyApp/Roles.pm"), "expected Roles.pm, got {uri}");
+    assert_eq!(
+        first.pointer("/range/start/line").and_then(Value::as_u64),
+        Some(2),
+        "goto-def must land on the `package MyApp::Role::Loud;` line: {first:?}"
+    );
+    Ok(())
+}
+
 /// Go-to-definition on the parent class in `extends 'ParentClass'` should navigate to parent file.
 #[test]
 fn go_to_definition_on_extends_parent_navigates_to_parent_file() -> TestResult {
