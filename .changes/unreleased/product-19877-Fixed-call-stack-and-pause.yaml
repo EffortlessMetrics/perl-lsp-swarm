@@ -1,0 +1,13 @@
+project: product
+component: Editor behavior
+kind: Fixed
+body: >-
+  The debugger's call stack now shows every caller at the right line, including
+  the main program. Pause reports that the program stopped, breakpoints inside
+  anonymous subs stop, and a program warning is no longer reported as a stop.
+  On Windows, Pause now says that it is not supported instead of doing nothing.
+time: 2026-12-25T00:00:00Z
+custom:
+  PR: "19887"
+  Slug: call-stack-and-pause
+  Breaking: "no"
