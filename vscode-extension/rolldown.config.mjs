@@ -130,6 +130,7 @@ export default defineConfig({
         // that this pass proves parity of the bundling step alone. Minification
         // is a separate, later decision.
         minify: false,
+        comments: { legal: true, annotation: true, jsdoc: false },
         // Strict single-file output. Without this, Rolldown split a facade
         // chunk (out/commandResults.js) for a type-only `import type {...}
         // from './commandResults'` in extension.ts even though there is no
