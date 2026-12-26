@@ -30,11 +30,16 @@ pub fn create_builtins() -> HashSet<&'static str> {
 pub fn add_builtin_completions(
     completions: &mut Vec<CompletionItem>,
     context: &CompletionContext,
+    source: &str,
     builtins: &HashSet<&'static str>,
 ) {
+    // An argument list already follows the token (`pu|sh(@a, 1)`): insert the
+    // bare name, not the authored call snippet, or accepting duplicates it.
+    let argument_list_follows = super::argument_list_follows(source, context.suffix_end);
     for builtin in builtins {
         if builtin.starts_with(&context.prefix) {
-            let (insert_text, detail, documentation) = metadata::builtin_info(builtin);
+            let (authored, detail, documentation) = metadata::builtin_info(builtin);
+            let insert_text = if argument_list_follows { builtin } else { authored };
 
             completions.push(CompletionItem {
                 label: Cow::Borrowed(builtin),
@@ -100,7 +105,7 @@ mod tests {
     fn builtin_completion_uses_cataloged_metadata() -> TestResult {
         let builtins = create_builtins();
         let mut completions = Vec::new();
-        add_builtin_completions(&mut completions, &context_for("op"), &builtins);
+        add_builtin_completions(&mut completions, &context_for("op"), "", &builtins);
 
         let open = completions
             .iter()
@@ -134,7 +139,7 @@ mod tests {
     fn builtin_with_a_literal_perl_variable_stays_plaintext() -> TestResult {
         let builtins = create_builtins();
         let mut completions = Vec::new();
-        add_builtin_completions(&mut completions, &context_for("opendir"), &builtins);
+        add_builtin_completions(&mut completions, &context_for("opendir"), "", &builtins);
 
         let opendir = completions
             .iter()
@@ -152,7 +157,7 @@ mod tests {
     fn ordinary_builtin_is_plaintext() -> TestResult {
         let builtins = create_builtins();
         let mut completions = Vec::new();
-        add_builtin_completions(&mut completions, &context_for("print"), &builtins);
+        add_builtin_completions(&mut completions, &context_for("print"), "", &builtins);
 
         let print = completions
             .iter()
@@ -169,7 +174,7 @@ mod tests {
     fn builtin_completion_keeps_fallback_for_catalog_entries_without_metadata() -> TestResult {
         let builtins = create_builtins();
         let mut completions = Vec::new();
-        add_builtin_completions(&mut completions, &context_for("-r"), &builtins);
+        add_builtin_completions(&mut completions, &context_for("-r"), "", &builtins);
 
         let file_test =
             completions.iter().find(|item| item.label == "-r").ok_or("-r completion missing")?;
@@ -249,7 +254,7 @@ mod tests {
         let mut set = create_builtins();
         filter_pragma_gated(&mut set, &state);
         let mut completions = Vec::new();
-        add_builtin_completions(&mut completions, &context_for("sa"), &set);
+        add_builtin_completions(&mut completions, &context_for("sa"), "", &set);
         let say_count = completions.iter().filter(|item| item.label == "say").count();
         assert_eq!(say_count, 1, "say must appear exactly once in completions");
     }

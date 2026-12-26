@@ -199,21 +199,26 @@ pub fn get_test_more_documentation(name: &str) -> Option<(&'static str, &'static
 pub fn add_test_more_completions(
     completions: &mut Vec<CompletionItem>,
     context: &CompletionContext,
+    source: &str,
 ) {
+    // Same rule as callable items: with `(` already following the token,
+    // insert the bare name instead of the call snippet.
+    let argument_list_follows = super::argument_list_follows(source, context.suffix_end);
     for function in TEST_MORE_FUNCTIONS {
         if context.prefix.is_empty() || function.name.starts_with(&context.prefix) {
+            let insert_text = if argument_list_follows { function.name } else { function.snippet };
             completions.push(CompletionItem {
                 label: Cow::Borrowed(function.name),
                 kind: super::items::CompletionItemKind::Function,
                 detail: Some(Cow::Borrowed("Test::More")),
                 documentation: Some(Cow::Borrowed(function.description)),
-                insert_text: Some(Cow::Borrowed(function.snippet)),
+                insert_text: Some(Cow::Borrowed(insert_text)),
                 sort_text: Some(Cow::Owned(format!("2_{}", function.name))),
                 filter_text: Some(Cow::Borrowed(function.name)),
                 additional_edits: vec![],
                 text_edit_range: Some((context.prefix_start, context.suffix_end)),
                 commit_characters: None,
-                insert_text_format: InsertTextFormat::for_authored_body(function.snippet),
+                insert_text_format: InsertTextFormat::for_authored_body(insert_text),
                 label_details: None,
             });
         }

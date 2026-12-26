@@ -205,9 +205,10 @@ fn generic_prefix_is_leading_and_case_sensitive() -> Result<()> {
 #[test]
 fn mid_token_method_edit_stops_before_existing_parentheses() -> Result<()> {
     let mut client = start(&format!("{DOG}my $answer = $dog->speak();"))?;
-    // Geometry only: existing-parentheses normalization remains unresolved.
+    // The edit replaces the whole `speak` token and, because `()` already
+    // follows it, inserts the bare name so the call is not doubled (#18438).
     let items = complete(&mut client, json!("mid-token"), 6, 21)?;
-    assert_edit(item(&items, "speak")?, 6, 19, 24, "speak()")?;
+    assert_edit(item(&items, "speak")?, 6, 19, 24, "speak")?;
     ensure!(items.len() == 1, "expected only the speak result in this fixture: {items:?}");
     finish(client)
 }
