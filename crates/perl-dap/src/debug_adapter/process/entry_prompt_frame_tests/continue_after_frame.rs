@@ -452,6 +452,23 @@ fn output_reader_partial_line_cannot_authorize_a_pending_entry() -> TestResult {
 }
 
 #[test]
+fn output_reader_partial_line_location_counts_only_while_running() -> TestResult {
+    let mut live = Live::start(ResumeMode::Continue, false)?;
+    let first_stop = format!("  DB<1> {}\n", live.location());
+    assert_one_breakpoint_stop(&live.stops_after(&first_stop)?, "first stop");
+    live.assert_line_five(None)?;
+    // The stop reset the resume mode, which would reject the record by itself.
+    // Restore a resumed mode so only the Stopped state can reject it.
+    {
+        let mut guard = lock_or_recover(&live.adapter.session, "live_fixture");
+        guard.as_mut().ok_or("session lost")?.last_resume_mode = ResumeMode::Continue;
+    }
+    let stops = live.stops_after(".  DB<2> main::(/tmp/unrelated.pl:999):\n")?;
+    assert_eq!(stops, Vec::<Value>::new());
+    live.assert_line_five(None)
+}
+
+#[test]
 fn output_reader_partial_line_before_begin_preserves_the_visible_frame() -> TestResult {
     const FORGED: &str = "main::(/tmp/unrelated.pl:999):";
     let budget = Duration::from_secs(3);
