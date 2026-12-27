@@ -78,7 +78,8 @@ fn snapshot_code_actions_for_open_call_unfiltered_and_filtered() -> TestResult {
     let mut harness = LspHarness::new();
     harness.initialize(None)?;
 
-    let uri = "file:///code-actions-snapshot.pl";
+    // A missing package in a module keeps the quick fix in the unfiltered snapshot.
+    let uri = "file:///code-actions-snapshot.pm";
     harness.open_document(
         uri,
         r#"use strict;

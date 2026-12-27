@@ -548,7 +548,9 @@ fn apply_extract_workspace_edit(
             ))
         })
         .collect::<Result<Vec<(usize, usize, String)>, Box<dyn std::error::Error>>>()?;
-    changes.sort_by_key(|change| std::cmp::Reverse(change.0));
+    // Apply equal-offset insertions backwards to preserve their wire order.
+    changes.sort_by_key(|change| change.0);
+    changes.reverse();
     let mut edited = source.to_string();
     for (start, end, replacement) in &changes {
         edited.replace_range(*start..*end, replacement);
@@ -565,6 +567,103 @@ fn run_perl(source: &str) -> Result<std::process::Output, Box<dyn std::error::Er
         .spawn()?;
     perl.stdin.take().ok_or("Missing perl stdin")?.write_all(source.as_bytes())?;
     Ok(perl.wait_with_output()?)
+}
+
+/// A required `.pl` file inherits the caller's package (#19162). Adding
+/// `package main;` still parses but moves the subroutine out of that namespace.
+#[test]
+fn pl200_preserves_required_script_namespace() -> Result<(), Box<dyn std::error::Error>> {
+    let server = start_lsp_server();
+    initialize_lsp(&server);
+    let source = "sub helper { return 42; }\n1;\n";
+    let open_and_pull = |uri: &str| {
+        send_notification(
+            &server,
+            json!({
+                "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "languageId": "perl", "version": 1, "text": source}}
+            }),
+        );
+        send_request(
+            &server,
+            json!({
+                "jsonrpc": "2.0", "method": "textDocument/diagnostic",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+        )
+    };
+    let request = |uri: &str, diagnostics: serde_json::Value| {
+        send_request(
+            &server,
+            json!({
+                "jsonrpc": "2.0", "method": "textDocument/codeAction",
+                "params": {"textDocument": {"uri": uri},
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                    "context": {"diagnostics": diagnostics, "only": ["quickfix", "source.fixAll"]}}
+            }),
+        )
+    };
+
+    // Identical source in a module still gets a real PL200 and the direct fix.
+    let module = "file:///Helper.pm";
+    let report = open_and_pull(module);
+    let pl200 = report["result"]["items"]
+        .as_array()
+        .ok_or("missing module diagnostics")?
+        .iter()
+        .find(|d| d["code"] == "PL200")
+        .ok_or("missing PL200")?;
+    let response = request(module, json!([]));
+    let fix = response["result"]
+        .as_array()
+        .ok_or("missing module actions")?
+        .iter()
+        .find(|a| a["kind"] == "quickfix" && a["title"] == "Add 'package main;' declaration")
+        .ok_or("missing module fix")?;
+    assert_eq!(
+        apply_extract_workspace_edit(source, fix, module)?.0,
+        format!("package main;\n{source}")
+    );
+
+    let script = "file:///helper.pl";
+    let report = open_and_pull(script);
+    let items = report["result"]["items"].as_array().ok_or("missing script diagnostics")?;
+    assert!(items.iter().all(|d| d["code"] != "PL200"), "{items:?}");
+    let mut alias = pl200.clone();
+    alias["code"] = json!("Perl::Critic::Policy::PL200");
+    let dir = tempfile::tempdir()?;
+    let check = |text: &str| -> std::io::Result<()> {
+        std::fs::write(dir.path().join("helper.pl"), text)?;
+        let output = Command::new("perl")
+            .current_dir(dir.path())
+            .args(["-e", "package Host; require './helper.pl'; print helper();"])
+            .output()?;
+        assert!(output.status.success(), "{text}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, b"42", "{text}");
+        Ok(())
+    };
+    check(source)?;
+    for context in [json!([]), json!(items), json!([pl200]), json!([alias])] {
+        let response = request(script, context);
+        let actions = response["result"].as_array().ok_or("missing script actions")?;
+        let mut direct = false;
+        let mut aggregate = false;
+        for action in actions.iter().filter(|a| a.get("edit").is_some()) {
+            let (edited, _) = apply_extract_workspace_edit(source, action, script)?;
+            check(&edited)?;
+            assert!(!edited.contains("package main;"), "{action:?}");
+            if action["kind"] == "source.fixAll" {
+                assert_eq!(edited, format!("use strict;\nuse warnings;\n{source}"));
+                aggregate = true;
+            } else {
+                direct |=
+                    action["kind"] == "quickfix" && edited == format!("use strict;\n{source}");
+            }
+        }
+        assert!(direct && aggregate, "missing pragma or aggregate: {actions:?}");
+    }
+    shutdown_and_exit(&server);
+    Ok(())
 }
 
 /// Test extract subroutine refactoring
@@ -836,13 +935,13 @@ print "test\n";
     Ok(())
 }
 
-/// Test multiple code action kinds available for the same selection
+/// A module missing its package offers a PL200 quick fix alongside the refactor.
 #[test]
 fn test_multiple_code_action_kinds() -> Result<(), Box<dyn std::error::Error>> {
     let server = start_lsp_server();
     initialize_lsp(&server);
 
-    let uri = "file:///test.pl";
+    let uri = "file:///test.pm";
     send_notification(
         &server,
         json!({
@@ -895,14 +994,14 @@ open(my $fh, '<', 'data.txt');
     Ok(())
 }
 
-/// Test that context.only filters code actions to the requested kind family
+/// Filtering the same module to refactors with `context.only` must exclude its PL200 fix.
 #[test]
 fn test_context_only_filters_to_requested_code_action_kinds()
 -> Result<(), Box<dyn std::error::Error>> {
     let server = start_lsp_server();
     initialize_lsp(&server);
 
-    let uri = "file:///test.pl";
+    let uri = "file:///test.pm";
     send_notification(
         &server,
         json!({
