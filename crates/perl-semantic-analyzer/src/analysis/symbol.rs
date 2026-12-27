@@ -538,6 +538,7 @@ fn canonical_dancer2_route_admission(node: &Node) -> HashSet<(String, u32)> {
 /// whose version is read and accepted. A consumer without one uses this set
 /// to keep showing the routes from source, so what the outline lists never
 /// depends on the installed Dancer2 (#19942).
+/// These source spans let users navigate from the outline to each route.
 #[must_use]
 pub fn source_admitted_dancer2_route_declarations(
     node: &Node,
