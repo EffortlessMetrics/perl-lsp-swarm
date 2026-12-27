@@ -109,6 +109,64 @@ fn git_discovery_expands_tracked_symlinked_library_directory() -> TestResult {
     Ok(())
 }
 
+/// Rules inside a linked library apply there with Git's own precedence, also
+/// behind a second link. Rules written for the workspace root do not move into it.
+#[cfg(unix)]
+#[test]
+fn git_discovery_applies_gitignore_files_inside_a_linked_library() -> TestResult {
+    if !git_available() {
+        return Ok(());
+    }
+
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    let shared = root.join("shared");
+    let library = shared.as_path();
+    fs::create_dir_all(library)?;
+    fs::write(library.join(".gitignore"), "/build/\n*_local.pm\nModule.pm/\n")?;
+    create_file(library, "Module.pm")?;
+    create_file(library, "build/Generated.pm")?;
+    create_file(library, "lib/build/Real.pm")?;
+    create_file(library, "lib/Db_local.pm")?;
+    fs::create_dir_all(library.join("keep"))?;
+    fs::write(library.join("keep/.gitignore"), "!Db_local.pm\n")?;
+    create_file(library, "keep/Db_local.pm")?;
+    create_file(library, "Anchored.pm")?;
+    create_file(library, "inner/Inner.pm")?;
+    create_file(library, "inner/Secret.pm")?;
+    fs::write(library.join("inner/.gitignore"), "Secret.pm\n")?;
+    std::os::unix::fs::symlink(library.join("inner"), library.join("again"))?;
+
+    run_git(root, &["init", "--quiet"])?;
+    fs::create_dir_all(root.join(".git/info"))?;
+    fs::write(root.join(".git/info/exclude"), "/Anchored.pm\n")?;
+    std::os::unix::fs::symlink(library, root.join("linked_lib"))?;
+    run_git(root, &["add", "linked_lib"])?;
+
+    let result = discover_perl_files(root);
+
+    assert_eq!(result.method, DiscoveryMethod::Git);
+    let found = |name: &str| result.files.iter().any(|path| path.ends_with(name));
+    for kept in [
+        "linked_lib/Module.pm",
+        "linked_lib/lib/build/Real.pm",
+        "linked_lib/keep/Db_local.pm",
+        "linked_lib/Anchored.pm",
+        "linked_lib/again/Inner.pm",
+    ] {
+        assert!(found(kept), "{kept} should be discovered: {:?}", result.files);
+    }
+    for hidden in [
+        "linked_lib/build/Generated.pm",
+        "linked_lib/lib/Db_local.pm",
+        "linked_lib/again/Secret.pm",
+    ] {
+        assert!(!found(hidden), "{hidden} should be ignored");
+    }
+
+    Ok(())
+}
+
 #[test]
 fn git_discovery_excludes_gitignored_perl_files() -> TestResult {
     if !git_available() {
