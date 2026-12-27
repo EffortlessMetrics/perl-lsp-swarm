@@ -1,5 +1,6 @@
-//! Regression tests for #19838: go-to-definition on a `use` line opens the copy
-//! Perl would load for the calling file, spelled as the client opened it.
+//! Regression tests for #19838: go-to-definition and the document link on a `use`
+//! line open the copy Perl would load for the calling file, spelled as the client
+//! opened it.
 
 mod support;
 
@@ -86,6 +87,26 @@ impl Session {
             })
             .collect()
     }
+
+    /// Target, relative to the root, of the only document link in `source`.
+    fn link_target(
+        &mut self,
+        relative: &str,
+        source: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let uri = self.workspace.uri(relative);
+        self.harness.open(&uri, source)?;
+        self.harness.barrier();
+        let links = self.harness.document_links(&uri)?;
+        let [link] = links.as_array().ok_or("document links are not an array")?.as_slice() else {
+            return Err(format!("expected one document link, got {links}").into());
+        };
+        let resolved = self.harness.resolve_document_link(link.clone())?;
+        let target = resolved["target"].as_str().ok_or("resolved link without target")?;
+        let root = self.workspace.uri("");
+        let root = root.trim_end_matches('/');
+        Ok(target.strip_prefix(root).unwrap_or(target).trim_start_matches('/').to_string())
+    }
 }
 
 /// The `use` line opens the copy Perl would load, even when another folder's `lib` comes first or a shadowed copy is open in a tab.
@@ -121,6 +142,29 @@ fn use_line_opens_the_callers_own_copy() -> TestResult {
     let old_uri = session.workspace.uri("B/old/Foo/Util.pm");
     session.harness.open(&old_uri, &old)?;
     assert_eq!(session.definition("B/two.pl", USE_LINE)?, own);
+    Ok(())
+}
+
+/// The clickable link on a `use` line opens the copy in the folder of the document
+/// that holds the link, whichever folder comes first and whichever copy is open.
+#[test]
+fn use_line_link_opens_the_callers_own_copy() -> TestResult {
+    let copy_b = module("Foo::Util", 4);
+    let mut session = Session::start(
+        &["A", "B"],
+        &[
+            ("A/.perl-lsp.toml", &config(&["lib"])),
+            ("A/lib/Foo/Util.pm", &module("Foo::Util", 2)),
+            ("B/.perl-lsp.toml", &config(&["lib"])),
+            ("B/lib/Foo/Util.pm", &copy_b),
+        ],
+    )?;
+    assert_eq!(session.link_target("B/one.pl", USE_LINE)?, "B/lib/Foo/Util.pm");
+
+    let open = session.workspace.uri("B/lib/Foo/Util.pm");
+    session.harness.open(&open, &copy_b)?;
+    assert_eq!(session.link_target("B/two.pl", USE_LINE)?, "B/lib/Foo/Util.pm");
+    assert_eq!(session.link_target("A/one.pl", USE_LINE)?, "A/lib/Foo/Util.pm");
     Ok(())
 }
 

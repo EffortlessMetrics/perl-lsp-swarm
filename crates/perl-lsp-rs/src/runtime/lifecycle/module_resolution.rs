@@ -959,36 +959,11 @@ impl LspServer {
         None
     }
 
-    /// Resolve a module name to a file path URI
+    /// Resolve a module name with no calling document.
     ///
-    /// ## Resolution Precedence Order (deterministic)
-    ///
-    /// The resolution follows a strict precedence order designed for optimal
-    /// developer experience and predictable behavior:
-    ///
-    /// 1. **Open Documents** (fastest path)
-    ///    - Already-opened documents are checked first
-    ///    - This ensures edits in progress take precedence
-    ///
-    /// 2. **Workspace Folders** (in initialization order)
-    ///    - Folders are searched in the order they were added
-    ///    - For each folder, configured include_paths are searched
-    ///    - This respects multi-root workspace priority
-    ///
-    /// 3. **Configured Include Paths** (user-specified)
-    ///    - Custom paths from workspace configuration
-    ///    - Relative paths are resolved against each workspace folder
-    ///
-    /// 4. **Interpreter startup `@INC`** (opt-in only)
-    ///    - Disabled by default (network filesystem concern)
-    ///    - Enable via `workspace.useSystemInc: true` in settings
-    ///    - Filtered to exclude `.` (current directory) for security
-    ///    - Distinct from `PERL5LIB`, which is governed by
-    ///      `workspace.usePerl5lib` and merged with `includePaths` (see #8493).
-    ///
-    /// ## Performance Characteristics
-    /// - Timeout: Configurable (default 50ms) to prevent blocking
-    /// - Returns None on timeout, allowing graceful degradation
+    /// Production callers know their document and must pass it, because the
+    /// caller's workspace folder decides which copy of a module wins (#19838).
+    #[cfg(test)]
     pub(crate) fn resolve_module_to_path(&self, module_name: &str) -> Option<String> {
         self.resolve_module_to_path_with_doc(module_name, None, None)
     }
@@ -996,8 +971,32 @@ impl LspServer {
     /// Resolve a module name to a file path URI, with optional document context for `use lib` wiring.
     ///
     /// `doc_text` is scanned for `use lib` statements; matched paths are prepended to
-    /// the include list for this call only. `doc_uri` enables FindBin resolution against
-    /// the document's directory.
+    /// the include list for this call only. `doc_uri` selects the caller's workspace
+    /// folder and enables FindBin resolution against the document's directory.
+    ///
+    /// ## Resolution Precedence Order (deterministic)
+    ///
+    /// 1. **The caller's own workspace folder**
+    ///    - Searched along all effective include roots, ignoring open documents
+    ///    - Without a `doc_uri` in a workspace folder, the first folder is used
+    ///
+    /// 2. **Open Documents**
+    ///    - Only when step 1 finds no file, such as for an unsaved new module
+    ///
+    /// 3. **Workspace Folders** (in initialization order)
+    ///    - Relative include paths are resolved against each workspace folder
+    ///
+    /// The effective include roots are the configured include paths, `PERL5LIB`,
+    /// lexical `use lib` paths and, opt-in only, interpreter startup `@INC`:
+    /// - Startup `@INC` is disabled by default (network filesystem concern)
+    /// - Enable via `workspace.useSystemInc: true` in settings
+    /// - Filtered to exclude `.` (current directory) for security
+    /// - Distinct from `PERL5LIB`, which is governed by
+    ///   `workspace.usePerl5lib` and merged with `includePaths` (see #8493).
+    ///
+    /// ## Performance Characteristics
+    /// - Timeout: Configurable (default 50ms) per pass to prevent blocking
+    /// - Returns None on timeout, allowing graceful degradation
     pub(crate) fn resolve_module_to_path_with_doc(
         &self,
         module_name: &str,
