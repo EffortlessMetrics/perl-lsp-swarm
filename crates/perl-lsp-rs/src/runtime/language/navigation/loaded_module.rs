@@ -8,6 +8,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use perl_parser_core::ast::{Node, NodeKind};
+
+use crate::runtime::Parser;
 use crate::runtime::lifecycle::inc_context::RequestIncContext;
 use crate::runtime::{LspServer, source_path_from_uri};
 
@@ -56,10 +59,10 @@ impl<'a> LoadedModuleSelector<'a> {
     ///
     /// Unlike a sub, `@ISA` does not belong to one file: a script that reopens
     /// a package it loaded adds to, or replaces, the parents set by the module.
-    /// The two are joined only when the include roots name the module file and
-    /// the calling file is not itself a copy of that module. Otherwise the
-    /// calling file answers alone, and another file in index order is used only
-    /// when it declares no parents.
+    /// The two are joined only when the calling file itself loads the package,
+    /// the include roots name the module file, and the calling file is not a
+    /// copy of that module. Otherwise the calling file answers alone, and
+    /// another file is used only when it declares no parents.
     pub(super) fn parent_sources(&self, package: &str, candidate_uris: &[&str]) -> Vec<Vec<usize>> {
         let calling_file = self.in_calling_file(candidate_uris);
         let single_file = candidate_uris.iter().all(|uri| Some(uri) == candidate_uris.first());
@@ -68,8 +71,12 @@ impl<'a> LoadedModuleSelector<'a> {
         if let (Some(calling), Some(module)) = (calling_file, module_file)
             && candidate_uris.get(calling) != candidate_uris.get(module)
             && !self.calling_file_is_a_copy_of(package)
+            && let Some(order) = LoadOrder::find(self.inc_context.doc_text(), package)
         {
-            return vec![vec![module, calling]];
+            return vec![match order {
+                LoadOrder::ModuleFirst => vec![module, calling],
+                LoadOrder::CallingFileFirst => vec![calling, module],
+            }];
         }
         let calling_uri = calling_file.and_then(|index| candidate_uris.get(index));
         let other = module_file
@@ -138,6 +145,106 @@ impl<'a> LoadedModuleSelector<'a> {
         }
         locations
     }
+}
+
+/// Whether a file that loads a package and also declares it sets that package's
+/// parents after the module does, or before.
+#[derive(Clone, Copy)]
+enum LoadOrder {
+    ModuleFirst,
+    CallingFileFirst,
+}
+
+impl LoadOrder {
+    /// `None` when `source` does not load `package` by name.
+    fn find(source: &str, package: &str) -> Option<Self> {
+        let ast = Parser::new(source).parse().ok()?;
+        let mut scan = LoadScan { package, loaded: None, parents: None };
+        scan.visit(&ast, &mut false, Phase::Run);
+        let loaded = scan.loaded?;
+        Some(match scan.parents {
+            Some(parents) if parents < loaded => Self::CallingFileFirst,
+            _ => Self::ModuleFirst,
+        })
+    }
+}
+
+/// Perl finishes every `use` and `BEGIN` before it runs ordinary statements.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    Compile,
+    Run,
+}
+
+/// Finds when a file first loads `package` and first gives it parents, each as
+/// the phase and then the position in the file.
+struct LoadScan<'a> {
+    package: &'a str,
+    loaded: Option<(Phase, usize)>,
+    parents: Option<(Phase, usize)>,
+}
+
+impl LoadScan<'_> {
+    fn visit(&mut self, node: &Node, in_package: &mut bool, phase: Phase) {
+        let start = node.location.start;
+        match &node.kind {
+            NodeKind::Package { name, block, .. } => {
+                let mut inside = name == self.package;
+                if inside {
+                    // `@ISA` changes and `extends` run no earlier than this.
+                    note_earliest(&mut self.parents, (phase, start));
+                }
+                match block {
+                    Some(block) => self.visit(block, &mut inside, phase),
+                    None => *in_package = inside,
+                }
+            }
+            NodeKind::Use { module, args, .. } => {
+                let sets_parents = matches!(module.as_str(), "parent" | "base");
+                if sets_parents && *in_package {
+                    note_earliest(&mut self.parents, (Phase::Compile, start));
+                }
+                if module == self.package || (sets_parents && loads_parent(args, self.package)) {
+                    note_earliest(&mut self.loaded, (Phase::Compile, start));
+                }
+            }
+            NodeKind::FunctionCall { name, args } if name == "require" => {
+                let loads = args.first().is_some_and(|arg| match &arg.kind {
+                    NodeKind::Identifier { name } => name == self.package,
+                    NodeKind::String { value, .. } => {
+                        value.trim_matches(['\'', '"'])
+                            == perl_module::module_name_to_path(self.package)
+                    }
+                    _ => false,
+                });
+                if loads {
+                    note_earliest(&mut self.loaded, (phase, start));
+                }
+            }
+            NodeKind::PhaseBlock { phase: name, block, .. } => {
+                let phase = if name == "BEGIN" { Phase::Compile } else { phase };
+                self.visit(block, &mut in_package.clone(), phase);
+            }
+            NodeKind::Block { .. } => {
+                // A `package` statement lasts until the end of its block.
+                let mut in_package = *in_package;
+                node.for_each_child(|child| self.visit(child, &mut in_package, phase));
+            }
+            _ => node.for_each_child(|child| self.visit(child, in_package, phase)),
+        }
+    }
+}
+
+fn note_earliest(earliest: &mut Option<(Phase, usize)>, found: (Phase, usize)) {
+    *earliest = Some(earliest.map_or(found, |known| known.min(found)));
+}
+
+/// Whether `use parent` or `use base` with these arguments loads `package`.
+fn loads_parent(args: &[String], package: &str) -> bool {
+    let mut names = args.iter().flat_map(|arg| {
+        arg.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | ':' | '-')))
+    });
+    names.clone().all(|name| name != "-norequire") && names.any(|name| name == package)
 }
 
 /// Match through symlinks, `..` components and Windows path aliases, which make

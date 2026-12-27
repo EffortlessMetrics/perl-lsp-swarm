@@ -162,17 +162,30 @@ impl LspServer {
 
     /// The file a module link in the open document at `base_uri` leads to,
     /// given the `use lib` and `no lib` lines above the link.
+    ///
+    /// The document may have changed since the link was sent, so the link is
+    /// looked up again in the current text. `None` when it can't be told apart
+    /// from other links to the module there.
     fn resolve_linked_module(
         &self,
         module_name: &str,
         base_uri: &str,
         link: &Value,
     ) -> Option<String> {
-        let start = link.pointer("/range/start")?;
+        let text = self.snapshot_user_answer_text(base_uri)?.text;
+        let mut links = crate::document_links::compute_links(base_uri, &text, &[]);
+        links.retain(|current| {
+            current.pointer("/data/module").and_then(Value::as_str) == Some(module_name)
+        });
+        let current = links
+            .iter()
+            .find(|current| current["range"] == link["range"])
+            .or(if links.len() == 1 { links.first() } else { None })?;
+        let start = current.pointer("/range/start")?;
         let line = u32::try_from(start.get("line")?.as_u64()?).ok()?;
         let character = u32::try_from(start.get("character")?.as_u64()?).ok()?;
-        let text = self.snapshot_user_answer_text(base_uri)?.text;
-        let offset = self.position_to_offset(&text, line, character);
+        let offset = perl_parser::position::LineStartsCache::new(&text)
+            .position_to_offset(&text, line, character);
         self.resolve_module_to_path_with_doc_at_offset(
             module_name,
             Some(&text),

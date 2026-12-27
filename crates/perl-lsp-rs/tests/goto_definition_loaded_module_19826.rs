@@ -327,6 +327,52 @@ fn parents_added_by_the_script_follow_the_modules_own() -> TestResult {
     Ok(())
 }
 
+/// Parents are searched in the order Perl adds them. A `use parent` above the
+/// line that loads the module runs first; `push @ISA` waits for every `use`.
+#[test]
+fn parents_added_before_the_module_loads_come_first() -> TestResult {
+    let (base, extra) = (target("ws/lib/Base.pm", 1), target("ws/lib/Extra.pm", 3));
+    for (above, expected) in [
+        ("{ package Mid; use parent 'Extra'; }\nuse Mid;", &extra),
+        ("package Mid { use parent 'Extra'; }\nuse Mid;", &extra),
+        ("{ package Mid; use parent 'Extra'; }\nuse parent 'Mid';", &extra),
+        ("use base 'Mid';\n{ package Mid; use parent 'Extra'; }", &base),
+        ("require Mid;\n{ package Mid; use parent 'Extra'; }", &extra),
+        ("{ package Mid; our @ISA; push @ISA, 'Extra'; }\nrequire 'Mid.pm';", &extra),
+        ("{ package Mid; our @ISA; push @ISA, 'Extra'; }\nuse Mid;", &base),
+        ("{ package Mid; our @ISA; push @ISA, 'Extra'; }\nBEGIN { require Mid; }", &base),
+        ("require Mid;\n{ package Mid; our @ISA; push @ISA, 'Extra'; }", &base),
+    ] {
+        let caller = format!("{above}\nMid->marker();\n");
+        assert_eq!(&reopened_mid("ws/script.pl", &caller, "marker")?, expected, "{caller}");
+        // Whichever comes first, the parents from the other file still count.
+        for (method, path, line) in
+            [("base_only", "ws/lib/Base.pm", 2), ("extra_only", "ws/lib/Extra.pm", 4)]
+        {
+            let caller = format!("{above}\nMid->{method}();\n");
+            let found = reopened_mid("ws/script.pl", &caller, method)?;
+            assert_eq!(found, target(path, line), "{caller}");
+        }
+    }
+    Ok(())
+}
+
+/// A script that declares a package without loading the module of that name
+/// runs with its own parents only.
+#[test]
+fn a_package_the_script_never_loads_keeps_only_its_own_parents() -> TestResult {
+    for unloaded in [
+        "{ package Mid; use parent 'Extra'; }",
+        "package Mid; use parent -norequire, 'Extra'; package main;",
+        "use parent -norequire, 'Mid';\n{ package Mid; use parent 'Extra'; }",
+    ] {
+        let caller = format!("{unloaded}\nMid->marker();\n");
+        let found = reopened_mid("ws/script.pl", &caller, "marker")?;
+        assert_eq!(found, target("ws/lib/Extra.pm", 3), "{caller}");
+    }
+    Ok(())
+}
+
 /// Assigning `@ISA` in the script replaces the module's parents.
 #[test]
 fn parents_assigned_by_the_script_replace_the_modules_own() -> TestResult {

@@ -107,7 +107,12 @@ impl Session {
         let [link] = links.as_array().ok_or("document links are not an array")?.as_slice() else {
             return Err(format!("expected one document link, got {links}").into());
         };
-        let resolved = self.harness.resolve_document_link(link.clone())?;
+        self.resolve(link.clone())
+    }
+
+    /// Where `link` leads, relative to the root.
+    fn resolve(&mut self, link: Value) -> Result<String, Box<dyn std::error::Error>> {
+        let resolved = self.harness.resolve_document_link(link)?;
         let target = resolved["target"].as_str().ok_or("resolved link without target")?;
         let root = self.workspace.uri("");
         let root = root.trim_end_matches('/');
@@ -202,6 +207,39 @@ fn use_line_link_follows_use_lib() -> TestResult {
         }
         let open = session.workspace.uri("ws/t/lib/Foo/Util.pm");
         session.harness.open(&open, &test_copy)?;
+    }
+    Ok(())
+}
+
+/// A link sent before an edit follows its `use` line to where it is now.
+#[test]
+fn use_line_link_survives_an_edit_above_it() -> TestResult {
+    let mut session = Session::start(
+        &["ws"],
+        &[
+            ("ws/.perl-lsp.toml", &config(&["lib"])),
+            ("ws/lib/Foo/Util.pm", &module("Foo::Util", 2)),
+            ("ws/t/lib/Foo/Util.pm", &module("Foo::Util", 4)),
+        ],
+    )?;
+    let uri = session.workspace.uri("ws/t/edited.t");
+    session.harness.open(&uri, "use lib 't/lib';\nuse Foo::Util;\n")?;
+    session.harness.barrier();
+    let links = session.harness.document_links(&uri)?;
+    let link = links.get(0).ok_or("no document link")?.clone();
+    for (version, edited, expected) in [
+        (2, "use lib 't/lib';\n# added\nno lib 't/lib';\nuse Foo::Util;\n", "ws/lib/Foo/Util.pm"),
+        (3, "# added\n\nuse lib 't/lib';\nuse Foo::Util;\n", "ws/t/lib/Foo/Util.pm"),
+    ] {
+        session.harness.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": {"uri": uri, "version": version},
+                "contentChanges": [{"text": edited}]
+            }),
+        );
+        session.harness.barrier();
+        assert_eq!(session.resolve(link.clone())?, expected, "{edited}");
     }
     Ok(())
 }
