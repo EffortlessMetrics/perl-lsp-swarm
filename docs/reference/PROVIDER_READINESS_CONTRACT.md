@@ -47,6 +47,12 @@ name may belong to another package (`Other::name`, `$object->name`).
 This matrix is authoritative. Deviation requires a comment explaining why the
 provider's policy differs from its timing class.
 
+Pull diagnostics (`textDocument/diagnostic`) answer from the open file while a scan
+runs, without the checks that need the whole project, and the scan's end sends
+`workspace/diagnostic/refresh`. A client without `refreshSupport` waits briefly
+instead, because nothing would replace its first report. `workspace/diagnostic`
+also waits briefly.
+
 ---
 
 ## Shared API shape (proposed in #3099)

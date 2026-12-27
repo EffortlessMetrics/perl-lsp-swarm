@@ -152,6 +152,8 @@ impl LspServer {
             #[cfg(feature = "workspace")]
             indexing_in_progress: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "workspace")]
+            diagnostics_pulled_during_scan: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "workspace")]
             indexing_rescan_pending: Arc::new(AtomicBool::new(false)),
             indexing_transition_lock: Arc::new(Mutex::new(())),
             #[cfg(any(test, feature = "expose_lsp_test_api"))]
@@ -375,6 +377,8 @@ impl LspServer {
             #[cfg(feature = "workspace")]
             indexing_in_progress: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "workspace")]
+            diagnostics_pulled_during_scan: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "workspace")]
             indexing_rescan_pending: Arc::new(AtomicBool::new(false)),
             indexing_transition_lock: Arc::new(Mutex::new(())),
             #[cfg(any(test, feature = "expose_lsp_test_api"))]
@@ -524,6 +528,8 @@ impl LspServer {
             use_lib_hir_cache: Arc::new(Mutex::new(UseLibHirCache::default())),
             #[cfg(feature = "workspace")]
             indexing_in_progress: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "workspace")]
+            diagnostics_pulled_during_scan: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "workspace")]
             indexing_rescan_pending: Arc::new(AtomicBool::new(false)),
             indexing_transition_lock: Arc::new(Mutex::new(())),

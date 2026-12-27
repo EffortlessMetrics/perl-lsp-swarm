@@ -707,6 +707,17 @@ const OWNERSHIP: &[OwnershipRow] = &[
         false,
         "#8388"
     ),
+    // #19988: set by a pull answered during a scan, taken by the scan guard once it
+    // settles with no rescan queued; same index-task ownership as its siblings (#8388).
+    row!(
+        "diagnostics_pulled_during_scan",
+        RuntimeServices,
+        "Arc<AtomicBool>",
+        "index task terminal without a queued rescan / runtime shutdown",
+        "workspace generation",
+        false,
+        "#8388"
+    ),
     row!(
         "indexing_rescan_pending",
         RuntimeServices,
