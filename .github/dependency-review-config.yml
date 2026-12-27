@@ -33,6 +33,12 @@ allow-licenses:
   - CC0-1.0
   - Zlib
   - CDLA-Permissive-2.0
+  # Blue Oak Model License 1.0.0: OSI-approved and permissive, with copyright
+  # and patent grants. Recipients must be able to get the license text or a
+  # link to it. Used by npm packages in the VS Code extension's runtime (tar,
+  # minimatch) and development dependencies; no Rust crate needs it, so
+  # deny.toml does not list it.
+  - BlueOak-1.0.0
   # Development publishing tooling only (ovsx, Eclipse's own Open VSX CLI):
   # never linked into or distributed with the product. ovsx@1.0.2 already
   # carried EPL-2.0; the bump only made the delta gate see the license.
