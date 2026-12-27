@@ -1398,8 +1398,8 @@
     "check:openvsx": "npm exec --offline --no -- ovsx --version"
   },
   "dependencies": {
-    "tar": "^7.5.22",
-    "vscode-languageclient": "^10.1.2",
+    "tar": "^8.1.7",
+    "vscode-languageclient": "^12.0.0",
     "yauzl": "^3.4.0"
   },
   "overrides": {
