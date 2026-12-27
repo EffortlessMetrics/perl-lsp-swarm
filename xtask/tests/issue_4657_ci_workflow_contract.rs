@@ -747,12 +747,25 @@ fn windows_platform_smoke_can_finish_and_keep_its_log() -> Result<(), Box<dyn st
         .and_then(|step| step.get("run"))
         .and_then(Value::as_str)
         .ok_or("the integration step has no command")?;
-    assert!(
-        every_other_test.contains("--features $group.Name @targets")
-            && every_other_test.contains("-contains 'test'")
-            && every_other_test.contains("-contains 'bin'"),
-        "Cargo silently skips targets whose required-features are off; run those too"
-    );
+    // Cargo skips a target whose required-features are off, and a test file
+    // under a crate-level feature cfg passes empty. Both must run with their
+    // features, and neither may count when it ran no tests.
+    for needle in [
+        "$target.'required-features'",
+        r"^#!\[cfg\(",
+        r#"--features $features "--$($target.kind[0])" $target.name"#,
+        "'^running [1-9]'",
+        "$env:WINDOWS_TEST_CRATE -eq 'perl-parser' -and $sentinel -ne 1",
+    ] {
+        assert!(every_other_test.contains(needle), "feature-gated tests can pass unrun: {needle}");
+    }
+    // The run requires this test exactly once, so it has to stay where it is.
+    let sentinel = "continued_read_failure_is_counted_and_reported";
+    assert!(every_other_test.contains(&format!("'^test {sentinel} '")));
+    let harness =
+        fs::read_to_string(project_root()?.join("crates/perl-parser/tests/perl_parse_cli.rs"))?;
+    assert!(harness.starts_with("#![cfg(feature = \"cli\")]"));
+    assert_eq!(harness.matches(&format!("fn {sentinel}()")).count(), 1);
     Ok(())
 }
 

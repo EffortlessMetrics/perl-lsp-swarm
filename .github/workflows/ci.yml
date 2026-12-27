@@ -591,17 +591,41 @@ jobs:
           cargo test -p $env:WINDOWS_TEST_CRATE --locked --bins --tests --no-fail-fast
           $failed = $LASTEXITCODE -ne 0
           # Cargo skips a target whose required-features are off without saying
-          # so. Run those separately, so the tests above keep the default build.
+          # so, and a test file under `#![cfg(feature = "...")]` passes with no
+          # tests. Run both kinds again with their features, one at a time, so
+          # the tests above keep the default build and none can pass empty.
           $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $package = $metadata.packages | Where-Object name -eq $env:WINDOWS_TEST_CRATE
-          $gated = $package.targets | Where-Object { $_.test -and ($_.kind -contains 'test' -or $_.kind -contains 'bin') } | Where-Object {
-            $_.'required-features' | Where-Object { $_ -notin $package.features.default }
+          $enabled = @('default')
+          for ($i = 0; $i -lt $enabled.Count; $i++) {
+            $enabled += @($package.features.($enabled[$i]) | Where-Object { $_ -and $_ -notin $enabled })
           }
-          foreach ($group in $gated | Group-Object { $_.'required-features' -join ',' }) {
-            $targets = $group.Group | ForEach-Object { "--$($_.kind[0])", $_.name }
-            cargo test -p $env:WINDOWS_TEST_CRATE --locked --features $group.Name @targets --no-fail-fast
-            if ($LASTEXITCODE -ne 0) { $failed = $true }
+          # Too slow for CI, may hang, quarantined, needs --no-default-features.
+          $optIn = 'stress-tests', 'crash-repros', 'lsp-extras', 'current-upstream'
+          $sentinel = 0
+          foreach ($target in $package.targets | Where-Object { $_.test -and ($_.kind[0] -in 'test', 'bin') }) {
+            $gates = [regex]::Matches((Get-Content -Raw $target.src_path), '(?m)^#!\[cfg\([^\]]*\)\]').Value -replace 'not\([^()]*\)', ''
+            $needs = @($target.'required-features') + @([regex]::Matches("$gates", 'feature = "([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+            $needs = @($needs | Where-Object { $_ -and $_ -notin $enabled } | Sort-Object -Unique)
+            if ($needs.Count -eq 0) { continue }
+            $features = $needs -join ','
+            if ($needs | Where-Object { $_ -in $optIn }) {
+              Write-Output "::notice::$($target.name) was not run: it needs the opt-in feature $features"
+              continue
+            }
+            cargo test -p $env:WINDOWS_TEST_CRATE --locked --features $features "--$($target.kind[0])" $target.name | Tee-Object -Variable log
+            if ($LASTEXITCODE -ne 0) {
+              $failed = $true
+            } elseif ($target.kind[0] -eq 'test' -and -not (@($log) -match '^running [1-9]')) {
+              Write-Output "::error::$($target.name) ran no tests with the feature $features"
+              $failed = $true
+            }
+            $sentinel += @(@($log) -match '^test continued_read_failure_is_counted_and_reported ').Count
+          }
+          if ($env:WINDOWS_TEST_CRATE -eq 'perl-parser' -and $sentinel -ne 1) {
+            Write-Output "::error::perl_parse_cli's test ran $sentinel times, expected once"
+            $failed = $true
           }
           exit [int]$failed
 
