@@ -153,6 +153,8 @@ SMOKE_CASES = {
 SMOKE = {
     "perl-parser": ("parser_accuracy_e2e", "parser_accuracy_nodekind_vocabulary"),
     "perl-parser-core": ("postfix_hash_slice_tests",),
+    # Zero-ERROR corpus: parser and scope-analyzer changes are what break it (#19811).
+    "perl-lsp-rs-core": ("idiomatic_perl_zero_errors",),
     "perl-lsp-rs": ("lsp_smoke", "lsp_features_snapshot_test", *SMOKE_CASES),
     "perllsp": ("lsp_critic_native_only_process",),
     "perl-lsp-ux-tests": ("ux_process_lifecycle_e2e",),
