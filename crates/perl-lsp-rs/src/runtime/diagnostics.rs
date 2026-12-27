@@ -1773,14 +1773,15 @@ impl LspServer {
         // the tombstone pass below: a closed document would then keep its
         // stale diagnostics forever (#17332). Keep the URI with no reusable
         // ID so it can still be tombstoned, and simply never matches
-        // `unchanged` for a still-open document.
-        let previous_result_ids: Vec<(String, Option<String>)> = if let Some(params) = &params {
+        // `unchanged` for a still-open document. Each entry also keeps the
+        // client's own spelling, so a tombstone names the report it holds.
+        let previous_result_ids: Vec<_> = if let Some(params) = &params {
             if let Some(ids) = params["previousResultIds"].as_array() {
                 ids.iter()
                     .filter_map(|item| {
                         let uri = item["uri"].as_str()?;
                         let id = item["value"].as_str().map(|value| value.to_string());
-                        Some((self.normalize_uri_key(uri), id))
+                        Some((self.normalize_uri_key(uri), id, uri))
                     })
                     .collect()
             } else {
@@ -1880,8 +1881,8 @@ impl LspServer {
             // Check if we have a previous result ID for this document
             let prev_id = previous_result_ids
                 .iter()
-                .find(|(u, _)| u == uri_str)
-                .and_then(|(_, id)| id.clone());
+                .find(|(u, ..)| u == uri_str)
+                .and_then(|(_, id, _)| id.clone());
 
             // Full-sync loss cannot finish parsing until explicit recovery.
             // Unlike a transient pending parse, omission would leave the
@@ -2404,10 +2405,10 @@ impl LspServer {
         let snapshot_uris: std::collections::HashSet<&str> =
             docs_snapshot.iter().map(|(uri, ..)| uri.as_str()).collect();
         let mut tombstoned: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (uri, _previous_id) in &previous_result_ids {
+        for (uri, _previous_id, client_uri) in &previous_result_ids {
             if !snapshot_uris.contains(uri.as_str()) && tombstoned.insert(uri.as_str()) {
                 items.push(json!({
-                    "uri": uri,
+                    "uri": client_uri,
                     "version": Value::Null,
                     "kind": "full",
                     "items": []
@@ -3286,7 +3287,7 @@ mod tests {
                 || survivor_rows[0]["items"].as_array().is_some_and(|diag| !diag.is_empty()),
             "still-open survivor must not be tombstoned: {second}"
         );
-        let closed_rows = rows_for(&closed_key);
+        let closed_rows = rows_for(&closed_uri);
         assert_eq!(
             closed_rows.len(),
             1,
@@ -3340,7 +3341,6 @@ mod tests {
         server.test_apply_did_close(&closed_uri)?;
 
         let survivor_key = server.normalize_uri_key(&survivor_uri);
-        let closed_key = server.normalize_uri_key(&closed_uri);
         let report = server
             .handle_workspace_diagnostic(Some(json!({
                 "previousResultIds": [
@@ -3354,7 +3354,7 @@ mod tests {
             items.iter().filter(|item| item["uri"].as_str() == Some(uri)).collect::<Vec<_>>()
         };
 
-        let closed_rows = rows_for(&closed_key);
+        let closed_rows = rows_for(&closed_uri);
         assert_eq!(
             closed_rows.len(),
             1,
@@ -3373,6 +3373,30 @@ mod tests {
             survivor_rows[0]["items"].as_array().is_some_and(|diag| !diag.is_empty()),
             "still-open survivor must get its real diagnostics, not a tombstone: {report}"
         );
+        Ok(())
+    }
+
+    /// A tombstone names the report the client holds, in the spelling the
+    /// client echoed, not the server's key for it (#20022).
+    #[test]
+    fn workspace_pull_tombstone_uses_the_client_spelling() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (server, _) = make_server_with_capture();
+        let closed_uri = "file:///D:/outside/closed.pl";
+        server.test_handle_did_open(Some(json!({
+            "textDocument": {"uri": closed_uri, "languageId": "perl", "version": 1, "text": "1;\n"}
+        })))?;
+        server.test_apply_did_close(closed_uri)?;
+
+        let report = server
+            .handle_workspace_diagnostic(Some(json!({
+                "previousResultIds": [{"uri": closed_uri, "value": "1"}]
+            })))?
+            .ok_or("workspace diagnostic response missing")?;
+        let items = report["items"].as_array().ok_or("items must be an array")?;
+        assert_eq!(items.len(), 1, "one tombstone row: {report}");
+        assert_eq!(items[0]["uri"], closed_uri, "tombstone in the client spelling: {report}");
+        assert_eq!(items[0]["items"].as_array().map(Vec::len), Some(0));
         Ok(())
     }
 

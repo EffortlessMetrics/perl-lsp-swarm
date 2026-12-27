@@ -158,7 +158,28 @@ impl LspServer {
     }
 
     // Definition and navigation
+    /// Location answers name open documents as the client spelled them (#20022).
+    pub(super) fn with_client_uri_spelling(
+        &self,
+        result: Result<Option<Value>, JsonRpcError>,
+    ) -> Result<Option<Value>, JsonRpcError> {
+        result.map(|answer| {
+            answer.map(|mut value| {
+                self.respell_open_document_uris(&mut value);
+                value
+            })
+        })
+    }
+
     pub(super) fn handle_definition_cancellable_dispatch(
+        &self,
+        params: Option<Value>,
+        id: Option<&Value>,
+    ) -> Result<Option<Value>, JsonRpcError> {
+        self.with_client_uri_spelling(self.handle_definition_cancellable_dispatch_inner(params, id))
+    }
+
+    fn handle_definition_cancellable_dispatch_inner(
         &self,
         params: Option<Value>,
         id: Option<&Value>,
@@ -190,10 +211,20 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_declaration(params)
+        self.with_client_uri_spelling(self.handle_declaration(params))
     }
 
     pub(super) fn handle_references_cancellable_dispatch(
+        &self,
+        params: Option<Value>,
+        request_id: Option<&Value>,
+    ) -> Result<Option<Value>, JsonRpcError> {
+        self.with_client_uri_spelling(
+            self.handle_references_cancellable_dispatch_inner(params, request_id),
+        )
+    }
+
+    fn handle_references_cancellable_dispatch_inner(
         &self,
         params: Option<Value>,
         request_id: Option<&Value>,
@@ -265,7 +296,24 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_workspace_diagnostic(params)
+        // A tombstone echoes the client's `previousResultIds` URI; keep it.
+        let echoed: Vec<String> = params
+            .as_ref()
+            .and_then(|params| params.get("previousResultIds"))
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| id.get("uri").and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.handle_workspace_diagnostic(params).map(|answer| {
+            answer.map(|mut value| {
+                self.respell_open_document_uris_keeping(&mut value, &echoed);
+                value
+            })
+        })
     }
 
     // Rename
@@ -281,7 +329,7 @@ impl LspServer {
         params: Option<Value>,
         request_id: Option<&Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_rename_workspace_cancellable(params, request_id)
+        self.with_client_uri_spelling(self.handle_rename_workspace_cancellable(params, request_id))
     }
 
     // Code actions
@@ -441,7 +489,7 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_type_definition(params)
+        self.with_client_uri_spelling(self.handle_type_definition(params))
     }
 
     // Implementation
@@ -449,7 +497,7 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_implementation(params)
+        self.with_client_uri_spelling(self.handle_implementation(params))
     }
 
     // Folding range
@@ -494,21 +542,21 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_prepare_call_hierarchy(params)
+        self.with_client_uri_spelling(self.handle_prepare_call_hierarchy(params))
     }
 
     pub(super) fn handle_incoming_calls_dispatch(
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_incoming_calls(params)
+        self.with_client_uri_spelling(self.handle_incoming_calls(params))
     }
 
     pub(super) fn handle_outgoing_calls_dispatch(
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_outgoing_calls(params)
+        self.with_client_uri_spelling(self.handle_outgoing_calls(params))
     }
 
     // Document symbol
@@ -1281,6 +1329,61 @@ fn production() {
             }
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod client_spelling_tests {
+    use crate::runtime::LspServer;
+    use serde_json::json;
+
+    /// A tombstone echoes the URI the client sent in `previousResultIds`,
+    /// even when the workspace folder spells the drive letter differently.
+    #[test]
+    fn workspace_diagnostic_tombstone_keeps_the_echoed_spelling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::new();
+        server.workspace_folders.lock().push(
+            crate::runtime::workspace_folder::WorkspaceFolderState::new(
+                "file:///d:/work/".to_string(),
+            ),
+        );
+        let closed_uri = "file:///D:/work/closed.pl";
+        server.test_apply_did_open(closed_uri, "1;\n", 1)?;
+        server.test_apply_did_close(closed_uri)?;
+
+        let report = server
+            .handle_workspace_diagnostic_dispatch(Some(json!({
+                "previousResultIds": [{"uri": closed_uri, "value": "1"}]
+            })))?
+            .ok_or("workspace diagnostic response missing")?;
+        let items = report["items"].as_array().ok_or("items must be an array")?;
+        assert_eq!(items.len(), 1, "one tombstone row: {report}");
+        assert_eq!(items[0]["uri"], closed_uri, "tombstone in the echoed spelling: {report}");
+        Ok(())
+    }
+
+    /// An open document's live row uses the spelling it was opened with,
+    /// even when the client echoes another spelling in `previousResultIds`.
+    #[test]
+    fn workspace_diagnostic_live_row_uses_the_opening_spelling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::new();
+        let open_uri = "file:///D:/work/open.pl";
+        let echoed_uri = "file:///d:/work/open.pl";
+        // Live rows are computed only inside an initialized session.
+        server.publish_position_encoding_session_context();
+        server.test_apply_did_open(open_uri, "1;\n", 1)?;
+
+        let report = server
+            .handle_workspace_diagnostic_dispatch(Some(json!({
+                "previousResultIds": [{"uri": echoed_uri, "value": "stale"}]
+            })))?
+            .ok_or("workspace diagnostic response missing")?;
+        let items = report["items"].as_array().ok_or("items must be an array")?;
+        let uris: Vec<_> = items.iter().filter_map(|item| item["uri"].as_str()).collect();
+        assert_eq!(uris, vec![open_uri], "one live row in the opening spelling: {report}");
         Ok(())
     }
 }

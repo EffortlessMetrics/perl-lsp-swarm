@@ -58,6 +58,131 @@ impl LspServer {
         perl_uri::uri_key(raw)
     }
 
+    /// Answer with the URI spelling the client opened each document with.
+    ///
+    /// Open documents are stored under their normalized key, which lowercases
+    /// a Windows drive letter. A location built from that key names
+    /// `file:///d:/...` for a file the client opened as `file:///D:/...`, and a
+    /// client that compares URIs as strings treats them as different files
+    /// (#20022). Every `uri` and `targetUri` string in `value` that names an
+    /// open document is replaced by the client's spelling. One that names a
+    /// closed file inside a workspace folder takes that folder's spelling.
+    /// Anything else is left as it is.
+    pub(crate) fn respell_open_document_uris(&self, value: &mut Value) {
+        self.respell_open_document_uris_keeping(value, &[]);
+    }
+
+    /// Like [`Self::respell_open_document_uris`], but a URI string equal to
+    /// one in `keep` that names a closed file stays as it is.
+    /// A workspace diagnostic tombstone echoes the URI the client sent in
+    /// `previousResultIds`; a folder spelling must not replace it.
+    pub(crate) fn respell_open_document_uris_keeping(&self, value: &mut Value, keep: &[String]) {
+        // A file that is not open is spelled like the workspace folder the
+        // client sent, if it lies inside one: the index names a closed file
+        // by its key, and the key lowercases the drive letter too.
+        // Every folder stays in the list, so the innermost one wins even when
+        // its spelling already matches its key. The index may spell a closed
+        // file from its disk path (`D:`), so even such a folder respells it.
+        let mut folders: Vec<(String, String)> = self
+            .workspace_folder_uris()
+            .into_iter()
+            .map(|folder| {
+                // Add a slash only where one is missing: trimming would turn
+                // the root folder `file:///` into `file:/`.
+                let with_slash = |uri: String| if uri.ends_with('/') { uri } else { uri + "/" };
+                let key = with_slash(self.normalize_uri_key(&folder));
+                let client = with_slash(folder);
+                (key, client)
+            })
+            .collect();
+        folders.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+        self.respell_location_uris(value, &folders, keep);
+    }
+
+    fn respell_location_uris(
+        &self,
+        value: &mut Value,
+        folders: &[(String, String)],
+        keep: &[String],
+    ) {
+        match value {
+            Value::Object(fields) => {
+                // A workspace edit names its files by the keys of `changes`.
+                if let Some(Value::Object(changes)) = fields.get_mut("changes") {
+                    let renamed: Vec<(String, String)> = changes
+                        .keys()
+                        .filter(|uri| !keep.contains(uri))
+                        .filter_map(|uri| {
+                            self.client_spelling(uri, folders)
+                                .filter(|client| client != uri)
+                                .map(|client| (uri.clone(), client))
+                        })
+                        .collect();
+                    for (uri, client) in renamed {
+                        let Some(edits) = changes.remove(&uri) else {
+                            continue;
+                        };
+                        // The file may already be listed under the client's
+                        // spelling; merge, so no edit is lost or repeated.
+                        match (changes.get_mut(&client), edits) {
+                            (Some(Value::Array(known)), Value::Array(more)) => {
+                                for edit in more {
+                                    if !known.contains(&edit) {
+                                        known.push(edit);
+                                    }
+                                }
+                            }
+                            (Some(_), _) => {}
+                            (None, edits) => {
+                                changes.insert(client, edits);
+                            }
+                        }
+                    }
+                }
+                for (name, field) in fields.iter_mut() {
+                    match field {
+                        Value::String(uri) if name == "uri" || name == "targetUri" => {
+                            // An echoed URI is kept only for a closed file
+                            // (a tombstone); an open document always answers
+                            // in the spelling it was opened with.
+                            if keep.contains(uri)
+                                && self
+                                    .open_document_client_uri(&self.normalize_uri_key(uri))
+                                    .is_none()
+                            {
+                                continue;
+                            }
+                            if let Some(client_uri) = self.client_spelling(uri, folders)
+                                && client_uri != *uri
+                            {
+                                *uri = client_uri;
+                            }
+                        }
+                        _ => self.respell_location_uris(field, folders, keep),
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.respell_location_uris(item, folders, keep);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The client's spelling of `uri`: the one it opened the document with,
+    /// or else the spelling of the workspace folder that contains it.
+    fn client_spelling(&self, uri: &str, folders: &[(String, String)]) -> Option<String> {
+        let key = self.normalize_uri_key(uri);
+        if let Some(client_uri) = self.open_document_client_uri(&key) {
+            return Some(client_uri);
+        }
+        folders.iter().find_map(|(folder_key, folder_client)| {
+            key.strip_prefix(folder_key.as_str()).map(|rest| format!("{folder_client}{rest}"))
+        })
+    }
+
     /// Get document by URI with normalization fallback
     pub(crate) fn get_document<'a>(
         &self,
@@ -414,6 +539,57 @@ impl LspServer {
 mod tests {
     use crate::runtime::LspServer;
     use serde_json::json;
+
+    /// A workspace edit that names one file under both spellings keeps
+    /// every edit once, under the client's spelling (#20022).
+    #[test]
+    fn respelled_workspace_edit_merges_both_spellings_of_one_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::new();
+        let client = "file:///D:/work/Lib.pm";
+        server.test_apply_did_open(client, "package Lib;\nsub foo { 1 }\n", 1)?;
+        let edit = |line: u32| {
+            json!({"range": {"start": {"line": line, "character": 4},
+                             "end": {"line": line, "character": 7}}, "newText": "bar"})
+        };
+        let mut answer = json!({"changes": {
+            "file:///d:/work/Lib.pm": [edit(1), edit(3)],
+            client: [edit(1), edit(2)],
+        }});
+        server.respell_open_document_uris(&mut answer);
+        assert_eq!(answer, json!({"changes": {client: [edit(1), edit(2), edit(3)]}}));
+        Ok(())
+    }
+
+    /// A folder sent in the key's own spelling still respells a closed file
+    /// that the index spelled from its disk path (`D:` on Windows).
+    #[test]
+    fn closed_file_takes_a_lowercase_drive_folder_spelling() {
+        let server = LspServer::new();
+        server.workspace_folders.lock().push(
+            crate::runtime::workspace_folder::WorkspaceFolderState::new(
+                "file:///d:/w/".to_string(),
+            ),
+        );
+        let mut answer = json!([{"uri": "file:///D:/w/lib/Lib.pm"}]);
+        server.respell_open_document_uris(&mut answer);
+        assert_eq!(answer, json!([{"uri": "file:///d:/w/lib/Lib.pm"}]));
+    }
+
+    /// A workspace folder at the file-system root keeps its slashes, so a
+    /// closed file under it is spelled `file://localhost/tmp/...`.
+    #[test]
+    fn closed_file_under_a_root_folder_keeps_one_slash() {
+        let server = LspServer::new();
+        server.workspace_folders.lock().push(
+            crate::runtime::workspace_folder::WorkspaceFolderState::new(
+                "file://localhost/".to_string(),
+            ),
+        );
+        let mut answer = json!([{"uri": "file:///tmp/Lib.pm"}]);
+        server.respell_open_document_uris(&mut answer);
+        assert_eq!(answer, json!([{"uri": "file://localhost/tmp/Lib.pm"}]));
+    }
 
     #[test]
     fn workspace_index_stale_for_document_false_when_document_is_not_open() {

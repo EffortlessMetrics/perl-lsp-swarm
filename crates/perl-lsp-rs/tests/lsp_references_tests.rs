@@ -93,6 +93,109 @@ $count++;
     Ok(())
 }
 
+/// Location answers name an open document as the client opened it. The server
+/// stores open documents under a key with a lowercased Windows drive letter,
+/// and answering with that key gives `file:///d:/...` for a file opened as
+/// `file:///D:/...`, which a client comparing URIs as strings treats as another
+/// file (#20022).
+#[test]
+fn location_answers_keep_the_client_spelling_of_drive_letters() -> TestResult {
+    let lib = "file:///D:/work/lib/Lib.pm";
+    let caller = "file:///D:/work/caller.pl";
+    let child = "file:///D:/work/lib/Child.pm";
+    let mut harness = LspHarness::new();
+    harness.initialize(None)?;
+    harness.open_document(lib, "package Lib;\nsub foo { 1 }\n1;\n")?;
+    harness.open_document(caller, "use Lib;\nLib::foo();\nsub bar { Lib::foo() }\n")?;
+    harness.open_document(
+        child,
+        "package Child;\nuse parent -norequire, 'Lib';\nsub foo { 2 }\n1;\n",
+    )?;
+
+    let position = |uri: &str, line: u32, character: u32| json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}});
+    let mut references = position(caller, 1, 6);
+    references["context"] = json!({"includeDeclaration": true});
+    let foo = json!({
+        "name": "foo", "kind": 12, "uri": lib,
+        "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 13}},
+        "selectionRange": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 7}}
+    });
+    for (method, params) in [
+        ("textDocument/references", references),
+        ("textDocument/implementation", position(lib, 1, 5)),
+        ("callHierarchy/incomingCalls", json!({"item": foo})),
+    ] {
+        let answer = harness.request(method, params)?.to_string();
+        assert!(answer.contains("file:///D:/"), "{method} found nothing: {answer}");
+        assert!(!answer.contains("file:///d:/"), "{method} renamed the drive: {answer}");
+    }
+    Ok(())
+}
+
+/// A closed file is answered in the spelling of the workspace folder the
+/// client sent, not the server's key for it (#20022). On Windows the key
+/// lowercases the drive letter; on any platform it drops a `localhost`
+/// authority, which is what this test sends for the outer folder. The inner
+/// folder is sent in the key's own spelling and must keep it.
+#[test]
+fn closed_files_take_the_client_spelling_of_their_workspace_folder() -> TestResult {
+    let workspace = support::test_workspace::TempWorkspace::new()?;
+    let lib_text = "package Lib;\nsub foo { 1 }\n1;\n";
+    workspace.write("lib/Lib.pm", lib_text)?;
+    workspace.write("lib/Other.pm", "package Other;\nsub other_sub { 1 }\n1;\n")?;
+    workspace.write("caller.pl", "use lib 'lib';\nuse Lib;\nLib::foo();\n")?;
+    workspace.write("inner/two.pl", "use Lib;\nLib::foo();\n")?;
+    let localhost = |uri: String| uri.replacen("file:///", "file://localhost/", 1);
+    let root = localhost(workspace.root_uri.clone());
+    let inner = workspace.uri("inner");
+    let lib = localhost(workspace.uri("lib/Lib.pm"));
+    let caller = localhost(workspace.uri("caller.pl"));
+    let other = localhost(workspace.uri("lib/Other.pm"));
+    let two = workspace.uri("inner/two.pl");
+
+    let mut harness = LspHarness::new_raw();
+    harness.request(
+        "initialize",
+        json!({"processId": null, "capabilities": {}, "rootUri": root,
+               "workspaceFolders": [{"uri": root, "name": "w"}, {"uri": inner, "name": "inner"}]}),
+    )?;
+    harness.notify("initialized", json!({}));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !harness
+        .request("workspace/symbol", json!({"query": "other_sub"}))?
+        .to_string()
+        .contains("Other.pm")
+    {
+        if std::time::Instant::now() > deadline {
+            return Err("the workspace was never indexed".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    harness.open_document(&lib, lib_text)?;
+
+    let at_foo = json!({"textDocument": {"uri": lib}, "position": {"line": 1, "character": 5}});
+    let mut references = at_foo.clone();
+    references["context"] = json!({"includeDeclaration": true});
+    let mut rename = at_foo;
+    rename["newName"] = json!("bar");
+    for (method, params, expected) in [
+        ("textDocument/references", references, vec![&caller, &two]),
+        ("textDocument/rename", rename, vec![&caller, &two]),
+        ("workspace/symbol", json!({"query": "other_sub"}), vec![&other]),
+    ] {
+        let answer = harness.request(method, params)?.to_string();
+        for uri in expected {
+            assert!(answer.contains(&format!("\"{uri}\"")), "{method} lacks {uri}: {answer}");
+        }
+        let wrong =
+            [workspace.uri("caller.pl"), workspace.uri("lib/Other.pm"), localhost(two.clone())];
+        for uri in wrong {
+            assert!(!answer.contains(&format!("\"{uri}\"")), "{method} names {uri}: {answer}");
+        }
+    }
+    Ok(())
+}
+
 /// Tests feature spec: navigation.rs#find-subroutine-references
 ///
 /// Validates that find-references on a subroutine returns definition and call sites.

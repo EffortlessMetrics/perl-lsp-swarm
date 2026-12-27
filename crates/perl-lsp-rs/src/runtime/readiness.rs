@@ -1367,6 +1367,15 @@ impl LspServer {
         }
     }
 
+    /// The URI spelling the client opened this document with, if it is open.
+    pub(crate) fn open_document_client_uri(&self, normalized_uri: &str) -> Option<String> {
+        self.active_document_readiness
+            .entries
+            .lock()
+            .get(normalized_uri)
+            .map(|entry| entry.client_uri.clone())
+    }
+
     /// Remove the entry entirely (didClose eviction): a closed document has
     /// no live readiness claim.
     pub(crate) fn remove_active_document_readiness(&self, normalized_uri: &str) {
