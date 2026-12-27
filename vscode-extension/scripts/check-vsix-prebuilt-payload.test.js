@@ -84,7 +84,16 @@ async function runTests() {
     /** @type {any} */
     const data = {
       payload,
-      package: { publisher: 'fixture-publisher', name: 'fixture-extension', version: '0.19.7' },
+      package: {
+        publisher: 'fixture-publisher',
+        name: 'fixture-extension',
+        version: '0.19.7',
+        extensionKind: ['workspace'],
+        capabilities: {
+          virtualWorkspaces: { supported: false },
+          untrustedWorkspaces: { supported: false },
+        },
+      },
       serverBytes: 'server',
       dapBytes: 'dap',
       xml: '<PackageManifest><Metadata><Identity Id="fixture-extension" Publisher="fixture-publisher" Version="0.19.7"/><Properties><Property Id="Microsoft.VisualStudio.Code.PreRelease" Value="true"/></Properties></Metadata></PackageManifest>',
@@ -115,6 +124,42 @@ async function runTests() {
     await write();
     return { root, archive, topologyBytes: bytes, digest: sha256(fs.readFileSync(archive)) };
   }
+
+  await test('mapped RC enforces the packaged workspace host policy', async () => {
+    /** @type {[string, unknown][]} */
+    const cases = [
+      ['extensionKind', ['workspace', 'ui']],
+      ['extensionKind', 'workspace'],
+      ['extensionKind', ['ui']],
+      ['browser', null],
+      ['browser', false],
+    ];
+    for (const field of ['virtualWorkspaces', 'untrustedWorkspaces']) {
+      for (const value of [
+        undefined,
+        { supported: true },
+        { supported: 0 },
+        { supported: 'limited' },
+      ]) {
+        cases.push([field, value]);
+      }
+    }
+    for (const [field, value] of cases) {
+      const f = await mappedFixture(({ package: pkg }) => {
+        const target = field === 'extensionKind' || field === 'browser' ? pkg : pkg.capabilities;
+        target[field] = value; // JSON serialization omits undefined properties.
+      });
+      try {
+        await assert.rejects(
+          verifyMappedRc(f.archive, f.topologyBytes, f.digest),
+          new RegExp(field),
+          `${field} = ${JSON.stringify(value)}`,
+        );
+      } finally {
+        fs.rmSync(f.root, { recursive: true, force: true });
+      }
+    }
+  });
 
   await test('mapped RC rejects additional root and non-extension metadata members', async () => {
     for (const member of ['unexpected.bin', 'outside/extra.bin']) {
@@ -346,10 +391,20 @@ async function runTests() {
     }
   }
 
-  function runChecker(script, archive, expected) {
+  function runChecker(script, archive, expected, extraArgs = [], nodeArgs = []) {
     const result = spawnSync(
       process.execPath,
-      [script, '--vsix', archive, '--member', 'perllsp.exe', '--sha256', expected],
+      [
+        ...nodeArgs,
+        script,
+        '--vsix',
+        archive,
+        '--member',
+        'perllsp.exe',
+        '--sha256',
+        expected,
+        ...extraArgs,
+      ],
       {
         encoding: 'utf8',
         env: { ...process.env, NODE_PATH: path.join(__dirname, '..', 'node_modules') },
@@ -374,6 +429,58 @@ async function runTests() {
     } finally {
       fs.rmSync(fixture.root, { recursive: true, force: true });
     }
+  });
+
+  void test('the member CLI checks the whole VSIX and member from the same snapshot', async (t) => {
+    const value = Buffer.from('exact debugger bytes');
+    const fixture = await writeZip([{ name: 'extension/perllsp.exe', value }]);
+    t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }));
+    const checker = path.join(__dirname, 'check-vsix-prebuilt-payload.js');
+    const archiveDigest = sha256(fs.readFileSync(fixture.archive));
+    const wrongArchive = runChecker(checker, fixture.archive, sha256(value), [
+      '--vsix-sha256',
+      'b'.repeat(64),
+    ]);
+    assert.notEqual(wrongArchive.status, 0);
+    assert.match(wrongArchive.stderr ?? '', /VSIX SHA mismatch before payload verification/);
+    const wrongMember = runChecker(checker, fixture.archive, 'c'.repeat(64), [
+      '--vsix-sha256',
+      archiveDigest,
+    ]);
+    assert.notEqual(wrongMember.status, 0);
+    assert.match(wrongMember.stderr ?? '', /archive payload SHA mismatch/);
+    const exact = runChecker(checker, fixture.archive, sha256(value), [
+      '--vsix-sha256',
+      archiveDigest,
+    ]);
+    assert.equal(exact.status, 0, exact.stderr ?? '');
+
+    // Replace the archive as soon as it has been read once: a second read would see other bytes.
+    const other = await writeZip([{ name: 'extension/perllsp.exe', value: Buffer.from('other') }]);
+    t.after(() => fs.rmSync(other.root, { recursive: true, force: true }));
+    const preload = path.join(fixture.root, 'swap-after-read.js');
+    fs.writeFileSync(
+      preload,
+      `const fs = require('node:fs');
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  const bytes = read(file, ...args);
+  if (file === ${JSON.stringify(fixture.archive)}) {
+    fs.copyFileSync(${JSON.stringify(other.archive)}, file);
+  }
+  return bytes;
+};
+`,
+    );
+    const swapped = runChecker(
+      checker,
+      fixture.archive,
+      sha256(value),
+      ['--vsix-sha256', archiveDigest],
+      ['--require', preload],
+    );
+    assert.equal(swapped.status, 0, swapped.stderr ?? '');
+    assert.notEqual(sha256(fs.readFileSync(fixture.archive)), archiveDigest);
   });
 
   void test('rejects duplicate payload members', async () => {

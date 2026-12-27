@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test, after } = require('node:test');
+require('./run-workspace-capability-smoke.cases');
 const {
   activationFailureLegEnv,
   bundleTargetForPlatform,
@@ -38,6 +39,12 @@ const {
   validateCrashRecoveryChildReceipts,
   writeJsonAtomic,
 } = require('./run-local-vsix-smoke');
+const {
+  INSTALLED_JOURNEYS,
+  installedJourneyEnv,
+  requestedInstalledJourneys,
+  runInstalledJourneys,
+} = require('./installed-journeys');
 
 void test('preserves source-bound and ordinary child VS Code runtime identity', () => {
   assert.equal(
@@ -255,11 +262,12 @@ void test('verified packaged child receipt rejects stale source, identity, and a
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
-void test('verified packaged child receipt hashes and parses one source snapshot', (t) => {
+void test('verified packaged child receipt hashes and parses one source snapshot', async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-verified-snapshot-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const receiptFile = path.join(directory, 'verified_child_receipt.json');
   const sourceReceiptFile = path.join(directory, 'packaged_bundle_journey_receipt.json');
+  /** @type {NodeJS.ProcessEnv} */
   const env = {
     PERL_LSP_CANDIDATE_ID: 'candidate-1',
     PERL_LSP_CURRENT_SOURCE_SHA: 'a'.repeat(40),
@@ -322,14 +330,16 @@ void test('verified packaged child receipt hashes and parses one source snapshot
       }),
     );
   };
-  const validate = () =>
+  /** @param {{sha256: string, vsix_member: string}} [expectedDap] @param {string} [expectedPlatform] */
+  const validate = (expectedDap, expectedPlatform = 'windows') =>
     validateVerifiedCandidateReceipt({
       receiptFile,
       sourceReceiptFile,
       env,
       expectedVsixSha256: artifactHashes.vsix_sha256,
       expectedBundledServerSha256: artifactHashes.bundled_server_sha256,
-      expectedPlatform: 'windows',
+      expectedPlatform,
+      expectedDap,
     });
 
   bindSource(healthyBytes);
@@ -346,6 +356,88 @@ void test('verified packaged child receipt hashes and parses one source snapshot
   const failed = validate();
   assert.equal(failed.ok, false);
   assert.match(failed.violations?.join(' ') ?? '', /does not prove the bounded/);
+
+  const expectedDap = {
+    sha256: 'd'.repeat(64),
+    vsix_member: 'extension/bin/win32-x64/perl-dap.exe',
+  };
+  const dapSource = {
+    ...healthySource,
+    artifact_hashes: { ...artifactHashes, dap_sha256: expectedDap.sha256 },
+    dap_startup: {
+      candidate_id: env.PERL_LSP_CANDIDATE_ID,
+      frozen_product_sha: env.PERL_LSP_CURRENT_SOURCE_SHA,
+      artifact_set_id: env.PERL_LSP_ARTIFACT_SET_ID,
+      vsix_member: expectedDap.vsix_member,
+      initialize_then_launch: true,
+      correlated_disconnect: true,
+      owned_process_cleanup: 'pass',
+      exit: { code: 0 },
+    },
+  };
+  bindSource(Buffer.from(JSON.stringify(dapSource)));
+  assert.equal(validate(expectedDap).ok, true);
+  const linuxDap = { ...expectedDap, vsix_member: 'extension/bin/linux-x64/perl-dap' };
+  bindSource(
+    Buffer.from(
+      JSON.stringify({
+        ...dapSource,
+        server_identity: { ...dapSource.server_identity, path: '/extension/bin/linux-x64/perllsp' },
+        dap_startup: { ...dapSource.dap_startup, vsix_member: linuxDap.vsix_member },
+      }),
+    ),
+  );
+  assert.equal(validate(linuxDap, 'linux').ok, true);
+  for (const [field, otherCandidateValue] of Object.entries({
+    candidate_id: 'candidate-2',
+    frozen_product_sha: 'e'.repeat(40),
+    artifact_set_id: 'set-2',
+  })) {
+    for (const [caseName, value] of [
+      ['missing', undefined],
+      ['mismatched', otherCandidateValue],
+    ]) {
+      await t.test(`rejects ${caseName} embedded DAP ${field}`, () => {
+        bindSource(
+          Buffer.from(
+            JSON.stringify({
+              ...dapSource,
+              dap_startup: { ...dapSource.dap_startup, [field]: value },
+            }),
+          ),
+        );
+        const result = validate(expectedDap);
+        assert.equal(result.ok, false);
+        assert.ok(
+          result.violations?.includes(`packaged DAP ${field} does not bind this candidate`),
+        );
+      });
+    }
+  }
+  bindSource(Buffer.from(JSON.stringify(dapSource)));
+  assert.equal(validate({ ...expectedDap, sha256: 'e'.repeat(64) }).ok, false);
+  assert.equal(
+    validate({ ...expectedDap, vsix_member: 'extension/bin/linux-x64/perl-dap' }).ok,
+    false,
+  );
+  const { dap_startup: cleanStartup } = dapSource;
+  for (const [caseName, change] of Object.entries({
+    'launch before initialize': { initialize_then_launch: false },
+    'uncorrelated disconnect': { correlated_disconnect: false },
+    'failed cleanup': { owned_process_cleanup: 'fail' },
+    'nonzero exit': { exit: { code: 1 } },
+    'missing exit': { exit: undefined },
+    'signalled exit': { exit: { code: 0, signal: 'SIGKILL' } },
+  })) {
+    await t.test(`rejects DAP startup with ${caseName}`, () => {
+      const dap_startup = { ...cleanStartup, ...change };
+      bindSource(Buffer.from(JSON.stringify({ ...dapSource, dap_startup })));
+      const rejected = validate(expectedDap);
+      assert.equal(rejected.ok, false);
+      assert.match(rejected.violations?.join(' ') ?? '', /installed DAP startup and cleanup/);
+    });
+  }
+  bindSource(failedBytes);
 
   const readFile = fs.readFileSync;
   let sourceReads = 0;
@@ -3667,7 +3759,7 @@ void test('smoke source labels cannot forge summary rows or workflow commands', 
     throw new Error('source label forged a workflow command');
 });
 
-void test('main forwards its constructed manifest to the Test Explorer child', () => {
+void test('main binds staged DAP for the editor and forwards the manifest to Test Explorer', async (t) => {
   const vm = require('node:vm');
   const source = fs.readFileSync(path.join(__dirname, 'run-local-vsix-smoke.js'), 'utf8');
   const revision = 'a'.repeat(40);
@@ -3679,68 +3771,164 @@ void test('main forwards its constructed manifest to the Test Explorer child', (
     PERL_LSP_ARTIFACT_SET_ID: 'local-artifacts',
     PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST: '1',
     PERL_LSP_TEST_EXPLORER_JOURNEY: '1',
-    PERL_LSP_CURRENT_SOURCE_DAP_STAGED: '1',
+    PERL_LSP_CURRENT_SOURCE_DAP_STAGED: '0',
+    PERL_LSP_DAP_PATH: '/fixture/perl-dap.exe',
+    PERL_LSP_DAP_SHA256: 'f'.repeat(64),
   };
-  const childEnvironments = [];
-  const packageEnvironments = [];
-  const sandbox = {
-    __dirname,
-    module: { exports: {} },
-    process: {
-      env: environment,
-      platform: 'win32',
-      arch: 'x64',
-      stderr: {
-        write(message) {
-          throw new Error(message);
+  const JSZip = require('jszip');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dap-before-launch-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const scriptDir = path.join(tmp, 'scripts');
+  const dapDigest = crypto.createHash('sha256').update('built debugger').digest('hex');
+  const member = 'extension/bin/win32-x64/perl-dap.exe';
+  async function exercise(archiveMember, bytes, launchDigest = '') {
+    const zip = new JSZip();
+    zip.file(archiveMember, bytes);
+    const archive = await zip.generateAsync({ type: 'nodebuffer' });
+    const archiveDigest = crypto.createHash('sha256').update(archive).digest('hex');
+    fs.writeFileSync(path.join(tmp, 'fixture-1.0.0.vsix'), archive);
+    const childEnvironments = [];
+    const behavioralEnvironments = [];
+    const verifierArgs = [];
+    const validatorInputs = [];
+    const packageEnvironments = [];
+    const diagnostics = [];
+    const sandbox = {
+      __dirname: scriptDir,
+      module: { exports: {} },
+      process: {
+        env: environment,
+        platform: 'win32',
+        arch: 'x64',
+        execPath: process.execPath,
+        stderr: {
+          write(message) {
+            diagnostics.push(message);
+          },
         },
       },
-    },
-    require(name) {
-      if (name === 'fs')
-        return {
-          existsSync: () => true,
-          lstatSync: () => ({ isFile: () => true, isSymbolicLink: () => false }),
-          realpathSync: (file) => file,
-          mkdirSync() {},
-          mkdtempSync: (prefix) => prefix + 'owned-fixture',
-          readFileSync: () => JSON.stringify({ name: 'fixture', version: '1.0.0' }),
-          rmSync() {},
-        };
-      return require(name);
-    },
-    capture: (env) => childEnvironments.push(env),
-    capturePackageEnv: (env) => packageEnvironments.push(env),
-  };
-  // Execute the actual main and manifest constructor. Only package/process IO
-  // and unrelated journey legs are replaced; the handoff itself is untouched.
-  vm.runInNewContext(
-    source +
-      `
-    gitRevision = () => '${revision}';
-    ensureCleanWorkingTree = () => {};
-    persistReceipt = () => {};
-    stageServerForPackage = () => () => {};
-    runNpm = (_args, env) => { capturePackageEnv(env); return { status: 0 }; };
-    sha256File = () => 'b'.repeat(64);
-    runInventoryTransition = () => ({ status: 'pass', behavior_safe: true });
-    runPublishedSmoke = () => ({ phase: 'child', result: { status: 0 } });
-    validateVerifiedCandidateReceipt = () => ({ ok: true });
-    runTestExplorerJourneyStage = (env, revision, vsixPath, digest) => {
-      capture(testExplorerSmokeEnv(env, revision, vsixPath, digest));
-      return { status: 'pass' };
+      require(name) {
+        if (name === 'child_process') {
+          return {
+            spawnSync(executable, args, options) {
+              verifierArgs.push(args);
+              assert.equal(args[0], path.join(scriptDir, 'check-vsix-prebuilt-payload.js'));
+              const checker = path.join(__dirname, 'check-vsix-prebuilt-payload.js');
+              const { spawnSync } = require('node:child_process');
+              return spawnSync(executable, [checker, ...args.slice(1)], options);
+            },
+          };
+        }
+        if (name === 'fs')
+          return {
+            existsSync: () => true,
+            lstatSync: () => ({ isFile: () => true, isSymbolicLink: () => false }),
+            realpathSync: (file) => file,
+            mkdirSync() {},
+            mkdtempSync: (prefix) => prefix + 'owned-fixture',
+            readFileSync: () => JSON.stringify({ name: 'fixture', version: '1.0.0' }),
+            rmSync() {},
+          };
+        return require(name);
+      },
+      hashFile(file) {
+        if (path.resolve(file) === path.resolve('/fixture/perllsp')) return 'b'.repeat(64);
+        if (file === '/fixture/perl-dap.exe') return dapDigest;
+        return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+      },
+      capture: (env) => childEnvironments.push(env),
+      captureValidation: (input) => validatorInputs.push(input),
+      captureBehavioral: (env) => behavioralEnvironments.push(env),
+      capturePackageEnv: (env) => packageEnvironments.push(env),
     };
-    shouldRunActivationFailureJourney = () => false;
-    shouldRunCrashRecoveryJourney = () => false;
-    finalizeSmokeRun = () => 0;
-    main();
-  `,
-    sandbox,
-    { filename: 'run-local-vsix-smoke-main-fixture.js' },
-  );
+    // Execute the actual main and manifest constructor. Only package/process IO
+    // and unrelated journey legs are replaced; the handoff itself is untouched.
+    const result = vm.runInNewContext(
+      source +
+        `
+      gitRevision = () => '${revision}';
+      ensureCleanWorkingTree = () => {};
+      writeJsonAtomic = () => {};
+      stageServerForPackage = () => () => {};
+      runNpm = (_args, env) => { capturePackageEnv(env); return { status: 0 }; };
+      sha256File = hashFile;
+      observeSmokeArtifact = (file) => ({
+        path: file,
+        sha256: (file.endsWith('.vsix') && '${launchDigest}') || sha256File(file),
+        size: 10,
+      });
+      runInventoryTransition = () => ({ status: 'pass', behavior_safe: true });
+      runPublishedSmoke = (env) => { captureBehavioral(env); return { phase: 'child', result: { status: 0 } }; };
+      validateVerifiedCandidateReceipt = (input) => { captureValidation(input); return { ok: true }; };
+      runTestExplorerJourneyStage = (env, revision, vsixPath, digest) => {
+        capture(testExplorerSmokeEnv(env, revision, vsixPath, digest));
+        return { status: 'pass' };
+      };
+      shouldRunActivationFailureJourney = () => false;
+      shouldRunCrashRecoveryJourney = () => false;
+      main();
+    `,
+      sandbox,
+      { filename: 'run-local-vsix-smoke-main-fixture.js' },
+    );
+    return {
+      result,
+      archiveDigest,
+      childEnvironments,
+      behavioralEnvironments,
+      verifierArgs,
+      validatorInputs,
+      packageEnvironments,
+      diagnostics,
+    };
+  }
+  /** @type {[string, string, RegExp, string?][]} */
+  const refusals = [
+    ['extension/bin/win32-arm64/perl-dap.exe', 'built debugger', /archive payload is missing/],
+    [member, 'different debugger', /archive payload SHA mismatch/],
+    [member, 'built debugger', /VSIX bytes changed between packaging/, 'c'.repeat(64)],
+  ];
+  for (const [archiveMember, bytes, failure, launchDigest] of refusals) {
+    const failed = await exercise(archiveMember, bytes, launchDigest);
+    assert.equal(failed.behavioralEnvironments.length, 0);
+    assert.equal(failed.childEnvironments.length, 0);
+    assert.equal(failed.result, 2);
+    assert.match(failed.diagnostics.join(' '), failure);
+  }
+  const {
+    diagnostics,
+    result,
+    archiveDigest,
+    childEnvironments,
+    behavioralEnvironments,
+    verifierArgs,
+    validatorInputs,
+    packageEnvironments,
+  } = await exercise(member, 'built debugger');
+  assert.equal(result, 0, diagnostics.join(' '));
   assert.equal(childEnvironments.length, 1, 'main must invoke the Test Explorer stage');
   assert.equal(packageEnvironments.length, 1, 'main must package once');
-  assert.equal(packageEnvironments[0].PERL_LSP_CURRENT_SOURCE_DAP_STAGED, '0');
+  assert.equal(packageEnvironments[0].PERL_LSP_CURRENT_SOURCE_DAP_STAGED, '1');
+  assert.equal(verifierArgs.length, 1);
+  assert.deepEqual(Array.from(verifierArgs[0].slice(3)), [
+    '--vsix-sha256',
+    archiveDigest,
+    '--member',
+    'bin/win32-x64/perl-dap.exe',
+    '--sha256',
+    dapDigest,
+  ]);
+  assert.equal(validatorInputs.length, 1);
+  assert.deepEqual(
+    { ...validatorInputs[0].expectedDap },
+    { sha256: dapDigest, vsix_member: member },
+  );
+  assert.equal(behavioralEnvironments.length, 1);
+  assert.equal(behavioralEnvironments[0].PERL_LSP_DAP_SHA256, dapDigest);
+  assert.equal(
+    behavioralEnvironments[0].PERL_LSP_DAP_VSIX_MEMBER,
+    'extension/bin/win32-x64/perl-dap.exe',
+  );
   const child = childEnvironments[0];
   assert.ok(
     child.PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST,
@@ -3751,7 +3939,7 @@ void test('main forwards its constructed manifest to the Test Explorer child', (
     artifact_set_id: 'local-artifacts',
     frozen_product_sha: revision,
     platform: 'windows',
-    vsix_sha256: 'b'.repeat(64),
+    vsix_sha256: archiveDigest,
     bundled_server_sha256: 'b'.repeat(64),
   });
   assert.equal(child.PERL_LSP_TEST_EXPLORER_SMOKE, '1');
@@ -3884,4 +4072,179 @@ void test('same-prefix installed profile and unavailable selected file refuse', 
   const absent = childReceipt();
   absent.installed_byte_identity.before_provider.path = path.join(installedExtensionRoot, 'absent');
   assert.equal(validateChild(absent).ok, false);
+});
+
+const installedSubject = {
+  revision: 'a'.repeat(40),
+  serverSourceRevision: 'a'.repeat(40),
+  serverSha256: 'b'.repeat(64),
+  vsixPath: 'candidate.vsix',
+  vsixSha256: 'c'.repeat(64),
+  sourceLabel: 'local',
+};
+const installedRegistry = { first: { suite: 'firstJourney' }, second: { suite: 'secondJourney' } };
+
+function installedReceipt(env, overrides = {}) {
+  return {
+    schema_version: 'installed_journey.v1',
+    journey: env.PERL_LSP_INSTALLED_JOURNEY,
+    run_id: env.PERL_LSP_INSTALLED_JOURNEY_RUN_ID,
+    outcome: 'completed',
+    source_revision: env.PERL_LSP_CURRENT_SOURCE_SHA,
+    server_source_revision: env.PERL_LSP_SERVER_SOURCE_SHA,
+    vsix_sha256: env.PERL_LSP_VSIX_SHA256,
+    installed_server_sha256: env.PERL_LSP_SERVER_ARTIFACT_SHA256,
+    binary_resolution_source: 'bundled',
+    binary_resolution_status: 'ok',
+    observations: [{ phase: 'opened' }],
+    ...overrides,
+  };
+}
+
+function runInstalledForTest(run, names = ['first']) {
+  const receiptsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-installed-journeys-'));
+  try {
+    return runInstalledJourneys({
+      names,
+      baseEnv: {},
+      subject: installedSubject,
+      receiptsDir,
+      run,
+      interpretFailure: (result) => ({ status: 'failed', exit_code: result.status, reason: 'x' }),
+      registry: installedRegistry,
+    });
+  } finally {
+    fs.rmSync(receiptsDir, { recursive: true, force: true });
+  }
+}
+
+void test('installed journey requests reject unknown and repeated names', () => {
+  assert.deepEqual(requestedInstalledJourneys('', installedRegistry), []);
+  assert.deepEqual(requestedInstalledJourneys('second, first', installedRegistry), [
+    'second',
+    'first',
+  ]);
+  for (const value of ['missing', 'first,', 'toString']) {
+    assert.throws(() => requestedInstalledJourneys(value, installedRegistry), /unknown journey/);
+  }
+  assert.throws(() => requestedInstalledJourneys('first,first', installedRegistry), /repeats/);
+});
+
+void test('every registered installed journey names an existing test file', () => {
+  for (const { suite } of Object.values(INSTALLED_JOURNEYS)) {
+    assert.ok(
+      fs.existsSync(path.join(__dirname, '..', 'src/test/published', `${suite}.test.ts`)),
+      suite,
+    );
+  }
+});
+
+void test('installed journeys run alone with the indexing defaults users get', () => {
+  const env = installedJourneyEnv(
+    {
+      PATH: '/bin',
+      PERL_LSP_E2E: '1',
+      PERL_LSP_EAGER_WORKSPACE_INDEXING: '0',
+      PERL_LSP_DIAGNOSTIC_MODE: 'normal',
+      PERL_LSP_PACKAGED_BUNDLE_SMOKE: '1',
+      PERL_LSP_CURRENT_SOURCE_SMOKE: '1',
+      PERL_LSP_TEST_EXPLORER_JOURNEY: '1',
+      PERL_LSP_INSTALLED_JOURNEYS: 'first',
+      PERL_LSP_CRASH_RECOVERY_LEG: 'breaker',
+      PERL_LSP_FIRST_HOUR_SERVER_PATH: 'server',
+      PERL_LSP_VSCODE_VERSION: '1.125.0',
+    },
+    'first',
+    { ...installedSubject, receiptFile: 'receipt.json', runId: 'run' },
+    {
+      suite: 'firstJourney',
+      env: (base) => ({ PATH: `/shim:${base.PATH}` }),
+      settings: { 'perl-lsp.critic.enabled': true },
+    },
+  );
+  assert.deepEqual(env, {
+    PATH: '/shim:/bin',
+    PERL_LSP_VSCODE_VERSION: '1.125.0',
+    PERL_LSP_INSTALLED_JOURNEY: 'firstJourney',
+    PERL_LSP_INSTALLED_JOURNEY_SETTINGS: '{"perl-lsp.critic.enabled":true}',
+    PERL_LSP_INSTALLED_JOURNEY_RECEIPT: 'receipt.json',
+    PERL_LSP_INSTALLED_JOURNEY_RUN_ID: 'run',
+    PERL_LSP_CURRENT_SOURCE_SHA: 'a'.repeat(40),
+    PERL_LSP_SERVER_SOURCE_SHA: 'a'.repeat(40),
+    PERL_LSP_SERVER_ARTIFACT_SHA256: 'b'.repeat(64),
+    PERL_LSP_PUBLISHED_EXTENSION_SOURCE: 'vsix',
+    PERL_LSP_PUBLISHED_VSIX_PATH: 'candidate.vsix',
+    PERL_LSP_VSIX_SHA256: 'c'.repeat(64),
+    PERL_LSP_SMOKE_SOURCE_LABEL: 'local-first',
+  });
+});
+
+void test('installed journeys pass only with a receipt bound to this run', () => {
+  const write = (overrides) => (env) => {
+    fs.mkdirSync(path.dirname(env.PERL_LSP_INSTALLED_JOURNEY_RECEIPT), { recursive: true });
+    fs.writeFileSync(
+      env.PERL_LSP_INSTALLED_JOURNEY_RECEIPT,
+      JSON.stringify(installedReceipt(env, overrides)),
+    );
+    return { phase: 'child', result: { status: 0 } };
+  };
+  assert.equal(runInstalledForTest(write({})).status, 'pass');
+  for (const overrides of [
+    { run_id: 'earlier-run' },
+    { journey: 'secondJourney' },
+    { outcome: 'failed' },
+    { source_revision: 'f'.repeat(40) },
+    { server_source_revision: 'f'.repeat(40) },
+    { vsix_sha256: 'f'.repeat(64) },
+    { installed_server_sha256: 'f'.repeat(64) },
+    { binary_resolution_source: 'path' },
+    { binary_resolution_status: 'error' },
+    { schema_version: 'other' },
+    { observations: [] },
+  ]) {
+    assert.equal(
+      runInstalledForTest(write(overrides)).status,
+      'not_proven',
+      JSON.stringify(overrides),
+    );
+  }
+  assert.equal(
+    runInstalledForTest(() => ({ phase: 'child', result: { status: 0 } })).status,
+    'not_proven',
+  );
+});
+
+void test('a failed installed journey fails the run without hiding later journeys', () => {
+  /** @type {(string | undefined)[]} */
+  const ran = [];
+  const result = runInstalledForTest(
+    (env) => {
+      ran.push(env.PERL_LSP_INSTALLED_JOURNEY);
+      if (env.PERL_LSP_INSTALLED_JOURNEY === 'firstJourney') {
+        return { phase: 'child', result: { status: 1 } };
+      }
+      fs.mkdirSync(path.dirname(env.PERL_LSP_INSTALLED_JOURNEY_RECEIPT ?? ''), { recursive: true });
+      fs.writeFileSync(
+        env.PERL_LSP_INSTALLED_JOURNEY_RECEIPT ?? '',
+        JSON.stringify(installedReceipt(env)),
+      );
+      return { phase: 'child', result: { status: 0 } };
+    },
+    ['first', 'second'],
+  );
+  assert.deepEqual(ran, ['firstJourney', 'secondJourney']);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.reason, 'first failed: x');
+  assert.equal(result.journeys.second?.status, 'pass');
+  const base = {
+    package_creation: { status: 'pass' },
+    package_inventory: { status: 'pass' },
+    behavioral_smoke: { status: 'pass' },
+  };
+  assert.equal(computeOverallStatus({ ...base, installed_journeys: result }), 'failed');
+  assert.equal(
+    computeOverallStatus({ ...base, installed_journeys: { status: 'not_proven' } }),
+    'not_proven',
+  );
+  assert.equal(computeOverallStatus({ ...base, installed_journeys: { status: 'pass' } }), 'pass');
 });

@@ -42,6 +42,11 @@ const INDEXED_MODULE_COUNT: usize = 2_000;
 /// with a concurrent diagnostics publication.
 const BIG_SCRIPT_LINES: usize = 40_000;
 
+/// How long the scan may take to finish. This separates a wedge, which never
+/// ends, from a slow scan. It is not a speed target: an unoptimized server
+/// needs about 120 seconds on an idle 4-core machine.
+const INDEXING_TERMINAL_WAIT: Duration = Duration::from_mins(6);
+
 fn module_path(index: usize) -> String {
     format!("lib/App0/Unit{:02}/Mod{:04}.pm", (index / 100) % 50, index)
 }
@@ -198,7 +203,7 @@ fn scenario_71_completion_mid_indexing_answers_and_indexing_reaches_terminal() -
     // answer with a frozen progress token is still the #16651 failure.
     harness
         .client
-        .wait_for_raw_events(Duration::from_mins(2), |events| {
+        .wait_for_raw_events(INDEXING_TERMINAL_WAIT, |events| {
             terminal_index_ready_after_progress_end(events)
         })
         .map_err(|end| {

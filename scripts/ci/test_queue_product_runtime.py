@@ -207,6 +207,7 @@ class WorkerTests(unittest.TestCase):
 
     def test_integration_runtime_finds_the_prepared_binary_with_split_build_dirs(self):
         self.write("consumer/src/main.rs", "fn main() {}\n")
+        self.write("consumer/src/bin/consumer-tool.rs", "fn main() {}\n")
         self.base = self.commit()
         self.write(
             "consumer/tests/direct.rs",
@@ -217,6 +218,9 @@ fn invokes_exact_binary() -> Result<(), Box<dyn std::error::Error>> {
     if bound != env!("CARGO_BIN_EXE_consumer") || !std::process::Command::new(bound).status()?.success() {
         return Err("wrong companion binary".into());
     }
+    if std::env::var("CARGO_BIN_EXE_consumer-tool")? != env!("CARGO_BIN_EXE_consumer-tool") {
+        return Err("wrong hyphenated companion binary".into());
+    }
     Ok(())
 }
 """,
@@ -226,10 +230,13 @@ fn invokes_exact_binary() -> Result<(), Box<dyn std::error::Error>> {
         proof = self.invoke("run")
         self.assertEqual(self.invoke("verify"), proof)
         self.assertEqual(proof["passed_cases"], 1)
-        binary = Path(self.env["QUEUE_PRODUCT_ROOT"]) / "target/debug/consumer"
+        debug = Path(self.env["QUEUE_PRODUCT_ROOT"]) / "target/debug"
         self.assertEqual(
             proof["results"][0]["companion_sha256"],
-            {"consumer": hashlib.sha256(binary.read_bytes()).hexdigest()},
+            {
+                name: hashlib.sha256((debug / name).read_bytes()).hexdigest()
+                for name in ("consumer", "consumer-tool")
+            },
         )
 
         for invalid in ({}, {"consumer": "no-digest"}, {"other": "c" * 64}):
