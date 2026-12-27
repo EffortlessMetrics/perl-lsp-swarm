@@ -220,3 +220,70 @@ fn an_edit_to_either_file_updates_the_answer() -> Result<()> {
     assert_eq!(lines(&index, "Util2", "by_name", CALLER), [2], "asked for by name");
     Ok(())
 }
+
+#[test]
+fn a_builtin_call_needs_a_visible_import_to_reach_a_same_named_function() -> Result<()> {
+    let calls = "my @list;\npush(@list, 1);\nunlink($list[0]);\n";
+    for (declaration, import, pushes, unlinks) in [
+        // The export interface is unreadable, so Perl's own functions are called.
+        ("sub import { 1 }", "use Util2;", &NONE[..], &NONE[..]),
+        ("our @EXPORT = names();", "use Util2;", &NONE[..], &NONE[..]),
+        ("sub import { 1 }", "use Util2 qw( :all );", &NONE[..], &NONE[..]),
+        // A visible import replaces the builtin.
+        ("our @EXPORT = qw( push unlink );", "use Util2;", &[3][..], &[4][..]),
+        ("sub import { 1 }", "use Util2 qw( push );", &[3][..], &NONE[..]),
+    ] {
+        let module =
+            format!("package Util2;\n{declaration}\nsub push {{ 1 }}\nsub unlink {{ 1 }}\n1;\n");
+        let caller = format!("{import}\n{calls}");
+        let index = index(&[(EXPORTER, &module), (CALLER, &caller)])?;
+        let context = format!("{declaration} with {import}");
+        assert_eq!(lines(&index, "Util2", "push", CALLER), pushes, "{context}");
+        assert_eq!(lines(&index, "Util2", "unlink", CALLER), unlinks, "{context}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_that_patches_an_import_does_not_own_the_module_exports() -> Result<()> {
+    const PATCH: &str = "file:///t/patch.t";
+    let patch = "use Util2 ();\nsub patched { 1 }\n*Util2::import = \\&patched;\n";
+    let module = exporter("our @EXPORT = qw( by_name );");
+    let index = index(&[(EXPORTER, &module), (CALLER, "use Util2;\nby_name();\nhidden();\n")])?;
+    let assert_answer = |hidden: &[u32], when: &str| {
+        assert_eq!(lines(&index, "Util2", "by_name", CALLER), [2], "by_name {when}");
+        assert_eq!(lines(&index, "Util2", "hidden", CALLER), hidden, "hidden {when}");
+    };
+    assert_answer(&NONE, "before the patch");
+
+    // The replaced `import` may export anything, `hidden` included.
+    index.index_initial_file_str(PATCH, patch)?;
+    assert_answer(&[3], "with the patch");
+    index.index_initial_file_str(EXPORTER, &format!("{module}# edited\n"))?;
+    assert_answer(&[3], "after the module is indexed again");
+
+    index.index_initial_file_str(PATCH, "use Util2 ();\n")?;
+    assert_answer(&NONE, "after the patch is edited away");
+
+    index.index_initial_file_str(PATCH, patch)?;
+    assert_answer(&[3], "with the patch restored");
+    index.remove_file(PATCH);
+    assert_answer(&NONE, "after the patching file is removed");
+    Ok(())
+}
+
+#[test]
+fn a_patched_import_does_not_hide_what_the_module_reexports() -> Result<()> {
+    let module = exporter("our @EXPORT_OK = qw( by_name );");
+    let index = index(&[
+        (EXPORTER, &module),
+        (
+            "file:///lib/Toolbox.pm",
+            "package Toolbox;\nuse Util2 qw( by_name );\nsub import { 1 }\n1;\n",
+        ),
+        ("file:///t/patch.t", "sub patched { 1 }\n*Toolbox::import = \\&patched;\n"),
+        (CALLER, "use Toolbox;\nby_name();\n"),
+    ])?;
+    assert_eq!(lines(&index, "Util2", "by_name", CALLER), [2]);
+    Ok(())
+}

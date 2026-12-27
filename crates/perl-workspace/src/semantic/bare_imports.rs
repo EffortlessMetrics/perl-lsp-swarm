@@ -10,10 +10,12 @@
 //! `all => \@EXPORT_OK`, a hand-written `import`). [`ExportGaps`] records those
 //! places, so that an unreadable list yields a *possible* import instead of a
 //! silent "not imported". A possible import is accepted only when the same
-//! package does not visibly import the name from somewhere else.
+//! package does not visibly import the name from somewhere else, and never for
+//! the name of a Perl builtin, which the call reaches unless an import replaces it.
 
 use crate::ast::{Node, NodeKind};
 use crate::semantic::imports::ImportExportIndex;
+use perl_parser_core::builtin_signatures_phf::is_builtin;
 use perl_parser_core::hir::{
     ExportDeclarationKind, GlobSlotKind, HirFile, StashDynamicBoundaryKind,
 };
@@ -39,6 +41,16 @@ pub(crate) struct ExportGaps {
 impl ExportGaps {
     fn any(self) -> bool {
         self != Self::default()
+    }
+
+    /// The parts that `self` or `other` leaves unknown.
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            default: self.default || other.default,
+            optional: self.optional || other.optional,
+            tags: self.tags || other.tags,
+            custom_import: self.custom_import || other.custom_import,
+        }
     }
 
     fn mark(&mut self, symbol: &str) {
@@ -225,15 +237,16 @@ impl BareCallQuery<'_> {
                 || (hops > 0
                     && self
                         .index
-                        .source_uri_for_module(module)
-                        .is_some_and(|source| self.reached_within(source, module, hops - 1)));
+                        .export_source_uris(module)
+                        .any(|source| self.reached_within(source, module, hops - 1)));
             match (reach, arrives) {
                 (Reach::Definite, true) => return true,
                 (Reach::Definite, false) => from_elsewhere = true,
                 (_, arrives) => possible |= arrives,
             }
         }
-        possible && !from_elsewhere
+        // Without a visible import, a builtin's name calls the builtin.
+        possible && !from_elsewhere && !is_builtin(self.name)
     }
 
     fn reach(&self, spec: &ImportSpec, version_only: bool) -> Reach {

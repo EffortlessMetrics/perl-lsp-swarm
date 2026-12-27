@@ -51,8 +51,10 @@ pub struct ImportExportIndex {
     /// File → import statements by start offset, with the importing package.
     import_sites_by_file: HashMap<FileId, HashMap<u32, ImportSite>>,
 
-    /// Module name → the parts of its export interface that are not known.
-    export_gaps_by_module: HashMap<String, ExportGaps>,
+    /// Module name → source URI → the parts of the module's export interface
+    /// that this file leaves unknown. Any file may assign to another package's
+    /// glob, so a gap never makes its file the owner of the module's export set.
+    export_gaps_by_module: HashMap<String, HashMap<String, ExportGaps>>,
 }
 
 impl ImportExportIndex {
@@ -133,7 +135,7 @@ impl ImportExportIndex {
         self.exports_by_module.insert(module_name.to_string(), exports);
     }
 
-    /// Remove the export set that originated from the given file URI.
+    /// Remove the export facts that originated from the given file URI.
     ///
     /// This is the "remove" half of incremental re-indexing for exports.
     pub fn remove_module_exports(&mut self, source_uri: &str) {
@@ -147,9 +149,12 @@ impl ImportExportIndex {
 
         for module in &modules_to_remove {
             self.exports_by_module.remove(module);
-            self.export_gaps_by_module.remove(module);
             self.module_to_source_uri.remove(module);
         }
+        self.export_gaps_by_module.retain(|_, gaps_by_uri| {
+            gaps_by_uri.remove(source_uri);
+            !gaps_by_uri.is_empty()
+        });
     }
 
     /// Look up the export set for a given module name.
@@ -171,8 +176,10 @@ impl ImportExportIndex {
     ) {
         self.import_sites_by_file.insert(file_id, facts.sites);
         for (module, gaps) in facts.gaps {
-            self.module_to_source_uri.insert(module.clone(), source_uri.to_string());
-            self.export_gaps_by_module.insert(module, gaps);
+            self.export_gaps_by_module
+                .entry(module)
+                .or_default()
+                .insert(source_uri.to_string(), gaps);
         }
     }
 
@@ -191,14 +198,25 @@ impl ImportExportIndex {
         )
     }
 
-    /// The parts of a module's export interface that are not known.
+    /// The parts of a module's export interface that any file leaves unknown.
     pub(crate) fn export_gaps_for_module(&self, module_name: &str) -> ExportGaps {
-        self.export_gaps_by_module.get(module_name).copied().unwrap_or_default()
+        self.export_gaps_by_module
+            .get(module_name)
+            .into_iter()
+            .flat_map(HashMap::values)
+            .copied()
+            .fold(ExportGaps::default(), ExportGaps::union)
     }
 
-    /// The file that declares a module's exports.
-    pub(crate) fn source_uri_for_module(&self, module_name: &str) -> Option<&str> {
-        self.module_to_source_uri.get(module_name).map(String::as_str)
+    /// The files that contribute to a module's export interface.
+    pub(crate) fn export_source_uris(&self, module_name: &str) -> impl Iterator<Item = &str> {
+        let declaring = self.module_to_source_uri.get(module_name);
+        let with_gaps =
+            self.export_gaps_by_module.get(module_name).into_iter().flat_map(HashMap::keys);
+        declaring
+            .into_iter()
+            .chain(with_gaps.filter(move |uri| Some(*uri) != declaring))
+            .map(String::as_str)
     }
 
     // ── Diagnostic / count methods ──
