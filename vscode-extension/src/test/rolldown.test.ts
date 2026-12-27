@@ -314,7 +314,7 @@ describe('VSIX packaging ships a single bundled artifact and no raw node_modules
     expect(files).toEqual(expect.arrayContaining(['.oxfmtrc.json', '.oxlintrc.json']));
   }, 30000);
 
-  test('vsce ls manifest ships exactly one bundled artifact at out/extension.js', () => {
+  test('vsce ls manifest ships only the bundle and its third-party notices from out/', () => {
     const files = listVsixFiles();
     const outFiles = files.filter((f) => f.replace(/\\/g, '/').startsWith('out/'));
 
@@ -323,8 +323,9 @@ describe('VSIX packaging ships a single bundled artifact and no raw node_modules
     // exact regression was caught and fixed via output.codeSplitting: false
     // in rolldown.config.mjs), no leftover .map (excluded via
     // .vscodeignore's **/*.map), no rolldown.config.mjs itself (also
-    // excluded via .vscodeignore).
-    expect(outFiles).toEqual(['out/extension.js']);
+    // excluded via .vscodeignore). The notices carry the license texts that
+    // excluding node_modules/** would otherwise drop.
+    expect(outFiles.sort()).toEqual(['out/THIRD_PARTY_NOTICES.txt', 'out/extension.js']);
   }, 30000);
 
   test('vsce ls manifest contains no rolldown config or dev-tooling rc leaks beyond the known two', () => {
