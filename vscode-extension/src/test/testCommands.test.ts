@@ -1,3 +1,6 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   runAllTestsWithProve,
@@ -128,6 +131,30 @@ describe('test command implementations', () => {
     expect(vscode.commands.executeCommand).toHaveBeenCalledWith('perl.runTest', 't/example.t');
   });
 
+  test.each([
+    [{ success: true, tap: { total: 1, failed: 0 } }, 'showInformationMessage' as const],
+    [{ success: false, error: 'no prove' }, 'showErrorMessage' as const],
+  ])('shows the outcome of the test at the cursor (#19856): %j', async (reply, shown) => {
+    setActiveEditor(makeEditor());
+    (vscode.commands.executeCommand as jest.Mock).mockResolvedValueOnce(reply);
+
+    await runTestAtCursorCommand({
+      activeClient: {
+        sendRequest: jest.fn(async () => [
+          {
+            range: { start: { line: 0, character: 0 }, end: { line: 9, character: 0 } },
+            command: { command: 'perl.runSubtest', arguments: ['t/example.t', 'alpha'] },
+          },
+        ]),
+      },
+      serverNotRunningMessage: () => 'server unavailable',
+    });
+
+    for (const method of ['showInformationMessage', 'showErrorMessage'] as const) {
+      expect(vscode.window[method]).toHaveBeenCalledTimes(method === shown ? 1 : 0);
+    }
+  });
+
   test('saves and requests code lenses for a perl5 alias editor (#7699)', async () => {
     const editor = makeEditor({ languageId: 'perl5', isDirty: true });
     setActiveEditor(editor);
@@ -190,5 +217,27 @@ describe('test command implementations', () => {
     expect(task?.name).toBe('Perl Tests: All');
     expect(task?.execution.args).toEqual(['-r', 't/']);
     expect(task?.execution.options).toEqual({ cwd: '/workspace' });
+  });
+
+  test("puts the project's lib folder in reach of the tests it runs", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-prove-lib-'));
+    try {
+      const lib = path.join(root, 'lib');
+      fs.mkdirSync(lib);
+      const folder = { uri: { fsPath: root } };
+      const file = path.join(root, 't', 'cart.t');
+      Object.assign(vscode.workspace, { workspaceFolders: [folder] });
+      (vscode.workspace.getWorkspaceFolder as jest.Mock).mockReturnValue(folder);
+      setActiveEditor(makeEditor({ uri: { fsPath: file, toString: () => file } }));
+
+      await runCurrentTestWithProve();
+      await runAllTestsWithProve();
+
+      const [current, all] = (vscode.tasks.executeTask as jest.Mock).mock.calls;
+      expect(current?.[0]?.execution.args).toEqual(['-v', '-I', lib, file]);
+      expect(all?.[0]?.execution.args).toEqual(['-r', '-I', lib, 't/']);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

@@ -26,3 +26,17 @@ my $x = s{
 my $u = $text =~ s/x/y/gr;
 my $q = $x / 2;
 map {s/x/y/} @list;
+foreach my $word (split /\s+/, $line) { $count{lc $word}++; }
+my @fields = split(/\t/, $row);
+my @names = grep { /^[a-z]+(\d)?$/i } @all;
+print "blank\n" if /^\s*$/;
+my %rule = (word => /\w+\y/, tag => 1);
+my $half = $total / 2; my $third = $total / 3;
+my $odd = $if / 2 + $h{split} / 3;
+$total /= 2;
+my $any = $x // $y;
+print <<"USAGE"; my $after = 1;
+Copy it with: cp a, /tmp
+or look below (/usr
+USAGE
+my $still_code = "text";

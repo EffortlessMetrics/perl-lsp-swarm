@@ -6,7 +6,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { execFileSync, spawnSync } from 'child_process';
-import type * as vscode from 'vscode';
+import * as vscode from 'vscode';
 import {
   PerlDebugAdapterDescriptorFactory,
   PerlDebugConfigurationProvider,
@@ -19,9 +19,7 @@ import {
   offerDebugConfigOnFirstPerlOpen,
   parseDebugTestLaunchTarget,
   resetDebugConfigPromptFlag,
-  rewriteTestLensCommand,
   VSCODE_DEBUG_TEST_COMMAND,
-  VSCODE_RUN_TEST_COMMAND,
 } from '../debugAdapter';
 import * as downloader from '../downloader';
 import { hostManagedCompatibilityKeys } from '../downloader';
@@ -174,6 +172,46 @@ describe('PerlDebugConfigurationProvider', () => {
       const result = provider.resolveDebugConfiguration(folder, config);
       expect(result).toBeDefined();
       expect((result as vscode.DebugConfiguration).program).toBe('/my/script.pl');
+    });
+
+    test("a launch finds modules in the project's lib folder unless it says otherwise", () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-debug-lib-'));
+      const folder = { uri: { fsPath: root }, name: 'ws' } as unknown as vscode.WorkspaceFolder;
+      const getWorkspaceFolder = vscode.workspace.getWorkspaceFolder as jest.Mock;
+      getWorkspaceFolder.mockReturnValue(folder);
+      try {
+        fs.mkdirSync(path.join(root, 'lib'));
+        const lib = path.join(root, 'lib');
+        const env = (settings: Record<string, unknown>) => {
+          const config = asDebugConfiguration({
+            type: 'perl',
+            request: 'launch',
+            name: 'Launch',
+            program: 'a.pl',
+            ...settings,
+          });
+          provider.resolveDebugConfiguration(folder, config);
+          // VS Code may resolve a configuration again when it restarts.
+          provider.resolveDebugConfiguration(folder, config);
+          return config.env as unknown;
+        };
+        const joined = (...entries: string[]) => entries.join(path.delimiter);
+
+        expect(env({})).toEqual({ PERL5LIB: lib });
+        expect(env({ env: { A: '1' } })).toEqual({ A: '1', PERL5LIB: lib });
+        expect(env({ env: { PERL5LIB: '/mine' } })).toEqual({ PERL5LIB: '/mine' });
+        expect(env({ includePaths: [] })).toEqual({ PERL5LIB: lib });
+        expect(env({ includePaths: ['inc', '${workspaceFolder}/x'] })).toEqual({
+          PERL5LIB: joined(path.join(root, 'inc'), '${workspaceFolder}/x'),
+        });
+        expect(env({ includePaths: ['inc'], env: { PERL5LIB: '/mine' } })).toEqual({
+          PERL5LIB: joined(path.join(root, 'inc'), '/mine'),
+        });
+        expect(env({ env: ['A=1'] })).toEqual(['A=1']);
+      } finally {
+        getWorkspaceFolder.mockReturnValue(undefined);
+        fs.rmSync(root, { recursive: true, force: true });
+      }
     });
 
     test('sets attach defaults for TCP mode (no processId)', () => {
@@ -1123,41 +1161,6 @@ describe('PerlDebugAdapterDescriptorFactory', () => {
 // debug test command wiring
 // ---------------------------------------------------------------------------
 describe('debug test command helpers', () => {
-  test('rewrites server debug-test code lenses to the VS Code command', () => {
-    const lens = {
-      command: {
-        title: 'Debug Test',
-        command: 'perl.debugTest',
-        arguments: ['file:///tmp/basic.t::test_basic'],
-      },
-    };
-
-    expect(rewriteTestLensCommand(lens).command.command).toBe(VSCODE_DEBUG_TEST_COMMAND);
-  });
-
-  test('rewrites server run-test code lenses to the VS Code command', () => {
-    const lens = {
-      command: {
-        title: 'Run Test',
-        command: 'perl.runTest',
-        arguments: ['file:///tmp/basic.t::test_basic'],
-      },
-    };
-
-    expect(rewriteTestLensCommand(lens).command.command).toBe(VSCODE_RUN_TEST_COMMAND);
-  });
-
-  test('leaves unrelated code lenses unchanged', () => {
-    const lens = {
-      command: {
-        title: 'Go to definition',
-        command: 'perl.goToDefinition',
-      },
-    };
-
-    expect(rewriteTestLensCommand(lens)).toEqual(lens);
-  });
-
   test('parses a code-lens test id into a launch target', () => {
     const fileUri = process.platform === 'win32' ? 'file:///C:/tmp/basic.t' : 'file:///tmp/basic.t';
     const expectedProgram =

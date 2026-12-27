@@ -15,6 +15,9 @@ import * as vscode from 'vscode';
 // Public types
 // ---------------------------------------------------------------------------
 
+/** The oldest Perl the debugger supports, as `$]` prints it. */
+const OLDEST_DEBUGGER_PERL = 5.01;
+
 /** Severity level for a single health-check item. */
 export enum HealthCheckStatus {
   Ok = 'ok',
@@ -149,6 +152,17 @@ export class OnboardingManager {
       const { stdout } = await this._execCheck('perl', ['-e', 'print $]']);
       const version = stdout.trim() || '(unknown)';
       this.outputChannel.appendLine(`[onboarding] Perl version: ${version}`);
+      if (Number(version) < OLDEST_DEBUGGER_PERL) {
+        return {
+          label,
+          ok: false,
+          status: HealthCheckStatus.Warning,
+          detail:
+            `Perl ${version} found on PATH, but the debugger needs Perl 5.10 or newer. ` +
+            'Editing works without it. To debug, install a newer Perl and put it first on PATH, ' +
+            'or set `perlPath` in launch.json.',
+        };
+      }
       return {
         label,
         ok: true,
@@ -171,9 +185,10 @@ export class OnboardingManager {
   /**
    * Check whether `perltidy` is on PATH.
    *
-   * Perltidy absence is a *warning*, not an error — and native formatting (the
-   * default engine) works without it. `perltidy` is only needed for the
-   * optional external/compatibility formatter mode.
+   * `perltidy` is only needed for the optional external/compatibility formatter
+   * mode; native formatting (the default engine) works without it. Its absence
+   * is therefore healthy unless the person has configured a profile for it. A
+   * `perltidy` that is there and fails is a *warning*, never an error.
    */
   async checkPerltidyInstalled(): Promise<HealthCheckResult> {
     const label = 'perltidy';
@@ -190,6 +205,18 @@ export class OnboardingManager {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       this.outputChannel.appendLine(`[onboarding] perltidy check failed: ${msg}`);
+      const profile = vscode.workspace
+        .getConfiguration('perl-lsp')
+        .get<string>('perltidyConfig', '');
+      if (isCommandMissing(err) && !profile?.trim()) {
+        return {
+          label,
+          ok: true,
+          status: HealthCheckStatus.Ok,
+          detail:
+            'perltidy was not found. It is optional: native formatting is the default and does not need it.',
+        };
+      }
       return {
         label,
         ok: false,
@@ -453,6 +480,11 @@ function isSpawnNotFound(err: unknown): boolean {
     'code' in err &&
     (err as { code?: unknown }).code === 'ENOENT',
   );
+}
+
+/** Not found directly, or not found by the login shell the check falls back to. */
+function isCommandMissing(err: unknown): boolean {
+  return isSpawnNotFound(err) || (err as { code?: unknown } | null)?.code === 127;
 }
 
 function resolveWindowsCommandCandidate(command: string): Promise<string | null> {

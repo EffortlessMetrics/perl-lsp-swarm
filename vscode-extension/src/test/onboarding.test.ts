@@ -182,7 +182,7 @@ describe('OnboardingManager.checkPerltidyInstalled', () => {
     expect(result.detail).toContain('perltidy');
   });
 
-  test('returns warning (not error) when perltidy is absent', async () => {
+  test('returns warning (not error) when perltidy cannot be checked', async () => {
     const mgr = new OnboardingManager(makeContext(), makeOutputChannel());
     mockExecCheck(mgr, () => Promise.reject(new Error('perltidy: command not found')));
     const result = await mgr.checkPerltidyInstalled();
@@ -191,9 +191,67 @@ describe('OnboardingManager.checkPerltidyInstalled', () => {
   });
 });
 
+describe('perltidy that is not installed', () => {
+  const getConfiguration = vscode.workspace.getConfiguration as jest.Mock;
+  const missing = [
+    ['directly', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' })],
+    ['by the login shell', Object.assign(new Error('perltidy: not found'), { code: 127 })],
+  ] as const;
+
+  test.each(missing)(
+    'is healthy when not found %s, because it is optional',
+    async (_how, error) => {
+      const mgr = new OnboardingManager(makeContext(), makeOutputChannel());
+      mockExecCheck(mgr, () => Promise.reject(error));
+
+      const result = await mgr.checkPerltidyInstalled();
+
+      expect(result).toMatchObject({ ok: true, status: HealthCheckStatus.Ok });
+      expect(result.detail).toContain('optional');
+    },
+  );
+
+  test('is a warning when a profile is configured for it', async () => {
+    const original = getConfiguration.getMockImplementation();
+    getConfiguration.mockImplementation(() => ({ get: () => '/home/me/.perltidyrc' }));
+    try {
+      const mgr = new OnboardingManager(makeContext(), makeOutputChannel());
+      mockExecCheck(mgr, () => Promise.reject(missing[0][1]));
+
+      const result = await mgr.checkPerltidyInstalled();
+
+      expect(result).toMatchObject({ ok: false, status: HealthCheckStatus.Warning });
+      expect(result.detail).toContain('cpanm Perl::Tidy');
+    } finally {
+      getConfiguration.mockImplementation(original as never);
+    }
+  });
+});
+
+describe('Perl version and the debugger', () => {
+  test.each([
+    ['5.008008', false],
+    ['5.009005', false],
+    ['5.010000', true],
+    ['5.038002', true],
+    ['(unknown)', true],
+  ])('%s: healthy %s', async (version, ok) => {
+    const mgr = new OnboardingManager(makeContext(), makeOutputChannel());
+    mockExecCheck(mgr, () => Promise.resolve({ stdout: version, stderr: '' }));
+
+    const result = await mgr.checkPerlInstalled();
+
+    expect(result.ok).toBe(ok);
+    expect(result.detail).toContain(version);
+    if (!ok) {
+      expect(result.status).toBe(HealthCheckStatus.Warning);
+      expect(result.detail).toContain('debugger needs Perl 5.10');
+    }
+  });
+});
+
 describe('perltidy probe failure guidance', () => {
   test.each([
-    ['missing command', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }), true],
     ['permission denied', Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }), false],
     ['nonzero exit', Object.assign(new Error('invalid profile'), { code: 2 }), false],
     [
@@ -202,7 +260,7 @@ describe('perltidy probe failure guidance', () => {
       false,
     ],
     ['unknown failure', new Error('probe unavailable'), false],
-  ])('%s stays a warning with actionable, bounded guidance', async (_name, error, missing) => {
+  ])('%s stays a warning with actionable, bounded guidance', async (_name, error) => {
     const output = makeOutputChannel();
     const mgr = new OnboardingManager(makeContext(), output);
     mockExecCheck(mgr, () => Promise.reject(error));
@@ -210,9 +268,7 @@ describe('perltidy probe failure guidance', () => {
     expect(result.ok).toBe(false);
     expect(result.status).toBe(HealthCheckStatus.Warning);
     expect(result.detail).not.toContain('perltidy not found');
-    expect(result.detail).toContain(
-      missing ? 'required command was not found' : 'perltidy check failed',
-    );
+    expect(result.detail).toContain('perltidy check failed');
     expect(result.detail).toContain('perltidy --version');
     expect(result.detail).toContain('Output');
     expect(result.detail).toContain('Native formatting');

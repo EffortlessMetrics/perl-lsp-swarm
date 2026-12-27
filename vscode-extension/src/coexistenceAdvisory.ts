@@ -28,6 +28,15 @@ const SUPPRESSED_KEY_PREFIX = 'perl-lsp.coexistence.suppressed.';
 const SHOWN_SIGNATURE_KEY = 'perl-lsp.coexistence.shownSignature';
 
 /**
+ * Whether a finding is worth interrupting someone for. A `.perltidyrc` in the
+ * project is common and conflicts with nothing, so it stays in the status
+ * report and never opens a warning by itself.
+ */
+function warrantsNotification(finding: CoexistenceFinding): boolean {
+  return finding.conflictClass !== 'external_tool_candidate_not_selected';
+}
+
+/**
  * Every configuration input `collectCoexistenceFindings` reads. The
  * re-evaluation listener in the composition layer must watch exactly these so
  * a change to any collected input reaches the advisory (#7214 clear/restore
@@ -301,7 +310,9 @@ export async function runCoexistenceAdvisory(
   await pruneStaleSuppressions(context, new Set(keysByKey.keys()));
 
   const suppressed = readSuppressedKeys(context);
-  const active = findings.filter((finding) => !suppressed.has(coexistenceConflictKey(finding)));
+  const active = findings.filter(
+    (finding) => warrantsNotification(finding) && !suppressed.has(coexistenceConflictKey(finding)),
+  );
   const signature = active.map(coexistenceConflictKey).sort().join('\n');
 
   if (signature !== (context.globalState.get<string>(SHOWN_SIGNATURE_KEY) ?? '')) {

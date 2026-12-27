@@ -220,6 +220,21 @@ describe('coexistence advisory flow (#7214)', () => {
     expect(candidates[0]?.subject).toBe('.perltidyrc');
   });
 
+  test('a project that only has a .perltidyrc opens without a warning', async () => {
+    workspaceMock.workspaceFolders = [
+      { name: 'app', uri: { fsPath: '/w/app', toString: () => 'file:///w/app' } },
+    ];
+    configure({ formatOnSave: false });
+    workspaceMock.findFiles.mockResolvedValue(['/w/app/.perltidyrc']);
+    const context = makeContext(makeState());
+
+    const findings = await runCoexistenceAdvisory(context);
+
+    // Still explained by the status report, which is opened on request.
+    expect(renderCoexistenceStatusReport(findings)).toContain('.perltidyrc');
+    expect(showWarningMessage).not.toHaveBeenCalled();
+  });
+
   test('the redacted support packet omits private paths and inventory', async () => {
     extensionsMock.all = [NAVIGATOR];
     workspaceMock.workspaceFolders = [
