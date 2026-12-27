@@ -350,7 +350,8 @@ impl SymbolTable {
     ///
     /// Falls back to the global scope (`0`) when no scope's range contains
     /// `offset` -- e.g. top-level, package-scope code before any block or
-    /// subroutine opens.
+    /// subroutine opens. Diagnostics use this to analyze a use site
+    /// from its enclosing scope outward.
     pub fn scope_at_offset(&self, offset: usize) -> ScopeId {
         self.scopes
             .values()
@@ -436,7 +437,8 @@ pub enum FrameworkKind {
 ///
 /// Returns `None` for modules that do not activate an object framework,
 /// including `Class::Tiny` and `Class::Accessor`, which are tracked separately
-/// because they do not import the Moo/Moose DSL keywords.
+/// because they do not import the Moo/Moose DSL keywords. Symbol extraction calls
+/// this while it indexes each package's `use` statements.
 pub fn classify_framework_module(module: &str) -> Option<FrameworkKind> {
     match module {
         "Moo" | "Mouse" => Some(FrameworkKind::Moo),
@@ -536,6 +538,7 @@ fn canonical_dancer2_route_admission(node: &Node) -> HashSet<(String, u32)> {
 /// whose version is read and accepted. A consumer without one uses this set
 /// to keep showing the routes from source, so what the outline lists never
 /// depends on the installed Dancer2 (#19942).
+/// These source spans let users navigate from the outline to each route.
 #[must_use]
 pub fn source_admitted_dancer2_route_declarations(
     node: &Node,
