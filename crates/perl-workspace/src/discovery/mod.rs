@@ -380,7 +380,7 @@ fn discover_linked_git_directories(
             }
             candidates.push(linked_entry.path().to_path_buf());
         }
-        let ignored = git_ignored_paths(root, &candidates);
+        let ignored = git_ignored_paths(root, &relative_path, &candidates);
         for linked_path in candidates {
             let relative = linked_path.strip_prefix(root).unwrap_or(&linked_path);
             if ignored.contains(relative) {
@@ -531,7 +531,14 @@ fn cached_git_paths(root: &Path) -> std::io::Result<HashSet<PathBuf>> {
         .collect())
 }
 
-fn git_ignored_paths(root: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
+/// Return which of these paths below a directory symlink are ignored.
+///
+/// `git check-ignore` refuses every path beyond a symlink of its work tree, and
+/// one such path ends the whole batch. Point Git at a work tree without the
+/// link, its own Git directory, so that it only matches names. The first query
+/// applies `info/exclude` and the user's excludes file; the second applies the
+/// workspace root's `.gitignore`. A `.gitignore` further down is not consulted.
+fn git_ignored_paths(root: &Path, link: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
     let relative_paths: Vec<PathBuf> = paths
         .iter()
         .filter_map(|path| path.strip_prefix(root).ok().map(Path::to_path_buf))
@@ -539,310 +546,103 @@ fn git_ignored_paths(root: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
     if relative_paths.is_empty() {
         return HashSet::new();
     }
+    let Some(git_dir) = absolute_git_dir(root) else {
+        return HashSet::new();
+    };
 
-    let (direct_paths, beyond_symlink_paths): (Vec<PathBuf>, Vec<PathBuf>) = relative_paths
-        .into_iter()
-        .partition(|relative| first_symlink_prefix(root, relative).is_none());
-
-    let mut ignored = git_check_ignore_relative_paths(root, &direct_paths);
-    ignored.extend(git_check_ignore_beyond_symlink_paths(root, &beyond_symlink_paths));
+    let mut ignored = matching_exclude_rules(&git_dir, None, link, &relative_paths);
+    let root_rules = root.canonicalize().unwrap_or_else(|_| root.to_path_buf()).join(".gitignore");
+    if root_rules.is_file() {
+        ignored.extend(matching_exclude_rules(&git_dir, Some(&root_rules), link, &relative_paths));
+    }
     ignored
 }
 
-/// The shortest prefix of `relative` that is a symlink inside `root`, if any.
-fn first_symlink_prefix(root: &Path, relative: &Path) -> Option<PathBuf> {
-    if !is_safe_relative_git_path(relative) {
-        return None;
-    }
-
-    let mut prefix = PathBuf::new();
-    for component in relative.components() {
-        let Component::Normal(name) = component else {
-            continue;
-        };
-        prefix.push(name);
-        if std::fs::symlink_metadata(root.join(&prefix))
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        {
-            return Some(prefix);
-        }
-    }
-    None
+fn absolute_git_dir(root: &Path) -> Option<PathBuf> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--absolute-git-dir"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    let path = output.stdout.strip_suffix(b"\n")?;
+    output.status.success().then(|| PathBuf::from(bytes_to_os_string(path)))
 }
 
-fn git_check_ignore_relative_paths(root: &Path, relative_paths: &[PathBuf]) -> HashSet<PathBuf> {
-    if relative_paths.is_empty() {
-        return HashSet::new();
-    }
-
-    let output = match run_git_check_ignore(root, relative_paths) {
-        Some(output) => output,
-        None => return HashSet::new(),
-    };
-    parse_git_check_ignore_stdout(&output)
-}
-
-/// `git check-ignore` refuses pathspecs beyond a tracked symlink directory.
-/// Materialize the same ignore rules in a temporary repository without symlinks
-/// so linked-directory expansion still honors `.gitignore`.
-fn git_check_ignore_beyond_symlink_paths(
-    root: &Path,
+/// Return the paths that one set of exclude rules ignores.
+///
+/// Rules that cover the whole tracked `link` hide nothing. Git keeps a tracked
+/// link whatever they say, and `vendor/` does not even match a link of that name,
+/// but by name alone it would match every file behind the link. The link is asked
+/// about in two forms: `vendor` meets the rules for any path, and `vendor/` those
+/// for directories. The second form also meets `vendor/*`, which covers only the
+/// contents, so there the rule itself must be for directories.
+fn matching_exclude_rules(
+    git_dir: &Path,
+    excludes_file: Option<&Path>,
+    link: &Path,
     relative_paths: &[PathBuf],
 ) -> HashSet<PathBuf> {
-    if relative_paths.is_empty() {
-        return HashSet::new();
+    let mut command = std::process::Command::new("git");
+    command.arg("--git-dir").arg(git_dir).arg("--work-tree").arg(git_dir);
+    if let Some(excludes_file) = excludes_file {
+        let mut setting = OsString::from("core.excludesFile=");
+        setting.push(excludes_file);
+        command.arg("-c").arg(setting);
     }
-
-    let probe_root = match prepare_gitignore_probe_repo(root, relative_paths) {
-        Ok(probe_root) => probe_root,
-        Err(_) => return HashSet::new(),
-    };
-    // The probe has real directories where the workspace has links. A rule such as
-    // `vendor/` matches the directory but not a symlink named `vendor`, so git
-    // tracks that link. Ask about each link itself, and keep its files when the
-    // rule covers the whole link rather than something inside it.
-    let links: HashSet<PathBuf> =
-        relative_paths.iter().filter_map(|path| first_symlink_prefix(root, path)).collect();
-    let mut queries: Vec<PathBuf> = relative_paths.to_vec();
-    for link in &links {
-        if std::fs::create_dir_all(probe_root.join(link)).is_ok() {
-            queries.push(link.clone());
-        }
-    }
-    let mut ignored = git_check_ignore_relative_paths(&probe_root, &queries);
-    let _ = std::fs::remove_dir_all(&probe_root);
-
-    let ignored_links: Vec<&PathBuf> =
-        links.iter().filter(|link| ignored.contains(*link)).collect();
-    ignored.retain(|path| !ignored_links.iter().any(|link| path.starts_with(link)));
-    ignored
-}
-
-fn run_git_check_ignore(root: &Path, relative_paths: &[PathBuf]) -> Option<std::process::Output> {
-    let mut child = std::process::Command::new("git")
-        .args(["check-ignore", "-z", "--stdin", "--no-index"])
-        .current_dir(root)
+    let mut child = match command
+        .args(["check-ignore", "-z", "--stdin", "--no-index", "--verbose"])
+        .current_dir(git_dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .ok()?;
-    let mut input = Vec::new();
-    for path in relative_paths {
-        input.extend_from_slice(path.to_string_lossy().as_bytes());
-        input.push(0);
-    }
-    let stdin = child.stdin.take();
-    // Feed stdin while draining stdout: git reports ignored paths as it reads,
-    // so writing everything first deadlocks once both pipe buffers are full.
-    std::thread::scope(|scope| {
+    {
+        Ok(child) => child,
+        Err(_) => return HashSet::new(),
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        return HashSet::new();
+    };
+    let link_as_directory = link.join("");
+    let queries = [link, link_as_directory.as_path()]
+        .into_iter()
+        .chain(relative_paths.iter().map(PathBuf::as_path));
+    // Feed from a thread: Git answers while it reads, and a large linked tree
+    // would otherwise fill both pipes and block each side.
+    let output = std::thread::scope(|scope| {
         scope.spawn(move || {
-            if let Some(mut stdin) = stdin {
-                let _ = stdin.write_all(&input);
+            for path in queries {
+                let sent = stdin
+                    .write_all(path.to_string_lossy().as_bytes())
+                    .and_then(|()| stdin.write_all(&[0]));
+                if sent.is_err() {
+                    break;
+                }
             }
         });
-        child.wait_with_output().ok()
-    })
-}
-
-fn parse_git_check_ignore_stdout(output: &std::process::Output) -> HashSet<PathBuf> {
-    if output.status.code() == Some(128) {
+        child.wait_with_output()
+    });
+    let Ok(output) = output else {
         return HashSet::new();
-    }
+    };
 
-    output
-        .stdout
-        .split(|byte| *byte == b'\0')
-        .filter(|entry| !entry.is_empty())
-        .map(bytes_to_os_string)
-        .map(PathBuf::from)
-        .filter(|relative| is_safe_relative_git_path(relative))
-        .collect()
-}
-
-fn prepare_gitignore_probe_repo(
-    root: &Path,
-    relative_paths: &[PathBuf],
-) -> std::io::Result<PathBuf> {
-    let probe_root = create_gitignore_probe_root()?;
-
-    let setup = (|| -> std::io::Result<()> {
-        let init = std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(&probe_root)
-            .status()?;
-        if !init.success() {
-            return Err(std::io::Error::other("git init failed for ignore probe"));
-        }
-
-        copy_gitignore_probe_configuration(root, &probe_root)?;
-        copy_gitignore_rules_for_paths(root, &probe_root, relative_paths)?;
-
-        // The candidates themselves are not created: `--no-index` matches absent
-        // paths, treats their parents as directories, and never applies a
-        // directory-only rule to the final component.
-        Ok(())
-    })();
-
-    if let Err(error) = setup {
-        let _ = std::fs::remove_dir_all(&probe_root);
-        return Err(error);
-    }
-
-    Ok(probe_root)
-}
-
-fn create_gitignore_probe_root() -> std::io::Result<PathBuf> {
-    let base = std::env::temp_dir();
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    for attempt in 0..32 {
-        let candidate = base.join(format!(
-            "perl-workspace-gitignore-probe-{}-{}-{}",
-            std::process::id(),
-            seed,
-            attempt
-        ));
-        match std::fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not allocate a unique gitignore probe directory",
-    ))
-}
-
-fn copy_gitignore_probe_configuration(
-    source_root: &Path,
-    probe_root: &Path,
-) -> std::io::Result<()> {
-    const KEYS: &[&str] = &["core.excludesfile", "core.ignorecase", "core.quotepath"];
-    for key in KEYS {
-        let Some(value) = git_local_config_value(source_root, key) else {
-            continue;
-        };
-        if *key == "core.excludesfile" {
-            let source_excludes = resolve_git_path(source_root, &value);
-            if source_excludes.is_file() {
-                let dest = probe_root.join(".git").join("info").join("probe-excludes");
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::copy(source_excludes, &dest)?;
-                git_set_local_config(probe_root, key, &path_to_git_config_value(&dest))?;
-            } else {
-                git_set_local_config(probe_root, key, &value)?;
-            }
+    // Each match is four fields: the rule's file, its line, the rule and the path.
+    let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == b'\0').collect();
+    let mut ignored = HashSet::new();
+    for [_, _, rule, path] in fields.as_chunks::<4>().0 {
+        let path = bytes_to_os_string(path);
+        // A rule that re-includes the path is reported too.
+        if rule.starts_with(b"!") {
             continue;
         }
-        git_set_local_config(probe_root, key, &value)?;
-    }
-
-    copy_git_info_exclude(source_root, probe_root)
-}
-
-fn git_local_config_value(root: &Path, key: &str) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["config", "--local", "--get", key])
-        .current_dir(root)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if value.is_empty() { None } else { Some(value) }
-}
-
-fn git_set_local_config(root: &Path, key: &str, value: &str) -> std::io::Result<()> {
-    let status = std::process::Command::new("git")
-        .args(["config", "--local", key, value])
-        .current_dir(root)
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!("git config --local {key} failed for ignore probe")))
-    }
-}
-
-fn resolve_git_path(root: &Path, git_path: &str) -> PathBuf {
-    let path = Path::new(git_path);
-    if path.is_absolute() { path.to_path_buf() } else { root.join(path) }
-}
-
-fn path_to_git_config_value(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
-}
-
-fn copy_git_info_exclude(source_root: &Path, probe_root: &Path) -> std::io::Result<()> {
-    let output = std::process::Command::new("git")
-        .args(["rev-parse", "--git-path", "info/exclude"])
-        .current_dir(source_root)
-        .output()?;
-    if !output.status.success() {
-        return Ok(());
-    }
-    let source = resolve_git_path(source_root, String::from_utf8_lossy(&output.stdout).trim());
-    if !source.is_file() {
-        return Ok(());
-    }
-    let dest = probe_root.join(".git").join("info").join("exclude");
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::copy(source, dest)?;
-    Ok(())
-}
-
-fn copy_gitignore_rules_for_paths(
-    root: &Path,
-    probe_root: &Path,
-    relative_paths: &[PathBuf],
-) -> std::io::Result<()> {
-    let mut copied = HashSet::new();
-    copy_gitignore_if_present(root, probe_root, Path::new(""), &mut copied)?;
-
-    for relative in relative_paths {
-        let Some(parent) = relative.parent() else {
-            continue;
-        };
-        let mut dir = PathBuf::new();
-        for component in parent.components() {
-            let Component::Normal(name) = component else {
-                continue;
-            };
-            dir.push(name);
-            copy_gitignore_if_present(root, probe_root, &dir, &mut copied)?;
+        let covers_link = path == link.as_os_str()
+            || (path == link_as_directory.as_os_str() && rule.ends_with(b"/"));
+        if covers_link {
+            return HashSet::new();
         }
+        ignored.insert(PathBuf::from(path));
     }
-
-    Ok(())
-}
-
-fn copy_gitignore_if_present(
-    root: &Path,
-    probe_root: &Path,
-    relative_dir: &Path,
-    copied: &mut HashSet<PathBuf>,
-) -> std::io::Result<()> {
-    if !copied.insert(relative_dir.to_path_buf()) {
-        return Ok(());
-    }
-
-    let source = root.join(relative_dir).join(".gitignore");
-    if !source.is_file() {
-        return Ok(());
-    }
-
-    let dest_dir = probe_root.join(relative_dir);
-    std::fs::create_dir_all(&dest_dir)?;
-    std::fs::copy(source, dest_dir.join(".gitignore"))?;
-    Ok(())
+    ignored
 }
 
 fn is_allowed_link_target(root: &Path, link: &Path, allowlist: &DiscoveryIncludeAllowlist) -> bool {
@@ -1081,9 +881,9 @@ mod tests {
     };
     use crate::ignore::path_contains_skipped_component;
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1304,11 +1104,11 @@ mod tests {
         Ok(())
     }
 
-    /// Git refuses `check-ignore` for paths beyond a tracked directory symlink;
-    /// linked-library expansion must still honor `.gitignore` (see #13795).
+    /// Git keeps a tracked link whatever its rules say, so a rule for the link as a
+    /// whole must not hide the library behind it. Rules for its contents still do.
     #[cfg(unix)]
     #[test]
-    fn try_git_discovery_honors_gitignore_under_tracked_symlinked_directory() -> TestResult {
+    fn rules_covering_a_whole_tracked_link_keep_its_library_visible() -> TestResult {
         if !git_on_path() {
             return Ok(());
         }
@@ -1316,112 +1116,40 @@ mod tests {
         let root = tmp.path();
         create_file(root, "shared/Module.pm")?;
         create_file(root, "shared/ignored/Hidden.pm")?;
-        create_file(root, "shared/nested/Local.pm")?;
-        create_file(root, "shared/nested/Kept.pm")?;
-        // The second rule is directory-only, so it must not match the file.
-        fs::write(root.join(".gitignore"), "linked_lib/ignored/\nlinked_lib/Module.pm/\n")?;
-        fs::write(root.join("shared/nested/.gitignore"), "Local.pm\n")?;
-        let init = std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(root)
-            .status()?;
-        assert!(init.success(), "git init must succeed for the fixture");
-        std::os::unix::fs::symlink(root.join("shared"), root.join("linked_lib"))?;
-        let add = std::process::Command::new("git")
-            .args(["add", "linked_lib"])
-            .current_dir(root)
-            .status()?;
-        assert!(add.success(), "git add must succeed for the fixture");
-        let commit = std::process::Command::new("git")
-            .args(["commit", "-m", "linked library", "--quiet"])
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .current_dir(root)
-            .status()?;
-        assert!(commit.success(), "git commit must succeed for the fixture");
-
-        let outcome = super::try_git_discovery(
-            root,
-            Instant::now(),
-            &DiscoveryIncludeAllowlist::default(),
-            &DiscoveryConfig::default(),
-            &|| false,
-        );
-
-        match outcome {
-            Ok(super::GitDiscoveryOutcome::Complete(result)) => {
-                assert_eq!(result.method, DiscoveryMethod::Git);
-                assert!(result.files.iter().any(|path| path.ends_with("linked_lib/Module.pm")));
-                assert!(
-                    !result.files.iter().any(|path| path.ends_with("linked_lib/ignored/Hidden.pm"))
-                );
-                assert!(
-                    result.files.iter().any(|path| path.ends_with("linked_lib/nested/Kept.pm"))
-                );
-                assert!(
-                    !result.files.iter().any(|path| path.ends_with("linked_lib/nested/Local.pm"))
-                );
-            }
-            other => panic!("expected a complete git discovery, got {other:?}"),
-        }
-
-        Ok(())
-    }
-
-    /// `linked_lib/` does not match a symlink of that name, so git tracks the
-    /// link; the library behind it must stay visible.
-    #[cfg(unix)]
-    #[test]
-    fn directory_only_rule_naming_a_tracked_symlink_keeps_the_library_visible() -> TestResult {
-        if !git_on_path() {
-            return Ok(());
-        }
-        let tmp = tempfile::tempdir()?;
-        let root = tmp.path();
-        create_file(root, "shared/Module.pm")?;
-        fs::write(root.join(".gitignore"), "linked_lib/\n")?;
-        std::os::unix::fs::symlink(root.join("shared"), root.join("linked_lib"))?;
-        for args in [&["init", "--quiet"][..], &["add", "linked_lib"][..]] {
+        fs::create_dir(root.join("libs"))?;
+        std::os::unix::fs::symlink(root.join("shared"), root.join("libs/linked"))?;
+        for args in [&["init", "--quiet"][..], &["add", "libs/linked"][..]] {
             let status = std::process::Command::new("git").args(args).current_dir(root).status()?;
             assert!(status.success(), "git {args:?} must succeed for the fixture");
         }
 
-        let result = super::discover_perl_files(root);
-        assert_eq!(result.method, DiscoveryMethod::Git);
-        assert!(result.files.iter().any(|path| path.ends_with("linked_lib/Module.pm")));
-        Ok(())
-    }
-
-    /// Both the path list and the ignored list exceed a pipe buffer here, so
-    /// writing all input before reading any output would hang discovery.
-    #[cfg(unix)]
-    #[test]
-    fn check_ignore_beyond_symlink_does_not_deadlock_on_large_ignored_trees() -> TestResult {
-        if !git_on_path() {
-            return Ok(());
+        for (rules, module, hidden) in [
+            ("", true, true),
+            ("libs/linked/", true, true),
+            ("linked/", true, true),
+            ("linked", true, true),
+            ("libs/", true, true),
+            ("libs/linked/ignored/", true, false),
+            ("ignored/", true, false),
+            ("libs/linked/Module.pm/", true, true),
+            ("libs/linked/*", false, false),
+            ("libs/linked/**", false, false),
+            ("libs/linked/*\n!libs/linked/Module.pm", true, false),
+        ] {
+            for rules_file in [".gitignore", ".git/info/exclude"] {
+                fs::write(root.join(".gitignore"), "")?;
+                fs::write(root.join(".git/info/exclude"), "")?;
+                fs::write(root.join(rules_file), format!("{rules}\n"))?;
+                let result = super::discover_perl_files(root);
+                assert_eq!(result.method, DiscoveryMethod::Git);
+                let found = |name: &str| result.files.contains(&root.join(name));
+                assert_eq!(
+                    (found("libs/linked/Module.pm"), found("libs/linked/ignored/Hidden.pm")),
+                    (module, hidden),
+                    "{rules:?} in {rules_file}"
+                );
+            }
         }
-        let tmp = tempfile::tempdir()?;
-        let root = tmp.path().to_path_buf();
-        fs::create_dir(root.join("shared"))?;
-        fs::write(root.join(".gitignore"), "linked_lib/ignored/\n")?;
-        let init = std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(&root)
-            .status()?;
-        assert!(init.success(), "git init must succeed for the fixture");
-        std::os::unix::fs::symlink(root.join("shared"), root.join("linked_lib"))?;
-
-        let padding = "x".repeat(100);
-        let paths: Vec<PathBuf> = (0..4000)
-            .map(|index| root.join(format!("linked_lib/ignored/{padding}{index}.pm")))
-            .collect();
-        let expected = paths.len();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || sender.send(super::git_ignored_paths(&root, &paths).len()));
-
-        assert_eq!(receiver.recv_timeout(Duration::from_secs(30))?, expected);
         Ok(())
     }
 

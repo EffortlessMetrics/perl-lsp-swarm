@@ -153,6 +153,19 @@ async function verifyMappedSnapshot(
   ) {
     throw new Error('Packaged extension identity differs from topology');
   }
+  if (
+    !Array.isArray(pkg.extensionKind) ||
+    pkg.extensionKind.length !== 1 ||
+    pkg.extensionKind[0] !== 'workspace'
+  ) {
+    throw new Error('Mapped VSIX extensionKind must contain only workspace');
+  }
+  if (Object.hasOwn(pkg, 'browser')) throw new Error('Mapped VSIX must omit browser');
+  for (const field of ['virtualWorkspaces', 'untrustedWorkspaces']) {
+    if (pkg.capabilities?.[field]?.supported !== false) {
+      throw new Error(`Mapped VSIX requires ${field}.supported to be false`);
+    }
+  }
   // Reuse the XML parser already pinned by the artifact packager dependency.
   const { createRequire } = require('node:module');
   const packagerRequire = createRequire(require.resolve('@vscode/vsce/package.json'));
@@ -336,6 +349,15 @@ async function main() {
     if (digest !== expectedInventory) {
       throw new Error(`archive inventory SHA mismatch: ${digest}`);
     }
+    return;
+  }
+  const expectedVsix = argument('--vsix-sha256');
+  if (expectedVsix) {
+    const bytes = fs.readFileSync(vsix);
+    if (crypto.createHash('sha256').update(bytes).digest('hex') !== expectedVsix) {
+      throw new Error('VSIX SHA mismatch before payload verification');
+    }
+    await verifyPayloadMember(bytes, member, expected);
     return;
   }
   await verifyPayloadMember(vsix, member, expected);

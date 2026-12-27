@@ -439,34 +439,63 @@ fn collect_until_terminated(
 }
 
 #[test]
-fn output_flood_is_bounded_and_preserves_stop_and_termination() {
-    let mut steps = (0..2_000)
+fn output_flood_is_bounded_and_preserves_stop_and_termination()
+-> Result<(), Box<dyn std::error::Error>> {
+    const SENT: usize = 2_000;
+    let mut steps = (0..SENT)
         .map(|index| PeerStep::Emit(output_event(format!("peer line {index}\n"))))
         .collect::<Vec<_>>();
     steps.push(PeerStep::Emit(stopped_event(42)));
     steps.push(PeerStep::Emit(terminated_event()));
+    steps.push(PeerStep::Answer(command::PAUSE, ok_resp(None)));
 
     let peer = FakePeer::start(full_caps(), steps);
     let mut backend = connect(&peer);
-    must(backend.initialize(InitializeBackendParams::default()));
-    let events = collect_until_terminated(&mut backend, Duration::from_secs(5));
+    backend.initialize(InitializeBackendParams::default())?;
 
-    // The helper drains repeatedly while the peer is still sending, so the
-    // aggregate delivered count may exceed one queue window. The unit buffer
-    // tests own the retained-at-once count/byte assertion; this real transport
-    // test proves that a sustained flood is degraded observably without losing
-    // the stop or terminal transitions.
-    assert!(
-        events.iter().any(|event| {
-            matches!(event, DebugEvent::Output { output, .. } if output.contains("event stream degraded"))
-        }),
-        "output loss must be observable: {events:?}"
-    );
-    assert!(events.iter().any(|event| matches!(event, DebugEvent::Stopped { .. })));
-    assert!(events.iter().any(|event| matches!(event, DebugEvent::Terminated { .. })));
-
+    // The peer emits every scripted event before answering requests. Its
+    // correlated reply travels through the same ordered reader, so the first
+    // drain sees a full burst even when the consumer outruns the writer.
+    backend.pause(ThreadId(1))?;
+    let events = backend.drain_events();
     drop(backend);
-    let _ = peer.handle.join();
+    peer.handle.join().map_err(|_| "the output flood peer failed")?;
+
+    let [
+        DebugEvent::Output { category: OutputCategory::Console, output: notice },
+        retained @ ..,
+        DebugEvent::Stopped {
+            reason: StopReason::Breakpoint,
+            thread_id: ThreadId(1),
+            position: Some(stop),
+        },
+        DebugEvent::Terminated { exit_code: Some(0) },
+    ] = events.as_slice()
+    else {
+        return Err(format!(
+            "missing loss notice or ordered stop and exit in {} events",
+            events.len()
+        )
+        .into());
+    };
+
+    // The 256-event buffer reserves two slots for critical transitions.
+    if stop.line != 42 || retained.len() != 254 {
+        return Err(
+            format!("stop line {}, retained {} output events", stop.line, retained.len()).into()
+        );
+    }
+    let dropped = SENT - retained.len();
+    if !notice.contains(&format!("event stream degraded: {dropped} output event(s) dropped,")) {
+        return Err(format!("expected {dropped} dropped events, got {notice}").into());
+    }
+    for (index, event) in (dropped..SENT).zip(retained) {
+        if !matches!(event, DebugEvent::Output { category: OutputCategory::Stdout, output } if *output == format!("peer line {index}\n"))
+        {
+            return Err(format!("expected retained line {index}, got {event:?}").into());
+        }
+    }
+    Ok(())
 }
 
 #[test]

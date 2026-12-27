@@ -1048,14 +1048,26 @@ fn descendant_still_running(pid: u32) -> bool {
             .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
             .unwrap_or(true)
     } else {
-        Command::new("kill")
+        let signalable = Command::new("kill")
             .args(["-0", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .map(|status| status.success())
-            .unwrap_or(true)
+            .unwrap_or(true);
+        // `kill -0` also succeeds for a killed process that init has not
+        // reaped yet. Only a positive zombie state clears it; anything `ps`
+        // cannot answer still counts as a leak.
+        signalable
+            && Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .stdin(Stdio::null())
+                .output()
+                .map(|output| {
+                    !String::from_utf8_lossy(&output.stdout).trim_start().starts_with('Z')
+                })
+                .unwrap_or(true)
     }
 }
 

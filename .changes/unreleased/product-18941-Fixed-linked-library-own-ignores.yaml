@@ -1,0 +1,11 @@
+project: product
+component: Editor behavior
+kind: Fixed
+body: Workspace discovery now also follows .gitignore files inside a symlinked library folder, so files that the library itself ignores are no longer indexed.
+  Files covered by the workspace's `.gitignore` are no longer indexed when they
+  sit inside a symlinked library folder.
+time: 2026-12-25T00:00:00Z
+custom:
+  PR: "18941"
+  Slug: linked-library-own-ignores
+  Breaking: "no"

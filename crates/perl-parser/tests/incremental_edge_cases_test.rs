@@ -11,6 +11,14 @@ use perl_parser::incremental_v2::IncrementalParserV2;
 // Remove unused imports - these were imported but not used in the current test implementation
 use std::time::Instant;
 
+/// Scale a wall-clock limit for the build under test. The limits here were set
+/// for the repository's opt-level 1 profile; the merge queue exports opt-level 0,
+/// which runs the parser several times slower.
+fn time_limit(limit: u128) -> u128 {
+    let unoptimized = std::env::var("CARGO_PROFILE_TEST_OPT_LEVEL").is_ok_and(|level| level == "0");
+    if unoptimized { limit * 5 } else { limit }
+}
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// Test incremental parsing with deeply nested structures
@@ -64,7 +72,7 @@ fn test_deeply_nested_structures() -> TestResult {
     );
 
     // Deep nesting should still be handled reasonably
-    assert!(incremental_time.as_millis() < 100, "Deep nesting should parse in <100ms");
+    assert!(incremental_time.as_millis() < time_limit(100), "Deep nesting should parse in <100ms");
     assert!(result.success, "Deep nesting parse should succeed");
 
     // Some reuse should be achieved even in complex structures
@@ -122,7 +130,10 @@ fn test_complex_string_handling() -> TestResult {
                     result.success
                 );
 
-                assert!(parse_time.as_millis() < 10, "Complex string parsing should be <10ms");
+                assert!(
+                    parse_time.as_millis() < time_limit(10),
+                    "Complex string parsing should be <10ms"
+                );
                 assert!(result.success, "Complex string parsing should succeed");
             }
             Err(_) => {
@@ -169,7 +180,7 @@ fn test_whitespace_sensitivity() -> TestResult {
             result.efficiency_percentage()
         );
 
-        assert!(parse_time.as_micros() < 5000, "Whitespace handling should be <5ms");
+        assert!(parse_time.as_micros() < time_limit(5000), "Whitespace handling should be <5ms");
         assert!(result.success, "Whitespace variations should parse successfully");
 
         // Whitespace changes should generally achieve good reuse
@@ -236,7 +247,10 @@ fn test_syntax_error_recovery() {
                 );
 
                 // Error recovery should complete quickly even if it fails
-                assert!(parse_time.as_millis() < 20, "Error recovery should complete in <20ms");
+                assert!(
+                    parse_time.as_millis() < time_limit(20),
+                    "Error recovery should complete in <20ms"
+                );
 
                 // It's OK if error recovery doesn't succeed - the important thing is it doesn't crash
                 println!("    Error recovery handled gracefully");
@@ -292,7 +306,10 @@ fn test_very_large_statements() -> TestResult {
         result.efficiency_percentage()
     );
 
-    assert!(incremental_time.as_millis() < 100, "Large array incremental should be <100ms");
+    assert!(
+        incremental_time.as_millis() < time_limit(100),
+        "Large array incremental should be <100ms"
+    );
     assert!(result.success, "Large array incremental should succeed");
 
     // Large statements should show some efficiency improvement
@@ -346,7 +363,7 @@ fn test_complex_regex_handling() -> TestResult {
                     result.success
                 );
 
-                assert!(parse_time.as_millis() < 10, "Regex parsing should be <10ms");
+                assert!(parse_time.as_millis() < time_limit(10), "Regex parsing should be <10ms");
                 assert!(result.success, "Regex parsing should succeed");
             }
             Err(_) => {
@@ -388,7 +405,7 @@ fn test_extreme_position_shifts() -> TestResult {
         result.efficiency_percentage()
     );
 
-    assert!(parse_time.as_millis() < 50, "Position shift handling should be <50ms");
+    assert!(parse_time.as_millis() < time_limit(50), "Position shift handling should be <50ms");
     assert!(result.success, "Position shift handling should succeed");
 
     // Position shifts are challenging but some reuse should still be possible
@@ -446,7 +463,7 @@ fn test_circular_reference_patterns() {
 
             // Circular references should not cause infinite loops
             assert!(
-                parse_time.as_millis() < 50,
+                parse_time.as_millis() < time_limit(50),
                 "Circular reference handling should complete in <50ms"
             );
 
@@ -484,7 +501,10 @@ fn test_memory_pressure_scenarios() -> TestResult {
         println!("  Parser {}: initial parse {}ms", i, parse_time.as_millis());
 
         // Each parser should complete in reasonable time even under memory pressure
-        assert!(parse_time.as_millis() < 200, "Parse under memory pressure should be <200ms");
+        assert!(
+            parse_time.as_millis() < time_limit(200),
+            "Parse under memory pressure should be <200ms"
+        );
     }
 
     // Now test incremental updates on all parsers
@@ -505,7 +525,10 @@ fn test_memory_pressure_scenarios() -> TestResult {
             result.nodes_reparsed
         );
 
-        assert!(parse_time.as_millis() < 100, "Incremental under memory pressure should be <100ms");
+        assert!(
+            parse_time.as_millis() < time_limit(100),
+            "Incremental under memory pressure should be <100ms"
+        );
         assert!(result.success, "Incremental under memory pressure should succeed");
     }
 
@@ -567,7 +590,7 @@ fn test_rapid_fire_edits() -> TestResult {
         }
 
         // Each rapid edit should be very fast
-        assert!(parse_time.as_millis() < 10, "Rapid edit {} should be <10ms", i);
+        assert!(parse_time.as_millis() < time_limit(10), "Rapid edit {} should be <10ms", i);
         assert!(result.success, "Rapid edit {} should succeed", i);
     }
 
@@ -575,16 +598,22 @@ fn test_rapid_fire_edits() -> TestResult {
     println!("  Total rapid edits: {}µs, average per edit: {}µs", cumulative_time, avg_time);
 
     // Rapid edits should maintain good average performance
-    assert!(avg_time < 2000, "Average rapid edit time should be <2ms");
+    assert!(avg_time < time_limit(2000), "Average rapid edit time should be <2ms");
 
     // Check for performance stability (no major degradation over time)
-    let early_avg = all_results.iter().take(10).map(|(_, t, _, _)| *t).sum::<u128>() / 10;
-    let late_avg = all_results.iter().skip(40).map(|(_, t, _, _)| *t).sum::<u128>() / 10;
+    // Compare medians: a busy machine can interrupt one edit for longer than the
+    // rest take together, while a real slowdown reaches every late edit.
+    let median = |mut times: Vec<u128>| {
+        times.sort_unstable();
+        times[times.len() / 2]
+    };
+    let early = median(all_results.iter().take(10).map(|(_, t, _, _)| *t).collect());
+    let late = median(all_results.iter().skip(40).map(|(_, t, _, _)| *t).collect());
 
-    println!("  Performance stability: early avg={}µs, late avg={}µs", early_avg, late_avg);
+    println!("  Performance stability: early median={}µs, late median={}µs", early, late);
 
     // Performance should not degrade significantly over rapid edits
-    assert!(late_avg < early_avg * 3, "Rapid edit performance should remain stable");
+    assert!(late < early * 3, "Rapid edit performance should remain stable");
 
     println!("  ✅ Rapid fire edit test completed successfully");
     Ok(())
@@ -643,7 +672,10 @@ fn test_unicode_edge_cases() {
                 );
 
                 // Unicode edge cases should not cause crashes or excessive delays
-                assert!(parse_time.as_millis() < 50, "Unicode edge case should be <50ms");
+                assert!(
+                    parse_time.as_millis() < time_limit(50),
+                    "Unicode edge case should be <50ms"
+                );
 
                 if result.success {
                     println!("    ✅ Unicode edge case handled successfully");
