@@ -711,6 +711,44 @@ sub modify_it {
 }
 
 #[test]
+fn scope_local_does_not_shadow_package_variables() {
+    for code in [
+        "use strict; use warnings; our $Level = 1;\n\
+         sub l1 { local $Level = $Level + 1; return $Level; }",
+        "our $Level; { local $main::Level = 2; }",
+        "our ($x, $y); { local ($x, $y) = (1, 2); }",
+        // In call arguments the parser builds a VariableListDeclaration.
+        "our ($x, $y); { f(local ($x, $y) = (1, 2)); }",
+    ] {
+        let issues = scope_issues_strict(code);
+        assert_eq!(count_issues(&issues, IssueKind::VariableShadowing), 0, "{code}: {issues:?}");
+    }
+}
+
+#[test]
+fn scope_local_preserves_other_shadowing_on_the_same_line() {
+    for (outer, inner) in [
+        ("my", "my $value"),
+        ("our", "our $value"),
+        ("our", "our ($value)"),
+        ("my", "state $value"),
+    ] {
+        let code = format!(
+            "use strict; use feature 'state'; our $Level = 1; {outer} $value = 0;\n\
+             sub f {{ local $Level = 2; {inner} = 3; }}"
+        );
+        let issues = scope_issues_strict(&code);
+        let ranges: Vec<_> = issues
+            .iter()
+            .filter(|issue| issue.kind == IssueKind::VariableShadowing)
+            .map(|issue| issue.range)
+            .collect();
+        let start = must_some_with(code.rfind("$value"), "inner declaration");
+        assert_eq!(ranges, [(start, start + "$value".len())], "{code}: {issues:?}");
+    }
+}
+
+#[test]
 fn scope_local_typeglob_alias_keeps_rhs_target_visible() -> Result<(), Box<dyn std::error::Error>> {
     let issues =
         scope_issues_strict("use strict;\nmy $target = 'TARGET';\nlocal *ALIAS = *{$target};\n");

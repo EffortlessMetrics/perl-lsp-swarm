@@ -142,6 +142,10 @@ pub(super) fn handle_variable_declaration<'a>(
             }
         }
         Some(issue_kind) => {
+            // `local` temporarily changes the value of the package variable tracked above.
+            if declarator == "local" && issue_kind == IssueKind::VariableShadowing {
+                return false;
+            }
             let line = context.get_line(variable.location.start);
             // Optimization: Only allocate full name string when we actually have an issue to report
             let full_name = extracted.as_string();
@@ -253,6 +257,9 @@ pub(super) fn handle_variable_list_declaration<'a>(
                 }
             }
             Some(issue_kind) => {
+                if declarator == "local" && issue_kind == IssueKind::VariableShadowing {
+                    continue;
+                }
                 let line = context.get_line(variable.location.start);
                 // Optimization: Only allocate full name string when we actually have an issue to report
                 let full_name = extracted.as_string();
