@@ -136,6 +136,19 @@ export function managedUpdateCheckStateKey(key: string): string | null {
   return `${LEGACY_UPDATE_CHECK_STATE_KEY}.${key}`;
 }
 
+/**
+ * `globalState` key for the extension version that last checked this target's
+ * managed server. A different installed version makes a check due at once, so an
+ * extension upgrade is not left on the previous server for a whole interval
+ * (#9098).
+ */
+export function managedUpdateCheckExtensionVersionStateKey(key: string): string | null {
+  if (parseManagedCompatibilityKey(key) === null) {
+    return null;
+  }
+  return `perl-lsp.lastUpdateCheckExtensionVersion.${key}`;
+}
+
 /** The unscoped update-check key written before #9847. */
 export const LEGACY_UPDATE_CHECK_STATE_KEY = 'perl-lsp.lastUpdateCheck';
 
