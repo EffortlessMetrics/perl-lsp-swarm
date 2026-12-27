@@ -1,0 +1,9 @@
+project: product
+component: Performance and reliability
+kind: Fixed
+body: "After you close a file without saving, other files no longer see the discarded edits, for example in Find References."
+time: 2026-12-25T08:50:00Z
+custom:
+  PR: "19938"
+  Slug: close-without-saving
+  Breaking: "no"

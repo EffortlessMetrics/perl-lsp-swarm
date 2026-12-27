@@ -1389,22 +1389,17 @@ impl ScopeAnalyzer {
             return Some(("%", name));
         }
 
-        // When the parser interprets `print $arr[0]` as indirect-object syntax, it produces
-        // `IndirectCall { object: Variable($, "arr"), args: [ArrayLiteral([0])] }`.
-        // Similarly, `print $hash{a}` produces
+        // When the parser interprets `print $hash{a}` as indirect-object syntax, it produces
         // `IndirectCall { object: Variable($, "hash"), args: [Block([a])] }`.
-        // Bridge the sigil so that `@arr` / `%hash` are marked as used, not `$arr` / `$hash`.
+        // Bridge the sigil so that `%hash` is marked as used, not `$hash`.
+        // A list is not such a subscript: `print $fh ($a, $b)` prints to `$fh`.
         if sigil == "$"
             && let Some(parent) = ancestors.last()
             && let NodeKind::IndirectCall { object, args, .. } = &parent.kind
             && std::ptr::eq(object.as_ref(), node)
-            && let Some(first_arg) = args.first()
+            && matches!(args.first().map(|arg| &arg.kind), Some(NodeKind::Block { .. }))
         {
-            match &first_arg.kind {
-                NodeKind::ArrayLiteral { .. } => return Some(("@", name)),
-                NodeKind::Block { .. } => return Some(("%", name)),
-                _ => {}
-            }
+            return Some(("%", name));
         }
 
         Some((sigil, name))

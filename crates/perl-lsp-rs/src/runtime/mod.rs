@@ -64,6 +64,17 @@ mod workspace_folder;
 #[cfg(feature = "workspace")]
 mod workspace_progress;
 
+/// Stack for every thread that parses or walks Perl source.
+///
+/// The parser caps tree depth, and the hungriest walk needs about 1.5 KiB per
+/// level at that cap. Rust's 2 MiB default would leave little margin for a
+/// platform or build with larger frames.
+///
+/// Debug builds get more. Without optimization the hungriest walk (HIR
+/// lowering) needs between 24 and 32 MiB at the cap, about 25 KiB per level.
+pub(crate) const ANALYSIS_STACK_BYTES: usize =
+    if cfg!(debug_assertions) { 64 * 1024 * 1024 } else { 8 * 1024 * 1024 };
+
 #[cfg(test)]
 mod active_document_readiness_tests;
 #[cfg(test)]
@@ -131,6 +142,8 @@ use crate::features::{
     type_hierarchy::TypeHierarchyProvider,
 };
 
+#[cfg(feature = "legacy-runner")]
+use crate::protocol::document_not_found_error;
 use crate::{
     // Import fallback implementations
     fallback::text::extract_text_based_code_lenses,
@@ -138,7 +151,7 @@ use crate::{
     // Note: JsonRpcError, JsonRpcRequest, JsonRpcResponse are pub use'd above
     protocol::{
         CONTENT_MODIFIED, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, REQUEST_CANCELLED,
-        cancelled_response_with_method, document_not_found_error, enhanced_error,
+        cancelled_response_with_method, enhanced_error,
     },
     state::{
         ClientCapabilities, DocumentState, ServerConfig, WorkspaceConfig,
@@ -2735,9 +2748,11 @@ model = "gpt-4"
             );
         }
         server.refresh_ai_backend();
-        assert!(
+        assert_eq!(
             server.ai_backend().is_some(),
-            "accepted trusted activation with usable transport must still construct",
+            cfg!(feature = "ai-provider"),
+            "accepted trusted activation with usable transport must still construct, \
+             except in a slim build, which has no provider to construct",
         );
         Ok(())
     }

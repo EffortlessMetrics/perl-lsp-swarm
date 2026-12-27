@@ -285,6 +285,8 @@ class NativeRequest(unittest.TestCase):
             self.assertEqual(argv[3:6], [str(N), "--repo", REPO])
             value = self.required if "--required" in argv else self.all_checks
         elif argv[:4] == ["gh", "api", "--hostname", "github.com"]:
+            include = argv[-1] == "--include"  # subject reads also ask for headers
+            argv = argv[:-1] if include else argv
             route = argv[4]
             if route == "graphql":
                 query = argv[6]
@@ -336,6 +338,8 @@ class NativeRequest(unittest.TestCase):
             return self.fail(f"unexpected process {argv[:3]}")
         code = next((v for k, v in self.override_exit.items() if k in argv), 0)
         prefix = "OK native review\n" if value is self.native else ""
+        if argv[:2] == ["gh", "api"] and include:
+            prefix = f"HTTP/2.0 {404 if code else 200} Reason\n\n"
         return subprocess.CompletedProcess(
             argv, code, stdout=prefix + json.dumps(value), stderr="fixture-secret" if code else ""
         )

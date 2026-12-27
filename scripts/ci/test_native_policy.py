@@ -23,6 +23,27 @@ import queue_product_plan as product
 
 
 class Transfer(unittest.TestCase):
+    def test_semver_fixture_follows_its_inputs_once(self):
+        inputs = [
+            "scripts/ci/test_semver_pr_check.py",
+            "scripts/ci/semver_pr_check.sh",
+            "scripts/lib/cargo-toolchain-guard.sh",
+            "Cargo.toml",
+            "rust-toolchain.toml",
+            ".github/workflows/ci.yml",
+        ]
+        unrelated = ["scripts/ci/test_native_queue.py", "scripts/ci/semver_pr_check.sh.bak"]
+        for paths in [[path] for path in inputs] + [inputs, unrelated]:
+            with self.subTest(paths=paths):
+                self.assertIn("queue-contract", p.group_checks(paths, "HEAD"))
+                packet = {"paths": paths, "subject": {"base": "HEAD", "head": "HEAD"}}
+                with patch.object(p, "tests") as run_tests, patch.object(p, "run"):
+                    p.run_control("queue-contract", packet, Path("proof"))
+                run_tests.assert_called_once()
+                suites, report = run_tests.call_args.args
+                self.assertEqual(report, Path("proof/native-suites.json"))
+                self.assertEqual(suites.count("test_semver_pr_check"), 0 if paths == unrelated else 1)
+
     def test_actual_surface_has_no_vacuous_or_replaced_harness(self):
         source = native_surface.SCRIPT.read_text()
         targets = native_surface.inventory(source)

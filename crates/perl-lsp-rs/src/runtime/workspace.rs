@@ -66,6 +66,8 @@ use url::Url;
 
 #[cfg(feature = "workspace")]
 mod configuration_response;
+#[cfg(feature = "workspace")]
+mod folder_reindex;
 
 const WORKSPACE_CONFIGURATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -114,20 +116,9 @@ fn is_permission_denied_error(e: &std::io::Error) -> bool {
 }
 
 #[cfg(feature = "workspace")]
-use crate::util::{decode_text_bytes, read_text_file_with_encoding};
+use crate::util::decode_text_bytes;
 #[cfg(feature = "workspace")]
 use perl_workspace::monitoring::{IndexingPhase, WorkspaceIndexingReceipt};
-
-#[cfg(feature = "workspace")]
-pub(crate) fn read_watched_file_content(uri: &str, purpose: &str) -> Option<String> {
-    uri_to_fs_path(uri).and_then(|path| match read_text_file_with_encoding(&path) {
-        Ok(content) => Some(content),
-        Err(e) => {
-            tracing::debug!("Failed to read file for {} ({}): {}", purpose, path.display(), e);
-            None
-        }
-    })
-}
 
 /// Read a discovered object's raw bytes for indexing without blocking on
 /// non-regular objects (#14074 review).
@@ -279,6 +270,31 @@ impl Drop for IndexingGuard {
     }
 }
 
+/// Leave the index degraded, and tell the client, when its thread cannot start.
+///
+/// Dropping the unspawned scan has already released the slot and may have
+/// started a queued rescan. That scan then owns the state, so it is left alone.
+#[cfg(feature = "workspace")]
+fn report_indexing_start_failure(
+    error: &std::io::Error,
+    coordinator: &IndexCoordinator,
+    indexing_in_progress: &AtomicBool,
+    indexing_transition_lock: &Mutex<()>,
+    outbound: &outbound::OutboundSender,
+) {
+    tracing::error!(%error, "Could not start the workspace indexing thread");
+    {
+        let _transition = indexing_transition_lock.lock();
+        if indexing_in_progress.load(Ordering::Acquire) {
+            return;
+        }
+        coordinator.transition_to_degraded(DegradationReason::IoError {
+            message: format!("could not start the workspace indexing thread: {error}"),
+        });
+    }
+    send_index_ready_notification(outbound, &coordinator.state());
+}
+
 /// Sendable projection of the server's open-document map for the indexing
 /// thread (#14186).
 ///
@@ -316,14 +332,14 @@ impl Drop for IndexingGuard {
 /// thread-affine.
 #[cfg(feature = "workspace")]
 #[derive(Clone)]
-struct OpenDocumentsHandle {
-    documents: Arc<Mutex<HashMap<String, DocumentState>>>,
+pub(super) struct OpenDocumentsHandle {
+    pub(super) documents: Arc<Mutex<HashMap<String, DocumentState>>>,
 }
 
 #[cfg(feature = "workspace")]
 impl OpenDocumentsHandle {
     /// Whether any URI spelling variant of `uri` is currently open.
-    fn is_open(&self, uri: &str) -> bool {
+    pub(super) fn is_open(&self, uri: &str) -> bool {
         LspServer::documents_open_in(&self.documents.lock(), uri)
     }
 }
@@ -457,7 +473,10 @@ fn release_indexing_slot(
 }
 
 #[cfg(feature = "workspace")]
-fn path_is_in_current_workspace(path: &Path, workspace_folders: &[WorkspaceFolderState]) -> bool {
+pub(super) fn path_is_in_current_workspace(
+    path: &Path,
+    workspace_folders: &[WorkspaceFolderState],
+) -> bool {
     workspace_folders.iter().any(|folder| {
         let Some(root) = folder.path.clone().or_else(|| uri_to_fs_path(&folder.uri)) else {
             return false;
@@ -706,6 +725,9 @@ impl LspServer {
             "Workspace symbol search v2"
         );
 
+        #[cfg(feature = "workspace")]
+        let mut index_gap;
+
         // Use routing helper for lifecycle-aware dispatch
         #[cfg(feature = "workspace")]
         {
@@ -714,6 +736,9 @@ impl LspServer {
             // This eliminates the ~60% intermittent-empty race
             // that occurs when workspace/symbol arrives right after `initialized`.
             let _ = self.check_index_readiness(IndexReadinessPolicy::WaitBriefly);
+            // Sampled before the search, and again when the answer is recorded:
+            // an index that finishes midway did not cover the whole search.
+            index_gap = self.workspace_index_incomplete_reason();
 
             if self.workspace_index_stale_for_any_open_document() {
                 tracing::debug!(
@@ -723,7 +748,8 @@ impl LspServer {
                 // documents' current snapshots, so they stay available on
                 // the stale-index fallback path (#8928).
                 let dancer2_entries = self.dancer2_workspace_symbols_typed(query, cap);
-                let fallback = self.search_open_documents_for_symbols(query, cap)?;
+                index_gap = index_gap.or(Some("index out of date for an open document"));
+                let fallback = self.search_open_documents_for_symbols(query, cap, index_gap)?;
                 let merged = match fallback {
                     Some(Value::Array(mut items)) => {
                         for entry in dancer2_entries {
@@ -798,6 +824,7 @@ impl LspServer {
                             lsp_symbols.len(),
                             WorkspaceSymbolsTraceKind::SourceBackedReadyIndex,
                             generated_pilot_count,
+                            index_gap,
                         );
                         return Ok(Some(to_json_array(&lsp_symbols)));
                     }
@@ -832,6 +859,7 @@ impl LspServer {
                                 lsp_symbols.len(),
                                 WorkspaceSymbolsTraceKind::PartialIndexFallback,
                                 0,
+                                index_gap.or(Some(reason)),
                             );
                             return Ok(Some(to_json_array(&lsp_symbols)));
                         }
@@ -850,7 +878,14 @@ impl LspServer {
         }
 
         // Fallback/degraded path: search open documents only
-        self.search_open_documents_for_symbols(query, cap)
+        #[cfg(feature = "workspace")]
+        {
+            self.search_open_documents_for_symbols(query, cap, index_gap)
+        }
+        #[cfg(not(feature = "workspace"))]
+        {
+            self.search_open_documents_for_symbols(query, cap)
+        }
     }
 
     /// Apply the shared provider-readiness policy before consulting the index.
@@ -932,6 +967,7 @@ impl LspServer {
         &self,
         query: &str,
         cap: usize,
+        index_gap: Option<&'static str>,
     ) -> Result<Option<Value>, JsonRpcError> {
         let docs_snapshot: Vec<(String, String, Option<Arc<perl_parser::ast::Node>>)> = {
             let documents = self.documents.lock();
@@ -1002,6 +1038,7 @@ impl LspServer {
                 canonical_names_missing_from_candidates,
             },
             0,
+            index_gap,
         );
         Ok(Some(to_json_array(&all_symbols)))
     }
@@ -2056,6 +2093,10 @@ impl LspServer {
         // the same republish tail (#17332).
         let mut watched_create_or_change = false;
 
+        // Whether the queue refused a created or changed folder.
+        #[cfg(feature = "workspace")]
+        let mut refused_folder = false;
+
         for change in params.changes {
             let uri = change.uri.to_string();
             let change_type = change.typ;
@@ -2100,11 +2141,25 @@ impl LspServer {
                     // Either way, fall through to immediate synchronous
                     // processing so degraded modes never lose events.
                     metadata_roots.extend(self.project_metadata_roots_for_uri(&uri));
-                    self.process_file_watcher_uri_immediate(&uri);
                     watched_create_or_change = true;
+                    // Looking inside a folder can take long, and this is the
+                    // thread that applies edits.
+                    #[cfg(feature = "workspace")]
+                    if folder_reindex::folder_path_from_uri(&uri).is_some() {
+                        refused_folder = true;
+                        continue;
+                    }
+                    self.process_file_watcher_uri_immediate(&uri);
                 }
                 _ => {}
             }
+        }
+
+        // One background scan finds the files of every refused folder.
+        #[cfg(feature = "workspace")]
+        if refused_folder {
+            self.clear_module_resolution_negative_cache();
+            self.start_workspace_indexing();
         }
 
         // One refresh per affected folder for the whole notification (#13640).
@@ -2133,11 +2188,23 @@ impl LspServer {
     /// Called by the [`FileWatcherDebouncer`] background thread after the quiet
     /// period expires.  Re-reads and re-indexes each URI.  Files that no longer
     /// exist on disk are silently skipped — they should have arrived as DELETED
-    /// events and been handled immediately.
+    /// events and been handled immediately. A URI that names a folder stands for
+    /// every file below it.
     pub(crate) fn handle_watched_file_batch(&self, uris: Vec<String>) {
         tracing::debug!("Processing debounced file watcher batch: {} URIs", uris.len());
+        #[cfg(feature = "workspace")]
+        let mut folders = std::collections::BTreeMap::new();
         for uri in &uris {
+            #[cfg(feature = "workspace")]
+            if let Some(path) = folder_reindex::folder_path_from_uri(uri) {
+                folders.insert(path, uri.clone());
+                continue;
+            }
             self.process_file_watcher_uri_immediate(uri);
+        }
+        #[cfg(feature = "workspace")]
+        if !folders.is_empty() {
+            self.reindex_folders(&folders);
         }
 
         // The debouncer already coalesced this burst; refresh each affected
@@ -2196,6 +2263,7 @@ impl LspServer {
         let Some(coordinator) = self.coordinator() else {
             return;
         };
+        let mut descendants = Vec::new();
         for document in coordinator.index().document_store().all_documents() {
             let Some(document_path) = uri_to_fs_path(&document.uri) else {
                 continue;
@@ -2214,7 +2282,7 @@ impl LspServer {
                                     "Could not remap open descendant under renamed directory; \
                                      leaving handoff to a later lifecycle event"
                                 );
-                                coordinator.index().clear_file(&document.uri);
+                                descendants.push(document.uri);
                                 continue;
                             };
                             BackingFileTransition::RenamedOrMoved { new_uri }
@@ -2228,14 +2296,17 @@ impl LspServer {
                          renamed directory (#8041)"
                     );
                 }
-                coordinator.index().clear_file(&document.uri);
                 tracing::debug!(
                     uri = %document.uri,
                     parent = %uri,
-                    "Evicted indexed descendant of deleted or renamed directory"
+                    "Evicting indexed descendant of deleted or renamed directory"
                 );
+                descendants.push(document.uri);
             }
         }
+        // One removal for all of them: this runs on the thread that applies
+        // edits, and removing a large folder file by file takes seconds.
+        coordinator.index().remove_files(&descendants);
         self.clear_module_resolution_negative_cache();
     }
 
@@ -2583,6 +2654,13 @@ impl LspServer {
 
                 tracing::debug!("File created: {}", uri);
 
+                // A created folder may already hold files, which get no event.
+                #[cfg(feature = "workspace")]
+                if folder_reindex::folder_path_from_uri(uri).is_some() {
+                    self.queue_folder_reindex(uri);
+                    continue;
+                }
+
                 // Open-buffer authority (#8041): `didCreateFiles` is client
                 // FILE-operation authority, not document lifecycle authority.
                 // When a created path collides with an open document, the
@@ -2695,8 +2773,9 @@ impl LspServer {
                     // coexist as current workspace facts.
                     coordinator.index().remove_file(&old_uri);
                     // A renamed directory URI must carry its indexed
-                    // descendants away with it (#14186 review); per-file
-                    // didRename events re-index them at their new paths.
+                    // descendants away with it (#14186 review). No per-file
+                    // events follow; the folder is queued below, and its files
+                    // are indexed again at their new paths.
                     // Open descendants record the same RenamedOrMoved
                     // backing handoff as the exact-URI seam (#14074
                     // review).
@@ -2757,6 +2836,11 @@ impl LspServer {
 
                     coordinator.notify_parse_complete(&old_uri);
                     coordinator.notify_parse_complete(&new_uri);
+                }
+
+                #[cfg(feature = "workspace")]
+                if folder_reindex::folder_path_from_uri(&new_uri).is_some() {
+                    self.queue_folder_reindex(&new_uri);
                 }
 
                 // No document-store mutation here (#8041): the open buffer
@@ -3089,7 +3173,12 @@ impl LspServer {
         #[cfg(any(test, feature = "expose_lsp_test_api"))]
         let readiness_observer_id = resources.readiness_observer_id;
 
-        std::thread::spawn(move || {
+        let failure_coordinator = Arc::clone(&coordinator);
+        let failure_in_progress = Arc::clone(&resources.indexing_in_progress);
+        let failure_transition_lock = Arc::clone(&indexing_transition_lock);
+        let failure_outbound = outbound.clone();
+
+        let index_workspace = move || {
             // Declare first so exit is observed after the indexing/cancellation
             // guards have completed their cleanup, including early returns.
             #[cfg(test)]
@@ -3639,7 +3728,20 @@ impl LspServer {
                     send_index_ready_notification(&outbound, &coordinator.state());
                 }
             }
-        });
+        };
+        let spawned = std::thread::Builder::new()
+            .name("workspace-indexer".to_string())
+            .stack_size(super::ANALYSIS_STACK_BYTES)
+            .spawn(index_workspace);
+        if let Err(error) = spawned {
+            report_indexing_start_failure(
+                &error,
+                &failure_coordinator,
+                &failure_in_progress,
+                &failure_transition_lock,
+                &failure_outbound,
+            );
+        }
     }
 }
 
@@ -3674,7 +3776,9 @@ impl LspServer {
         result_count: usize,
         kind: WorkspaceSymbolsTraceKind,
         generated_pilot_count: usize,
+        index_gap: Option<&'static str>,
     ) {
+        let index_gap = index_gap.or_else(|| self.workspace_index_incomplete_reason());
         let (
             decision,
             reason,
@@ -3748,7 +3852,8 @@ impl LspServer {
             "reason": reason,
             "fact_source": fact_source,
             "confidence": confidence,
-            "freshness": "fresh",
+            // An empty answer over an index that missed files proves nothing.
+            "freshness": if result_count == 0 && index_gap.is_some() { "unknown" } else { "fresh" },
             "source_backed": source_backed,
             "source_backed_state": source_backed_state,
             "dynamic_boundary": false,
@@ -3768,6 +3873,10 @@ impl LspServer {
             },
             "claim_boundary": claim_boundary,
         });
+        if let Some(index_gap) = index_gap {
+            receipt["index_state"] = json!("partial");
+            receipt["index_reason"] = json!(index_gap);
+        }
         if let WorkspaceSymbolsTraceKind::OpenDocumentFallback {
             name_index_candidate_count,
             canonical_matched_count,
@@ -6076,6 +6185,38 @@ mod tests {
         let coordinator = server.coordinator().ok_or("missing workspace coordinator")?;
         assert_eq!(coordinator.index().file_count(), 1);
         Ok(())
+    }
+
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn an_indexing_thread_that_cannot_start_leaves_the_index_degraded() {
+        let (server, output) = server_with_output_capture();
+        let coordinator = IndexCoordinator::new();
+        let transition_lock = Mutex::new(());
+        let error = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        let report = |in_progress: bool| {
+            super::report_indexing_start_failure(
+                &error,
+                &coordinator,
+                &std::sync::atomic::AtomicBool::new(in_progress),
+                &transition_lock,
+                &server.outbound,
+            );
+        };
+
+        // A queued rescan that already runs owns the state.
+        report(true);
+        assert!(matches!(coordinator.state(), IndexState::Building { .. }));
+
+        report(false);
+        assert!(matches!(
+            coordinator.state(),
+            IndexState::Degraded { reason: DegradationReason::IoError { .. }, .. }
+        ));
+        // Dropping the server joins its writer, so the notification is flushed.
+        drop(server);
+        let written = String::from_utf8_lossy(&output.buffer.lock()).into_owned();
+        assert_eq!(written.matches("perl-lsp/index-ready").count(), 1, "{written}");
     }
 
     #[cfg(feature = "workspace")]

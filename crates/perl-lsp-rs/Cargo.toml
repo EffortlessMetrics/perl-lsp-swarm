@@ -177,6 +177,13 @@ tracing-subscriber = "0.3.22"
 # language-server command should install `perllsp`, whose release metadata maps
 # to the actual cross-platform release assets.
 
+[[test]]
+name = "answers_during_first_scan"
+path = "tests/answers_during_first_scan.rs"
+# Without these features the whole file compiles to zero tests, and the queue
+# worker rejects a suite with no runnable cases.
+required-features = ["expose_lsp_test_api", "workspace"]
+
 [[bench]]
 name = "rope_performance_benchmark"
 harness = false

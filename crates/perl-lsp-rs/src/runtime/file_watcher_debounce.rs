@@ -450,6 +450,7 @@ impl FileWatcherDebouncer {
         let dispatch_shared = Arc::clone(&shared);
         let dispatch_handle = thread::Builder::new()
             .name("file-watcher-dispatch".into())
+            .stack_size(super::ANALYSIS_STACK_BYTES)
             .spawn(move || dispatch_loop(dispatch_shared, publish_fn));
 
         Self::assemble(shared, intake_handle, dispatch_handle)

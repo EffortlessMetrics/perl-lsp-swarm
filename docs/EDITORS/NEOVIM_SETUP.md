@@ -83,7 +83,8 @@ cargo install --path crates/perllsp --locked
 Create a config file:
 
 ```vim
-:exe 'edit' stdpath('config') .. '/lsp/perllsp.lua'
+:call mkdir(stdpath('config') .. '/lsp', 'p')
+:execute 'edit' fnameescape(stdpath('config') .. '/lsp/perllsp.lua')
 ```
 
 Use:

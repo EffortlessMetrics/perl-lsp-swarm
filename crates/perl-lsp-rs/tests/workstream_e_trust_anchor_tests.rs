@@ -979,9 +979,9 @@ sub f { } sub g { } sub h { } sub i { } sub j { }
             coordinator.notify_parse_complete("file.pm");
         }
 
-        // Should recover to Building state
+        // Should recover to the state from before the storm
         assert!(
-            matches!(coordinator.state(), IndexState::Building { .. }),
+            matches!(coordinator.state(), IndexState::Ready { .. }),
             "Should recover from parse storm"
         );
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -84,6 +85,19 @@ def native_registration(run):
     ):
         return registration
     return None
+
+
+def job_fingerprint(job):
+    """Compare the original observations, including types, without retaining job payloads."""
+    return hashlib.sha256(json.dumps(job, sort_keys=True, separators=(",", ":")).encode()).digest()
+
+
+def null_runner_and_no_steps(job):
+    """Require explicit nulls for both IDs and both names."""
+    return job.get("steps") == [] and all(
+        key in job and job[key] is None
+        for key in ("runner_id", "runner_name", "runner_group_id", "runner_group_name")
+    )
 
 
 def unassigned_cancellation(job):
@@ -188,6 +202,7 @@ class Collection:
         if rid in self.runs:
             fields = (
                 "check_suite_id",
+                "name",
                 "display_title",
                 "head_sha",
                 "head_branch",
@@ -266,16 +281,75 @@ class Collection:
         part["observed"] = len(ids)
         return ids
 
+    def observe_job(self, job, owner):
+        jid = job["id"]
+        if not positive(jid):
+            raise ValueError("invalid job id")
+        identity = owner, job_fingerprint(job)
+        if jid in self.jobs:
+            previous, record = self.jobs[jid]
+            if previous != identity:
+                record.update(runner_seconds=None, cancelled_before_assignment=False)
+                record.pop("cancellation_check_run_id", None)
+            raise ValueError("repeated job")
+        # Reserve the ID before checking the individual fields. A conflicting
+        # owner invalidates an earlier measurement even if the new job is foreign.
+        record = {}
+        self.jobs[jid] = identity, record
+        return record
+
+    def verify_cancelled_placeholder(self, job, run, began, ended):
+        """Confirm GitHub's zero or inverted cancellation timestamps before charging zero."""
+        jid, rid = job["id"], run["id"]
+        suite = run["check_suite_id"]
+        repo = run["repository"]["full_name"]
+        api = f"https://api.github.com/repos/{repo}"
+        page = f"https://github.com/{repo}/actions/runs/{rid}/job/{jid}"
+        if (
+            rid in self.disputed or rid in self.cost_disputes
+            or run["run_attempt"] != 1 or run["status"] != "completed" or run["conclusion"] != "cancelled"
+            or not positive(suite) or not isinstance(job["name"], str) or not job["name"]
+            or job["created_at"] != job["started_at"] or began - ended not in (0, 1)
+            or not (
+                timestamp(run["created_at"]) <= timestamp(run["run_started_at"])
+                <= ended <= began <= timestamp(run["updated_at"]) <= self.as_of
+            )
+            or not isinstance(run["name"], str) or not run["name"]
+            or not isinstance(job["node_id"], str) or not job["node_id"]
+            or job["head_branch"] != run["head_branch"] or job["workflow_name"] != run["name"]
+            or job["url"] != f"{api}/actions/jobs/{jid}" or job["html_url"] != page
+            or job["run_url"] != f"{api}/actions/runs/{rid}"
+            or job["check_run_url"] != f"{api}/check-runs/{jid}"
+        ):
+            raise ValueError("unbound cancellation placeholder")
+
+        # Build both endpoints from validated IDs. Never follow a URL from a job.
+        details = self.read(f"actions/jobs/{jid}")
+        if job_fingerprint(details) != job_fingerprint(job):
+            raise ValueError("cancellation differs from individual job")
+        check = self.read(f"check-runs/{jid}")
+        if (
+            not positive(check["id"]) or check["id"] != jid
+            or not positive(check["check_suite"]["id"]) or check["check_suite"]["id"] != suite
+            or not positive(check["app"]["id"]) or check["app"]["id"] != 15368
+            or check["url"] != job["check_run_url"] or check["node_id"] != job["node_id"]
+            or check["html_url"] != page or check["details_url"] != page
+            or any(check[key] != job[key] for key in (
+                "name", "head_sha", "status", "conclusion", "started_at", "completed_at"
+            ))
+        ):
+            raise ValueError("inconsistent cancellation check run")
+
     def job(self, job, run, attempt):
         jid, rid = job["id"], run["id"]
+        record = self.observe_job(job, (rid, attempt))
         if (
-            not positive(jid)
-            or not positive(job["run_id"])
+            not positive(job["run_id"])
             or not positive(job["run_attempt"])
             or (job["run_id"], job["run_attempt"], job["head_sha"]) != (rid, attempt, run["head_sha"])
         ):
             raise ValueError("foreign job")
-        record = {
+        record.update({
             k: job.get(k)
             for k in (
                 "id",
@@ -287,26 +361,12 @@ class Collection:
                 "started_at",
                 "completed_at",
             )
-        }
+        })
         record["cancelled_before_assignment"] = unassigned_cancellation(job)
         # GitHub can invert the placeholder timestamps for skipped checks.
         # Demand an explicit no-runner shape before allocating no work.
-        record["skipped_before_assignment"] = (
-            job["conclusion"] == "skipped"
-            and all(k in job and job[k] is None for k in (
-                "runner_id", "runner_name", "runner_group_id", "runner_group_name"
-            ))
-            and job.get("steps") == []
-        )
-        if jid in self.jobs:
-            owner, earlier = self.jobs[jid]
-            # Preserve an identical observation once. Conflicting ownership
-            # or intervals cannot support even an observed cost for this job.
-            if owner != (rid, attempt) or any(earlier[k] != v for k, v in record.items()):
-                earlier["runner_seconds"] = None
-            raise ValueError("repeated job")
+        record["skipped_before_assignment"] = job["conclusion"] == "skipped" and null_runner_and_no_steps(job)
         record["runner_seconds"] = None
-        self.jobs[jid] = (rid, attempt), record
         if (
             job["status"] != "completed"
             or not isinstance(job["conclusion"], str)
@@ -317,6 +377,10 @@ class Collection:
             record["runner_seconds"] = 0
             return record
         began, ended = timestamp(job["started_at"]), timestamp(job["completed_at"])
+        if job["conclusion"] == "cancelled" and null_runner_and_no_steps(job):
+            self.verify_cancelled_placeholder(job, run, began, ended)
+            record.update(cancelled_before_assignment=True, cancellation_check_run_id=jid, runner_seconds=0)
+            return record
         if (
             (not positive(job.get("runner_id")) and not record["cancelled_before_assignment"])
             or job["conclusion"] == "skipped"

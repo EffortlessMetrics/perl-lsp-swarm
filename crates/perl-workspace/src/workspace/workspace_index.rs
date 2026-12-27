@@ -74,7 +74,7 @@ use perl_semantic_facts::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -282,6 +282,10 @@ pub struct IndexCoordinator {
     /// Current index state (RwLock for state transitions)
     state: Arc<RwLock<IndexState>>,
 
+    /// State the current parse storm interrupted, put back when it settles.
+    /// Only locked while `state` is held for writing.
+    before_parse_storm: Mutex<Option<IndexState>>,
+
     /// The actual workspace index
     index: Arc<WorkspaceIndex>,
 
@@ -339,6 +343,7 @@ impl IndexCoordinator {
                 total_count: 0,
                 started_at: Instant::now(),
             })),
+            before_parse_storm: Mutex::new(None),
             index: Arc::new(WorkspaceIndex::with_resource_limits(limits.clone())),
             limits,
             caps: IndexPerformanceCaps::default(),
@@ -373,6 +378,7 @@ impl IndexCoordinator {
                 total_count: 0,
                 started_at: Instant::now(),
             })),
+            before_parse_storm: Mutex::new(None),
             index: Arc::new(WorkspaceIndex::with_resource_limits(limits.clone())),
             limits,
             caps: IndexPerformanceCaps::default(),
@@ -395,6 +401,7 @@ impl IndexCoordinator {
                 total_count: 0,
                 started_at: Instant::now(),
             })),
+            before_parse_storm: Mutex::new(None),
             index: Arc::new(WorkspaceIndex::with_resource_limits(limits.clone())),
             limits,
             caps,
@@ -533,25 +540,53 @@ impl IndexCoordinator {
     pub fn notify_parse_complete(&self, _uri: &str) {
         let pending = self.metrics.decrement_pending_parses();
 
-        // Check for recovery from parse storm
-        if pending == 0
-            && let IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. } =
-                self.state()
-        {
-            // Attempt recovery - transition back to Building for re-scan
-            let mut state = self.state.write();
-            let from_kind = state.kind();
-            self.instrumentation.record_state_transition(from_kind, IndexStateKind::Building);
-            *state = IndexState::Building {
-                phase: IndexPhase::Idle,
-                indexed_count: 0,
-                total_count: 0,
-                started_at: Instant::now(),
-            };
+        if pending == 0 {
+            self.settle_parse_storm();
         }
 
         // Enforce resource limits after parse completion
         self.enforce_limits();
+    }
+
+    /// End a parse storm once no reported change is waiting any more.
+    ///
+    /// A change is reported complete only after its index update was written or
+    /// refused, so every file of the storm is indexed by then and the index is as
+    /// complete as it was before. Put that state back: an idle Building state
+    /// with no scan behind it would leave requests on partial answers (#10332).
+    fn settle_parse_storm(&self) {
+        let in_storm = |state: &IndexState| {
+            matches!(
+                state,
+                IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. }
+            )
+        };
+        if !in_storm(&self.state.read()) {
+            return;
+        }
+        // Counting waits for index writers, so do it before taking the state
+        // lock that every request reads.
+        let symbol_count = self.index.symbol_count();
+        let file_count = self.index.file_count();
+
+        let mut state = self.state.write();
+        if !in_storm(&state) || self.metrics.pending_count() > 0 {
+            return;
+        }
+        let restored = match self.before_parse_storm.lock().take() {
+            Some(IndexState::Ready { .. }) => {
+                IndexState::Ready { symbol_count, file_count, completed_at: Instant::now() }
+            }
+            Some(interrupted) => interrupted,
+            None => IndexState::Building {
+                phase: IndexPhase::Idle,
+                indexed_count: 0,
+                total_count: 0,
+                started_at: Instant::now(),
+            },
+        };
+        self.instrumentation.record_state_transition(state.kind(), restored.kind());
+        *state = restored;
     }
 
     /// Transition to Ready state
@@ -805,6 +840,15 @@ impl IndexCoordinator {
             IndexState::Degraded { available_symbols, .. } => *available_symbols,
             IndexState::Building { .. } => 0,
         };
+
+        if !matches!(reason, DegradationReason::ParseStorm { .. }) {
+            *self.before_parse_storm.lock() = None;
+        } else if !matches!(
+            &*state,
+            IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. }
+        ) {
+            *self.before_parse_storm.lock() = Some(state.clone());
+        }
 
         self.instrumentation.record_state_transition(from_kind, IndexStateKind::Degraded);
         *state = IndexState::Degraded { reason, available_symbols, since: Instant::now() };
@@ -2222,6 +2266,14 @@ impl WorkspaceIndex {
         self.files.read().values().filter(|idx| idx.pending_generation > idx.generation).count()
     }
 
+    /// Whether the committed facts for `uri` were built from exactly `text`.
+    #[must_use]
+    pub fn is_indexed_text(&self, uri: &str, text: &str) -> bool {
+        let key = DocumentStore::uri_key(&Self::normalize_uri(uri));
+        let content_hash = Self::source_hash(text);
+        self.files.read().get(&key).is_some_and(|file| file.content_hash == content_hash)
+    }
+
     /// Reset the generation counters for `uri` so that a close/reopen cycle
     /// does not leave a stale high-water mark that blocks the reopened file's
     /// index task (#5438).
@@ -2232,7 +2284,9 @@ impl WorkspaceIndex {
     /// fresh at generation 0. The monotonic guard (`generation > 0 &&
     /// high_water > generation`) then rejects the new index task because the
     /// old high-water mark is higher. Resetting both `generation` and
-    /// `pending_generation` to 0 lets the reopened file index normally.
+    /// `pending_generation` to 0 lets the reopened file index normally. The
+    /// document store keeps its own version of the same text, which has to
+    /// start over too.
     pub fn reset_generation_for_close(&self, uri: &str) {
         let key = DocumentStore::uri_key(&Self::normalize_uri(uri));
         let _lifecycle = self.lifecycle_guard(&key);
@@ -2240,6 +2294,7 @@ impl WorkspaceIndex {
         if let Some(file_index) = files.get_mut(&key) {
             file_index.generation = 0;
             file_index.pending_generation = 0;
+            self.document_store.end_session(&key);
             self.bump_write_version();
         }
     }
@@ -2317,10 +2372,25 @@ impl WorkspaceIndex {
 
     /// Import disk content after a close removed the old buffer. A newer
     /// live commit or watcher may have populated the URI during the read.
-    /// Check for that under the same per-URI guard as publication, so the
-    /// caller need not serialize the read and parse with unrelated documents.
-    pub fn index_initial_file_if_absent(&self, uri: Url, text: String) -> Result<(), String> {
-        self.index_file_with_generation_outcome(uri, text, 0, true, None).map(|_| ())
+    /// Check for that under the same per-URI guard as publication.
+    ///
+    /// `acquire` returns the owner's guard, or `None` when the import is no
+    /// longer wanted. It runs after the parse and without index locks, so a
+    /// slow parse holds up neither other documents nor a re-open of this one.
+    pub fn index_initial_file_if_absent<G>(
+        &self,
+        uri: Url,
+        text: String,
+        acquire: impl FnOnce() -> Option<G>,
+    ) -> Option<Result<(), String>> {
+        let content_hash = Self::source_hash(&text);
+        let candidate = LiveCandidate {
+            content_hash,
+            file: self.prepare_file(uri.as_str(), &text, 0, content_hash),
+        };
+        let _owner = acquire()?;
+        let outcome = self.index_file_with_generation_outcome(uri, text, 0, true, Some(candidate));
+        Some(outcome.map(|_| ()))
     }
 
     /// Index one live source commit after the owner has checked currentness.
@@ -2871,10 +2941,44 @@ impl WorkspaceIndex {
     /// index.remove_file("file:///example.pl");
     /// ```
     pub fn remove_file(&self, uri: &str) {
+        self.remove_files(std::slice::from_ref(&uri));
+    }
+
+    /// Remove several files from the index at once
+    ///
+    /// Has the same result as calling [`Self::remove_file`] for each URI. The
+    /// maps shared by all files are swept once instead of once per file, which
+    /// keeps the removal of a large folder short (#19932).
+    ///
+    /// # Arguments
+    ///
+    /// * `uris` - File URI strings; files that are not indexed are ignored
+    ///
+    /// # Returns
+    ///
+    /// Nothing. The index is updated in-place.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// use perl_workspace::workspace_index::WorkspaceIndex;
+    ///
+    /// let index = WorkspaceIndex::new();
+    /// index.remove_files(&["file:///lib/A.pm", "file:///lib/B.pm"]);
+    /// ```
+    pub fn remove_files<S: AsRef<str>>(&self, uris: &[S]) {
         let _write_version = WriteVersionGuard::new(self);
-        let uri_str = Self::normalize_uri(uri);
-        let key = DocumentStore::uri_key(&uri_str);
-        let _lifecycle = self.lifecycle_guard(&key);
+        // Keyed and sorted, so that overlapping removals take the per-URI
+        // guards in one order and take each only once.
+        let uris_by_key: BTreeMap<String, String> = uris
+            .iter()
+            .map(|uri| {
+                let uri = Self::normalize_uri(uri.as_ref());
+                (DocumentStore::uri_key(&uri), uri)
+            })
+            .collect();
+        let _lifecycles: Vec<LifecycleGuard> =
+            uris_by_key.keys().map(|key| self.lifecycle_guard(key)).collect();
 
         // Remove file/projection state before closing the document. Indexing
         // and batch publication acquire `files` before touching the
@@ -2882,70 +2986,74 @@ impl WorkspaceIndex {
         // inversion.
         {
             let mut files = self.files.write();
-            if let Some(file_index) = files.remove(&key) {
-                self.fact_shards.write().remove(&key);
-
-                // Clean up semantic cross-file indexes for this file.
-                self.semantic_reference_index.write().remove_file(&uri_str);
+            let removed: Vec<(&String, &String, FileIndex)> = uris_by_key
+                .iter()
+                .filter_map(|(key, uri)| Some((key, uri, files.remove(key)?)))
+                .collect();
+            if !removed.is_empty() {
                 {
-                    let mut ie_idx = self.semantic_import_export_index.write();
-                    ie_idx.remove_file_imports(&uri_str);
-                    ie_idx.remove_module_exports(&uri_str);
-                    ie_idx.remove_file_use_lib(&uri_str);
-                }
-                self.semantic_package_graph_index.write().remove_edges_for_file(&uri_str);
-
-                // Incrementally remove symbols and re-insert any shadowed names.
-                let mut symbols = self.symbols.write();
-                let mut search_idx = self.search_index.write();
-                Self::incremental_remove_symbols(&mut symbols, &file_index);
-                Self::incremental_remove_search(&mut search_idx, &file_index);
-
-                // Defensive sweep: purge any remaining cache entries whose value
-                // points to this file's URI.  incremental_remove_symbols already
-                // handles known symbol names; this sweep guarantees no stale
-                // candidates survive even when:
-                //   * the file had zero symbols (nothing for incremental_remove
-                //     to walk), or
-                //   * a symbol's stored uri differs from the canonical normalize_uri
-                //     output (URI normalization edge cases).
-                // Match against every URI spelling observed in this file index plus
-                // the canonical uri_str so raw/normalized variants are all caught.
-                let mut removed_uris = vec![uri_str.as_str()];
-                for observed_uri in file_index.symbols.iter().map(|s| s.uri.as_str()).chain(
-                    file_index
-                        .references
-                        .values()
-                        .flat_map(|refs| refs.iter().map(|r| r.uri.as_str())),
-                ) {
-                    if !removed_uris.contains(&observed_uri) {
-                        removed_uris.push(observed_uri);
+                    let mut fact_shards = self.fact_shards.write();
+                    for (key, _, _) in &removed {
+                        fact_shards.remove(*key);
                     }
                 }
+
+                // Clean up semantic cross-file indexes for these files.
+                let removed_sources: HashSet<&str> =
+                    removed.iter().map(|(_, uri, _)| uri.as_str()).collect();
+                self.semantic_reference_index.write().remove_files(&removed_sources);
+                {
+                    let mut ie_idx = self.semantic_import_export_index.write();
+                    for uri in &removed_sources {
+                        ie_idx.remove_file_imports(uri);
+                        ie_idx.remove_file_use_lib(uri);
+                    }
+                    ie_idx.remove_exports_from(&removed_sources);
+                }
+                {
+                    let mut package_graph = self.semantic_package_graph_index.write();
+                    for uri in &removed_sources {
+                        package_graph.remove_edges_for_file(uri);
+                    }
+                }
+
+                // Sweep the shared maps by URI. Match every spelling observed
+                // in the removed files plus the canonical one, so entries stored
+                // under names that a file no longer lists, or under a URI that
+                // differs from the `normalize_uri` output, are caught too.
+                let mut removed_uris = removed_sources;
+                for (_, _, file_index) in &removed {
+                    removed_uris.extend(file_index.symbols.iter().map(|s| s.uri.as_str()));
+                    removed_uris.extend(
+                        file_index
+                            .references
+                            .values()
+                            .flat_map(|refs| refs.iter().map(|r| r.uri.as_str())),
+                    );
+                }
+                // One file is the common case, and comparing is cheaper than
+                // hashing every entry's URI.
+                let only_uri = match removed_uris.len() {
+                    1 => removed_uris.iter().next().copied(),
+                    _ => None,
+                };
+                let is_removed = |uri: &str| match only_uri {
+                    Some(only) => uri == only,
+                    None => removed_uris.contains(uri),
+                };
+
+                let mut symbols = self.symbols.write();
+                let mut search_idx = self.search_index.write();
                 symbols.retain(|_, candidates| {
-                    candidates.retain(|candidate| {
-                        let cand_uri = candidate.location.uri.as_str();
-                        !removed_uris.contains(&cand_uri)
-                    });
+                    candidates.retain(|candidate| !is_removed(&candidate.location.uri));
                     !candidates.is_empty()
                 });
-                // Defensive sweep for search_index: remove any remaining entries
-                // pointing to the removed URI (mirrors the symbols sweep above).
                 search_idx.retain(|_, syms| {
-                    syms.retain(|sym| !removed_uris.contains(&sym.uri.as_str()));
+                    syms.retain(|sym| !is_removed(&sym.uri));
                     !syms.is_empty()
                 });
-
-                // Remove from global reference index. Two-phase cleanup: first
-                // remove names this file was known to reference (cheap path), then
-                // a defensive sweep over all remaining entries to catch any that
-                // were inserted under names not present in this file's
-                // FileIndex::references map (e.g. via aggregated/global insertion
-                // paths). Empty buckets are dropped.
-                let mut global_refs = self.global_references.write();
-                Self::remove_file_global_refs(&mut global_refs, &file_index, &uri_str);
-                global_refs.retain(|_, locs| {
-                    locs.retain(|loc| !removed_uris.contains(&loc.uri.as_str()));
+                self.global_references.write().retain(|_, locs| {
+                    locs.retain(|loc| !is_removed(&loc.uri));
                     !locs.is_empty()
                 });
             }
@@ -2953,7 +3061,9 @@ impl WorkspaceIndex {
 
         // Close only after all file/projection locks have been released. This
         // preserves the files-then-DocumentStore ordering used by indexers.
-        self.document_store.close(&uri_str);
+        for uri in uris_by_key.values() {
+            self.document_store.close(uri);
+        }
     }
 
     /// Remove a file from the index (URL variant for compatibility)
@@ -3063,11 +3173,9 @@ impl WorkspaceIndex {
         }
         drop(files);
 
-        // Remove each file through the full removal path to keep
-        // symbol/reference caches and document store in sync.
-        for uri in uris_to_remove {
-            self.remove_file(&uri);
-        }
+        // Remove them through the full removal path to keep symbol/reference
+        // caches and document store in sync.
+        self.remove_files(&uris_to_remove);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -9461,8 +9569,53 @@ use Data::Dumper;
             coordinator.notify_parse_complete("file.pm");
         }
 
-        // Should recover to Building state
-        assert!(matches!(coordinator.state(), IndexState::Building { .. }));
+        // Nothing is left to scan, so the index is usable again (#10332).
+        assert!(matches!(coordinator.state(), IndexState::Ready { .. }));
+    }
+
+    /// Regression (#10332): a second burst that starts before the first one has
+    /// drained keeps the index marked as unfinished until both are done.
+    #[test]
+    fn a_second_burst_keeps_the_parse_storm_open() {
+        let coordinator = IndexCoordinator::new();
+        coordinator.transition_to_ready(100, 5000);
+
+        for _ in 0..50 {
+            coordinator.notify_change("file.pm");
+        }
+        for _ in 0..49 {
+            coordinator.notify_parse_complete("file.pm");
+        }
+        for _ in 0..12 {
+            coordinator.notify_change("file.pm");
+        }
+        for _ in 0..12 {
+            coordinator.notify_parse_complete("file.pm");
+        }
+        assert!(matches!(coordinator.state(), IndexState::Degraded { .. }));
+        coordinator.notify_parse_complete("file.pm");
+        assert!(matches!(coordinator.state(), IndexState::Ready { .. }));
+    }
+
+    /// Regression (#17288): a storm during the first scan must not make the
+    /// index look idle, which let the next opened file declare it complete.
+    #[test]
+    fn a_parse_storm_during_a_scan_returns_to_the_scan() {
+        let coordinator = IndexCoordinator::new();
+        coordinator.transition_to_scanning();
+
+        for _ in 0..15 {
+            coordinator.notify_change("file.pm");
+        }
+        assert!(matches!(coordinator.state(), IndexState::Degraded { .. }));
+        for _ in 0..15 {
+            coordinator.notify_parse_complete("file.pm");
+        }
+
+        assert!(matches!(
+            coordinator.state(),
+            IndexState::Building { phase: IndexPhase::Scanning, .. }
+        ));
     }
 
     #[test]
@@ -12810,6 +12963,83 @@ sub other_sub {
             Some("file:///project/lib".to_string()),
             "Nested workspace folders should attribute files to the most specific folder"
         );
+    }
+
+    #[test]
+    fn removing_files_equals_never_having_indexed_them() {
+        // Every file shares names with the others, so a removal that takes too
+        // much or too little shows in what is left.
+        let build = |names: &[&str]| {
+            let index = WorkspaceIndex::new();
+            for name in names {
+                let source = format!(
+                    "package {name};\nuse parent 'Base';\nuse Exporter 'import';\n\
+                     our @EXPORT_OK = qw(shared);\nsub shared {{ only_{name}() }}\n\
+                     sub only_{name} {{ A::shared(); D::shared(); $x->unknown }}\n1;\n"
+                );
+                must(index.index_initial_file(
+                    must(url::Url::parse(&format!("file:///lib/{name}.pm"))),
+                    source,
+                ));
+            }
+            index
+        };
+        let uris = ["file:///lib/A.pm", "file:///lib/B.pm", "file:///lib/B.pm", "file:///no.pm"];
+        let all = ["A", "B", "C", "D"];
+        let together = build(&all);
+        together.remove_files(&uris);
+        let one_by_one = build(&all);
+        for uri in uris {
+            one_by_one.remove_file(uri);
+        }
+        let never_there = WorkspaceIndex::new();
+        never_there.remove_files(&uris);
+        assert_eq!(never_there.file_count(), 0);
+
+        let sorted = |mut lines: Vec<String>| {
+            lines.sort();
+            lines
+        };
+        let summary = |index: &WorkspaceIndex| {
+            let mut summary = vec![format!(
+                "{} files, {} symbols, documents {:?}",
+                index.file_count(),
+                index.symbol_count(),
+                sorted(index.document_store().all_documents().into_iter().map(|d| d.uri).collect()),
+            )];
+            for name in ["shared", "A::shared", "B::shared", "C::shared", "only_B", "only_D"] {
+                let found = index.search_symbols(name);
+                let references = index.find_references(name);
+                summary.push(format!(
+                    "{name}: {:?} {:?} {:?}",
+                    index.find_definition(name).map(|location| location.uri),
+                    sorted(found.iter().map(|symbol| format!("{symbol:?}")).collect()),
+                    sorted(references.iter().map(|location| format!("{location:?}")).collect()),
+                ));
+            }
+            summary.push(format!("{:?}", {
+                let references = index.semantic_reference_index.read();
+                sorted(
+                    references
+                        .get_by_name("shared")
+                        .iter()
+                        .map(|edge| format!("{edge:?}"))
+                        .collect(),
+                )
+            }));
+            let exports = index.semantic_import_export_index.read();
+            for module in ["A", "B", "C", "D"] {
+                summary.push(format!("{module}: {:?}", exports.get_exports_for_module(module)));
+            }
+            summary.push(format!("{}", index.semantic_package_graph_index.read().edge_count()));
+            summary
+        };
+        let left = summary(&together);
+        assert_eq!(left, summary(&one_by_one));
+        assert_eq!(left, summary(&build(&["C", "D"])));
+        assert!(left[0].starts_with("2 files"), "{}", left[0]);
+        assert!(!left.concat().contains("lib/B.pm"), "{left:?}");
+        assert!(left.concat().contains("lib/D.pm"), "{left:?}");
     }
 
     #[test]
@@ -16636,6 +16866,29 @@ sub bar { return $greeting; }
     }
 
     #[test]
+    fn a_close_import_holds_no_lock_while_its_owner_is_acquired() {
+        let index = WorkspaceIndex::new();
+        let uri = must(Url::parse("file:///api/reopened.pl"));
+        let disk = "sub disk { 1 }".to_owned();
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        let imported = index.index_initial_file_if_absent(uri.clone(), disk.clone(), || {
+            // The re-opened buffer takes the same URI's lifecycle lock.
+            assert_eq!(
+                index.index_live_file(uri.clone(), "sub reopened { 2 }".to_owned(), commit),
+                SourceCommitOutcome::Accepted
+            );
+            Some(())
+        });
+        assert_eq!(imported, Some(Ok(())));
+        assert!(index.find_definition("reopened").is_some(), "the buffer wins");
+        assert!(index.find_definition("disk").is_none());
+
+        index.remove_file(uri.as_str());
+        assert_eq!(index.index_initial_file_if_absent(uri, disk, || None::<()>), None);
+        assert_eq!(index.file_count(), 0, "a refused import leaves nothing");
+    }
+
+    #[test]
     fn delayed_close_import_preserves_newer_live_and_watched_content() {
         let index = WorkspaceIndex::new();
         let uri = must(url::Url::parse("file:///api/close-reload.pl"));
@@ -16643,8 +16896,12 @@ sub bar { return $greeting; }
         let live = "package Reload; sub live { 2 } 1;".to_string();
         let stale = "package Reload; sub stale { 3 } 1;".to_string();
 
-        must(index.index_initial_file_if_absent(uri.clone(), disk));
-        must(index.index_initial_file_if_absent(uri.clone(), stale.clone()));
+        must(must_some(index.index_initial_file_if_absent(uri.clone(), disk, || Some(()))));
+        must(must_some(index.index_initial_file_if_absent(
+            uri.clone(),
+            stale.clone(),
+            || Some(()),
+        )));
         assert!(index.find_definition("Reload::disk").is_some());
         assert_eq!(
             index.index_live_file(
@@ -16654,7 +16911,7 @@ sub bar { return $greeting; }
             ),
             SourceCommitOutcome::Accepted
         );
-        must(index.index_initial_file_if_absent(uri.clone(), stale));
+        must(must_some(index.index_initial_file_if_absent(uri.clone(), stale, || Some(()))));
         assert_eq!(index.indexed_generation(uri.as_str()), Some(1));
         assert!(index.find_definition("Reload::live").is_some());
         assert!(index.find_definition("Reload::stale").is_none());

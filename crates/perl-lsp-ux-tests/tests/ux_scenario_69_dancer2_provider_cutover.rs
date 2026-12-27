@@ -440,23 +440,34 @@ fn scenario_69_dancer2_provider_cutover_receipt() {
                 let multi = UxHarness::new(config)?;
                 multi.open_file("svc-a/bin/app.pl", &app_a)?;
                 multi.open_file("svc-b/bin/app.pl", &app_b)?;
-                let entries = multi.workspace_symbols("shared_route")?;
-                let uris: Vec<String> = entries
-                    .iter()
-                    .filter(|symbol| {
-                        symbol
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|name| name.contains("shared_route [Dancer2 route]"))
-                    })
-                    .filter_map(|symbol| {
-                        symbol
-                            .pointer("/location/uri")
-                            .or_else(|| symbol.get("uri"))
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                    })
-                    .collect();
+                // The server may answer before it has read both files, so ask
+                // until each root's route is listed.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let uris = loop {
+                    let uris: Vec<String> = multi
+                        .workspace_symbols("shared_route")?
+                        .iter()
+                        .filter(|symbol| {
+                            symbol
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|name| name.contains("shared_route [Dancer2 route]"))
+                        })
+                        .filter_map(|symbol| {
+                            symbol
+                                .pointer("/location/uri")
+                                .or_else(|| symbol.get("uri"))
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                        })
+                        .collect();
+                    let complete =
+                        ["svc-a", "svc-b"].iter().all(|root| uris.iter().any(|u| u.contains(root)));
+                    if complete || std::time::Instant::now() >= deadline {
+                        break uris;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                };
                 recorder.check(
                     "multi-root same-name route entries stay isolated per root",
                     uris.iter().any(|uri| uri.contains("svc-a"))

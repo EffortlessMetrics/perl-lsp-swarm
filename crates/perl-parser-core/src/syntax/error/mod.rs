@@ -911,6 +911,24 @@ pub enum ParseError {
         max_depth: usize,
     },
 
+    /// The parsed tree was deeper than its consumers can walk safely.
+    ///
+    /// Left-associative operator chains (`$a . $b . $c ...`) are parsed by a
+    /// loop, so they add tree depth without spending the recursion or nesting
+    /// budgets. This is a resource-limit outcome: the source may be valid Perl.
+    #[error(
+        "Expression is too long to analyze: {depth} levels deep, limit {max_depth}. \
+         This file is not analyzed"
+    )]
+    TreeDepthExceeded {
+        /// Depth of the tree the source produced.
+        depth: usize,
+        /// Deepest tree the parser returns.
+        max_depth: usize,
+        /// Byte offset of the first part beyond the limit.
+        location: usize,
+    },
+
     /// Parsing was cancelled by an external cancellation token
     #[error("Parsing cancelled")]
     Cancelled,
@@ -942,6 +960,7 @@ impl ErrorClass for ParseError {
             | Self::RecursionDepthExhausted { .. }
             | Self::HeredocBudgetExhausted { .. }
             | Self::CoreBudgetExhausted { .. }
+            | Self::TreeDepthExceeded { .. }
             | Self::NestingTooDeep { .. } => ErrorCategory::ResourceLimit,
             Self::UnexpectedEof
             | Self::UnexpectedToken { .. }
@@ -1027,7 +1046,8 @@ pub enum ParseStopCause {
 
     /// The nesting or structural depth limit was exceeded.
     ///
-    /// Both `limit` and `usage` are recorded from [`ParseError::NestingTooDeep`].
+    /// Both `limit` and `usage` are recorded from [`ParseError::NestingTooDeep`]
+    /// or [`ParseError::TreeDepthExceeded`].
     NestingOrDepthBudgetExhausted {
         /// Configured nesting depth limit.
         limit: usize,
@@ -1105,6 +1125,7 @@ impl ParseStopCause {
     /// | `RecursionLimit` | `RecursionBudgetExhausted { limit: None, usage: None }` |
     /// | `RecursionDepthExhausted { depth, max_depth }` | `RecursionBudgetExhausted { limit: Some(max_depth), usage: Some(depth) }` |
     /// | `NestingTooDeep { depth, max_depth }` | `NestingOrDepthBudgetExhausted { limit: max_depth, usage: depth }` |
+    /// | `TreeDepthExceeded { depth, max_depth, .. }` | `NestingOrDepthBudgetExhausted { limit: max_depth, usage: depth }` |
     /// | `HeredocBudgetExhausted { limit, usage, .. }` | `HeredocBudgetExhausted { limit, usage }` |
     /// | Any other variant | `CatastrophicTermination` |
     ///
@@ -1125,7 +1146,8 @@ impl ParseStopCause {
             ParseError::RecursionDepthExhausted { depth, max_depth } => {
                 Self::RecursionBudgetExhausted { limit: Some(*max_depth), usage: Some(*depth) }
             }
-            ParseError::NestingTooDeep { depth, max_depth } => {
+            ParseError::NestingTooDeep { depth, max_depth }
+            | ParseError::TreeDepthExceeded { depth, max_depth, .. } => {
                 Self::NestingOrDepthBudgetExhausted { limit: *max_depth, usage: *depth }
             }
             ParseError::HeredocBudgetExhausted { limit, usage, .. } => {
@@ -1612,19 +1634,20 @@ impl ParseError {
     ///
     /// # The depth-variant taxonomy (#15660)
     ///
-    /// Three variants make up the depth-limit contract. Production treats
+    /// Four variants make up the depth-limit contract. Production treats
     /// them identically — non-recoverable stops in the same
     /// `ErrorCategory::ResourceLimit` class — and every propagation filter
     /// (`matches!` guards in statements, control flow, and hash parsing)
-    /// accepts all three together, so they must stay coherent:
+    /// accepts the first three together, so they must stay coherent:
     ///
     /// | Variant | Live producer |
     /// |---|---|
     /// | [`ParseError::RecursionDepthExhausted`] | the production recursion guard (`enter_recursion`/`check_recursion`) around statements, calls, hashes, unary/primary expressions, and precedence parsing |
     /// | [`ParseError::NestingTooDeep`] | the structural guards: block nesting (`check_block_recursion`) and postfix chains |
+    /// | [`ParseError::TreeDepthExceeded`] | the check on the finished tree, after all statements are parsed |
     /// | [`ParseError::RecursionLimit`] | **legacy, currently unproduced** — no construction site remains; kept for API compatibility and matched by the propagation filters |
     ///
-    /// A fourth resource limit, [`ParseError::HeredocBudgetExhausted`], is
+    /// A fifth resource limit, [`ParseError::HeredocBudgetExhausted`], is
     /// byte-budget rather than depth and stays outside this predicate. Tests
     /// asserting a depth-limit stop should match through this helper — the
     /// hang_risk suite's original variant-contract mismatch (#15432 P1) came
@@ -1636,6 +1659,7 @@ impl ParseError {
             Self::RecursionLimit
                 | Self::RecursionDepthExhausted { .. }
                 | Self::NestingTooDeep { .. }
+                | Self::TreeDepthExceeded { .. }
         )
     }
 
@@ -1709,6 +1733,7 @@ impl ParseError {
             // `get_error_contexts` reports that line rather than falling back
             // to EOF. Must stay consistent with `diagnostic_anchor`.
             ParseError::HeredocBudgetExhausted { location, .. }
+            | ParseError::TreeDepthExceeded { location, .. }
             | ParseError::DoWhileTrailingBlock { location }
             | ParseError::CStyleForContinueBlock { location }
             | ParseError::QualifiedLoopControlLabel { location } => Some(*location),
@@ -1782,6 +1807,7 @@ impl ParseError {
     /// | `UnexpectedEof` | `EndOfInput` |
     /// | `UnexpectedToken`, `SyntaxError`, `Advisory`, `Recovered` | `Exact(location)` |
     /// | `HeredocBudgetExhausted` | `Exact(location)` — the refused declaration |
+    /// | `TreeDepthExceeded` | `Exact(location)` — the first part beyond the limit |
     /// | All other no-location variants | `NoSource` |
     ///
     /// See [`ParseDiagnosticAnchor`] for the full meaning of each value.
@@ -1803,6 +1829,7 @@ impl ParseError {
             | Self::QualifiedLoopControlLabel { location }
             | Self::Advisory { location, .. }
             | Self::HeredocBudgetExhausted { location, .. }
+            | Self::TreeDepthExceeded { location, .. }
             | Self::Recovered { location, .. } => ParseDiagnosticAnchor::Exact(*location),
             Self::LexerError { .. }
             | Self::RecursionLimit
