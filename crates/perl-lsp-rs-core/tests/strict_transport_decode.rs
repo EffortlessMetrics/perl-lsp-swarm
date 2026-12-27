@@ -300,6 +300,22 @@ fn client_response_without_method_still_routes_internally() -> Result<(), String
 }
 
 #[test]
+fn client_response_carries_an_error_only_when_the_client_sent_one() -> Result<(), String> {
+    for success in [
+        br#"{"jsonrpc":"2.0","id":7,"result":[]}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":7,"result":[],"error":null}"#.as_slice(),
+    ] {
+        let params = require_ok(success)?.params.ok_or("expected params")?;
+        assert_eq!(params, serde_json::json!({"id": 7, "result": []}));
+    }
+
+    let failure = br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"no"}}"#;
+    let params = require_ok(failure)?.params.ok_or("expected params")?;
+    assert_eq!(params["error"], serde_json::json!({"code": -32601, "message": "no"}));
+    Ok(())
+}
+
+#[test]
 fn invalid_utf8_frame_then_valid_frame_is_observable_then_recoverable() -> io::Result<()> {
     let mut payload = framed(&invalid_utf8_json_body());
     payload.extend(framed_request(2, "recovered"));
