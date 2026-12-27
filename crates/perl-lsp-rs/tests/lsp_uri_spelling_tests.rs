@@ -145,5 +145,15 @@ fn an_escaped_open_document_replaces_its_literal_disk_copy() -> TestResult {
     let item = prepared.get(0).ok_or_else(|| format!("no type hierarchy item: {prepared}"))?;
     let supertypes = harness.request("typeHierarchy/supertypes", json!({"item": item}))?;
     assert!(supertypes.to_string().contains("\"Base\""), "supertypes of Lib: {supertypes}");
+
+    // A file rename edits the files that load the module, in the editor's spelling.
+    let renamed = escaped(&workspace.uri("pro+j/lib/Renamed.pm"));
+    let edit = harness.request(
+        "workspace/willRenameFiles",
+        json!({"files": [{"oldUri": lib, "newUri": renamed}]}),
+    )?;
+    let edit_text = edit.to_string();
+    assert!(edit_text.contains(&format!("\"{caller}\"")), "willRenameFiles edits: {edit}");
+    assert!(!edit_text.contains("/pro+j/"), "willRenameFiles in the disk spelling: {edit}");
     Ok(())
 }
