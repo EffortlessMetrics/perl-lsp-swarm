@@ -1,0 +1,13 @@
+project: product
+component: Language intelligence
+kind: Fixed
+body: >-
+  The link on a `use` line now follows `use lib` and `no lib` lines above it, so
+  it opens the same copy of a module as go-to-definition. Go-to-definition on a
+  call no longer opens an unsaved module when Perl would load one from disk, and
+  it finds methods from both the module's own parents and parents a script adds.
+time: 2026-12-27T19:00:00Z
+custom:
+  PR: "20044"
+  Slug: module-lookup-leftovers
+  Breaking: "no"
