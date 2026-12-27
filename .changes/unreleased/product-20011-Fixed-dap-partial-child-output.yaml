@@ -1,0 +1,11 @@
+project: product
+component: Editor behavior
+kind: Fixed
+body: >-
+  The debugger now reports the breakpoint and keeps the right stack frame when
+  a forked child process has printed part of a line just before the stop.
+time: 2026-12-27T00:00:00Z
+custom:
+  PR: "20016"
+  Slug: dap-partial-child-output
+  Breaking: "no"
