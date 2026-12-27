@@ -321,7 +321,13 @@ impl LspServer {
                     );
                 }
                 let mut server_config = self.config.lock();
-                config.apply_to_server_config(&mut server_config);
+                let rejected_setting_values = config.apply_to_server_config(&mut server_config);
+                drop(server_config);
+                self.emit_rejected_setting_value_warning(
+                    "single-file project",
+                    &rejected_setting_values,
+                    selected_config_path.as_deref(),
+                );
             }
             // Replay cached tier-3 (client) settings on top so the
             // documented layering (init-options < TOML < client responses)
@@ -517,13 +523,44 @@ impl LspServer {
             let (merged, conflicts) =
                 perl_lsp_rs_core::config::merge_project_configs_for_server(&merge_inputs);
 
-            {
+            let rejected_setting_values = {
                 let mut config = self.config.lock();
-                merged.apply_to_server_config(&mut config);
-            }
+                merged.apply_to_server_config(&mut config)
+            };
 
             if !conflicts.is_empty() {
                 self.emit_multi_root_config_conflict_warning(&conflicts);
+            }
+
+            // The merged config is a cross-folder projection, so attribute each
+            // rejected value to the folder(s) whose own file carries it: that
+            // is the file the user has to edit, and it keeps the dedup
+            // identity stable when an unrelated configured folder comes or
+            // goes.
+            for rejection in &rejected_setting_values {
+                let owners = global_configs
+                    .iter()
+                    .filter(|(_, cfg)| {
+                        let raw = match rejection.setting.as_str() {
+                            "formatting.engine" => cfg.formatting.engine.as_deref(),
+                            "critic.engine" => cfg.critic.engine.as_deref(),
+                            "critic.profile" => cfg.critic.profile.as_deref(),
+                            _ => None,
+                        };
+                        raw == Some(rejection.value.as_str())
+                    })
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>();
+                let authority = match owners.as_slice() {
+                    [] => "a workspace folder".to_string(),
+                    [one] => format!("workspace folder {one}"),
+                    many => format!("workspace folders {}", many.join(", ")),
+                };
+                self.emit_rejected_setting_value_warning(
+                    &authority,
+                    std::slice::from_ref(rejection),
+                    None,
+                );
             }
         }
 
@@ -650,6 +687,63 @@ impl LspServer {
                 }
             },
         );
+    }
+
+    /// Emit a `window/showMessage` Warning for every `.perl-lsp.toml` setting
+    /// value the server refused to apply (#16598).
+    ///
+    /// The file loaded and parsed cleanly, so the remedy is "correct this
+    /// value", not "fix the file" (a critic rejection also drops the file's
+    /// other critic settings; [`RejectedSettingValue::render`] says so). One warning
+    /// is emitted per offending setting so each names its own edit, and each
+    /// is deduplicated on the config path, setting name, and rejected value for
+    /// the session, because the folder is re-read on every `didOpen` and a
+    /// repeated popup trains the user to dismiss the one message that matters
+    /// (#16548); a new unusable value is a new edit and warns again.
+    ///
+    /// The rejected values were never applied by the time this runs; rendering
+    /// the warning changes no server state.
+    ///
+    /// [`RejectedSettingValue::render`]: perl_lsp_rs_core::config::RejectedSettingValue::render
+    fn emit_rejected_setting_value_warning(
+        &self,
+        authority: &str,
+        rejections: &[perl_lsp_rs_core::config::RejectedSettingValue],
+        selected_config_path: Option<&std::path::Path>,
+    ) {
+        if rejections.is_empty() {
+            return;
+        }
+        let identity_path = selected_config_path
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| authority.to_string());
+        for rejection in rejections {
+            let user_msg = format!(
+                "Perl LSP: {authority}'s .perl-lsp.toml: {}. Correct the value in \
+                 the file to apply it.",
+                rejection.render()
+            );
+            tracing::warn!(
+                message = %user_msg,
+                setting = %rejection.setting,
+                "Rejected .perl-lsp.toml setting value"
+            );
+            let _ = self.session_warning_dedup.emit_project_setting_value_warning(
+                &identity_path,
+                &rejection.setting,
+                &rejection.value,
+                || match self.show_message(MessageType::Warning, &user_msg) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "Failed to send rejected setting value warning"
+                        );
+                        false
+                    }
+                },
+            );
+        }
     }
 
     /// Emit a `window/showMessage` Warning describing the conflicting
