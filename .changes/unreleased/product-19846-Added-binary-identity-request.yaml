@@ -1,0 +1,14 @@
+project: product
+component: Editor behavior
+kind: Added
+body: >-
+  The language server now answers `perl/binaryIdentity`, so an editor can ask
+  the running server which version and build it is and whether it matches the
+  extension. Servers installed from release archives are no longer treated as a
+  role mismatch when the editor manages them or the user configured their path.
+time: 2026-12-25T01:30:00Z
+custom:
+  PR: "19846"
+  Slug: binary-identity-request
+  Issue: "6854"
+  Breaking: "no"
