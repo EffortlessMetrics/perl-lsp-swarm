@@ -331,6 +331,19 @@ fn native_formatter_formats_simple_trailing_comment_matrix() {
 }
 
 #[test]
+fn native_formatter_matches_the_comment_matrix_fixture() {
+    // `cargo xtask native-format check` compares this pair byte for byte, but
+    // no pull-request test runs it over the checked-in fixtures.
+    let source = include_str!("fixtures/native_formatter/comment_preserve_matrix.pl");
+    let expected = include_str!("fixtures/native_formatter/comment_preserve_matrix.expected.pl");
+
+    let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
+
+    assert_eq!(result.formatted, expected);
+    assert!(result.diagnostics.is_empty());
+}
+
+#[test]
 fn native_formatter_preserves_trailing_comments_on_supported_blocks() {
     let formatter = NativeFormatter::new();
     let source = concat!(
