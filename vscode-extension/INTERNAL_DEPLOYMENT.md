@@ -47,8 +47,7 @@ The simplest approach for internal deployment.
 
    ```bash
    cd vscode-extension
-   # Use the Node and npm versions declared in package.json.
-   npm ci
+   npm run doctor && npm ci
    npm run package
    ```
 
@@ -165,7 +164,7 @@ Package the binary directly with the extension.
 3. **Package extension**:
 
    ```bash
-   npm install
+   npm run doctor && npm ci
    npm run bundle
    npx vsce package
    ```
