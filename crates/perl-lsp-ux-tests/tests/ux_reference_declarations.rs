@@ -128,6 +128,9 @@ fn qualify_fqn_reference_cursor(
             .get("result")
             .and_then(Value::as_array)
             .ok_or_else(|| format!("missing/malformed references array: {response}"))?;
+        // The caller is open, so each call site answers with the identifier
+        // alone, without its package, sigil or parentheses (#9825). Closed files
+        // keep the index's whole-call range, as the first test here expects.
         let mut expected = vec![
             json!({"uri": caller_uri, "range": {
                 "start": {"line": 0, "character": first_start},
@@ -135,8 +138,8 @@ fn qualify_fqn_reference_cursor(
             }})
             .to_string(),
             json!({"uri": caller_uri, "range": {
-                "start": {"line": 1, "character": 0},
-                "end": {"line": 1, "character": 13}
+                "start": {"line": 1, "character": 7},
+                "end": {"line": 1, "character": 11}
             }})
             .to_string(),
         ];
@@ -176,8 +179,8 @@ fn qualified_ampersand_call_cursor_respects_declaration_inclusion() -> TestResul
     qualify_fqn_reference_cursor(
         "&Outer::mark();\nOuter::mark();\n",
         10,
-        0,
-        14,
+        8,
+        12,
         &[("Outer.pm", "package Outer;\nsub mark {}\n")],
     )
 }
@@ -187,7 +190,7 @@ fn qualified_code_reference_cursor_respects_declaration_inclusion() -> TestResul
     qualify_fqn_reference_cursor(
         "\\&Outer::mark;\nOuter::mark();\n",
         11,
-        1,
+        9,
         13,
         &[("Outer.pm", "package Outer;\nsub mark {}\n")],
     )
@@ -198,8 +201,8 @@ fn qualified_ampersand_cursor_includes_all_definition_sites() -> TestResult {
     qualify_fqn_reference_cursor(
         "&Outer::mark();\nOuter::mark();\n",
         10,
-        0,
-        14,
+        8,
+        12,
         &[
             ("Outer.pm", "package Outer;\nsub mark {}\n"),
             ("Second.pm", "package Outer;\nsub mark {}\n"),
@@ -212,7 +215,7 @@ fn qualified_code_reference_cursor_includes_all_definition_sites() -> TestResult
     qualify_fqn_reference_cursor(
         "\\&Outer::mark;\nOuter::mark();\n",
         11,
-        1,
+        9,
         13,
         &[
             ("Outer.pm", "package Outer;\nsub mark {}\n"),
