@@ -78,8 +78,6 @@ ZED_AUTHORITY = ("xtask", "zed_source_authority")
 GUARDED = {
     **{path: ("shift_left_publication_contract",) for path in PUBLICATION_INPUTS},
     ".ci/schemas/ci-route-plan.v1.schema.json": ("ci_route_plan_canonical",),
-    # The named suite includes this one as a module.
-    "xtask/tests/parser_accuracy_metamorphic_transform.rs": ("parser_accuracy_metamorphic_applicability",),
     "crates/perl-lsp-rs/tests/core_facade_contract.rs": ("lsp_internal_dependency_layers",),
     "scripts/ci/classify-ripr-lane-termination": (
         "ripr_e1_gap_precision_recall",

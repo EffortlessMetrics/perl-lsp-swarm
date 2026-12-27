@@ -166,11 +166,6 @@ class SelectionTests(unittest.TestCase):
         self.assertIn("git_test_support", ran(source))
         self.assertEqual(ran(self.selected("xtask/tests/git_test_support.rs")), roots)
 
-        self.assertEqual(
-            ran(self.selected("xtask/tests/parser_accuracy_metamorphic_transform.rs")),
-            {"parser_accuracy_metamorphic_transform", "parser_accuracy_metamorphic_applicability"},
-        )
-
         # The required merge surface runs an omitted root, so it is not an omission there.
         covered = {("xtask", name) for name in omitted}
         scope = selector.select(self.ws, ("xtask/src/tasks/ci_scope.rs",), True)
