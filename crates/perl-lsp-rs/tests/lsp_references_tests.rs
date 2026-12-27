@@ -444,3 +444,40 @@ fn references_after_regex_hash_survive_and_comments_do_not() -> TestResult {
     assert_eq!(lines, vec![1, 2, 3], "got {result}");
     Ok(())
 }
+
+/// An apostrophe in a heredoc body must not turn later commented-out calls into
+/// references (#19207).
+#[test]
+fn references_exclude_comments_after_heredoc_with_apostrophe() -> TestResult {
+    let doc = concat!(
+        "my $obj = Foo->new;\n",
+        "$obj->target_method;\n",
+        "print <<EOF;\n",
+        "Don't panic\n",
+        "EOF\n",
+        "$obj->target_method;\n",
+        "# $obj->target_method;\n",
+        "$text =~ s/#.*//; $obj->target_method;\n",
+    );
+    let mut harness = LspHarness::new();
+    harness.initialize(None)?;
+    harness.open_document("file:///heredoc_apostrophe.pl", doc)?;
+
+    let result = harness.request(
+        "textDocument/references",
+        json!({
+            "textDocument": {"uri": "file:///heredoc_apostrophe.pl"},
+            "position": {"line": 1, "character": 8},
+            "context": {"includeDeclaration": true}
+        }),
+    )?;
+    let mut lines: Vec<u64> = result
+        .as_array()
+        .ok_or("references must be an array")?
+        .iter()
+        .filter_map(|location| location.pointer("/range/start/line")?.as_u64())
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, vec![1, 5, 7], "got {result}");
+    Ok(())
+}

@@ -14,7 +14,7 @@
 
 use crate::util::byte_to_utf16_col;
 use perl_parser_core::syntax::source_context::{
-    RangeClassification, SourceRegionIndex, SourceRegionKind,
+    RangeClassification, SourceRegion, SourceRegionIndex, SourceRegionKind,
 };
 use serde_json::{Value, json};
 
@@ -152,35 +152,27 @@ pub(super) fn keep_text_reference_match(
     sigil: Option<char>,
     include_declaration: bool,
 ) -> bool {
-    keep_text_reference_match_with_proven(
+    keep_text_reference_match_in_context(
         line,
         match_start,
         match_end,
         sigil,
         include_declaration,
-        None,
+        line_match_context(line, match_start),
     )
 }
 
-fn keep_text_reference_match_with_proven(
+fn keep_text_reference_match_in_context(
     line: &str,
     match_start: usize,
     match_end: usize,
     sigil: Option<char>,
     include_declaration: bool,
-    proven_kind: Option<SourceRegionKind>,
+    context: LineMatchContext,
 ) -> bool {
     if !valid_span(line, match_start, match_end) {
         return false;
     }
-    // #19207: a range already proven Code by the region index stays code even
-    // when the line-local scan sees a `#` from a regex (`s/#.*//;`) earlier on
-    // the line. Other proven kinds keep the line-local authority.
-    let context = if proven_kind == Some(SourceRegionKind::Code) {
-        LineMatchContext::Code
-    } else {
-        line_match_context(line, match_start)
-    };
     if matches!(context, LineMatchContext::Comment | LineMatchContext::SingleString) {
         return false;
     }
@@ -300,13 +292,22 @@ where
                         line_offset + match_end,
                         query,
                     )
-                    && keep_text_reference_match_with_proven(
+                    && keep_text_reference_match_in_context(
                         line,
                         byte_pos,
                         match_end,
                         sigil,
                         query.include_declaration,
-                        proven_kind,
+                        if proven_kind == Some(SourceRegionKind::Code) {
+                            proven_code_line_context(
+                                line,
+                                line_offset,
+                                byte_pos,
+                                region_index.regions(),
+                            )
+                        } else {
+                            line_match_context(line, byte_pos)
+                        },
                     )
                 {
                     let (range_start, range_end) =
@@ -1115,6 +1116,56 @@ fn line_match_context(line: &str, match_start: usize) -> LineMatchContext {
     }
 }
 
+/// Line context of a match the region index classifies as `Code`.
+///
+/// `Code` only means that no other region covers the match, and the index can
+/// miss a real comment (an odd quote in an earlier heredoc body hides every
+/// later `#`), so it cannot overrule the line-local scan by itself. Text that
+/// belongs to a regex, quote-like, or string region, or to a `$#array`
+/// variable, does not start a comment or a string (#19207). Blank it and let
+/// [`line_match_context`] judge the rest.
+fn proven_code_line_context(
+    line: &str,
+    line_offset: usize,
+    match_start: usize,
+    regions: &[SourceRegion],
+) -> LineMatchContext {
+    let context = line_match_context(line, match_start);
+    let Some(prefix) = line.get(..match_start) else {
+        return context;
+    };
+    if context == LineMatchContext::Code {
+        return context;
+    }
+    // Stored regions are sorted and do not overlap, so one cursor suffices.
+    let first = regions.partition_point(|region| region.end <= line_offset);
+    let mut literals = regions
+        .iter()
+        .skip(first)
+        .filter(|region| {
+            matches!(
+                region.kind,
+                SourceRegionKind::RegexLike
+                    | SourceRegionKind::QuoteLike
+                    | SourceRegionKind::StringLiteral
+            )
+        })
+        .peekable();
+    let mut code = String::with_capacity(prefix.len());
+    // `$#` is a last-index sigil, but in `$$#` the `$$` is the process ID and
+    // the `#` starts a comment.
+    let mut dollar_run = 0usize;
+    for (idx, ch) in prefix.char_indices() {
+        let offset = line_offset + idx;
+        while literals.next_if(|region| region.end <= offset).is_some() {}
+        let in_literal = literals.peek().is_some_and(|region| region.contains_offset(offset));
+        let last_index_hash = ch == '#' && dollar_run % 2 == 1;
+        code.push(if in_literal || last_index_hash { ' ' } else { ch });
+        dollar_run = if ch == '$' && !in_literal { dollar_run + 1 } else { 0 };
+    }
+    line_match_context(&code, code.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1450,6 +1501,32 @@ mod tests {
             lines.push(start_of(hit)?.0);
         }
         assert_eq!(lines, vec![0, 1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn text_tier_drops_comments_the_region_index_misses() -> Result<(), Box<dyn Error>> {
+        // The apostrophe in the heredoc body hides later `#` comments from the
+        // region index, which then calls them Code. They must stay dropped,
+        // while code after a regex, string, or `$#` hash must stay reported.
+        let doc = concat!(
+            "$obj->target_method;\n",                     // 0 call
+            "print <<EOF;\n",                             // 1
+            "Don't panic\n",                              // 2 odd quote
+            "EOF\n",                                      // 3
+            "$obj->target_method;\n",                     // 4 call
+            "# $obj->target_method;\n",                   // 5 comment
+            "$text =~ s/#.*//; $obj->target_method;\n",   // 6 call after regex `#`
+            "my $last = $#items; $obj->target_method;\n", // 7 call after `$#`
+            "$text =~ s/#.*//; # $obj->target_method;\n", // 8 comment after regex `#`
+            "my $pid = $$# $obj->target_method;\n",       // 9 comment after `$$`
+        );
+        let hits = scan(&[("file:///heredoc_quote.pl", doc)], "target_method", None, 50);
+        let mut lines = Vec::new();
+        for hit in &hits {
+            lines.push(start_of(hit)?.0);
+        }
+        assert_eq!(lines, vec![0, 4, 6, 7]);
         Ok(())
     }
 
