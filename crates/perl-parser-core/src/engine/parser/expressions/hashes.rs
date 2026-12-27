@@ -95,6 +95,7 @@ impl<'a> Parser<'a> {
                         | ParseError::RecursionDepthExhausted { .. }
                         | ParseError::CoreBudgetExhausted { .. }
                         | ParseError::NestingTooDeep { .. }
+                        | ParseError::TreeDepthExceeded { .. }
                         | ParseError::QualifiedLoopControlLabel { .. }
                 ) {
                     return Err(e);

@@ -41,6 +41,7 @@ impl<'a> Parser<'a> {
                             | ParseError::RecursionDepthExhausted { .. }
                             | ParseError::CoreBudgetExhausted { .. }
                             | ParseError::NestingTooDeep { .. }
+                            | ParseError::TreeDepthExceeded { .. }
                             | ParseError::Cancelled
                             | ParseError::DoWhileTrailingBlock { .. }
                             | ParseError::CStyleForContinueBlock { .. }
@@ -1981,6 +1982,7 @@ impl<'a> Parser<'a> {
                             ParseError::RecursionLimit
                                 | ParseError::RecursionDepthExhausted { .. }
                                 | ParseError::NestingTooDeep { .. }
+                                | ParseError::TreeDepthExceeded { .. }
                                 | ParseError::Cancelled
                                 | ParseError::DoWhileTrailingBlock { .. }
                                 | ParseError::CStyleForContinueBlock { .. }
