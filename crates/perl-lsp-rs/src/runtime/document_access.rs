@@ -69,6 +69,14 @@ impl LspServer {
     /// closed file inside a workspace folder takes that folder's spelling.
     /// Anything else is left as it is.
     pub(crate) fn respell_open_document_uris(&self, value: &mut Value) {
+        self.respell_open_document_uris_keeping(value, &[]);
+    }
+
+    /// Like [`Self::respell_open_document_uris`], but a URI string equal to
+    /// one in `keep` is already the client's own spelling and stays as it is.
+    /// A workspace diagnostic tombstone echoes the URI the client sent in
+    /// `previousResultIds`; a folder spelling must not replace it.
+    pub(crate) fn respell_open_document_uris_keeping(&self, value: &mut Value, keep: &[String]) {
         // A file that is not open is spelled like the workspace folder the
         // client sent, if it lies inside one: the index names a closed file
         // by its key, and the key lowercases the drive letter too.
@@ -88,16 +96,22 @@ impl LspServer {
             })
             .collect();
         folders.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
-        self.respell_location_uris(value, &folders);
+        self.respell_location_uris(value, &folders, keep);
     }
 
-    fn respell_location_uris(&self, value: &mut Value, folders: &[(String, String)]) {
+    fn respell_location_uris(
+        &self,
+        value: &mut Value,
+        folders: &[(String, String)],
+        keep: &[String],
+    ) {
         match value {
             Value::Object(fields) => {
                 // A workspace edit names its files by the keys of `changes`.
                 if let Some(Value::Object(changes)) = fields.get_mut("changes") {
                     let renamed: Vec<(String, String)> = changes
                         .keys()
+                        .filter(|uri| !keep.contains(uri))
                         .filter_map(|uri| {
                             self.client_spelling(uri, folders)
                                 .filter(|client| client != uri)
@@ -128,19 +142,22 @@ impl LspServer {
                 for (name, field) in fields.iter_mut() {
                     match field {
                         Value::String(uri) if name == "uri" || name == "targetUri" => {
+                            if keep.contains(uri) {
+                                continue;
+                            }
                             if let Some(client_uri) = self.client_spelling(uri, folders)
                                 && client_uri != *uri
                             {
                                 *uri = client_uri;
                             }
                         }
-                        _ => self.respell_location_uris(field, folders),
+                        _ => self.respell_location_uris(field, folders, keep),
                     }
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    self.respell_location_uris(item, folders);
+                    self.respell_location_uris(item, folders, keep);
                 }
             }
             _ => {}
@@ -521,7 +538,7 @@ mod tests {
     #[test]
     fn respelled_workspace_edit_merges_both_spellings_of_one_file()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut server = LspServer::new();
+        let server = LspServer::new();
         let client = "file:///D:/work/Lib.pm";
         server.test_apply_did_open(client, "package Lib;\nsub foo { 1 }\n", 1)?;
         let edit = |line: u32| {
