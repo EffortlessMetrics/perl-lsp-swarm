@@ -27,6 +27,9 @@
 //! - **Req 5.5**: Same-rank candidates sorted deterministically by URI + position.
 //! - **Req 5.6**: Empty list (not error) when no candidates found.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
 use perl_semantic_facts::{
     AnchorFact, AnchorId, Confidence, DefinitionCandidate, DefinitionRank, DefinitionRankReason,
     EntityFact, EntityId, EntityKind, FileId, OccurrenceFact, OccurrenceKind, PlanBlocker,
@@ -411,11 +414,48 @@ pub struct WorkspaceSemanticQueries<'a> {
     /// Import/export index for visibility resolution.
     import_export_index: &'a ImportExportIndex,
     /// Per-file fact shards keyed by normalized URI.
-    fact_shards: &'a std::collections::HashMap<String, FileFactShard>,
+    fact_shards: &'a HashMap<String, FileFactShard>,
     /// Package graph index for inheritance and role-composition traversal.
     package_graph: Option<&'a PackageGraphIndex>,
     /// Value-shape index for receiver-shape filtering in method candidates.
     value_shape_index: Option<&'a ValueShapeIndex>,
+    /// Anchors already looked up through this facade.
+    ///
+    /// Finding an anchor walks every anchor in the workspace, and one request
+    /// asks about the same candidates several times (ranking, then filtering,
+    /// then building locations). The facade borrows an immutable snapshot, so
+    /// an answer stays valid for as long as the facade exists.
+    anchor_cache: AnchorCache<'a>,
+}
+
+/// Lookups made through one [`WorkspaceSemanticQueries`].
+#[derive(Default)]
+struct AnchorCache<'a> {
+    hits: RefCell<HashMap<AnchorId, AnchorHits<'a>>>,
+    /// How many times the whole workspace was walked.
+    #[cfg(test)]
+    walks: std::cell::Cell<usize>,
+}
+
+/// Where one anchor id occurs in the workspace.
+#[derive(Clone, Copy, Default)]
+struct AnchorHits<'a> {
+    /// The first occurrence: source URI, start byte and end byte.
+    first: Option<(&'a str, u32, u32)>,
+    /// Whether the id occurs more than once.
+    repeated: bool,
+}
+
+impl AnchorHits<'_> {
+    /// The anchor's span, unless the id is missing, repeated or degenerate.
+    fn unique_span(self) -> Option<AnchorSourceSpan> {
+        let (source_uri, start_byte, end_byte) = self.first.filter(|_| !self.repeated)?;
+        (start_byte < end_byte).then(|| AnchorSourceSpan {
+            source_uri: source_uri.to_string(),
+            start_byte,
+            end_byte,
+        })
+    }
 }
 
 impl<'a> WorkspaceSemanticQueries<'a> {
@@ -423,7 +463,7 @@ impl<'a> WorkspaceSemanticQueries<'a> {
     pub fn new(
         reference_index: &'a ReferenceIndex,
         import_export_index: &'a ImportExportIndex,
-        fact_shards: &'a std::collections::HashMap<String, FileFactShard>,
+        fact_shards: &'a HashMap<String, FileFactShard>,
     ) -> Self {
         Self {
             reference_index,
@@ -431,6 +471,7 @@ impl<'a> WorkspaceSemanticQueries<'a> {
             fact_shards,
             package_graph: None,
             value_shape_index: None,
+            anchor_cache: AnchorCache::default(),
         }
     }
 
@@ -438,7 +479,7 @@ impl<'a> WorkspaceSemanticQueries<'a> {
     pub fn with_package_graph(
         reference_index: &'a ReferenceIndex,
         import_export_index: &'a ImportExportIndex,
-        fact_shards: &'a std::collections::HashMap<String, FileFactShard>,
+        fact_shards: &'a HashMap<String, FileFactShard>,
         package_graph: &'a PackageGraphIndex,
     ) -> Self {
         Self {
@@ -447,6 +488,7 @@ impl<'a> WorkspaceSemanticQueries<'a> {
             fact_shards,
             package_graph: Some(package_graph),
             value_shape_index: None,
+            anchor_cache: AnchorCache::default(),
         }
     }
 
@@ -455,7 +497,7 @@ impl<'a> WorkspaceSemanticQueries<'a> {
     pub fn with_package_graph_and_shapes(
         reference_index: &'a ReferenceIndex,
         import_export_index: &'a ImportExportIndex,
-        fact_shards: &'a std::collections::HashMap<String, FileFactShard>,
+        fact_shards: &'a HashMap<String, FileFactShard>,
         package_graph: &'a PackageGraphIndex,
         value_shape_index: &'a ValueShapeIndex,
     ) -> Self {
@@ -465,6 +507,7 @@ impl<'a> WorkspaceSemanticQueries<'a> {
             fact_shards,
             package_graph: Some(package_graph),
             value_shape_index: Some(value_shape_index),
+            anchor_cache: AnchorCache::default(),
         }
     }
 
@@ -476,16 +519,54 @@ impl<'a> WorkspaceSemanticQueries<'a> {
     /// Sort definition candidates by rank, then deterministically by URI and
     /// source position within the same rank.
     fn sort_candidates(&self, candidates: &mut [DefinitionCandidate]) {
+        if candidates.len() < 2 {
+            return;
+        }
+        let ids: Vec<AnchorId> = candidates.iter().map(|c| c.anchor_id).collect();
+        // Resolve every location once: looking them up inside the comparator
+        // walks the whole workspace for each comparison.
+        let locations: HashMap<AnchorId, (&str, u32)> = ids
+            .iter()
+            .copied()
+            .zip(self.anchor_hits(&ids))
+            .map(|(id, hits)| {
+                (id, hits.first.map_or(("", u32::MAX), |(uri, start, _)| (uri, start)))
+            })
+            .collect();
         candidates.sort_by(|a, b| {
             // Primary: sort by DefinitionRank (ExactQualified < ... < Heuristic).
-            a.rank.cmp(&b.rank).then_with(|| {
-                // Secondary: deterministic tie-break by anchor location.
-                // Look up the anchor's file URI and byte offset for each candidate.
-                let a_loc = self.anchor_location(a.anchor_id);
-                let b_loc = self.anchor_location(b.anchor_id);
-                a_loc.cmp(&b_loc)
-            })
+            // Secondary: deterministic tie-break by anchor location.
+            a.rank
+                .cmp(&b.rank)
+                .then_with(|| locations.get(&a.anchor_id).cmp(&locations.get(&b.anchor_id)))
         });
+    }
+
+    /// Look up every requested anchor in at most one pass over the shards.
+    fn anchor_hits(&self, anchor_ids: &[AnchorId]) -> Vec<AnchorHits<'a>> {
+        let mut known = self.anchor_cache.hits.borrow_mut();
+        let missing: HashSet<AnchorId> =
+            anchor_ids.iter().copied().filter(|id| !known.contains_key(id)).collect();
+        if !missing.is_empty() {
+            #[cfg(test)]
+            self.anchor_cache.walks.set(self.anchor_cache.walks.get() + 1);
+            known.extend(missing.iter().map(|id| (*id, AnchorHits::default())));
+            for shard in self.fact_shards.values() {
+                for anchor in shard.anchors.iter().filter(|a| missing.contains(&a.id)) {
+                    let hits = known.entry(anchor.id).or_default();
+                    if hits.first.is_some() {
+                        hits.repeated = true;
+                    } else {
+                        hits.first = Some((
+                            shard.source_uri.as_str(),
+                            anchor.span_start_byte,
+                            anchor.span_end_byte,
+                        ));
+                    }
+                }
+            }
+        }
+        anchor_ids.iter().map(|id| known.get(id).copied().unwrap_or_default()).collect()
     }
 
     fn append_import_export_definition_candidates(
@@ -542,7 +623,7 @@ impl<'a> WorkspaceSemanticQueries<'a> {
                         entity.id,
                         anchor_id,
                         entity.canonical_name.clone(),
-                        bare_name(&entity.canonical_name),
+                        bare_name(&entity.canonical_name).to_string(),
                         extract_package(&entity.canonical_name),
                         entity.kind,
                         Provenance::ImportExportInference,
@@ -570,9 +651,10 @@ impl<'a> WorkspaceSemanticQueries<'a> {
         });
     }
 
-    /// Return `(source_uri, span_start_byte)` for an anchor, used for
-    /// deterministic sorting. Returns a fallback tuple when the anchor
-    /// cannot be found.
+    /// Return `(source_uri, span_start_byte)` for an anchor with one plain walk.
+    /// Tests compare the ranked order against it. Returns a fallback tuple when
+    /// the anchor cannot be found.
+    #[cfg(test)]
     fn anchor_location(&self, anchor_id: AnchorId) -> (String, u32) {
         for shard in self.fact_shards.values() {
             if let Some(anchor) = shard.anchors.iter().find(|a| a.id == anchor_id) {
@@ -593,23 +675,7 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
     /// one shard, is reported as unresolved rather than as an arbitrary
     /// first-hit location.
     fn anchor_source_span(&self, anchor_id: AnchorId) -> Option<AnchorSourceSpan> {
-        let mut found = None;
-        for shard in self.fact_shards.values() {
-            for anchor in shard.anchors.iter().filter(|anchor| anchor.id == anchor_id) {
-                if anchor.span_end_byte <= anchor.span_start_byte {
-                    return None;
-                }
-                let next = AnchorSourceSpan {
-                    source_uri: shard.source_uri.clone(),
-                    start_byte: anchor.span_start_byte,
-                    end_byte: anchor.span_end_byte,
-                };
-                if found.replace(next).is_some() {
-                    return None;
-                }
-            }
-        }
-        found
+        self.anchor_hits(&[anchor_id]).first().and_then(|hits| hits.unique_span())
     }
 
     /// Batched [`Self::anchor_source_span`] over the borrowed shard snapshot.
@@ -622,37 +688,7 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
     /// An empty request returns an empty vector without walking the shards,
     /// so a no-result find-references request pays no anchor scan.
     fn anchor_source_spans(&self, anchor_ids: &[AnchorId]) -> Vec<Option<AnchorSourceSpan>> {
-        if anchor_ids.is_empty() {
-            return Vec::new();
-        }
-        let requested: std::collections::HashSet<AnchorId> = anchor_ids.iter().copied().collect();
-        let mut resolved: std::collections::HashMap<AnchorId, Option<AnchorSourceSpan>> =
-            anchor_ids.iter().map(|id| (*id, None)).collect();
-        let mut claimed: std::collections::HashMap<AnchorId, usize> =
-            std::collections::HashMap::new();
-        for shard in self.fact_shards.values() {
-            for anchor in shard.anchors.iter().filter(|a| requested.contains(&a.id)) {
-                let claimed = claimed.entry(anchor.id).or_default();
-                *claimed += 1;
-                if *claimed > 1 {
-                    resolved.insert(anchor.id, None);
-                    continue;
-                }
-                if anchor.span_end_byte <= anchor.span_start_byte {
-                    resolved.insert(anchor.id, None);
-                    continue;
-                }
-                resolved.insert(
-                    anchor.id,
-                    Some(AnchorSourceSpan {
-                        source_uri: shard.source_uri.clone(),
-                        start_byte: anchor.span_start_byte,
-                        end_byte: anchor.span_end_byte,
-                    }),
-                );
-            }
-        }
-        anchor_ids.iter().map(|id| resolved.get(id).cloned().flatten()).collect()
+        self.anchor_hits(anchor_ids).into_iter().map(AnchorHits::unique_span).collect()
     }
 
     fn symbol_at(&self, file_id: FileId, byte_offset: u32) -> Option<(EntityFact, OccurrenceFact)> {
@@ -694,8 +730,8 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
         // symbol (qualified or bare name match).
         for shard in self.fact_shards.values() {
             for entity in &shard.entities {
-                let matches =
-                    entity.canonical_name == symbol || bare_name(&entity.canonical_name) == symbol;
+                let matches = entity.canonical_name == symbol
+                    || is_bare_name_of(symbol, &entity.canonical_name);
 
                 if !matches {
                     continue;
@@ -715,7 +751,7 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
                 let rank_reason = rank_reason_for(rank);
 
                 let package = extract_package(&entity.canonical_name);
-                let display = bare_name(&entity.canonical_name);
+                let display = bare_name(&entity.canonical_name).to_string();
 
                 candidates.push(DefinitionCandidate::new(
                     entity.id,
@@ -818,7 +854,7 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
         }
 
         // Deduplicate while preserving order (receiver first, then MRO order).
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         packages_to_search.retain(|pkg| seen.insert(pkg.clone()));
 
         // Collect method candidates from all packages in the chain.
@@ -938,12 +974,12 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
                         anchor_id,
                         shard.file_id,
                         PlannedEditCategory::Definition,
-                        bare.clone(),
+                        bare.to_string(),
                         new_name.to_string(),
                     ));
                 }
                 Some(anchor) => blockers.push(non_source_backed_edit_blocker(
-                    &bare,
+                    bare,
                     Some(anchor.id),
                     info.provenance == Provenance::DynamicBoundary
                         || anchor.provenance == Provenance::DynamicBoundary,
@@ -985,12 +1021,12 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
                                     anchor.id,
                                     shard.file_id,
                                     cat,
-                                    bare.clone(),
+                                    bare.to_string(),
                                     new_name.to_string(),
                                 ));
                             } else {
                                 blockers.push(non_source_backed_edit_blocker(
-                                    &bare,
+                                    bare,
                                     Some(anchor.id),
                                     occ.provenance == Provenance::DynamicBoundary
                                         || anchor.provenance == Provenance::DynamicBoundary,
@@ -1048,12 +1084,12 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
                                 anchor.id,
                                 edge.file_id,
                                 cat,
-                                bare.clone(),
+                                bare.to_string(),
                                 new_name.to_string(),
                             ));
                         } else {
                             blockers.push(non_source_backed_edit_blocker(
-                                &bare,
+                                bare,
                                 Some(anchor.id),
                                 edge.provenance == Provenance::DynamicBoundary
                                     || anchor.provenance == Provenance::DynamicBoundary,
@@ -1089,10 +1125,10 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
         // add a CrossModuleExport blocker.
         let entity_file_id = self.find_entity_with_shard(entity_id).map(|(_, shard)| shard.file_id);
         let is_imported = entity_file_id
-            .map(|fid| self.import_export_index.is_imported_by_other_file(&bare, fid))
+            .map(|fid| self.import_export_index.is_imported_by_other_file(bare, fid))
             .unwrap_or(false);
 
-        if let Some(exporting_module) = self.import_export_index.find_exporting_module(&bare) {
+        if let Some(exporting_module) = self.import_export_index.find_exporting_module(bare) {
             // Check if any other file imports this symbol.
             if is_imported {
                 blockers.push(PlanBlocker::new(
@@ -1230,7 +1266,7 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
         }
 
         // ── Check if symbol is in an ExportSet (Req 17.3) ──
-        if let Some(exporting_module) = self.import_export_index.find_exporting_module(&bare) {
+        if let Some(exporting_module) = self.import_export_index.find_exporting_module(bare) {
             blockers.push(PlanBlocker::new(
                 PlanBlockerReason::ExportedSymbol,
                 None,
@@ -1251,7 +1287,7 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
         });
 
         let is_imported = entity_file_id
-            .map(|fid| self.import_export_index.is_imported_by_other_file(&bare, fid))
+            .map(|fid| self.import_export_index.is_imported_by_other_file(bare, fid))
             .unwrap_or(false);
 
         if is_imported {
@@ -1308,7 +1344,7 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
                 // Resolve the entity to check name match.
                 let entity_matches = shard.entities.iter().any(|e| {
                     e.id == entity_id
-                        && (e.canonical_name == sym || bare_name(&e.canonical_name) == sym)
+                        && (e.canonical_name == sym || is_bare_name_of(sym, &e.canonical_name))
                 });
                 if !entity_matches {
                     continue;
@@ -1391,7 +1427,7 @@ impl<'a> SemanticQueries for WorkspaceSemanticQueries<'a> {
 
             let entity_matches = shard.entities.iter().any(|e| {
                 e.id == entity_id
-                    && (e.canonical_name == symbol || bare_name(&e.canonical_name) == symbol)
+                    && (e.canonical_name == symbol || is_bare_name_of(symbol, &e.canonical_name))
             });
 
             if entity_matches {
@@ -1581,11 +1617,16 @@ impl<'a> WorkspaceSemanticQueries<'a> {
 /// Extract the bare name from a potentially qualified name.
 ///
 /// `"Foo::Bar::baz"` → `"baz"`, `"baz"` → `"baz"`.
-fn bare_name(qualified: &str) -> String {
-    match qualified.rsplit_once("::") {
-        Some((_, bare)) => bare.to_string(),
-        None => qualified.to_string(),
-    }
+fn bare_name(qualified: &str) -> &str {
+    qualified.rsplit_once("::").map_or(qualified, |(_, bare)| bare)
+}
+
+/// Whether `symbol` is the last segment of `qualified`.
+///
+/// Queries ask this of every entity in the workspace, so names that cannot
+/// match are rejected by their ending before the segment is searched for.
+fn is_bare_name_of(symbol: &str, qualified: &str) -> bool {
+    qualified.ends_with(symbol) && bare_name(qualified) == symbol
 }
 
 /// Extract the package prefix from a qualified name.
@@ -1747,13 +1788,13 @@ fn is_dynamic_boundary_occurrence(kind: OccurrenceKind) -> bool {
 mod tests {
     use super::*;
     use crate::semantic::facts::PRODUCER_SCHEMA_VERSION;
+    use HashMap;
     use perl_semantic_facts::{
         AnchorFact, AnchorId, Confidence, EdgeFact, EdgeId, EdgeKind, EntityFact, EntityId,
         EntityKind, ExportSet, ExportTag, FileId, ImportKind, ImportSpec, ImportSymbols,
         OccurrenceFact, OccurrenceId, OccurrenceKind, PackageEdge, PackageEdgeKind,
         PlanBlockerReason, PlannedEditCategory, Provenance, ScopeId,
     };
-    use std::collections::HashMap;
 
     // ── Test helpers ──
 
@@ -2036,6 +2077,40 @@ mod tests {
     }
 
     // ── symbol_at tests ──
+
+    /// Ranking many same-named definitions and then checking each one must not
+    /// walk the workspace once per candidate or per comparison.
+    #[test]
+    fn many_same_named_definitions_share_one_anchor_walk() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut shards = HashMap::new();
+        for n in (1..=40_u64).rev() {
+            let uri = format!("file:///lib/M{n:02}.pm");
+            let mut shard = colliding_anchor_shard(&uri, FileId(n), 10, 13);
+            shard.anchors[0].id = AnchorId(1000 + n);
+            shard.entities = vec![EntityFact {
+                id: EntityId(n),
+                kind: EntityKind::Subroutine,
+                canonical_name: format!("M{n:02}::new"),
+                anchor_id: Some(AnchorId(1000 + n)),
+                scope_id: None,
+                provenance: Provenance::ExactAst,
+                confidence: Confidence::High,
+            }];
+            shards.insert(uri, shard);
+        }
+        let (ref_index, ie_index) = (ReferenceIndex::new(), ImportExportIndex::new());
+        let queries = WorkspaceSemanticQueries::new(&ref_index, &ie_index, &shards);
+
+        let found = queries.definitions("new", &QueryContext::new(FileId(1), None, None));
+        let order: Vec<u64> = found.iter().map(|c| c.entity_id.0).collect();
+        assert_eq!(order, (1..=40).collect::<Vec<u64>>(), "same rank must order by file");
+        for candidate in &found {
+            assert!(queries.anchor_source_span(candidate.anchor_id).is_some());
+        }
+        assert_eq!(queries.anchor_cache.walks.get(), 1);
+        Ok(())
+    }
 
     #[test]
     fn symbol_at_returns_entity_and_occurrence() -> Result<(), Box<dyn std::error::Error>> {
@@ -4191,7 +4266,7 @@ mod tests {
         let plan = queries.rename_plan(entity_id, "baz");
 
         assert!(plan.blockers.is_empty(), "source-backed references should not block: {plan:?}");
-        let reference_edit_files: std::collections::HashSet<_> = plan
+        let reference_edit_files: HashSet<_> = plan
             .edits
             .iter()
             .filter(|edit| {
@@ -6547,11 +6622,11 @@ mod latency_benchmarks {
         LatencyThresholds, Scorecard, ScorecardMode, build_latency_measurement,
     };
     use crate::workspace::workspace_index::FileFactShard;
+    use HashMap;
     use perl_semantic_facts::{
         AnchorFact, AnchorId, Confidence, EdgeFact, EdgeId, EdgeKind, EntityFact, EntityId,
         EntityKind, OccurrenceFact, OccurrenceId, OccurrenceKind, Provenance,
     };
-    use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
     /// Number of synthetic files in the benchmark workspace.
