@@ -579,8 +579,9 @@ impl LspServer {
                         }
                     }
                     // The workspace lookup found nothing (or the index is stale).
-                    // Fall back to the same-file dynamic-boundary card rather than
-                    // dropping to generic token hover.
+                    // Fall back to the carried card: the same-file
+                    // dynamic-boundary card, or the token card for a receiver
+                    // typed only through its binding.
                     //
                     // This card reaches here from a path that previously returned
                     // `Complete`, so it must still be offered to the live-compiler
@@ -1073,6 +1074,13 @@ impl LspServer {
                     // starting with uppercase are treated as package names.
                     let receiver_pkg =
                         Self::resolve_receiver_package_name(ast, offset, &raw_receiver);
+                    // A receiver typed only through its binding
+                    // (`my $ua = LWP::UserAgent->new; $ua->get`) used to reach
+                    // the token hover below. Keep that card as the answer when
+                    // neither the file nor the workspace knows the class, which
+                    // is the usual case for an installed module.
+                    let binding_typed = !receiver_pkg.is_empty()
+                        && Self::text_receiver_package_name(ast, offset, &raw_receiver).is_empty();
 
                     if !receiver_pkg.is_empty() {
                         // Try in-file ancestors first (no workspace lock needed)
@@ -1123,15 +1131,24 @@ impl LspServer {
                             return HoverExtracted::Complete(card);
                         }
 
+                        let token_fallback = if binding_typed {
+                            match Self::extract_token_hover(uri, text, offset, source_region) {
+                                HoverExtracted::Complete(card) => Some(card),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
                         if !allow_workspace_facts {
-                            return HoverExtracted::None;
+                            return token_fallback
+                                .map_or(HoverExtracted::None, HoverExtracted::Complete);
                         }
                         // No in-file ancestor found — defer to Phase 2 workspace BFS
                         return HoverExtracted::InheritedMethod(
                             receiver_pkg,
                             method_name,
                             uri.to_string(),
-                            None,
+                            token_fallback,
                         );
                     }
                 }
@@ -1461,6 +1478,25 @@ impl LspServer {
     }
 
     fn resolve_receiver_package_name(ast: &Node, offset: usize, raw_receiver: &str) -> String {
+        // #18761: resolve through the same classification the definition
+        // provider uses — constructor-bound variables and accessor-`isa`
+        // chains — so hovering a call site agrees with navigating from it.
+        if let Some(package) = crate::declaration::method_call_receiver_package_at(ast, offset) {
+            return package;
+        }
+        // A chained receiver the class model cannot type is unknown: the text
+        // scan below would read the previous method name as the receiver
+        // (`$self->Order->total` → `Order`).
+        if crate::declaration::method_call_receiver_is_chain(ast, offset) {
+            return String::new();
+        }
+
+        Self::text_receiver_package_name(ast, offset, raw_receiver)
+    }
+
+    /// Text-level fallbacks for receivers the AST classification could not
+    /// resolve: `$self` synonyms and bareword package-shaped names.
+    fn text_receiver_package_name(ast: &Node, offset: usize, raw_receiver: &str) -> String {
         let bare_receiver = raw_receiver.trim_start_matches(['$', '@', '%']);
         if bare_receiver == "self" || bare_receiver == "this" || bare_receiver == "class" {
             return crate::declaration::current_package_at(ast, offset).to_string();
