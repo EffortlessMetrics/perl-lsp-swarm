@@ -1075,9 +1075,9 @@ mod tests {
         std::fs::write(&module_file, "package Delayed; 1;\n")?;
         let workspace_uri =
             url::Url::from_file_path(&workspace).map_err(|_| "failed to create workspace URI")?;
-        // A Windows temp root may use an 8.3 alias. Disk resolution
-        // returns the canonical path, even when the workspace uses the alias.
-        let expected_uri = perl_uri::fs_path_to_uri(module_file.canonicalize()?)?;
+        // The temp root may be a Windows 8.3 alias or sit behind a symlink.
+        // The answer keeps the workspace's spelling either way (#19930).
+        let expected_uri = perl_uri::fs_path_to_uri(&module_file)?;
         let server = Arc::new(LspServer::new());
         *server.workspace_folders.lock() =
             vec![WorkspaceFolderState::new(workspace_uri.to_string()).with_path(workspace.clone())];
@@ -3116,9 +3116,9 @@ use Overlay::OpenDoc;
             "files": [{ "uri": module_uri }]
         })))?;
 
-        // The notification carries the original client spelling. Only the
-        // expected disk result uses the canonical path of the created file.
-        let expected_uri = perl_uri::fs_path_to_uri(module_path.canonicalize()?)?;
+        // The disk result keeps the workspace's spelling, also when the temp
+        // root is a Windows 8.3 alias or sits behind a symlink (#19930).
+        let expected_uri = perl_uri::fs_path_to_uri(&module_path)?;
         let resolved = server.resolve_module_to_path("Foo::Bar");
         assert_eq!(
             resolved.as_deref(),
