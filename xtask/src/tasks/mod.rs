@@ -180,6 +180,7 @@ pub mod quickorm_api_matrix;
 pub mod receipts;
 pub mod release;
 pub mod release_artifact_check;
+pub mod release_authority_graph;
 pub mod release_candidate_artifacts;
 pub mod release_evidence;
 pub mod release_notes;
