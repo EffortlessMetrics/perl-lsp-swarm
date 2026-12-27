@@ -211,6 +211,41 @@ fn use_line_link_follows_use_lib() -> TestResult {
     Ok(())
 }
 
+/// With several links to one module, each follows the lines above it. Once an
+/// edit makes it unclear which one was meant, the configured copy opens.
+#[test]
+fn each_link_to_one_module_follows_its_own_line() -> TestResult {
+    let mut session = Session::start(
+        &["ws"],
+        &[
+            ("ws/.perl-lsp.toml", &config(&["lib"])),
+            ("ws/lib/Foo/Util.pm", &module("Foo::Util", 2)),
+            ("ws/t/lib/Foo/Util.pm", &module("Foo::Util", 4)),
+        ],
+    )?;
+    let uri = session.workspace.uri("ws/t/twice.t");
+    session.harness.open(&uri, "use Foo::Util;\nuse lib 't/lib';\nuse Foo::Util;\n")?;
+    session.harness.barrier();
+    let links = session.harness.document_links(&uri)?;
+    let [first, second] = links.as_array().ok_or("links are not an array")?.as_slice() else {
+        return Err(format!("expected two document links, got {links}").into());
+    };
+    assert_eq!(session.resolve(first.clone())?, "ws/lib/Foo/Util.pm");
+    assert_eq!(session.resolve(second.clone())?, "ws/t/lib/Foo/Util.pm");
+
+    let edited = "# added\nuse lib 't/lib';\n\nuse Foo::Util;\nuse Foo::Util;\n";
+    session.harness.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{"text": edited}]
+        }),
+    );
+    session.harness.barrier();
+    assert_eq!(session.resolve(second.clone())?, "ws/lib/Foo/Util.pm");
+    Ok(())
+}
+
 /// A link sent before an edit follows its `use` line to where it is now.
 #[test]
 fn use_line_link_survives_an_edit_above_it() -> TestResult {

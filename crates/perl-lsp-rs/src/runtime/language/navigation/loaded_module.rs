@@ -59,10 +59,9 @@ impl<'a> LoadedModuleSelector<'a> {
     ///
     /// Unlike a sub, `@ISA` does not belong to one file: a script that reopens
     /// a package it loaded adds to, or replaces, the parents set by the module.
-    /// The two are joined only when the calling file itself loads the package,
-    /// the include roots name the module file, and the calling file is not a
-    /// copy of that module. Otherwise the calling file answers alone, and
-    /// another file is used only when it declares no parents.
+    /// The two are joined only when the calling file itself loads the package
+    /// and the include roots name the module file. Otherwise the calling file
+    /// answers alone, and another file is used only when it declares no parents.
     pub(super) fn parent_sources(&self, package: &str, candidate_uris: &[&str]) -> Vec<Vec<usize>> {
         let calling_file = self.in_calling_file(candidate_uris);
         let single_file = candidate_uris.iter().all(|uri| Some(uri) == candidate_uris.first());
@@ -70,7 +69,6 @@ impl<'a> LoadedModuleSelector<'a> {
             if single_file { None } else { self.in_module_file(package, candidate_uris) };
         if let (Some(calling), Some(module)) = (calling_file, module_file)
             && candidate_uris.get(calling) != candidate_uris.get(module)
-            && !self.calling_file_is_a_copy_of(package)
             && let Some(order) = LoadOrder::find(self.inc_context.doc_text(), package)
         {
             return vec![match order {
@@ -83,13 +81,6 @@ impl<'a> LoadedModuleSelector<'a> {
             .or_else(|| candidate_uris.iter().position(|uri| Some(uri) != calling_uri))
             .filter(|index| candidate_uris.get(*index) != calling_uri);
         calling_file.into_iter().chain(other).map(|index| vec![index]).collect()
-    }
-
-    /// Whether the calling file is named like the module file of `package`, so
-    /// it runs in place of the loaded copy instead of reopening it.
-    fn calling_file_is_a_copy_of(&self, package: &str) -> bool {
-        source_path_from_uri(self.inc_context.doc_uri())
-            .is_some_and(|path| path.ends_with(perl_module::module_name_to_path(package)))
     }
 
     fn in_calling_file(&self, candidate_uris: &[&str]) -> Option<usize> {
@@ -190,17 +181,15 @@ impl LoadScan<'_> {
         match &node.kind {
             NodeKind::Package { name, block, .. } => {
                 let mut inside = name == self.package;
-                if inside {
-                    // `@ISA` changes and `extends` run no earlier than this.
-                    note_earliest(&mut self.parents, (phase, start));
-                }
                 match block {
                     Some(block) => self.visit(block, &mut inside, phase),
                     None => *in_package = inside,
                 }
             }
             NodeKind::Use { module, args, .. } => {
-                let sets_parents = matches!(module.as_str(), "parent" | "base");
+                // The parser keeps the version of `use Mid 1.2` in `module`.
+                let module = module.split_whitespace().next().unwrap_or_default();
+                let sets_parents = matches!(module, "parent" | "base");
                 if sets_parents && *in_package {
                     note_earliest(&mut self.parents, (Phase::Compile, start));
                 }
@@ -220,6 +209,11 @@ impl LoadScan<'_> {
                 if loads {
                     note_earliest(&mut self.loaded, (phase, start));
                 }
+            }
+            // `our @ISA;` alone changes nothing.
+            NodeKind::VariableDeclaration { initializer: None, .. } => {}
+            NodeKind::Variable { sigil, name } if *in_package && sigil == "@" && name == "ISA" => {
+                note_earliest(&mut self.parents, (phase, start));
             }
             NodeKind::PhaseBlock { phase: name, block, .. } => {
                 let phase = if name == "BEGIN" { Phase::Compile } else { phase };

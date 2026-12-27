@@ -336,6 +336,15 @@ fn parents_added_before_the_module_loads_come_first() -> TestResult {
         ("{ package Mid; use parent 'Extra'; }\nuse Mid;", &extra),
         ("package Mid { use parent 'Extra'; }\nuse Mid;", &extra),
         ("{ package Mid; use parent 'Extra'; }\nuse parent 'Mid';", &extra),
+        ("use Mid 1.2;\n{ package Mid; use parent 'Extra'; }", &base),
+        ("use parent -norequire, 'Base';\nuse Mid;\n{ package Mid; use parent 'Extra'; }", &base),
+        ("require 'Mid.pm';\n{ package Mid; our @ISA; push @ISA, 'Extra'; }", &base),
+        ("{ package Mid; our @ISA; require Mid; push @ISA, 'Extra'; }", &base),
+        (
+            "{ package Other; our @ISA = 'Base'; }\nrequire Mid;\n\
+             { package Mid; our @ISA; push @ISA, 'Extra'; }",
+            &base,
+        ),
         ("use base 'Mid';\n{ package Mid; use parent 'Extra'; }", &base),
         ("require Mid;\n{ package Mid; use parent 'Extra'; }", &extra),
         ("{ package Mid; our @ISA; push @ISA, 'Extra'; }\nrequire 'Mid.pm';", &extra),
@@ -381,8 +390,8 @@ fn parents_assigned_by_the_script_replace_the_modules_own() -> TestResult {
     Ok(())
 }
 
-/// A second copy of the module is not a script that reopens it: inside that
-/// copy, only its own parents count.
+/// A second copy of the module doesn't load the first one: inside that copy,
+/// only its own parents count.
 #[test]
 fn another_copy_of_the_module_keeps_its_own_parents() -> TestResult {
     let copy = "package Mid;\nuse parent 'Extra';\nsub go { Mid->marker() }\n1;\n";
@@ -404,8 +413,8 @@ fn an_unsaved_module_does_not_hide_the_one_on_disk() -> TestResult {
     )?;
     for (path, source) in [
         ("ws/lib/Foo/Util.pm", module("Foo::Util", 4)),
+        ("ws/a_other/Fresh.pm", module("Fresh", 2)),
         ("ws/lib/Fresh.pm", module("Fresh", 4)),
-        ("ws/other/Fresh.pm", module("Fresh", 2)),
     ] {
         let uri = session.workspace.uri(path);
         session.harness.open(&uri, &source)?;
