@@ -158,7 +158,28 @@ impl LspServer {
     }
 
     // Definition and navigation
+    /// Location answers name open documents as the client spelled them (#20022).
+    fn with_client_uri_spelling(
+        &self,
+        result: Result<Option<Value>, JsonRpcError>,
+    ) -> Result<Option<Value>, JsonRpcError> {
+        result.map(|answer| {
+            answer.map(|mut value| {
+                self.respell_open_document_uris(&mut value);
+                value
+            })
+        })
+    }
+
     pub(super) fn handle_definition_cancellable_dispatch(
+        &self,
+        params: Option<Value>,
+        id: Option<&Value>,
+    ) -> Result<Option<Value>, JsonRpcError> {
+        self.with_client_uri_spelling(self.handle_definition_cancellable_dispatch_inner(params, id))
+    }
+
+    fn handle_definition_cancellable_dispatch_inner(
         &self,
         params: Option<Value>,
         id: Option<&Value>,
@@ -190,10 +211,20 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_declaration(params)
+        self.with_client_uri_spelling(self.handle_declaration(params))
     }
 
     pub(super) fn handle_references_cancellable_dispatch(
+        &self,
+        params: Option<Value>,
+        request_id: Option<&Value>,
+    ) -> Result<Option<Value>, JsonRpcError> {
+        self.with_client_uri_spelling(
+            self.handle_references_cancellable_dispatch_inner(params, request_id),
+        )
+    }
+
+    fn handle_references_cancellable_dispatch_inner(
         &self,
         params: Option<Value>,
         request_id: Option<&Value>,
@@ -441,7 +472,7 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_type_definition(params)
+        self.with_client_uri_spelling(self.handle_type_definition(params))
     }
 
     // Implementation
@@ -449,7 +480,7 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_implementation(params)
+        self.with_client_uri_spelling(self.handle_implementation(params))
     }
 
     // Folding range
@@ -494,21 +525,21 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_prepare_call_hierarchy(params)
+        self.with_client_uri_spelling(self.handle_prepare_call_hierarchy(params))
     }
 
     pub(super) fn handle_incoming_calls_dispatch(
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_incoming_calls(params)
+        self.with_client_uri_spelling(self.handle_incoming_calls(params))
     }
 
     pub(super) fn handle_outgoing_calls_dispatch(
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_outgoing_calls(params)
+        self.with_client_uri_spelling(self.handle_outgoing_calls(params))
     }
 
     // Document symbol

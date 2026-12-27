@@ -93,6 +93,45 @@ $count++;
     Ok(())
 }
 
+/// Location answers name an open document as the client opened it. The server
+/// stores open documents under a key with a lowercased Windows drive letter,
+/// and answering with that key gives `file:///d:/...` for a file opened as
+/// `file:///D:/...`, which a client comparing URIs as strings treats as another
+/// file (#20022).
+#[test]
+fn location_answers_keep_the_client_spelling_of_drive_letters() -> TestResult {
+    let lib = "file:///D:/work/lib/Lib.pm";
+    let caller = "file:///D:/work/caller.pl";
+    let child = "file:///D:/work/lib/Child.pm";
+    let mut harness = LspHarness::new();
+    harness.initialize(None)?;
+    harness.open_document(lib, "package Lib;\nsub foo { 1 }\n1;\n")?;
+    harness.open_document(caller, "use Lib;\nLib::foo();\nsub bar { Lib::foo() }\n")?;
+    harness.open_document(
+        child,
+        "package Child;\nuse parent -norequire, 'Lib';\nsub foo { 2 }\n1;\n",
+    )?;
+
+    let position = |uri: &str, line: u32, character: u32| json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}});
+    let mut references = position(caller, 1, 6);
+    references["context"] = json!({"includeDeclaration": true});
+    let foo = json!({
+        "name": "foo", "kind": 12, "uri": lib,
+        "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 13}},
+        "selectionRange": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 7}}
+    });
+    for (method, params) in [
+        ("textDocument/references", references),
+        ("textDocument/implementation", position(lib, 1, 5)),
+        ("callHierarchy/incomingCalls", json!({"item": foo})),
+    ] {
+        let answer = harness.request(method, params)?.to_string();
+        assert!(answer.contains("file:///D:/"), "{method} found nothing: {answer}");
+        assert!(!answer.contains("file:///d:/"), "{method} renamed the drive: {answer}");
+    }
+    Ok(())
+}
+
 /// Tests feature spec: navigation.rs#find-subroutine-references
 ///
 /// Validates that find-references on a subroutine returns definition and call sites.

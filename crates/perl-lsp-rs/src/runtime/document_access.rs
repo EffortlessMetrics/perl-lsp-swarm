@@ -58,6 +58,41 @@ impl LspServer {
         perl_uri::uri_key(raw)
     }
 
+    /// Answer with the URI spelling the client opened each document with.
+    ///
+    /// Open documents are stored under their normalized key, which lowercases
+    /// a Windows drive letter. A location built from that key names
+    /// `file:///d:/...` for a file the client opened as `file:///D:/...`, and a
+    /// client that compares URIs as strings treats them as different files
+    /// (#20022). Every `uri` and `targetUri` string in `value` that names an
+    /// open document is replaced by the client's spelling; anything else is
+    /// left as it is.
+    pub(crate) fn respell_open_document_uris(&self, value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                for (name, field) in fields.iter_mut() {
+                    match field {
+                        Value::String(uri) if name == "uri" || name == "targetUri" => {
+                            if let Some(client_uri) =
+                                self.open_document_client_uri(&self.normalize_uri_key(uri))
+                                && client_uri != *uri
+                            {
+                                *uri = client_uri;
+                            }
+                        }
+                        _ => self.respell_open_document_uris(field),
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.respell_open_document_uris(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Get document by URI with normalization fallback
     pub(crate) fn get_document<'a>(
         &self,
