@@ -1,0 +1,11 @@
+project: vscode
+component: Packaging and distribution
+kind: Fixed
+body: >-
+  The extension package now includes the license texts of the third-party
+  packages built into it, in `out/THIRD_PARTY_NOTICES.txt`.
+time: 2026-12-27T14:10:00Z
+custom:
+  PR: "20038"
+  Slug: license-notices
+  Breaking: "no"
