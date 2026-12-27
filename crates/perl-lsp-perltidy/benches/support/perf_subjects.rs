@@ -292,7 +292,7 @@ fn family_unit_lines(family: &str, index: usize, indent: &str) -> Vec<String> {
         // Parses cleanly, renders unchanged, and derives no edits.
         "opaque" => vec![
             format!("# opaque commentary {tag}: preserved verbatim by the native formatter"),
-            format!("my %opaque_{tag} = map {{ $_ => 1 }} @items;"),
+            format!("my %opaque_{tag} = map {{ my $item = $_; $item => 1 }} @items;"),
         ],
         // Parse-error flood: refuses at the source parse gate.
         "refusal" => vec![format!("my $broken_{tag} = ;")],

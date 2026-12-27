@@ -149,14 +149,14 @@ pub const NON_CANONICAL_LINES: [&str; 10] = [
 /// options*: the hermetic host (`-Nu NONE`, no vimrc) runs Vim's defaults —
 /// `noexpandtab` — so vim-lsp's format request carries `insertSpaces: false`
 /// and the native formatter uses one tab per block level. The sub header
-/// keeps its attached brace; its body is one tab deep and the expanded
+/// gains a space before its brace; its body is one tab deep and the expanded
 /// `if` body is two tabs deep, matching the multiline block layout law.
 pub const CANONICAL_LINES: [&str; 12] = [
     "use strict;",
     "use warnings;",
     "my $seed = 3;",
     "my $value = compute($seed);",
-    "sub compute{",
+    "sub compute {",
     "\tmy ($input) = @_;",
     "\tif ($input == 1) {",
     "\t\treturn $input + 1;",
@@ -1200,11 +1200,10 @@ mod tests {
         assert!(unchanged.edits.is_empty());
         // Same statements, different layout: the canonical generation expands
         // the single-line if-block, nests it inside the sub body, and
-        // normalizes operator and keyword spacing, while the attached sub
-        // brace stays attached. The texts are shadowing-free so no
-        // strict-warning discriminator rides along.
+        // normalizes operator, keyword, and sub header spacing. The texts are
+        // shadowing-free so no strict-warning discriminator rides along.
         assert!(canonical.contains(
-            "sub compute{\n\tmy ($input) = @_;\n\tif ($input == 1) {\n\t\treturn $input + 1;\n\t}"
+            "sub compute {\n\tmy ($input) = @_;\n\tif ($input == 1) {\n\t\treturn $input + 1;\n\t}"
         ));
         assert!(canonical.contains("my $seed = 3;"));
         assert!(canonical.contains("my $value = compute($seed);"));
