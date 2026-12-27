@@ -69,7 +69,11 @@ describe('authentic public settings migration conformance (#7837)', () => {
   });
 
   test('first falsifier: current MCP-only registry misses actual published setting removal', () => {
-    const errors = check(candidate, registry, []);
+    const mcpOnly = {
+      ...registry,
+      rows: registry.rows.filter((row) => row.old_key === 'perl-lsp.mcp.servers'),
+    };
+    const errors = check(candidate, mcpOnly, []);
     expect(errors).toContain(
       'perl-lsp.autoPopulateNewFiles: changed/removed published definition needs exactly one applicable disposition or exact issue-linked exclusion (found 0)',
     );
@@ -77,16 +81,18 @@ describe('authentic public settings migration conformance (#7837)', () => {
     expect(errors.some((error) => error.includes('perl-lsp.mcp.servers'))).toBe(false);
   });
 
-  test('current candidate passes only with exact unresolved exclusions and canonical MCP row', () => {
+  test('current candidate passes only with exact unresolved exclusions and canonical rows', () => {
     expect(check()).toEqual([]);
-    expect(exclusions).toHaveLength(13);
-    expect(exclusions.filter((entry) => entry.issue === 14968)).toHaveLength(5);
+    expect(exclusions).toHaveLength(11);
+    expect(exclusions.filter((entry) => entry.issue === 14968)).toHaveLength(3);
   });
 
   test('unreviewed disappearance and default drift cannot hide among retained keys', () => {
     const properties = clone(configurationInventory(candidate));
     const unchanged = Object.keys(configurationInventory(released)).find(
-      (key) => !exclusions.some((entry) => entry.key === key) && key !== 'perl-lsp.mcp.servers',
+      (key) =>
+        !exclusions.some((entry) => entry.key === key) &&
+        !registry.rows.some((row) => row.old_key === key),
     )!;
     delete properties[unchanged];
     expect(check(withInventory(properties))).toContain(

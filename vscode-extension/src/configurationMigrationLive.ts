@@ -215,7 +215,7 @@ function siteOccurrences(sites: LegacyConfigurationSites): readonly SiteOccurren
  *   for the same key is shadowed. A stricter era (`removed_inert`, say) can therefore be
  *   passed over at the one target where the key can legally sit.
  *
- * Neither is reachable from the shipped registry, which has a single row. #14968 owns
+ * Neither is reachable from the shipped registry, which has one era per key. #14968 owns
  * giving multi-era keys a real reading before one exists.
  */
 function scopeForOccurrence(

@@ -66,10 +66,11 @@ describe('public-beta configuration migration registry', () => {
 
   test('serializes equivalent registries independently of object insertion order', () => {
     const registry = cloneRegistry();
-    const row = registry.rows[0]!;
-    const reorderedRow = Object.fromEntries(Object.entries(row).reverse());
+    const reorderedRows = registry.rows.map((row) =>
+      Object.fromEntries(Object.entries(row).reverse()),
+    );
     const reorderedRegistry = Object.fromEntries(
-      Object.entries({ ...registry, rows: [reorderedRow] }).reverse(),
+      Object.entries({ ...registry, rows: reorderedRows }).reverse(),
     ) as unknown as ConfigurationMigrationRegistry;
 
     expect(serializeMigrationRegistry(reorderedRegistry)).toBe(
