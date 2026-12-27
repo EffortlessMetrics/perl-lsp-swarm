@@ -85,7 +85,7 @@ portfolio. Missing metadata or an invalid diff refuses qualification.
 | Extension and VS Code tooling inputs | Build the normal server once for the selected extension smoke. Vim and extension runs on one group share this executable. |
 | Vim host, editor receipts and workspace production crates | Prepare normal `xtask` and `perllsp` for the editor owner. Crate tests, examples and benches alone do not trigger the Vim journey. The six Vim host contract targets also cover changes to the workflow and driver inputs. |
 | Test target | Resolve the Cargo target from its source path. Include manifest-required features. An unresolved helper or removed target selects its package test portfolio even in a mixed change. |
-| Package source | Check affected consumers, apply relevant Clippy policy, execute owner units and integrations. xtask selects library, main binary, changed binary and CI subject proof. Changed xtask test roots select their integration suites. |
+| Package source | Check affected consumers, apply relevant Clippy policy, execute owner units and integrations. xtask selects library, main binary, changed binary, CI subject proof and its integration suites, except the named `outside_source` roots. A changed xtask test root always selects its own suite. |
 | Parser, AST, lexer, position, semantic and workspace | Add downstream behavior including LSP and DAP. Include locked parser integration targets, parser incremental tests, parser accuracy, smoke, scorecard, named LSP feature contexts and DAP helper tests. |
 | Public server, LSP host or UX | Use the prepared server for the default UX suite, apply waiver expiry, require a binary and serialize scenarios. |
 | Root build inputs, shared build scripts, unknown paths and installed selector changes | Use the conservative supported portfolio with default all-target compilation, applicable lint, example test builds, parser minimal and incremental profiles, normal products and selected runtime suites. |
@@ -111,6 +111,18 @@ within compatible feature contexts. Explicit `outside_default` entries identify
 Windows, UX integration, performance, profiling and quarantined tests that
 require their separate platform or campaign. Helper-only Cargo targets widen to
 their consumers. The public facade's unit tests live in its binary.
+
+The integration roots named in `XTASK_OUTSIDE_SOURCE` start Cargo themselves,
+which a prepared runtime refuses. For an xtask source change the required merge
+surface runs them, and the plan lists them under `covered_by_merge_surface`.
+Without that surface, the plan lists each with its reason under `outside_source`.
+An omission is not a pass. Editing one of those roots selects it, so its repair
+is proved by its own change. Delete the row once the root passes.
+
+The pull request template and the publish and review skills select
+`shift_left_publication_contract`. The Zed packet, its generators and other Zed
+scripts select `zed_source_authority`. So does the workflow that each one
+reads. Those tests read these files, but no Cargo dependency connects them.
 
 The first addition of the planner has no protected predecessor. Its CI-only
 installation exercises an offline Cargo workspace, the actual repository's
