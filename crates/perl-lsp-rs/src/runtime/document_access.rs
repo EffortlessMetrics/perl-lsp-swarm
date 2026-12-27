@@ -73,7 +73,8 @@ impl LspServer {
         // client sent, if it lies inside one: the index names a closed file
         // by its key, and the key lowercases the drive letter too.
         // Every folder stays in the list, so the innermost one wins even when
-        // its spelling already matches its key.
+        // its spelling already matches its key. The index may spell a closed
+        // file from its disk path (`D:`), so even such a folder respells it.
         let mut folders: Vec<(String, String)> = self
             .workspace_folder_uris()
             .into_iter()
@@ -86,9 +87,6 @@ impl LspServer {
                 (key, client)
             })
             .collect();
-        if folders.iter().all(|(key, client)| key == client) {
-            folders.clear();
-        }
         folders.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
         self.respell_location_uris(value, &folders);
     }
@@ -537,6 +535,21 @@ mod tests {
         server.respell_open_document_uris(&mut answer);
         assert_eq!(answer, json!({"changes": {client: [edit(1), edit(2), edit(3)]}}));
         Ok(())
+    }
+
+    /// A folder sent in the key's own spelling still respells a closed file
+    /// that the index spelled from its disk path (`D:` on Windows).
+    #[test]
+    fn closed_file_takes_a_lowercase_drive_folder_spelling() {
+        let server = LspServer::new();
+        server.workspace_folders.lock().push(
+            crate::runtime::workspace_folder::WorkspaceFolderState::new(
+                "file:///d:/w/".to_string(),
+            ),
+        );
+        let mut answer = json!([{"uri": "file:///D:/w/lib/Lib.pm"}]);
+        server.respell_open_document_uris(&mut answer);
+        assert_eq!(answer, json!([{"uri": "file:///d:/w/lib/Lib.pm"}]));
     }
 
     /// A workspace folder at the file-system root keeps its slashes, so a
