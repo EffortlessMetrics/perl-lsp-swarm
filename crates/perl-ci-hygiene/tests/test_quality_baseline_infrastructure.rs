@@ -172,7 +172,7 @@ fn test_perl_lexer_no_panic_in_match_arm_catches() -> TestResult {
 fn test_production_baselines_unchanged() -> TestResult {
     let root = workspace_root();
     assert_eq!(read_usize_baseline(&root.join("ci").join("panic_prod_baseline.txt"))?, 0);
-    assert_eq!(read_usize_baseline(&root.join("ci").join("unwrap_prod_baseline.txt"))?, 1);
+    assert_eq!(read_usize_baseline(&root.join("ci").join("unwrap_prod_baseline.txt"))?, 0);
     Ok(())
 }
 
