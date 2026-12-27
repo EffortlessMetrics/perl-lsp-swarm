@@ -116,6 +116,8 @@ jobs:
           PERL_LSP_PACKAGE_BASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.accepted_base_sha || '' }}
           PERL_LSP_SERVER_SOURCE_SHA: ${{ env.PERL_LSP_SMOKE_SUBJECT_SHA }}
           PERL_LSP_SMOKE_SOURCE_LABEL: hosted-linux-current-source
+          # Require one verified source breakpoint hit from the installed debugger (#6694).
+          PERL_LSP_PACKAGED_DAP_BREAKPOINT: '1'
           PERL_LSP_CONSTRUCT_CANDIDATE_MANIFEST: '1'
           PERL_LSP_CANDIDATE_ID: current-source-${{ env.PERL_LSP_SMOKE_SUBJECT_SHA }}
           PERL_LSP_ARTIFACT_SET_ID: current-source-linux-${{ matrix.vscode_version }}-${{ github.run_id }}-${{ github.run_attempt }}

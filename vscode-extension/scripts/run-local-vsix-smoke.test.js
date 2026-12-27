@@ -262,6 +262,14 @@ void test('verified packaged child receipt rejects stale source, identity, and a
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
+const packagedBreakpointFixture = {
+  breakpoint_id: 0,
+  thread_id: 1,
+  line: 8,
+  fixture_sha256: 'e318e64d0506a9bec5b3ea202258f06c93c02748f2d2931636665cf2030fb2d6',
+};
+const breakpointFile = 'packaged_dap_154889d3-2d2f-4324-8c6a-948bd1b95edf.pl';
+
 void test('verified packaged child receipt hashes and parses one source snapshot', async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'perl-lsp-verified-snapshot-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -388,6 +396,95 @@ void test('verified packaged child receipt hashes and parses one source snapshot
     ),
   );
   assert.equal(validate(linuxDap, 'linux').ok, true);
+  env.PERL_LSP_PACKAGED_DAP_BREAKPOINT = '1';
+  const workspace = 'C:\\fixture';
+  const breakpoint = {
+    ...packagedBreakpointFixture,
+    source: path.win32.join(workspace, breakpointFile),
+  };
+  function bindBreakpoint(hit, workspacePath = workspace) {
+    bindSource(
+      Buffer.from(
+        JSON.stringify({
+          ...dapSource,
+          workspaces: [{ path: workspacePath }],
+          dap_startup: { ...dapSource.dap_startup, breakpoint: hit },
+        }),
+      ),
+    );
+  }
+  bindBreakpoint(breakpoint);
+  assert.equal(validate(expectedDap).ok, true);
+  const unc = String.raw`\\server\share\fixture`;
+  bindBreakpoint({ ...breakpoint, source: path.win32.join(unc, breakpointFile) }, unc);
+  assert.equal(validate(expectedDap).ok, true);
+  for (const ambiguous of [String.raw`\fixture`, '/fixture', String.raw`\\server`]) {
+    await t.test(`rejects volume-ambiguous workspace ${ambiguous}`, () => {
+      assert.equal(path.win32.isAbsolute(ambiguous), true);
+      bindBreakpoint(
+        { ...breakpoint, source: path.win32.join(ambiguous, breakpointFile) },
+        ambiguous,
+      );
+      const result = validate(expectedDap);
+      assert.equal(result.ok, false);
+      assert.match(result.violations?.join(' ') ?? '', /breakpoint/);
+    });
+  }
+  bindBreakpoint(breakpoint);
+  await t.test('missing verified DAP', () => {
+    assert.equal(validate().ok, false, 'a breakpoint witness requires the verified DAP');
+  });
+  for (const [label, hit] of Object.entries({
+    missing: undefined,
+    malformed: [],
+    badId: { ...breakpoint, breakpoint_id: '0' },
+    badThread: { ...breakpoint, thread_id: 0 },
+    textThread: { ...breakpoint, thread_id: '1' },
+    wrongLine: { ...breakpoint, line: 7 },
+    wrongFile: { ...breakpoint, source: path.win32.join(workspace, 'other.pl') },
+    wrongWorkspace: { ...breakpoint, source: path.win32.join('C:\\other', breakpointFile) },
+    wrongDigest: { ...breakpoint, fixture_sha256: 'e'.repeat(64) },
+  })) {
+    await t.test(label, () => {
+      bindBreakpoint(hit);
+      const result = validate(expectedDap);
+      assert.equal(result.ok, false);
+      assert.match(result.violations?.join(' ') ?? '', /breakpoint/);
+    });
+  }
+  const bindLinux = (workspaces, hitWorkspace) =>
+    bindSource(
+      Buffer.from(
+        JSON.stringify({
+          ...dapSource,
+          server_identity: {
+            ...dapSource.server_identity,
+            path: '/extension/bin/linux-x64/perllsp',
+          },
+          workspaces: workspaces.map((folder) => ({ path: folder })),
+          dap_startup: {
+            ...dapSource.dap_startup,
+            vsix_member: linuxDap.vsix_member,
+            breakpoint: { ...breakpoint, source: path.posix.join(hitWorkspace, breakpointFile) },
+          },
+        }),
+      ),
+    );
+  bindLinux(['/fixture'], '/fixture');
+  assert.equal(validate(linuxDap, 'linux').ok, true);
+  for (const [label, workspaces, hitWorkspace] of /** @type {[string, string[], string][]} */ ([
+    ['relative', ['fixture'], 'fixture'],
+    ['second', ['/fixture', '/other'], '/fixture'],
+    ['no', [], '/fixture'],
+  ])) {
+    await t.test(`rejects a Linux breakpoint with a ${label} workspace`, () => {
+      bindLinux(workspaces, hitWorkspace);
+      const result = validate(linuxDap, 'linux');
+      assert.equal(result.ok, false);
+      assert.match(result.violations?.join(' ') ?? '', /breakpoint/);
+    });
+  }
+  delete env.PERL_LSP_PACKAGED_DAP_BREAKPOINT;
   for (const [field, otherCandidateValue] of Object.entries({
     candidate_id: 'candidate-2',
     frozen_product_sha: 'e'.repeat(40),
@@ -1026,6 +1123,32 @@ void test('rolling staging binds the copied server and DAP to the current row ma
     fs.writeFileSync(adapter, 'built adapter');
     writeManifest({});
     stage()();
+    // Both rolling smoke steps must stage with the label the workflow gives them.
+    /** @type {any} */
+    const workflow = require('js-yaml').load(
+      fs.readFileSync(
+        path.join(
+          __dirname,
+          '../../.github/workflows/rolling-installed-public-beta-observation.yml',
+        ),
+        'utf8',
+      ),
+    );
+    const { steps } = workflow.jobs['installed-row'];
+    const configured = steps
+      .map(({ run }) => /PERL_LSP_SMOKE_SOURCE_LABEL=(\S+)\\n' "\$ROW_ID"/.exec(run ?? '')?.[1])
+      .find(Boolean);
+    assert.ok(configured, 'the workflow must configure a row label');
+    for (const id of ['linux_smoke', 'linux_first_hour']) {
+      const { run } = steps.find((step) => step.id === id);
+      const override = /PERL_LSP_SMOKE_SOURCE_LABEL="?([^"\s]+)/.exec(run)?.[1];
+      const label = (override ?? configured).replace(/%s|\$ROW_ID/, 'linux-minimum');
+      writeManifest({ row_id: 'linux-minimum' });
+      stageServerForPackage(server, extension, adapter, {
+        ...env,
+        PERL_LSP_SMOKE_SOURCE_LABEL: label,
+      })();
+    }
     for (const changes of [
       { row_id: 'other' },
       { source_sha: 'b'.repeat(40) },
