@@ -604,8 +604,14 @@ jobs:
       - name: Record absent source context as not proven
         id: absent
         if: ${{ steps.context.outputs.context_state == 'absent' }}
+        env:
+          FAIL_BEFORE_PUBLISH: ${{ inputs.fail_before_publish }}
         run: |
           set -euo pipefail
+          if [ "$FAIL_BEFORE_PUBLISH" = true ]; then
+            printf '::error::Deliberate rejected private predecessor; no publisher eligibility\n'
+            exit 1
+          fi
           printf 'qualification=not_proven\n' >> "$GITHUB_OUTPUT"
 
       - name: Bind and seal terminal candidate authority

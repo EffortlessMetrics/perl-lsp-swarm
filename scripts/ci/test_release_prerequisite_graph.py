@@ -18,7 +18,8 @@ class PrivateGraphTests(unittest.TestCase):
             ('--expected-sha "$EXPECTED_SHA"', '--expected-sha "$SOURCE_SHA"'),
             ('--transaction-id "$TRANSACTION_ID"', '--transaction-id other'),
             ('--run-attempt "$RUN_ATTEMPT"', '--run-attempt 1'),
-            ('qualification=not_proven', 'qualification=satisfied'),
+            ('adapter exists.\n          printf \'qualification=not_proven\\n\'',
+             'adapter exists.\n          printf \'qualification=satisfied\\n\''),
             ('run-id: ${{ inputs.source_context_run_id }}', 'run-id: 1'),
             ('name: ${{ inputs.source_context_artifact_name }}', 'name: latest'),
             ('--digest "$CONTEXT_DIGEST"', '--digest other'),
@@ -43,6 +44,8 @@ class PrivateGraphTests(unittest.TestCase):
             ("          printf 'qualification=not_proven\\n' >> \"$GITHUB_OUTPUT\"\n\n      - name: Bind",
              "          printf 'qualification=satisfied\\n' >> \"$GITHUB_OUTPUT\"\n\n      - name: Bind"),
             ('--absent-observation private-producer.json', '--absent-observation /dev/null'),
+            ('          FAIL_BEFORE_PUBLISH: ${{ inputs.fail_before_publish }}\n        run: |\n          set -euo pipefail\n          if [ "$FAIL_BEFORE_PUBLISH" = true ]; then',
+             '          FAIL_BEFORE_PUBLISH: ${{ inputs.fail_before_publish }}\n        run: |\n          set -euo pipefail\n          if false; then'),
         ]
         for original, replacement in controls:
             if original not in source:

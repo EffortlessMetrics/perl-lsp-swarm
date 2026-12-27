@@ -163,8 +163,19 @@ class AbsentSourceContextTests(unittest.TestCase):
         digest = "a" * 64
         for fields in [(digest, "", ""), ("", "17", ""), ("", "", "context"), (digest, "17", ""),
                        ("", "17", "context"), (digest, "", "context"), (digest, "abc", "context"),
-                       (digest, "0", "context"), (digest, "-1", "context"), (digest, "017", "context")]:
+                       (digest, "0", "context"), (digest, "-1", "context"), (digest, "017", "context"),
+                       (digest, "+17", "context"), (digest, "1_7", "context"), (digest, " 17", "context"),
+                       (digest, "17 ", "context"), (digest, "\u0661\u0667", "context"), (" ", " ", " ")]:
             with self.subTest(fields=fields), TemporaryDirectory() as directory:
+                # The identity guard itself must refuse, before any artifact is read.
+                root = Path(directory)
+                with patch.object(producer, "source_context", side_effect=AssertionError("artifact read")) as read:
+                    with self.assertRaises(producer.private.admission.AdmissionError):
+                        producer.inspect_source_context(root, *fields[:1], "o/r", fields[1], fields[2],
+                                                        root / "out.txt", root / "obs.json")
+                    self.assertEqual(read.call_count, 0, fields)
+                self.assertFalse((root / "out.txt").exists(), fields)
+                self.assertFalse((root / "obs.json").exists(), fields)
                 result, output, observation = self.inspect(directory, *fields)
                 self.assertNotEqual(result.returncode, 0, fields)
                 self.assertFalse(output.exists(), fields)
