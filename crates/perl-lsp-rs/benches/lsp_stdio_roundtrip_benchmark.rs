@@ -11,7 +11,8 @@
 //!    notification with no response of its own, so the first diagnostics
 //!    publish is the observable completion of the open.
 //! 3. Warm request lanes — `textDocument/hover`, `textDocument/completion`,
-//!    `textDocument/definition`, `workspace/symbol`, each sampled after a
+//!    `textDocument/definition`, `textDocument/documentHighlight`, and
+//!    `workspace/symbol`. Each method is sampled after a
 //!    warmup burst on a post-initialize/index session.
 //!
 //! Each lane reports p50/p95/p99 in whole microseconds over raw wallclock samples and writes a
@@ -20,7 +21,8 @@
 //! See `.ci/metrics/README.md` for historical version 1 compatibility.
 //! After the receipt pass, the same warm session is driven
 //! through criterion regression groups so steady-state round trips are
-//! tracked by the usual `target/criterion` history.
+//! tracked by the usual `target/criterion` history. The custom receipt is
+//! published only after both passes succeed.
 //!
 //! # Timing policy
 //!
@@ -52,7 +54,7 @@
 //! overwrites the committed baseline, and only the criterion groups execute
 //! (once each, in Criterion's test mode).
 //!
-//! Request coordinates mirror `MOJOLICIOUS_FIXTURE` in
+//! Shared request coordinates mirror `MOJOLICIOUS_FIXTURE` in
 //! `tests/real_project_latency.rs` so this receipt and the real-project
 //! receipt stay comparable.
 
@@ -69,6 +71,7 @@ use roundtrip_receipt::{build_receipt, duration_micros, format_lane_summary, sum
 
 use anyhow::{Context, Result, anyhow, bail};
 use criterion::Criterion;
+use lsp_types::{DocumentHighlight, DocumentHighlightKind, Position, Range};
 use perl_lsp_ux_tests::{
     LspEvent, REQUIRE_BINARY_ENV, ScenarioConfig, UxClient, UxHarness,
     project_fixture::{fixture_content, fixture_scenario_config, load_mojolicious_fixture_files},
@@ -240,6 +243,38 @@ fn measure_did_open_to_diagnostics(session: &RoundTripSession) -> Result<Vec<u64
     Ok(samples)
 }
 
+const HIGHLIGHT_LANE: &str = "document_highlight";
+
+/// Target `$plugins` in Mojolicious::dispatch. Check every response in both
+/// passes so an empty result or a text-only fallback cannot look fast.
+fn request_document_highlight(harness: &UxHarness) -> Result<()> {
+    let mut response = harness.client.request(
+        "textDocument/documentHighlight",
+        json!({
+            "textDocument": { "uri": harness.workspace.uri(ENTRY_FILE) },
+            "position": { "line": 55, "character": 8 }
+        }),
+        REQUEST_TIMEOUT,
+    )?;
+    if let Some(error) = response.get("error") {
+        bail!("documentHighlight returned a JSON-RPC error: {error}");
+    }
+    let hits: [DocumentHighlight; 3] = serde_json::from_value(response["result"].take())
+        .context("expected the $plugins declaration and both reads")?;
+    for (line, start, kind) in [
+        (55, 7, DocumentHighlightKind::WRITE),
+        (56, 4, DocumentHighlightKind::READ),
+        (58, 4, DocumentHighlightKind::READ),
+    ] {
+        let range = Range::new(Position::new(line, start), Position::new(line, start + 8));
+        anyhow::ensure!(
+            hits.contains(&DocumentHighlight { range, kind: Some(kind) }),
+            "missing $plugins highlight at {range:?}: {hits:?}"
+        );
+    }
+    Ok(())
+}
+
 /// Run `request` through a warmup burst and then `REQUEST_SAMPLES` timed
 /// round trips.
 fn timed_requests(lane: &'static str, mut request: impl FnMut() -> Result<()>) -> Result<Vec<u64>> {
@@ -354,7 +389,7 @@ fn bench_workspace_root() -> PathBuf {
 
 // ---- Criterion regression groups ---------------------------------------------------
 
-fn run_criterion_pass(session: &RoundTripSession) {
+fn run_criterion_pass(session: &RoundTripSession) -> u64 {
     let mut criterion = Criterion::default().configure_from_args();
     let mut group = criterion.benchmark_group("lsp_stdio_roundtrip");
     group.measurement_time(Duration::from_secs(10));
@@ -413,6 +448,13 @@ fn run_criterion_pass(session: &RoundTripSession) {
         })
     });
 
+    group.bench_function(HIGHLIGHT_LANE, |b| {
+        b.iter(|| {
+            let outcome = request_document_highlight(&session.harness);
+            assert!(outcome.is_ok(), "documentHighlight failed: {outcome:?}");
+        })
+    });
+
     group.bench_function("workspace_symbol", |b| {
         b.iter(|| {
             let start = Instant::now();
@@ -433,6 +475,7 @@ fn run_criterion_pass(session: &RoundTripSession) {
              the criterion numbers above include those failures"
         );
     }
+    failures
 }
 
 fn record_criterion_outcome<T>(lane: &'static str, outcome: &Result<T>) {
@@ -545,6 +588,8 @@ fn run() -> Result<()> {
             .map(|_| ())
             .context("definition request errored")
     });
+    let highlights =
+        timed_requests(HIGHLIGHT_LANE, || request_document_highlight(&session.harness));
     let workspace_symbol = timed_requests("workspace_symbol", || {
         session
             .harness
@@ -559,6 +604,7 @@ fn run() -> Result<()> {
         ("hover", summary_to_value(hover, "hover lane")?),
         ("completion", summary_to_value(completion, "completion lane")?),
         ("definition", summary_to_value(definition, "definition lane")?),
+        (HIGHLIGHT_LANE, summary_to_value(highlights, "document_highlight lane")?),
         ("workspace_symbol", summary_to_value(workspace_symbol, "workspace_symbol lane")?),
     ];
 
@@ -566,10 +612,15 @@ fn run() -> Result<()> {
     for (lane, summary) in &lanes {
         println!("{}", format_lane_summary(lane, summary));
     }
+
+    // A failed Criterion iteration must leave any previous receipt intact.
+    let failures = run_criterion_pass(&session);
+    anyhow::ensure!(
+        failures == 0,
+        "refusing to publish a receipt after {failures} failed requests"
+    );
     let receipt_path = write_receipt(&session, &lanes)?;
     eprintln!("receipt written to {}", receipt_path.display());
-
-    run_criterion_pass(&session);
     Ok(())
 }
 

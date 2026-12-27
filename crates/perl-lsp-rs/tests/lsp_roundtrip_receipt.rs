@@ -61,6 +61,7 @@ fn receipt_serialization_versions_microseconds_for_every_lane()
         "hover",
         "completion",
         "definition",
+        "document_highlight",
         "workspace_symbol",
     ]
     .into_iter()
