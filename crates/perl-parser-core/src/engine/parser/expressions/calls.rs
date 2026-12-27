@@ -1,4 +1,28 @@
 impl<'a> Parser<'a> {
+    /// Decide whether `{` after `print`/`printf`/`say` opens a filehandle block
+    /// rather than an anonymous hash, given the first token inside the braces.
+    ///
+    /// The block may hold any expression: `print { @errors ? *STDERR : *STDOUT }
+    /// "x"`, `print { get_fh() } "x"`. This follows Perl's own tokenizer: the
+    /// brace opens a block unless it is empty or its first word or string is
+    /// followed by `=>` or `,`. A comma after a lowercase word does not count,
+    /// since the word is probably a call: `print { get_fh, 1 } "x"`. The
+    /// separator is read from the source because it lies one token past the
+    /// stream's three-token lookahead.
+    fn first_token_opens_filehandle_block(source: &[u8], first: &Token) -> bool {
+        if matches!(first.kind(), TokenKind::RightBrace | TokenKind::Eof) {
+            return false;
+        }
+        if first.text.starts_with(['$', '*', '@', '%', '&']) {
+            return true;
+        }
+
+        let rest = source.get(first.end()..).unwrap_or_default().trim_ascii_start();
+        let is_lowercase_word = first.text.starts_with(|c: char| c.is_ascii_lowercase())
+            && first.text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        !(rest.starts_with(b"=>") || (rest.starts_with(b",") && !is_lowercase_word))
+    }
+
     /// Check if this might be an indirect call pattern
     /// We only consider this at statement start to avoid ambiguous mid-expression cases.
     ///
@@ -27,14 +51,19 @@ impl<'a> Parser<'a> {
             let next_text = self.tokens.peek_second().ok().map(|t| t.text.to_string());
             let third_kind = self.tokens.peek_third().ok().map(|t| t.kind());
             let third_text = self.tokens.peek_third().ok().map(|t| t.text.to_string());
+            let src_bytes = self.src_bytes;
 
             if let Some(nk) = next_kind {
                 // Form 1: block filehandle `print { $fh } ...`
-                if nk == TokenKind::LeftBrace
-                    && let Some(ref txt) = third_text
-                    && (txt.starts_with('$') || txt.starts_with('*'))
-                {
-                    return true;
+                if nk == TokenKind::LeftBrace {
+                    return if matches!(name, "print" | "say" | "printf") {
+                        self.tokens.peek_third().is_ok_and(|first| {
+                            Self::first_token_opens_filehandle_block(src_bytes, first)
+                        })
+                    } else {
+                        third_text
+                            .is_some_and(|txt| txt.starts_with('$') || txt.starts_with('*'))
+                    };
                 }
                 // Form 2: variable filehandle `print $fh $msg` (no comma after $fh)
                 if next_text.as_deref().unwrap_or("").starts_with('$') {
@@ -103,17 +132,12 @@ impl<'a> Parser<'a> {
             // Check for print { $fh } pattern (block-form filehandle)
             // e.g. print { $self->{fh} } "data\n"
             //      print { *STDERR } "error\n"
-            // A LeftBrace followed by a sigiled variable or glob is a filehandle block,
-            // not a hash constructor or code block.
+            //      print { @errors ? *STDERR : *STDOUT } "message\n"
             if next_kind == TokenKind::LeftBrace && matches!(name, "print" | "say" | "printf") {
-                if let Ok(third) = self.tokens.peek_third() {
-                    let third_text = &third.text;
-                    // $var or *GLOB inside { } is a filehandle
-                    if third_text.starts_with('$') || third_text.starts_with('*') {
-                        return true;
-                    }
-                }
-                return false;
+                let src_bytes = self.src_bytes;
+                return self.tokens.peek_third().is_ok_and(|first| {
+                    Self::first_token_opens_filehandle_block(src_bytes, first)
+                });
             }
 
             // Check for print $fh $x pattern first (variable followed by another arg)
@@ -838,7 +862,11 @@ impl<'a> Parser<'a> {
     /// would fail when `EXPR` is not preceded by a comma.  This function
     /// detects the pattern and falls back to `parse_args` when the first
     /// argument is not a scalar filehandle.
-    fn parse_print_parens_args(&mut self) -> ParseResult<Vec<Node>> {
+    ///
+    /// Only `print`/`printf`/`say` take a filehandle block. `send` also uses
+    /// this route, but its braces are an ordinary term that operators may
+    /// follow: `send({ %opts }->{sock}, $msg, 0)`.
+    fn parse_print_parens_args(&mut self, name: &str) -> ParseResult<Vec<Node>> {
         self.with_recursion_guard(|s| {
             s.expect(TokenKind::LeftParen)?;
 
@@ -852,11 +880,12 @@ impl<'a> Parser<'a> {
             // indirect filehandle (no comma before the message list).
             let first_is_scalar =
                 s.tokens.peek().is_ok_and(|t| t.text.starts_with('$') && t.text.len() > 1);
-            let first_is_filehandle_block =
-                s.tokens.peek().is_ok_and(|t| t.kind() == TokenKind::LeftBrace)
+            let src_bytes = s.src_bytes;
+            let first_is_filehandle_block = matches!(name, "print" | "printf" | "say")
+                && s.tokens.peek().is_ok_and(|t| t.kind() == TokenKind::LeftBrace)
                     && s.tokens
                         .peek_second()
-                        .is_ok_and(|t| t.text.starts_with('$') || t.text.starts_with('*'));
+                        .is_ok_and(|t| Self::first_token_opens_filehandle_block(src_bytes, t));
             let second_is_not_separator = s.tokens.peek_second().is_ok_and(|t| {
                 !matches!(t.kind(), TokenKind::Comma | TokenKind::FatArrow | TokenKind::RightParen)
             });
@@ -865,7 +894,13 @@ impl<'a> Parser<'a> {
                 // Filehandle form: parse `$fh` or `{ *FH }` as first argument,
                 // then remaining args without requiring a comma separator.
                 let mut args = Vec::new();
-                let filehandle = s.parse_assignment_or_declaration()?;
+                // A block is parsed alone so that `{ $fh } %h` and `{ $fh } -1` do
+                // not become a modulo or a subtraction.
+                let filehandle = if first_is_filehandle_block {
+                    s.parse_hash_or_block()?
+                } else {
+                    s.parse_assignment_or_declaration()?
+                };
                 args.push(filehandle);
 
                 // Collect remaining arguments (no comma required after filehandle)

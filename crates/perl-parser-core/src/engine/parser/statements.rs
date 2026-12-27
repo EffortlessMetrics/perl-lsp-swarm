@@ -1741,7 +1741,7 @@ impl<'a> Parser<'a> {
                                     func_name.as_ref(),
                                     "print" | "say" | "printf" | "send"
                                 ) {
-                                    self.parse_print_parens_args()?
+                                    self.parse_print_parens_args(func_name.as_ref())?
                                 } else {
                                     self.parse_args()?
                                 };

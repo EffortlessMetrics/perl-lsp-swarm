@@ -777,7 +777,7 @@ impl<'a> Parser<'a> {
                             // only argument and `join` is unexpected before `)`.
                             // Use a specialised parser that detects the indirect-filehandle
                             // pattern: scalar-variable followed by a non-comma expression.
-                            let args = self.parse_print_parens_args()?;
+                            let args = self.parse_print_parens_args(&name)?;
                             let start = expr.location.start;
                             let end = self.previous_position();
 

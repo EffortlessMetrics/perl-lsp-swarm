@@ -1,0 +1,9 @@
+project: product
+component: Language intelligence
+kind: Fixed
+body: "`print`, `printf` and `say` accept any expression in a filehandle block, such as `print { @errors ? *STDERR : *STDOUT } \"done\\n\"` or `print { get_fh() } \"x\"`, instead of reporting a syntax error."
+time: 2026-12-25T00:15:00Z
+custom:
+  PR: "19831"
+  Slug: print-filehandle-block-expression
+  Breaking: "no"
