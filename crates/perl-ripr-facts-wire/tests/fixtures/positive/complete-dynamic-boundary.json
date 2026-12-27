@@ -1,0 +1,578 @@
+{
+  "schema_version": "ripr-perl-facts-v2",
+  "packet_id": "packet:sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "packet_disposition": "complete",
+  "integrity": {
+    "schema_digest": "sha256:80acf74518d39a39a7fca07c76f4691fe8180e6c741b9e8e59857f9d7a3a691e",
+    "packet_digest": null,
+    "semantic_fingerprint": null,
+    "packet_digest_algorithm": "sha256",
+    "packet_digest_coverage": "canonical_packet_excluding_non_authoritative_diagnostics",
+    "semantic_fingerprint_classes": [
+      "file",
+      "owner",
+      "change",
+      "test",
+      "subtest",
+      "oracle",
+      "relation",
+      "semantic_boundary",
+      "verify_candidate",
+      "limitation",
+      "provenance"
+    ]
+  },
+  "producer": {
+    "name": "perl-ripr-facts",
+    "version": "0.17.0",
+    "build": {
+      "package_name": "perl-ripr-facts",
+      "package_version": "0.17.0",
+      "source_revision": {
+        "kind": "commit",
+        "reference": "0123456789abcdef0123456789abcdef01234567"
+      },
+      "binary_digest": null
+    },
+    "capabilities": [
+      "syntax",
+      "workspace",
+      "test_facts"
+    ]
+  },
+  "subject": {
+    "project": {
+      "project_id": "project:sha256:5f970add1c4f89ee451cca4f0c56f84a570fb0f80ee43860fa1de6090c275b09",
+      "workspace_root_id": "root:sha256:b7af218b6ad071f0762ca497bad9482bd40ac28a9c888fd28995ddeb481b0e4d",
+      "root_label": "fixture checkout"
+    },
+    "diff": {
+      "base": {
+        "kind": "commit",
+        "reference": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "head": {
+        "kind": "commit",
+        "reference": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "diff_digest": "sha256:e72288432e87a3fe0ab4ca5981c04c2eb735d756b918060cf68a031988f9bcda",
+      "provenance": "verified_repository",
+      "rename_lineage": [
+        {
+          "previous_logical_source_id": "src:sha256:0b023d1ceec4e1d0aeebf43badbd137f1a01032d5c0d0ce72a33b29af5fad051",
+          "previous_path": "lib/Discount.pm",
+          "current_logical_source_id": "src:sha256:162f3688fd0f0e057c1e6fc3ebb22cedb111e73fa345912d9f66833deca9889d",
+          "current_path": "lib/App/Discount.pm",
+          "previous_content_digest": "sha256:275b365368f01bd5827f6270b554e59ceabeb24ae7cdfac5698ea3773373cf06",
+          "current_content_digest": "sha256:c4c5452e60ba6bdd6441155c4bff38b5f487dd0f4175dea3baf2aa946f3e0275"
+        }
+      ]
+    },
+    "snapshot": {
+      "snapshot_id": "snapshot:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "content_digest": "sha256:576c428f0f93ea8a870199eb3290c01aa6f7bb3709cfe7a04fe4c8de38a80d56"
+    },
+    "shard_set": {
+      "shard_set_id": "shardset:sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "shard_count": 1,
+      "shard_index": 0
+    }
+  },
+  "coverage": {
+    "requested_fact_classes": [
+      "file",
+      "owner",
+      "change",
+      "test",
+      "subtest",
+      "oracle",
+      "relation",
+      "semantic_boundary",
+      "verify_candidate",
+      "limitation",
+      "provenance"
+    ],
+    "dependency_fact_classes": [
+      "file",
+      "owner"
+    ],
+    "emitted_fact_classes": [
+      "file",
+      "owner",
+      "change",
+      "test",
+      "subtest",
+      "oracle",
+      "relation",
+      "semantic_boundary",
+      "verify_candidate",
+      "limitation",
+      "provenance"
+    ],
+    "classes": [
+      {
+        "fact_class": "file",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "owner",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "change",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "test",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "subtest",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "oracle",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "relation",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "semantic_boundary",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "verify_candidate",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "limitation",
+        "coverage": "complete",
+        "limitation_refs": []
+      },
+      {
+        "fact_class": "provenance",
+        "coverage": "complete",
+        "limitation_refs": []
+      }
+    ]
+  },
+  "facts": {
+    "files": [
+      {
+        "file_id": "file:sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "source": {
+          "logical_source_id": "src:sha256:162f3688fd0f0e057c1e6fc3ebb22cedb111e73fa345912d9f66833deca9889d",
+          "logical_path": "lib/App/Discount.pm",
+          "content_digest": "sha256:c4c5452e60ba6bdd6441155c4bff38b5f487dd0f4175dea3baf2aa946f3e0275",
+          "generation": {
+            "kind": "known",
+            "label": "fixture-v1"
+          }
+        },
+        "roles": [
+          "source"
+        ],
+        "package_names": [
+          "App::Discount"
+        ],
+        "provenance_refs": [
+          "prov:sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      },
+      {
+        "file_id": "file:sha256:3333333333333333333333333333333333333333333333333333333333333333",
+        "source": {
+          "logical_source_id": "src:sha256:3d18a6f46f34b9a8a80642f2daa1a495f27b79d167b6b9d05d45a34b4d922271",
+          "logical_path": "t/discount.t",
+          "content_digest": "sha256:ac0aacb4900d33802a0782cb75a5014170de3b944006401799e2c73859059920",
+          "generation": {
+            "kind": "known",
+            "label": "fixture-v1"
+          }
+        },
+        "roles": [
+          "test"
+        ],
+        "package_names": [],
+        "provenance_refs": [
+          "prov:sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      }
+    ],
+    "owners": [
+      {
+        "owner_fact_id": "owner:sha256:4444444444444444444444444444444444444444444444444444444444444444",
+        "logical_owner": {
+          "logical_owner_id": "logical-owner:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "kind": "sub",
+          "package": "App::Discount",
+          "name": "discount"
+        },
+        "file_ref": "file:sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "anchor": {
+          "source_anchor_id": "anchor:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "source": {
+            "logical_source_id": "src:sha256:162f3688fd0f0e057c1e6fc3ebb22cedb111e73fa345912d9f66833deca9889d",
+            "logical_path": "lib/App/Discount.pm",
+            "content_digest": "sha256:c4c5452e60ba6bdd6441155c4bff38b5f487dd0f4175dea3baf2aa946f3e0275",
+            "generation": {
+              "kind": "known",
+              "label": "fixture-v1"
+            }
+          },
+          "range": {
+            "byte": {
+              "start_byte": 23,
+              "end_byte": 41
+            },
+            "display": {
+              "start": {
+                "line": 2,
+                "column": 1
+              },
+              "end": {
+                "line": 2,
+                "column": 19
+              },
+              "line_base": "one",
+              "column_base": "one",
+              "column_encoding": "utf8_bytes"
+            }
+          }
+        },
+        "confidence": "high",
+        "provenance_refs": [
+          "prov:sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      }
+    ],
+    "changes": [
+      {
+        "change_id": "change:sha256:8888888888888888888888888888888888888888888888888888888888888888",
+        "file_ref": "file:sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "owner_ref": "owner:sha256:4444444444444444444444444444444444444444444444444444444444444444",
+        "anchor": {
+          "source_anchor_id": "anchor:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "source": {
+            "logical_source_id": "src:sha256:162f3688fd0f0e057c1e6fc3ebb22cedb111e73fa345912d9f66833deca9889d",
+            "logical_path": "lib/App/Discount.pm",
+            "content_digest": "sha256:c4c5452e60ba6bdd6441155c4bff38b5f487dd0f4175dea3baf2aa946f3e0275",
+            "generation": {
+              "kind": "known",
+              "label": "fixture-v1"
+            }
+          },
+          "range": {
+            "byte": {
+              "start_byte": 38,
+              "end_byte": 39
+            },
+            "display": {
+              "start": {
+                "line": 2,
+                "column": 16
+              },
+              "end": {
+                "line": 2,
+                "column": 17
+              },
+              "line_base": "one",
+              "column_base": "one",
+              "column_encoding": "utf8_bytes"
+            }
+          }
+        },
+        "behavior_hint": "return_value",
+        "changed_content": {
+          "changed_text_digest": "sha256:653186a07964d551fb4f73cc55e68908251cdfb00586f5305a5fdf6f427d6cb0",
+          "changed_observable": "return operand",
+          "missing_discriminator": null
+        },
+        "provenance_refs": [
+          "prov:sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      }
+    ],
+    "tests": [
+      {
+        "test_id": "test:sha256:5555555555555555555555555555555555555555555555555555555555555555",
+        "file_ref": "file:sha256:3333333333333333333333333333333333333333333333333333333333333333",
+        "framework": "Test::More",
+        "name": "t/discount.t",
+        "anchor": {
+          "source_anchor_id": "anchor:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "source": {
+            "logical_source_id": "src:sha256:3d18a6f46f34b9a8a80642f2daa1a495f27b79d167b6b9d05d45a34b4d922271",
+            "logical_path": "t/discount.t",
+            "content_digest": "sha256:ac0aacb4900d33802a0782cb75a5014170de3b944006401799e2c73859059920",
+            "generation": {
+              "kind": "known",
+              "label": "fixture-v1"
+            }
+          },
+          "range": {
+            "byte": {
+              "start_byte": 16,
+              "end_byte": 33
+            },
+            "display": {
+              "start": {
+                "line": 2,
+                "column": 1
+              },
+              "end": {
+                "line": 2,
+                "column": 18
+              },
+              "line_base": "one",
+              "column_base": "one",
+              "column_encoding": "utf8_bytes"
+            }
+          }
+        },
+        "runner_hints": [
+          "prove"
+        ],
+        "confidence": "high",
+        "provenance_refs": [
+          "prov:sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      }
+    ],
+    "subtests": [
+      {
+        "subtest_id": "subtest:sha256:6666666666666666666666666666666666666666666666666666666666666666",
+        "test_ref": "test:sha256:5555555555555555555555555555555555555555555555555555555555555555",
+        "name": "discount returns one",
+        "anchor": {
+          "source_anchor_id": "anchor:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "source": {
+            "logical_source_id": "src:sha256:3d18a6f46f34b9a8a80642f2daa1a495f27b79d167b6b9d05d45a34b4d922271",
+            "logical_path": "t/discount.t",
+            "content_digest": "sha256:ac0aacb4900d33802a0782cb75a5014170de3b944006401799e2c73859059920",
+            "generation": {
+              "kind": "known",
+              "label": "fixture-v1"
+            }
+          },
+          "range": {
+            "byte": {
+              "start_byte": 16,
+              "end_byte": 33
+            },
+            "display": {
+              "start": {
+                "line": 2,
+                "column": 1
+              },
+              "end": {
+                "line": 2,
+                "column": 18
+              },
+              "line_base": "one",
+              "column_base": "one",
+              "column_encoding": "utf8_bytes"
+            }
+          }
+        },
+        "confidence": "high",
+        "provenance_refs": [
+          "prov:sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      }
+    ],
+    "oracles": [
+      {
+        "oracle_id": "oracle:sha256:7777777777777777777777777777777777777777777777777777777777777777",
+        "test_ref": "test:sha256:5555555555555555555555555555555555555555555555555555555555555555",
+        "subtest_ref": "subtest:sha256:6666666666666666666666666666666666666666666666666666666666666666",
+        "kind": "exact_return_assertion",
+        "strength": "strong_exact",
+        "target_owner_ref": "owner:sha256:4444444444444444444444444444444444444444444444444444444444444444",
+        "operands": {
+          "actual_expression": "discount()",
+          "expected_expression": "1",
+          "observed_sink": {
+            "expression": "is",
+            "range": {
+              "byte": {
+                "start_byte": 16,
+                "end_byte": 18
+              },
+              "display": {
+                "start": {
+                  "line": 2,
+                  "column": 1
+                },
+                "end": {
+                  "line": 2,
+                  "column": 3
+                },
+                "line_base": "one",
+                "column_base": "one",
+                "column_encoding": "utf8_bytes"
+              }
+            }
+          }
+        },
+        "relevance": "exact_sink",
+        "observer_domain": null,
+        "anchor": {
+          "source_anchor_id": "anchor:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "source": {
+            "logical_source_id": "src:sha256:3d18a6f46f34b9a8a80642f2daa1a495f27b79d167b6b9d05d45a34b4d922271",
+            "logical_path": "t/discount.t",
+            "content_digest": "sha256:ac0aacb4900d33802a0782cb75a5014170de3b944006401799e2c73859059920",
+            "generation": {
+              "kind": "known",
+              "label": "fixture-v1"
+            }
+          },
+          "range": {
+            "byte": {
+              "start_byte": 16,
+              "end_byte": 33
+            },
+            "display": {
+              "start": {
+                "line": 2,
+                "column": 1
+              },
+              "end": {
+                "line": 2,
+                "column": 18
+              },
+              "line_base": "one",
+              "column_base": "one",
+              "column_encoding": "utf8_bytes"
+            }
+          }
+        },
+        "confidence": "high",
+        "provenance_refs": [
+          "prov:sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      }
+    ],
+    "relations": [
+      {
+        "relation_id": "relation:sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "change_ref": "change:sha256:8888888888888888888888888888888888888888888888888888888888888888",
+        "owner_ref": "owner:sha256:4444444444444444444444444444444444444444444444444444444444444444",
+        "test_ref": "test:sha256:5555555555555555555555555555555555555555555555555555555555555555",
+        "oracle_ref": "oracle:sha256:7777777777777777777777777777777777777777777777777777777777777777",
+        "relation_kind": "direct_owner_call",
+        "reachability_hint": "reachable",
+        "confidence": "high",
+        "provenance_refs": [
+          "prov:sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      }
+    ],
+    "semantic_boundaries": [
+      {
+        "boundary_id": "boundary:sha256:3333333333333333333333333333333333333333333333333333333333333333",
+        "kind": "dynamic_dispatch",
+        "file_ref": "file:sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "owner_ref": "owner:sha256:4444444444444444444444444444444444444444444444444444444444444444",
+        "anchor": {
+          "source_anchor_id": "anchor:sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "source": {
+            "logical_source_id": "src:sha256:162f3688fd0f0e057c1e6fc3ebb22cedb111e73fa345912d9f66833deca9889d",
+            "logical_path": "lib/App/Discount.pm",
+            "content_digest": "sha256:c4c5452e60ba6bdd6441155c4bff38b5f487dd0f4175dea3baf2aa946f3e0275",
+            "generation": {
+              "kind": "known",
+              "label": "fixture-v1"
+            }
+          },
+          "range": {
+            "byte": {
+              "start_byte": 27,
+              "end_byte": 35
+            },
+            "display": {
+              "start": {
+                "line": 2,
+                "column": 5
+              },
+              "end": {
+                "line": 2,
+                "column": 13
+              },
+              "line_base": "one",
+              "column_base": "one",
+              "column_encoding": "utf8_bytes"
+            }
+          }
+        },
+        "confidence": "medium",
+        "provenance_refs": [
+          "prov:sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      }
+    ],
+    "verify_candidates": [
+      {
+        "verify_candidate_id": "verify:sha256:5555555555555555555555555555555555555555555555555555555555555555",
+        "runner": "prove",
+        "argv": [
+          "prove",
+          "-l",
+          "t/discount.t"
+        ],
+        "scope": "file",
+        "test_ref": "test:sha256:5555555555555555555555555555555555555555555555555555555555555555",
+        "confidence": "high",
+        "preconditions": [
+          "perl runtime available"
+        ],
+        "provenance_refs": [
+          "prov:sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      }
+    ],
+    "limitations": [],
+    "provenance": [
+      {
+        "provenance_id": "prov:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "source": "semantic",
+        "subject": {
+          "logical_source_id": "src:sha256:162f3688fd0f0e057c1e6fc3ebb22cedb111e73fa345912d9f66833deca9889d",
+          "logical_path": "lib/App/Discount.pm",
+          "range": {
+            "byte": {
+              "start_byte": 0,
+              "end_byte": 8
+            },
+            "display": {
+              "start": {
+                "line": 1,
+                "column": 1
+              },
+              "end": {
+                "line": 1,
+                "column": 9
+              },
+              "line_base": "one",
+              "column_base": "one",
+              "column_encoding": "utf8_bytes"
+            }
+          }
+        },
+        "confidence": "high"
+      }
+    ]
+  }
+}

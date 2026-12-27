@@ -1,0 +1,32 @@
+[package]
+name = "perl-ripr-facts-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Typed ripr-perl-facts-v2 wire contract and generated JSON Schema"
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+keywords = ["perl", "ripr", "wire-format", "json-schema"]
+categories = ["data-structures", "development-tools"]
+publish = false
+include = ["src/**", "examples/**", "README.md", "LICENSE*", "Cargo.toml"]
+
+[lib]
+name = "perl_ripr_facts_wire"
+path = "src/lib.rs"
+
+[dependencies]
+perl-source-identity.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+perl-test-must.workspace = true
+jsonschema = { version = "0.60", default-features = false }
+
+[lints]
+workspace = true

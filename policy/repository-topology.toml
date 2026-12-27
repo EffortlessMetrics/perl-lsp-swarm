@@ -543,6 +543,17 @@ current_integration_mode = "workspace_path"
 metadata_authority = "workspace_inherited"
 
 [[packages]]
+name = "perl-ripr-facts-wire"
+path = "crates/perl-ripr-facts-wire"
+current_owner = "swarm-product"
+placement = "pending"
+migration_owner = "#9340"
+placement_question = "Cross-repository packaging and immutable consumption seam for the shared v2 wire contract is unresolved; #9340 owns the versioned dependency decision."
+publish_disposition = "private_workspace_member"
+current_integration_mode = "workspace_path"
+metadata_authority = "workspace_inherited"
+
+[[packages]]
 name = "perl-semantic-analyzer"
 path = "crates/perl-semantic-analyzer"
 current_owner = "swarm-product"

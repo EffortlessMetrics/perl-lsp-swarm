@@ -1,0 +1,2043 @@
+{
+  "$defs": {
+    "BehaviorHint": {
+      "enum": [
+        "predicate_boundary",
+        "return_value",
+        "exception_path",
+        "hash_or_object_field",
+        "output_observer",
+        "warn_observer",
+        "log_observer",
+        "call_effect",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "BoundaryFactId": {
+      "pattern": "^boundary:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "ByteRange": {
+      "additionalProperties": false,
+      "description": "Authoritative byte-offset range. End is exclusive.",
+      "properties": {
+        "end_byte": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start_byte": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start_byte",
+        "end_byte"
+      ],
+      "type": "object"
+    },
+    "CanonicalContentDigest": {
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "CanonicalLogicalSourceId": {
+      "pattern": "^src:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "CanonicalProjectId": {
+      "pattern": "^project:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "CanonicalWorkspaceRootId": {
+      "pattern": "^root:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "ChangeFact": {
+      "additionalProperties": false,
+      "description": "A changed behavior-bearing range bound to exact source and owner instances.",
+      "properties": {
+        "anchor": {
+          "$ref": "#/$defs/SourceAnchor"
+        },
+        "behavior_hint": {
+          "$ref": "#/$defs/BehaviorHint"
+        },
+        "change_id": {
+          "$ref": "#/$defs/ChangeFactId"
+        },
+        "changed_content": {
+          "$ref": "#/$defs/ChangedContent"
+        },
+        "file_ref": {
+          "$ref": "#/$defs/FileFactId"
+        },
+        "owner_ref": {
+          "$ref": "#/$defs/OwnerFactId"
+        },
+        "provenance_refs": {
+          "items": {
+            "$ref": "#/$defs/ProvenanceFactId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "change_id",
+        "file_ref",
+        "owner_ref",
+        "anchor",
+        "behavior_hint",
+        "changed_content",
+        "provenance_refs"
+      ],
+      "type": "object"
+    },
+    "ChangeFactId": {
+      "pattern": "^change:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "ChangedContent": {
+      "additionalProperties": false,
+      "description": "Observable changed-content surface.",
+      "properties": {
+        "changed_observable": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed_text_digest": {
+          "$ref": "#/$defs/CanonicalContentDigest"
+        },
+        "missing_discriminator": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BehaviorHint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "changed_text_digest"
+      ],
+      "type": "object"
+    },
+    "ClassCoverage": {
+      "additionalProperties": false,
+      "description": "Coverage for one fact class.",
+      "properties": {
+        "coverage": {
+          "$ref": "#/$defs/CoverageStatus"
+        },
+        "fact_class": {
+          "$ref": "#/$defs/FactClass"
+        },
+        "limitation_refs": {
+          "items": {
+            "$ref": "#/$defs/LimitationFactId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "fact_class",
+        "coverage",
+        "limitation_refs"
+      ],
+      "type": "object"
+    },
+    "ColumnBase": {
+      "description": "Zero- or one-based column numbering for a display projection.",
+      "enum": [
+        "zero",
+        "one"
+      ],
+      "type": "string"
+    },
+    "ColumnEncoding": {
+      "description": "Encoding unit used by display columns.",
+      "enum": [
+        "utf8_bytes",
+        "utf16_code_units"
+      ],
+      "type": "string"
+    },
+    "Confidence": {
+      "enum": [
+        "medium",
+        "high"
+      ],
+      "type": "string"
+    },
+    "CoverageReport": {
+      "additionalProperties": false,
+      "description": "Requested, dependency, emitted, and per-class coverage surface.",
+      "properties": {
+        "classes": {
+          "items": {
+            "$ref": "#/$defs/ClassCoverage"
+          },
+          "type": "array"
+        },
+        "dependency_fact_classes": {
+          "items": {
+            "$ref": "#/$defs/FactClass"
+          },
+          "type": "array"
+        },
+        "emitted_fact_classes": {
+          "items": {
+            "$ref": "#/$defs/FactClass"
+          },
+          "type": "array"
+        },
+        "requested_fact_classes": {
+          "items": {
+            "$ref": "#/$defs/FactClass"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "requested_fact_classes",
+        "dependency_fact_classes",
+        "emitted_fact_classes",
+        "classes"
+      ],
+      "type": "object"
+    },
+    "CoverageStatus": {
+      "enum": [
+        "complete",
+        "partial",
+        "unavailable",
+        "not_requested"
+      ],
+      "type": "string"
+    },
+    "DiffSubject": {
+      "additionalProperties": false,
+      "description": "Base/head/diff identity and provenance.",
+      "properties": {
+        "base": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevisionReference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diff_digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalContentDigest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "head": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevisionReference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provenance": {
+          "$ref": "#/$defs/RevisionProvenance"
+        },
+        "rename_lineage": {
+          "items": {
+            "$ref": "#/$defs/RenameLineage"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "provenance",
+        "rename_lineage"
+      ],
+      "type": "object"
+    },
+    "DigestAlgorithm": {
+      "enum": [
+        "sha256"
+      ],
+      "type": "string"
+    },
+    "DisplayPosition": {
+      "additionalProperties": false,
+      "description": "Display position whose line/column basis is carried by the enclosing range.",
+      "properties": {
+        "column": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "line": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "line",
+        "column"
+      ],
+      "type": "object"
+    },
+    "DisplayRange": {
+      "additionalProperties": false,
+      "description": "Display projection endpoints. End is exclusive.",
+      "properties": {
+        "column_base": {
+          "$ref": "#/$defs/ColumnBase"
+        },
+        "column_encoding": {
+          "$ref": "#/$defs/ColumnEncoding"
+        },
+        "end": {
+          "$ref": "#/$defs/DisplayPosition"
+        },
+        "line_base": {
+          "$ref": "#/$defs/LineBase"
+        },
+        "start": {
+          "$ref": "#/$defs/DisplayPosition"
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "line_base",
+        "column_base",
+        "column_encoding"
+      ],
+      "type": "object"
+    },
+    "FactClass": {
+      "enum": [
+        "file",
+        "owner",
+        "change",
+        "test",
+        "subtest",
+        "oracle",
+        "relation",
+        "semantic_boundary",
+        "verify_candidate",
+        "limitation",
+        "provenance"
+      ],
+      "type": "string"
+    },
+    "FactInstanceRef": {
+      "description": "A typed reference to one fact instance for scoped limitations.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fact_class": {
+              "const": "file",
+              "type": "string"
+            },
+            "fact_id": {
+              "$ref": "#/$defs/FileFactId"
+            }
+          },
+          "required": [
+            "fact_class",
+            "fact_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fact_class": {
+              "const": "owner",
+              "type": "string"
+            },
+            "fact_id": {
+              "$ref": "#/$defs/OwnerFactId"
+            }
+          },
+          "required": [
+            "fact_class",
+            "fact_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fact_class": {
+              "const": "change",
+              "type": "string"
+            },
+            "fact_id": {
+              "$ref": "#/$defs/ChangeFactId"
+            }
+          },
+          "required": [
+            "fact_class",
+            "fact_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fact_class": {
+              "const": "test",
+              "type": "string"
+            },
+            "fact_id": {
+              "$ref": "#/$defs/TestFactId"
+            }
+          },
+          "required": [
+            "fact_class",
+            "fact_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fact_class": {
+              "const": "subtest",
+              "type": "string"
+            },
+            "fact_id": {
+              "$ref": "#/$defs/SubtestFactId"
+            }
+          },
+          "required": [
+            "fact_class",
+            "fact_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fact_class": {
+              "const": "oracle",
+              "type": "string"
+            },
+            "fact_id": {
+              "$ref": "#/$defs/OracleFactId"
+            }
+          },
+          "required": [
+            "fact_class",
+            "fact_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fact_class": {
+              "const": "relation",
+              "type": "string"
+            },
+            "fact_id": {
+              "$ref": "#/$defs/RelationFactId"
+            }
+          },
+          "required": [
+            "fact_class",
+            "fact_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fact_class": {
+              "const": "semantic_boundary",
+              "type": "string"
+            },
+            "fact_id": {
+              "$ref": "#/$defs/BoundaryFactId"
+            }
+          },
+          "required": [
+            "fact_class",
+            "fact_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fact_class": {
+              "const": "verify_candidate",
+              "type": "string"
+            },
+            "fact_id": {
+              "$ref": "#/$defs/VerifyCandidateFactId"
+            }
+          },
+          "required": [
+            "fact_class",
+            "fact_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fact_class": {
+              "const": "limitation",
+              "type": "string"
+            },
+            "fact_id": {
+              "$ref": "#/$defs/LimitationFactId"
+            }
+          },
+          "required": [
+            "fact_class",
+            "fact_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fact_class": {
+              "const": "provenance",
+              "type": "string"
+            },
+            "fact_id": {
+              "$ref": "#/$defs/ProvenanceFactId"
+            }
+          },
+          "required": [
+            "fact_class",
+            "fact_id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "FactSet": {
+      "additionalProperties": false,
+      "description": "All v2 fact families. Empty arrays are explicit and distinct from\n`not_requested` coverage.",
+      "properties": {
+        "changes": {
+          "items": {
+            "$ref": "#/$defs/ChangeFact"
+          },
+          "type": "array"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/FileFact"
+          },
+          "type": "array"
+        },
+        "limitations": {
+          "items": {
+            "$ref": "#/$defs/LimitationFact"
+          },
+          "type": "array"
+        },
+        "oracles": {
+          "items": {
+            "$ref": "#/$defs/OracleFact"
+          },
+          "type": "array"
+        },
+        "owners": {
+          "items": {
+            "$ref": "#/$defs/OwnerFact"
+          },
+          "type": "array"
+        },
+        "provenance": {
+          "items": {
+            "$ref": "#/$defs/ProvenanceFact"
+          },
+          "type": "array"
+        },
+        "relations": {
+          "items": {
+            "$ref": "#/$defs/RelationFact"
+          },
+          "type": "array"
+        },
+        "semantic_boundaries": {
+          "items": {
+            "$ref": "#/$defs/SemanticBoundaryFact"
+          },
+          "type": "array"
+        },
+        "subtests": {
+          "items": {
+            "$ref": "#/$defs/SubtestFact"
+          },
+          "type": "array"
+        },
+        "tests": {
+          "items": {
+            "$ref": "#/$defs/TestFact"
+          },
+          "type": "array"
+        },
+        "verify_candidates": {
+          "items": {
+            "$ref": "#/$defs/VerifyCandidateFact"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "files",
+        "owners",
+        "changes",
+        "tests",
+        "subtests",
+        "oracles",
+        "relations",
+        "semantic_boundaries",
+        "verify_candidates",
+        "limitations",
+        "provenance"
+      ],
+      "type": "object"
+    },
+    "FileFact": {
+      "additionalProperties": false,
+      "description": "File classification and content identity.",
+      "properties": {
+        "file_id": {
+          "$ref": "#/$defs/FileFactId"
+        },
+        "package_names": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "provenance_refs": {
+          "items": {
+            "$ref": "#/$defs/ProvenanceFactId"
+          },
+          "type": "array"
+        },
+        "roles": {
+          "items": {
+            "$ref": "#/$defs/FileRole"
+          },
+          "type": "array"
+        },
+        "source": {
+          "$ref": "#/$defs/SourceReference"
+        }
+      },
+      "required": [
+        "file_id",
+        "source",
+        "roles",
+        "package_names",
+        "provenance_refs"
+      ],
+      "type": "object"
+    },
+    "FileFactId": {
+      "pattern": "^file:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "FileRole": {
+      "enum": [
+        "source",
+        "test",
+        "helper",
+        "generated",
+        "config",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "IntegritySurface": {
+      "additionalProperties": false,
+      "description": "Digest identities exposed by the wire. Calculation and validation are #9276;\nv2 makes the algorithm and coverage surface explicit now.",
+      "properties": {
+        "packet_digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalContentDigest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "packet_digest_algorithm": {
+          "$ref": "#/$defs/DigestAlgorithm"
+        },
+        "packet_digest_coverage": {
+          "$ref": "#/$defs/PacketDigestCoverage"
+        },
+        "schema_digest": {
+          "$ref": "#/$defs/CanonicalContentDigest"
+        },
+        "semantic_fingerprint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalContentDigest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "semantic_fingerprint_classes": {
+          "items": {
+            "$ref": "#/$defs/FactClass"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema_digest",
+        "packet_digest_algorithm",
+        "packet_digest_coverage",
+        "semantic_fingerprint_classes"
+      ],
+      "type": "object"
+    },
+    "LimitationFact": {
+      "additionalProperties": false,
+      "description": "Operational analysis limitation. Unknown codes remain visible here.",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "evidence_refs": {
+          "items": {
+            "$ref": "#/$defs/FactInstanceRef"
+          },
+          "type": "array"
+        },
+        "limitation_id": {
+          "$ref": "#/$defs/LimitationFactId"
+        },
+        "message": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/LimitationScope"
+        }
+      },
+      "required": [
+        "limitation_id",
+        "code",
+        "message",
+        "scope",
+        "evidence_refs"
+      ],
+      "type": "object"
+    },
+    "LimitationFactId": {
+      "pattern": "^limitation:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "LimitationScope": {
+      "additionalProperties": false,
+      "description": "Scope of an operational limitation.",
+      "properties": {
+        "fact_class": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FactClass"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fact_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FactInstanceRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "level": {
+          "$ref": "#/$defs/LimitationScopeLevel"
+        },
+        "logical_source_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalLogicalSourceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "range": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceRange"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "level"
+      ],
+      "type": "object"
+    },
+    "LimitationScopeLevel": {
+      "enum": [
+        "packet",
+        "fact_class",
+        "fact_instance",
+        "logical_source"
+      ],
+      "type": "string"
+    },
+    "LineBase": {
+      "description": "Zero- or one-based line numbering for a display projection.",
+      "enum": [
+        "zero",
+        "one"
+      ],
+      "type": "string"
+    },
+    "LogicalOwner": {
+      "additionalProperties": false,
+      "description": "Logical owner identity independent of line, byte offset, content digest,\ntraversal order, host path, timestamp, and change identity.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/OwnerKind"
+        },
+        "logical_owner_id": {
+          "$ref": "#/$defs/LogicalOwnerId"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "package": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "logical_owner_id",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "LogicalOwnerId": {
+      "pattern": "^logical-owner:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "LogicalPath": {
+      "allOf": [
+        {
+          "not": {
+            "pattern": "\\x5c"
+          }
+        },
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f\\u0080-\\u009f]"
+          }
+        },
+        {
+          "not": {
+            "pattern": "^[A-Za-z]:"
+          }
+        },
+        {
+          "not": {
+            "pattern": "(?:^|/)\\.\\.?(?:/|$)"
+          }
+        }
+      ],
+      "pattern": "^[^/]+(?:/[^/]+)*$",
+      "type": "string"
+    },
+    "ObservedSink": {
+      "additionalProperties": false,
+      "description": "A behaviorally observed sink expression with optional exact range.",
+      "properties": {
+        "expression": {
+          "type": "string"
+        },
+        "range": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceRange"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "expression"
+      ],
+      "type": "object"
+    },
+    "ObserverDomain": {
+      "additionalProperties": false,
+      "description": "Observation domain for relevance that is not exact-sink alignment.",
+      "properties": {
+        "candidate_sinks": {
+          "items": {
+            "$ref": "#/$defs/ObservedSink"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/ObserverDomainKind"
+        },
+        "range": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceRange"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "candidate_sinks"
+      ],
+      "type": "object"
+    },
+    "ObserverDomainKind": {
+      "enum": [
+        "exact_sink",
+        "candidate_sinks",
+        "bounded_region",
+        "scope_observer",
+        "dynamic"
+      ],
+      "type": "string"
+    },
+    "OracleFact": {
+      "additionalProperties": false,
+      "description": "One oracle fact with explicit syntax, strength, operands, relevance, and domain.",
+      "properties": {
+        "anchor": {
+          "$ref": "#/$defs/SourceAnchor"
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "kind": {
+          "$ref": "#/$defs/OracleKind"
+        },
+        "observer_domain": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObserverDomain"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operands": {
+          "$ref": "#/$defs/OracleOperands"
+        },
+        "oracle_id": {
+          "$ref": "#/$defs/OracleFactId"
+        },
+        "provenance_refs": {
+          "items": {
+            "$ref": "#/$defs/ProvenanceFactId"
+          },
+          "type": "array"
+        },
+        "relevance": {
+          "$ref": "#/$defs/OracleRelevance"
+        },
+        "strength": {
+          "$ref": "#/$defs/OracleStrength"
+        },
+        "subtest_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SubtestFactId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target_owner_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OwnerFactId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "test_ref": {
+          "$ref": "#/$defs/TestFactId"
+        }
+      },
+      "required": [
+        "oracle_id",
+        "test_ref",
+        "kind",
+        "strength",
+        "operands",
+        "relevance",
+        "anchor",
+        "confidence",
+        "provenance_refs"
+      ],
+      "type": "object"
+    },
+    "OracleFactId": {
+      "pattern": "^oracle:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "OracleKind": {
+      "enum": [
+        "exact_return_assertion",
+        "predicate_boundary_assertion",
+        "exception_observer",
+        "hash_or_object_field_assertion",
+        "output_observer",
+        "warn_observer",
+        "log_observer",
+        "smoke_ok",
+        "mention_only",
+        "dies_only",
+        "unknown_helper",
+        "dynamic_framework_indirection",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "OracleOperands": {
+      "additionalProperties": false,
+      "description": "Structured oracle operands; actual, expected, and observed sink are distinct.",
+      "properties": {
+        "actual_expression": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_expression": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observed_sink": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObservedSink"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "OracleRelevance": {
+      "enum": [
+        "exact_sink",
+        "candidate_sink",
+        "bounded_region",
+        "scope_observer",
+        "unlinked",
+        "dynamic"
+      ],
+      "type": "string"
+    },
+    "OracleStrength": {
+      "enum": [
+        "strong_exact",
+        "weak_smoke",
+        "weak_broad",
+        "mention_only",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "OwnerFact": {
+      "additionalProperties": false,
+      "description": "One owner fact instance at one source anchor.",
+      "properties": {
+        "anchor": {
+          "$ref": "#/$defs/SourceAnchor"
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "file_ref": {
+          "$ref": "#/$defs/FileFactId"
+        },
+        "logical_owner": {
+          "$ref": "#/$defs/LogicalOwner"
+        },
+        "owner_fact_id": {
+          "$ref": "#/$defs/OwnerFactId"
+        },
+        "provenance_refs": {
+          "items": {
+            "$ref": "#/$defs/ProvenanceFactId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "owner_fact_id",
+        "logical_owner",
+        "file_ref",
+        "anchor",
+        "confidence",
+        "provenance_refs"
+      ],
+      "type": "object"
+    },
+    "OwnerFactId": {
+      "pattern": "^owner:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "OwnerKind": {
+      "enum": [
+        "package",
+        "sub",
+        "method",
+        "script",
+        "module_initializer",
+        "test_sub",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "PacketDigestCoverage": {
+      "enum": [
+        "canonical_packet_excluding_non_authoritative_diagnostics"
+      ],
+      "type": "string"
+    },
+    "PacketDisposition": {
+      "enum": [
+        "complete",
+        "partial",
+        "unavailable"
+      ],
+      "type": "string"
+    },
+    "PacketId": {
+      "pattern": "^packet:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "PacketSubject": {
+      "additionalProperties": false,
+      "description": "Whole packet subject.",
+      "properties": {
+        "diff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiffSubject"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectSubject"
+        },
+        "shard_set": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ShardSetIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "snapshot": {
+          "$ref": "#/$defs/SnapshotIdentity"
+        }
+      },
+      "required": [
+        "project",
+        "snapshot"
+      ],
+      "type": "object"
+    },
+    "ProducerBuildIdentity": {
+      "additionalProperties": false,
+      "description": "Build identity for the exact producer implementation.",
+      "properties": {
+        "binary_digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalContentDigest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "package_name": {
+          "type": "string"
+        },
+        "package_version": {
+          "type": "string"
+        },
+        "source_revision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevisionReference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "package_name",
+        "package_version"
+      ],
+      "type": "object"
+    },
+    "ProducerCapability": {
+      "enum": [
+        "syntax",
+        "workspace",
+        "test_facts"
+      ],
+      "type": "string"
+    },
+    "ProducerIdentity": {
+      "additionalProperties": false,
+      "description": "Producer and advertised fact-class capability identity.",
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/ProducerBuildIdentity"
+        },
+        "capabilities": {
+          "items": {
+            "$ref": "#/$defs/ProducerCapability"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "build",
+        "capabilities"
+      ],
+      "type": "object"
+    },
+    "ProjectSubject": {
+      "additionalProperties": false,
+      "description": "Canonical project/root subject. Display labels are non-authoritative.",
+      "properties": {
+        "project_id": {
+          "$ref": "#/$defs/CanonicalProjectId"
+        },
+        "root_label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace_root_id": {
+          "$ref": "#/$defs/CanonicalWorkspaceRootId"
+        }
+      },
+      "required": [
+        "project_id",
+        "workspace_root_id"
+      ],
+      "type": "object"
+    },
+    "ProvenanceFact": {
+      "additionalProperties": false,
+      "description": "Typed provenance evidence; its range uses the same explicit coordinate contract.",
+      "properties": {
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "provenance_id": {
+          "$ref": "#/$defs/ProvenanceFactId"
+        },
+        "source": {
+          "$ref": "#/$defs/ProvenanceSource"
+        },
+        "subject": {
+          "$ref": "#/$defs/ProvenanceSubject"
+        }
+      },
+      "required": [
+        "provenance_id",
+        "source",
+        "subject",
+        "confidence"
+      ],
+      "type": "object"
+    },
+    "ProvenanceFactId": {
+      "pattern": "^prov:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "ProvenanceSource": {
+      "enum": [
+        "syntax",
+        "semantic",
+        "workspace",
+        "module_resolution",
+        "test_discovery",
+        "oracle_extraction",
+        "runner_detection",
+        "diff",
+        "operator_config",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "ProvenanceSubject": {
+      "additionalProperties": false,
+      "description": "Exact source slice backing a provenance record.",
+      "properties": {
+        "logical_path": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LogicalPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "logical_source_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalLogicalSourceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "range": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceRange"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ReachabilityHint": {
+      "enum": [
+        "reachable",
+        "weakly_reachable",
+        "static_unknown"
+      ],
+      "type": "string"
+    },
+    "RelationFact": {
+      "additionalProperties": false,
+      "description": "Evidence relation among exact fact instances.",
+      "properties": {
+        "change_ref": {
+          "$ref": "#/$defs/ChangeFactId"
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "oracle_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OracleFactId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "owner_ref": {
+          "$ref": "#/$defs/OwnerFactId"
+        },
+        "provenance_refs": {
+          "items": {
+            "$ref": "#/$defs/ProvenanceFactId"
+          },
+          "type": "array"
+        },
+        "reachability_hint": {
+          "$ref": "#/$defs/ReachabilityHint"
+        },
+        "relation_id": {
+          "$ref": "#/$defs/RelationFactId"
+        },
+        "relation_kind": {
+          "$ref": "#/$defs/RelationKind"
+        },
+        "test_ref": {
+          "$ref": "#/$defs/TestFactId"
+        }
+      },
+      "required": [
+        "relation_id",
+        "change_ref",
+        "owner_ref",
+        "test_ref",
+        "relation_kind",
+        "reachability_hint",
+        "confidence",
+        "provenance_refs"
+      ],
+      "type": "object"
+    },
+    "RelationFactId": {
+      "pattern": "^relation:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "RelationKind": {
+      "enum": [
+        "direct_owner_call",
+        "package_reference",
+        "method_receiver",
+        "test_name_match",
+        "file_proximity",
+        "helper_call",
+        "fixture_setup",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "RenameLineage": {
+      "additionalProperties": false,
+      "description": "Rename/move lineage for one logical source across a diff.",
+      "properties": {
+        "current_content_digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalContentDigest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "current_logical_source_id": {
+          "$ref": "#/$defs/CanonicalLogicalSourceId"
+        },
+        "current_path": {
+          "$ref": "#/$defs/LogicalPath"
+        },
+        "previous_content_digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalContentDigest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "previous_logical_source_id": {
+          "$ref": "#/$defs/CanonicalLogicalSourceId"
+        },
+        "previous_path": {
+          "$ref": "#/$defs/LogicalPath"
+        }
+      },
+      "required": [
+        "previous_logical_source_id",
+        "previous_path",
+        "current_logical_source_id",
+        "current_path"
+      ],
+      "type": "object"
+    },
+    "RevisionProvenance": {
+      "enum": [
+        "verified_repository",
+        "caller_asserted",
+        "unverified",
+        "not_applicable"
+      ],
+      "type": "string"
+    },
+    "RevisionReference": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "commit"
+            },
+            "reference": {
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reference"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "symbolic_ref"
+            },
+            "reference": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reference"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "unresolved"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ],
+      "type": "object"
+    },
+    "RunnerKind": {
+      "enum": [
+        "prove",
+        "yath",
+        "carton",
+        "dzil",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "SemanticBoundaryFact": {
+      "additionalProperties": false,
+      "description": "A semantic static-analysis boundary. It is not an operational limitation.",
+      "properties": {
+        "anchor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceAnchor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "boundary_id": {
+          "$ref": "#/$defs/BoundaryFactId"
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "file_ref": {
+          "$ref": "#/$defs/FileFactId"
+        },
+        "kind": {
+          "$ref": "#/$defs/SemanticBoundaryKind"
+        },
+        "owner_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OwnerFactId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provenance_refs": {
+          "items": {
+            "$ref": "#/$defs/ProvenanceFactId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "boundary_id",
+        "kind",
+        "file_ref",
+        "confidence",
+        "provenance_refs"
+      ],
+      "type": "object"
+    },
+    "SemanticBoundaryKind": {
+      "enum": [
+        "dynamic_dispatch",
+        "module_resolution_unknown",
+        "generated_symbol",
+        "role_composition",
+        "monkeypatch_or_symbol_patch",
+        "eval_or_string_code",
+        "symbol_table_mutation",
+        "framework_indirection",
+        "unknown_helper",
+        "unsupported_syntax",
+        "missing_test_runner",
+        "missing_diff_owner",
+        "packet_incomplete",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "ShardSetId": {
+      "pattern": "^shardset:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "ShardSetIdentity": {
+      "additionalProperties": false,
+      "description": "Optional shard-set identity for partitioned fact production.",
+      "properties": {
+        "shard_count": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "shard_index": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "shard_set_id": {
+          "$ref": "#/$defs/ShardSetId"
+        }
+      },
+      "required": [
+        "shard_set_id",
+        "shard_count",
+        "shard_index"
+      ],
+      "type": "object"
+    },
+    "SnapshotId": {
+      "pattern": "^snapshot:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "SnapshotIdentity": {
+      "additionalProperties": false,
+      "description": "Snapshot identity for the exact analysis input view.",
+      "properties": {
+        "content_digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalContentDigest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "snapshot_id": {
+          "$ref": "#/$defs/SnapshotId"
+        }
+      },
+      "required": [
+        "snapshot_id"
+      ],
+      "type": "object"
+    },
+    "SourceAnchor": {
+      "additionalProperties": false,
+      "description": "Stable source-anchor instance for a fact. The anchor is distinct from both\nthe fact ID and the logical owner identity.",
+      "properties": {
+        "range": {
+          "$ref": "#/$defs/SourceRange"
+        },
+        "source": {
+          "$ref": "#/$defs/SourceReference"
+        },
+        "source_anchor_id": {
+          "$ref": "#/$defs/SourceAnchorId"
+        }
+      },
+      "required": [
+        "source_anchor_id",
+        "source",
+        "range"
+      ],
+      "type": "object"
+    },
+    "SourceAnchorId": {
+      "pattern": "^anchor:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "SourceGenerationWire": {
+      "description": "Wire form of source freshness. `unknown` is explicit and never means current.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "known",
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "label"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SourceRange": {
+      "additionalProperties": false,
+      "description": "A source range with authoritative byte offsets and an explicitly described\noptional display projection. Consumers never infer line base, column base,\nor column encoding; those bases live on the display projection itself.",
+      "properties": {
+        "byte": {
+          "$ref": "#/$defs/ByteRange"
+        },
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisplayRange"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "byte"
+      ],
+      "type": "object"
+    },
+    "SourceReference": {
+      "additionalProperties": false,
+      "description": "Exact logical source and content revision addressed by a fact.",
+      "properties": {
+        "content_digest": {
+          "$ref": "#/$defs/CanonicalContentDigest"
+        },
+        "generation": {
+          "$ref": "#/$defs/SourceGenerationWire"
+        },
+        "logical_path": {
+          "$ref": "#/$defs/LogicalPath"
+        },
+        "logical_source_id": {
+          "$ref": "#/$defs/CanonicalLogicalSourceId"
+        }
+      },
+      "required": [
+        "logical_source_id",
+        "logical_path",
+        "content_digest",
+        "generation"
+      ],
+      "type": "object"
+    },
+    "SubtestFact": {
+      "additionalProperties": false,
+      "description": "A subtest or named assertion group beneath a test.",
+      "properties": {
+        "anchor": {
+          "$ref": "#/$defs/SourceAnchor"
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "name": {
+          "type": "string"
+        },
+        "provenance_refs": {
+          "items": {
+            "$ref": "#/$defs/ProvenanceFactId"
+          },
+          "type": "array"
+        },
+        "subtest_id": {
+          "$ref": "#/$defs/SubtestFactId"
+        },
+        "test_ref": {
+          "$ref": "#/$defs/TestFactId"
+        }
+      },
+      "required": [
+        "subtest_id",
+        "test_ref",
+        "name",
+        "anchor",
+        "confidence",
+        "provenance_refs"
+      ],
+      "type": "object"
+    },
+    "SubtestFactId": {
+      "pattern": "^subtest:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "TestFact": {
+      "additionalProperties": false,
+      "description": "A discovered test file or test-level entry.",
+      "properties": {
+        "anchor": {
+          "$ref": "#/$defs/SourceAnchor"
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "file_ref": {
+          "$ref": "#/$defs/FileFactId"
+        },
+        "framework": {
+          "$ref": "#/$defs/TestFramework"
+        },
+        "name": {
+          "type": "string"
+        },
+        "provenance_refs": {
+          "items": {
+            "$ref": "#/$defs/ProvenanceFactId"
+          },
+          "type": "array"
+        },
+        "runner_hints": {
+          "items": {
+            "$ref": "#/$defs/RunnerKind"
+          },
+          "type": "array"
+        },
+        "test_id": {
+          "$ref": "#/$defs/TestFactId"
+        }
+      },
+      "required": [
+        "test_id",
+        "file_ref",
+        "framework",
+        "name",
+        "anchor",
+        "runner_hints",
+        "confidence",
+        "provenance_refs"
+      ],
+      "type": "object"
+    },
+    "TestFactId": {
+      "pattern": "^test:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "TestFramework": {
+      "enum": [
+        "Test::More",
+        "Test2::V0",
+        "Test2::V1",
+        "Test2::Suite",
+        "Test::Exception",
+        "Test::Fatal",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "VerifyCandidateFact": {
+      "additionalProperties": false,
+      "description": "Candidate verification command, not evidence that execution occurred.",
+      "properties": {
+        "argv": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "preconditions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "provenance_refs": {
+          "items": {
+            "$ref": "#/$defs/ProvenanceFactId"
+          },
+          "type": "array"
+        },
+        "runner": {
+          "$ref": "#/$defs/RunnerKind"
+        },
+        "scope": {
+          "$ref": "#/$defs/VerifyScope"
+        },
+        "test_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TestFactId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verify_candidate_id": {
+          "$ref": "#/$defs/VerifyCandidateFactId"
+        }
+      },
+      "required": [
+        "verify_candidate_id",
+        "runner",
+        "argv",
+        "scope",
+        "confidence",
+        "preconditions",
+        "provenance_refs"
+      ],
+      "type": "object"
+    },
+    "VerifyCandidateFactId": {
+      "pattern": "^verify:sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "VerifyScope": {
+      "enum": [
+        "test",
+        "file",
+        "suite",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "WireSchemaVersion": {
+      "enum": [
+        "ripr-perl-facts-v2"
+      ],
+      "type": "string"
+    }
+  },
+  "$id": "https://github.com/EffortlessMetrics/perl-lsp-swarm/schemas/ripr-perl-facts-v2.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Generated from perl-ripr-facts-wire Rust types for ripr-perl-facts-v2.",
+  "properties": {
+    "coverage": {
+      "$ref": "#/$defs/CoverageReport"
+    },
+    "facts": {
+      "$ref": "#/$defs/FactSet"
+    },
+    "integrity": {
+      "$ref": "#/$defs/IntegritySurface"
+    },
+    "packet_disposition": {
+      "$ref": "#/$defs/PacketDisposition"
+    },
+    "packet_id": {
+      "$ref": "#/$defs/PacketId"
+    },
+    "producer": {
+      "$ref": "#/$defs/ProducerIdentity"
+    },
+    "schema_version": {
+      "$ref": "#/$defs/WireSchemaVersion"
+    },
+    "subject": {
+      "$ref": "#/$defs/PacketSubject"
+    }
+  },
+  "required": [
+    "schema_version",
+    "packet_id",
+    "packet_disposition",
+    "integrity",
+    "producer",
+    "subject",
+    "coverage",
+    "facts"
+  ],
+  "title": "ripr-perl-facts-v2",
+  "type": "object"
+}
