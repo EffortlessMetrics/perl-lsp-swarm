@@ -3276,7 +3276,7 @@ mod tests {
                 || survivor_rows[0]["items"].as_array().is_some_and(|diag| !diag.is_empty()),
             "still-open survivor must not be tombstoned: {second}"
         );
-        let closed_rows = rows_for(&closed_key);
+        let closed_rows = rows_for(&closed_uri);
         assert_eq!(
             closed_rows.len(),
             1,
@@ -3330,7 +3330,6 @@ mod tests {
         server.test_apply_did_close(&closed_uri)?;
 
         let survivor_key = server.normalize_uri_key(&survivor_uri);
-        let closed_key = server.normalize_uri_key(&closed_uri);
         let report = server
             .handle_workspace_diagnostic(Some(json!({
                 "previousResultIds": [
@@ -3344,7 +3343,7 @@ mod tests {
             items.iter().filter(|item| item["uri"].as_str() == Some(uri)).collect::<Vec<_>>()
         };
 
-        let closed_rows = rows_for(&closed_key);
+        let closed_rows = rows_for(&closed_uri);
         assert_eq!(
             closed_rows.len(),
             1,
