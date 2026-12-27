@@ -110,7 +110,11 @@ pub(super) fn render_paged_variable(
     child_ref: i32,
 ) -> (CachedVariable, Option<(i32, Vec<CachedVariable>)>) {
     let renderer = PerlVariableRenderer::new();
-    let expandable = value.is_expandable() && child_ref > 0;
+    // A scope row shows an object by class and address only. Opening it would
+    // show an empty object, which claims something nobody read.
+    let unread_object = matches!(value, PerlValue::Object { .. })
+        && renderer.child_entries(&value, 0, 1).is_empty();
+    let expandable = value.is_expandable() && !unread_object && child_ref > 0;
 
     let rendered = if expandable {
         renderer.render_with_reference(&name, &value, i64::from(child_ref))

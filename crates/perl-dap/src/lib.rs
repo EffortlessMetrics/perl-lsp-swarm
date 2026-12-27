@@ -141,6 +141,7 @@ mod process_tree;
 pub mod security;
 /// Shell-specific helpers for Perl DAP process launch (from perl-dap-shell).
 pub mod shell;
+mod source_text;
 /// Stack trace parsing and frame classification (from perl-dap-stack).
 pub mod stack;
 /// Shared DAP session model types (from perl-dap-types).

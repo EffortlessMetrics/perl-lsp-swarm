@@ -295,15 +295,26 @@ impl PerlVariableRenderer {
             s.to_string()
         };
 
-        // Escape special characters and quote
-        let escaped = truncated
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-            .replace('\t', "\\t");
+        let quoted = truncated.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{}\"", Self::escape_controls(&quoted))
+    }
 
-        format!("\"{}\"", escaped)
+    /// Write newlines, tabs and other control characters as escapes, so the
+    /// text stays on one line and a NUL, ESC or DEL (`\x{HH}`) is visible.
+    fn escape_controls(text: &str) -> String {
+        let mut escaped = String::with_capacity(text.len());
+        for c in text.chars() {
+            match c {
+                '\n' => escaped.push_str("\\n"),
+                '\r' => escaped.push_str("\\r"),
+                '\t' => escaped.push_str("\\t"),
+                c if c.is_ascii_control() => {
+                    escaped.push_str(&format!("\\x{{{:02x}}}", u32::from(c)));
+                }
+                c => escaped.push(c),
+            }
+        }
+        escaped
     }
 
     /// Formats an array value for preview.
@@ -336,7 +347,7 @@ impl PerlVariableRenderer {
         let preview: Vec<String> = pairs
             .iter()
             .take(self.max_hash_preview)
-            .map(|(k, v)| format!("{} => {}", k, self.format_value_brief(v)))
+            .map(|(k, v)| format!("{} => {}", Self::escape_controls(k), self.format_value_brief(v)))
             .collect();
 
         let suffix = if pairs.len() > self.max_hash_preview {
@@ -718,6 +729,15 @@ mod tests {
 
         assert!(rendered.value.contains("\\n"));
         assert!(rendered.value.contains("\\t"));
+    }
+
+    #[test]
+    fn control_characters_render_visibly() {
+        let renderer = PerlVariableRenderer::new();
+        let value = PerlValue::Scalar("a\0b\u{1b}c\u{7f}\\x".to_string());
+        assert_eq!(renderer.render("$s", &value).value, r#""a\x{00}b\x{1b}c\x{7f}\\x""#);
+        let hash = PerlValue::Hash(vec![("k\n".to_string(), PerlValue::Integer(1))]);
+        assert_eq!(renderer.render("%h", &hash).value, r"{k\n => 1}");
     }
 
     #[test]

@@ -1,8 +1,9 @@
-//! #9578 — the optional breakpoint capabilities
-//! (`supportsFunctionBreakpoints`, `supportsConditionalBreakpoints`,
-//! `supportsHitConditionalBreakpoints`, `supportsLogPoints`) must stay false
-//! until their exact runtime contracts are proven, and every request shape
-//! that depends on them must be refused before it can mutate state.
+//! #9578 — an optional breakpoint capability must stay false until its exact
+//! runtime contract is proven, and every request shape that depends on it must
+//! be refused before it can mutate state. `supportsFunctionBreakpoints` is still
+//! in that position. Conditions, hit counts and log messages are proven by
+//! `dap_conditional_breakpoints_e2e.rs` (#8988, #8994, #9000); here they are only
+//! checked for what the client is told before a program runs.
 //!
 //! # Why these assertions are shaped this way
 //!
@@ -22,12 +23,8 @@
 //!   ahead of the name-validation loop;
 //! * a plain source-breakpoint entry in the same adapter must keep its
 //!   independent contract, proving the floor did not widen into the base cell;
-//! * a `condition` entry must come back unverified with the **conditional**
-//!   refusal marker — never silently stripped into an installed unconditional
-//!   breakpoint;
-//! * rejected entries must occupy their request slot with the exact
-//!   field-specific reason, preserving one response breakpoint per input in
-//!   request order.
+//! * an entry with an expression that cannot work must come back refused, with
+//!   the reason, in its own request slot.
 //!
 //! # What this file does NOT prove
 //!
@@ -59,12 +56,6 @@ use tempfile::NamedTempFile;
 
 /// Substring identifying the #9578 function-breakpoints refusal specifically.
 const FUNCTION_FLOOR_MARKER: &str = "supportsFunctionBreakpoints";
-/// Substring identifying the #9578 conditional-breakpoints per-item refusal.
-const CONDITION_FLOOR_MARKER: &str = "supportsConditionalBreakpoints";
-/// Substring identifying the #9578 hit-condition per-item refusal.
-const HIT_CONDITION_FLOOR_MARKER: &str = "supportsHitConditionalBreakpoints";
-/// Substring identifying the #9578 logpoint per-item refusal.
-const LOG_MESSAGE_FLOOR_MARKER: &str = "supportsLogPoints";
 
 fn adapter() -> DebugAdapter {
     let (tx, _rx) = sync_channel(64);
@@ -141,10 +132,10 @@ fn capability_boolean_witness_requires_present_json_boolean() -> Result<()> {
 // Advertisement floor
 // ---------------------------------------------------------------------------
 
-/// All four optional capability rows must be false even though the shipped
-/// catalog registers and advertises their backing rows (#9578).
+/// Function breakpoints must be false even though the shipped catalog registers
+/// and advertises their row (#9578). The three proven capabilities are true.
 #[test]
-fn all_four_optional_breakpoint_capabilities_are_false_while_catalog_advertises() -> Result<()> {
+fn only_proven_optional_breakpoint_capabilities_are_advertised() -> Result<()> {
     // Negative-direction precondition: the catalog authorizes every floored
     // row. If a catalog row is ever un-advertised, this precondition (not the
     // floor) is what changed.
@@ -163,15 +154,14 @@ fn all_four_optional_breakpoint_capabilities_are_false_while_catalog_advertises(
     let mut adapter = adapter();
     let body = initialize_body(&mut adapter)?;
 
-    let rows = [
-        "supportsFunctionBreakpoints",
-        "supportsConditionalBreakpoints",
-        "supportsHitConditionalBreakpoints",
-        "supportsLogPoints",
-    ];
-    for row in rows {
+    for (row, proven) in [
+        ("supportsFunctionBreakpoints", false),
+        ("supportsConditionalBreakpoints", true),
+        ("supportsHitConditionalBreakpoints", true),
+        ("supportsLogPoints", true),
+    ] {
         require_capability_is_json_boolean(&body, row)?;
-        assert_capability_bool(&body, row, false, "must be advertised false (#9578)");
+        assert_capability_bool(&body, row, proven, "must be advertised only when proven (#9578)");
     }
     Ok(())
 }
@@ -222,14 +212,12 @@ fn optional_floor_does_not_widen_or_flatten_neighboring_capability_rows() -> Res
         );
     }
 
-    // The same catalog row that used to keep breakpointLocations true cannot
-    // be re-derived into conditional support (#9578: no capability inherits
-    // another's receipt).
+    // No capability inherits another's receipt (#9578).
     assert_capability_bool(
         &body,
-        "supportsConditionalBreakpoints",
+        "supportsFunctionBreakpoints",
         false,
-        "dap.breakpoints.basic must not widen supportsConditionalBreakpoints",
+        "proven conditional breakpoints must not widen supportsFunctionBreakpoints",
     );
     Ok(())
 }
@@ -384,296 +372,77 @@ fn function_floor_refusal_leaves_plain_source_breakpoints_independent() -> Resul
 // Optional fields in setBreakpoints
 // ---------------------------------------------------------------------------
 
-/// A `condition` entry must be rejected per item with the conditional refusal
-/// marker; it must not be silently stripped so an unconditional breakpoint
-/// installs (#9578 test 4).
-#[test]
-fn condition_entry_is_rejected_not_stripped_into_unconditional_install() -> Result<()> {
-    let (_keep, source_path) = write_perl_file()?;
-    let mut adapter = initialized_adapter();
-
-    let response = adapter.handle_request(
-        2,
-        "setBreakpoints",
-        Some(json!({
-            "source": { "path": source_path },
-            "breakpoints": [{ "line": 3, "condition": "$x > 10" }],
-        })),
-    );
-    match response {
+fn set(adapter: &mut DebugAdapter, source: Value, breakpoints: Value) -> Result<Vec<Value>> {
+    let arguments = json!({ "source": source, "breakpoints": breakpoints });
+    match adapter.handle_request(2, "setBreakpoints", Some(arguments)) {
         DapMessage::Response { success: true, body: Some(body), .. } => {
-            let breakpoints = response_breakpoints(&body)?;
-            assert_eq!(breakpoints.len(), 1, "one response breakpoint per input");
-            assert_eq!(
-                breakpoints[0].get("verified").and_then(Value::as_bool),
-                Some(false),
-                "a conditioned entry must not install while the capability is floored"
-            );
-            let message = breakpoints[0]
-                .get("message")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("rejected entry must carry a message"))?;
-            assert!(
-                message.contains(CONDITION_FLOOR_MARKER) && message.contains("#9578"),
-                "expected the conditional floor refusal, got {message:?}"
-            );
+            Ok(response_breakpoints(&body)?.clone())
         }
-        other => anyhow::bail!("expected a per-item rejection response, got {other:?}"),
+        other => anyhow::bail!("expected one answer per breakpoint, got {other:?}"),
     }
-    Ok(())
 }
 
-/// A `hitCondition` entry must not be counted locally or installed as
-/// unconditional (#9578 test 5).
+/// Before the program runs nothing is verified, whatever the entry carries. An
+/// entry that is not allowed is refused in its own slot, with the reason. Only
+/// Perl can say whether an expression is valid, which it does once it runs.
 #[test]
-fn hit_condition_entry_is_rejected_not_counted_or_installed() -> Result<()> {
+fn every_entry_is_answered_in_its_own_slot() -> Result<()> {
     let (_keep, source_path) = write_perl_file()?;
     let mut adapter = initialized_adapter();
+    let entries = json!([
+        { "line": 3 },
+        { "line": 1, "condition": "$x" },
+        { "line": 2, "hitCondition": "%2" },
+        { "line": 4, "logMessage": "done {$z}" },
+        { "line": 3, "condition": "$x > 1", "hitCondition": ">= 2", "logMessage": "all" },
+        { "line": 3, "condition": "system('x')" },
+        { "line": 3, "condition": "1\n2" },
+        { "line": 3, "hitCondition": "sometimes" },
+        { "line": 3, "logMessage": "{system($x)}" },
+    ]);
+    let answers = set(&mut adapter, json!({ "path": source_path }), entries.clone())?;
+    let again = set(&mut adapter, json!({ "path": source_path }), entries)?;
 
-    let response = adapter.handle_request(
-        2,
-        "setBreakpoints",
-        Some(json!({
-            "source": { "path": source_path },
-            "breakpoints": [{ "line": 3, "hitCondition": ">= 3" }],
-        })),
-    );
-    match response {
-        DapMessage::Response { success: true, body: Some(body), .. } => {
-            let breakpoints = response_breakpoints(&body)?;
-            assert_eq!(breakpoints.len(), 1);
-            assert_eq!(breakpoints[0].get("verified").and_then(Value::as_bool), Some(false));
-            let message = breakpoints[0]
-                .get("message")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("missing message"))?;
-            assert!(
-                message.contains(HIT_CONDITION_FLOOR_MARKER) && message.contains("#9578"),
-                "expected the hit-condition floor refusal, got {message:?}"
-            );
-        }
-        other => anyhow::bail!("expected a per-item rejection response, got {other:?}"),
-    }
-    Ok(())
-}
-
-/// A `logMessage` entry must not become an ordinary stopping breakpoint and
-/// must not simulate output (#9578 test 6).
-#[test]
-fn log_message_entry_is_rejected_not_converted_into_stopping_breakpoint() -> Result<()> {
-    let (_keep, source_path) = write_perl_file()?;
-    let mut adapter = initialized_adapter();
-
-    let response = adapter.handle_request(
-        2,
-        "setBreakpoints",
-        Some(json!({
-            "source": { "path": source_path },
-            "breakpoints": [{ "line": 3, "logMessage": "hit line 3" }],
-        })),
-    );
-    match response {
-        DapMessage::Response { success: true, body: Some(body), .. } => {
-            let breakpoints = response_breakpoints(&body)?;
-            assert_eq!(breakpoints.len(), 1);
-            assert_eq!(breakpoints[0].get("verified").and_then(Value::as_bool), Some(false));
-            let message = breakpoints[0]
-                .get("message")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("missing message"))?;
-            assert!(
-                message.contains(LOG_MESSAGE_FLOOR_MARKER) && message.contains("#9578"),
-                "expected the logpoint floor refusal, got {message:?}"
-            );
-        }
-        other => anyhow::bail!("expected a per-item rejection response, got {other:?}"),
-    }
-    Ok(())
-}
-
-/// A mixed request preserves input order and per-item truth: plain entries
-/// proceed under their own contract while optional entries reject in place
-/// (#9578 test 7).
-#[test]
-fn mixed_request_preserves_input_order_and_per_item_truth() -> Result<()> {
-    let (_keep, source_path) = write_perl_file()?;
-    let mut adapter = initialized_adapter();
-
-    let response = adapter.handle_request(
-        2,
-        "setBreakpoints",
-        Some(json!({
-            "source": { "path": source_path },
-            "breakpoints": [
-                { "line": 3 },
-                { "line": 1, "condition": "$x" },
-                { "line": 2, "hitCondition": "%2" },
-                { "line": 4, "logMessage": "done" },
+    const PENDING: &str = "Breakpoint is pending debugger launch";
+    for answers in [answers, again] {
+        let shown: Vec<_> = answers
+            .iter()
+            .map(|answer| {
+                let refused = answer["message"] != PENDING;
+                assert!(!refused || answer["message"].is_string(), "no reason: {answer}");
+                (answer["line"].as_i64(), answer["verified"].as_bool(), refused)
+            })
+            .collect();
+        let expected = |line, refused| (Some(line), Some(false), refused);
+        assert_eq!(
+            shown,
+            [
+                expected(3, false),
+                expected(1, false),
+                expected(2, false),
+                expected(4, false),
+                expected(3, false),
+                expected(3, true),
+                expected(3, true),
+                expected(3, true),
+                expected(3, true),
             ],
-        })),
-    );
-    match response {
-        DapMessage::Response { success: true, body: Some(body), .. } => {
-            let breakpoints = response_breakpoints(&body)?;
-            if breakpoints.len() != 4 {
-                anyhow::bail!("one response per input, in order: {breakpoints:?}");
-            }
-            let plain = breakpoints.first().ok_or_else(|| anyhow::anyhow!("missing plain slot"))?;
-            if plain.get("line").and_then(Value::as_i64) != Some(3)
-                || plain.get("verified").and_then(Value::as_bool) != Some(false)
-            {
-                anyhow::bail!("plain entry must remain pending at its requested line: {plain:?}");
-            }
-            let pending_message = plain
-                .get("message")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("missing pending message in plain: {plain:?}"))?;
-            if pending_message != "Breakpoint is pending debugger launch" {
-                anyhow::bail!("unexpected pending message: {pending_message:?}");
-            }
-            let condition =
-                breakpoints.get(1).ok_or_else(|| anyhow::anyhow!("missing condition slot"))?;
-            if condition.get("line").and_then(Value::as_i64) != Some(1)
-                || condition.get("verified").and_then(Value::as_bool) != Some(false)
-            {
-                anyhow::bail!("condition slot changed line: {condition:?}");
-            }
-            let condition_message =
-                condition.get("message").and_then(Value::as_str).ok_or_else(|| {
-                    anyhow::anyhow!("missing condition message in condition: {condition:?}")
-                })?;
-            if !condition_message.contains(CONDITION_FLOOR_MARKER) {
-                anyhow::bail!("condition refusal marker missing: {condition_message:?}");
-            }
-            let hit =
-                breakpoints.get(2).ok_or_else(|| anyhow::anyhow!("missing hit-condition slot"))?;
-            if hit.get("line").and_then(Value::as_i64) != Some(2)
-                || hit.get("verified").and_then(Value::as_bool) != Some(false)
-            {
-                anyhow::bail!("hit-condition slot changed line: {hit:?}");
-            }
-            let hit_message = hit
-                .get("message")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("missing hit-condition message in hit: {hit:?}"))?;
-            if !hit_message.contains(HIT_CONDITION_FLOOR_MARKER) {
-                anyhow::bail!("hit-condition refusal marker missing: {hit_message:?}");
-            }
-            let log = breakpoints.get(3).ok_or_else(|| anyhow::anyhow!("missing logpoint slot"))?;
-            if log.get("line").and_then(Value::as_i64) != Some(4)
-                || log.get("verified").and_then(Value::as_bool) != Some(false)
-            {
-                anyhow::bail!("logpoint slot changed line: {log:?}");
-            }
-            let log_message = log
-                .get("message")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("missing logpoint message in log: {log:?}"))?;
-            if !log_message.contains(LOG_MESSAGE_FLOOR_MARKER) {
-                anyhow::bail!("logpoint refusal marker missing: {log_message:?}");
-            }
-        }
-        other => anyhow::bail!("expected a mixed-response, got {other:?}"),
+            "{answers:?}"
+        );
     }
     Ok(())
 }
 
-/// A request with no source path keeps exactly one response entry per input:
-/// the plain slot stays present as unverified instead of disappearing, so the
-/// DAP one-result-per-request shape holds for mixed pathless requests too.
+/// A request with no source path keeps exactly one response entry per input.
 #[test]
 fn pathless_mixed_request_keeps_one_response_entry_per_input() -> Result<()> {
     let mut adapter = initialized_adapter();
-
-    let response = adapter.handle_request(
-        2,
-        "setBreakpoints",
-        Some(json!({
-            "source": {},
-            "breakpoints": [{ "line": 3 }, { "line": 4, "condition": "$x" }],
-        })),
-    );
-    match response {
-        DapMessage::Response { success: true, body: Some(body), .. } => {
-            let breakpoints = response_breakpoints(&body)?;
-            assert_eq!(breakpoints.len(), 2, "one response per input, in order");
-            assert_eq!(breakpoints[0].get("line").and_then(Value::as_i64), Some(3));
-            assert_eq!(breakpoints[1].get("line").and_then(Value::as_i64), Some(4));
-            let condition_message = breakpoints[1]
-                .get("message")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("missing message"))?;
-            assert!(condition_message.contains(CONDITION_FLOOR_MARKER));
-        }
-        other => anyhow::bail!("expected a mixed-response, got {other:?}"),
-    }
-    Ok(())
-}
-
-/// Unsupported combinations reject on every offending field and cannot widen
-/// another feature (#9578 test 8).
-#[test]
-fn unsupported_combinations_name_every_offending_field() -> Result<()> {
-    let (_keep, source_path) = write_perl_file()?;
-    let mut adapter = initialized_adapter();
-
-    let response = adapter.handle_request(
-        2,
-        "setBreakpoints",
-        Some(json!({
-            "source": { "path": source_path },
-            "breakpoints": [{
-                "line": 3,
-                "condition": "$x",
-                "hitCondition": ">= 1",
-                "logMessage": "msg",
-            }],
-        })),
-    );
-    match response {
-        DapMessage::Response { success: true, body: Some(body), .. } => {
-            let breakpoints = response_breakpoints(&body)?;
-            assert_eq!(breakpoints.len(), 1);
-            assert_eq!(breakpoints[0].get("verified").and_then(Value::as_bool), Some(false));
-            let message = breakpoints[0]
-                .get("message")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("missing message"))?;
-            for marker in
-                [CONDITION_FLOOR_MARKER, HIT_CONDITION_FLOOR_MARKER, LOG_MESSAGE_FLOOR_MARKER]
-            {
-                assert!(message.contains(marker), "combination refusal must name {marker}");
-            }
-        }
-        other => anyhow::bail!("expected a per-item rejection response, got {other:?}"),
-    }
-    Ok(())
-}
-
-/// Per-item refusals are idempotent and deterministic (#9578: no
-/// state-dependent drift in the false path).
-#[test]
-fn per_item_refusals_are_idempotent() -> Result<()> {
-    let (_keep, source_path) = write_perl_file()?;
-    let mut adapter = initialized_adapter();
-
-    let args = json!({
-        "source": { "path": source_path },
-        "breakpoints": [{ "line": 3, "condition": "$x > 10" }],
-    });
-    let first = adapter.handle_request(2, "setBreakpoints", Some(args.clone()));
-    let second = adapter.handle_request(3, "setBreakpoints", Some(args));
-    match (first, second) {
-        (
-            DapMessage::Response { body: Some(first), .. },
-            DapMessage::Response { body: Some(second), .. },
-        ) => {
-            assert_eq!(
-                first, second,
-                "the same floored request must produce the identical per-item response"
-            );
-        }
-        other => anyhow::bail!("expected two successful responses, got {other:?}"),
-    }
+    let entries = json!([{ "line": 3 }, { "line": 4, "condition": "$x" }]);
+    let answers = set(&mut adapter, json!({}), entries)?;
+    let shown: Vec<_> = answers
+        .iter()
+        .map(|answer| (answer["line"].as_i64(), answer["verified"].as_bool()))
+        .collect();
+    assert_eq!(shown, [(Some(3), Some(false)), (Some(4), Some(false))], "{answers:?}");
     Ok(())
 }

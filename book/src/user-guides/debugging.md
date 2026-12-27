@@ -17,7 +17,7 @@ Perl debugging is available via the `perl-dap` Debug Adapter Protocol (DAP) serv
 - **Call Stack**: Navigate through the call stack (best-effort)
 - **Variable Inspection**: Parsed native-adapter values are rendered when available; placeholder fallback remains for unavailable values
 - **Evaluate**: Native-adapter evaluation is available for launched sessions where the active session routes the request
-- **Conditional Breakpoints**: Best-effort conditions via Perl debugger
+- **Conditional Breakpoints**: Conditions, hit counts and log messages, evaluated by Perl with the program's own variables
 
 ### Test Debugging
 - Debug individual test functions

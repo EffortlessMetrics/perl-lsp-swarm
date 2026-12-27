@@ -1492,6 +1492,10 @@ fn exact_session_delayed_breakpoint_prompt_fails_closed() -> Result<()> {
                 "program": fixture.display().to_string(),
                 "perlPath": perl.binary.display().to_string(),
                 "stopOnEntry": false,
+                // The user's own debugger start-up has no `DB::dap_breakpoints`, so a
+                // late answer cannot be told from any other (#1742). Without this,
+                // dap_module_breakpoints_e2e covers the slow start.
+                "env": { "PERL5DB": "BEGIN { require 'perl5db.pl' }" },
             })),
             ROW_TIMEOUT,
         )?;
