@@ -87,49 +87,11 @@ mod dap_performance {
         Ok(())
     }
 
-    /// Bulk breakpoint requests should stay stable across repeated REPLACE calls.
-    ///
-    /// Uses 20 measurement samples after 5 warm-up runs so that p95 is a genuine
-    /// 95th-percentile (8 samples yields p95 = max, which is meaningless).
-    /// Two bounds are checked:
-    ///   1. Relative: p95 must not exceed the warm-up median × 5, guarding against
-    ///      accumulating per-call overhead (e.g. unbounded Vec growth).
-    ///   2. Absolute: p95 must stay under 2 s, guarding against full regression
-    ///      independent of warm-up timing variance.
-    #[tokio::test]
-    // AC:15
-    async fn test_breakpoint_verification_latency_stability() -> Result<()> {
-        let mut fixture = NamedTempFile::new()?;
-        for i in 0..220 {
-            writeln!(fixture, "my $v{} = {};", i, i)?;
-        }
-        fixture.flush()?;
-        let fixture_path = fixture.path().to_string_lossy().to_string();
-
+    /// Times `calls` identical bulk breakpoint requests against one fresh adapter.
+    fn time_breakpoint_calls(payload: &serde_json::Value, calls: usize) -> Result<Vec<Duration>> {
         let mut adapter = DebugAdapter::new();
-        let payload = json!({
-            "source": { "path": fixture_path },
-            "breakpoints": (1..=100).map(|line| json!({ "line": line })).collect::<Vec<_>>()
-        });
-
-        // 5 warm-up runs: prime OS file cache and allocator before measuring.
-        let mut warmup: Vec<Duration> = Vec::with_capacity(5);
-        for seq in 1..=5 {
-            let start = Instant::now();
-            let response = adapter.handle_request(seq, "setBreakpoints", Some(payload.clone()));
-            let elapsed = start.elapsed();
-            match response {
-                DapMessage::Response { success, .. } => assert!(success),
-                _ => anyhow::bail!("expected setBreakpoints response (warmup)"),
-            }
-            warmup.push(elapsed);
-        }
-        warmup.sort_unstable();
-        let warmup_median = warmup[warmup.len() / 2];
-
-        // 20 measurement samples — enough for p95 to be distinct from the maximum.
-        let mut samples = Vec::with_capacity(20);
-        for seq in 6..=25 {
+        let mut timings = Vec::with_capacity(calls);
+        for seq in (1..).take(calls) {
             let start = Instant::now();
             let response = adapter.handle_request(seq, "setBreakpoints", Some(payload.clone()));
             let elapsed = start.elapsed();
@@ -137,21 +99,74 @@ mod dap_performance {
                 DapMessage::Response { success, .. } => assert!(success),
                 _ => anyhow::bail!("expected setBreakpoints response"),
             }
-            samples.push(elapsed);
+            timings.push(elapsed);
+        }
+        Ok(timings)
+    }
+
+    /// Bulk breakpoint requests should stay stable across repeated REPLACE calls.
+    ///
+    /// Uses 20 measurement samples after 5 warm-up runs so that p95 is a genuine
+    /// 95th-percentile (8 samples yields p95 = max, which is meaningless).
+    ///
+    /// The whole sequence runs `ROUNDS` times, each on a fresh adapter, and the
+    /// relative check uses the fastest time seen for each call number. Overhead
+    /// that builds up, or that only every Nth call pays, slows the same call
+    /// numbers in every round, so it stays visible. A pause on a busy machine does
+    /// not come back at the same call number, because each round starts after a
+    /// different number of untimed calls; without them the scheduler's regular
+    /// turns can line up with the rounds.
+    ///
+    /// Two bounds are checked:
+    ///   1. Relative: p95 must not exceed the warm-up median × 5, guarding against
+    ///      accumulating per-call overhead (e.g. unbounded Vec growth).
+    ///   2. Absolute: p95 of every round must stay under 2 s, guarding against full
+    ///      regression independent of warm-up timing variance.
+    #[tokio::test]
+    // AC:15
+    async fn test_breakpoint_verification_latency_stability() -> Result<()> {
+        const ROUNDS: usize = 10;
+        const WARMUP: usize = 5;
+        const MEASURED: usize = 20;
+
+        let mut fixture = NamedTempFile::new()?;
+        for i in 0..220 {
+            writeln!(fixture, "my $v{} = {};", i, i)?;
+        }
+        fixture.flush()?;
+        let fixture_path = fixture.path().to_string_lossy().to_string();
+
+        let payload = json!({
+            "source": { "path": fixture_path },
+            "breakpoints": (1..=100).map(|line| json!({ "line": line })).collect::<Vec<_>>()
+        });
+
+        let mut fastest = vec![Duration::MAX; WARMUP + MEASURED];
+        for round in 0..ROUNDS {
+            // Untimed: only moves the start of this round, see above.
+            time_breakpoint_calls(&payload, round)?;
+            let timings = time_breakpoint_calls(&payload, WARMUP + MEASURED)?;
+
+            // Absolute guard: hard ceiling independent of warmup timing.
+            let round_p95 = p95(timings[WARMUP..].to_vec());
+            assert!(
+                round_p95 < Duration::from_secs(2),
+                "breakpoint verification p95 exceeded absolute ceiling in round {round}: {round_p95:?}"
+            );
+            for (best, timing) in fastest.iter_mut().zip(timings) {
+                *best = timing.min(*best);
+            }
         }
 
-        let p95_latency = p95(samples);
+        let (warmup, samples) = fastest.split_at_mut(WARMUP);
+        warmup.sort_unstable();
+        let warmup_median = warmup[WARMUP / 2];
+        let p95_latency = p95(samples.to_vec());
 
-        // Relative guard: p95 must not exceed 5× the warm median.
-        // (Catches accumulating-state bugs; 5× is generous enough for CI jitter.)
+        // Relative guard: p95 must not exceed 5× the warm-up median.
         assert!(
             p95_latency <= warmup_median.saturating_mul(5),
             "breakpoint verification latency regressed: warmup_median={warmup_median:?}, p95={p95_latency:?}"
-        );
-        // Absolute guard: hard ceiling independent of warmup timing.
-        assert!(
-            p95_latency < Duration::from_secs(2),
-            "breakpoint verification p95 exceeded absolute ceiling: {p95_latency:?}"
         );
         Ok(())
     }
