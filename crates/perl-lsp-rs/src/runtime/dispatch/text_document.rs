@@ -296,7 +296,24 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.with_client_uri_spelling(self.handle_workspace_diagnostic(params))
+        // A tombstone echoes the client's `previousResultIds` URI; keep it.
+        let echoed: Vec<String> = params
+            .as_ref()
+            .and_then(|params| params.get("previousResultIds"))
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| id.get("uri").and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.handle_workspace_diagnostic(params).map(|answer| {
+            answer.map(|mut value| {
+                self.respell_open_document_uris_keeping(&mut value, &echoed);
+                value
+            })
+        })
     }
 
     // Rename
@@ -1312,6 +1329,38 @@ fn production() {
             }
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod client_spelling_tests {
+    use crate::runtime::LspServer;
+    use serde_json::json;
+
+    /// A tombstone echoes the URI the client sent in `previousResultIds`,
+    /// even when the workspace folder spells the drive letter differently.
+    #[test]
+    fn workspace_diagnostic_tombstone_keeps_the_echoed_spelling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::new();
+        server.workspace_folders.lock().push(
+            crate::runtime::workspace_folder::WorkspaceFolderState::new(
+                "file:///d:/work/".to_string(),
+            ),
+        );
+        let closed_uri = "file:///D:/work/closed.pl";
+        server.test_apply_did_open(closed_uri, "1;\n", 1)?;
+        server.test_apply_did_close(closed_uri)?;
+
+        let report = server
+            .handle_workspace_diagnostic_dispatch(Some(json!({
+                "previousResultIds": [{"uri": closed_uri, "value": "1"}]
+            })))?
+            .ok_or("workspace diagnostic response missing")?;
+        let items = report["items"].as_array().ok_or("items must be an array")?;
+        assert_eq!(items.len(), 1, "one tombstone row: {report}");
+        assert_eq!(items[0]["uri"], closed_uri, "tombstone in the echoed spelling: {report}");
         Ok(())
     }
 }
