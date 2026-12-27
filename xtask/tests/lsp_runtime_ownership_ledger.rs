@@ -132,6 +132,15 @@ const MODULES: &[ModuleRow] = &[
         "retain as cfg(test) falsifiers of the document-symbol sink beside its subject",
         "#11674"
     ),
+    // #17331 introduced the connection-scoped exit policy module; its extraction
+    // to the generic runtime rides with the connection-engine program (#9509).
+    module_row!(
+        "exit_policy",
+        GenericConnection,
+        "effortless-lsp",
+        "extract connection-scoped exit teardown policy with the connection engine",
+        "#9509"
+    ),
     module_row!(
         "file_discovery",
         PerlApplication,
@@ -294,6 +303,13 @@ const MODULES: &[ModuleRow] = &[
         "#9769"
     ),
     module_row!(
+        "stale_previous_break_diagnostics_tests",
+        PerlApplication,
+        "perl-lsp-rs",
+        "retain as cfg(test) falsifiers of sequential-session previous-break staleness beside its subject",
+        "#18763"
+    ),
+    module_row!(
         "stream_session",
         PerlApplication,
         "perl-lsp-rs RuntimeServices",
@@ -424,6 +440,7 @@ const DEPENDENCIES: &[DependencyRow] = &[
     dependency!("clap", ProductOnly, "#7216"),
     dependency!("criterion", RetainGenericTest, "#1373"),
     dependency!("insta", RetainGenericTest, "#9298"),
+    dependency!("jsonschema", RetainGenericTest, "#14761"),
     dependency!("lsp-types", CandidateSubstrate, "#9360"),
     dependency!("md5", MoveToPerlAdapter, "#9511"),
     dependency!("moka", MoveToPerlAdapter, "#6957"),
@@ -434,8 +451,8 @@ const DEPENDENCIES: &[DependencyRow] = &[
     dependency!("perl-diagnostics", MoveToPerlAdapter, "#6957"),
     dependency!("perl-lexer", MoveToPerlAdapter, "#6957"),
     dependency!("perl-lsp-perltidy", MoveToPerlAdapter, "#6957"),
-    dependency!("perl-lsp-rs", RetireCoupling, "#8401"),
     dependency!("perl-lsp-rs-core", RetireCoupling, "#7412"),
+    dependency!("perl-lsp-ux-tests", PerlTestOnly, "#17159"),
     dependency!("perl-module", MoveToPerlAdapter, "#6957"),
     dependency!("perl-parser", MoveToPerlAdapter, "#6957"),
     dependency!("perl-parser-core", MoveToPerlAdapter, "#7599"),

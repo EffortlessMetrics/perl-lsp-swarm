@@ -10,7 +10,7 @@ Controlling issue #10949. The one live application route is #10229, pure merge/r
 
 The dispositions below were audited against the shipped (non-test) surface of the files listed here. A change to that shipped surface invalidates the audit and `check` fails until the rows are re-checked; test-only or formatting-only edits do not.
 
-- Digest: `sha256:604e9a47f0085b70be8c6bda9f39fd949fcfc1da5a11604a35024c1119fedcf3`
+- Digest: `sha256:e996d89f4ab175dc2926ca2bc53bd57d2b306df4f8575c7052da3836a5a79bca`
 - Files (41):
   - `crates/perl-lsp-rs-core/src/providers/completion/completion.rs`
   - `crates/perl-lsp-rs-core/src/providers/completion/completion/builtins.rs`

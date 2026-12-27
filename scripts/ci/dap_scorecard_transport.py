@@ -162,7 +162,14 @@ class DapProcess:
         return self
 
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
-        self.close()
+        try:
+            self.close()
+        except (OSError, subprocess.SubprocessError) as cleanup_error:
+            # A failed cleanup must not replace the failure that led to it.
+            if exc is None:
+                raise ScorecardError(
+                    f"failed to stop perl-dap: {cleanup_error}"
+                ) from cleanup_error
 
     def _record_reader_error(self, error: BaseException, *, terminate: bool) -> None:
         with self._retained_lock:
