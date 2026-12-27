@@ -144,6 +144,14 @@ const EVENT_WRITE_BATCH_MAX: usize = 64;
 /// session. Commands that emit no events never wait at all.
 const EVENT_DRAIN_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Upper bound on waiting for the scoped event-writer thread after intake stops
+/// on a healthy session.
+const EVENT_WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound on that wait once a write to the client has already failed:
+/// nothing more can be delivered, so do not spend the healthy budget (#18468).
+const BROKEN_EVENT_WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+
 fn next_transport_seq(seq: &Mutex<i64>) -> i64 {
     let mut value = lock_or_recover(seq, "transport.seq");
     *value += 1;
@@ -799,10 +807,15 @@ impl DebugAdapter {
                 .map_err(|_| io::Error::other("DAP request worker panicked"))
                 .and_then(|result| result);
             event_sender.close();
+            let writer_join_timeout = if transport_broken.load(Ordering::Acquire) {
+                BROKEN_EVENT_WRITER_JOIN_TIMEOUT
+            } else {
+                EVENT_WRITER_JOIN_TIMEOUT
+            };
             let events_drained =
-                writer_done_rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(
-                    |error| io::Error::other(format!("event writer did not terminate: {error}")),
-                )?;
+                writer_done_rx.recv_timeout(writer_join_timeout).map_err(|error| {
+                    io::Error::other(format!("event writer did not terminate: {error}"))
+                })?;
             if !events_drained {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "event delivery failed"));
             }
