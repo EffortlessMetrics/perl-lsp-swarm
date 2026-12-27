@@ -1,0 +1,9 @@
+project: vscode
+component: Performance and reliability
+kind: Fixed
+body: "Internal groundwork for the server and DAP identity check (not yet in the command palette): a malformed, unrecognised or unsupported identity answer is no longer turned into a failure or a guessed diagnosis, a server mismatch is never reported as ready, the binary role is no longer assumed to be managed, and the support packet keeps only identity fields with local paths and secrets removed."
+time: 2026-11-08T21:00:00Z
+custom:
+  PR: 19203
+  Slug: binary-identity-honest-states
+  Breaking: "no"
