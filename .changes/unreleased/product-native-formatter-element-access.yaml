@@ -7,6 +7,6 @@ body: >-
   several operators (`$x + $y * 2`). It used to leave them unchanged.
 time: 2026-12-24T23:40:00Z
 custom:
-  PR: "19815"
+  PR: "20019"
   Slug: native-formatter-element-access
   Breaking: "no"
