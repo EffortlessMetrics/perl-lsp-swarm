@@ -87,7 +87,11 @@ interface DownloaderPrivateSurface {
   calculateSHA256(filePath: string): Promise<string>;
   getLatestRelease(timeoutMs?: number): Promise<unknown>;
   getLocalVersion(binaryPath: string): Promise<string | null>;
-  downloadWithProgress(progressTitle?: string): Promise<string>;
+  downloadWithProgress(
+    progressTitle?: string,
+    forceDownload?: boolean,
+    pin?: { tag: string; target: string } | null,
+  ): Promise<string>;
   httpGet(...args: never[]): EventEmitter;
 }
 
@@ -3696,7 +3700,7 @@ describe('update install progress labeling', () => {
 
       await downloader.ensureBinary(true, 'Updating Perl Language Server');
 
-      expect(progressSpy.mock.calls).toEqual([['Updating Perl Language Server', true]]);
+      expect(progressSpy.mock.calls).toEqual([['Updating Perl Language Server', true, null]]);
     } finally {
       cleanup();
     }
@@ -3711,7 +3715,7 @@ describe('update install progress labeling', () => {
 
       await downloader.ensureBinary(false);
 
-      expect(progressSpy.mock.calls).toEqual([['Downloading Perl Language Server', false]]);
+      expect(progressSpy.mock.calls).toEqual([['Downloading Perl Language Server', false, null]]);
     } finally {
       cleanup();
     }
@@ -3742,15 +3746,33 @@ describeOnPosix('Managed install health check', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  async function withPin(
+    tag: string,
+    run: () => Promise<void>,
+    overrides: Record<string, string> = {},
+  ): Promise<void> {
+    const settings: Record<string, string> = { channel: 'tag', versionTag: tag, ...overrides };
+    const config = require('vscode').workspace.getConfiguration;
+    const original = config.getMockImplementation();
+    config.mockReturnValue({
+      get: (key: string, fallback: unknown) => settings[key] ?? fallback,
+    });
+    try {
+      await run();
+    } finally {
+      config.mockImplementation(original);
+    }
+  }
+
   /** A downloader with real archives and extraction; only the network is replaced. */
-  function newWindow(): TestDownloader {
+  function newWindow(tag = 'v1.0.0', server?: string): TestDownloader {
     const created = new BinaryDownloader(
       makeContext(path.join(root, 'storage')),
       makeOutputChannel(),
     ) as unknown as TestDownloader;
-    const asset = `perl-lsp-v1.0.0-${created.getPlatformTarget()}.tar.gz`;
+    const asset = `perl-lsp-${tag}-${created.getPlatformTarget()}.tar.gz`;
     jest.spyOn(created, 'getLatestRelease').mockResolvedValue({
-      tag_name: 'v1.0.0',
+      tag_name: tag,
       assets: [asset, 'SHA256SUMS'].map((name) => ({ name, browser_download_url: name })),
     });
     jest.spyOn(created, 'downloadFile').mockImplementation(async (url, dest) => {
@@ -3760,11 +3782,34 @@ describeOnPosix('Managed install health check', () => {
         fs.writeFileSync(dest, `${digest}  ${asset}\n`);
         return;
       }
-      fs.writeFileSync(path.join(root, 'perllsp'), offered, { mode: 0o755 });
-      execFileSync('tar', ['-czf', archive, '-C', root, 'perllsp']);
+      fs.writeFileSync(path.join(root, 'perllsp'), server ?? offered, { mode: 0o755 });
+      fs.writeFileSync(path.join(root, 'perl-dap'), adapter(tag), { mode: 0o755 });
+      execFileSync('tar', ['-czf', archive, '-C', root, 'perllsp', 'perl-dap']);
       fs.copyFileSync(archive, dest);
     });
     return created;
+  }
+
+  function adapter(tag: string): string {
+    return '#!/bin/sh\necho "perl-dap ' + tag + '"\n';
+  }
+
+  function expectPair(server: string | null, tag: string, bytes: string): void {
+    expect(server).not.toBeNull();
+    const dir = path.dirname(server!);
+    const manifest: ManagedCandidateManifest = JSON.parse(
+      fs.readFileSync(path.join(dir, MANAGED_CANDIDATE_MANIFEST_FILE), 'utf8'),
+    );
+    expect(manifest.subject.release).toBe(tag);
+    for (const [name, payload, digest] of [
+      ['perllsp', bytes, manifest.subject.perllsp_digest],
+      ['perl-dap', adapter(tag), manifest.subject.perl_dap_digest],
+    ] as const) {
+      const file = path.join(dir, name);
+      fs.accessSync(file, fs.constants.X_OK);
+      expect(fs.readFileSync(file, 'utf8')).toBe(payload);
+      expect(digest).toBe('sha256:' + crypto.createHash('sha256').update(payload).digest('hex'));
+    }
   }
 
   function installs(): string[] {
@@ -3776,6 +3821,164 @@ describeOnPosix('Managed install health check', () => {
   function shownErrors(): string[] {
     return require('vscode').window.showErrorMessage.mock.calls.map((call: string[]) => call[0]);
   }
+
+  test('a changed pin replaces the old subject, then reuses only the new pair offline', async () => {
+    offered = HEALTHY;
+    const old = await downloader.ensureBinary(true);
+    expect(old).not.toBeNull();
+    const tag = 'v1.1.0-rc.1';
+    await withPin(tag, async () => {
+      const upgrade = newWindow(tag);
+      offered = '#!/bin/sh\necho "ok 1.1.0-rc.1"\n';
+      const selected = await upgrade.ensureBinary();
+      expectPair(selected, tag, offered);
+      expect(selected).not.toBe(old);
+      expect(upgrade.downloadFile).toHaveBeenCalledTimes(2);
+      const offline = newWindow(tag);
+      expect(await offline.ensureBinary()).toBe(selected);
+      expect(offline.getLatestRelease).not.toHaveBeenCalled();
+      expect(offline.downloadFile).not.toHaveBeenCalled();
+    });
+  });
+
+  test('a broken pinned replacement leaves the previous choice intact without launching it as the pin', async () => {
+    offered = HEALTHY;
+    const previous = await downloader.ensureBinary(true);
+    const base = hostNamespaceDir(path.join(root, 'storage'));
+    const selection = readManagedCurrentSelection(base);
+    offered = BROKEN;
+    const tag = 'v1.1.0';
+    await withPin(tag, async () => {
+      const upgrade = newWindow(tag);
+      expect(await upgrade.ensureBinary()).toBeNull();
+      expect(upgrade.getLastErrorMessage()).toMatch(/health/i);
+      expect(readManagedCurrentSelection(base)).toEqual(selection);
+    });
+    expect(await newWindow().ensureBinary()).toBe(previous);
+  });
+
+  test.each(['server', 'adapter', 'server mode', 'adapter mode', 'manifest'] as const)(
+    'a matching tag cannot authorize a changed %s',
+    async (fault) => {
+      offered = HEALTHY;
+      const tag = 'v1.0.0';
+      const old = await downloader.ensureBinary(true);
+      expectPair(old, tag, offered);
+      const dir = path.dirname(old!);
+      if (fault === 'manifest') {
+        const filename = path.join(dir, MANAGED_CANDIDATE_MANIFEST_FILE);
+        const manifest = JSON.parse(fs.readFileSync(filename, 'utf8'));
+        delete manifest.verification;
+        fs.writeFileSync(filename, JSON.stringify(manifest));
+      } else {
+        const file = fault.startsWith('server') ? old! : path.join(dir, 'perl-dap');
+        if (fault.endsWith('mode')) {
+          fs.chmodSync(file, 0o644);
+        } else {
+          fs.appendFileSync(file, 'different');
+        }
+      }
+      await withPin(tag, async () => {
+        const retry = newWindow(tag);
+        const result = await retry.ensureBinary();
+        expect(retry.getLatestRelease).toHaveBeenCalledTimes(1);
+        expectPair(result, tag, offered);
+        expect(result).not.toBe(old);
+        expect(await newWindow().ensureBinary()).toBe(result);
+      });
+    },
+  );
+
+  test.each(['', '   ', 'v1.1.0'])(
+    'refuses a warm cache and metadata inconsistent with pin "%s"',
+    async (pin) => {
+      offered = HEALTHY;
+      const previous = await downloader.ensureBinary(true);
+      await withPin(pin, async () => {
+        const attempt = newWindow();
+        expect(await attempt.ensureBinary()).toBeNull();
+        expect(attempt.getLastErrorMessage()).toMatch(/versionTag/);
+        expect(attempt.downloadFile).not.toHaveBeenCalled();
+        expect(attempt.getLocalBinaryPath()).toBe(previous);
+      });
+    },
+  );
+
+  test('the mirror honors its versionTag even outside the tag channel', async () => {
+    offered = HEALTHY;
+    await downloader.ensureBinary(true);
+    const tag = 'v1.1.0';
+    await withPin(
+      tag,
+      async () => {
+        const mirror = newWindow(tag);
+        expectPair(await mirror.ensureBinary(), tag, offered);
+        expect(mirror.downloadFile).toHaveBeenCalledTimes(2);
+      },
+      { channel: 'latest', downloadBaseUrl: 'https://mirror.example.invalid' },
+    );
+  });
+
+  // Change settings during a specific phase of the first install.
+  async function overlap(
+    nextTag: string,
+    nextLibc: string,
+    phase: 'metadata' | 'transfer' = 'transfer',
+  ): Promise<[string | null, string | null]> {
+    const oldTag = 'v1.0.0';
+    const nextBytes = '#!/bin/sh\necho "ok replacement"\n';
+    let pair!: [string | null, string | null];
+    await withPin(
+      oldTag,
+      async () => {
+        const first = newWindow(oldTag, HEALTHY);
+        let transfer!: () => void;
+        const started = new Promise<void>((resolve) => {
+          transfer = resolve;
+        });
+        const mock = jest.mocked(first.downloadFile);
+        const download = mock.getMockImplementation()!;
+        mock.mockImplementationOnce(async (...args) => {
+          transfer();
+          await download(...args);
+        });
+        const old = first.ensureBinary(phase === 'metadata');
+        if (phase === 'transfer') {
+          await started;
+        } else {
+          expect(first.getLatestRelease).toHaveBeenCalledTimes(1);
+          expect(first.downloadFile).not.toHaveBeenCalled();
+        }
+        await withPin(
+          nextTag,
+          async () => {
+            const second = newWindow(nextTag, nextBytes);
+            pair = await Promise.all([old, second.ensureBinary()]);
+            expectPair(pair[0], oldTag, HEALTHY);
+            expectPair(pair[1], nextTag, nextBytes);
+            expect(second.getLatestRelease).toHaveBeenCalledTimes(1);
+          },
+          { linuxLibc: nextLibc },
+        );
+      },
+      { linuxLibc: 'gnu' },
+    );
+    return pair;
+  }
+
+  test('a second pin never inherits an in-flight download for the previous tag', async () => {
+    const [first, second] = await overlap('v1.2.0', 'gnu');
+    expect(second).not.toBe(first);
+  });
+
+  (process.platform === 'linux' ? test : test.skip).each(['metadata', 'transfer'] as const)(
+    'a second target never inherits an in-flight download for the same tag during %s',
+    async (phase) => {
+      const [first, second] = await overlap('v1.0.0', 'musl', phase);
+      expect(first).toContain('-linux-gnu');
+      expect(second).toContain('-linux-musl');
+    },
+  );
 
   test('a server that cannot run is not selected and the working one stays', async () => {
     offered = HEALTHY;

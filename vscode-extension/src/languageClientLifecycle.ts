@@ -6,6 +6,11 @@
  * composes the controller.
  */
 
+export type ServerPathOverride = {
+  readonly path: string;
+  readonly reason: 'reinstall' | 'restore';
+};
+
 export type LifecycleState =
   | 'stopped'
   | 'resolving'
@@ -54,7 +59,7 @@ export interface LifecycleHooks<TClient extends LifecycleClient<TEvent>, TEvent 
    * per-attempt state (e.g. a stale startup error) that normally clears
    * inside resolveServerPath (#15592).
    */
-  onServerPathOverrideConsumed?(serverPath: string): void | Promise<void>;
+  onServerPathOverrideConsumed?(override: ServerPathOverride): void | Promise<void>;
   onCallbackError?(error: unknown, phase: LifecycleCallbackPhase): void | Promise<void>;
   /**
    * Capture an observation of the client's external resources immediately

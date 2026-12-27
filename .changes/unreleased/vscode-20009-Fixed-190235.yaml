@@ -1,0 +1,9 @@
+project: vscode
+component: Editor behavior
+kind: Fixed
+body: Changing the pinned server version now replaces an older managed copy. Reinstall reports success only when the requested server is running, and startup details show its actual path.
+time: 2026-12-25T19:02:35Z
+custom:
+  PR: "20009"
+  Issue: "9098"
+  Breaking: "no"

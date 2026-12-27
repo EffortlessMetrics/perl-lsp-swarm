@@ -1,3 +1,5 @@
+import type { ServerPathOverride } from './languageClientLifecycle';
+
 export type StartupPhaseStatus = 'idle' | 'running' | 'ok' | 'unavailable' | 'error';
 
 export type BinaryResolutionSource =
@@ -121,6 +123,19 @@ export class LanguageClientStartupMetrics {
     this.binaryResolutionPath = resolvedPath;
     this.binaryResolutionMs = this.elapsedSince(this.binaryResolutionStartedAt);
     this.binaryResolutionStartedAt = undefined;
+  }
+
+  // Overrides bypass normal resolution. Record what this generation will
+  // launch, preserving the original source only for an actual restoration.
+  public recordServerPathOverride({ path, reason }: ServerPathOverride): void {
+    const source =
+      reason === 'reinstall'
+        ? 'downloaded'
+        : this.binaryResolutionPath === path
+          ? this.binaryResolutionSource
+          : 'unknown';
+    this.beginBinaryResolution();
+    this.finishBinaryResolution('ok', source, path);
   }
 
   public beginServerStart(): void {
