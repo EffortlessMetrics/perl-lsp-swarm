@@ -106,9 +106,11 @@ export async function restartServer(
 
 /** The Perl output panel, exactly as the user reads it. */
 export async function perlOutput(): Promise<string> {
-  await vscode.commands.executeCommand('perl-lsp.showOutput');
   let output: vscode.TextDocument | undefined;
-  await waitUntil('Perl output panel', 10_000, () => {
+  // VS Code can ignore the first request to show a log channel in the first
+  // seconds of a window, so ask again as a user would.
+  await waitUntil('Perl output panel', 10_000, async () => {
+    await vscode.commands.executeCommand('perl-lsp.showOutput');
     output = vscode.workspace.textDocuments.find(
       (document) =>
         document.uri.scheme === 'output' &&

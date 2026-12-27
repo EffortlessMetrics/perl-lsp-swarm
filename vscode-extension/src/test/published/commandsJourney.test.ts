@@ -225,7 +225,14 @@ suite('Installed commands', function () {
     const version = String(extension.packageJSON.version).replaceAll('.', '\\.');
     await run('perl-lsp.showVersion', shows(new RegExp(`Version: perllsp ${version}`)));
     await run('perl-lsp.showWorkspaceStatus', shows(/Server state: running/));
-    await run('perl-lsp.showOutput', outputShows(/language server/i));
+    // VS Code can ignore the first request to show a log channel in the first
+    // seconds of a window, so ask again as a user would.
+    const outputShown = outputShows(/language server/i);
+    await run('perl-lsp.showOutput', async () => {
+      if (outputShown()) return true;
+      await vscode.commands.executeCommand('perl-lsp.showOutput');
+      return outputShown();
+    });
 
     const health = await vscode.commands.executeCommand<{ ok: boolean }>('perl-lsp.runHealthCheck');
     assert.equal(health.ok, true, JSON.stringify(health));
