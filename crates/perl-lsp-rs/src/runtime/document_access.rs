@@ -72,16 +72,20 @@ impl LspServer {
         // A file that is not open is spelled like the workspace folder the
         // client sent, if it lies inside one: the index names a closed file
         // by its key, and the key lowercases the drive letter too.
+        // Every folder stays in the list, so the innermost one wins even when
+        // its spelling already matches its key.
         let mut folders: Vec<(String, String)> = self
             .workspace_folder_uris()
             .into_iter()
-            .filter_map(|folder| {
+            .map(|folder| {
                 let client = format!("{}/", folder.trim_end_matches('/'));
                 let key = format!("{}/", self.normalize_uri_key(&folder).trim_end_matches('/'));
-                (key != client).then_some((key, client))
+                (key, client)
             })
             .collect();
-        // The innermost folder wins when folders nest.
+        if folders.iter().all(|(key, client)| key == client) {
+            folders.clear();
+        }
         folders.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
         self.respell_location_uris(value, &folders);
     }
@@ -89,6 +93,22 @@ impl LspServer {
     fn respell_location_uris(&self, value: &mut Value, folders: &[(String, String)]) {
         match value {
             Value::Object(fields) => {
+                // A workspace edit names its files by the keys of `changes`.
+                if let Some(Value::Object(changes)) = fields.get_mut("changes") {
+                    let renamed: Vec<(String, String)> = changes
+                        .keys()
+                        .filter_map(|uri| {
+                            self.client_spelling(uri, folders)
+                                .filter(|client| client != uri)
+                                .map(|client| (uri.clone(), client))
+                        })
+                        .collect();
+                    for (uri, client) in renamed {
+                        if let Some(edits) = changes.remove(&uri) {
+                            changes.insert(client, edits);
+                        }
+                    }
+                }
                 for (name, field) in fields.iter_mut() {
                     match field {
                         Value::String(uri) if name == "uri" || name == "targetUri" => {

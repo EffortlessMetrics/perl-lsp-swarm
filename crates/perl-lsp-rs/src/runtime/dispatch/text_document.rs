@@ -159,7 +159,7 @@ impl LspServer {
 
     // Definition and navigation
     /// Location answers name open documents as the client spelled them (#20022).
-    fn with_client_uri_spelling(
+    pub(super) fn with_client_uri_spelling(
         &self,
         result: Result<Option<Value>, JsonRpcError>,
     ) -> Result<Option<Value>, JsonRpcError> {
@@ -296,7 +296,7 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_workspace_diagnostic(params)
+        self.with_client_uri_spelling(self.handle_workspace_diagnostic(params))
     }
 
     // Rename
@@ -312,7 +312,7 @@ impl LspServer {
         params: Option<Value>,
         request_id: Option<&Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_rename_workspace_cancellable(params, request_id)
+        self.with_client_uri_spelling(self.handle_rename_workspace_cancellable(params, request_id))
     }
 
     // Code actions
