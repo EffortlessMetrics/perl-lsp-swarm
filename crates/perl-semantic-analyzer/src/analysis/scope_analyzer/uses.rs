@@ -290,6 +290,17 @@ pub(super) fn handle_identifier(
     {
         return;
     }
+    // A bareword that resolves to a `sub` declared in the package the call
+    // would resolve against is a call to that sub, not a strict-subs bareword
+    // (#19641). `sub myConst () {0.1234}` then `my $v = myConst;` is valid
+    // Perl; only a name with no declaration behind it is the strict-subs
+    // error. This mirrors the feature-gate suppression already applied to
+    // `say` and friends in `calls_and_exprs.rs`, and reuses the same
+    // package-qualified lookup so a same-named sub in another package of
+    // the same file does not suppress the diagnostic here (#4892).
+    if context.has_defined_sub(name) {
+        return;
+    }
     issues.push(ScopeIssue {
         kind: super::IssueKind::UnquotedBareword,
         variable_name: name.to_string(),
