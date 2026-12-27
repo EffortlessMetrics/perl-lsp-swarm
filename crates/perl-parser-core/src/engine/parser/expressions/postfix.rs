@@ -854,18 +854,28 @@ impl<'a> Parser<'a> {
                             // Nullary builtins (shift, pop, caller, wantarray, etc.) can also
                             // take an explicit sigil-starting argument, e.g. `shift @arr`.
                             // Special case: `caller N` — caller accepts an optional stack-level
-                            // number (e.g. `caller 0`, `caller 1`).
+                            // number (e.g. `caller 0`, `caller 1`), and `localtime` and
+                            // `gmtime` accept a time (`gmtime 0`, `gmtime shift->epoch`).
                             let next_is_sigil_arg = self.tokens.peek().ok().is_some_and(|t| {
                                 t.text.starts_with('@')
                                     || t.text.starts_with('$')
                                     || t.text.starts_with('%')
                             });
-                            let next_is_caller_level =
-                                name == "caller" && self.peek_kind() == Some(TokenKind::Number);
-                            let args = if (next_is_sigil_arg || next_is_caller_level)
+                            let next_is_scalar_arg =
+                                matches!(name.as_str(), "caller" | "localtime" | "gmtime")
+                                    && (self.peek_kind() == Some(TokenKind::Number)
+                                        || (self.peek_kind() == Some(TokenKind::Identifier)
+                                            && self.next_bareword_is_an_argument(name)));
+                            let args = if (next_is_sigil_arg || next_is_scalar_arg)
                                 && !self.is_at_statement_end()
                             {
-                                vec![self.parse_ternary()?]
+                                // A named unary operator binds tighter than a
+                                // comparison or `?:`: `gmtime 0 == 1`.
+                                vec![if next_is_scalar_arg {
+                                    self.parse_shift()?
+                                } else {
+                                    self.parse_ternary()?
+                                }]
                             } else {
                                 vec![]
                             };
@@ -1071,18 +1081,25 @@ impl<'a> Parser<'a> {
                                     }
                                 } else if bare_name == "sort"
                                     && matches!(self.peek_kind(), Some(TokenKind::Identifier))
+                                    && let uppercase_comparator =
+                                        self.word_after_next_starts_an_argument()
                                     && self.tokens.peek().ok().is_some_and(|t| {
-                                        // Named comparator: lowercase identifier that's not a
-                                        // binary string op and not a block-list function.
-                                        // e.g. `sort cmp_events @list`
+                                        // Named comparator: identifier that's not a binary
+                                        // string op and not a block-list function. An
+                                        // uppercase name may instead be a class or constant
+                                        // to sort, so a list has to follow it directly.
+                                        // e.g. `sort cmp_events @list`, `sort ByName keys %h`
                                         // Block-list functions (grep, map, sort, etc.) cannot be
                                         // sort comparators — `sort grep { ... } @list` means
                                         // sort the result of grep, not `sort grep_func @list`.
                                         let txt: &str = &t.text;
                                         !txt.is_empty()
-                                            && txt.starts_with(|c: char| {
+                                            && (txt.starts_with(|c: char| {
                                                 c.is_ascii_lowercase() || c == '_'
-                                            })
+                                            }) || (uppercase_comparator
+                                                && txt.starts_with(|c: char| {
+                                                    c.is_ascii_uppercase()
+                                                })))
                                             && !Self::is_identifier_string_comparison(txt)
                                             && txt != "x"
                                             && !Self::is_block_list_func(txt)
@@ -1267,6 +1284,10 @@ impl<'a> Parser<'a> {
                                         // assignment first would consume `$fh %hash` as a
                                         // modulo expression and lose the indirect-call boundary.
                                         args.push(self.parse_primary()?);
+                                        self.reclassify_heredoc_argument();
+                                        if self.peek_kind() == Some(TokenKind::WordNot) {
+                                            args.push(self.parse_assignment()?);
+                                        }
                                     } else if self.peek_is_qw_list_start() {
                                         // `has qw(a b)` is `has('a', 'b')` in list context.
                                         // Keep parenthesized `has(qw(a b))` on parse_args().
@@ -1508,7 +1529,8 @@ impl<'a> Parser<'a> {
             Some(TokenKind::Question) => true,
             Some(kind)
                 if (Self::is_stmt_modifier_kind(kind) && kind != TokenKind::When)
-                    || kind.is_word_operator()
+                    // `not` is a prefix operator, so it starts an argument.
+                    || (kind.is_word_operator() && kind != TokenKind::WordNot)
                     || self.peek_is_identifier_string_comparison() =>
             {
                 // `when` is a statement modifier (`is_stmt_modifier_kind`) but

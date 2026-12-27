@@ -501,14 +501,16 @@ impl<'a> Parser<'a> {
         let NodeKind::Identifier { name } = &last.kind else {
             return false;
         };
-        if !name.contains("::") || self.is_at_statement_end() {
+        if self.is_at_statement_end() {
             return false;
         }
 
-        self.tokens
-            .peek()
-            .ok()
-            .is_some_and(|token| Self::is_sigil_argument_start(token.kind(), token.text.as_ref()))
+        let qualified = name.contains("::");
+        // `import Foo qw(a)` is `Foo->import(qw(a))`.
+        self.tokens.peek().ok().is_some_and(|token| {
+            Self::token_starts_qw_list(token.kind(), token.text.as_ref())
+                || (qualified && Self::is_sigil_argument_start(token.kind(), token.text.as_ref()))
+        })
     }
 
     /// The single symbolic assignment-operator table.
@@ -1476,6 +1478,10 @@ impl<'a> Parser<'a> {
         if name.is_empty() {
             return false;
         }
+        if self.next_token_only_starts_a_term(name) {
+            return true;
+        }
+
         if !name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
             // An uppercase bareword followed by a plain literal has exactly one
             // valid Perl reading: a declared sub call. ``T `a``` (perl
@@ -1706,6 +1712,135 @@ impl<'a> Parser<'a> {
 
             _ => false,
         }
+    }
+
+    /// Whether the token after the bareword `name` can only begin a term.
+    ///
+    /// Two adjacent terms are never valid Perl, so `name` followed by such a
+    /// token has one legal reading: a list-operator call that takes it as the
+    /// first argument, as in `ok !$x, "name"` or `croak <<EOM`. Refusing the
+    /// call leaves the argument behind and blames the user for it.
+    ///
+    /// Subs declared with a `()` prototype and nullary builtins take no arguments,
+    /// and `x`, `eq` and friends are infix operators, so those never qualify. A
+    /// `use constant` name is not tracked here, so `FOO !$x` is read as a call.
+    fn next_token_only_starts_a_term(&mut self, name: &str) -> bool {
+        if self.is_declared_nullary_sub(name)
+            || Self::is_nullary_builtin(name)
+            || Self::is_identifier_string_comparison(name)
+            || matches!(name, "cmp" | "x" | "isa")
+        {
+            return false;
+        }
+        match self.peek_kind() {
+            // The infix spellings `!=`, `!~` and `~~` are separate tokens.
+            Some(TokenKind::Not | TokenKind::BitwiseNot) => {
+                self.tokens.peek_second().is_ok_and(|t| !t.kind().is_recovery_boundary())
+            }
+            Some(
+                TokenKind::Regex
+                | TokenKind::Substitution
+                | TokenKind::Transliteration
+                | TokenKind::HeredocStart
+                | TokenKind::DoubleColon
+                | TokenKind::WordNot
+                | TokenKind::Do
+                | TokenKind::Eval
+                | TokenKind::Undef,
+            ) => true,
+            Some(TokenKind::Backslash) => true,
+            Some(TokenKind::Sub) => self.next_token_starts_anonymous_sub(),
+            // An empty `[]` cannot be a subscript.
+            Some(TokenKind::LeftBracket) => {
+                self.tokens.peek_second().is_ok_and(|t| t.kind() == TokenKind::RightBracket)
+            }
+            // `FOO <<BAR` may shift a constant that another file declares.
+            Some(TokenKind::LeftShift) => {
+                Self::names_a_call(name) && self.reclassify_heredoc_argument()
+            }
+            Some(TokenKind::Identifier) => self.next_bareword_is_an_argument(name),
+            _ => false,
+        }
+    }
+
+    /// Whether a `<<` token that the lexer read as a left shift is spelled the
+    /// way only a heredoc is: `<<"EOM"`, `<<'EOM'`, `<<~EOM`, or `<<EOM`.
+    fn is_heredoc_spelling(source: &[u8], token: &Token) -> bool {
+        token.kind() == TokenKind::LeftShift
+            && source.get(token.end()).is_some_and(|byte| {
+                matches!(byte, b'"' | b'\'' | b'~' | b'_') || byte.is_ascii_alphabetic()
+            })
+    }
+
+    /// Whether a heredoc such as `<<EOM` or `<<"EOM"` follows.
+    fn heredoc_starts_at(source: &[u8], offset: usize) -> bool {
+        let rest = source.get(offset..).unwrap_or_default().trim_ascii_start();
+        rest.strip_prefix(b"<<").and_then(|after| after.first()).is_some_and(|byte| {
+            matches!(byte, b'"' | b'\'' | b'~' | b'_') || byte.is_ascii_alphabetic()
+        })
+    }
+
+    /// The lexer reads `<<` as a left shift after an unknown bareword, and after
+    /// `print $fh` inside parentheses. Once the parser knows that an argument
+    /// must follow, relex a heredoc spelling so its body leaves the token stream.
+    fn reclassify_heredoc_argument(&mut self) -> bool {
+        let source = self.src_bytes;
+        self.tokens.peek().is_ok_and(|token| Self::is_heredoc_spelling(source, token))
+            && self.reclassify_head_as_term().is_ok()
+            && self.peek_kind() == Some(TokenKind::HeredocStart)
+    }
+
+    /// Whether the bareword after the bareword `name` is its first argument,
+    /// as in `like last_build_log, qr/x/` or `my $id = refaddr shift;`.
+    ///
+    /// An uppercase `name` keeps its constant or filehandle reading. A word on
+    /// the next line keeps the missing-semicolon reading unless it opens a block
+    /// call, as in `like` followed by `exception { ... }, qr/x/;`.
+    fn next_bareword_is_an_argument(&mut self, name: &str) -> bool {
+        if self.is_at_statement_end()
+            || (self.line_break_precedes_current_token()
+                && !self.tokens.peek_second().is_ok_and(|t| t.kind() == TokenKind::LeftBrace))
+        {
+            return false;
+        }
+        let name_may_call = Self::names_a_call(name);
+        self.tokens.peek().is_ok_and(|next| {
+            let text = next.text.as_ref();
+            if !name_may_call {
+                return matches!(text, "__PACKAGE__" | "__FILE__" | "__LINE__" | "__SUB__");
+            }
+            text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && !matches!(text, "x" | "isa")
+                && !Self::is_statement_like_builtin(text)
+        })
+    }
+
+    /// Whether a bareword is spelled like a sub, not a constant or a class.
+    fn names_a_call(name: &str) -> bool {
+        name.rsplit("::")
+            .next()
+            .is_some_and(|last| last.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))
+    }
+
+    /// Whether the token after the next one is a word or a sigiled variable that
+    /// begins an argument, so the next token is an uppercase `sort` comparator:
+    /// `sort ByName keys %h`, `sort ByName @names`.
+    fn word_after_next_starts_an_argument(&mut self) -> bool {
+        self.tokens.peek_second().is_ok_and(|token| {
+            let text = token.text.as_ref();
+            token.kind() == TokenKind::Identifier
+                && text.starts_with(|c: char| {
+                    c.is_ascii_alphabetic() || matches!(c, '_' | '$' | '@')
+                })
+                && !Self::is_identifier_string_comparison(text)
+                && !matches!(text, "x" | "isa")
+        })
+    }
+
+    /// Builtins that more often start the next statement than an argument, so
+    /// `foo print "hi"` keeps its missing-terminator diagnostic.
+    fn is_statement_like_builtin(name: &str) -> bool {
+        matches!(name, "print" | "printf" | "say" | "die" | "warn" | "exit")
     }
 
     /// Check if a token kind can appear as a subroutine name after `sub`.

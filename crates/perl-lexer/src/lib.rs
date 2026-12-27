@@ -283,6 +283,12 @@ impl<'a> PerlLexer<'a> {
                 cursor += 1;
             }
 
+            // Whitespace that begins a quoted label (`<<~"  EOT"`) belongs to
+            // the label, not to the indentation.
+            let label_whitespace =
+                label.bytes().take_while(|byte| matches!(byte, b' ' | b'\t')).count();
+            cursor = cursor.saturating_sub(label_whitespace).max(line_start);
+
             // Perl's indented heredoc form permits the terminator to be less
             // indented than the body, but its indentation must still be a
             // prefix of every non-blank body line. Without this relationship,

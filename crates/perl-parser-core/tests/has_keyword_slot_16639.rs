@@ -335,16 +335,12 @@ fn has_or_die_is_not_an_attribute_slot() {
 
 #[test]
 fn has_undef_without_fat_arrow_stays_the_undef_value() {
+    // `perl -MO=Deparse,-p` prints `has((undef))`: a call that takes the value.
     let source = "has undef;";
     let ast = parse_source(source);
     assert!(
-        find_named_call(&ast, "has").is_none(),
-        "has undef without => must not parse `has` as a list-operator call:\n{}",
-        ast.to_sexp()
-    );
-    assert!(
-        find_kind(&ast, |kind| matches!(kind, NodeKind::Identifier { name } if name == "has")),
-        "has undef without => must leave `has` as an identifier:\n{}",
+        find_named_call(&ast, "has").is_some(),
+        "has undef must pass the undef value to `has`:\n{}",
         ast.to_sexp()
     );
     assert!(
