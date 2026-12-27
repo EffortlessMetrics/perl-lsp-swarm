@@ -81,101 +81,6 @@ pub fn inlay_hint_label_str(hint: &Value) -> Option<&str> {
     }
 }
 
-/// Inlay hints provider.
-pub struct InlayHintsProvider;
-
-impl InlayHintsProvider {
-    /// Create a new inlay hints provider.
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Generate inlay hints for the given AST.
-    pub fn generate_hints(
-        &self,
-        ast: &Node,
-        to_pos16: &impl Fn(usize) -> (u32, u32),
-        range: Option<Range>,
-    ) -> Vec<InlayHint> {
-        let mut hints = Vec::new();
-        hints.extend(self.parameter_hints(ast, to_pos16, range));
-        hints.extend(self.trivial_type_hints(ast, to_pos16, range));
-        hints
-    }
-
-    /// Generate parameter hints.
-    pub fn parameter_hints(
-        &self,
-        ast: &Node,
-        to_pos16: &impl Fn(usize) -> (u32, u32),
-        range: Option<Range>,
-    ) -> Vec<InlayHint> {
-        parameter_hints(ast, to_pos16, range)
-            .into_iter()
-            .filter_map(|v| {
-                let pos = v["position"].clone();
-                let label = inlay_hint_label_str(&v)?.to_string();
-                let kind = match v["kind"].as_u64().unwrap_or(1) {
-                    2 => InlayHintKind::Parameter,
-                    _ => InlayHintKind::Type,
-                };
-                let tooltip = v.get("tooltip").and_then(|t| t.as_str()).map(|s| s.to_string());
-                Some(InlayHint {
-                    position: Position::new(
-                        pos["line"].as_u64()? as u32,
-                        pos["character"].as_u64()? as u32,
-                    ),
-                    label,
-                    kind,
-                    padding_left: v["paddingLeft"].as_bool().unwrap_or(false),
-                    padding_right: v["paddingRight"].as_bool().unwrap_or(false),
-                    tooltip,
-                    location: None,
-                })
-            })
-            .collect()
-    }
-
-    /// Generate trivial type hints.
-    pub fn trivial_type_hints(
-        &self,
-        ast: &Node,
-        to_pos16: &impl Fn(usize) -> (u32, u32),
-        range: Option<Range>,
-    ) -> Vec<InlayHint> {
-        trivial_type_hints(ast, to_pos16, range)
-            .into_iter()
-            .filter_map(|v| {
-                let pos = v["position"].clone();
-                let label = inlay_hint_label_str(&v)?.to_string();
-                let kind = match v["kind"].as_u64().unwrap_or(1) {
-                    2 => InlayHintKind::Parameter,
-                    _ => InlayHintKind::Type,
-                };
-                let tooltip = v.get("tooltip").and_then(|t| t.as_str()).map(|s| s.to_string());
-                Some(InlayHint {
-                    position: Position::new(
-                        pos["line"].as_u64()? as u32,
-                        pos["character"].as_u64()? as u32,
-                    ),
-                    label,
-                    kind,
-                    padding_left: v["paddingLeft"].as_bool().unwrap_or(false),
-                    padding_right: v["paddingRight"].as_bool().unwrap_or(false),
-                    tooltip,
-                    location: None,
-                })
-            })
-            .collect()
-    }
-}
-
-impl Default for InlayHintsProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 fn pos_in_range(pos: Position, range: Range) -> bool {
     if pos.line < range.start.line || pos.line > range.end.line {
         return false;
@@ -376,36 +281,10 @@ fn extract_params_from_at_underscore(body: &Node) -> Option<Vec<String>> {
     None
 }
 
-/// Generates inlay hints for function and method parameters.
+/// Legacy display-signature parameter hints, with an optional workspace method resolver.
 ///
-/// This function traverses the AST and identifies function calls, adding inlay
-/// hints for parameter names based on the builtin signatures database from the
-/// `perl-builtins` crate. Any builtin with a known signature will produce
-/// parameter name hints for its arguments.
-///
-/// For OO method calls (`$obj->method(arg1, arg2)` / `Class->method(...)`),
-/// use [`parameter_hints_with_resolver`] to supply workspace-level method
-/// resolution. Calling this function directly resolves only in-file method
-/// definitions (those collected by `collect_user_sub_signatures`).
-///
-/// # Arguments
-///
-/// * `ast` - The root node of the AST to traverse.
-/// * `to_pos16` - A function that converts a byte offset to a (line, character) tuple.
-/// * `range` - An optional range to filter the inlay hints.
-///
-/// # Returns
-///
-/// A vector of `serde_json::Value` objects, each representing an inlay hint.
-pub fn parameter_hints(
-    ast: &Node,
-    to_pos16: &impl Fn(usize) -> (u32, u32),
-    range: Option<Range>,
-) -> Vec<Value> {
-    parameter_hints_with_resolver(ast, to_pos16, range, None)
-}
-
-/// Like [`parameter_hints`] but also accepts an optional workspace method resolver.
+/// The public entry point is the output-builtin-aware wrapper in
+/// `output_builtin_roles`, which removes unproven `print`/`say`/`printf` roles (#18132).
 ///
 /// When `method_resolver` is `Some(f)`, every `NodeKind::MethodCall` whose method
 /// name is not found in the in-file sub-signature map is resolved via `f(method_name)`.
@@ -1083,7 +962,7 @@ $obj->render("hello", 10);"#;
         let ast = ast_for(src);
         // Wide range covers all source positions.
         let wide_range = Range::new(Position::new(0, 0), Position::new(99, 99));
-        let hints = parameter_hints(&ast, &dummy_pos, Some(wide_range));
+        let hints = parameter_hints_with_resolver(&ast, &dummy_pos, Some(wide_range), None);
         let labels: Vec<&str> = hints
             .iter()
             .filter(|h| h["data"]["functionName"].as_str() == Some("greet"))
@@ -1108,7 +987,7 @@ $obj->render("hello", 10);"#;
         let ast = ast_for(src);
         // Range [0,0)-(0,0) is empty — no arg lands here, all iterations hit `continue`.
         let empty_range = Range::new(Position::new(0, 0), Position::new(0, 0));
-        let hints = parameter_hints(&ast, &dummy_pos, Some(empty_range));
+        let hints = parameter_hints_with_resolver(&ast, &dummy_pos, Some(empty_range), None);
         let labels: Vec<&str> = hints
             .iter()
             .filter(|h| h["data"]["functionName"].as_str() == Some("greet"))
