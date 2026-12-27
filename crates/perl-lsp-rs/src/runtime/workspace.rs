@@ -756,6 +756,7 @@ impl LspServer {
                     // framework projections from open-document canonical
                     // facts, bounded by the same cap.
                     symbols.extend(dancer2_entries.iter().cloned());
+                    symbols.truncate(cap);
 
                     // Convert to LSP format with cooperative yielding.
                     // No .take(cap) needed — the search functions already apply the cap.
