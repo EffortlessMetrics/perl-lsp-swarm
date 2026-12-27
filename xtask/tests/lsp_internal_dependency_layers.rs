@@ -48,6 +48,7 @@ const LAYERS: &[LayerRow] = &[
     layer!("exit_policy", RuntimeProtocol),
     layer!("file_discovery", ApplicationServices),
     layer!("file_watcher_debounce", ApplicationServices),
+    layer!("index_update_test_support", ObservabilityTest),
     layer!("language", ApplicationServices),
     layer!("latency", ObservabilityTest),
     layer!("lifecycle", RuntimeProtocol),

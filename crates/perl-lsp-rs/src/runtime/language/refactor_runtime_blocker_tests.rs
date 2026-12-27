@@ -1,4 +1,8 @@
 use crate::runtime::LspServer;
+#[cfg(feature = "workspace")]
+use crate::runtime::index_update_test_support::{
+    RepeatedRequest, assert_answers_during_index_updates,
+};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -3502,6 +3506,26 @@ fn refactor_runtime_blocker_ux_safe_delete_live_pilot_returns_source_backed_edit
     );
 
     Ok(())
+}
+
+/// Regression (#19925): safe delete resolved its candidates while the semantic
+/// facts were still locked for reading.
+#[cfg(feature = "workspace")]
+#[test]
+fn safe_delete_live_pilot_finishes_while_files_are_reindexed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = Arc::new(create_server());
+    let files = open_semantic_real_workspace(&server)?;
+    let base = files.get("lib/RealBaseline/Base.pm").ok_or("missing RealBaseline Base fixture")?;
+    let (line, character) = position_of(base, "reset {")?;
+    let request: RepeatedRequest = Box::new(move |server| {
+        let result = server.safe_delete_symbol_live_pilot(Some(json!({
+            "textDocument": {"uri": REAL_BASELINE_BASE_URI},
+            "position": {"line": line, "character": character}
+        })));
+        matches!(result, Ok(Some(result)) if result.get("decision").and_then(Value::as_str) == Some("allowed"))
+    });
+    assert_answers_during_index_updates(&server, 300, vec![request])
 }
 
 #[test]

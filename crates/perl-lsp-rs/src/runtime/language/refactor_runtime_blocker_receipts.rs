@@ -1135,48 +1135,52 @@ impl LspServer {
         };
         let index = coordinator.index();
 
-        index
-            .with_semantic_queries_for_uri(uri, |file_id, queries| {
+        // Only pick the candidates inside the callback. Resolving an anchor reads
+        // the facts again, which must not happen while the callback holds them
+        // (#15644, #19925).
+        let (file_id, anchor_ids) =
+            index.with_semantic_queries_for_uri(uri, |file_id, queries| {
                 let context = QueryContext::new(file_id, None, Some(byte_offset));
                 let symbol_entity_id = queries
                     .symbol_at(file_id, byte_offset)
                     .and_then(|(_, occurrence)| occurrence.entity_id);
-                for candidate in queries.definitions(symbol, &context) {
-                    if symbol_entity_id.is_some_and(|entity_id| candidate.entity_id != entity_id) {
-                        continue;
-                    }
-                    if candidate.kind != EntityKind::Subroutine
-                        || candidate.provenance != Provenance::ExactAst
-                        || candidate.confidence != Confidence::High
-                    {
-                        continue;
-                    }
+                let anchor_ids = queries
+                    .definitions(symbol, &context)
+                    .into_iter()
+                    .filter(|candidate| {
+                        symbol_entity_id.is_none_or(|entity_id| candidate.entity_id == entity_id)
+                            && candidate.kind == EntityKind::Subroutine
+                            && candidate.provenance == Provenance::ExactAst
+                            && candidate.confidence == Confidence::High
+                    })
+                    .map(|candidate| candidate.anchor_id)
+                    .collect::<Vec<_>>();
+                (file_id, anchor_ids)
+            })?;
 
-                    let Some(location) =
-                        index.semantic_anchor_wire_location_for_file(file_id, candidate.anchor_id)
-                    else {
-                        continue;
-                    };
-                    if location.uri != uri {
-                        continue;
-                    }
+        for anchor_id in anchor_ids {
+            let Some(location) = index.semantic_anchor_wire_location_for_file(file_id, anchor_id)
+            else {
+                continue;
+            };
+            if location.uri != uri {
+                continue;
+            }
 
-                    let Some(doc) = index.document_store().get(&location.uri) else {
-                        continue;
-                    };
-                    let start = location.range.start.to_byte_offset(doc.text());
-                    let end = location.range.end.to_byte_offset(doc.text());
-                    if doc.text().get(start..end).is_some_and(|anchor_text| {
-                        anchor_text == symbol
-                            || anchor_text.starts_with("sub ") && anchor_text.contains(symbol)
-                    }) {
-                        return Some(true);
-                    }
-                }
+            let Some(doc) = index.document_store().get(&location.uri) else {
+                continue;
+            };
+            let start = location.range.start.to_byte_offset(doc.text());
+            let end = location.range.end.to_byte_offset(doc.text());
+            if doc.text().get(start..end).is_some_and(|anchor_text| {
+                anchor_text == symbol
+                    || anchor_text.starts_with("sub ") && anchor_text.contains(symbol)
+            }) {
+                return Some(true);
+            }
+        }
 
-                Some(false)
-            })
-            .flatten()
+        Some(false)
     }
 
     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]

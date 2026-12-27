@@ -183,11 +183,13 @@ impl LspServer {
             // original path on save, which must regain its own facts.
             #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
             {
-                // Read generation, document-instance handle, and -- only when
-                // a commit is actually warranted -- the text in a SINGLE lock
-                // to avoid TOCTOU. The staleness gate runs inside the lock
-                // scope so the common up-to-date save does not pay the
-                // full-text clone. The non-zero requirement is applied here
+                // Read generation, document-instance handle and text in a
+                // SINGLE lock to avoid TOCTOU. The text is shared, so an
+                // up-to-date save does not pay the full-text copy. The
+                // staleness gate runs after the lock is released: it waits for
+                // the index, and an index update can in turn wait for a
+                // diagnostics pass that needs the documents lock (#19925).
+                // The non-zero requirement is applied here
                 // so generation zero (minimal/no-parse documents) can never
                 // cross a live source commit.
                 let doc_info = {
@@ -200,16 +202,17 @@ impl LspServer {
                             return None;
                         }
                         let doc_gen_val = NonZeroU32::new(d.current_generation())?;
-                        let needs_commit = backing_transition.is_some()
-                            || self.coordinator().is_some_and(|coordinator| {
-                                coordinator
-                                    .index()
-                                    .is_index_generation_stale(&normalized_uri, doc_gen_val.get())
-                            });
-                        needs_commit
-                            .then(|| (doc_gen_val, d.generation.clone(), d.text_str().to_string()))
+                        Some((doc_gen_val, d.generation.clone(), Arc::clone(&d.text_arc)))
                     })
                 };
+                let doc_info = doc_info.filter(|(doc_gen_val, _, _)| {
+                    backing_transition.is_some()
+                        || self.coordinator().is_some_and(|coordinator| {
+                            coordinator
+                                .index()
+                                .is_index_generation_stale(&normalized_uri, doc_gen_val.get())
+                        })
+                });
                 let mut index_reconciled = false;
                 if let Some((doc_gen_val, instance, text)) = doc_info
                     && let Some(coordinator) = self.coordinator()
@@ -228,7 +231,7 @@ impl LspServer {
                             url,
                             doc_gen_val,
                             &instance,
-                            text,
+                            text.to_string(),
                             "#8041 backing-file re-cohere",
                         );
                         index_reconciled = matches!(
@@ -252,7 +255,7 @@ impl LspServer {
                             url,
                             doc_gen_val,
                             &instance,
-                            text,
+                            text.to_string(),
                             "stale-index reconciliation",
                         );
                         index_reconciled = matches!(
