@@ -1003,7 +1003,7 @@ impl LspHarness {
     /// Drain server-initiated requests from the buffer.
     ///
     /// Server-to-client requests (e.g., `window/workDoneProgress/create`) are
-    /// buffered in `server_requests` by `stash_non_matching_message`.  This
+    /// buffered in `server_requests` by `TestWriter` at write time.  This
     /// method waits up to `timeout_ms` for at least one request to arrive, then
     /// drains and returns all of them.
     pub fn drain_server_requests(&mut self, timeout_ms: u64) -> Vec<Value> {
@@ -1021,11 +1021,8 @@ impl LspHarness {
                 drop(guard);
             }
 
-            while let Some(msg_bytes) = self.try_take_one_framed_message() {
-                if let Ok(msg) = serde_json::from_slice::<Value>(&msg_bytes) {
-                    self.stash_non_matching_message(msg);
-                }
-            }
+            // Consume framed bytes; `TestWriter` already buffered requests.
+            while self.try_take_one_framed_message().is_some() {}
 
             {
                 let reqs = self.server_requests.lock();
@@ -1054,22 +1051,6 @@ impl LspHarness {
         let result = self.request(method, params)?;
         let duration = start.elapsed();
         Ok((result, duration))
-    }
-
-    // Stash a non-matching message into the appropriate buffer by type.
-    // Called from response drain loops to avoid discarding server-initiated messages.
-    fn stash_non_matching_message(&self, msg: Value) {
-        let has_method = msg.get("method").is_some();
-        let has_id = msg.get("id").is_some();
-        if has_method && !has_id {
-            // Server notification
-            self.notification_buffer.lock().push_back(msg);
-        } else if has_method && has_id {
-            // Server-initiated request
-            self.server_requests.lock().push_back(msg);
-        }
-        // Responses with non-matching ids are intentionally dropped
-        // (they belong to canceled or timed-out requests)
     }
 
     fn try_take_one_framed_message(&mut self) -> Option<Vec<u8>> {
@@ -1139,10 +1120,10 @@ impl LspHarness {
                         if let Some(result) = msg.get("result") {
                             return Ok(result.clone());
                         }
-                    } else {
-                        // Non-matching message: stash by type instead of discarding
-                        self.stash_non_matching_message(msg);
                     }
+                    // Non-matching messages need no stash: `TestWriter` already
+                    // buffered notifications and server requests at write time,
+                    // and stray responses belong to canceled or timed-out requests.
                 }
             }
 
@@ -1198,10 +1179,10 @@ impl LspHarness {
                     if msg.get("id") == expect_id.as_ref() {
                         // Return the full message for schema validation tests
                         return Ok(msg);
-                    } else {
-                        // Non-matching message: stash by type instead of discarding
-                        self.stash_non_matching_message(msg);
                     }
+                    // Non-matching messages need no stash: `TestWriter` already
+                    // buffered notifications and server requests at write time,
+                    // and stray responses belong to canceled or timed-out requests.
                 }
             }
 

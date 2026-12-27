@@ -98,8 +98,8 @@ fn definition_reports_distinct_module_candidates_once_per_session() -> TestResul
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        // The barrier pumps the raw response buffer, where LspHarness keeps
-        // its second copy of a server notification.
+        // The barrier pumps the raw response buffer so any notification the
+        // server sent before the response is drained.
         harness.barrier();
         notices.extend(harness.drain_notifications(Some("window/logMessage"), 100));
         let ambiguity: Vec<_> = notices
@@ -110,11 +110,11 @@ fn definition_reports_distinct_module_candidates_once_per_session() -> TestResul
                 })
             })
             .collect();
-        // LspHarness records each notification in its writer and response
-        // drain queues; one server emission appears twice in this API.
+        // Exactly one notice per ambiguous definition: LspHarness delivers each
+        // server notification once.
         assert_eq!(
             ambiguity.len(),
-            if expect_notice { 2 } else { 0 },
+            usize::from(expect_notice),
             "unexpected ambiguity notices for {module}: {notices:?}"
         );
         if let Some(shadowed_uri) = shadowed_uri {
