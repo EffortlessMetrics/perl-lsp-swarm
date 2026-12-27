@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "owner_issue": 17993,
-  "reason": "Check Syntax refuses an unsaved buffer (#17993, PR #18569) grows out/extension.js by 324 bytes. The same delta records main growth that merged without a transition: forced shell-free bounded processes (#7418, PR #19200, +136) and propagated rename request failures (#14446, PR #19860, +105). Total 1788650 -> 1789215 bytes; no files added or removed",
-  "base_baseline_file_sha256": "9d4c396344a845f95b4eed4df2570257ff2c6876507cc8b17aa7a9d7a689e898",
-  "candidate_baseline_file_sha256": "1276950f62fa57598f774f455b68e5c6380ea6efa40f7e93c469586502af7b3b",
-  "base_inventory_sha256": "1639e0b8fd74e1bc8a12de43c4eafc32cebf6d9f63a0f0db24d843f0976c58e4",
-  "candidate_inventory_sha256": "2d30b3a2524cb27c62fb778a73fadd18d224d3d008612bc87795878d4eba44ca"
+  "owner_issue": 19858,
+  "reason": "The managed server health check before selection (#19858), the honest stopped-server status (#19861) and the gate that holds editor requests while the server starts (#19883) grow out/extension.js 1789215 -> 1792092 bytes; no files added or removed",
+  "base_baseline_file_sha256": "1276950f62fa57598f774f455b68e5c6380ea6efa40f7e93c469586502af7b3b",
+  "candidate_baseline_file_sha256": "5cedfb1f043977f546ff221745fb643452530a30885d32e62b835ca301f99fb9",
+  "base_inventory_sha256": "2d30b3a2524cb27c62fb778a73fadd18d224d3d008612bc87795878d4eba44ca",
+  "candidate_inventory_sha256": "e5e67eefd34ade9b7b580219ce5609d6555df320fe9c0284c1bd2244acf1dcdd"
 }

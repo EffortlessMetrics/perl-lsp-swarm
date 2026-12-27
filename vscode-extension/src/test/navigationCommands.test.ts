@@ -227,6 +227,22 @@ describe('navigation command implementations', () => {
     );
   });
 
+  test.each([
+    ['stopped', 'not ready'],
+    ['starting', 'not ready'],
+    ['indexing', 'ready'],
+    ['running', 'ready'],
+  ] as const)('a ready document while the server is %s is shown as %s', async (mode, shown) => {
+    await showWorkspaceStatusCommand({
+      getWorkspaceStatus: () => ({ mode, activeDocumentReady: true }),
+    });
+
+    const show =
+      mode === 'stopped' ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+    const report = (show as jest.Mock).mock.lastCall?.[0] as string;
+    expect(report.split('\n')).toContain(`Active document: ${shown}`);
+  });
+
   test('omits active-document readiness for unsupported editors', async () => {
     setActiveEditor(makeEditor('markdown', '/workspace/README.md'));
     (vscode.window.showInformationMessage as jest.Mock).mockResolvedValueOnce(undefined);
