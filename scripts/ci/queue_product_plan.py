@@ -70,6 +70,8 @@ PUBLICATION_INPUTS = (
     ".github/PULL_REQUEST_TEMPLATE.md",
     *(f"{root}/skills/{name}/SKILL.md" for root in (".agents", ".claude") for name in ("publish-pr", "review-pr")),
 )
+# The Zed scan also reads scripts/ci/ and scripts/ux*. A new undeclared generator
+# there does not select it: those trees change too often to run it each time.
 ZED_INPUTS = (".ci/fixtures/zed-", "scripts/zed_assets/", "scripts/zed_host/")
 ZED_SCRIPT = re.compile(r"scripts/[^/]*zed[^/]*\.sh")
 ZED_AUTHORITY = ("xtask", "zed_source_authority")
@@ -84,6 +86,8 @@ GUARDED = {
     ),
     "vscode-extension/package.json": ("vscode_extension_types_fence",),
     ".github/dependabot.yml": ("vscode_extension_types_fence",),
+    ".github/workflows/agent-flow-control-plane.yml": ("shift_left_publication_contract",),
+    ".github/workflows/zed-integration-candidate.yml": ("zed_source_authority",),
     ".github/workflows/badge-endpoints.yml": ("badge_ripr_version_contract",),
     ".github/workflows/post-merge-status.yml": (
         "post_merge_status_cache_contract",
@@ -241,12 +245,12 @@ OUTSIDE_DEFAULT = {
     (UX, "ux_cold_references_first_ask"): "cold-index-proof",
 }
 
-# xtask integration roots that an xtask source change does not run (#17151).
-# Each starts Cargo itself, which a prepared runtime refuses. The plan reports
-# every omission in `outside_source`. Editing a root still selects it, so a
-# repair is proved by its own change and deletes its row here.
+# xtask integration roots that a prepared runtime cannot run for an xtask source
+# change, because they start Cargo themselves (#17151). The required merge
+# surface runs them instead. When it does not cover one, the plan reports the
+# omission in `outside_source`. Editing a root still selects it, so a repair is
+# proved by its own change and deletes its row here.
 XTASK_OUTSIDE_SOURCE = {
-    "ci_doctor_cli": "starts a nested Cargo build; repaired by #14479",
     "lsp_jsonrpc_dependency_probe": "resolves and checks a probe crate with nested Cargo",
 }
 
@@ -612,7 +616,7 @@ def plan(ws, scope, portfolio, covered=frozenset()):
         # including the xtask roots that a source change alone omits.
         if pkg in scope.source:
             for test in ws.members(pkg, "test"):
-                if pkg != "xtask" or test not in XTASK_OUTSIDE_SOURCE:
+                if pkg != "xtask" or test not in XTASK_OUTSIDE_SOURCE or (pkg, test) in covered:
                     integration(pkg, test)
         for package, name in named:
             if package == pkg:

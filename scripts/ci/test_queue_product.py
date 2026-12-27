@@ -162,19 +162,27 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual({k.removeprefix("xtask:") for k in source["outside_source"]}, omitted)
         self.assertTrue(all(source["outside_source"].values()))
 
+        # The required merge surface runs an omitted root, so it is not an omission there.
+        covered = {("xtask", name) for name in omitted}
+        scope = selector.select(self.ws, ("xtask/src/tasks/ci_scope.rs",), True)
+        surface = selector.plan(self.ws, scope, self.policy, covered)
+        self.assertEqual(surface["outside_source"], {})
+        self.assertEqual(surface["covered_by_merge_surface"], [list(pair) for pair in sorted(covered)])
+        self.assertEqual(ran(surface), roots - omitted)
+
         # A repair of an omitted root must be proved by its own change.
         for name in sorted(omitted):
             with self.subTest(name=name):
                 self.assertIn(name, ran(self.selected(f"xtask/tests/{name}.rs")))
-        mixed = self.selected("xtask/src/tasks/ci_scope.rs", "xtask/tests/ci_doctor_cli.rs")
-        self.assertIn("ci_doctor_cli", ran(mixed))
-        self.assertNotIn("xtask:ci_doctor_cli", mixed["outside_source"])
+        mixed = self.selected("xtask/src/tasks/ci_scope.rs", "xtask/tests/lsp_jsonrpc_dependency_probe.rs")
+        self.assertIn("lsp_jsonrpc_dependency_probe", ran(mixed))
+        self.assertEqual(mixed["outside_source"], {})
 
         self.assertEqual(self.selected("crates/perl-token/src/lib.rs")["outside_source"], {})
 
     def test_contract_inputs_outside_cargo_select_the_test_that_reads_them(self):
         publication = {("xtask", "test", "shift_left_publication_contract", ())}
-        for path in selector.PUBLICATION_INPUTS:
+        for path in (*selector.PUBLICATION_INPUTS, ".github/workflows/agent-flow-control-plane.yml"):
             with self.subTest(path=path):
                 self.assertTrue((self.ws.root / path).is_file())
                 self.assertLessEqual(publication, self.cases(self.selected(path)))
@@ -187,7 +195,7 @@ class SelectionTests(unittest.TestCase):
         declared = [row["path"] for path in manifests for row in json.loads(path.read_text())["generators"]]
         self.assertTrue(declared)
         authority = {("xtask", "test", "zed_source_authority", ())}
-        for path in (*packets, "scripts/zed_host/new_undeclared.py", *declared):
+        for path in (*packets, ".github/workflows/zed-integration-candidate.yml", "scripts/zed_host/new_undeclared.py", *declared):
             with self.subTest(path=path):
                 self.assertLessEqual(authority, self.cases(self.selected(path)))
 

@@ -112,15 +112,16 @@ Windows, UX integration, performance, profiling and quarantined tests that
 require their separate platform or campaign. Helper-only Cargo targets widen to
 their consumers. The public facade's unit tests live in its binary.
 
-An xtask source change omits the integration roots named in
-`XTASK_OUTSIDE_SOURCE`, and the plan lists each one with its reason under
-`outside_source`. They start Cargo themselves, which a prepared runtime refuses.
+The integration roots named in `XTASK_OUTSIDE_SOURCE` start Cargo themselves,
+which a prepared runtime refuses. For an xtask source change the required merge
+surface runs them, and the plan lists them under `covered_by_merge_surface`.
+Without that surface, the plan lists each with its reason under `outside_source`.
 An omission is not a pass. Editing one of those roots selects it, so its repair
 is proved by its own change. Delete the row once the root passes.
 
 The pull request template and the publish and review skills select
 `shift_left_publication_contract`. The Zed packet, its generators and other Zed
-scripts select `zed_source_authority`. Those tests read these files, but no
+scripts select `zed_source_authority`. So does the workflow that each one reads. Those tests read these files, but no
 Cargo dependency connects them.
 
 The first addition of the planner has no protected predecessor. Its CI-only
