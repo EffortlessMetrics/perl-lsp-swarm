@@ -1363,4 +1363,27 @@ mod client_spelling_tests {
         assert_eq!(items[0]["uri"], closed_uri, "tombstone in the echoed spelling: {report}");
         Ok(())
     }
+
+    /// An open document's live row uses the spelling it was opened with,
+    /// even when the client echoes another spelling in `previousResultIds`.
+    #[test]
+    fn workspace_diagnostic_live_row_uses_the_opening_spelling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = LspServer::new();
+        let open_uri = "file:///D:/work/open.pl";
+        let echoed_uri = "file:///d:/work/open.pl";
+        // Live rows are computed only inside an initialized session.
+        server.publish_position_encoding_session_context();
+        server.test_apply_did_open(open_uri, "1;\n", 1)?;
+
+        let report = server
+            .handle_workspace_diagnostic_dispatch(Some(json!({
+                "previousResultIds": [{"uri": echoed_uri, "value": "stale"}]
+            })))?
+            .ok_or("workspace diagnostic response missing")?;
+        let items = report["items"].as_array().ok_or("items must be an array")?;
+        let uris: Vec<_> = items.iter().filter_map(|item| item["uri"].as_str()).collect();
+        assert_eq!(uris, vec![open_uri], "one live row in the opening spelling: {report}");
+        Ok(())
+    }
 }
