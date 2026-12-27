@@ -128,6 +128,21 @@ fn show_ast_contains_expected_constructs() {
     );
 }
 
+/// A document opened under an escaped name is found under either spelling
+/// (#20028): VS Code sends `file:///d%3A/...` and `pro%2Bj`.
+#[test]
+fn show_ast_finds_a_document_opened_under_an_escaped_name() {
+    let server = create_and_init_server();
+    open_document(&server, "file:///d%3A/pro%2Bj/escaped.pl", "sub foo { return 1; }\n");
+    for uri in ["file:///d%3A/pro%2Bj/escaped.pl", "file:///D:/pro+j/escaped.pl"] {
+        let ast = show_ast(&server, uri);
+        assert!(
+            ast.as_ref().and_then(|value| value.as_str()).is_some_and(|sexp| sexp.contains("foo")),
+            "perl/showAst for {uri}: {ast:?}"
+        );
+    }
+}
+
 /// Requesting AST for a URI that was never opened returns a Document-Not-Found error.
 #[test]
 fn show_ast_returns_error_for_unknown_document() {

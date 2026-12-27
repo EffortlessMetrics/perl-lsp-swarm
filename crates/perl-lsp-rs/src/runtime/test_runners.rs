@@ -21,7 +21,7 @@ impl LspServer {
     ) -> Option<T> {
         let document_text = {
             let documents = self.documents_guard();
-            documents.get(uri).map(|doc| doc.text_arc.to_string())
+            self.get_document(&documents, uri).map(|doc| doc.text_arc.to_string())
         };
         document_text.map(operation)
     }

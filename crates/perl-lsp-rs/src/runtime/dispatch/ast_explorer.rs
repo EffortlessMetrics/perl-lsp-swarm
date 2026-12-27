@@ -48,7 +48,8 @@ impl LspServer {
 
         let docs = self.documents_guard();
 
-        match docs.get(uri) {
+        // Through the key: VS Code names a document `file:///d%3A/...` (#20028).
+        match self.get_document(&docs, uri) {
             Some(state) => {
                 match state.current_parsed().and_then(|p| p.ast().cloned()) {
                     Some(ast) => {
