@@ -23,11 +23,11 @@ from typing import Any
 
 if __package__:
     from .release_vsix_mapping import mapped_vsix_identity, mapping_from_topology
-    from .release_topology_json import load_topology_json
+    from .release_topology_json import load_topology_json, load_unique_json
     from .release_subject_projection import topology_subject_projection
 else:
     from release_vsix_mapping import mapped_vsix_identity, mapping_from_topology
-    from release_topology_json import load_topology_json
+    from release_topology_json import load_topology_json, load_unique_json
     from release_subject_projection import topology_subject_projection
 
 
@@ -800,6 +800,32 @@ def load_frozen_authority(
     return value, actual_digest
 
 
+def workspace_version_for_release(root: Path, release: str) -> str:
+    try:
+        cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+        version = cargo["workspace"]["package"]["version"]
+    except (KeyError, TypeError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise TopologyError(
+            f"cannot read workspace.package.version from Cargo.toml: {error}"
+        ) from error
+    if not isinstance(version, str):
+        raise TopologyError("workspace.package.version is missing from Cargo.toml")
+    if version != release:
+        raise TopologyError(
+            f"workspace version {version} does not match requested release {release}"
+        )
+    return version
+
+
+def validate_release_inputs(manifest: dict[str, Any], root: Path) -> None:
+    """Check each checkout independently, even if both topologies agree."""
+    version = workspace_version_for_release(root, manifest["release"])
+    if manifest["workspace_version"] != version:
+        raise TopologyError("workspace_version does not match Cargo.toml")
+    if manifest["vsix"]["bundled_targets"]:
+        raise TopologyError("universal VSIX requires empty bundled_targets")
+
+
 def immutable_projection(manifest: dict[str, Any]) -> dict[str, Any]:
     """Return the product-subject portion that preparation must preserve.
 
@@ -829,6 +855,27 @@ def immutable_projection(manifest: dict[str, Any]) -> dict[str, Any]:
 
 def version_derived_source_paths(published_paths: set[str]) -> set[str]:
     return VERSION_DERIVED_SOURCE_PATHS | published_paths
+
+
+def decode_extension_package(text: str) -> dict[str, Any]:
+    # JSON has one number type. Preserve exact values without treating
+    # equivalent spellings (3, 3.0, 3e0) as changes to the extension.
+    try:
+        value = load_unique_json(text, exact_numbers=True)
+    except ValueError as error:
+        raise TopologyError(f"invalid vscode-extension/package.json: {error}") from error
+    if not isinstance(value, dict):
+        raise TopologyError("vscode-extension/package.json must be an object")
+    return value
+
+
+def typed_source_value(value: Any) -> Any:
+    """Keep nested TOML/JSON scalar types distinct despite Python's True == 1 == 1.0."""
+    if isinstance(value, dict):
+        return {key: typed_source_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [typed_source_value(item) for item in value]
+    return type(value), value
 
 
 def normalized_source_value(
@@ -899,8 +946,7 @@ def normalized_source_value(
                     and dependency.get("version") == release
                 ):
                     dependency["version"] = "<version>"
-        return value
-    if relative == "Cargo.lock":
+    elif relative == "Cargo.lock":
         try:
             value = tomllib.loads(text)
         except tomllib.TOMLDecodeError as error:
@@ -914,13 +960,13 @@ def normalized_source_value(
                 and package.get("version") == release
             ):
                 package["version"] = "<version>"
-        return value
-    if relative == "vscode-extension/package.json":
-        value = json.loads(text)
-        if isinstance(value, dict) and value.get("version") == release:
+    elif relative == "vscode-extension/package.json":
+        value = decode_extension_package(text)
+        if value.get("version") == release:
             value["version"] = "<version>"
-        return value
-    return text
+    else:
+        return text
+    return typed_source_value(value)
 
 
 def validate_source_transition(
@@ -1063,7 +1109,9 @@ def validate_prepared_projection(
     frozen_subjects.pop("sources", None)
     prepared_subjects.pop("sources", None)
     if mapped_transition:
-        package = json.loads((prepared_root / "vscode-extension/package.json").read_text(encoding="utf-8"))
+        package = decode_extension_package(
+            (prepared_root / "vscode-extension/package.json").read_text(encoding="utf-8")
+        )
         try:
             expected = mapped_vsix_identity(mapping_from_topology(prepared), package, prepared["release"], prepared["prepared_swarm_sha"])
         except ValueError as error:
@@ -1082,6 +1130,8 @@ def validate_prepared_projection(
             f"(frozen digest {frozen_digest})"
         )
     validate_source_transition(frozen, prepared, frozen_root, prepared_root)
+    validate_release_inputs(frozen, frozen_root)
+    validate_release_inputs(prepared, prepared_root)
 
 
 # Characters whose preceding token leaves the parser in a position where the
@@ -1466,16 +1516,7 @@ def build_manifest(
                 "prepared topology requires explicit frozen topology bytes, digest, and checkout"
             )
     metadata = cargo_metadata(root)
-    cargo_manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
-    workspace_version = (
-        cargo_manifest.get("workspace", {}).get("package", {}).get("version")
-    )
-    if not isinstance(workspace_version, str):
-        raise TopologyError("workspace.package.version is missing from Cargo.toml")
-    if workspace_version != release:
-        raise TopologyError(
-            f"workspace version {workspace_version} does not match requested release {release}"
-        )
+    workspace_version = workspace_version_for_release(root, release)
     workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
     targets = derive_targets(workflow, release)
     downstream = json.loads(
@@ -1499,7 +1540,7 @@ def build_manifest(
             f"missing={sorted(workflow_targets - downloader_targets)}, "
             f"extra={sorted(downloader_targets - workflow_targets)}"
         )
-    package = json.loads(
+    package = decode_extension_package(
         (root / "vscode-extension/package.json").read_text(encoding="utf-8")
     )
     if schema_version == 4:
@@ -1653,6 +1694,22 @@ def validate_manifest(
             frozen_root,
             root,
         )
+        # The comparison omits version-derived names and crate versions.
+        # Re-derive those fields in the frozen checkout as well as the prepared one.
+        validate_checkout_contents(frozen_topology, frozen_root)
+    else:
+        validate_release_inputs(manifest, root)
+    validate_checkout_contents(manifest, root, vsix_mapping=vsix_mapping)
+
+
+def validate_checkout_contents(
+    manifest: dict[str, Any],
+    root: Path,
+    *,
+    vsix_mapping: dict[str, Any] | None = None,
+) -> None:
+    schema_version = topology_schema_version(manifest.get("schema"))
+    prepared_swarm_sha = manifest.get("prepared_swarm_sha")
     release = manifest.get("release")
     if not isinstance(release, str):
         raise TopologyError("manifest release is missing")
@@ -1724,12 +1781,13 @@ def validate_manifest(
         raise TopologyError(
             "binary_targets does not match the managed downloader target contract"
         )
-    package = json.loads(
+    package = decode_extension_package(
         (root / "vscode-extension/package.json").read_text(encoding="utf-8")
     )
     if schema_version == 4:
         try:
-            expected = mapped_vsix_identity(mapping_from_topology(manifest), package, release, prepared_swarm_sha)
+            # Validate the caller's marker itself: Python considers 1 equal to True.
+            expected = mapped_vsix_identity(vsix_mapping, package, release, prepared_swarm_sha)
         except ValueError as error:
             raise TopologyError(str(error)) from error
         if any(manifest["vsix"].get(key) != value for key, value in expected.items()):
@@ -1819,10 +1877,6 @@ def main() -> int:
         vsix_mapping = None
         if args.vsix_mapping:
             try:
-                if __package__:
-                    from .release_topology_json import load_unique_json
-                else:
-                    from release_topology_json import load_unique_json
                 vsix_mapping = load_unique_json(args.vsix_mapping.read_bytes().decode("utf-8"))
             except (UnicodeError, ValueError) as error:
                 raise TopologyError(f"invalid VSIX mapping: {error}") from error
@@ -1892,8 +1946,9 @@ def main() -> int:
                 args.frozen_root,
                 vsix_mapping=vsix_mapping,
             )
+            # Consumers hash the file itself. Never translate LF to the host newline.
             args.output.write_text(
-                json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+                json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n"
             )
     except (
         OSError,
