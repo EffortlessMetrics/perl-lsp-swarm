@@ -394,7 +394,7 @@ impl LspServer {
             let name = item["data"]["name"].as_str().unwrap_or("");
 
             let documents = self.documents_guard();
-            if let Some(doc) = documents.get(uri) {
+            if let Some(doc) = self.get_document(&documents, uri) {
                 let parsed = doc.current_parsed();
                 if let Some(ast) = parsed.as_ref().and_then(|p| p.ast()) {
                     // Create type hierarchy provider
@@ -496,7 +496,7 @@ impl LspServer {
             let name = item["data"]["name"].as_str().unwrap_or("");
 
             let documents = self.documents_guard();
-            if let Some(doc) = documents.get(uri) {
+            if let Some(doc) = self.get_document(&documents, uri) {
                 let parsed = doc.current_parsed();
                 if let Some(ast) = parsed.as_ref().and_then(|p| p.ast()) {
                     // Create type hierarchy provider

@@ -63,7 +63,7 @@ impl LspServer {
         &self,
         params: Option<Value>,
     ) -> Result<Option<Value>, JsonRpcError> {
-        self.handle_will_rename_files_pure(params)
+        self.with_client_uri_spelling(self.handle_will_rename_files_pure(params))
     }
 
     pub(super) fn handle_did_rename_files_dispatch(
