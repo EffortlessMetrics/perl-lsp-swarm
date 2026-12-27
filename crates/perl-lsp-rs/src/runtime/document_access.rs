@@ -78,8 +78,11 @@ impl LspServer {
             .workspace_folder_uris()
             .into_iter()
             .map(|folder| {
-                let client = format!("{}/", folder.trim_end_matches('/'));
-                let key = format!("{}/", self.normalize_uri_key(&folder).trim_end_matches('/'));
+                // Add a slash only where one is missing: trimming would turn
+                // the root folder `file:///` into `file:/`.
+                let with_slash = |uri: String| if uri.ends_with('/') { uri } else { uri + "/" };
+                let key = with_slash(self.normalize_uri_key(&folder));
+                let client = with_slash(folder);
                 (key, client)
             })
             .collect();
@@ -534,6 +537,21 @@ mod tests {
         server.respell_open_document_uris(&mut answer);
         assert_eq!(answer, json!({"changes": {client: [edit(1), edit(2), edit(3)]}}));
         Ok(())
+    }
+
+    /// A workspace folder at the file-system root keeps its slashes, so a
+    /// closed file under it is spelled `file://localhost/tmp/...`.
+    #[test]
+    fn closed_file_under_a_root_folder_keeps_one_slash() {
+        let server = LspServer::new();
+        server.workspace_folders.lock().push(
+            crate::runtime::workspace_folder::WorkspaceFolderState::new(
+                "file://localhost/".to_string(),
+            ),
+        );
+        let mut answer = json!([{"uri": "file:///tmp/Lib.pm"}]);
+        server.respell_open_document_uris(&mut answer);
+        assert_eq!(answer, json!([{"uri": "file://localhost/tmp/Lib.pm"}]));
     }
 
     #[test]
