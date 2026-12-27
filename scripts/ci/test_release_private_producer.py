@@ -2,6 +2,8 @@
 from copy import deepcopy
 import json
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch, Mock
@@ -129,6 +131,73 @@ class PrivateProducerTests(unittest.TestCase):
         archive = next((candidate / 'dist').glob('*.tar.gz'))
         archive.write_bytes(archive.read_bytes() + b'corruption')
         fixture.refuses(lambda: producer.observe(**context))
+
+class AbsentSourceContextTests(unittest.TestCase):
+    """The default dispatch passes three empty context fields."""
+
+    SCRIPT = Path(__file__).resolve().parent / "release_private_producer.py"
+
+    def inspect(self, directory, digest, run_id, artifact_name):
+        root = Path(directory)
+        output, observation = root / "context-outputs.txt", root / "private-producer.json"
+        result = subprocess.run(
+            [sys.executable, str(self.SCRIPT), "inspect-source-context",
+             "--directory", str(root / "source-context"), "--digest", digest,
+             "--repository", "EffortlessMetrics/perl-lsp-swarm", "--run-id", run_id,
+             "--artifact-name", artifact_name, "--output", str(output),
+             "--absent-observation", str(observation)],
+            capture_output=True, text=True, check=False, env={"PATH": "/usr/bin:/bin"})
+        return result, output, observation
+
+    def test_default_dispatch_records_typed_not_proven_without_checkout_refs(self):
+        with TemporaryDirectory() as directory:
+            result, output, observation = self.inspect(directory, "", "", "")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output.read_text(encoding="utf-8"), "context_state=absent\n")
+            record = json.loads(observation.read_bytes())
+            self.assertEqual(record["schema_version"], "private_source_context_absence.v1")
+            self.assertEqual(record["qualification"], "not_proven")
+            self.assertEqual(record["reason"], "source_context_absent")
+
+    def test_partial_or_malformed_context_identity_refuses(self):
+        digest = "a" * 64
+        for fields in [(digest, "", ""), ("", "17", ""), ("", "", "context"), (digest, "17", ""),
+                       ("", "17", "context"), (digest, "", "context"), (digest, "abc", "context"),
+                       (digest, "0", "context"), (digest, "-1", "context"), (digest, "017", "context"),
+                       (digest, "+17", "context"), (digest, "1_7", "context"), (digest, " 17", "context"),
+                       (digest, "17 ", "context"), (digest, "\u0661\u0667", "context"), (" ", " ", " ")]:
+            with self.subTest(fields=fields), TemporaryDirectory() as directory:
+                # The identity guard itself must refuse, before any artifact is read.
+                root = Path(directory)
+                with patch.object(producer, "source_context", side_effect=AssertionError("artifact read")) as read:
+                    with self.assertRaises(producer.private.admission.AdmissionError):
+                        producer.inspect_source_context(root, *fields[:1], "o/r", fields[1], fields[2],
+                                                        root / "out.txt", root / "obs.json")
+                    self.assertEqual(read.call_count, 0, fields)
+                self.assertFalse((root / "out.txt").exists(), fields)
+                self.assertFalse((root / "obs.json").exists(), fields)
+                result, output, observation = self.inspect(directory, *fields)
+                self.assertNotEqual(result.returncode, 0, fields)
+                self.assertFalse(output.exists(), fields)
+                self.assertFalse(observation.exists(), fields)
+
+    def test_complete_context_is_still_validated_in_full(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, observation = root / "out.txt", root / "obs.json"
+            context = {"frozen_sha": "a" * 40, "prepared_sha": "b" * 40}
+            with patch.object(producer, "source_context", return_value=(context, None)) as validate:
+                producer.inspect_source_context(root, "c" * 64, "o/r", "17", "context", output, observation)
+            validate.assert_called_once_with(root, "c" * 64, "o/r", 17, "context")
+            self.assertEqual(output.read_text(encoding="utf-8"),
+                             "context_state=present\nfrozen_sha=" + "a" * 40 + "\nprepared_sha=" + "b" * 40 + "\n")
+            self.assertFalse(observation.exists())
+            # A complete identity with a missing artifact refuses, never absent.
+            with self.assertRaises((producer.private.admission.AdmissionError, OSError, ValueError)):
+                producer.inspect_source_context(
+                    root / "missing", "c" * 64, "o/r", "17", "context", root / "o2.txt", root / "b2.json")
+            self.assertFalse((root / "o2.txt").exists())
+
 
 if __name__ == '__main__':
     unittest.main()

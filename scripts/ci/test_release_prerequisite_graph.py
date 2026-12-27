@@ -18,7 +18,8 @@ class PrivateGraphTests(unittest.TestCase):
             ('--expected-sha "$EXPECTED_SHA"', '--expected-sha "$SOURCE_SHA"'),
             ('--transaction-id "$TRANSACTION_ID"', '--transaction-id other'),
             ('--run-attempt "$RUN_ATTEMPT"', '--run-attempt 1'),
-            ('qualification=not_proven', 'qualification=satisfied'),
+            ('adapter exists.\n          printf \'qualification=not_proven\\n\'',
+             'adapter exists.\n          printf \'qualification=satisfied\\n\''),
             ('run-id: ${{ inputs.source_context_run_id }}', 'run-id: 1'),
             ('name: ${{ inputs.source_context_artifact_name }}', 'name: latest'),
             ('--digest "$CONTEXT_DIGEST"', '--digest other'),
@@ -32,6 +33,19 @@ class PrivateGraphTests(unittest.TestCase):
             ('  candidate:\n', '  candidate:\n    environment: publisher\n'),
             ('  candidate:\n', '  candidate:\n    permissions:\n      id-token: write\n'),
             ('if [ "$FAIL_BEFORE_PUBLISH" = true ]; then', 'if false; then'),
+            # Absent source context: checkouts and the producer stay gated on a
+            # validated context, and absence can only record not_proven.
+            ("      - name: Checkout declared frozen source read-only\n        if: ${{ steps.context.outputs.context_state == 'present' }}\n",
+             "      - name: Checkout declared frozen source read-only\n"),
+            ("        id: bind\n        if: ${{ steps.context.outputs.context_state == 'present' }}\n",
+             "        id: bind\n        if: ${{ always() }}\n"),
+            ("if: ${{ steps.context.outputs.context_state == 'absent' }}",
+             "if: ${{ steps.context.outputs.context_state != 'present' }}"),
+            ("          printf 'qualification=not_proven\\n' >> \"$GITHUB_OUTPUT\"\n\n      - name: Bind",
+             "          printf 'qualification=satisfied\\n' >> \"$GITHUB_OUTPUT\"\n\n      - name: Bind"),
+            ('--absent-observation private-producer.json', '--absent-observation /dev/null'),
+            ('          FAIL_BEFORE_PUBLISH: ${{ inputs.fail_before_publish }}\n        run: |\n          set -euo pipefail\n          if [ "$FAIL_BEFORE_PUBLISH" = true ]; then',
+             '          FAIL_BEFORE_PUBLISH: ${{ inputs.fail_before_publish }}\n        run: |\n          set -euo pipefail\n          if false; then'),
         ]
         for original, replacement in controls:
             if original not in source:
