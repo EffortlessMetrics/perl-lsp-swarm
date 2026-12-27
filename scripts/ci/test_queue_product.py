@@ -150,7 +150,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(lint[lint.index("--") + 1 :][:2], ["-D", "warnings"])
 
     def test_xtask_source_runs_its_integration_roots_and_reports_each_omission(self):
-        roots = set(self.ws.members("xtask", "test")) - {n for p, n in selector.HELPERS if p == "xtask"}
+        roots = set(self.ws.members("xtask", "test"))
         omitted = set(selector.XTASK_OUTSIDE_SOURCE)
         self.assertLess(omitted, roots)
 
@@ -161,6 +161,10 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(ran(source), roots - omitted)
         self.assertEqual({k.removeprefix("xtask:") for k in source["outside_source"]}, omitted)
         self.assertTrue(all(source["outside_source"].values()))
+
+        # A root that others include as a module runs itself and all of them.
+        self.assertIn("git_test_support", ran(source))
+        self.assertEqual(ran(self.selected("xtask/tests/git_test_support.rs")), roots)
 
         # The required merge surface runs an omitted root, so it is not an omission there.
         covered = {("xtask", name) for name in omitted}

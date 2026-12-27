@@ -212,12 +212,9 @@ CONTEXTS = {
     },
     **{("tree-sitter-perl-rs", name): ("queries",) for name in ("query_tests", "query_conformance_tests")},
 }
-HELPERS = {
-    ("perl-ast", "helpers"),
-    ("perl-parser", "test_utils"),
-    ("perl-parser", "prop_test_utils"),
-    ("xtask", "git_test_support"),
-}
+HELPERS = {("perl-ast", "helpers"), ("perl-parser", "test_utils"), ("perl-parser", "prop_test_utils")}
+# Other roots include this one as a module, but it also has a test of its own.
+SHARED_ROOTS = {("xtask", "git_test_support")}
 UX = "perl-lsp-ux-tests"
 UX_DEEP = {
     "ux_cold_references_first_ask",
@@ -447,7 +444,7 @@ def select(ws, paths, installed, policy_paths=None):
                 for name in ws.members(pkg, "test")
                 if Path(ws.targets[pkg, "test", name]["src_path"]) == ws.root / path
             ]
-            if any((pkg, name) in HELPERS for name in matches):
+            if any((pkg, name) in HELPERS | SHARED_ROOTS for name in matches):
                 matches = []
             names = matches or ws.members(pkg, "test")
             if names:
