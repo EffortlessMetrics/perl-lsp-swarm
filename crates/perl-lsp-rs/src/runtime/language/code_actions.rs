@@ -8,6 +8,7 @@ use super::super::{
     CodeActionsProvider, CodeActionsProviderV2, DiagnosticsProvider, EnhancedCodeActionsProvider,
     GLOBAL_CANCELLATION_REGISTRY, HashMap, InternalCodeActionKind, InternalCodeActionKindV2,
     JsonRpcError, JsonRpcId, LspServer, PerlLspCancellationToken, Value, json,
+    source_path_from_uri,
 };
 
 /// One immutable accepted subject for a native critic code-action run (#9062).
@@ -730,8 +731,15 @@ impl LspServer {
             let parse_errors =
                 parsed.as_ref().map_or_else(|| empty_errors.clone(), |p| p.parse_errors_arc());
             let diag_provider = DiagnosticsProvider::new();
-            let mut diagnostics =
-                diag_provider.get_diagnostics(ast, &parse_errors, &doc.text, None);
+            // Match the script exemptions used for push and pull diagnostics (#19162).
+            let mut diagnostics = diag_provider.get_diagnostics_with_path(
+                ast,
+                &parse_errors,
+                &doc.text,
+                None,
+                &[],
+                source_path_from_uri(uri).as_deref(),
+            );
             diagnostics.extend(self.context_diagnostics_for_code_actions(&params, doc));
 
             // Get code actions from both providers
@@ -1667,6 +1675,11 @@ impl LspServer {
                 let end_line = range.get("end")?.get("line")?.as_u64()? as u32;
                 let end_char = range.get("end")?.get("character")?.as_u64()? as u32;
                 let code = diag.get("code").and_then(Value::as_str)?.to_string();
+                // Only the current path and AST can establish PL200. The core
+                // provider also accepts the policy-prefixed spelling.
+                if matches!(code.as_str(), "PL200" | "Perl::Critic::Policy::PL200") {
+                    return None;
+                }
                 // Parser findings are already recomputed from the accepted
                 // current parse above. Client context may contain an older
                 // finding whose coordinates still project into this document;
