@@ -545,6 +545,76 @@ impl LspServer {
         find(ast, symbol_name)
     }
 
+    /// [`Self::find_import_source`], extended with workspace Exporter facts.
+    ///
+    /// A bare `use Module;` names no symbol, so the textual import scan cannot
+    /// see that it imports `Module`'s `@EXPORT` (`croak` after `use Carp;`),
+    /// and `use Module ':tag'` only expands tags of known core modules. The
+    /// workspace's import/export facts can: when the symbol is visible at
+    /// `offset` as a default export or a tag member, its exporting module is
+    /// the source. A `use Module ()` suppresses defaults and contributes
+    /// nothing, and a name exported by more than one imported module has no
+    /// single source.
+    pub(crate) fn find_import_source_at(
+        &self,
+        uri: &str,
+        ast: &crate::ast::Node,
+        offset: usize,
+        symbol_name: &str,
+    ) -> Option<String> {
+        self.find_import_source(ast, symbol_name)
+            .or_else(|| self.find_default_export_source(uri, offset, symbol_name))
+    }
+
+    #[cfg(feature = "workspace")]
+    fn find_default_export_source(
+        &self,
+        uri: &str,
+        offset: usize,
+        symbol_name: &str,
+    ) -> Option<String> {
+        use perl_workspace::semantic::queries::SemanticQueries;
+        let byte_offset = u32::try_from(offset).ok()?;
+        let coordinator = self.coordinator()?;
+        coordinator
+            .index()
+            .with_semantic_queries_for_uri(uri, |file_id, queries| {
+                let mut modules: Vec<String> = queries
+                    .visible_symbols_at(file_id, byte_offset, None)
+                    .into_iter()
+                    .filter(|symbol| {
+                        symbol.name == symbol_name
+                            && matches!(
+                                symbol.source,
+                                perl_semantic_facts::VisibleSymbolSource::DefaultExport
+                                    | perl_semantic_facts::VisibleSymbolSource::ExportTag
+                            )
+                    })
+                    .filter_map(|symbol| symbol.context?.source_module)
+                    .collect();
+                modules.sort();
+                modules.dedup();
+                // Two modules exporting the same name: which glob wins depends
+                // on import order and Exporter internals, so refuse rather
+                // than pick one.
+                match modules.as_slice() {
+                    [only] => Some(only.clone()),
+                    _ => None,
+                }
+            })
+            .flatten()
+    }
+
+    #[cfg(not(feature = "workspace"))]
+    fn find_default_export_source(
+        &self,
+        _uri: &str,
+        _offset: usize,
+        _symbol_name: &str,
+    ) -> Option<String> {
+        None
+    }
+
     /// Check if a variable is declared with 'our' (package-scoped)
     fn is_our_variable(&self, ast: &crate::ast::Node, var_name: &str, sigil: Option<char>) -> bool {
         use perl_parser::ast::NodeKind;
