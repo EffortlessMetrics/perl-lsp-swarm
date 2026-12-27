@@ -241,6 +241,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_gated_lsp_suites_have_runnable_feature_contexts(self):
         required = {
+            "answers_during_first_scan": ("expose_lsp_test_api", "workspace"),
             "error_recovery_analysis_tests": ("expose_lsp_test_api",),
             "execute_command_mutation_hardening_public_api_tests": ("legacy-runner",),
             "test_api_protocol_product_exclusion_tests": ("expose_lsp_test_api",),
