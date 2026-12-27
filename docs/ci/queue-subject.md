@@ -27,9 +27,15 @@ fresh reads before and after selected work. Its top-level `head` is P or G,
 `tree` identifies the checked-out commit's tree, and `members[].head` is H.
 Each group member also carries `queue_entry`, `commit`, `enqueued_at` and the
 native admission run, attempt and job. Read-only Actions and Checks access
-links the latest Result on that H to its job, suite, workflow path, PR number,
-source repository and completion time before entry. An incomplete check
-listing or a newer unfinished check prevents qualification. The queue API
+links the Result on H with the latest `started_at` no later than `enqueued_at`
+to its job, suite, workflow path, PR number and source repository. The latest
+start must be unique. Check IDs and listing order do not break ties. Completion
+must fall between start and enqueue, inclusive. If that Result failed or was
+unfinished at entry, an older success never replaces it.
+A Result that started after entry, such as one from a label,
+title or body event on a queued PR, is ignored. The live metadata reads still
+apply to that edit. An incomplete check listing or a missing or invalid
+timestamp prevents qualification. The queue API
 returns the proposed merge commit, so reproducing a tree alone cannot prove
 a source identity. A change to H with
 the same tree changes the identity. A digest captures the current title,
@@ -54,8 +60,15 @@ reduce the stale-metadata window but cannot make a title edit atomic with
 landing. A missing API field, failed tool or inconsistent subject cannot
 produce a partial success. Manual dispatch is unsupported.
 
+Each GitHub read gets at most three attempts and ten seconds of waiting. Only
+timeouts, network errors before a response, HTTP 5xx and a 403 or 429 with a short `Retry-After`
+are retried. Any other answer, including 404 or malformed JSON, is final. A
+failure reports the HTTP status and GitHub request ID, never the payload. The
+enqueue mutation does not use this path and is sent once.
+
 Run `python3 scripts/ci/test_queue_subject.py` to exercise real Git histories
 against fixture API responses. The controls include a shallow preview, a fork
 fetch, an invalid predecessor behind a valid tip, changed metadata on the same
-H, a replacement H with the same tree, and a changed or retired queue entry.
+H, a replacement H with the same tree, a changed or retired queue entry,
+admissions around the enqueue time, and transient and definite read failures.
 Hosted event reachability and protected landing require separate native evidence.

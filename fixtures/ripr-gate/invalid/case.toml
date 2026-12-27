@@ -1,5 +1,5 @@
 # E1 case manifest: ground truth + provenance for the precision/recall oracle.
 kind = "gate"
-description = "All three receipts unparseable; every proof input blocks."
+description = "All three receipts unparseable; both required proof inputs block, guidance is advisory (#19383)."
 ground_truth = "unprovable"
 inputs = ["ripr-plus.json", "repo-exposure.json", "comments.json"]
