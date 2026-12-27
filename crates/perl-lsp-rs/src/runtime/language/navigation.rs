@@ -270,6 +270,8 @@ use crate::runtime::readiness::IndexReadinessPolicy;
 use crate::runtime::routing::{IndexAccessMode, route_index_access};
 
 mod core_modules;
+#[cfg(feature = "workspace")]
+mod loaded_module;
 // The route recognizer uses only parser facts. Its unit tests do not require
 // the workspace provider. The actual lookup still needs that feature.
 #[cfg(any(test, feature = "workspace"))]
@@ -277,6 +279,8 @@ mod mojolicious_routes;
 mod xs_bootstrap;
 
 use self::core_modules::is_core_perl_module;
+#[cfg(feature = "workspace")]
+use self::loaded_module::LoadedModuleSelector;
 use self::xs_bootstrap::{extract_xs_bootstrap_target, xs_bootstrap_location};
 
 // Ungated with `fqn_component_at_cursor`, which is reached from the rename and
@@ -1030,11 +1034,32 @@ fn semantic_method_definition_lsp_location(
     lsp_types::Location::try_from(wire).ok()
 }
 
+/// Callable definitions of `symbol_key`, with the copy the caller loads first.
+///
+/// The index's QName lookup erases `SymbolKey.kind`, so each location is
+/// revalidated before a Package/Format/container can escape this tier.
+#[cfg(feature = "workspace")]
+fn callable_definition_locations(
+    workspace_index: &crate::workspace_index::WorkspaceIndex,
+    symbol_key: &crate::workspace_index::SymbolKey,
+    loaded: Option<&LoadedModuleSelector<'_>>,
+) -> Vec<crate::workspace_index::Location> {
+    let mut locations = workspace_index.find_defs(symbol_key);
+    locations.retain(|location| {
+        workspace_location_is_callable(workspace_index, location, &symbol_key.pkg, &symbol_key.name)
+    });
+    match loaded {
+        Some(loaded) => loaded.promote(&symbol_key.pkg, locations),
+        None => locations,
+    }
+}
+
 #[cfg(feature = "workspace")]
 fn find_workspace_definition_location(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
     pkg: &str,
     name: &str,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Option<crate::workspace_index::Location> {
     let key = crate::workspace_index::SymbolKey {
         pkg: pkg.to_string().into(),
@@ -1043,15 +1068,7 @@ fn find_workspace_definition_location(
         kind: crate::workspace_index::SymKind::Sub,
     };
 
-    workspace_index
-        .find_defs(&key)
-        .into_iter()
-        .find(|location| workspace_location_is_callable(workspace_index, location, pkg, name))
-        .or_else(|| {
-            workspace_index.find_definition(&format!("{pkg}::{name}")).filter(|location| {
-                workspace_location_is_callable(workspace_index, location, pkg, name)
-            })
-        })
+    callable_definition_locations(workspace_index, &key, loaded).into_iter().next()
 }
 
 #[cfg(feature = "workspace")]
@@ -1059,11 +1076,16 @@ fn autoload_definition_location(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
     receiver_pkg: &str,
     include_receiver: bool,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Option<crate::workspace_index::Location> {
     include_receiver
-        .then(|| find_workspace_definition_location(workspace_index, receiver_pkg, "AUTOLOAD"))
+        .then(|| {
+            find_workspace_definition_location(workspace_index, receiver_pkg, "AUTOLOAD", loaded)
+        })
         .flatten()
-        .or_else(|| inherited_method_definition_location(workspace_index, receiver_pkg, "AUTOLOAD"))
+        .or_else(|| {
+            inherited_method_definition_location(workspace_index, receiver_pkg, "AUTOLOAD", loaded)
+        })
 }
 
 #[cfg(feature = "workspace")]
@@ -1122,11 +1144,38 @@ pub(super) fn workspace_document_text(
     })
 }
 
+/// Parent classes and composed roles that the file at `uri` declares for
+/// `package_name`.
+///
+/// Roles are included so that `with 'Role'` methods resolve alongside
+/// `extends`/`use parent` methods. The caller's breadth-first search handles
+/// diamond and circular inheritance, and only approximates C3 order (#3482).
+#[cfg(feature = "workspace")]
+fn declared_parents_and_roles(
+    workspace_index: &crate::workspace_index::WorkspaceIndex,
+    uri: &str,
+    package_name: &str,
+) -> Vec<String> {
+    let Some(text) = workspace_document_text(workspace_index, uri) else {
+        return Vec::new();
+    };
+    let Ok(ast) = Parser::new(&text).parse() else {
+        return Vec::new();
+    };
+    crate::semantic::SemanticAnalyzer::analyze_with_source(&ast, &text)
+        .class_models
+        .into_iter()
+        .find(|model| model.name == package_name)
+        .map(|model| model.parents.iter().chain(model.roles.iter()).cloned().collect())
+        .unwrap_or_default()
+}
+
 #[cfg(feature = "workspace")]
 fn inherited_method_definition_location(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
     receiver_pkg: &str,
     method_name: &str,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Option<crate::workspace_index::Location> {
     let mut visited = HashSet::from([receiver_pkg.to_string()]);
     let mut queue = VecDeque::new();
@@ -1137,39 +1186,24 @@ fn inherited_method_definition_location(
             let related_packages = related_package_cache
                 .entry(package_name.to_string())
                 .or_insert_with(|| {
-                    let Some(package_location) = workspace_index.find_definition(package_name)
-                    else {
-                        return Vec::new();
-                    };
-                    let Some(text) =
-                        workspace_document_text(workspace_index, &package_location.uri)
-                    else {
-                        return Vec::new();
-                    };
-
-                    let mut parser = Parser::new(&text);
-                    let Ok(ast) = parser.parse() else {
-                        return Vec::new();
-                    };
-
-                    crate::semantic::SemanticAnalyzer::analyze_with_source(&ast, &text)
-                        .class_models
-                        .into_iter()
-                        .find(|model| model.name == package_name)
-                        .map(|model| {
-                            // Include both parent classes and composed roles in the BFS
-                            // so that `with 'Role'` methods are resolved alongside
-                            // `extends`/`use parent` methods.
-                            // NOTE: BFS visited-set (above) handles diamond and circular inheritance.
-                            // NOTE: C3 MRO ordering is a pre-existing approximation; BFS does not
-                            // honour strict C3 order. Filed as follow-up (see issue #3482).
-                            model
-                                .parents
+                    let package_locations = workspace_index.find_definitions(package_name);
+                    let sources = match loaded {
+                        Some(loaded) => {
+                            let uris: Vec<&str> = package_locations
                                 .iter()
-                                .chain(model.roles.iter())
-                                .cloned()
-                                .collect::<Vec<_>>()
+                                .map(|location| location.uri.as_str())
+                                .collect();
+                            loaded.parent_sources(package_name, &uris)
+                        }
+                        None => vec![0],
+                    };
+                    sources
+                        .into_iter()
+                        .filter_map(|index| package_locations.get(index))
+                        .map(|location| {
+                            declared_parents_and_roles(workspace_index, &location.uri, package_name)
                         })
+                        .find(|related| !related.is_empty())
                         .unwrap_or_default()
                 })
                 .clone();
@@ -1189,7 +1223,7 @@ fn inherited_method_definition_location(
         }
 
         if let Some(location) =
-            find_workspace_definition_location(workspace_index, &package_name, method_name)
+            find_workspace_definition_location(workspace_index, &package_name, method_name, loaded)
         {
             tracing::debug!(
                 receiver_pkg,
@@ -1210,6 +1244,7 @@ fn inherited_method_definition_location(
 fn find_symbol_key_definition_locations(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
     symbol_key: &crate::workspace_index::SymbolKey,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Vec<crate::workspace_index::Location> {
     if symbol_key.kind == crate::workspace_index::SymKind::Pack
         && symbol_key.pkg.starts_with("Plack::Middleware::")
@@ -1222,26 +1257,25 @@ fn find_symbol_key_definition_locations(
     if symbol_key.kind == crate::workspace_index::SymKind::Sub && symbol_key.sigil.is_none() {
         // For subroutines, try workspace definitions (may include multiple across packages),
         // then fall back to inherited method resolution (single location).
-        // The index's QName lookup erases SymbolKey.kind. Restore the Sub
-        // requirement before a Package/Format/container can escape this tier.
-        let direct: Vec<_> = workspace_index
-            .find_defs(symbol_key)
-            .into_iter()
-            .filter(|location| {
-                workspace_location_is_callable(
-                    workspace_index,
-                    location,
-                    &symbol_key.pkg,
-                    &symbol_key.name,
-                )
-            })
-            .collect();
+        let mut direct = callable_definition_locations(workspace_index, symbol_key, None);
+        if let Some(loaded) = loaded {
+            let uris: Vec<&str> = direct.iter().map(|location| location.uri.as_str()).collect();
+            if let Some(index) = loaded.select(&symbol_key.pkg, &uris) {
+                let loaded_uri = direct[index].uri.clone();
+                direct.retain(|location| location.uri == loaded_uri);
+            }
+        }
         if !direct.is_empty() {
             return direct;
         }
-        inherited_method_definition_location(workspace_index, &symbol_key.pkg, &symbol_key.name)
-            .into_iter()
-            .collect()
+        inherited_method_definition_location(
+            workspace_index,
+            &symbol_key.pkg,
+            &symbol_key.name,
+            loaded,
+        )
+        .into_iter()
+        .collect()
     } else {
         workspace_index.find_defs(symbol_key)
     }
@@ -1285,6 +1319,7 @@ fn lookup_workspace_definition(
     doc_uri: Option<&str>,
     require_callable: bool,
     allow_semantic_generated_method_fallback: bool,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Option<Value> {
     let coord = coordinator?;
 
@@ -1317,43 +1352,63 @@ fn lookup_workspace_definition(
     // `::`, i.e. the symbol's container is exactly `pkg`, not a subpackage.
     let qualified_exact = format!("{pkg}::{name}");
     let package_prefix = format!("{pkg}::");
-    for symbol in ranked_symbols {
-        if require_callable
-            && (!workspace_symbol_is_callable(workspace_index, &symbol)
-                || !(symbol.qualified_name.as_deref() == Some(qualified_exact.as_str())
-                    || (symbol.name == name && symbol.container_name.as_deref() == Some(pkg))))
-        {
-            continue;
-        }
-        // Check if this symbol matches our package
-        if (symbol.container_name.as_deref() == Some(pkg)
-            || symbol
-                .qualified_name
-                .as_ref()
-                .map(|q| {
+    let mut matches: Vec<_> = ranked_symbols
+        .into_iter()
+        .filter(|symbol| {
+            if require_callable
+                && (!workspace_symbol_is_callable(workspace_index, symbol)
+                    || !(symbol.qualified_name.as_deref() == Some(qualified_exact.as_str())
+                        || (symbol.name == name && symbol.container_name.as_deref() == Some(pkg))))
+            {
+                return false;
+            }
+            // Check if this symbol matches our package
+            symbol.container_name.as_deref() == Some(pkg)
+                || symbol.qualified_name.as_ref().is_some_and(|q| {
                     *q == qualified_exact
                         || q.strip_prefix(package_prefix.as_str())
                             .is_some_and(|rest| !rest.contains("::"))
                 })
-                .unwrap_or(false))
-            && let Some(lsp_location) = crate::workspace_index::lsp_adapter::to_lsp_location(
-                &crate::workspace_index::Location { uri: symbol.uri.clone(), range: symbol.range },
-            )
+        })
+        .collect();
+    // Folder ranking alone cannot tell two copies of a package apart. Among the
+    // definitions of the best-ranked symbol, prefer the one in the file the
+    // caller loads; a differently named neighbour never competes (#19826).
+    if let Some(loaded) = loaded
+        && let Some(best) = matches.first()
+    {
+        let (same_symbol, uris): (Vec<usize>, Vec<&str>) = matches
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| symbol.name == best.name)
+            .map(|(index, symbol)| (index, symbol.uri.as_str()))
+            .unzip();
+        if let Some(index) =
+            loaded.select(pkg, &uris).and_then(|selected| same_symbol.get(selected).copied())
         {
-            return Some(json!([lsp_location]));
+            matches[..=index].rotate_right(1);
         }
+    }
+    if let Some(lsp_location) = matches.into_iter().find_map(|symbol| {
+        crate::workspace_index::lsp_adapter::to_lsp_location(&crate::workspace_index::Location {
+            uri: symbol.uri,
+            range: symbol.range,
+        })
+    }) {
+        return Some(json!([lsp_location]));
     }
 
     // Fallback to original lookup methods for backward compatibility
-    if let Some(def_location) = find_workspace_definition_location(workspace_index, pkg, name)
-        .or_else(|| inherited_method_definition_location(workspace_index, pkg, name))
-        .or_else(|| {
-            if is_universal_method(name) {
-                find_workspace_definition_location(workspace_index, "UNIVERSAL", name)
-            } else {
-                None
-            }
-        })
+    if let Some(def_location) =
+        find_workspace_definition_location(workspace_index, pkg, name, loaded)
+            .or_else(|| inherited_method_definition_location(workspace_index, pkg, name, loaded))
+            .or_else(|| {
+                if is_universal_method(name) {
+                    find_workspace_definition_location(workspace_index, "UNIVERSAL", name, loaded)
+                } else {
+                    None
+                }
+            })
         && let Some(lsp_location) =
             crate::workspace_index::lsp_adapter::to_lsp_location(&def_location)
     {
@@ -2077,7 +2132,8 @@ impl LspServer {
                     }
                     let index = self.coordinator()?.index();
                     let mut version = index.write_version();
-                    let resolve = || find_workspace_definition_location(index, &package, action);
+                    let resolve =
+                        || find_workspace_definition_location(index, &package, action, None);
                     let definition = resolve()?;
                     let location =
                         crate::workspace_index::lsp_adapter::to_lsp_location(&definition)?;
@@ -2475,6 +2531,8 @@ impl LspServer {
                 let _analyze_span =
                     crate::runtime::timing::ScopedSpan::start("provider.navigation.analyze", uri);
                 let offset = self.pos16_to_offset(doc, line, character);
+                #[cfg(feature = "workspace")]
+                let loaded_module = LoadedModuleSelector::new(self, uri, &doc.text, offset);
                 // Use the current parse generation to identify inert quoted
                 // text. Explicit quoted targets (module paths and framework
                 // references) have already had their own routing above.
@@ -2579,12 +2637,14 @@ impl LspServer {
                                             coordinator.index(),
                                             current_package,
                                             method_match.as_str(),
+                                            Some(&loaded_module),
                                         )
                                         .or_else(|| {
                                             autoload_definition_location(
                                                 coordinator.index(),
                                                 current_package,
                                                 false,
+                                                Some(&loaded_module),
                                             )
                                         })
                                     && let Some(lsp_location) =
@@ -2670,6 +2730,7 @@ impl LspServer {
                                         Some(uri),
                                         qualified_role == QualifiedOccurrenceRole::Call,
                                         qualified_role == QualifiedOccurrenceRole::Call,
+                                        Some(&loaded_module),
                                     )
                                     && workspace_index_is_fresh()
                                 {
@@ -2734,6 +2795,7 @@ impl LspServer {
                                 Some(uri),
                                 true,
                                 true,
+                                Some(&loaded_module),
                             ) && workspace_index_is_fresh()
                             {
                                 return Ok(Some(result));
@@ -2746,6 +2808,7 @@ impl LspServer {
                                     Some(uri),
                                     true,
                                     true,
+                                    Some(&loaded_module),
                                 )
                                 && workspace_index_is_fresh()
                             {
@@ -2758,6 +2821,7 @@ impl LspServer {
                                         coordinator.index(),
                                         package_name,
                                         true,
+                                        Some(&loaded_module),
                                     )
                                     && let Some(lsp_location) =
                                         crate::workspace_index::lsp_adapter::to_lsp_location(
@@ -2799,6 +2863,7 @@ impl LspServer {
                                         Some(uri),
                                         true,
                                         true,
+                                        Some(&loaded_module),
                                     ) && workspace_index_is_fresh()
                                     {
                                         return Ok(Some(result));
@@ -2811,6 +2876,7 @@ impl LspServer {
                                             Some(uri),
                                             true,
                                             true,
+                                            Some(&loaded_module),
                                         )
                                         && workspace_index_is_fresh()
                                     {
@@ -2823,6 +2889,7 @@ impl LspServer {
                                                 coordinator.index(),
                                                 current_package,
                                                 true,
+                                                Some(&loaded_module),
                                             )
                                             && let Some(lsp_location) =
                                                 crate::workspace_index::lsp_adapter::to_lsp_location(
@@ -2843,6 +2910,7 @@ impl LspServer {
                                     Some(uri),
                                     true,
                                     true,
+                                    Some(&loaded_module),
                                 )
                                 && workspace_index_is_fresh()
                             {
@@ -2988,6 +3056,7 @@ impl LspServer {
                                     Some(uri),
                                     true,
                                     false,
+                                    Some(&loaded_module),
                                 ) && workspace_index_is_fresh()
                                 {
                                     return Ok(Some(result));
@@ -3078,6 +3147,7 @@ impl LspServer {
                             let def_locations = find_symbol_key_definition_locations(
                                 workspace_index,
                                 &workspace_symbol_key,
+                                Some(&loaded_module),
                             );
                             if !def_locations.is_empty() {
                                 tracing::debug!(count = def_locations.len(), "found definition(s)");
@@ -3104,6 +3174,7 @@ impl LspServer {
                                     workspace_index,
                                     &import_source,
                                     &workspace_symbol_key.name,
+                                    Some(&loaded_module),
                                 )
                                 && let Some(lsp_location) =
                                     crate::workspace_index::lsp_adapter::to_lsp_location(
@@ -4223,12 +4294,12 @@ mod tests {
             };
             assert!(!index.find_defs(&key).is_empty(), "{case}: erased-kind lookup premise");
             assert_eq!(
-                find_workspace_definition_location(&index, "Caller", "PI").is_some(),
+                find_workspace_definition_location(&index, "Caller", "PI", None).is_some(),
                 callable,
                 "{case}"
             );
             assert_eq!(
-                !find_symbol_key_definition_locations(&index, &key).is_empty(),
+                !find_symbol_key_definition_locations(&index, &key, None).is_empty(),
                 callable,
                 "{case}"
             );
@@ -4458,6 +4529,7 @@ mod tests {
             server.index_coordinator.as_ref().ok_or("parent coordinator")?.index(),
             "Caller",
             "override",
+            None,
         )
         .and_then(|location| crate::workspace_index::lsp_adapter::to_lsp_location(&location))
         .ok_or("workspace-index Base ancestor target")?;
@@ -4985,10 +5057,18 @@ mod tests {
                     "premise: QName lookup erases Sub kind"
                 );
                 assert!(
-                    find_workspace_definition_location(coordinator.index(), "Other", "compute_0")
-                        .is_none()
+                    find_workspace_definition_location(
+                        coordinator.index(),
+                        "Other",
+                        "compute_0",
+                        None
+                    )
+                    .is_none()
                 );
-                assert!(find_symbol_key_definition_locations(coordinator.index(), &key).is_empty());
+                assert!(
+                    find_symbol_key_definition_locations(coordinator.index(), &key, None)
+                        .is_empty()
+                );
                 assert!(
                     lookup_workspace_definition(
                         Some(coordinator),
@@ -4997,6 +5077,7 @@ mod tests {
                         Some(&caller_uri),
                         true,
                         true,
+                        None
                     )
                     .is_none()
                 );
