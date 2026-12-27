@@ -3,7 +3,9 @@ component: Editor behavior
 kind: Fixed
 body: >-
   The debugger now reports the breakpoint and keeps the right stack frame when
-  a forked child process has printed part of a line just before the stop.
+  a forked child process has printed part of a line just before a debugger
+  prompt. Output printed between the prompt and the stop can still hide the
+  breakpoint.
 time: 2026-12-27T00:00:00Z
 custom:
   PR: "20016"
