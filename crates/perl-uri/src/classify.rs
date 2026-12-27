@@ -74,6 +74,14 @@ pub fn uri_key(uri: &str) -> String {
             value = local_file_uri_without_authority(&parsed);
         }
 
+        // One file can arrive spelled several ways: VS Code sends
+        // `file:///d%3A/pro%2Bj/x.pm`, while a URI built from the disk path
+        // reads `file:///D:/pro+j/x.pm`. Decode escapes that do not change
+        // which file is meant, so both spellings share one key (#20028).
+        if parsed.scheme() == "file" {
+            value = with_canonical_path_escapes(&value);
+        }
+
         if let Some(rest) = value.strip_prefix("file:///")
             && rest.len() > 1
             && (rest.as_bytes()[1] == b':' || rest.as_bytes()[1] == b'|')
@@ -126,6 +134,61 @@ pub(crate) fn normalize_legacy_windows_uri(uri: &str) -> Option<String> {
     let path = strip_localhost_authority(path).unwrap_or(path);
 
     normalize_windows_path_to_key(path).or_else(|| normalize_unc_path_to_key(path))
+}
+
+/// Rewrite the path escapes of a `file:` URI string into one canonical form.
+///
+/// A `%XX` escape is decoded when the byte is printable ASCII that `url`
+/// itself leaves literal in a path, so decoding cannot change which file the
+/// URI names. Escapes that do change it stay encoded: `/` and `\\` (path
+/// separators), `%`, `#` and `?` (they would start an escape, a fragment or a
+/// query), the other bytes of `URI_PATH_KEY_ENCODE_SET`, spaces, controls and
+/// non-ASCII bytes. `percent_encoding` does not expose set membership, so the
+/// list is spelled out; `canonical_escapes_keep_every_byte_the_key_set_encodes`
+/// checks it against the set.
+/// Kept escapes are written with upper-case hex, so `%2f` and `%2F` agree.
+/// The query and fragment are left as they are.
+fn with_canonical_path_escapes(uri: &str) -> String {
+    let path_end = uri.find(['?', '#']).unwrap_or(uri.len());
+    let (path, tail) = uri.split_at(path_end);
+    if !path.contains('%') {
+        return uri.to_string();
+    }
+
+    let bytes = path.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(uri.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(index + 1).and_then(|b| (*b as char).to_digit(16)),
+                bytes.get(index + 2).and_then(|b| (*b as char).to_digit(16)),
+            )
+        {
+            let decoded = (high * 16 + low) as u8;
+            if escape_is_meaningful(decoded) {
+                out.extend_from_slice(format!("%{decoded:02X}").as_bytes());
+            } else {
+                out.push(decoded);
+            }
+            index += 3;
+            continue;
+        }
+        out.push(byte);
+        index += 1;
+    }
+    // Only ASCII bytes were decoded, so the bytes stay valid UTF-8.
+    let mut canonical = String::from_utf8(out).unwrap_or_else(|_| path.to_string());
+    canonical.push_str(tail);
+    canonical
+}
+
+/// Whether decoding `%XX` for this byte could change the file a path names.
+fn escape_is_meaningful(byte: u8) -> bool {
+    !byte.is_ascii_graphic()
+        || matches!(byte, b'/' | b'\\')
+        || matches!(byte, b'"' | b'#' | b'%' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{' | b'}')
 }
 
 pub(crate) fn is_local_file_authority(host: Option<&str>) -> bool {
@@ -482,6 +545,69 @@ mod tests {
                 uri_key(&canonical_unc),
                 "legacy and canonical UNC spellings disagree on byte {byte:#04x}"
             );
+        }
+    }
+
+    /// VS Code escapes characters that the disk-path spelling leaves literal,
+    /// so the two must share a key or one file is indexed twice (#20028).
+    #[test]
+    fn escaped_and_literal_spellings_of_one_file_share_a_key() {
+        let same = [
+            ("file:///tmp/pro%2Bj/lib/Lib.pm", "file:///tmp/pro+j/lib/Lib.pm"),
+            ("file:///d%3A/work/caller.pl", "file:///D:/work/caller.pl"),
+            ("file:///c%3a/work/caller.pl", "file:///c:/work/caller.pl"),
+            ("file:///tmp/a%40b%3Dc%2Cd%26e%24f/x.pl", "file:///tmp/a@b=c,d&e$f/x.pl"),
+            ("file:///tmp/%7Euser/%28x%29/x.pl", "file:///tmp/~user/(x)/x.pl"),
+            ("file://localhost/tmp/pro%2bj/x.pl", "file:///tmp/pro+j/x.pl"),
+            ("file:///tmp/sp%20ace/x.pl", "file:///tmp/sp ace/x.pl"),
+            ("file:///tmp/%e2%82%ac/x.pl", "file:///tmp/%E2%82%AC/x.pl"),
+        ];
+        for (escaped, literal) in same {
+            assert_eq!(uri_key(escaped), uri_key(literal), "{escaped} vs {literal}");
+            assert_eq!(uri_key(&uri_key(escaped)), uri_key(escaped), "{escaped} is not idempotent");
+        }
+        assert_eq!(uri_key("file:///d%3A/work/caller.pl"), "file:///d:/work/caller.pl");
+    }
+
+    /// Escapes that change which file is meant must survive the key.
+    #[test]
+    fn escapes_that_change_the_file_stay_encoded() {
+        let different = [
+            ("file:///tmp/a%2Fb.pl", "file:///tmp/a/b.pl"),
+            ("file:///tmp/a%5Cb.pl", "file:///tmp/a/b.pl"),
+            ("file:///tmp/a%2525b.pl", "file:///tmp/a%25b.pl"),
+            ("file:///tmp/a%23b.pl", "file:///tmp/a"),
+            ("file:///tmp/a%3Fb.pl", "file:///tmp/a"),
+        ];
+        for (escaped, other) in different {
+            assert_ne!(uri_key(escaped), uri_key(other), "{escaped} merged with {other}");
+        }
+        assert_eq!(uri_key("file:///tmp/a%2fb.pl"), "file:///tmp/a%2Fb.pl");
+        assert_eq!(uri_key("file:///tmp/a%25b.pl"), "file:///tmp/a%25b.pl");
+        assert_eq!(uri_key("file:///tmp/a%23b.pl"), "file:///tmp/a%23b.pl");
+        assert_eq!(uri_key("file:///tmp/a%3fb.pl"), "file:///tmp/a%3Fb.pl");
+        // Only `file:` paths are rewritten; other schemes keep their escapes.
+        assert_eq!(uri_key("untitled:Untitled%2B1"), "untitled:Untitled%2B1");
+        assert_eq!(uri_key("https://example.com/a%2Bb"), "https://example.com/a%2Bb");
+        // The query and fragment are not part of the path.
+        assert_eq!(uri_key("file:///tmp/a.pl?x%2By#y%2Bz"), "file:///tmp/a.pl?x%2By#y%2Bz");
+    }
+
+    /// For every ASCII byte, the escaped spelling and the spelling `url`
+    /// builds from the literal byte share a key, unless the byte is one whose
+    /// escape changes the path. This ties the spelled-out list in
+    /// `escape_is_meaningful` to the bytes `url` itself encodes.
+    #[test]
+    fn canonical_escapes_keep_every_byte_the_key_set_encodes() {
+        for byte in 0u8..=0x7f {
+            let ch = byte as char;
+            let escaped = uri_key(&format!("file:///tmp/foo%{byte:02X}bar.pl"));
+            if matches!(ch, '/' | '\\' | '%' | '#' | '?') || !ch.is_ascii_graphic() {
+                assert!(escaped.contains(&format!("%{byte:02X}")), "byte {byte:#04x}: {escaped}");
+                continue;
+            }
+            let literal = uri_key(&format!("file:///tmp/foo{ch}bar.pl"));
+            assert_eq!(escaped, literal, "byte {byte:#04x}");
         }
     }
 
