@@ -408,6 +408,9 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
 
     // Token-spanned literals (regex, qw, format bodies, ...).
     let mut after_bareword = None;
+    let mut after_arrow = false;
+    // Quoted text, in which `<<` opens nothing.
+    let mut quoted = Vec::new();
     let mut stream = perl_parser_core::TokenStream::new(source);
     loop {
         match stream.next() {
@@ -425,7 +428,19 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
                     let end_line = line_of(token.end() + length);
                     lines.extend(line_of(token.start()) + 1..=end_line);
                 }
-                after_bareword = is_bareword(&token).then_some(token.end());
+                // A method name takes no argument without parentheses, so a
+                // `/` after it divides.
+                after_bareword = (is_bareword(&token) && !after_arrow).then_some(token.end());
+                after_arrow = token.kind() == TokenKind::Arrow;
+                if matches!(
+                    token.kind(),
+                    TokenKind::String | TokenKind::QuoteSingle | TokenKind::QuoteDouble
+                ) && !token.text.starts_with("<<")
+                    // `"@{[<<EOT]}"` does open a heredoc.
+                    && !token.text.contains('{')
+                {
+                    quoted.push(token.start()..token.end());
+                }
                 if matches!(
                     token.kind(),
                     TokenKind::Regex
@@ -457,6 +472,7 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
     let mut in_format = false;
     let mut heredoc_queue: std::collections::VecDeque<(String, bool)> =
         std::collections::VecDeque::new();
+    let mut opened_heredoc = false;
     for (index, raw_line) in source.split_inclusive('\n').enumerate() {
         let (body, _) = split_line_ending(raw_line);
         let trimmed = body.trim_start();
@@ -504,7 +520,14 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
         // must not suppress formatting of later code. Real heredoc bodies
         // are also covered by HeredocBody tokens above.
         if !trimmed.starts_with('#') {
-            heredoc_queue.extend(heredoc_openers(body));
+            // Heredoc text can confuse the lexer about later quotes, so its
+            // strings are only trusted up to the first heredoc.
+            let is_quoted = |column: usize| {
+                let offset = line_starts[index] + column;
+                !opened_heredoc && quoted.iter().any(|range| range.contains(&offset))
+            };
+            heredoc_queue.extend(heredoc_openers(body, is_quoted));
+            opened_heredoc |= !heredoc_queue.is_empty();
         }
     }
     lines
@@ -514,13 +537,17 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
 /// `(terminator, indented)` pairs.
 ///
 /// A quoted terminator can hold any text, and none at all: `<<"--"`, `<<""`.
-/// Text that only looks like an opener is reported too, which preserves more
-/// lines than needed but never too few.
-fn heredoc_openers(line: &str) -> Vec<(String, bool)> {
+/// `is_quoted` tells whether a column lies in quoted text, where `<<` is not an
+/// opener. Other text that only looks like one is reported too, which preserves
+/// more lines than needed but never too few.
+fn heredoc_openers(line: &str, is_quoted: impl Fn(usize) -> bool) -> Vec<(String, bool)> {
     let mut openers = Vec::new();
     let mut rest = line;
     while let Some((_, after_marker)) = rest.split_once("<<") {
         rest = after_marker;
+        if is_quoted(line.len() - after_marker.len() - "<<".len()) {
+            continue;
+        }
         let after_space = after_marker.trim_start();
         let (indented, marker) = match after_space.strip_prefix('~') {
             Some(stripped) => (true, stripped.trim_start()),
@@ -599,23 +626,25 @@ fn newline_line_starts(source: &str) -> Vec<usize> {
     std::iter::once(0).chain(source.match_indices('\n').map(|(index, _)| index + 1)).collect()
 }
 
-/// Whether a `{` after a token of this kind opens a hash or a subscript, so
-/// that its `}` ends an expression and not a statement.
+/// Whether a `{` after this token opens a hash or a subscript, so that its `}`
+/// ends an expression and not a statement.
 ///
 /// Tokens alone do not settle every brace. The others count as blocks.
-fn opens_expression_brace(previous: perl_parser_core::TokenKind) -> bool {
+fn opens_expression_brace(previous: &perl_parser_core::Token) -> bool {
     use perl_parser_core::TokenKind;
 
-    matches!(
-        previous,
-        TokenKind::Return
-            | TokenKind::Assign
-            | TokenKind::Comma
-            | TokenKind::FatArrow
-            | TokenKind::Arrow
-            | TokenKind::LeftParen
-            | TokenKind::LeftBracket
-    )
+    previous.text.starts_with('$')
+        || matches!(
+            previous.kind(),
+            TokenKind::Return
+                | TokenKind::Assign
+                | TokenKind::Comma
+                | TokenKind::FatArrow
+                | TokenKind::Arrow
+                | TokenKind::LeftParen
+                | TokenKind::LeftBracket
+                | TokenKind::RightBracket
+        )
 }
 
 /// The [`LineStatement`] of every line that is not [`LineStatement::Whole`].
@@ -639,8 +668,8 @@ pub(super) fn line_statements(
 
     let mut statements = std::collections::HashMap::new();
     let mut stream = perl_parser_core::TokenStream::new(source);
-    // The kind and line of the last token, and whether a statement ends there.
-    let mut previous: Option<(TokenKind, usize, bool)> = None;
+    // The last token, its line, and whether a statement ends there.
+    let mut previous: Option<(perl_parser_core::Token, usize, bool)> = None;
     // For every open `{`, whether it belongs to an expression.
     let mut expression_braces = Vec::new();
     while let Ok(token) = stream.next() {
@@ -648,29 +677,30 @@ pub(super) fn line_statements(
             break;
         }
         let line = line_of(token.start());
-        if let Some((_, previous_line, false)) = previous
-            && previous_line != line
+        if let Some((_, previous_line, false)) = &previous
+            && *previous_line != line
         {
             if token.kind() == TokenKind::RightBrace {
-                statements.entry(previous_line).or_insert(LineStatement::Unterminated);
+                statements.entry(*previous_line).or_insert(LineStatement::Unterminated);
             } else {
                 statements.insert(line, LineStatement::Continued);
             }
         }
         let closes_expression = match token.kind() {
             TokenKind::LeftBrace => {
-                expression_braces
-                    .push(previous.is_some_and(|(kind, ..)| opens_expression_brace(kind)));
+                // `}{` chains subscripts only after another expression.
+                expression_braces.push(previous.as_ref().is_some_and(|(token, _, ends)| {
+                    opens_expression_brace(token)
+                        || (token.kind() == TokenKind::RightBrace && !ends)
+                }));
                 false
             }
             TokenKind::RightBrace => expression_braces.pop().unwrap_or(false),
             _ => false,
         };
-        previous = Some((
-            token.kind(),
-            line_of(token.end().saturating_sub(1).max(token.start())),
-            ends_statement(token.kind()) && !closes_expression,
-        ));
+        let end_line = line_of(token.end().saturating_sub(1).max(token.start()));
+        let ends_here = ends_statement(token.kind()) && !closes_expression;
+        previous = Some((token, end_line, ends_here));
     }
     statements
 }
@@ -983,7 +1013,7 @@ pub(super) fn is_rendered_block_boundary_line(line: &str, config: &FormatConfig)
         TokenKind::Sub => true,
         // A condition header must carry a condition the renderer itself could
         // have accepted: endpoint lexability alone would also admit
-        // multi-operator conditions `format_simple_condition_tokens` refuses.
+        // conditions `format_simple_condition_tokens` refuses, such as ternaries.
         TokenKind::If | TokenKind::Unless | TokenKind::While | TokenKind::Until => {
             rendered_condition_header_is_supported(&tokens[1..], config)
         }
@@ -2017,16 +2047,12 @@ fn may_read_as_indirect_object(tokens: &[perl_parser_core::Token], first: usize)
 
     let after_first = match format_variable_tokens(tokens, first) {
         Some((_, next_index)) => next_index,
-        None if tokens.get(first).is_some_and(|token| token.kind() == TokenKind::Identifier) => {
-            first + 1
-        }
+        None if tokens.get(first).is_some_and(is_bareword) => first + 1,
         None => return false,
     };
-    let (Some(argument), Some(next)) = (tokens.get(after_first - 1), tokens.get(after_first))
-    else {
-        return false;
-    };
-    let opens_apart = next.kind() == TokenKind::LeftParen && argument.end() != next.start();
+    let opens_apart = tokens.get(after_first).is_some_and(|next| {
+        next.kind() == TokenKind::LeftParen && next.start() != tokens[after_first - 1].end()
+    });
     opens_apart || operator_may_start_term(tokens, after_first)
 }
 
@@ -2052,8 +2078,12 @@ fn operator_may_start_term(tokens: &[perl_parser_core::Token], index: usize) -> 
     if operator.kind() == TokenKind::Dot {
         return touches_operand && operand.kind() == TokenKind::Number;
     }
+    // `print OUT-e` prints the file test `-e` to `OUT`.
+    let is_file_test = operator.kind() == TokenKind::Minus
+        && is_bareword(operand)
+        && operand.text.chars().count() == 1;
     touches_operand
-        && tokens[index - 1].end() != operator.start()
+        && (is_file_test || tokens[index - 1].end() != operator.start())
         && simple_binary_operator_text(operator).is_some()
 }
 
@@ -2326,7 +2356,9 @@ fn format_simple_assignment_clause(
 ) -> Option<String> {
     use perl_parser_core::TokenKind;
 
-    let (variable, next_index) = format_variable_tokens(tokens, start)?;
+    let target_config = FormatConfig { line_width: u32::MAX, ..config.clone() };
+    let (variable, next_index) = format_simple_access_tokens(tokens, start, &target_config, 0)
+        .or_else(|| format_variable_tokens(tokens, start))?;
     if tokens.get(next_index)?.kind() != TokenKind::Assign {
         return None;
     }
@@ -2353,7 +2385,8 @@ fn format_simple_expression_statement_tokens(
     }
 
     let semicolon_index = tokens.len() - 1;
-    let (call, next_index) = format_simple_call_tokens(tokens, 0, config, 0)?;
+    let (call, next_index) = format_simple_call_tokens(tokens, 0, config, 0)
+        .or_else(|| format_simple_access_tokens(tokens, 0, config, 0))?;
     (next_index == semicolon_index).then(|| format!("{call};"))
 }
 
@@ -2380,27 +2413,37 @@ fn format_simple_expression_tokens(
     config: &FormatConfig,
     start_column: usize,
 ) -> Option<String> {
+    use perl_parser_core::TokenKind;
+
     if let Some(formatted) = format_list_operator_expression_tokens(tokens, start, end, config) {
         return Some(formatted);
     }
 
-    let (left, next_index) = format_simple_atom_tokens(tokens, start, config, start_column)?;
-    if next_index == end {
-        return Some(left);
+    // Operators keep their order, so the layout needs no precedence.
+    let (mut formatted, mut index) =
+        format_simple_atom_tokens(tokens, start, config, start_column)?;
+    if index < end && config.line_width != u32::MAX {
+        // An operator chain has no break points of its own. Breaking inside
+        // one of its operands would only scatter it, so keep it on one line.
+        let config = FormatConfig { line_width: u32::MAX, ..config.clone() };
+        return format_simple_expression_tokens(tokens, start, end, &config, start_column);
     }
-
-    // `foo -1` calls the sub `foo` with `-1`; `foo - 1` subtracts.
-    if next_index == start + 1
-        && is_bareword(&tokens[start])
-        && operator_may_start_term(tokens, next_index)
-    {
-        return None;
+    let mut operand_start = start;
+    while index < end {
+        if index == operand_start + 1
+            && is_bareword(&tokens[operand_start])
+            && (tokens[index].kind() == TokenKind::Slash || operator_may_start_term(tokens, index))
+        {
+            return None;
+        }
+        let operator = simple_binary_operator_text(&tokens[index])?;
+        operand_start = index + 1;
+        let (operand, next_index) =
+            format_simple_atom_tokens(tokens, operand_start, config, start_column)?;
+        formatted.push_str(&format!(" {operator} {operand}"));
+        index = next_index;
     }
-    let operator = simple_binary_operator_text(tokens.get(next_index)?)?;
-    let right_column = advance_column(start_column, &left) + operator.chars().count() + 2;
-    let (right, final_index) =
-        format_simple_atom_tokens(tokens, next_index + 1, config, right_column)?;
-    (final_index == end).then(|| format!("{left} {operator} {right}"))
+    (index == end).then_some(formatted)
 }
 
 /// Index of the delimiter closing the one at `open`, counting every bracket
@@ -2551,10 +2594,8 @@ fn format_simple_atom_tokens(
     config: &FormatConfig,
     start_column: usize,
 ) -> Option<(String, usize)> {
-    if let Some((method_call, next_index)) =
-        format_simple_method_call_tokens(tokens, start, config, start_column)
-    {
-        return Some((method_call, next_index));
+    if let Some(access) = format_simple_access_tokens(tokens, start, config, start_column) {
+        return Some(access);
     }
 
     if let Some((variable, next_index)) = format_variable_tokens(tokens, start) {
@@ -2581,7 +2622,12 @@ fn format_simple_atom_tokens(
     Some((value.to_string(), start + 1))
 }
 
-fn format_simple_method_call_tokens(
+/// Format a variable or class name with the subscripts and method calls that
+/// follow it: `$h{a}`, `$r->{x}[0]`, `$self->name`, `Foo->new($x)->run`.
+///
+/// Returns None when nothing follows. A subscript written apart from its
+/// variable (`$h {a}`) is refused, because after `print` it reads differently.
+fn format_simple_access_tokens(
     tokens: &[perl_parser_core::Token],
     start: usize,
     config: &FormatConfig,
@@ -2589,45 +2635,78 @@ fn format_simple_method_call_tokens(
 ) -> Option<(String, usize)> {
     use perl_parser_core::TokenKind;
 
-    let (mut expression, mut index) = format_variable_tokens(tokens, start)?;
-    let mut saw_method = false;
-
-    loop {
-        if tokens.get(index)?.kind() != TokenKind::Arrow {
-            break;
+    let variable = format_variable_tokens(tokens, start);
+    let is_variable = variable.is_some();
+    let (mut expression, mut index) = match variable {
+        Some(variable) => variable,
+        None => {
+            let name = tokens.get(start)?;
+            if name.kind() != TokenKind::Identifier {
+                return None;
+            }
+            (name.text.to_string(), start + 1)
         }
-        let (method_call, next_index) =
-            format_simple_method_call_segment(tokens, index, &expression, config, start_column)?;
-        expression = method_call;
-        index = next_index;
-        saw_method = true;
-    }
+    };
+    let receiver_end = index;
 
-    saw_method.then_some((expression, index))
+    while let Some(next) = tokens.get(index) {
+        match next.kind() {
+            TokenKind::LeftBracket | TokenKind::LeftBrace
+                if (is_variable || index > receiver_end)
+                    && tokens[index - 1].end() == next.start() =>
+            {
+                index = push_simple_subscript(&mut expression, tokens, index, config)?;
+            }
+            TokenKind::Arrow => {
+                expression.push_str("->");
+                let selector = tokens.get(index + 1)?;
+                index = match selector.kind() {
+                    TokenKind::LeftBracket | TokenKind::LeftBrace => {
+                        push_simple_subscript(&mut expression, tokens, index + 1, config)?
+                    }
+                    TokenKind::Identifier => {
+                        expression.push_str(&selector.text);
+                        if tokens.get(index + 2).map(|token| token.kind())
+                            == Some(TokenKind::LeftParen)
+                        {
+                            expression.push('(');
+                            let (call, next_index) = format_simple_delimited_tokens(
+                                tokens,
+                                index + 2,
+                                &expression,
+                                config,
+                                start_column,
+                            )?;
+                            expression = call;
+                            next_index
+                        } else {
+                            index + 2
+                        }
+                    }
+                    _ => return None,
+                };
+            }
+            _ => break,
+        }
+    }
+    (index > receiver_end).then_some((expression, index))
 }
 
-fn format_simple_method_call_segment(
+/// Append the `[...]` or `{...}` opening at `open` to `expression`, on one
+/// line, and return the index after it.
+fn push_simple_subscript(
+    expression: &mut String,
     tokens: &[perl_parser_core::Token],
-    arrow_index: usize,
-    receiver: &str,
+    open: usize,
     config: &FormatConfig,
-    start_column: usize,
-) -> Option<(String, usize)> {
-    use perl_parser_core::TokenKind;
-
-    if tokens.get(arrow_index)?.kind() != TokenKind::Arrow {
-        return None;
-    }
-
-    let method = tokens.get(arrow_index + 1)?;
-    if method.kind() != TokenKind::Identifier
-        || tokens.get(arrow_index + 2)?.kind() != TokenKind::LeftParen
-    {
-        return None;
-    }
-
-    let open = format!("{receiver}->{}(", method.text);
-    format_simple_delimited_tokens(tokens, arrow_index + 2, &open, config, start_column)
+) -> Option<usize> {
+    let close = matching_close(tokens, open)?;
+    let config = FormatConfig { line_width: u32::MAX, ..config.clone() };
+    let items = format_simple_items(tokens, open + 1, close, &config, 0)?;
+    expression.push_str(&tokens[open].text);
+    expression.push_str(&items.join(", "));
+    expression.push_str(&tokens[close].text);
+    Some(close + 1)
 }
 
 fn format_simple_call_tokens(
@@ -2791,6 +2870,7 @@ fn simple_binary_operator_text(token: &perl_parser_core::Token) -> Option<&str> 
         TokenKind::Plus
             | TokenKind::Minus
             | TokenKind::Star
+            | TokenKind::Slash
             | TokenKind::Percent
             | TokenKind::Dot
             | TokenKind::Equal
@@ -3014,7 +3094,7 @@ fn is_pod_start(trimmed_line: &str) -> bool {
 }
 
 fn contains_likely_heredoc_start(line: &str) -> bool {
-    !heredoc_openers(line).is_empty()
+    !heredoc_openers(line, |_| false).is_empty()
 }
 
 fn is_format_declaration_start(trimmed_line: &str) -> bool {

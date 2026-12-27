@@ -1363,7 +1363,9 @@ fn native_formatter_leaves_a_comment_aligned_after_a_canonical_header() {
 fn native_formatter_still_refuses_list_operator_forms_it_cannot_lay_out() {
     let sources = [
         "my @a = map {my $y=$_;$y} @x;\n",
-        "my @a = map {$_->{name}} @x;\n",
+        "my $x = $y ? 1 : 2;\n",
+        "my $x = $h{-key};\n",
+        "print $fh {a};\n",
         "my @a = (1,2,);\n",
         "my @s = sort   by_num @x;\n",
     ];
@@ -1499,4 +1501,83 @@ fn native_formatter_leaves_a_possible_pattern_after_a_sub_name_alone() {
     let source = format!("{pattern}$y=2;\n");
     let result = NativeFormatter::new().format_document(&source, &FormatConfig::default());
     assert_eq!(result.formatted, format!("{pattern}$y = 2;\n"));
+}
+
+#[test]
+fn native_formatter_formats_element_access_and_operator_chains() {
+    let cases = [
+        ("$h{a}=1;\n", "$h{a} = 1;\n"),
+        ("my $v=$r->{x}[0]{ 'k' };\n", "my $v = $r->{x}[0]{'k'};\n"),
+        ("$self->{n}=$self->{n}+1;\n", "$self->{n} = $self->{n} + 1;\n"),
+        ("my $t=$x+$y*2-1;\n", "my $t = $x + $y * 2 - 1;\n"),
+        ("my $half=$x/2;\n", "my $half = $x / 2;\n"),
+        ("$self->run($a,k=>$c->{d});\n", "$self->run($a, k => $c->{d});\n"),
+        ("my $o=Foo::Bar->new(n=>1)->build;\n", "my $o = Foo::Bar->new(n => 1)->build;\n"),
+        (
+            "my @s=sort {$h{$a}<=>$h{$b}} keys %h;\n",
+            "my @s = sort { $h{$a} <=> $h{$b} } keys %h;\n",
+        ),
+        (
+            "if($x->{a}&&$y[0]||$z){return $x->name}\n",
+            "if ($x->{a} && $y[0] || $z) {\n    return $x->name\n}\n",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(format_to_fixed_point(source, &FormatConfig::default()), expected);
+    }
+}
+
+#[test]
+fn native_formatter_does_not_turn_a_bareword_argument_into_an_operator() {
+    // `foo` may be a declared sub, whose argument starts at `/`, `.5`, or `-1`.
+    for statement in [
+        "my $v=foo /x/i;",
+        "return foo /x/i;",
+        "$h{a}=foo .5;",
+        "$self->run(foo /x/i);",
+        "my $v=1+foo /x/i;",
+        "my $v=foo -1;",
+    ] {
+        let source = format!("sub foo;\n{statement}\n");
+        let result = NativeFormatter::new().format_document(&source, &FormatConfig::default());
+        assert_eq!(result.formatted, source);
+    }
+}
+
+#[test]
+fn native_formatter_does_not_break_inside_an_operator_chain() {
+    let config = FormatConfig { line_width: 30, ..FormatConfig::default() };
+    assert_eq!(
+        format_to_fixed_point("my $total=$self->alpha($one,$two)+$self->beta($x)+1;\n", &config),
+        "my $total = $self->alpha($one, $two) + $self->beta($x) + 1;\n"
+    );
+}
+
+#[test]
+fn native_formatter_does_not_respace_a_file_test() {
+    for source in ["print OUT-e;\n", "print $fh-e;\n", "my $x = foo-e;\n"] {
+        let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
+        assert_eq!(result.formatted, source);
+    }
+}
+
+#[test]
+fn native_formatter_formats_after_text_that_only_resembles_a_literal() {
+    for (source, expected) in [
+        ("print \"<<\", $x, \"\\n\";\n$y=1;\n", "print \"<<\", $x, \"\\n\";\n$y = 1;\n"),
+        ("$a = 'x <<EOT';\n$y=1;\n", "$a = 'x <<EOT';\n$y = 1;\n"),
+        (
+            "sub f {\n    $n = $x->size /2;\n    $y=1;\n}\n$z = '/';\n",
+            "sub f {\n    $n = $x->size / 2;\n    $y = 1;\n}\n$z = '/';\n",
+        ),
+    ] {
+        assert_eq!(format_to_fixed_point(source, &FormatConfig::default()), expected);
+    }
+}
+
+#[test]
+fn native_formatter_keeps_heredoc_text_opened_inside_a_string() {
+    let source = "my $t = \"@{[<<EOT]}\";\n$a=1;\nEOT\n";
+    let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
+    assert_eq!(result.formatted, source);
 }
