@@ -359,6 +359,66 @@ fn contributing_md_documents_public_api_workflow() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+/// Concurrent runs can compare different surfaces for the same crate.
+/// Pin the allocation and cleanup to the owning recipe, including failure exits.
+#[test]
+fn public_api_intermediates_belong_to_the_recipe_and_crate()
+-> Result<(), Box<dyn std::error::Error>> {
+    let justfile = fs::read_to_string(project_root().join("justfile"))?.replace("\r\n", "\n");
+    // Count both writes and reads. A single shared operand can feed a
+    // concurrent job's results into an otherwise isolated comparison.
+    for (recipe, files) in [
+        (
+            "public-api-check",
+            [("raw", 2), ("err", 2), ("current", 3), ("baseline", 5), ("diff", 2)].as_slice(),
+        ),
+        ("public-api-baselines-canonical", &[("canonical", 4)]),
+        ("public-api-update", &[("raw", 2), ("err", 2), ("new-baseline", 3)]),
+    ] {
+        let marker = format!("\n{recipe}:\n");
+        let body = justfile
+            .split_once(&marker)
+            .and_then(|(_, tail)| tail.split_once("\n\n"))
+            .map(|(body, _)| body)
+            .ok_or_else(|| format!("missing public API recipe {recipe}"))?;
+        let mut lines = body.lines().map(str::trim);
+        let start = [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            r#"api_work="$(mktemp -d)""#,
+            r#"trap 'rm -rf -- "$api_work"' EXIT"#,
+        ];
+        if !lines.by_ref().take(start.len()).eq(start) || body.contains("/tmp/") {
+            return Err(format!("{recipe} must own and clean up its temporary directory").into());
+        }
+        let loop_body = body
+            .split_once("for crate in $crates; do\n")
+            .map(|(_, rest)| rest.trim_start())
+            .ok_or_else(|| format!("missing crate loop in {recipe}"))?;
+        if !loop_body.starts_with(r#"api_crate="$(mktemp -d "$api_work/crate.XXXXXXXX")""#) {
+            return Err(format!(
+                "{recipe} must isolate each crate under its own temporary directory"
+            )
+            .into());
+        }
+        for &(file, expected) in files {
+            let operand = format!(r#""${{api_crate}}/{file}.txt""#);
+            let observed = loop_body
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .map(|line| line.matches(&operand).count())
+                .sum::<usize>();
+            if observed != expected {
+                return Err(format!(
+                    "{recipe} needs {expected} uses of private operand {operand}, found {observed}"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Test G (regression guard): public-api-check script body has correct hard-fail behaviour
 ///
 /// Specifically verifies:
@@ -392,12 +452,11 @@ fn public_api_check_script_has_correct_fail_semantics() -> Result<(), Box<dyn st
 
     // One filter, one owner (#15634): the check recipe must not restate the
     // surface filter; it delegates to the shared _public-api-filter helper.
-    assert!(
-        check_body.contains(
-            "just _public-api-filter \"/tmp/${crate}-raw.txt\" \"/tmp/${crate}-current.txt\""
-        ),
-        "public-api-check must derive the guarded surface via the shared _public-api-filter helper (#15634)"
-    );
+    if !check_body
+        .contains(r#"just _public-api-filter "${api_crate}/raw.txt" "${api_crate}/current.txt""#)
+    {
+        return Err("public-api-check must use the shared filter on its private inputs".into());
+    }
     assert!(
         !check_body.contains("grep \"^pub \"") && !check_body.contains("grep '^pub '"),
         "public-api-check must not restate the surface filter; _public-api-filter owns it (#15634)"
@@ -412,6 +471,13 @@ fn public_api_check_script_has_correct_fail_semantics() -> Result<(), Box<dyn st
         .split("\n# Check public API surface")
         .next()
         .ok_or("Could not delimit _public-api-filter recipe body")?;
+
+    if !filter_body.contains("grep -E -- ")
+        || !filter_body.contains("{{quote(raw)}}")
+        || !filter_body.contains("{{quote(out)}}")
+    {
+        return Err("public API filter paths must survive shell metacharacters literally".into());
+    }
 
     // The filter invocation must have '|| true' to avoid aborting the loop when
     // cargo-public-api produces empty output (e.g., due to a compile error silenced
@@ -1016,34 +1082,21 @@ fn public_api_check_normalizes_both_sides_of_the_diff() -> Result<(), Box<dyn st
         .and_then(|rest| rest.split("\npublic-api-update:").next())
         .ok_or("Could not find the public-api-check recipe body")?;
 
-    assert!(
-        recipe.contains(r#"just _public-api-filter "$BASELINE""#),
-        "public-api-check must pass the committed baseline through _public-api-filter; \
-         diffing a raw baseline against a normalized surface reports a toolchain \
-         rendering change as an API change (#16117)"
-    );
-
-    let diffs_normalized_baseline =
-        recipe.lines().any(|line| line.contains("diff -u") && line.contains("-baseline.txt"));
-    assert!(
-        diffs_normalized_baseline,
-        "public-api-check must diff the normalized baseline, not $BASELINE directly (#16117)"
-    );
-
-    // Normalizing the stored side routes it through the filter's `grep` stage
-    // too, so any committed line that is not a guarded public item -- a
-    // conflict marker, a stray comment, a truncated body -- is dropped from
-    // the comparison rather than showing up as a `-`. Compared raw, that
-    // corruption reddened the gate. This guard is what keeps #16117 from
-    // trading a phantom-red class for a silent blind spot (#16119).
-    let guards_canonical_form =
-        recipe.lines().any(|line| line.contains("cmp -s") && line.contains(r#""$BASELINE""#));
-    assert!(
-        guards_canonical_form,
-        "public-api-check must reject a committed baseline the filter would alter; \
-         without it a corrupted baseline is silently filtered out of the diff and the \
-         gate passes where a raw comparison would have failed (#16119)"
-    );
+    let filter = r#"just _public-api-filter "$BASELINE" "${api_crate}/baseline.txt""#;
+    let compare = r#"if ! cmp -s "$BASELINE" "${api_crate}/baseline.txt"; then"#;
+    let diff = r#"if ! diff -u "${api_crate}/baseline.txt" "${api_crate}/current.txt" > "${api_crate}/diff.txt" 2>&1; then"#;
+    let mut lines = recipe.lines().map(str::trim);
+    if !lines.any(|line| line == filter) {
+        return Err("public-api-check must normalize the committed baseline (#16117)".into());
+    }
+    // Reject committed items the filter dropped before comparing the two
+    // normalized surfaces. Otherwise a malformed baseline can pass (#16119).
+    if !lines.any(|line| line == compare) {
+        return Err("public-api-check must reject a noncanonical baseline (#16119)".into());
+    }
+    if !lines.any(|line| line == diff) {
+        return Err("public-api-check must compare both normalized surfaces (#16117)".into());
+    }
 
     Ok(())
 }

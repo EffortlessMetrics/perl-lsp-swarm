@@ -66,8 +66,10 @@ impl DiagnosticDebouncer {
         let worker_pending_count = Arc::clone(&pending_count);
         let clean_exit = Arc::new(AtomicBool::new(false));
         let worker_clean_exit = Arc::clone(&clean_exit);
-        let worker_handle =
-            match thread::Builder::new().name("diag-debounce".into()).spawn(move || {
+        let worker_handle = match thread::Builder::new()
+            .name("diag-debounce".into())
+            .stack_size(super::ANALYSIS_STACK_BYTES)
+            .spawn(move || {
                 worker_loop(rx, interval, publish_fn, worker_pending_count);
                 // Only reached on an orderly return. A panic inside
                 // `publish_fn` unwinds past this, leaving the flag false,
@@ -75,12 +77,12 @@ impl DiagnosticDebouncer {
                 // worker that died (#10024).
                 worker_clean_exit.store(true, Ordering::SeqCst);
             }) {
-                Ok(handle) => Some(handle),
-                Err(e) => {
-                    tracing::error!(error = %e, "diagnostic debounce thread spawn failed");
-                    None
-                }
-            };
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                tracing::error!(error = %e, "diagnostic debounce thread spawn failed");
+                None
+            }
+        };
         let operational = worker_handle.is_some();
         Self { tx, worker_handle, pending_count, operational, clean_exit }
     }

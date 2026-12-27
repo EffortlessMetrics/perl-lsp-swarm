@@ -1,6 +1,25 @@
 //! Diagnostics provider for Perl code
 //!
 //! This module provides the core diagnostic generation functionality.
+//!
+//! # LSP Workflow Integration
+//!
+//! Runs in the Analyze stage: it takes the tree and errors from Parse, and can
+//! consult the workspace Index through [`SemanticQueries`] for cross-file facts.
+//!
+//! # Client capability requirements
+//!
+//! None here. This provider returns byte-offset [`Diagnostic`] values; the server
+//! converts them to the LSP protocol for the push or pull diagnostics capability
+//! the client supports.
+//!
+//! # Usage Examples
+//!
+//! See [`DiagnosticsProvider::get_diagnostics`] for a compiled example:
+//!
+//! ```rust,ignore
+//! let found = DiagnosticsProvider::new().get_diagnostics(&ast, &errors, source, None);
+//! ```
 
 use std::path::Path;
 use std::sync::Arc;
@@ -19,6 +38,7 @@ use super::lints::common_mistakes::check_common_mistakes;
 use super::lints::deprecated::check_deprecated_syntax;
 use super::lints::duplicate_hash_keys::check_duplicate_hash_keys;
 use super::lints::eval_error_flow::check_eval_error_flow;
+use super::lints::feature_providers::FeatureProviders;
 use super::lints::ffi_checklib::check_ffi_checklib;
 use super::lints::goto_label::check_goto_labels;
 use super::lints::loop_control_label::check_loop_control_labels;
@@ -145,6 +165,14 @@ impl DiagnosticsProvider {
     /// Source text is supplied per call to [`Self::get_diagnostics`] and related
     /// methods; it is not stored on the provider to avoid an extra full-document
     /// allocation on every diagnostic publish (#5053).
+    ///
+    /// # Returns
+    ///
+    /// A provider with no retained regex analysis.
+    ///
+    /// # Examples
+    ///
+    /// See [`Self::get_diagnostics`] for a complete call.
     pub fn new() -> Self {
         Self { regex_analysis: None }
     }
@@ -159,6 +187,20 @@ impl DiagnosticsProvider {
     ///
     /// Without a table the provider keeps its previous behavior exactly: regex
     /// findings arrive only as parser errors and as the AST-flag embedded-code lint.
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - Regex analysis the parser retained for the document.
+    ///
+    /// # Returns
+    ///
+    /// This provider, publishing regex findings from `table` when it is current.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// let provider = DiagnosticsProvider::new().with_regex_analysis(snapshot_table);
+    /// ```
     #[must_use]
     pub fn with_regex_analysis(mut self, table: Arc<RegexAnalysisTable>) -> Self {
         self.regex_analysis = Some(table);
@@ -187,6 +229,36 @@ impl DiagnosticsProvider {
     /// (PL701). When `Some`, it is called with a bare module name and should return
     /// `true` if the module is resolvable (workspace or configured include paths).
     /// When `None`, the missing-module lint is skipped entirely.
+    ///
+    /// # Arguments
+    ///
+    /// * `ast` - Parsed document.
+    /// * `parse_errors` - Errors reported by the parse that produced `ast`.
+    /// * `source` - Text `ast` was parsed from.
+    /// * `module_resolver` - Called with a module name and its byte offset.
+    ///
+    /// # Returns
+    ///
+    /// Deduplicated diagnostics. A parse error the parser could not recover from
+    /// suppresses scope and lint checks, because the tree is then unreliable.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use perl_lsp_rs_core::providers::diagnostics::DiagnosticsProvider;
+    /// use perl_parser_core::Parser;
+    /// use std::sync::Arc;
+    ///
+    /// let source = "my $x = ;";
+    /// let output = Parser::new(source).parse_with_recovery();
+    /// let found = DiagnosticsProvider::new().get_diagnostics(
+    ///     &Arc::new(output.ast),
+    ///     &output.diagnostics,
+    ///     source,
+    ///     None,
+    /// );
+    /// assert!(!found.is_empty());
+    /// ```
     pub fn get_diagnostics(
         &self,
         ast: &std::sync::Arc<Node>,
@@ -203,6 +275,21 @@ impl DiagnosticsProvider {
     /// module resolution. When non-empty, PL701 diagnostics include these paths so
     /// the user can see where perl-lsp looked. Pass `&[]` when the paths are not
     /// available.
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::get_diagnostics`], plus:
+    ///
+    /// * `module_search_paths` - `@INC` paths to name in PL701 messages.
+    /// * `source_path` - File path, used to skip the missing-package check for scripts.
+    ///
+    /// # Returns
+    ///
+    /// The deduplicated diagnostics described on [`Self::get_diagnostics`].
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::get_diagnostics`], then pass `&[]` and `None` when there is no path context.
     pub fn get_diagnostics_with_path(
         &self,
         ast: &std::sync::Arc<Node>,
@@ -230,6 +317,21 @@ impl DiagnosticsProvider {
     }
 
     /// Generate diagnostics with a folder-owned project version fallback for PL900.
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::get_diagnostics_with_path`], plus:
+    ///
+    /// * `project_version` - Perl version the project declares, for when the file
+    ///   does not declare one.
+    ///
+    /// # Returns
+    ///
+    /// The deduplicated diagnostics described on [`Self::get_diagnostics`].
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::get_diagnostics`], adding `&[], None, Some("v5.36")`.
     #[allow(clippy::too_many_arguments)]
     pub fn get_diagnostics_with_path_and_project_version(
         &self,
@@ -268,6 +370,20 @@ impl DiagnosticsProvider {
     /// a local analysis from `ast`/`source` exactly as
     /// [`Self::get_diagnostics_with_path`] does today — a stale or mismatched
     /// prebuilt analysis is never trusted and never changes the result.
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::get_diagnostics_with_path_and_project_version`], plus:
+    ///
+    /// * `analysis` - Prebuilt analysis of this exact `ast` and `source`, if any.
+    ///
+    /// # Returns
+    ///
+    /// The deduplicated diagnostics described on [`Self::get_diagnostics`].
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::get_diagnostics_with_path_and_project_version`], adding `Some(&analysis)`.
     #[allow(clippy::too_many_arguments)]
     pub fn get_diagnostics_with_path_with_analysis(
         &self,
@@ -299,6 +415,20 @@ impl DiagnosticsProvider {
     ///
     /// This preserves the legacy resolver and source-path behavior while using
     /// labeled search roots for missing-module messages and suggestions.
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::get_diagnostics_with_path`], except:
+    ///
+    /// * `module_search_context` - Replaces `module_search_paths` with labeled roots.
+    ///
+    /// # Returns
+    ///
+    /// The deduplicated diagnostics described on [`Self::get_diagnostics`].
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::get_diagnostics_with_path`], passing [`ModuleSearchPathDisplay`] values.
     pub fn get_diagnostics_with_search_context(
         &self,
         ast: &std::sync::Arc<Node>,
@@ -320,6 +450,21 @@ impl DiagnosticsProvider {
     }
 
     /// Generate diagnostics with labeled search context and a project version fallback.
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::get_diagnostics_with_search_context`], plus:
+    ///
+    /// * `project_version` - Perl version the project declares, for when the file
+    ///   does not declare one.
+    ///
+    /// # Returns
+    ///
+    /// The deduplicated diagnostics described on [`Self::get_diagnostics`].
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::get_diagnostics_with_search_context`], adding `Some("v5.36")`.
     #[allow(clippy::too_many_arguments)]
     pub fn get_diagnostics_with_search_context_and_project_version(
         &self,
@@ -350,6 +495,20 @@ impl DiagnosticsProvider {
     /// consumes a prebuilt [`DocumentDiagnosticAnalysis`] — see
     /// [`Self::get_diagnostics_with_path_with_analysis`] for the freshness
     /// contract.
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::get_diagnostics_with_search_context_and_project_version`], plus:
+    ///
+    /// * `analysis` - Prebuilt analysis of this exact `ast` and `source`, if any.
+    ///
+    /// # Returns
+    ///
+    /// The deduplicated diagnostics described on [`Self::get_diagnostics`].
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::get_diagnostics_with_search_context_and_project_version`], adding `Some(&analysis)`.
     #[allow(clippy::too_many_arguments)]
     pub fn get_diagnostics_with_search_context_with_analysis(
         &self,
@@ -379,14 +538,29 @@ impl DiagnosticsProvider {
 
     /// Generate diagnostics using real workspace semantic queries.
     ///
-    /// Identical to [`get_diagnostics_with_path`] but passes `file_id` and
+    /// Identical to [`Self::get_diagnostics_with_path`] but passes `file_id` and
     /// `semantic_queries` to the scope-issue converter so that
     /// `dynamic_callable_may_be_visible_at` and `dynamic_boundary_at` are
     /// consulted.  Dynamic-import and literal-eval-named-sub suppression are
     /// live when this method is used.
     ///
     /// Call sites that do not have workspace semantic data should continue to
-    /// call [`get_diagnostics_with_path`] — the fallback is preserved exactly.
+    /// call [`Self::get_diagnostics_with_path`] — the fallback is preserved exactly.
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::get_diagnostics_with_path`], plus:
+    ///
+    /// * `file_id` - Workspace identity of this document.
+    /// * `semantic_queries` - Workspace facts consulted by scope, role, and method checks.
+    ///
+    /// # Returns
+    ///
+    /// The deduplicated diagnostics described on [`Self::get_diagnostics`].
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::get_diagnostics_with_path`], adding the file identity and `&queries`.
     #[allow(clippy::too_many_arguments)]
     pub fn get_diagnostics_with_path_and_semantics<Q: SemanticQueries>(
         &self,
@@ -415,6 +589,21 @@ impl DiagnosticsProvider {
     }
 
     /// Generate semantic-aware diagnostics with a folder-owned project version fallback.
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::get_diagnostics_with_path_and_semantics`], plus:
+    ///
+    /// * `project_version` - Perl version the project declares, for when the file
+    ///   does not declare one.
+    ///
+    /// # Returns
+    ///
+    /// The deduplicated diagnostics described on [`Self::get_diagnostics`].
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::get_diagnostics_with_path_and_semantics`], with `Some("v5.36")` before the file identity.
     #[allow(clippy::too_many_arguments)]
     pub fn get_diagnostics_with_path_and_semantics_and_project_version<Q: SemanticQueries>(
         &self,
@@ -447,6 +636,22 @@ impl DiagnosticsProvider {
     /// consumes a prebuilt [`DocumentDiagnosticAnalysis`] — see
     /// [`Self::get_diagnostics_with_path_with_analysis`] for the freshness
     /// contract.
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::get_diagnostics_with_path_and_semantics`], plus:
+    ///
+    /// * `project_version` - Perl version the project declares, for when the file
+    ///   does not declare one.
+    /// * `analysis` - Prebuilt analysis of this exact `ast` and `source`, if any.
+    ///
+    /// # Returns
+    ///
+    /// The deduplicated diagnostics described on [`Self::get_diagnostics`].
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::get_diagnostics_with_path_and_semantics`], adding `None, Some(&analysis)`.
     #[allow(clippy::too_many_arguments)]
     pub fn get_diagnostics_with_path_and_semantics_with_analysis<Q: SemanticQueries>(
         &self,
@@ -480,6 +685,20 @@ impl DiagnosticsProvider {
     ///
     /// Callers should use this when they have both workspace semantic queries
     /// and labeled `@INC` roots from the runtime include-context builder.
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::get_diagnostics_with_path_and_semantics`], except:
+    ///
+    /// * `module_search_context` - Replaces `module_search_paths` with labeled roots.
+    ///
+    /// # Returns
+    ///
+    /// The deduplicated diagnostics described on [`Self::get_diagnostics`].
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::get_diagnostics_with_path_and_semantics`], passing [`ModuleSearchPathDisplay`] values.
     #[allow(clippy::too_many_arguments)]
     pub fn get_diagnostics_with_search_context_and_semantics<Q: SemanticQueries>(
         &self,
@@ -506,6 +725,21 @@ impl DiagnosticsProvider {
     }
 
     /// Generate semantic-aware diagnostics with labeled search context and a project version fallback.
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::get_diagnostics_with_search_context_and_semantics`], plus:
+    ///
+    /// * `project_version` - Perl version the project declares, for when the file
+    ///   does not declare one.
+    ///
+    /// # Returns
+    ///
+    /// The deduplicated diagnostics described on [`Self::get_diagnostics`].
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::get_diagnostics_with_search_context_and_semantics`], with `Some("v5.36")` before the file identity.
     #[allow(clippy::too_many_arguments)]
     pub fn get_diagnostics_with_search_context_and_semantics_and_project_version<
         Q: SemanticQueries,
@@ -540,6 +774,22 @@ impl DiagnosticsProvider {
     /// but consumes a prebuilt [`DocumentDiagnosticAnalysis`] — see
     /// [`Self::get_diagnostics_with_path_with_analysis`] for the freshness
     /// contract.
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::get_diagnostics_with_search_context_and_semantics`], plus:
+    ///
+    /// * `project_version` - Perl version the project declares, for when the file
+    ///   does not declare one.
+    /// * `analysis` - Prebuilt analysis of this exact `ast` and `source`, if any.
+    ///
+    /// # Returns
+    ///
+    /// The deduplicated diagnostics described on [`Self::get_diagnostics`].
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::get_diagnostics_with_search_context_and_semantics`], adding `None, Some(&analysis)`.
     #[allow(clippy::too_many_arguments)]
     pub fn get_diagnostics_with_search_context_and_semantics_with_analysis<Q: SemanticQueries>(
         &self,
@@ -723,11 +973,19 @@ impl DiagnosticsProvider {
             // is not deep-cloned (two `String`s per issue) on every
             // evaluation, which is the cost sharing the analysis is meant to
             // remove rather than relocate.
-            diagnostics.extend(scope_issues_to_diagnostics_with_semantics_ref(
+            let mut scope_diagnostics = scope_issues_to_diagnostics_with_semantics_ref(
                 analysis.scope_issues(),
                 file_id,
                 semantic_queries,
-            ));
+            );
+            // The scope pass reports `say` in a file with no version. Like the
+            // version lint, it must accept a `say` that a loaded module supplies.
+            let feature_providers = FeatureProviders::new(ast, source);
+            scope_diagnostics.retain(|diagnostic| {
+                diagnostic.code.as_deref() != Some(DiagnosticCode::VersionIncompatFeature.as_str())
+                    || !feature_providers.supplies("say", diagnostic.range.0)
+            });
+            diagnostics.extend(scope_diagnostics);
 
             // Detect heredoc anti-patterns
             let heredoc_diags = super::heredoc_antipatterns::detect_heredoc_antipatterns(source);
@@ -870,6 +1128,20 @@ pub(super) fn suppresses_semantic_analysis(error: &ParseError) -> bool {
 /// tests and for a downstream crate that opts in with `test-instrumentation`,
 /// never in a production build, so proof-only observability does not become
 /// supported public API.
+///
+/// # Arguments
+///
+/// * `errors` - Errors reported by one parse.
+///
+/// # Returns
+///
+/// `true` when any error blocks analysis; errors the parser recovered from do not.
+///
+/// # Examples
+///
+/// ```rust,ignore
+/// assert!(!parse_errors_suppress_semantic_analysis(&[]));
+/// ```
 #[cfg(any(test, feature = "test-instrumentation"))]
 #[must_use]
 pub fn parse_errors_suppress_semantic_analysis(errors: &[ParseError]) -> bool {

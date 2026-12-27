@@ -3,9 +3,9 @@
 //! `run_test` and `run_test_file` are used by the `perl/runTest` and
 //! `perl/runTestFile` custom LSP commands.
 
+use super::{JsonRpcError, LspServer, Value};
 #[cfg(feature = "legacy-runner")]
-use super::TestRunner;
-use super::{JsonRpcError, LspServer, Value, document_not_found_error, json};
+use super::{TestRunner, document_not_found_error, json};
 
 impl LspServer {
     /// Run an operation with a cloned document snapshot.
@@ -13,6 +13,7 @@ impl LspServer {
     /// The documents map is locked only while cloning the text. Test
     /// execution can spawn a subprocess, so keeping the map guard alive
     /// across the operation would block unrelated LSP requests.
+    #[cfg(any(feature = "legacy-runner", test))]
     fn with_document_snapshot<T>(
         &self,
         uri: &str,

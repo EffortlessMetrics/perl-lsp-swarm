@@ -18,10 +18,12 @@ pub mod context_impls;
 
 /// Error classification and diagnostic generation.
 pub mod classifier {
+    /// Parse-error classification types and the classifier that produces them.
     pub use crate::syntax::error::classifier::*;
 }
 /// Error recovery strategies and traits for the Perl parser.
 pub mod recovery {
+    /// Recovery traits and helpers used to continue parsing after an error.
     pub use crate::syntax::error::recovery::*;
 }
 

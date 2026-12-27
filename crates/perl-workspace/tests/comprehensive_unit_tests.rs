@@ -1002,9 +1002,9 @@ fn test_index_coordinator_recovery_from_parse_storm() {
     for i in 0..12 {
         coord.notify_parse_complete(&format!("file:///storm_{}.pl", i));
     }
-    // Should recover from parse storm (back to Building for re-scan)
+    // Every change is indexed and nothing re-scans, so the index is ready again.
     let kind = coord.state().kind();
-    assert!(matches!(kind, IndexStateKind::Building));
+    assert!(matches!(kind, IndexStateKind::Ready));
 }
 
 #[test]

@@ -279,6 +279,31 @@ impl Drop for IndexingGuard {
     }
 }
 
+/// Leave the index degraded, and tell the client, when its thread cannot start.
+///
+/// Dropping the unspawned scan has already released the slot and may have
+/// started a queued rescan. That scan then owns the state, so it is left alone.
+#[cfg(feature = "workspace")]
+fn report_indexing_start_failure(
+    error: &std::io::Error,
+    coordinator: &IndexCoordinator,
+    indexing_in_progress: &AtomicBool,
+    indexing_transition_lock: &Mutex<()>,
+    outbound: &outbound::OutboundSender,
+) {
+    tracing::error!(%error, "Could not start the workspace indexing thread");
+    {
+        let _transition = indexing_transition_lock.lock();
+        if indexing_in_progress.load(Ordering::Acquire) {
+            return;
+        }
+        coordinator.transition_to_degraded(DegradationReason::IoError {
+            message: format!("could not start the workspace indexing thread: {error}"),
+        });
+    }
+    send_index_ready_notification(outbound, &coordinator.state());
+}
+
 /// Sendable projection of the server's open-document map for the indexing
 /// thread (#14186).
 ///
@@ -706,6 +731,9 @@ impl LspServer {
             "Workspace symbol search v2"
         );
 
+        #[cfg(feature = "workspace")]
+        let mut index_gap;
+
         // Use routing helper for lifecycle-aware dispatch
         #[cfg(feature = "workspace")]
         {
@@ -714,6 +742,9 @@ impl LspServer {
             // This eliminates the ~60% intermittent-empty race
             // that occurs when workspace/symbol arrives right after `initialized`.
             let _ = self.check_index_readiness(IndexReadinessPolicy::WaitBriefly);
+            // Sampled before the search, and again when the answer is recorded:
+            // an index that finishes midway did not cover the whole search.
+            index_gap = self.workspace_index_incomplete_reason();
 
             if self.workspace_index_stale_for_any_open_document() {
                 tracing::debug!(
@@ -723,7 +754,8 @@ impl LspServer {
                 // documents' current snapshots, so they stay available on
                 // the stale-index fallback path (#8928).
                 let dancer2_entries = self.dancer2_workspace_symbols_typed(query, cap);
-                let fallback = self.search_open_documents_for_symbols(query, cap)?;
+                index_gap = index_gap.or(Some("index out of date for an open document"));
+                let fallback = self.search_open_documents_for_symbols(query, cap, index_gap)?;
                 let merged = match fallback {
                     Some(Value::Array(mut items)) => {
                         for entry in dancer2_entries {
@@ -798,6 +830,7 @@ impl LspServer {
                             lsp_symbols.len(),
                             WorkspaceSymbolsTraceKind::SourceBackedReadyIndex,
                             generated_pilot_count,
+                            index_gap,
                         );
                         return Ok(Some(to_json_array(&lsp_symbols)));
                     }
@@ -832,6 +865,7 @@ impl LspServer {
                                 lsp_symbols.len(),
                                 WorkspaceSymbolsTraceKind::PartialIndexFallback,
                                 0,
+                                index_gap.or(Some(reason)),
                             );
                             return Ok(Some(to_json_array(&lsp_symbols)));
                         }
@@ -850,7 +884,14 @@ impl LspServer {
         }
 
         // Fallback/degraded path: search open documents only
-        self.search_open_documents_for_symbols(query, cap)
+        #[cfg(feature = "workspace")]
+        {
+            self.search_open_documents_for_symbols(query, cap, index_gap)
+        }
+        #[cfg(not(feature = "workspace"))]
+        {
+            self.search_open_documents_for_symbols(query, cap)
+        }
     }
 
     /// Apply the shared provider-readiness policy before consulting the index.
@@ -932,6 +973,7 @@ impl LspServer {
         &self,
         query: &str,
         cap: usize,
+        index_gap: Option<&'static str>,
     ) -> Result<Option<Value>, JsonRpcError> {
         let docs_snapshot: Vec<(String, String, Option<Arc<perl_parser::ast::Node>>)> = {
             let documents = self.documents.lock();
@@ -1002,6 +1044,7 @@ impl LspServer {
                 canonical_names_missing_from_candidates,
             },
             0,
+            index_gap,
         );
         Ok(Some(to_json_array(&all_symbols)))
     }
@@ -3089,7 +3132,12 @@ impl LspServer {
         #[cfg(any(test, feature = "expose_lsp_test_api"))]
         let readiness_observer_id = resources.readiness_observer_id;
 
-        std::thread::spawn(move || {
+        let failure_coordinator = Arc::clone(&coordinator);
+        let failure_in_progress = Arc::clone(&resources.indexing_in_progress);
+        let failure_transition_lock = Arc::clone(&indexing_transition_lock);
+        let failure_outbound = outbound.clone();
+
+        let index_workspace = move || {
             // Declare first so exit is observed after the indexing/cancellation
             // guards have completed their cleanup, including early returns.
             #[cfg(test)]
@@ -3639,7 +3687,20 @@ impl LspServer {
                     send_index_ready_notification(&outbound, &coordinator.state());
                 }
             }
-        });
+        };
+        let spawned = std::thread::Builder::new()
+            .name("workspace-indexer".to_string())
+            .stack_size(super::ANALYSIS_STACK_BYTES)
+            .spawn(index_workspace);
+        if let Err(error) = spawned {
+            report_indexing_start_failure(
+                &error,
+                &failure_coordinator,
+                &failure_in_progress,
+                &failure_transition_lock,
+                &failure_outbound,
+            );
+        }
     }
 }
 
@@ -3674,7 +3735,9 @@ impl LspServer {
         result_count: usize,
         kind: WorkspaceSymbolsTraceKind,
         generated_pilot_count: usize,
+        index_gap: Option<&'static str>,
     ) {
+        let index_gap = index_gap.or_else(|| self.workspace_index_incomplete_reason());
         let (
             decision,
             reason,
@@ -3748,7 +3811,8 @@ impl LspServer {
             "reason": reason,
             "fact_source": fact_source,
             "confidence": confidence,
-            "freshness": "fresh",
+            // An empty answer over an index that missed files proves nothing.
+            "freshness": if result_count == 0 && index_gap.is_some() { "unknown" } else { "fresh" },
             "source_backed": source_backed,
             "source_backed_state": source_backed_state,
             "dynamic_boundary": false,
@@ -3768,6 +3832,10 @@ impl LspServer {
             },
             "claim_boundary": claim_boundary,
         });
+        if let Some(index_gap) = index_gap {
+            receipt["index_state"] = json!("partial");
+            receipt["index_reason"] = json!(index_gap);
+        }
         if let WorkspaceSymbolsTraceKind::OpenDocumentFallback {
             name_index_candidate_count,
             canonical_matched_count,
@@ -6076,6 +6144,38 @@ mod tests {
         let coordinator = server.coordinator().ok_or("missing workspace coordinator")?;
         assert_eq!(coordinator.index().file_count(), 1);
         Ok(())
+    }
+
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn an_indexing_thread_that_cannot_start_leaves_the_index_degraded() {
+        let (server, output) = server_with_output_capture();
+        let coordinator = IndexCoordinator::new();
+        let transition_lock = Mutex::new(());
+        let error = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        let report = |in_progress: bool| {
+            super::report_indexing_start_failure(
+                &error,
+                &coordinator,
+                &std::sync::atomic::AtomicBool::new(in_progress),
+                &transition_lock,
+                &server.outbound,
+            );
+        };
+
+        // A queued rescan that already runs owns the state.
+        report(true);
+        assert!(matches!(coordinator.state(), IndexState::Building { .. }));
+
+        report(false);
+        assert!(matches!(
+            coordinator.state(),
+            IndexState::Degraded { reason: DegradationReason::IoError { .. }, .. }
+        ));
+        // Dropping the server joins its writer, so the notification is flushed.
+        drop(server);
+        let written = String::from_utf8_lossy(&output.buffer.lock()).into_owned();
+        assert_eq!(written.matches("perl-lsp/index-ready").count(), 1, "{written}");
     }
 
     #[cfg(feature = "workspace")]

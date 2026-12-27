@@ -190,6 +190,9 @@ pub fn build_parse_error_hint_with_source(
         ParseError::NestingTooDeep { .. } => Some(
             "Reduce nesting depth by extracting inner logic into named subroutines".to_string(),
         ),
+        ParseError::TreeDepthExceeded { .. } => {
+            Some("Split the expression into several statements".to_string())
+        }
         ParseError::Cancelled | ParseError::Recovered { .. } => None,
         _ => None,
     }
@@ -274,6 +277,15 @@ mod tests {
         assert_eq!(
             build_parse_error_hint(&error, "").as_deref(),
             Some("Add a closing '}' -- there may be an unmatched opening '{'")
+        );
+    }
+
+    #[test]
+    fn too_deep_expression_suggests_splitting_it() {
+        let error = ParseError::TreeDepthExceeded { depth: 1025, max_depth: 1024, location: 8 };
+        assert_eq!(
+            build_parse_error_hint(&error, "").as_deref(),
+            Some("Split the expression into several statements")
         );
     }
 }
