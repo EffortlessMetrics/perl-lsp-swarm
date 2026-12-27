@@ -17,7 +17,7 @@
 //! | `PL605` | Warning | Pipe-open executes shell commands |
 //! | `PL606` | Warning | `readpipe()` executes shell commands (equivalent to qx//) |
 //! | `PL607` | Warning | Interpolated/concatenated SQL text in `->prepare()` / `->do()` (#5035) |
-//! | `PL608` | Warning | `s/pat/repl/e` evaluates the substitution replacement as Perl code (#9818) |
+//! | `PL608` | Warning | `s/pat/repl/ee` evaluates the result of the replacement as Perl code, like string eval (#9818) |
 //! | `PL609` | Warning | Embedded `(?{ ... })` or `(??{ ... })` code executes inside regex patterns (#9818) |
 
 use std::collections::HashMap;
@@ -30,6 +30,7 @@ use crate::tooling::perl_critic::{
     BuiltInCriticObservation, Severity, is_backtick_string, is_qx_string,
 };
 use perl_diagnostics::codes::DiagnosticSeverity;
+use perl_regex::RegexValidator;
 
 /// Check for security anti-patterns
 ///
@@ -404,14 +405,21 @@ fn walk_security_node(
             // would get in any other position.
             walk_security_node(expr, diagnostics, signal_shadowed)
         }
-        NodeKind::Substitution { expr, modifiers, has_embedded_code, .. } => {
-            // One parser flag conflates both execution causes (#975): when the
-            // /e modifier is present the evaluated replacement names the
-            // finding (PL608); a remaining flag can then only come from an
-            // embedded (?{ ... }) pattern (PL609).
-            if modifiers.contains('e') {
+        NodeKind::Substitution { expr, pattern, modifiers, has_embedded_code, .. } => {
+            // One parser flag conflates both execution causes (#975), and any
+            // /e sets it. A single /e runs replacement code that is written in
+            // the file and compiled with it, exactly like a do { } block, so it
+            // is not a finding. Only a second e evaluates the *result* of that
+            // code, which is string eval (PL608). Without PL608, the flag names
+            // an embedded (?{ ... }) pattern (PL609); under a single /e the
+            // pattern itself has to show it.
+            let eval_modifiers = modifiers.matches('e').count();
+            if eval_modifiers >= 2 {
                 push_substitution_eval_diagnostic(node, diagnostics);
-            } else if *has_embedded_code {
+            } else if *has_embedded_code
+                && (eval_modifiers == 0
+                    || RegexValidator::new().find_code_execution(pattern, 0).is_some())
+            {
                 push_embedded_pattern_code_diagnostic(node, diagnostics);
             }
             // #9821: same traversal obligation as Match above.
@@ -621,7 +629,7 @@ fn check_two_arg_open(name: &str, args: &[Node], node: &Node, diagnostics: &mut 
         args
     };
 
-    if effective_args.len() != 2 {
+    if effective_args.len() != 2 || opens_no_named_file(&effective_args[1]) {
         return;
     }
 
@@ -639,6 +647,46 @@ fn check_two_arg_open(name: &str, args: &[Node], node: &Node, diagnostics: &mut 
         critic_observation: None,
         suggestion: Some("Replace with 3-arg form: open(my $fh, '>', $file)".to_string()),
     });
+}
+
+/// Whether the second argument of a two-argument `open` can only name an
+/// already open handle, so no file name is combined with the mode.
+///
+/// - `">&STDERR"`, `"<&=$fd"`, `">&" . fileno($fh)`: Perl reads the leading
+///   mode first, so the rest can only be a handle name or a descriptor number,
+///   whatever is interpolated or appended.
+/// - `"-"`, `"<-"`, `">-"`: standard input or output, which only the
+///   two-argument form can express.
+/// - `"-|"`, `"|-"`: fork with a pipe to the child, with no command.
+pub(crate) fn opens_no_named_file(mode: &Node) -> bool {
+    match &mode.kind {
+        NodeKind::String { value, .. } => {
+            let text = value.trim_matches(['"', '\'']).trim();
+            matches!(text, "-" | "<-" | ">-" | "-|" | "|-") || starts_with_dup_mode(text)
+        }
+        NodeKind::Binary { op, left, .. } if op == "." => starts_with_literal_dup_mode(left),
+        _ => false,
+    }
+}
+
+/// Whether a concatenation's leftmost operand is a literal duplication mode.
+fn starts_with_literal_dup_mode(node: &Node) -> bool {
+    match &node.kind {
+        NodeKind::String { value, .. } => {
+            starts_with_dup_mode(value.trim_matches(['"', '\'']).trim_start())
+        }
+        NodeKind::Binary { op, left, .. } if op == "." => starts_with_literal_dup_mode(left),
+        _ => false,
+    }
+}
+
+/// Whether `text` starts with `<&`, `>&` or `>>&`, optionally after `+`.
+fn starts_with_dup_mode(text: &str) -> bool {
+    let mode = text.strip_prefix('+').unwrap_or(text);
+    [">>", ">", "<"]
+        .into_iter()
+        .find_map(|direction| mode.strip_prefix(direction))
+        .is_some_and(|rest| rest.starts_with('&'))
 }
 
 /// Detect string `eval` calls.
@@ -950,8 +998,8 @@ fn push_command_execution_diagnostic(
     });
 }
 
-/// Emit one PL608 diagnostic for a substitution whose replacement is
-/// evaluated as Perl code by the `e`/`ee` modifier (#9818).
+/// Emit one PL608 diagnostic for a substitution whose replacement result is
+/// evaluated as Perl code by a repeated `e` modifier (`/ee`) (#9818).
 ///
 /// No native Perl::Critic alias exists for this construct class, so the
 /// ordinary row carries no overlap observation: the #11918 observation
@@ -962,16 +1010,16 @@ fn push_substitution_eval_diagnostic(node: &Node, diagnostics: &mut Vec<Diagnost
         range,
         severity: DiagnosticSeverity::Warning,
         code: Some(DiagnosticCode::SecuritySubstitutionEval.as_str().to_string()),
-        message: "The /e flag evaluates this substitution's replacement as Perl code.".to_string(),
+        message: "The /ee flag evaluates the result of this substitution's replacement as Perl code.".to_string(),
         related_information: vec![RelatedInformation {
             location: range,
-            message: "When the substitution runs, its replacement is evaluated like string eval. Untrusted input reaching the replacement allows code injection.".to_string(),
+            message: "The second e evaluates the replacement's result like string eval. Untrusted input reaching that result allows code injection.".to_string(),
         }],
         tags: Vec::new(),
         fixable: false,
         critic_observation: None,
         suggestion: Some(
-            "Compute the replacement without /e, or keep untrusted input out of the evaluated expression"
+            "Compute the replacement with a single /e, or keep untrusted input out of the evaluated result"
                 .to_string(),
         ),
     });
@@ -1561,6 +1609,41 @@ mod tests {
             diags.iter().any(|d| d.code.as_deref() == Some("PL401")),
             "parenthesized 2-arg open with lexical fh should be flagged as PL401: {diags:?}"
         );
+    }
+
+    #[test]
+    fn two_arg_open_without_a_file_name_is_not_flagged() {
+        for source in [
+            r#"open(my $olderr, ">&STDERR") or die;"#,
+            r#"open STDOUT, '>&SAVEOUT' or die;"#,
+            r#"open(my $in, "<&=$fd");"#,
+            r#"open(my $log, ">>&STDOUT");"#,
+            r#"open(my $both, "+<&SOCK");"#,
+            r#"open(STDERR, '>&' . fileno($fh)) or die;"#,
+            r#"open(my $in, "<-");"#,
+            r#"open(my $in, '-');"#,
+            r#"open(my $child, "-|");"#,
+        ] {
+            let diags = security_diags(source);
+            assert!(!has_code(&diags, "PL401"), "{source} names no file: {diags:?}");
+        }
+    }
+
+    #[test]
+    fn two_arg_open_with_a_file_name_or_command_stays_flagged() {
+        for source in [
+            r#"open(OUT, ">$file") or die;"#,
+            r#"open(OUT, ">>$file") or die;"#,
+            r#"open(OUT, '>' . $file) or die;"#,
+            r#"open(OUT, $mode . '>&STDERR') or die;"#,
+            r#"open(IN, "$cmd |") or die;"#,
+            r#"open(IN, "$file&") or die;"#,
+            r#"open(IN, "-$file") or die;"#,
+            r#"open IN, $path or die;"#,
+        ] {
+            let diags = security_diags(source);
+            assert!(has_code(&diags, "PL401"), "{source} must stay flagged: {diags:?}");
+        }
     }
 
     #[test]
@@ -2226,12 +2309,17 @@ mod tests {
     }
 
     #[test]
-    fn e_modifier_substitution_is_flagged() {
-        let diags = security_diags(r#"$s =~ s/(\w+)/uc($1)/e;"#);
-        assert!(
-            has_code(&diags, "PL608"),
-            "s///e should publish the stable substitution-eval code PL608: {diags:?}"
-        );
+    fn single_e_modifier_substitution_is_not_flagged() {
+        // The replacement is ordinary code compiled with the file. Perl never
+        // evaluates a string here, so there is nothing to inject into.
+        for source in [
+            r#"$s =~ s/(\w+)/uc($1)/e;"#,
+            r#"s/version (\d+)/$1 + 1/e;"#,
+            r#"$s =~ s{%([0-9a-f]{2})}{chr(hex($1))}gie;"#,
+        ] {
+            let diags = security_diags(source);
+            assert!(!has_code(&diags, "PL608"), "{source} evaluates no string: {diags:?}");
+        }
     }
 
     #[test]
@@ -2244,11 +2332,21 @@ mod tests {
     }
 
     #[test]
-    fn standalone_e_modifier_substitution_is_flagged() {
-        let diags = security_diags(r#"s/version (\d+)/$1 + 1/e;"#);
+    fn standalone_ee_modifier_substitution_is_flagged() {
+        let diags = security_diags(r#"s/version (\d+)/$1 + 1/gee;"#);
         assert!(
             has_code(&diags, "PL608"),
-            "bare s///e should publish PL608 even without a =~ binding: {diags:?}"
+            "bare s///ee should publish PL608 even without a =~ binding: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn embedded_code_in_pattern_is_flagged_under_single_e() {
+        let diags = security_diags(r#"$s =~ s/x(?{ print "hi" })/uc("y")/e;"#);
+        assert!(!has_code(&diags, "PL608"), "a single /e is not string eval: {diags:?}");
+        assert!(
+            has_code(&diags, "PL609"),
+            "the embedded pattern code must still be reported: {diags:?}"
         );
     }
 

@@ -63,6 +63,7 @@ pub(super) fn handle_function_call<'a>(
         && !context.has_declared_version()
         && !context.has_imported_bareword(name)
         && !context.has_defined_sub(name)
+        && !module_enables_feature_bundle(node, ancestors)
     {
         issues.push(ScopeIssue {
                 kind: IssueKind::FeatureNotEnabled,
@@ -303,4 +304,56 @@ fn check_qualified_call(
             "Undefined subroutine '{name}' called under `use strict 'subs'` (package '{pkg}' is declared in this file but no sub '{sub}' is defined)"
         ),
     });
+}
+
+/// Whether an earlier `use` in an enclosing scope turns on a feature bundle for
+/// the code at `node`.
+///
+/// Some modules call `feature->import` from their own `import`, so the file has
+/// no `use feature` of its own. Like any lexical pragma, this lasts from the
+/// `use` to the end of the innermost enclosing block.
+fn module_enables_feature_bundle(node: &Node, ancestors: &[&Node]) -> bool {
+    ancestors.iter().any(|ancestor| {
+        let (NodeKind::Program { statements } | NodeKind::Block { statements }) = &ancestor.kind
+        else {
+            return false;
+        };
+        statements
+            .iter()
+            .take_while(|statement| statement.location.start < node.location.start)
+            .any(|statement| {
+                matches!(&statement.kind, NodeKind::Use { module, args, .. }
+                    if imports_feature_bundle(module, args))
+            })
+    })
+}
+
+/// Whether `use $module $args;` enables a feature bundle that includes `say`.
+///
+/// - `Mojo::Base::import` starts with `return unless my @flags = @_;` and then
+///   imports the `:5.16` bundle, so any flag or parent class enables it and a
+///   plain `use Mojo::Base;` does not.
+/// - `Mojolicious::Lite::import` always passes `-strict` on to `Mojo::Base`.
+/// - `Modern::Perl` always imports a bundle, `:5.10` at the lowest.
+fn imports_feature_bundle(module: &str, args: &[String]) -> bool {
+    // The parser folds `use Module VERSION` into the module string.
+    let name = module.split_whitespace().next().unwrap_or(module);
+    match name {
+        "Modern::Perl" | "Mojolicious::Lite" => true,
+        "Mojo::Base" => args.iter().any(|arg| !is_empty_word_list(arg) && !is_v_string(arg)),
+        _ => false,
+    }
+}
+
+/// Whether `arg` is a `qw` list with nothing between its delimiters.
+fn is_empty_word_list(arg: &str) -> bool {
+    let compact: String = arg.chars().filter(|ch| !ch.is_whitespace()).collect();
+    compact.strip_prefix("qw").is_some_and(|body| body.chars().count() == 2)
+}
+
+/// Whether `arg` is a `v9.0` version, which `use` consumes before `import`.
+fn is_v_string(arg: &str) -> bool {
+    arg.trim()
+        .strip_prefix('v')
+        .is_some_and(|rest| rest.starts_with(|ch: char| ch.is_ascii_digit()))
 }

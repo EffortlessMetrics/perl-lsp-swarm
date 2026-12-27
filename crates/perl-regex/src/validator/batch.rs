@@ -59,7 +59,7 @@ pub(crate) fn analyze(
 
     facts.dynamic_regions.sort_by_key(|region| (region.range.start, region.range.end));
 
-    for offset in nested_quantifier::find_nested_quantifiers(&stream) {
+    for offset in nested_quantifier::find_nested_quantifiers(pattern, &stream) {
         if let Some(range) = RegexRange::anchored(offset, 1, pattern.len()) {
             facts.nested_quantifiers.push(range);
             diagnostics.push(RegexDiagnostic::new(

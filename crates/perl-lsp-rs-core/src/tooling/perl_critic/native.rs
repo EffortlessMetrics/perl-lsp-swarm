@@ -9,6 +9,7 @@
 use super::CriticConfig;
 use super::{CriticFindingShape, Severity, insertion_range};
 use crate::providers::diagnostics::known_scalar_argument_count;
+use crate::providers::diagnostics::lints::security::opens_no_named_file;
 use crate::providers::diagnostics::unreachable_code::check_unreachable_code;
 use crate::providers::diagnostics::unreachable_code::unreachable_removal_span;
 use perl_parser_core::Node;
@@ -2073,7 +2074,7 @@ fn collect_two_arg_open_findings(
         && name == "open"
     {
         let open_args = effective_call_args(args);
-        if open_args.len() == 2 {
+        if open_args.len() == 2 && !opens_no_named_file(&open_args[1]) {
             out.push(two_arg_open_finding(rule, source, node, open_args));
         }
     }
@@ -4458,6 +4459,24 @@ mod tests {
         assert_eq!(fix.edits.len(), 1);
         assert_eq!(fix.edits[0].range, finding.range);
         assert_eq!(fix.edits[0].new_text, "open(my $fh, '<', $path)");
+    }
+
+    /// The suggested fix would turn `>&STDERR` into a file name.
+    #[test]
+    fn native_two_arg_open_rule_accepts_handle_duplication() {
+        let config = CriticConfig::default();
+        let registry = NativeCriticRegistry::with_rules(vec![Box::new(TwoArgOpenRule)]);
+        for (call, expected) in [
+            ("open(my $olderr, '>&STDERR');", 0),
+            ("open(STDOUT, '>&' . fileno($fh));", 0),
+            ("open(my $in, '<-');", 0),
+            ("open(my $out, \">$path\");", 1),
+            ("open(my $in, \"$command |\");", 1),
+        ] {
+            let ast = parse_source(call);
+            let findings = registry.check(&CriticContext::new(call, &ast, &config));
+            assert_eq!(findings.len(), expected, "{call}: {findings:?}");
+        }
     }
 
     #[test]

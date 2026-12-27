@@ -1,6 +1,6 @@
 //! Integration fixtures for the embedded-code regex security lints (#9818).
 //!
-//! Perl evaluates `s/pat/repl/e` replacements as Perl code and runs `(?{ ... })`
+//! Perl evaluates the result of `s/pat/repl/ee` replacements as Perl code and runs `(?{ ... })`
 //! blocks whenever a pattern matches, but `walk_security_node` filed
 //! `Regex`/`Match`/`Substitution` as inert terminals and published nothing.
 //! These are the red-first public-API fixtures per construct class.
@@ -28,14 +28,14 @@ fn has_security_family(codes: &[String]) -> bool {
     codes.iter().any(|code| code.starts_with("PL6"))
 }
 
-// --- s///e construct class (replacement evaluated as code): PL608 ---
+// --- s///ee construct class (replacement result evaluated as code): PL608 ---
 
 #[test]
-fn e_modifier_substitution_is_flagged() -> Result<(), Box<dyn std::error::Error>> {
+fn single_e_modifier_substitution_is_not_flagged() -> Result<(), Box<dyn std::error::Error>> {
     let got = codes(r#"$s =~ s/(\w+)/uc($1)/e;"#);
     assert!(
-        has_code(&got, "PL608"),
-        "s///e should publish the stable substitution-eval code PL608: {got:?}"
+        !has_code(&got, "PL608"),
+        "a single /e runs code written in the file and evaluates no string: {got:?}"
     );
     Ok(())
 }
@@ -51,12 +51,25 @@ fn ee_modifier_substitution_is_flagged() -> Result<(), Box<dyn std::error::Error
 }
 
 #[test]
-fn standalone_e_modifier_substitution_is_flagged() -> Result<(), Box<dyn std::error::Error>> {
-    let got = codes(r#"s/version (\d+)/$1 + 1/e;"#);
+fn standalone_ee_modifier_substitution_is_flagged() -> Result<(), Box<dyn std::error::Error>> {
+    let got = codes(r#"s/version (\d+)/$1 + 1/ee;"#);
     assert!(
         has_code(&got, "PL608"),
-        "bare s///e should publish PL608 even without a =~ binding: {got:?}"
+        "bare s///ee should publish PL608 even without a =~ binding: {got:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn embedded_code_in_pattern_is_flagged_once_under_single_e()
+-> Result<(), Box<dyn std::error::Error>> {
+    let got = codes(r#"$s =~ s/x(?{ print "hi" })/uc("y")/e;"#);
+    assert_eq!(
+        got.iter().filter(|code| code.as_str() == "PL609").count(),
+        1,
+        "the embedded pattern code must be reported exactly once: {got:?}"
+    );
+    assert!(!has_code(&got, "PL608"), "a single /e is not string eval: {got:?}");
     Ok(())
 }
 

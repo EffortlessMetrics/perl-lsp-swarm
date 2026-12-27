@@ -4,7 +4,7 @@ Regex validation and safety analysis for Perl regular expression patterns.
 
 ## Features
 
-- **Nested quantifier detection** -- heuristic detection of patterns like `(a+)+` that risk catastrophic backtracking.
+- **Nested quantifier detection** -- heuristic detection of patterns like `(a+)+` that risk catastrophic backtracking. Groups that can split a text in only one way, like `(?:\w+:)*`, are not reported.
 - **Embedded code detection** -- identifies `(?{...})` and `(??{...})` constructs that execute arbitrary Perl code.
 - **Complexity checking** -- enforces limits on lookbehind nesting depth, branch reset nesting, Unicode property count, and branch count.
 - **Offset-aware errors** -- all diagnostics carry the source offset for IDE integration.
