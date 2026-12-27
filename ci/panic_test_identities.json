@@ -5732,7 +5732,7 @@
       "normalized_snippet": "panic!(\"unexpected AST error node: {}\", node.kind.kind_name());",
       "selector_identity": "invocation:df6c7458543844f9:occurrence:1",
       "accepted_reason": "Intentional test failure diagnostic for an unexpected fixture, event, or equivalence result.",
-      "state": "active"
+      "state": "retired"
     },
     {
       "path": "crates/perl-parser-core/tests/fix_catch_redeclare_13333.rs",
