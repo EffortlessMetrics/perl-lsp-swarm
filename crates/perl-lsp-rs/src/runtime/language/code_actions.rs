@@ -1439,7 +1439,7 @@ impl LspServer {
             && let Some(uri) = p["textDocument"]["uri"].as_str()
         {
             let documents = self.documents_guard();
-            if let Some(doc) = documents.get(uri) {
+            if let Some(doc) = self.get_document(&documents, uri) {
                 if doc.full_sync_required() {
                     return Ok(Some(json!([])));
                 }
