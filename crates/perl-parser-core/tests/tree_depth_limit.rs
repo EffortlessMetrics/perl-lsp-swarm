@@ -220,3 +220,24 @@ fn a_bareword_else_branch_before_a_fat_arrow_is_quoted() -> TestResult {
     }
     Err("no ternary in the tree".into())
 }
+
+/// The chain is refused by the nested parser of the typeglob body. Recovering
+/// around it would return a partial tree for a file reported as not analyzed.
+#[test]
+fn a_refused_typeglob_body_refuses_the_whole_file() -> TestResult {
+    let glob = format!("*{{{}}}", vec!["$v"; 1_100].join(" . "));
+    for source in [
+        format!("my $a = 1; {glob} = 1; my $b = 2;"),
+        format!("my $a = 1; {glob}; my $b = 2;"),
+        format!("sub f {{ my $a = 1; {glob} = 1; }} my $b = 2;"),
+        format!("use feature 'switch'; given ($a) {{ {glob} = 1; }} my $b = 2;"),
+        format!("my $h = {{ {glob} => 1 }}; my $b = 2;"),
+    ] {
+        let refused = on_parser_stack(move || Parser::new(&source).parse().err())?;
+        assert!(
+            matches!(refused, Some(ParseError::TreeDepthExceeded { .. })),
+            "a tree was returned, or another error: {refused:?}"
+        );
+    }
+    Ok(())
+}
