@@ -858,12 +858,14 @@ impl LspServer {
             // Dancer2 route entries, which the open-document search does not
             // list (#19942).
             let fallback = self.search_open_documents_for_symbols(query, cap, index_gap)?;
-            return Ok(merge_dancer2_workspace_entries(fallback, &dancer2_entries, cap));
+            Ok(merge_dancer2_workspace_entries(fallback, &dancer2_entries, cap))
         }
 
         // Fallback/degraded path: search open documents only
         #[cfg(not(feature = "workspace"))]
-        return self.search_open_documents_for_symbols(query, cap);
+        {
+            self.search_open_documents_for_symbols(query, cap)
+        }
     }
 
     /// Apply the shared provider-readiness policy before consulting the index.
