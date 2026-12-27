@@ -589,6 +589,16 @@ enum Commands {
         command: SyncDivergenceCommand,
     },
 
+    /// Emit or verify a final-freeze receipt from explicit immutable inputs.
+    ///
+    /// Offline: neither subcommand observes GitHub, selects blockers, decides a
+    /// freeze, or publishes.
+    #[command(name = "release-scope-v2")]
+    ReleaseScopeV2 {
+        #[command(subcommand)]
+        command: ReleaseScopeV2Command,
+    },
+
     /// Deterministic publication-tree projection producer.
     #[command(name = "publication-sync")]
     PublicationSync {
@@ -4975,6 +4985,28 @@ enum PrLedgerCommand {
 }
 
 #[derive(Subcommand)]
+enum ReleaseScopeV2Command {
+    /// Check one receipt against the inputs it claims to represent.
+    Verify {
+        /// Receipt JSON to check.
+        #[arg(long)]
+        packet: PathBuf,
+        /// `perl_lsp.release_scope_inputs.v1` JSON; evidence paths are relative to it.
+        #[arg(long)]
+        inputs: PathBuf,
+    },
+    /// Write the canonical receipt the inputs support; write nothing if refused.
+    Emit {
+        /// `perl_lsp.release_scope_inputs.v1` JSON; evidence paths are relative to it.
+        #[arg(long)]
+        inputs: PathBuf,
+        /// Receipt JSON to write.
+        #[arg(long)]
+        output: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum SyncDivergenceCommand {
     /// Validate the target-only commit reconciliation ledger and write a receipt.
     Check {
@@ -6309,6 +6341,14 @@ fn run_cli(cli: Cli) -> Result<()> {
                         working_directory: None,
                     },
                 )
+            }
+        },
+        Commands::ReleaseScopeV2 { command } => match command {
+            ReleaseScopeV2Command::Verify { packet, inputs } => {
+                tasks::release_scope_v2::verify(&packet, &inputs)
+            }
+            ReleaseScopeV2Command::Emit { inputs, output } => {
+                tasks::release_scope_v2::emit(&inputs, &output)
             }
         },
         Commands::SyncDivergence { command } => match command {
