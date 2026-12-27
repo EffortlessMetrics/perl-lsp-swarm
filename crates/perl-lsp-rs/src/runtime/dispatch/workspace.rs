@@ -15,7 +15,7 @@ impl LspServer {
         let result = self.handle_workspace_symbols_v2(params);
         #[cfg(not(feature = "workspace"))]
         let result = self.handle_workspace_symbols(params);
-        result
+        self.with_client_uri_spelling(result)
     }
 
     pub(super) fn handle_workspace_symbol_resolve_dispatch(
