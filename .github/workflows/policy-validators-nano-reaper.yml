@@ -1,49 +1,8 @@
-# Policy Validators Nano Reaper
-#
-# The trusted `Validate CI policy ledgers (self-hosted)` lane runs on the
-# em-ci-nano self-hosted pool. When that pool is unreachable, the job queues
-# forever (job queue time ignores timeout-minutes) and the affected run and
-# its check stay pending (#15900). The aggregate lane already fail-overs the
-# required verdict to the hosted twin; this scheduled reaper supplies the
-# missing explicit terminal state: it cancels runs whose trusted-lane job
-# stayed queued without a runner past the service window, and records
-# actionable diagnostics.
-#
-# The cancel is issued at RUN level (`POST /repos/{owner}/{repo}/actions/
-# runs/{run_id}/cancel`), not at job level. The job-level endpoint
-# (`POST .../actions/jobs/{job_id}/cancel`) has been failing for every
-# queued trusted lane since the reaper landed (#15900 evidence: reaper runs
-# from 2026-09-24T09:49Z onward log "the cancel API call failed" for every
-# candidate, while the endpoint no longer appears in GitHub's current REST
-# API description). Run-level cancel reaches queued jobs that never
-# received a runner: every run-level/concurrency cancel in this repository
-# flipped the queued trusted job to `cancelled` (for example job on run
-# 36511849584: queued 2026-09-29T02:16:56Z with no runner, cancelled
-# 2026-09-29T02:18:47Z when the next push cancelled the run).
-#
-# A run is only cancelled when every other job of that run is already
-# completed, so a cancel can never interrupt live hosted or aggregate work;
-# a run whose aggregate is still polling is left for the next 15-minute
-# tick. The selected trusted job itself is rechecked in a fresh jobs read
-# immediately before the cancel, and the cancel is skipped if it left the
-# queued state, so a nano runner resuming mid-tick is not interrupted
-# either. GitHub offers no atomic queued-state cancel (the job-level
-# endpoint fails for queued jobs, above), so a seconds-wide recheck-to-cancel
-# window remains in which a resumed runner could still lose its run; that
-# residual race is accepted and bounded: it requires the em-ci-nano runner
-# to return in that exact window after MAX_QUEUE_SECONDS of silence, once
-# per 15-minute tick. A failed cancel call fails the step
-# (scheduled-workflow failure notifies maintainers) instead of being
-# swallowed into a green run, which is how the dead job-level endpoint went
-# unnoticed for days.
-#
-# See policy/ci-lane-whitelist.toml entry `policy_validators_nano_reaper`.
+# Manual recovery for a manually requested legacy diagnostic only (#17903).
 
 name: Policy Validators Nano Reaper
 
 on:
-  schedule:
-    - cron: '*/15 * * * *'
   workflow_dispatch: {}
 
 concurrency:
@@ -54,7 +13,7 @@ permissions:
   contents: read
   # actions: write is required by the deadline cancel of runs whose
   # trusted-lane job queued forever (#15900). This workflow is
-  # schedule/dispatch-triggered only and checks out no code, so it holds no
+  # dispatch-triggered only and checks out no code, so it holds no
   # candidate write surface.
   actions: write
 

@@ -3,7 +3,7 @@
   "generated_at": "2026-11-13T05:23:34Z",
   "window_days": 14,
   "min_samples_for_learned": 5,
-  "lane_count": 26,
+  "lane_count": 28,
   "lanes": {
     "check_all_targets": {
       "samples": 0,
@@ -81,6 +81,11 @@
       "static_floor": 60.0,
       "learned": false
     },
+    "native_queue_result": {
+      "samples": 0,
+      "static_floor": 1.0,
+      "learned": false
+    },
     "perl_version_matrix": {
       "samples": 0,
       "static_floor": 40.0,
@@ -114,6 +119,11 @@
     "ripr_advisory": {
       "samples": 0,
       "static_floor": 4.0,
+      "learned": false
+    },
+    "ripr_campaign": {
+      "samples": 0,
+      "static_floor": 90.0,
       "learned": false
     },
     "security_audit": {
@@ -302,5 +312,5 @@
     },
     "runs_scanned": 242
   },
-  "content_digest": "1739738689e9a6a55fa8ccbe394ce271a08908b78cb233da88885533b642fb1d"
+  "content_digest": "4617ac9ca3e67c9b9009818feb3c763a0fe657d6bd83c4824035ac40ba699913"
 }

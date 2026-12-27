@@ -2055,21 +2055,15 @@ changelog = "vscode-extension/CHANGELOG.md"
     }
 
     fn write_valid_changie(dir: &Path) -> std::result::Result<(), String> {
-        std::fs::write(
-            dir.join(CHANGIE_CONFIG),
-            r#"
-projects:
-  - key: product
-  - key: vscode
-components:
-  - Developer experience
-kinds:
-  - label: Added
-body:
-  minLength: 5
-"#,
-        )
-        .map_err(|e| e.to_string())
+        // The validator reads a subset. Use the real project destinations and
+        // header so the same fixture also supports Changie's dry run (#19198).
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        std::fs::create_dir_all(dir.join(".changes")).map_err(|e| e.to_string())?;
+        for name in [CHANGIE_CONFIG, ".changes/header.tpl.md"] {
+            std::fs::copy(source.join(name), dir.join(name))
+                .map_err(|e| format!("copy {name}: {e}"))?;
+        }
+        Ok(())
     }
 
     fn write_changed_files(dir: &Path, files: &[&str]) -> std::result::Result<PathBuf, String> {
@@ -3029,9 +3023,8 @@ time: 2026-09-29T19:45:00Z
     /// repository. The checker's one external oracle went quiet while every
     /// run still reported success (#13484 review round 4).
     ///
-    /// Environment-independent: `changie` need not be installed, since the
-    /// claim is that the render step is *reached*, and its own "not on PATH"
-    /// line proves that as well as a real render does.
+    /// An absent renderer only proves routing. The changelog_advisory_render
+    /// integration test separately qualifies the pinned renderer.
     #[test]
     fn check_renderable_on_disk_fragments_do_not_suppress_the_render()
     -> std::result::Result<(), String> {
@@ -3057,17 +3050,23 @@ time: 2026-09-29T19:45:00Z
         let list = write_changed_files(dir, &[own_path])?;
         let (outcome, report) = check_inner(None, Some(list), None, false, Some(dir.to_path_buf()))
             .map_err(|e| e.to_string())?;
-        assert_eq!(outcome, CheckOutcome::PolicySatisfied, "a valid fragment PR passes");
+        if outcome != CheckOutcome::PolicySatisfied {
+            return Err(format!("a valid fragment PR should pass, got {outcome:?}"));
+        }
         let rendered = report.lines.join("\n");
-        assert!(
-            !rendered.contains("renderer-fatal fragment(s) on disk"),
-            "a renderable on-disk fragment must not suppress the repo-wide render; \
-             got:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("rendered OK") || rendered.contains("changie not on PATH"),
-            "the render step must be reached, not skipped; got:\n{rendered}"
-        );
+        if rendered.contains("renderer-fatal fragment(s) on disk") {
+            return Err(format!(
+                "renderable fragment suppressed the repo-wide render:\n{rendered}"
+            ));
+        }
+        let expected = if changie_available() {
+            "`changie batch --project product --dry-run` rendered OK"
+        } else {
+            "changie not on PATH; skipping render validation (advisory)"
+        };
+        if !rendered.contains(expected) {
+            return Err(format!("expected {expected}, got:\n{rendered}"));
+        }
         Ok(())
     }
 

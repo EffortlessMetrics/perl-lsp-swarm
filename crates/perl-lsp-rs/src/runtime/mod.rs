@@ -106,6 +106,7 @@ pub(crate) struct WorkspaceTopologyTransitionGate {
     pub(crate) started: std::sync::mpsc::Sender<()>,
     pub(crate) release: std::sync::mpsc::Receiver<()>,
 }
+#[cfg(feature = "legacy-runner")]
 use perl_tdd_support::test_runner::{TestKind, TestRunner};
 
 use crate::call_hierarchy_provider::CallHierarchyProvider;
@@ -130,6 +131,8 @@ use crate::features::{
     type_hierarchy::TypeHierarchyProvider,
 };
 
+#[cfg(feature = "legacy-runner")]
+use crate::protocol::document_not_found_error;
 use crate::{
     // Import fallback implementations
     fallback::text::extract_text_based_code_lenses,
@@ -137,7 +140,7 @@ use crate::{
     // Note: JsonRpcError, JsonRpcRequest, JsonRpcResponse are pub use'd above
     protocol::{
         CONTENT_MODIFIED, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, REQUEST_CANCELLED,
-        cancelled_response_with_method, document_not_found_error, enhanced_error,
+        cancelled_response_with_method, enhanced_error,
     },
     state::{
         ClientCapabilities, DocumentState, ServerConfig, WorkspaceConfig,
@@ -476,6 +479,10 @@ pub struct LspServer {
     #[cfg(any(test, feature = "expose_lsp_test_api"))]
     pub(crate) workspace_transition_test_gate:
         Arc<std::sync::Mutex<Option<WorkspaceTopologyTransitionGate>>>,
+    /// Pause a deferred edit after preparation, before acquiring publication authority.
+    #[cfg(all(test, feature = "workspace"))]
+    live_index_prepared_gate:
+        Arc<std::sync::Mutex<Option<crate::runtime::readiness::WorkspaceIndexingStartGate>>>,
     /// Test-only gate fired inside the startup scan's per-file commit
     /// critical section, after `indexing_transition_lock` is acquired
     /// (#13308).
@@ -862,6 +869,14 @@ impl LspServer {
     ///
     /// Called during initialization (after project config is loaded) and on every
     /// `didChangeConfiguration` notification that touches the `aiCompletion` section.
+    #[cfg(not(feature = "ai-provider"))]
+    pub(crate) fn refresh_ai_backend(&self) {
+        // Slim build: the AI provider stack (TLS closure) is not compiled in,
+        // so the backend stays disabled regardless of configuration.
+        *self.ai_inline_backend.lock() = None;
+    }
+
+    #[cfg(feature = "ai-provider")]
     pub(crate) fn refresh_ai_backend(&self) {
         let ai_config = self.config.lock().ai_completion.clone();
 
@@ -919,6 +934,7 @@ impl LspServer {
     /// not this function's concern — see [`Self::refresh_ai_backend`], which
     /// decides whether a provider may be constructed at all before calling
     /// this.
+    #[cfg(feature = "ai-provider")]
     pub(crate) fn ai_provider_config(
         ai_config: &perl_lsp_rs_core::config::AiCompletionConfig,
         api_key: String,
@@ -2721,9 +2737,11 @@ model = "gpt-4"
             );
         }
         server.refresh_ai_backend();
-        assert!(
+        assert_eq!(
             server.ai_backend().is_some(),
-            "accepted trusted activation with usable transport must still construct",
+            cfg!(feature = "ai-provider"),
+            "accepted trusted activation with usable transport must still construct, \
+             except in a slim build, which has no provider to construct",
         );
         Ok(())
     }
@@ -2733,6 +2751,7 @@ model = "gpt-4"
     /// credential) must still construct the backend. Without this companion,
     /// the hostile-input regressions could be green merely because remote
     /// construction is impossible in every direction.
+    #[cfg(feature = "ai-provider")]
     #[test]
     fn refresh_ai_backend_installs_connector_auth_backend() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -2771,6 +2790,7 @@ model = "gpt-4"
     /// that defect while every other test in the tree stays green, because the
     /// backend is installed behind `Arc<dyn InlineCompletionBackend>` and the
     /// gate cannot be read back through it. Hence a config-level assertion.
+    #[cfg(feature = "ai-provider")]
     #[test]
     fn ai_provider_config_carries_the_configured_inflight_ceiling()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2810,6 +2830,7 @@ model = "gpt-4"
     }
 
     /// The translation must not quietly drop the other transport fields either.
+    #[cfg(feature = "ai-provider")]
     #[test]
     fn ai_provider_config_carries_the_transport_fields() -> Result<(), Box<dyn std::error::Error>> {
         let ai_config = AiCompletionConfig {

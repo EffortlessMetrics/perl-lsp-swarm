@@ -74,11 +74,12 @@ disk fallback, and trusted canonical seed use the same stable shared key so a lo
 change can restore the nearest reusable entry while the action still invalidates
 incompatible internal artifacts.
 
-When a workflow also performs analysis on manual dispatch, a typed boolean input may opt
-into a cache-only seed. The router must exclude only that opt-in dispatch from analysis;
-the default manual dispatch remains the ordinary analysis path. The seed job itself must
-be limited to schedule or opt-in dispatch on `main`/`master`, and its cache action must
-carry the same event/ref `save-if` guard as every other writer.
+The RIPR cache writer doubles as the weekly [full campaign](ripr.md).
+A typed `seed_cache=true` requests the same campaign on canonical main/master.
+The default manual path runs the differential diagnostic. Only the campaign
+job writes the shared tool and fact caches. Each writer carries the same
+event and ref guard as the job. Native admission and qualification have no
+shared Cargo cache writer.
 
 The focused contract is checked with
 `python3 -m unittest scripts/ci/test_ripr_cache_authority_15055.py`. RIPR sets
@@ -123,7 +124,7 @@ One reviewed exception exists to the content-success rejection above; see
 
 ## Exact-head RIPR+ receipt memoization (#16431)
 
-`ripr.yml`'s two analysis lanes (`ripr-github`, `ripr-fallback`) restore and save
+The two explicitly selected manual diagnostic lanes (`ripr-github`, `ripr-fallback`) restore and save
 `target/receipts/quality/ripr-plus.json` under the key
 `ripr-plus-receipt-v1-<RIPR_VERSION>-<github.sha>-<hash(policy/ripr-suppressions.toml)>`
 with the same pinned `actions/cache` refs the fact cache uses. The save guard is

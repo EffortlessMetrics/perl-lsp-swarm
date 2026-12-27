@@ -104,10 +104,15 @@ fn test_todo_test_baseline_file_exists_and_contains_zero() -> TestResult {
     Ok(())
 }
 
-/// Test 3: perl-release-readiness (successor to absorbed perl-lsp-feature-policy) has perl-tdd-support.
+/// Test 3: perl-release-readiness keeps its focused tests off the parser stack
+/// (#18089 dropped the perl-tdd-support dev-dependency; re-adding it would pull
+/// the parser test helpers back into this crate's test build).
 #[test]
-fn test_perl_release_readiness_has_tdd_support_dev_dependency() -> TestResult {
-    assert!(cargo_toml_has_dev_dep("perl-release-readiness", "perl-tdd-support")?);
+fn test_perl_release_readiness_has_no_tdd_support_dev_dependency() -> TestResult {
+    assert!(
+        !cargo_toml_has_dev_dep("perl-release-readiness", "perl-tdd-support")?,
+        "perl-release-readiness must not re-add the perl-tdd-support dev-dependency (#18089)"
+    );
     Ok(())
 }
 
@@ -167,7 +172,7 @@ fn test_perl_lexer_no_panic_in_match_arm_catches() -> TestResult {
 fn test_production_baselines_unchanged() -> TestResult {
     let root = workspace_root();
     assert_eq!(read_usize_baseline(&root.join("ci").join("panic_prod_baseline.txt"))?, 0);
-    assert_eq!(read_usize_baseline(&root.join("ci").join("unwrap_prod_baseline.txt"))?, 1);
+    assert_eq!(read_usize_baseline(&root.join("ci").join("unwrap_prod_baseline.txt"))?, 0);
     Ok(())
 }
 

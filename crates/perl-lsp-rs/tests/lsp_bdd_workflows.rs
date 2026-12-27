@@ -613,8 +613,17 @@ my $also = process_data();
 
     scenario.then("references include both module and script locations");
     let uris = ref_uris(&references);
-    assert!(uris.contains(&module_uri), "references should include module file");
-    assert!(uris.contains(&main_uri), "references should include main script file");
+    // Compare through `uri_set_contains`: production emits canonical
+    // lowercased-drive URIs (#18112), so a raw set lookup is case-sensitive on
+    // the drive letter.
+    assert!(
+        uri_set_contains(&uris, &module_uri),
+        "references should include module file; got {uris:?}"
+    );
+    assert!(
+        uri_set_contains(&uris, &main_uri),
+        "references should include main script file; got {uris:?}"
+    );
 
     Ok(())
 }

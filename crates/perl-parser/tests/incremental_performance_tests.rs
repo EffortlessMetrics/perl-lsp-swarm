@@ -10,6 +10,15 @@ mod incremental_performance_tests {
     use perl_tdd_support::{must, must_some};
     use std::time::{Duration, Instant};
 
+    /// Scale a wall-clock limit for the build under test. The limits here were set
+    /// for the repository's opt-level 1 profile; the merge queue exports opt-level 0,
+    /// which runs the parser several times slower.
+    fn time_limit(limit: u128) -> u128 {
+        let unoptimized =
+            std::env::var("CARGO_PROFILE_TEST_OPT_LEVEL").is_ok_and(|level| level == "0");
+        if unoptimized { limit * 5 } else { limit }
+    }
+
     /// Performance test utilities for incremental parsing
     pub struct PerformanceTestHarness {
         parser: IncrementalParserV2,
@@ -183,7 +192,7 @@ mod incremental_performance_tests {
         #[allow(dead_code)]
         pub fn assert_fast_enough(&self) {
             assert!(
-                self.avg_incremental_micros < 5000,
+                self.avg_incremental_micros < time_limit(5000),
                 "Average incremental parse time should be <5ms, got {}µs for test '{}'",
                 self.avg_incremental_micros,
                 self.test_name
@@ -211,15 +220,19 @@ mod incremental_performance_tests {
             );
         }
 
+        /// Every run repeats the same edit, so an uneven parser is slow again and
+        /// again, while a run that the scheduler interrupted is slow once. Allow one
+        /// run in ten above three times the median, and fail when more are.
         pub fn assert_consistency(&self) {
-            let variation_factor =
-                self.max_incremental_micros as f64 / self.avg_incremental_micros as f64;
+            let mut times: Vec<u128> =
+                self.individual_reports.iter().map(|r| r.incremental_time_micros).collect();
+            times.sort_unstable();
+            let median = times[times.len() / 2];
+            let slow = times.iter().filter(|&&t| t > median * 3).count();
             assert!(
-                variation_factor <= 3.0,
-                "Performance variation too high: max {}µs vs avg {}µs (factor: {:.1}) for test '{}'",
-                self.max_incremental_micros,
-                self.avg_incremental_micros,
-                variation_factor,
+                slow <= times.len().div_ceil(10),
+                "{slow} of {} runs took over 3x the median {median}µs for test '{}': {times:?}",
+                times.len(),
                 self.test_name
             );
         }
@@ -304,7 +317,7 @@ if ($condition) {
 
         // Performance assertions for simple edits - adjusted for micro-benchmark reality
         assert!(
-            report.avg_incremental_micros < 2000,
+            report.avg_incremental_micros < time_limit(2000),
             "Average incremental parse time should be <2ms, got {}µs",
             report.avg_incremental_micros
         );
@@ -358,7 +371,7 @@ if ($condition) {
         );
 
         assert!(
-            report.avg_incremental_micros < 3000,
+            report.avg_incremental_micros < time_limit(3000),
             "Multi-statement parse time should be <3ms, got {}µs",
             report.avg_incremental_micros
         );
@@ -397,7 +410,7 @@ if ($condition) {
         );
 
         // Complex structures may have lower reuse rates but should still be fast
-        assert!(report.avg_incremental_micros < 5000, "Complex nested should be <5ms");
+        assert!(report.avg_incremental_micros < time_limit(5000), "Complex nested should be <5ms");
         report.assert_consistency();
     }
 
@@ -427,7 +440,10 @@ if ($condition) {
         );
 
         // Large documents should still have reasonable performance
-        assert!(report.avg_incremental_micros < 50000, "Large document should be <50ms");
+        assert!(
+            report.avg_incremental_micros < time_limit(50000),
+            "Large document should be <50ms"
+        );
         if report.avg_nodes_reused > 0 {
             report.assert_efficiency(50.0); // Lower bar for large documents
         }
@@ -461,7 +477,10 @@ if ($condition) {
         );
 
         // Unicode should not significantly impact performance
-        assert!(report.avg_incremental_micros < 5000, "Unicode handling should be <5ms");
+        assert!(
+            report.avg_incremental_micros < time_limit(5000),
+            "Unicode handling should be <5ms"
+        );
         report.assert_consistency();
     }
 
@@ -547,7 +566,7 @@ if ($condition) {
         );
 
         // Boundary edits are challenging but should still be reasonable
-        assert!(report.avg_incremental_micros < 5000, "Boundary edits should be <5ms");
+        assert!(report.avg_incremental_micros < time_limit(5000), "Boundary edits should be <5ms");
         report.assert_consistency();
     }
 
@@ -607,7 +626,7 @@ if ($condition) {
 
             // Each individual edit should still be fast
             assert!(
-                parse_time.as_micros() < 2000,
+                parse_time.as_micros() < time_limit(2000),
                 "Concurrent edit {} should be <2ms, got {}µs",
                 i + 1,
                 parse_time.as_micros()
@@ -618,7 +637,10 @@ if ($condition) {
         println!("Total reused/reparsed: {}/{}", total_reused, total_reparsed);
 
         // Overall concurrent performance should be reasonable
-        assert!(total_time.as_millis() < 10, "Total concurrent edit time should be <10ms");
+        assert!(
+            total_time.as_millis() < time_limit(10),
+            "Total concurrent edit time should be <10ms"
+        );
     }
 }
 

@@ -6,14 +6,14 @@ The native parser contract remains directly available while compatibility and pr
 
 ## Current boundary
 
-- Authority digest: `2ed03a4b43c63fcf8b6c87ade3da6124530f4f7bdd0d6d8026aaf0b27af3b02f`
+- Authority digest: `8f4d45d8eb13f7233efd079651dd59c4d18263da546cdc287664e9fa0a025c1f`
 - Digest input: `full_normalized_ledger`
 - Public modules: 14
 - Public re-exports: 139
 - Cargo features: 27
 - Declared dependencies: 30
-- Production-context dependencies: 19
-- Development-only dependencies: 11
+- Production-context dependencies: 18
+- Development-only dependencies: 12
 - Workspace consumers: 9
 - Unresolved review rows: 42
 

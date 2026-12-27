@@ -25,7 +25,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use xtask::git_ancestry::{AncestryDisposition, AncestryReceipt, classify_ancestry};
+use xtask::git_ancestry::{
+    AncestryDisposition, AncestryReceipt, classify_ancestry, is_ancestor_verdict,
+};
 
 #[cfg(test)]
 static RIPR_BIN_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -1332,9 +1334,16 @@ pub(crate) fn pr_comparison_subject(
         );
     }
     let comparison_base = revision_sha(repo, parents[0])?;
-    let ancestry = run_git_output(repo, &["merge-base", &event_base, &comparison_base])?;
-    if ancestry.trim() != event_base {
-        bail!("RIPR comparison NOT_PROVEN: event base is not an ancestor of integration parent P");
+    let ancestry = classify_ancestry(repo, &event_base, &comparison_base);
+    match is_ancestor_verdict(&ancestry) {
+        Some(true) => {}
+        Some(false) => bail!(
+            "RIPR comparison NOT_PROVEN: event base is not an ancestor of integration parent P"
+        ),
+        None => bail!(
+            "RIPR comparison NOT_PROVEN: ancestry of the event base is undecided:\n{}",
+            ancestry.render_human()
+        ),
     }
     let tree = run_git_output(repo, &["rev-parse", &format!("{evaluated}^{{tree}}")])?;
     Ok(Some(json!({"schema_version":"ripr-pr-comparison.v1", "event_base_sha":event_base,
@@ -5725,7 +5734,12 @@ fn degraded_guidance_annotation(packet: &Value) -> Option<String> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .find(|warning| warning.get("kind").and_then(Value::as_str) == Some("tool_error"))
+        .find(|warning| {
+            matches!(
+                warning.get("kind").and_then(Value::as_str),
+                Some("tool_error" | REVIEW_GUIDANCE_OVERSIZED)
+            )
+        })
         .and_then(|warning| warning.get("message").and_then(Value::as_str))
         .map(first_line)
         .unwrap_or_else(|| "no tool_error reason was recorded".to_string());
@@ -12273,6 +12287,13 @@ paths = ["archive/["]
         let markdown = fs::read_to_string(repo.join(REVIEW_COMMENTS_MD))?;
         assert!(markdown.contains("- status: incomplete"), "{markdown}");
         assert!(markdown.contains(reason), "{markdown}");
+        let rendered = render_annotations(repo, REVIEW_COMMENTS_JSON)?;
+        assert!(rendered.text.contains("review_guidance_oversized:"), "{rendered:?}");
+        assert!(
+            rendered.text.contains("RIPR_REVIEW_GUIDANCE_MAX_INDEX_FILES=1200"),
+            "{rendered:?}"
+        );
+        assert!(!rendered.text.contains("no tool_error reason was recorded"), "{rendered:?}");
         assert!(
             review_guidance_oversized_reason("ripr: review_guidance_oversized_metadata: unrelated")
                 .is_none()
@@ -13508,6 +13529,10 @@ paths = ["archive/["]
     #[cfg(not(windows))]
     #[test]
     fn non_utf8_pr_diff_is_lossy_utf8_and_preserves_ripr_findings() -> Result<()> {
+        // `ripr_binary()` reads the process-global override, so hold the
+        // override lock for the whole comparison: a concurrent override
+        // test must not swap the binary between iterations.
+        let _exclusive = RIPR_BIN_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let clean = diff_repo_with_corpus(false)?;
         let lossy = diff_repo_with_corpus(true)?;
         let mut outputs = Vec::new();
@@ -13530,12 +13555,14 @@ paths = ["archive/["]
             assert_eq!(receipt, resolve_committed_diff(repo.path(), "HEAD~1", "HEAD")?);
 
             let binary = ripr_binary()?;
-            let Ok(version) = Command::new(&binary).arg("--version").output() else {
-                eprintln!("ripr is unavailable; lossy writer proof passed, comparison not run");
-                continue;
-            };
-            assert!(version.status.success(), "ripr --version failed: {version:?}");
-            let output = Command::new(&binary)
+            // The production ripr CLI rejects `--version` (#19414), so probe by
+            // running the supported `check` invocation itself. A spawn failure
+            // means ripr is unavailable on this runner; a non-zero exit is real
+            // evidence and stays blocking in the assertion below. The
+            // unavailable path records a typed limitation marker beside the
+            // receipt so the evidence distinguishes "ripr absent" from
+            // "ripr agreed" instead of silently continuing (#19414).
+            let output = match Command::new(&binary)
                 .args([
                     "check",
                     "--root",
@@ -13547,7 +13574,28 @@ paths = ["archive/["]
                 ])
                 .current_dir(repo.path())
                 .env("RIPR_CACHE_DIR", repo.path().join("target/ripr-facts"))
-                .output()?;
+                .output()
+            {
+                Ok(output) => output,
+                Err(error) => {
+                    let marker = repo.path().join("target/ripr/pr/ripr-comparison-limitation.json");
+                    if let Some(parent) = marker.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(
+                        &marker,
+                        serde_json::json!({
+                            "limitation": "ripr_unavailable",
+                            "binary": binary.clone(),
+                            "spawn_error": error.to_string(),
+                            "comparison": "not_run",
+                        })
+                        .to_string(),
+                    )?;
+                    eprintln!("ripr is unavailable; lossy writer proof passed, comparison not run");
+                    continue;
+                }
+            };
             assert!(
                 output.status.success(),
                 "ripr check failed: {}",

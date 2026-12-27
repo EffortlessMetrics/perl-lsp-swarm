@@ -4,15 +4,19 @@
 //! literals is not classified as comment.
 
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use crate::syntax::text_line::is_identifier_byte;
 
 use super::super::kind::SourceRegionKind;
 use super::super::region::{SourceRegion, last_char_start};
 
-pub(super) fn scan_line_comments_and_open_literals(source: &str) -> Vec<SourceRegion> {
+pub(super) fn scan_line_comments_and_open_literals(
+    source: &str,
+    last_indices: &[Range<usize>],
+) -> Vec<SourceRegion> {
     let mut regions = Vec::new();
-    let mut literal_state = LiteralScanState::default();
+    let mut literal_state = LiteralScanState { last_indices, ..LiteralScanState::default() };
     let mut in_pod_block = false;
     let mut pod_start: Option<usize> = None;
     let mut line_start = 0usize;
@@ -443,7 +447,7 @@ fn find_line_comment_start(
     source: &str,
     line_start: usize,
     line_end: usize,
-    state: &LiteralScanState,
+    state: &LiteralScanState<'_>,
 ) -> Option<usize> {
     let mut probe = state.clone();
     let bytes = source.as_bytes();
@@ -478,6 +482,12 @@ fn find_line_comment_start(
                 return Some(index);
             }
             _ if !probe.in_single_quote && !probe.in_double_quote && !probe.in_backtick => {
+                if bytes[index] == b'$'
+                    && let Some(end) = probe.last_index_end(index)
+                {
+                    index = end;
+                    continue;
+                }
                 if let Some(literal_start) = quote_like_literal_start(bytes, index) {
                     let consumed = literal_start.consumed;
                     probe.literal = Some(ActiveLiteral::new(literal_start));
@@ -518,7 +528,8 @@ fn is_pod_end_marker(line: &str) -> bool {
 }
 
 #[derive(Clone, Default)]
-struct LiteralScanState {
+struct LiteralScanState<'a> {
+    last_indices: &'a [Range<usize>],
     in_single_quote: bool,
     in_double_quote: bool,
     in_backtick: bool,
@@ -527,7 +538,14 @@ struct LiteralScanState {
     escaped: bool,
 }
 
-impl LiteralScanState {
+impl LiteralScanState<'_> {
+    // Only a lexer-confirmed variable can own the hash. For example, the
+    // hash immediately following the process ID ($$) still opens a comment.
+    fn last_index_end(&self, offset: usize) -> Option<usize> {
+        let i = self.last_indices.binary_search_by_key(&offset, |span| span.start).ok()?;
+        Some(self.last_indices[i].end)
+    }
+
     fn is_active(&self) -> bool {
         self.in_single_quote || self.in_double_quote || self.in_backtick || self.literal.is_some()
     }
@@ -596,6 +614,12 @@ impl LiteralScanState {
                     break;
                 }
                 _ if !self.in_single_quote && !self.in_double_quote && !self.in_backtick => {
+                    if byte == b'$'
+                        && let Some(token_end) = self.last_index_end(index)
+                    {
+                        index = token_end;
+                        continue;
+                    }
                     if let Some(literal_start) = quote_like_literal_start(bytes, index) {
                         let consumed = literal_start.consumed;
                         self.literal = Some(ActiveLiteral::new(literal_start));
@@ -982,7 +1006,7 @@ mod tests {
     #[test]
     fn line_comment_region_starts_at_the_hash_and_runs_to_end_of_line() -> Result<(), String> {
         let source = "my $x = 1; # trailing note\nmy $y = 2;\n";
-        let regions = scan_line_comments_and_open_literals(source);
+        let regions = scan_line_comments_and_open_literals(source, &[]);
         let comments = regions_of_kind(&regions, SourceRegionKind::LineComment);
         let hash = offset_of(source, "#").ok_or("fixture must contain a hash")?;
         assert_eq!(comments.len(), 1, "exactly one line comment expected: {regions:?}");
@@ -1004,7 +1028,7 @@ mod tests {
             "my $x = q{not # a comment};\n",
             "my $x =~ /not # a comment/;\n",
         ] {
-            let regions = scan_line_comments_and_open_literals(source);
+            let regions = scan_line_comments_and_open_literals(source, &[]);
             assert!(
                 regions_of_kind(&regions, SourceRegionKind::LineComment).is_empty(),
                 "a hash inside a literal must not open a comment: {source:?} -> {regions:?}"
@@ -1015,7 +1039,7 @@ mod tests {
     #[test]
     fn hash_after_a_closed_literal_still_opens_a_comment() -> Result<(), String> {
         let source = "my $x = \"value\"; # real comment\n";
-        let regions = scan_line_comments_and_open_literals(source);
+        let regions = scan_line_comments_and_open_literals(source, &[]);
         let comments = regions_of_kind(&regions, SourceRegionKind::LineComment);
         assert_eq!(comments.len(), 1, "the trailing comment must be found: {regions:?}");
         assert_eq!(
@@ -1029,7 +1053,7 @@ mod tests {
     #[test]
     fn pod_block_spans_from_opener_through_the_cut_line() -> Result<(), String> {
         let source = "code();\n=head1 NAME\n\nbody\n\n=cut\nmore();\n";
-        let regions = scan_line_comments_and_open_literals(source);
+        let regions = scan_line_comments_and_open_literals(source, &[]);
         let pods = regions_of_kind(&regions, SourceRegionKind::Pod);
         assert_eq!(pods.len(), 1, "exactly one POD region expected: {regions:?}");
         assert_eq!(
@@ -1048,7 +1072,7 @@ mod tests {
     #[test]
     fn pod_body_lines_do_not_produce_comment_regions() {
         let source = "=head1 NAME\n# not code, inside pod\n=cut\n";
-        let regions = scan_line_comments_and_open_literals(source);
+        let regions = scan_line_comments_and_open_literals(source, &[]);
         assert!(
             regions_of_kind(&regions, SourceRegionKind::LineComment).is_empty(),
             "a hash inside a POD body must not be a line comment: {regions:?}"
@@ -1058,7 +1082,7 @@ mod tests {
     #[test]
     fn unterminated_pod_runs_to_end_of_source() -> Result<(), String> {
         let source = "code();\n=head1 NAME\nbody\n";
-        let regions = scan_line_comments_and_open_literals(source);
+        let regions = scan_line_comments_and_open_literals(source, &[]);
         let pods = regions_of_kind(&regions, SourceRegionKind::Pod);
         assert_eq!(pods.len(), 1, "an unterminated POD block still yields one region: {regions:?}");
         assert_eq!(
@@ -1073,7 +1097,7 @@ mod tests {
     #[test]
     fn pod_opener_inside_an_open_literal_is_not_a_pod_block() {
         let source = "my $x = \"open\n=head1 still string\n";
-        let regions = scan_line_comments_and_open_literals(source);
+        let regions = scan_line_comments_and_open_literals(source, &[]);
         assert!(
             regions_of_kind(&regions, SourceRegionKind::Pod).is_empty(),
             "an =head1 line inside an open string must not open POD: {regions:?}"
@@ -1083,7 +1107,7 @@ mod tests {
     #[test]
     fn unterminated_literal_recovery_region_lands_on_a_char_boundary() {
         let source = "my $x = \"unterminated é";
-        let regions = scan_line_comments_and_open_literals(source);
+        let regions = scan_line_comments_and_open_literals(source, &[]);
         let recovery = regions_of_kind(&regions, SourceRegionKind::RecoveryAmbiguous);
         assert_eq!(recovery.len(), 1, "an unterminated literal must recover: {regions:?}");
         assert_eq!(recovery[0].end, source.len(), "recovery must extend to EOF");
@@ -1102,7 +1126,7 @@ mod tests {
     #[test]
     fn balanced_source_produces_no_recovery_region() {
         let source = "my $x = \"closed\";\n";
-        let regions = scan_line_comments_and_open_literals(source);
+        let regions = scan_line_comments_and_open_literals(source, &[]);
         assert!(
             regions_of_kind(&regions, SourceRegionKind::RecoveryAmbiguous).is_empty(),
             "balanced source must not recover: {regions:?}"

@@ -1075,9 +1075,9 @@ mod tests {
         std::fs::write(&module_file, "package Delayed; 1;\n")?;
         let workspace_uri =
             url::Url::from_file_path(&workspace).map_err(|_| "failed to create workspace URI")?;
-        let module_uri = url::Url::from_file_path(&module_file)
-            .map_err(|_| "failed to create module URI")?
-            .to_string();
+        // A Windows temp root may use an 8.3 alias. Disk resolution
+        // returns the canonical path, even when the workspace uses the alias.
+        let expected_uri = perl_uri::fs_path_to_uri(module_file.canonicalize()?)?;
         let server = Arc::new(LspServer::new());
         *server.workspace_folders.lock() =
             vec![WorkspaceFolderState::new(workspace_uri.to_string()).with_path(workspace.clone())];
@@ -1099,13 +1099,11 @@ mod tests {
             let _ = resume_tx.send(());
         }
         let _ = request.join();
-        let actual_uri =
-            selected.as_ref().ok().and_then(|outcome| outcome.as_deref()).map(perl_uri::uri_key);
-        let expected_uri = perl_uri::uri_key(&module_uri);
-        if actual_uri.as_deref() != Some(expected_uri.as_str()) || !probe_entered {
+        let actual_uri = selected.as_ref().ok().and_then(|outcome| outcome.as_deref());
+        if actual_uri != Some(expected_uri.as_str()) || !probe_entered {
             let _ = resume_tx.send(());
             return Err(format!(
-                "definition must return its first winner while the observer is blocked; got: {selected:?}; probe_entered: {probe_entered}"
+                "definition must return {expected_uri} while the observer is blocked. Got {selected:?} with probe_entered={probe_entered}"
             )
             .into());
         }
@@ -3118,12 +3116,16 @@ use Overlay::OpenDoc;
             "files": [{ "uri": module_uri }]
         })))?;
 
+        // The notification carries the original client spelling. Only the
+        // expected disk result uses the canonical path of the created file.
+        let expected_uri = perl_uri::fs_path_to_uri(module_path.canonicalize()?)?;
         let resolved = server.resolve_module_to_path("Foo::Bar");
-        assert!(
-            resolved.as_ref().map(|uri| perl_uri::uri_key(uri)).as_deref()
-                == Some(perl_uri::uri_key(&module_uri).as_str()),
-            "didCreateFiles must clear cached misses for new .pm files, got: {resolved:?}"
+        assert_eq!(
+            resolved.as_deref(),
+            Some(expected_uri.as_str()),
+            "didCreateFiles must clear cached misses for new .pm files"
         );
+        assert_eq!(resolve_uri_proof_calls(), 2, "the new file must trigger one fresh lookup");
 
         Ok(())
     }

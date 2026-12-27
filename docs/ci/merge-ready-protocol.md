@@ -1,5 +1,13 @@
 # Merge-ready receipt protocol
 
+> **Queue cutover (#19326).** The [target policy](../../.ci/policies/required-checks.toml)
+> names `Perl LSP CI Result` for compiler-free admission and native merge
+> group qualification. Older context lists below describe the previous
+> configuration. Read the live rules before relying on the replacement.
+> Full RIPR is a weekly campaign under #16126. A green merge does not
+> certify a clean analysis.
+
+
 `merge-ready` is bound to a receipt for an exact PR head, exact base lineage, and exact gate graph version.
 
 ## Receipt
@@ -25,84 +33,25 @@ This repository's `main` branch is gated by GitHub enforcement mechanisms,
 and a merge is blocked by their union. Conventional required checks are
 read from `.ci/policies/required-checks.toml` first.
 
-Only entries explicitly marked `required = true` are treated as required. The
-current proof-floor contexts, by source mechanism, are:
-
-Ruleset `main` (id `16664791`, `GET /repos/{owner}/{repo}/rules/branches/main`):
-
-- `Perl LSP Rust Small Result`
-- `ripr+ New Gap Gate`
-- `Compile All Targets (bit-rot guard)`
-- `Conflict marker check`
-- `validate-title`
-
-Classic branch protection (`GET /repos/{owner}/{repo}/branches/main/protection`)
-no longer requires any status context. Rulesets bind administrators, so none of
-these contexts can be bypassed by a manual admin probe while pending.
-
-This list must match the live branch protection and ruleset state exactly. It
-is not self-verifying: nothing compares it against GitHub, so a context added
-to either surface without a corresponding `required = true` entry here
-silently understates the gate set in every emitted receipt's `required_checks`
-inventory and in `gate_graph_version`, which is hashed over this file. When a
-required context is added or removed on either surface, update this file in the
-same change. See issue #5418 for this gap's discovery. Reading the live
-surfaces instead of trusting this checked-in list remains unbuilt, and is the
-recurrence risk this leaves open.
+The target ledger marks only `Perl LSP CI Result` as required. Check
+`GET /repos/{owner}/{repo}/rules/branches/main` and
+`GET /repos/{owner}/{repo}/branches/main/protection` for the effective rules.
+Confirm the GitHub Actions app binding, a current PR admission and an
+accepted group result for the actual queue members. Treat any discrepancy
+between the live union and the ledger as `NOT_PROVEN`. See the
+[activation checklist](merge-queue-activation.md) for recovery.
 
 `Codecov / Patch 95` is the repo-owned advisory coverage job. `codecov/patch`
 is the external Codecov status context posted after Codecov processes an
 explicit coverage upload. Both are advisory and must not block normal PR or
 merge-queue flow.
 
-### The main-red refusal makes advisory gate shards de-facto required (#16196)
+### Historical main-red refusal (#16196)
 
-`Perl LSP Rust Small Result` does more than report a candidate's own
-aggregate. The `Probe main-red refusal` step of
-`.github/workflows/em-ci-routed-rust.yml` classifies exact-SHA check runs for
-the eight `CI Gate shard (...)` contexts — `meta`, `foundation`,
-`parser_stack`, `analysis`, `lsp`, `support`, `corpus`, `policy` — on both
-`main` and the PR/merge-group subject, using
-`scripts/ci/main_red_refusal.py` (fetched from `main` itself at probe time so
-the classifier cannot be altered by the candidate):
-
-- a shard that is green, missing, or not completed on `main` never blocks
-  here;
-- while a shard is recorded red on `main` (`failure`, `timed_out`,
-  `startup_failure`, `action_required`), the required check refuses to return
-  a verdict until the candidate supplies its own completed, green exact-SHA
-  result for that shard; candidate reds block immediately, and candidate
-  evidence that stays missing or non-terminal through the bounded poll
-  (50 × 30 s) is converted to a blocking refusal by the final fail-closed
-  pass;
-- the probe degrades to a non-blocking warning when its own inputs are
-  unreliable: incomplete or failed API evidence, an unreadable canonical
-  `ci.yml` on `main`, or `main` moving between the before/after SHA reads —
-  a degradation `evaluate()` gates on `main`-side evidence only; candidate-side
-  probe failures are recorded as warnings, and candidate hard failures
-  (including candidate evidence that stays missing) still fail closed.
-
-A candidate whose `ci.yml` differs from canonical `main`'s is treated as
-having no comparable shard evidence: it is warned, then fail-closed after the
-bounded wait. So while `main` is red, a PR that also modifies `ci.yml` cannot
-clear the refusal with its own shard result; `main` has to be repaired first.
-
-Consequence: no `CI Gate shard` context is registered as required, but a
-shard red on `main` blocks the required lane for every candidate that cannot
-present its own green exact-SHA shard result. "Advisory" means a context is
-not registered as a required check; it does not mean nothing reads its
-result. Before treating an advisory red as harmless, check whether a required
-lane probes it — this one does. Triage the failing step, not the check name:
-the required check can fail naming a workflow the diff never touched
-(observed on #16172 during the #16011 ledger incident, where a single
-un-ratcheted ledger entry took the required lane down via
-`CI Gate shard (meta)`).
-
-Operator remedy: fix `main` (or get the red shard rerun green there). The
-only candidate-side escape is a completed, green exact-SHA result for the red
-shard under a `ci.yml` identical to `main`'s. The refusal has no override
-flag; it is fail-closed by design so repairs reach `main` unimpeded while
-everything else waits.
+The previous Rust Small result consulted legacy CI shard state on main.
+Those producers now require explicit diagnostic requests. The protected
+native result never depends on a replacement build of the landed main tree.
+Do not copy a main check to a PR or group to recover a missing verdict.
 
 ## Required-check registration recovery (#16469)
 
@@ -150,17 +99,10 @@ change and is not mixed into this diagnostic.
 
 ## Draft pull requests
 
-A draft PR is work in progress, not merge-ready. Every draft push still gets
-exact-head `Rust formatting` and `Conflict marker check` results. The remaining
-ready-tier jobs are intentionally deferred until `ready_for_review` to preserve
-CI budget.
-
-GitHub does not allow a pull request to merge while it remains draft, but its
-skipped jobs can still look successful in the check list. Treat only completed
-checks as evidence: a skipped job is not verification. Marking the PR ready
-triggers the full workflow against the current candidate. Do not emit or accept
-a `merge-ready` receipt while the PR is draft or while a required ready-tier
-context has only a skipped result.
+Drafts receive compiler-free configuration, conflict and formatting feedback
+on the exact event subject. Marking a PR ready for review refreshes native
+admission. Full product proof belongs to a real merge group. Do not emit a
+merge-ready receipt for a draft or treat a skipped result as verification.
 
 ## Gate graph versioning
 

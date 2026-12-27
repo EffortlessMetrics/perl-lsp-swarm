@@ -13,7 +13,35 @@ schema_version = 1
 policy = "ci-lanes"
 owner = "EffortlessMetrics"
 status = "advisory"
-updated = "2026-09-29"
+updated = "2026-12-24"
+
+# Planning assumptions for #17903, pending hosted measurement. One Linux
+# minute is the PR admission planning floor. The PR hard stop is five.
+# Group qualification has separate elapsed and occupied targets of 20.
+# RIPR uses its campaign ceiling until measured. The old forecast workflow
+# is dormant. Only native-queue.yml binds selected group qualification.
+[lane.native_queue_result]
+description = "Compiler-free PR admission and selected merge-group qualification."
+intent = "control"
+runner = "ubuntu_24_04"
+base_lem = 1
+default_pr = true
+blocking = true
+labels = []
+paths = ["**"]
+outputs = ["native-<run_id>-<run_attempt>-<sha>"]
+duplicate_of = []
+
+[lane.ripr_campaign]
+description = "Weekly full RIPR campaign and explicit canonical-ref runs."
+intent = "oracle_gap"
+runner = "ubuntu_24_04"
+base_lem = 90
+default_pr = false
+blocking = false
+labels = []
+outputs = ["target/receipts/quality/ripr-plus.json"]
+duplicate_of = []
 
 # -----------------------------------------------------------------------------
 # Frontdoor / control lanes
@@ -24,7 +52,7 @@ description = "Forecast PR CI cost and selected verification lanes."
 intent = "visibility"
 runner = "ubuntu_24_04"
 base_lem = 1
-default_pr = true
+default_pr = false
 blocking = false
 labels = []
 paths = ["**"]
@@ -36,8 +64,8 @@ description = "Skip non-credible draft PR validation."
 intent = "cost avoidance"
 runner = "ubuntu_24_04"
 base_lem = 1
-default_pr = true
-blocking = true
+default_pr = false
+blocking = false
 duplicate_of = []
 
 [lane.preflight_latest]
@@ -45,8 +73,8 @@ description = "Skip superseded PR SHAs."
 intent = "cost avoidance"
 runner = "ubuntu_24_04"
 base_lem = 1
-default_pr = true
-blocking = true
+default_pr = false
+blocking = false
 duplicate_of = []
 
 [lane.conflict_markers]
@@ -54,8 +82,8 @@ description = "Prevent committed conflict markers from reaching master."
 intent = "cheap mechanical correctness"
 runner = "ubuntu_24_04"
 base_lem = 1
-default_pr = true
-blocking = true
+default_pr = false
+blocking = false
 duplicate_of = ["gate:check_conflict_markers"]
 
 [lane.commit_checks]
@@ -76,7 +104,7 @@ description = "Run pr-fast gate through xtask."
 intent = "frontdoor mechanical proof"
 runner = "ubuntu_24_04"
 base_lem = 4
-default_pr = true
+default_pr = false
 blocking = false
 paths = ["crates/**", "xtask/**", "Cargo.toml", "Cargo.lock"]
 outputs = ["target/receipts/receipt.json", "target/test-results/pr-fast-junit.xml"]
@@ -87,8 +115,8 @@ description = "Run bounded required merge-gate shards."
 intent = "merge-blocking correctness"
 runner = "ubuntu_24_04"
 base_lem = 24
-default_pr = true
-blocking = true
+default_pr = false
+blocking = false
 outputs = ["target/receipts/shards/*.json", "target/test-results/*.xml"]
 duplicate_of = []
 
@@ -97,8 +125,8 @@ description = "Aggregate required gate results into merge-blocking status."
 intent = "branch protection surface"
 runner = "ubuntu_24_04"
 base_lem = 1
-default_pr = true
-blocking = true
+default_pr = false
+blocking = false
 duplicate_of = []
 
 [lane.check_all_targets]
@@ -106,8 +134,8 @@ description = "Compile all targets to catch integration-test and bench bit-rot."
 intent = "compile surface"
 runner = "ubuntu_24_04"
 base_lem = 6
-default_pr = true
-blocking = true
+default_pr = false
+blocking = false
 duplicate_of = []
 
 [lane.docs_gate]
@@ -115,8 +143,8 @@ description = "Validate docs-only changes without compiling Rust."
 intent = "docs correctness"
 runner = "ubuntu_24_04"
 base_lem = 3
-default_pr = true
-blocking = true
+default_pr = false
+blocking = false
 paths = ["docs/**", "**/*.md", "README*", "CHANGELOG*", "RELEASE_HISTORY*"]
 duplicate_of = []
 
@@ -129,8 +157,8 @@ description = "Run first-five-minutes UX regression suite."
 intent = "user-visible LSP behavior proof"
 runner = "ubuntu_24_04"
 base_lem = 8
-default_pr = true
-blocking = true
+default_pr = false
+blocking = false
 areas = ["lsp", "dap", "ux", "vscode"]
 outputs = ["target/receipts/ux-regression.json"]
 duplicate_of = ["workflow:ux-regression-gate"]
@@ -140,8 +168,8 @@ description = "Run bounded LSP document churn memory smoke."
 intent = "retained-state regression proof"
 runner = "ubuntu_24_04"
 base_lem = 8
-default_pr = true
-blocking = true
+default_pr = false
+blocking = false
 areas = ["memory", "runtime", "workspace_lifecycle"]
 outputs = ["target/memory/receipts/*.json"]
 duplicate_of = ["nightly:memory_plateau"]
@@ -152,8 +180,8 @@ intent = "Windows-specific regression proof"
 runner = "windows_latest"
 # 10 wall-clock minutes × 2.0 windows multiplier = 20 LEM
 base_lem = 20
-default_pr = true
-blocking = true
+default_pr = false
+blocking = false
 areas = ["path_normalization", "module_resolution", "sandbox"]
 duplicate_of = []
 
@@ -166,7 +194,7 @@ description = "Static RIPR exposure analysis for production Rust diffs."
 intent = "oracle-gap detection"
 runner = "ubuntu_24_04"
 base_lem = 4
-default_pr = true
+default_pr = false
 blocking = false
 paths = ["crates/**/src/**", "xtask/src/**"]
 labels = ["ripr", "full-ci"]

@@ -2219,6 +2219,13 @@ pub fn reaches_audited_package(text: &str, relative_path: &str) -> bool {
     if INSTRUMENT_SELF_FILES.contains(&relative_path) {
         return parsed_api_use(text).unwrap_or(false);
     }
+    // Most files mention neither API. The parser prefilter also covers
+    // perl_ast::v2 and the core re-export regex. The other text tokens all
+    // contain ast_v2 or perl-ast-v2. Keep the exact checks for all hits.
+    let parser_candidate = prefilter_admits(text);
+    if !parser_candidate && !text.contains("ast_v2") && !text.contains("perl-ast-v2") {
+        return false;
+    }
     if mentions_audited_package(text) {
         return true;
     }
@@ -2241,10 +2248,10 @@ pub fn reaches_audited_package(text: &str, relative_path: &str) -> bool {
     // - the `perl-parser-core` re-export needs that crate's identifier and one
     //   of the two re-exported type names.
     //
-    // `the_prefilter_never_hides_a_path_the_parser_would_find` re-derives that
-    // correspondence against the real tree, so an added alternative that this
-    // list does not cover fails rather than silently narrowing discovery.
-    let worth_parsing = relative_path.ends_with(".rs") && prefilter_admits(text);
+    // `discovery_finds_every_api_use_form_however_it_is_formatted` pins the
+    // pattern and exercises its alternatives. The TOML fixtures separately
+    // check text-only references without a parser fallback.
+    let worth_parsing = relative_path.ends_with(".rs") && parser_candidate;
     worth_parsing && parsed_api_use(text).unwrap_or(false)
 }
 

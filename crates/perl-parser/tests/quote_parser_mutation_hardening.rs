@@ -218,9 +218,11 @@ fn test_get_closing_delimiter_comprehensive() {
         // Note: get_closing_delimiter is private, so we test it indirectly through the public functions
         // by verifying they handle all delimiter types correctly
 
-        let expected_s = expected.to_string();
-        let third_delim = if open == expected { "" } else { expected_s.as_str() };
-        let test_input = format!("s{}test{}replacement{}", open, expected, third_delim);
+        // A paired pattern delimiter needs its own replacement section
+        // (`s{test}{replacement}`): a bare trailing body is not a replacement
+        // body, so the replacement delimiter must reopen the pair (#6251/#6495).
+        let third_delim = if open == expected { String::new() } else { open.to_string() };
+        let test_input = format!("s{}test{}{}replacement{}", open, expected, third_delim, expected);
         let (pattern, replacement, _) = extract_substitution_parts(&test_input);
 
         if open == expected {
@@ -596,9 +598,22 @@ fn test_kill_mutation_comprehensive_logic_coverage() {
     );
     assert_eq!(modifiers, "", "No modifiers when missing second delimiter");
 
-    // Case: Malformed paired delimiter (tests fallback logic)
-    let (pattern, _replacement, modifiers) = extract_substitution_parts("s{test}extra");
-    assert_eq!(pattern, "test", "Pattern from malformed paired delimiter");
-    // The replacement behavior may vary, but it should not crash
-    assert_eq!(modifiers, "", "Modifiers from malformed input");
+    // Missing replacement terminator: the lenient reader still recovers the pattern.
+    let incomplete = "s{test}extra";
+    assert_eq!(
+        extract_substitution_parts_strict(incomplete),
+        Err(SubstitutionError::MissingClosingDelimiter)
+    );
+    assert_eq!(extract_substitution_parts(incomplete).0, "test");
+
+    // Check modifier filtering on a closed replacement, independently of recovery.
+    let invalid_flags = "s{test}{replacement}extra";
+    assert_eq!(
+        extract_substitution_parts_strict(invalid_flags),
+        Err(SubstitutionError::InvalidModifier('t'))
+    );
+    let (pattern, replacement, modifiers) = extract_substitution_parts(invalid_flags);
+    assert_eq!(pattern, "test");
+    assert_eq!(replacement, "replacement");
+    assert_eq!(modifiers, "exra");
 }

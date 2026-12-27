@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use xtask::activation::{
     self as activation, ActivationClass, INVENTORY_PATH, load_overrides, validate_inventory_value,
     validate_overrides,
@@ -43,9 +44,13 @@ fn row_mut<'a>(inventory: &'a mut Value, surface_id: &str) -> Option<&'a mut Val
 
 fn overrides_and_index()
 -> TestResult<(activation::OverridesFile, BTreeMap<String, ActivationClass>)> {
+    // The override falsifiers mutate independent inputs against the same
+    // checkout. Derive its read-only reference once per test process. Live
+    // drift and generation tests still read the real authorities directly.
+    static INDEX: LazyLock<Result<BTreeMap<String, ActivationClass>, String>> =
+        LazyLock::new(|| activation::derived_class_index(&repo_root()).map_err(|e| e.to_string()));
     let file = load_overrides(&repo_root()).map_err(|error| error.to_string())?;
-    let index = activation::derived_class_index(&repo_root()).map_err(|error| error.to_string())?;
-    Ok((file, index))
+    Ok((file, INDEX.as_ref().map_err(String::clone)?.clone()))
 }
 
 fn expect_override_violation(
@@ -122,7 +127,11 @@ const EXPECTED_DERIVATION: &[(&str, usize, usize)] = &[
     // 80/27 -> 81/27: `perl-lsp-rs/benchmarks` (#17964) adds one declared
     // feature. It selects benchmark targets, not a test API, so emitted
     // rows and all class counts remain unchanged.
-    ("cargo-test-features", 81, 27),
+    // 81/27 -> 96/27: the #19427 slim stack adds 15 declared features
+    // (perllsp full/slim composition, perl-lsp-rs product gates,
+    // perl-lsp-perltidy engine). None declares test-only intent by name or
+    // usage, so emitted rows remain unchanged.
+    ("cargo-test-features", 96, 27),
     ("fuzz-targets", 21, 21),
     ("override", 2, 2),
 ];

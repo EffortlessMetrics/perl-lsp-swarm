@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr
@@ -342,6 +343,7 @@ raise SystemExit(64)
         rustfmt: Path | None = None,
         max_output: int = 16384,
         max_findings: int = 1024,
+        formatter_only: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         self._initialize_git_repository()
         if self.candidate_sha is None or self.tree_sha is None:
@@ -370,8 +372,7 @@ raise SystemExit(64)
                 str(self.cargo),
                 "--rustfmt",
                 str(rustfmt or self.rustfmt),
-                "--rustc",
-                str(self.rustc),
+                *(["--formatter-only"] if formatter_only else ["--rustc", str(self.rustc)]),
                 "--candidate-sha",
                 self.candidate_sha,
                 "--candidate-tree-sha",
@@ -392,6 +393,74 @@ raise SystemExit(64)
     def read_receipt(self, path: Path | None = None) -> dict[str, object]:
         return json.loads((path or self.receipt).read_text(encoding="utf-8"))
 
+    def test_parallel_formatters_keep_order_and_all_failures(self) -> None:
+        # xtask has more targets but comes last in the inventory. Make both
+        # workers start and keep diagnostics independent of submission order.
+        self._initialize_git_repository()
+        ready = threading.Barrier(2, timeout=10)
+        second = threading.Event()
+        execute = rustfmt_check.Runner.run
+
+        def controlled(runner, command, **kwargs):
+            if command[1] != "fmt":
+                return execute(runner, command, **kwargs)
+            ready.wait()
+            if command[3] == "xtask/Cargo.toml":
+                second.set()
+                return rustfmt_check.ProcessResult(
+                    tuple(command), 2, None, False, "", "formatter crashed", False, False
+                )
+            self.assertEqual(command[3], "pkg-a/Cargo.toml")
+            self.assertTrue(second.wait(10), "other formatter never started")
+            return rustfmt_check.ProcessResult(
+                tuple(command), 1, None, False, "Diff in pkg-a/src/lib.rs:1:\n-old\n+new", "", False, False
+            )
+
+        args = rustfmt_check.parse_args([
+            "--root", str(self.root), "--cargo", str(self.cargo), "--rustfmt", str(self.rustfmt),
+            "--formatter-only", "--receipt", str(self.receipt),
+        ])
+        with (
+            mock.patch.dict(os.environ, FAKE_METADATA=str(self.metadata), FAKE_ROOT=str(self.root)),
+            mock.patch.object(os, "sched_getaffinity", return_value={0, 1}, create=True),
+            mock.patch.object(rustfmt_check.Runner, "run", controlled),
+            mock.patch.object(
+                rustfmt_check.ThreadPoolExecutor, "submit", autospec=True,
+                side_effect=rustfmt_check.ThreadPoolExecutor.submit,
+            ) as submit,
+        ):
+            receipt, code = rustfmt_check.execute(args)
+        self.assertEqual([call.args[2]["package"] for call in submit.call_args_list], ["xtask", "pkg-a"])
+        self.assertEqual(code, 2)
+        self.assertEqual(receipt["result"], "instrument_failure")
+        self.assertEqual([r["manifest"] for r in receipt["runs"]], ["pkg-a/Cargo.toml", "xtask/Cargo.toml"])
+        self.assertEqual([r["manifest"] for r in receipt["instrument_failures"]], ["xtask/Cargo.toml"])
+        self.assertEqual([r["path"] for r in receipt["findings"]], ["pkg-a/src/lib.rs"])
+
+    def test_worker_exception_writes_failure_receipt(self) -> None:
+        self._initialize_git_repository()
+        run = rustfmt_check.Runner.run
+
+        def controlled(runner, command, **kwargs):
+            if command[1] == "fmt" and command[3] == "xtask/Cargo.toml":
+                raise RuntimeError("worker unavailable")
+            return run(runner, command, **kwargs)
+
+        args = [
+            "--root", str(self.root), "--cargo", str(self.cargo), "--rustfmt", str(self.rustfmt),
+            "--formatter-only", "--receipt", str(self.receipt),
+        ]
+        with (
+            mock.patch.dict(os.environ, FAKE_METADATA=str(self.metadata), FAKE_ROOT=str(self.root)),
+            mock.patch.object(os, "sched_getaffinity", return_value={0, 1}, create=True),
+            mock.patch.object(rustfmt_check.Runner, "run", controlled),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(rustfmt_check.main(args), 2)
+        record = self.read_receipt()
+        self.assertEqual(record["result"], "instrument_failure")
+        self.assertIn("xtask/Cargo.toml: worker unavailable", record["reason"])
+
     def test_clean_workspace_passes_and_records_integration_target(self) -> None:
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -401,6 +470,15 @@ raise SystemExit(64)
         sources = [target["source"] for target in receipt["workspace"]["targets"]]
         self.assertIn("xtask/tests/format_me.rs", sources)
         self.assertEqual([row["status"] for row in receipt["runs"]], ["pass", "pass"])
+
+    def test_formatter_only_never_probes_the_compiler(self) -> None:
+        self.rustc.unlink()
+        result = self.run_check(formatter_only=True, extra_env={"RUSTC": str(self.rustc)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = self.read_receipt()
+        self.assertEqual(receipt["workspace"]["manifest_count"], 2)
+        self.assertEqual(receipt["inputs"]["tool_mode"], "formatter-only")
+        self.assertNotIn("rustc_version_verbose", receipt["inputs"])
 
     def test_unformatted_library_file_is_a_format_failure(self) -> None:
         self.set_fmt(

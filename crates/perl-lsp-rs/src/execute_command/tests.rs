@@ -330,7 +330,11 @@ fn test_explain_provider_decision_attaches_request_local_receipt()
     let user_message =
         result.get("user_message").and_then(Value::as_str).ok_or("missing user_message")?;
     assert!(user_message.contains("Rename used fallback."), "{user_message}");
-    assert!(user_message.contains("Fallback: legacy provider."), "{user_message}");
+    assert!(
+        user_message.contains("Reason: ambiguous symbol identity."),
+        "the message must give this request's reason: {user_message}"
+    );
+    assert!(!user_message.contains("Provider policy summary"), "{user_message}");
     let copyable_payload = result
         .get("copyable_payload")
         .and_then(Value::as_object)

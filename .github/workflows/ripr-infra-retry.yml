@@ -1,41 +1,10 @@
-# ripr-infra-retry - bounded automatic retry of runner-evicted ripr lanes
-#
-# #6807 slice 2: the ripr gate (ripr.yml) classifies a lane killed by the
-# platform (shutdown signal / SIGTERM / exit 143 / API cancellation) as
-# infra-no-proof and leaves a `ripr-gate-classification` artifact holding that
-# verdict. This workflow fires when a ripr run completes with failure and, if
-# and only if the gate's own classification artifact says infra-no-proof,
-# reruns the failed jobs once for the same exact SHA — an infra kill leaves
-# the evaluated tree unchanged, so a rerun re-runs the same head.
-#
-# Bound: exactly one automatic retry. The retry fires only while the completed
-# run is on attempt 1; attempt 2+ falls back to the documented manual path
-# (`gh run rerun <run-id> --failed`, printed by the gate itself). The bound
-# needs no state: re-running failed jobs increments run_attempt, and the
-# workflow_run event for the retried completion arrives with run_attempt >= 2.
-# Deliveries are serialized per source run (concurrency group + live re-read
-# before arming) so duplicate events cannot double-arm the single retry.
-# Pull-request recovery additionally requires the event's source SHA to remain
-# the tip of its source repository/branch. Push/manual/history recovery keeps
-# the existing policy; evaluated merge freshness and PR admission are separate.
-#
-# Security posture: this workflow runs in the default-branch context with an
-# actions:write token, so it must never check out or execute candidate code.
-# It makes API calls only. The classification artifact is treated strictly as
-# data: fields are extracted with grep against exact line patterns, never
-# sourced, and only the event-provided run id is used for the rerun call.
-#
-# Known boundary: if the gate job itself is evicted before it can classify,
-# no artifact exists and no retry fires — the gate's manual rerun message is
-# the recovery path for that rarer class. This keeps exactly one classifier
-# (the gate) instead of duplicating the log-inspection logic here.
+# Retired recovery logic kept only as an uncalled rollback fixture.
+# No automatic rerun may revive a superseded qualification or campaign.
 
 name: ripr-infra-retry
 
 on:
-  workflow_run:
-    workflows: [ripr]
-    types: [completed]
+  workflow_call: {}
 
 permissions:
   contents: read

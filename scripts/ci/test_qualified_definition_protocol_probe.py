@@ -349,8 +349,12 @@ class OracleTests(unittest.TestCase):
 class WorkflowTests(unittest.TestCase):
     def test_existing_windows_job_uses_own_built_binary_and_retains_receipt(self):
         text = (ROOT / ".github/workflows/vscode-installed-first-hour-windows.yml").read_text(encoding="utf-8")
-        self.assertIn("      - 'scripts/ci/qualified_definition_protocol_probe.py'", text)
-        self.assertIn("      - 'scripts/ci/test_qualified_definition_protocol_probe.py'", text)
+        triggers = text[text.index("on:"):text.index("concurrency:")]
+        self.assertIn("  workflow_dispatch:", triggers)
+        self.assertNotRegex(triggers, r"(?m)^  (?:pull_request|pull_request_target|push|merge_group):")
+        self.assertRegex(triggers, r"accepted_base_sha:\s+description: .*\s+required: true\s+type: string")
+        self.assertIn("ref: ${{ github.sha }}", text)
+        self.assertNotIn("github.event.pull_request", text)
         build = text.index("      - name: Build current release server and DAP")
         probe = text.index("      - name: Qualified definition protocol regression")
         installed = text.index("      - name: Run installed first-hour byte leaf")
@@ -359,7 +363,11 @@ class WorkflowTests(unittest.TestCase):
         step = text[probe:installed]
         self.assertIn("working-directory: .", step)
         self.assertIn("${{ runner.temp }}/perl-lsp-first-hour-target/release/perllsp.exe", step)
-        self.assertIn("${{ github.event.pull_request.head.sha }}", step)
+        self.assertIn("QUALIFIED_DEFINITION_SOURCE_SHA: ${{ github.sha }}", step)
+        self.assertIn("python scripts/ci/test_qualified_definition_protocol_probe.py", step)
+        self.assertIn("python scripts/ci/qualified_definition_protocol_probe.py", step)
+        self.assertIn("PERL_LSP_SERVER_SOURCE_SHA: ${{ github.sha }}", text[installed:])
+        self.assertIn("PERL_LSP_PACKAGE_BASE_SHA: ${{ inputs.accepted_base_sha }}", text[installed:])
         self.assertIn("--binary", step)
         self.assertIn("--source-sha", step)
         self.assertIn("target/receipts/vscode-smoke/installed-first-hour-windows/qualified-definition-protocol", step)

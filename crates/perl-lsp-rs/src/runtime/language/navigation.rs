@@ -270,13 +270,13 @@ use crate::runtime::readiness::IndexReadinessPolicy;
 use crate::runtime::routing::{IndexAccessMode, route_index_access};
 
 mod core_modules;
-#[cfg(feature = "workspace")]
+// The route recognizer uses only parser facts. Its unit tests do not require
+// the workspace provider. The actual lookup still needs that feature.
+#[cfg(any(test, feature = "workspace"))]
 mod mojolicious_routes;
 mod xs_bootstrap;
 
 use self::core_modules::is_core_perl_module;
-#[cfg(feature = "workspace")]
-use self::mojolicious_routes::resolve_mojolicious_route_definition;
 use self::xs_bootstrap::{extract_xs_bootstrap_target, xs_bootstrap_location};
 
 // Ungated with `fqn_component_at_cursor`, which is reached from the rename and
@@ -636,8 +636,9 @@ fn provider_decision_freshness_wire(freshness: ProviderDecisionFreshness) -> &'s
 fn goto_definition_receipt_freshness(
     result_count: usize,
     workspace_index_stale: bool,
+    workspace_index_incomplete: bool,
 ) -> ProviderDecisionFreshness {
-    if result_count == 0 && workspace_index_stale {
+    if result_count == 0 && (workspace_index_stale || workspace_index_incomplete) {
         ProviderDecisionFreshness::Unknown
     } else {
         ProviderDecisionFreshness::Fresh
@@ -1709,6 +1710,7 @@ impl LspServer {
         context: Option<&NavigationDecisionTraceContext>,
         result: Option<&Value>,
         semantic_shadow_receipt: Option<Value>,
+        index_incomplete_reason: Option<&'static str>,
     ) {
         let Some(context) = context else {
             return;
@@ -1721,6 +1723,7 @@ impl LspServer {
         let freshness = provider_decision_freshness_wire(goto_definition_receipt_freshness(
             result_count,
             workspace_index_stale,
+            index_incomplete_reason.is_some(),
         ));
         let (decision, reason, fallback_state) = if result_count == 0 {
             ("fallback", "no_result", "no_result")
@@ -1753,7 +1756,65 @@ impl LspServer {
         {
             receipt_object.insert("semantic_shadow_receipt".to_string(), semantic_shadow_receipt);
         }
+        if let Some(reason) = index_incomplete_reason
+            && let Some(receipt_object) = receipt.as_object_mut()
+        {
+            receipt_object.insert("index_state".to_string(), json!("partial"));
+            receipt_object.insert("index_reason".to_string(), json!(reason));
+        }
         self.record_provider_decision_trace(context.provider, &receipt);
+    }
+
+    /// Record a navigation request that failed, so an explanation asked for
+    /// afterwards describes this request instead of the previous one.
+    fn record_navigation_provider_error_trace(
+        &self,
+        context: Option<&NavigationDecisionTraceContext>,
+        error: &JsonRpcError,
+    ) {
+        let Some(context) = context else {
+            return;
+        };
+        self.record_provider_decision_trace(
+            context.provider,
+            &json!({
+                "provider": context.provider,
+                "provider_action": context.provider_action,
+                "decision": "fallback",
+                "reason": "provider_error",
+                "uri": context.uri,
+                "line": context.line,
+                "character": context.character,
+                "fallback_state": "provider_error",
+                "provider_error": { "code": error.code, "message": error.message },
+                "claim_boundary": "records a failed navigation request; no result was returned"
+            }),
+        );
+    }
+
+    /// Why the workspace index cannot yet support a "nothing found" answer, or
+    /// `None` when it can.
+    ///
+    /// An idle index with no workspace folder is single-file mode: no scan is
+    /// coming, so an empty answer there is not premature.
+    #[cfg(feature = "workspace")]
+    pub(in crate::runtime) fn workspace_index_incomplete_reason(&self) -> Option<&'static str> {
+        use crate::runtime::routing::{IndexAccessMode, route_index_access};
+        use perl_workspace::workspace_index::{IndexPhase, IndexState};
+
+        let coordinator = self.coordinator()?;
+        if self.indexing_in_progress.load(std::sync::atomic::Ordering::Acquire) {
+            return Some("index building");
+        }
+        if matches!(coordinator.state(), IndexState::Building { phase: IndexPhase::Idle, .. })
+            && self.workspace_folders.lock().is_empty()
+        {
+            return None;
+        }
+        match route_index_access(Some(coordinator)) {
+            IndexAccessMode::Partial(reason) => Some(reason),
+            IndexAccessMode::Full(_) | IndexAccessMode::None => None,
+        }
     }
 
     /// Handle textDocument/declaration request
@@ -1957,11 +2018,28 @@ impl LspServer {
             params.as_ref().and_then(|params| self.definition_semantic_shadow_receipt(params));
         #[cfg(not(all(feature = "workspace", not(target_arch = "wasm32"))))]
         let semantic_shadow_receipt = None;
-        let result = self.handle_definition_inner(params)?;
+        // Sampled on both sides of the search: an index that finishes while the
+        // request runs did not cover all of it, and neither did one that starts
+        // rebuilding midway.
+        #[cfg(feature = "workspace")]
+        let incomplete_before = self.workspace_index_incomplete_reason();
+        let result = match self.handle_definition_inner(params) {
+            Ok(result) => result,
+            Err(error) => {
+                self.record_navigation_provider_error_trace(trace_context.as_ref(), &error);
+                return Err(error);
+            }
+        };
+        #[cfg(feature = "workspace")]
+        let index_incomplete_reason =
+            incomplete_before.or_else(|| self.workspace_index_incomplete_reason());
+        #[cfg(not(feature = "workspace"))]
+        let index_incomplete_reason = None;
         self.record_navigation_provider_decision_trace(
             trace_context.as_ref(),
             result.as_ref(),
             semantic_shadow_receipt,
+            index_incomplete_reason,
         );
         Ok(result)
     }
@@ -1982,6 +2060,50 @@ impl LspServer {
             let workspace_index_is_fresh = || !self.workspace_index_stale_for_any_open_document();
             #[cfg(not(feature = "workspace"))]
             let workspace_index_is_fresh = || true;
+
+            #[cfg(feature = "workspace")]
+            let route_definition =
+                |snapshot: &crate::state::ParsedSnapshot,
+                 offset,
+                 document_instance: &Arc<std::sync::atomic::AtomicU32>| {
+                    let (package, action) =
+                        mojolicious_routes::mojolicious_route_target(snapshot, offset)?;
+                    if !workspace_index_is_fresh() {
+                        return None;
+                    }
+                    let index = self.coordinator()?.index();
+                    let mut version = index.write_version();
+                    let resolve = || find_workspace_definition_location(index, &package, action);
+                    let definition = resolve()?;
+                    let location =
+                        crate::workspace_index::lsp_adapter::to_lsp_location(&definition)?;
+                    #[cfg(test)]
+                    if let Some(intervene) = tests::BEFORE_ROUTE_PUBLICATION.take() {
+                        intervene(self);
+                    }
+                    // A controller edit can move the method without changing
+                    // this caller. Retry once on an intervening index write.
+                    if index.write_version() != version {
+                        version = index.write_version();
+                        if resolve().as_ref() != Some(&definition) {
+                            return Some(Value::Null);
+                        }
+                    }
+                    // A reopened caller can even reuse the generation number.
+                    // Check its original handle after the last index read.
+                    if !workspace_index_is_fresh()
+                        || !crate::runtime::text_sync::document_generation_still_current(
+                            &self.documents,
+                            &self.normalize_uri_key(uri),
+                            snapshot.generation(),
+                            document_instance,
+                        )
+                        || index.write_version() != version
+                    {
+                        return Some(Value::Null);
+                    }
+                    Some(json!([location]))
+                };
 
             // First, extract module reference info while holding the document lock briefly
             // We need to release the lock before calling resolve_module_to_path to avoid deadlock
@@ -2017,6 +2139,19 @@ impl LspServer {
                     let text = &doc.text;
                     let current_parsed = doc.current_parsed();
                     if is_in_comment_for_guard(offset, text, current_parsed.as_deref(), false) {
+                        // A literal route action follows the '#' in 'user#list'.
+                        // Only the AST-owned route may rescue it. Generic lookup
+                        // stays blocked, and freshness checks must run off-lock.
+                        #[cfg(feature = "workspace")]
+                        let document_instance = Arc::clone(&doc.generation);
+                        drop(documents);
+                        #[cfg(feature = "workspace")]
+                        if let Some(snapshot) = current_parsed.as_deref()
+                            && let Some(result) =
+                                route_definition(snapshot, offset, &document_instance)
+                        {
+                            return Ok(Some(result));
+                        }
                         return Ok(Some(Value::Null));
                     }
                     let cursor_in_single_quoted_literal =
@@ -2383,26 +2518,16 @@ impl LspServer {
                     return Ok(Some(json!([lsp_location])));
                 }
 
+                // The target is a string literal. Its *owning call* must be code.
+                #[cfg(feature = "workspace")]
+                if let Some(snapshot) = parsed.as_deref()
+                    && let Some(result) = route_definition(snapshot, offset, &doc.generation)
+                {
+                    return Ok(Some(result));
+                }
+
                 #[cfg(feature = "workspace")]
                 if !cursor_in_single_quoted_literal && workspace_index_is_fresh() {
-                    if let Some(ast) = parsed.as_ref().and_then(|p| p.ast())
-                        && let Some(coordinator) = self.coordinator()
-                    {
-                        let workspace_index = coordinator.index();
-                        let current_package = crate::declaration::current_package_at(ast, offset);
-                        if let Some(def_location) = resolve_mojolicious_route_definition(
-                            workspace_index,
-                            current_package,
-                            &text_around,
-                            cursor_in_text,
-                        ) && let Some(lsp_location) =
-                            crate::workspace_index::lsp_adapter::to_lsp_location(&def_location)
-                            && workspace_index_is_fresh()
-                        {
-                            return Ok(Some(json!([lsp_location])));
-                        }
-                    }
-
                     // Attempt to resolve `SUPER::method` calls using the current package's
                     // inheritance chain before falling back to generic fully-qualified lookup.
                     let current_package = parsed
@@ -4026,6 +4151,77 @@ mod tests {
     }
 
     #[cfg(feature = "workspace")]
+    thread_local! {
+        // Run one mutation in the synchronous request, isolated from other tests.
+        pub(super) static BEFORE_ROUTE_PUBLICATION: std::cell::Cell<Option<fn(&LspServer)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn mojolicious_definition_rejects_reindexed_edits_and_reopened_callers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use perl_tdd_support::{must, must_some};
+
+        const APP: &str = "file:///workspace/Demo/App.pm";
+        const CONTROLLER: &str = "file:///workspace/Demo/Controller/User.pm";
+        const SOURCE: &str =
+            "package Demo::App;\nuse Mojo::Base 'Mojolicious';\n$r->get('/')->to('user#list');\n";
+        const METHODS: &str = "package Demo::Controller::User;\nsub list { 1 }\nsub view { 2 }\n";
+
+        fn reindex(server: &LspServer, uri: &str, text: &str) {
+            let generation = must_some(server.test_document_generation(uri));
+            must(server.test_index_live_file(uri, text, generation));
+        }
+
+        fn edit(server: &LspServer) {
+            let updated = SOURCE.replace("user#list", "user#view");
+            must(server.test_apply_did_change(APP, &updated, 2));
+            reindex(server, APP, &updated);
+        }
+
+        fn move_target(server: &LspServer) {
+            let updated = METHODS.replace("sub list", "\nsub list");
+            must(server.test_apply_did_change(CONTROLLER, &updated, 2));
+            reindex(server, CONTROLLER, &updated);
+        }
+
+        fn reopen(server: &LspServer) {
+            must(server.test_apply_did_close(APP));
+            must(server.test_apply_did_open(APP, SOURCE, 1));
+            reindex(server, APP, SOURCE);
+        }
+
+        // The action following '#' takes the early comment-guard path. The
+        // controller takes the later owned-document path. A reopen reuses the
+        // same source, version and generation, but has a new document handle.
+        for (needle, intervene, expected_line) in [
+            ("list", edit as fn(&LspServer), 2),
+            ("user", reopen as fn(&LspServer), 1),
+            ("user", move_target as fn(&LspServer), 2),
+        ] {
+            let server = LspServer::new();
+            for (uri, text) in [(APP, SOURCE), (CONTROLLER, METHODS)] {
+                server.test_apply_did_open(uri, text, 1)?;
+                reindex(&server, uri, text);
+            }
+            server.test_simulate_indexing_complete();
+            let generation = server.test_document_generation(APP).ok_or("open generation")?;
+            let cursor = SOURCE.lines().nth(2).and_then(|s| s.find(needle)).ok_or("route token")?;
+            let request = || qualified_fallback_request(&server, APP, 2, cursor);
+            assert_qualified_fallback_location(&request()?, CONTROLLER, 1);
+            BEFORE_ROUTE_PUBLICATION.set(Some(intervene));
+            let raced = request()?;
+            assert!(BEFORE_ROUTE_PUBLICATION.take().is_none(), "missed route lookup");
+            assert!(!server.workspace_index_stale_for_any_open_document());
+            assert_eq!(server.test_document_generation(APP) == Some(generation), needle == "user");
+            assert_eq!(raced, Some(Value::Null), "stale route at {needle}");
+            assert_qualified_fallback_location(&request()?, CONTROLLER, expected_line);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "workspace")]
     fn assert_qualified_fallback_start(result: &Option<Value>, starts: &[u64]) {
         let start = result
             .as_ref()
@@ -5086,24 +5282,34 @@ mod tests {
     #[test]
     fn goto_definition_receipt_freshness_is_derived_from_result_and_index_staleness() {
         assert_eq!(
-            goto_definition_receipt_freshness(1, false),
+            goto_definition_receipt_freshness(1, false, false),
             ProviderDecisionFreshness::Fresh,
             "a location from live or freshness-gated facts is current"
         );
         assert_eq!(
-            goto_definition_receipt_freshness(1, true),
+            goto_definition_receipt_freshness(1, true, false),
             ProviderDecisionFreshness::Fresh,
             "a location under a stale index still came from live document facts"
         );
         assert_eq!(
-            goto_definition_receipt_freshness(0, false),
+            goto_definition_receipt_freshness(0, false, false),
             ProviderDecisionFreshness::Fresh,
             "an empty answer over current sources is a trustworthy negative"
         );
         assert_eq!(
-            goto_definition_receipt_freshness(0, true),
+            goto_definition_receipt_freshness(0, true, false),
             ProviderDecisionFreshness::Unknown,
             "an empty answer over a stale index must not claim freshness"
+        );
+        assert_eq!(
+            goto_definition_receipt_freshness(0, false, true),
+            ProviderDecisionFreshness::Unknown,
+            "an empty answer over an unfinished index must not claim freshness"
+        );
+        assert_eq!(
+            goto_definition_receipt_freshness(1, false, true),
+            ProviderDecisionFreshness::Fresh,
+            "a location found before the index finished still came from current facts"
         );
     }
 
@@ -5111,21 +5317,21 @@ mod tests {
     #[test]
     fn goto_definition_receipt_freshness_is_not_a_constant() {
         assert_ne!(
-            goto_definition_receipt_freshness(0, true),
-            goto_definition_receipt_freshness(0, false),
+            goto_definition_receipt_freshness(0, true, false),
+            goto_definition_receipt_freshness(0, false, false),
             "empty-answer freshness must vary with workspace-index staleness"
         );
         assert_ne!(
-            goto_definition_receipt_freshness(1, true),
-            goto_definition_receipt_freshness(0, true),
+            goto_definition_receipt_freshness(1, true, false),
+            goto_definition_receipt_freshness(0, true, false),
             "freshness must vary by whether a location was returned under one stale index"
         );
         assert_eq!(
-            provider_decision_freshness_wire(goto_definition_receipt_freshness(1, true)),
+            provider_decision_freshness_wire(goto_definition_receipt_freshness(1, true, false)),
             "fresh"
         );
         assert_eq!(
-            provider_decision_freshness_wire(goto_definition_receipt_freshness(0, true)),
+            provider_decision_freshness_wire(goto_definition_receipt_freshness(0, true, false)),
             "unknown"
         );
     }
@@ -5196,10 +5402,10 @@ mod tests {
         );
 
         let emitted = [
-            goto_definition_receipt_freshness(0, false),
-            goto_definition_receipt_freshness(0, true),
-            goto_definition_receipt_freshness(1, false),
-            goto_definition_receipt_freshness(1, true),
+            goto_definition_receipt_freshness(0, false, false),
+            goto_definition_receipt_freshness(0, true, false),
+            goto_definition_receipt_freshness(1, false, false),
+            goto_definition_receipt_freshness(1, true, false),
             type_definition_receipt_freshness("parser_syntax"),
             type_definition_receipt_freshness("dynamic_boundary"),
             type_definition_receipt_freshness("fallback"),

@@ -227,6 +227,29 @@ $name, $age, $salary
                 sub target { return 1; }
             "#,
         ),
+        (
+            "slices_vstring_defer_and_targetless_goto",
+            r#"
+                use feature 'defer';
+
+                my @array = (1, 2, 3);
+                my %hash  = (one => 1, two => 2);
+
+                my @array_slice = @array[0, 1];
+                my @hash_slice  = @hash{'one', 'two'};
+                my %kv_slice    = %hash{'one', 'two'};
+
+                my ($first, ($second, $third)) = (1, (2, 3));
+
+                my $version = v1.2.3;
+
+                my $in_range = 1 < 5 < 10;
+
+                defer { print "cleanup"; }
+
+                goto;
+            "#,
+        ),
     ];
 
     let mut observed = BTreeSet::new();

@@ -1,11 +1,12 @@
 ---
 source: crates/perl-lsp-rs/tests/lsp_pull_diag_snap.rs
-assertion_line: 167
 expression: workspace_result
 ---
 items:
   - items:
       - code: PL101
+        codeDescription:
+          href: "https://docs.perl-lsp.org/errors/PL101"
         data:
           category: StrictWarnings
           code: PL101
@@ -43,6 +44,8 @@ items:
         severity: 2
         source: perl-lsp
       - code: PL102
+        codeDescription:
+          href: "https://docs.perl-lsp.org/errors/PL102"
         data:
           category: StrictWarnings
           code: PL102
@@ -73,6 +76,8 @@ items:
         tags:
           - 1
       - code: PL103
+        codeDescription:
+          href: "https://docs.perl-lsp.org/errors/PL103"
         data:
           category: StrictWarnings
           code: PL103
@@ -110,8 +115,10 @@ items:
         severity: 1
         source: perl-lsp
       - code: native.testing.require_use_warnings
+        codeDescription:
+          href: "https://docs.perl-lsp.org/errors/PL101"
         data:
-          category: Other
+          category: Syntax
           code: native.testing.require_use_warnings
           fixable: true
           tags: []
@@ -131,6 +138,8 @@ items:
     version: 1
   - items:
       - code: PL100
+        codeDescription:
+          href: "https://docs.perl-lsp.org/errors/PL100"
         data:
           category: StrictWarnings
           code: PL100
@@ -168,6 +177,8 @@ items:
         severity: 2
         source: perl-lsp
       - code: PL101
+        codeDescription:
+          href: "https://docs.perl-lsp.org/errors/PL101"
         data:
           category: StrictWarnings
           code: PL101
@@ -205,8 +216,10 @@ items:
         severity: 2
         source: perl-lsp
       - code: native.testing.require_use_strict
+        codeDescription:
+          href: "https://docs.perl-lsp.org/errors/PL100"
         data:
-          category: Other
+          category: Syntax
           code: native.testing.require_use_strict
           fixable: true
           tags: []
@@ -221,8 +234,10 @@ items:
         severity: 2
         source: perl-lsp
       - code: native.testing.require_use_warnings
+        codeDescription:
+          href: "https://docs.perl-lsp.org/errors/PL101"
         data:
-          category: Other
+          category: Syntax
           code: native.testing.require_use_warnings
           fixable: true
           tags: []

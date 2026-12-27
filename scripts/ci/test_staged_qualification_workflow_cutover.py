@@ -1,189 +1,205 @@
-"""Exercise the unapplied trigger diff using the native workflow catalog.
+"""Installed event graph for #17903.
 
-This is source rehearsal. Neither patch application nor adapter metadata admits
-product execution or satisfies a native required context.
+The existing repository catalog owns event and producer identity. Read parsed
+YAML alongside it for paths, budgets and callback operands. This source proof
+cannot observe settings, accepted events, action internals or hosted billing.
 """
-from contextlib import contextmanager
-import copy
-import json
-import os
+from collections import defaultdict
+import hashlib
 from pathlib import Path
-import shutil
+import re
 import subprocess
 import tempfile
 import tomllib
 import unittest
 
-from scripts.ci import validate_gate_enforcement_contract as catalog
+import yaml
+
 from scripts.ci import test_request_qualification as adapter_fixture
+from scripts.ci import validate_gate_enforcement_contract as catalog
+
 
 ROOT = Path(__file__).resolve().parents[2]
-PATCH = ROOT / '.ci/staged/17903-root-triggers.patch'
-COMBINED_COMPAT_PATCH = ROOT / '.ci/staged/17903-root-triggers-combined.patch'
-ROOTS = ('.github/workflows/ci.yml', '.github/workflows/ripr.yml',
-         '.github/workflows/em-ci-routed-rust.yml')
-POLICY = '.ci/policies/required-checks.toml'
-DISPATCH_PATHS = ('.github/workflows/aggregate-ci-lane-history.yml',
-                  '.github/workflows/post-merge-status.yml',
-                  'scripts/ci/test_merge_group_title_workflow.js',
-                  'xtask/tests/lane_history_ci_dispatch_contract.rs',
-                  'xtask/tests/merge_group_title_producer.rs',
-                  'xtask/tests/post_merge_status_regen_tests.rs')
-REHEARSAL_PATHS = ('scripts/ci/test_staged_qualification_workflow_cutover.py',
-                   'scripts/ci/test_generated_pr_metadata_dispatch.py')
-ORDINARY = {'pull_request', 'pull_request_target', 'merge_group', 'push'}
+POLICY = ROOT / ".ci/policies/required-checks.toml"
+NATIVE = "native-queue"
+HOLD = "non-rust-policy"
+# file_policy.rs pins this evaluator's exact identity. Enforce disabled_manually
+# out of band before publication, then project the exact predicate inside G.
+HOLD_DIGEST = "f6032be4cca66efe2351693434515aa6863d148f39860a0edff868b609d074d2"
+ADVISORIES = {"authority-transfer-review", "workflow-security-ratchet", "dependency-review"}
+SCHEDULES = {
+    "ci-nightly": "0 3 * * *", "ci-security": "0 2 * * *", "flake-detection": "0 4 * * *",
+    "perl-core-harness": "17 5 * * 1", "perl-version-matrix": "30 4 * * 1",
+    "post-merge-corpus-ratchet": "0 8 * * *", "pr-candidate-set": "17 7 * * 1",
+    "ripr": "23 11 * * 1", "triage-issues": "0 */12 * * *",
+    "vscode-managed-binary-smoke": "0 13 * * 1", "vscode-published-extension-smoke": "0 14 * * 1",
+}
+CALLBACKS = {"badge-endpoints": "ripr", "perf-nightly-alert": "CI (Nightly)",
+             "post-publish-smoke": "Publish to crates.io"}
+DORMANT = {"discover-11983-current-main", "droid-review", "merge-gate-target",
+           "merge-group-title-check", "pr-plan", "pr-plan-head-name-guard",
+           "ripr-infra-retry", "ub-review"}
+# The complete *source* inventory, including the one settings hold. The live
+# inventory must subtract HOLD, even on the very first candidate event.
+EXPECTED = {
+    "pull_request": ADVISORIES | {NATIVE}, "pull_request_target": {HOLD},
+    "merge_group": {NATIVE, HOLD}, "push": {"main-history-event", "docs-deploy", HOLD},
+    "workflow_call": DORMANT, "workflow_run": set(CALLBACKS), "schedule": set(SCHEDULES),
+    "issue_comment": {"droid"}, "pull_request_review": {"droid"},
+    "pull_request_review_comment": {"droid"},
+    "release": {"brew-bump", "chocolatey-bump", "scoop-bump", "winget-bump"},
+}
+DISPATCH = re.compile(
+    r"\bgh(?:\s|\\\n)+workflow(?:\s|\\\n)+run\b|/dispatches\b|"
+    r"\b(?:createWorkflowDispatch|createDispatchEvent|rerunWorkflowFailedJobs)\b"
+)
+COMPILE = re.compile(r"\b(?:cargo|rustc|xtask|rustup|just|make|npm|npx|yarn|pnpm)\s+")
 
 
-def git(root, *args):
-    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
-    command = ['git', '-C', str(root), *args]
-    result = subprocess.run(command, env=env, check=False, capture_output=True, text=True)
-    if result.returncode != 0:
-        rendered = ' '.join(command)
-        raise AssertionError(
-            f"command failed ({result.returncode}): {rendered}\n"
-            f"stdout:\n{result.stdout}\n"
-            f"stderr:\n{result.stderr}"
-        )
-    return result.stdout
+def source(path):
+    return (ROOT / ".github/workflows" / f"{path}.yml").read_text(encoding="utf-8")
 
 
-def selected_patch(root):
-    """Return the exact fixture patch admitted by this temporary tree."""
-    return Path(root.joinpath('.staged-rehearsal-patch').read_text(encoding='utf-8'))
+class InstalledPerimeterTests(unittest.TestCase):
+    def check_workflow(self, name, doc, record):
+        self.assertTrue(record.source_shape_supported, name)
+        self.assertEqual(set(doc["on"]), record.events, name)
+        for event in record.events - {"workflow_dispatch"}:
+            self.assertIn(name, EXPECTED.get(event, set()), (name, event))
+        for job in doc["jobs"].values():
+            self.assertNotIn("uses", job, f"unaccounted reusable edge from {name}")
+            for step in job.get("steps", []):
+                body = step.get("run", "") + "\n" + step.get("with", {}).get("script", "")
+                if name not in {"release", "release-orchestration"}:
+                    self.assertNotRegex(body, DISPATCH, name)
+                if name in ADVISORIES:
+                    executable = "\n".join(line for line in body.splitlines()
+                                           if not line.lstrip().startswith("#"))
+                    self.assertNotRegex(executable, COMPILE, name)
+                    if "uses" in step:
+                        self.assertRegex(step["uses"], r"^actions/(checkout|upload-artifact|dependency-review-action)@[0-9a-f]{40}$")
+        if name in DORMANT:
+            self.assertEqual(record.events, {"workflow_call"})
+        if name in SCHEDULES:
+            self.assertEqual(doc["on"]["schedule"], [{"cron": SCHEDULES[name]}], name)
+            for job in doc["jobs"].values():
+                self.assertGreater(int(job["timeout-minutes"]), 0, name)
+        if name in CALLBACKS:
+            self.assertEqual(doc["on"]["workflow_run"], {
+                "workflows": [CALLBACKS[name]], "types": ["completed"]}, name)
+        if name in ADVISORIES:
+            self.assertTrue(doc["on"]["pull_request"].get("paths"), name)
+            for context in [doc, *doc["jobs"].values()]:
+                self.assertNotIn("write", context.get("permissions", {}).values())
+            for job in doc["jobs"].values():
+                self.assertLessEqual(int(job["timeout-minutes"]), 5 if name != "workflow-security-ratchet" else 10)
+        if name == HOLD:
+            self.assertEqual(hashlib.sha256(source(name).encode()).hexdigest(), HOLD_DIGEST)
+        if name == "droid":
+            job, = doc["jobs"].values()
+            self.assertEqual(job["if"].count("'@droid'"), 3)
+            self.assertEqual(job["if"].count("author_association"), 3)
+        if name == NATIVE:
+            self.assertEqual(record.events, {"pull_request", "merge_group"})
+            self.assertFalse(record.path_filtered_events)
+            self.assertEqual(doc["on"]["merge_group"], {"types": ["checks_requested"]})
+            pr = doc["on"]["pull_request"]
+            self.assertEqual(pr["branches"], ["main"])
+            self.assertEqual(set(pr["types"]), {"opened", "edited", "synchronize", "reopened",
+                                                 "labeled", "unlabeled", "ready_for_review", "converted_to_draft"})
+            self.assertEqual(set(doc["jobs"]), {"result"})
+            self.assertEqual(doc["jobs"]["result"]["name"], "Perl LSP CI Result")
+            self.assertNotIn("if", doc["jobs"]["result"])
+            self.assertIn("github.event.pull_request.number || github.sha", doc["concurrency"]["group"])
+            self.assertEqual(doc["concurrency"]["cancel-in-progress"],
+                             "${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}")
 
+    def test_complete_catalog_including_quoted_and_indirect_events(self):
+        reached = defaultdict(set)
+        seen = set()
+        for path, record in catalog.read_workflow_catalog(ROOT).items():
+            name = Path(path).stem
+            self.assertNotIn(name, seen)
+            seen.add(name)
+            doc = yaml.load((ROOT / path).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+            with self.subTest(path=path):
+                self.check_workflow(name, doc, record)
+            for event in record.events - {"workflow_dispatch"}:
+                reached[event].add(name)
+        self.assertEqual(dict(reached), EXPECTED)
 
-@contextmanager
-def staged_tree():
-    with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-        for name in (*[path.relative_to(ROOT).as_posix() for path in
-                       sorted((ROOT / '.github/workflows').glob('*.y*ml'))], POLICY,
-                     *[path for path in (*DISPATCH_PATHS, *REHEARSAL_PATHS)
-                       if path.startswith(('xtask/', 'scripts/ci/'))]):
-            target = root / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, target)
-        git(root, 'init', '-q', '--template=')
-        git(root, 'add', '.')
-        git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-            'commit', '-qm', 'source rehearsal')
-        for patch in (PATCH, COMBINED_COMPAT_PATCH):
-            try:
-                git(root, 'apply', '--unidiff-zero', '--check', str(patch))
-            except subprocess.CalledProcessError:
-                continue
-            print(f'source rehearsal patch: {patch.name}')
-            root.joinpath('.staged-rehearsal-patch').write_text(str(patch), encoding='utf-8')
-            git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-                'add', '.staged-rehearsal-patch')
-            git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-                'commit', '-qm', 'record exact staged fixture')
-            git(root, 'apply', '--unidiff-zero', str(patch))
-            yield root
-            return
-        raise RuntimeError(
-            'neither staged patch matches the exact source; refusing fuzzy combined-tree proof'
-        )
+    def test_effective_roots_require_installation_and_have_no_implicit_build(self):
+        # Subtract exactly one pre-approved, held blob. No source test proves
+        # this live hold, which the cutover operator must independently read.
+        self.assertEqual(EXPECTED["merge_group"] - {HOLD}, {NATIVE})
+        self.assertEqual(EXPECTED["pull_request_target"] - {HOLD}, set())
+        docs = yaml.load(source("docs-deploy"), Loader=yaml.BaseLoader)
+        self.assertEqual(set(docs["on"]["push"]["paths"]), {
+            "CONTRIBUTING.md", "docs/**", "book/**", "scripts/populate-book.sh",
+            "scripts/tests/test-populate-book-roadmap-links.sh", ".github/workflows/docs-deploy.yml"})
+        history = yaml.load(source("main-history-event"), Loader=yaml.BaseLoader)
+        self.assertEqual(history["on"]["push"], {"branches": ["main"]})
+        steps = history["jobs"]["classify"]["steps"]
+        commands = "\n".join(s.get("run", "") for s in steps)
+        self.assertIn("queue_tool_build.py", commands)
+        self.assertIn("history-tool/target/debug/main-history-event", commands)
+        self.assertNotRegex(commands, COMPILE)
+        self.assertFalse(any("setup-rust" in s.get("uses", "") for s in steps))
 
+    def test_advisory_filters_include_all_authority_inputs(self):
+        policy = tomllib.loads((ROOT / "policy/review-surfaces.toml").read_text(encoding="utf-8"))
+        surface_paths = {p for row in policy["surface"].values() for p in row["paths"]}
+        surface_paths.update(policy[k] for k in ("projection_doc", "validator_script", "validator_test"))
+        surface_paths.update({"scripts/ci/authority_transfer_review.py",
+                              "scripts/ci/test_authority_transfer_review.py",
+                              "policy/review-surfaces.toml", ".github/workflows/authority-transfer-review.yml"})
+        ratchet_paths = {".github/workflows/**", ".github/actions/**", ".ci/workflow-security-baseline.json",
+                         "scripts/ci/workflow_security_ratchet.py", "scripts/ci/test_workflow_security_ratchet.py"}
+        for name, paths in [("authority-transfer-review", surface_paths),
+                            ("workflow-security-ratchet", ratchet_paths)]:
+            doc = yaml.load(source(name), Loader=yaml.BaseLoader)
+            self.assertEqual(set(doc["on"]["pull_request"]["paths"]), paths)
 
-class StagedTriggerCutoverTests(unittest.TestCase):
-    def assert_closed(self, root):
-        for path in ROOTS:
-            self.assertFalse(catalog.read_workflow(root, path).events & ORDINARY, path)
-
-    def test_real_patch_closes_ordinary_roots_using_native_catalog(self):
-        with staged_tree() as root:
-            for path in ROOTS:
-                before = catalog.read_workflow(ROOT, path)
-                after = catalog.read_workflow(root, path)
-                self.assertTrue(before.events & ORDINARY, path)
-                self.assertFalse(after.events & ORDINARY, path)
-                self.assertIn('workflow_dispatch', after.events)
-                # No product command, result job, formatter, conflict marker or
-                # artifact obligation disappears under a trigger cleanup.
-                self.assertEqual(before.jobs, after.jobs, path)
-                self.assertEqual((ROOT / path).read_text(encoding='utf-8').split('jobs:\n', 1)[1],
-                                 (root / path).read_text(encoding='utf-8').split('jobs:\n', 1)[1])
-            self.assertEqual(catalog.read_workflow(root, ROOTS[0]).events,
-                             frozenset({'workflow_dispatch'}))
-            self.assertEqual(catalog.read_workflow(root, ROOTS[2]).events,
-                             frozenset({'workflow_dispatch'}))
-
-    def test_root_policy_rollback_restores_exact_original_bytes(self):
-        with staged_tree() as root:
-            git(root, 'apply', '--unidiff-zero', '--reverse', '--check', str(selected_patch(root)))
-            git(root, 'apply', '--unidiff-zero', '--reverse', str(selected_patch(root)))
-            for path in (*ROOTS, POLICY, *DISPATCH_PATHS):
-                self.assertEqual((root / path).read_bytes(), (ROOT / path).read_bytes(), path)
-            self.assertEqual(git(root, 'diff', '--exit-code'), '')
-
-    def test_reintroduced_ready_or_synchronize_outside_ci_is_detected(self):
-        for path in ROOTS[1:]:
-            with self.subTest(path=path), staged_tree() as root:
-                target = root / path
-                target.write_text(target.read_text(encoding='utf-8').replace('on:\n',
-                    'on:\n  pull_request:\n    types: [ready_for_review, synchronize]\n', 1),
-                    encoding='utf-8')
+    def test_new_root_reusable_dispatch_and_unbounded_cron_are_rejected(self):
+        for name, mutated in [
+            ("ci", source("ci").replace("\non:\n", '\n"on":\n  pull_request:\n    types: [synchronize]\n')),
+            ("ci", source("ci").replace("\non:\n", "\non:\n  push: {}\n")),
+            ("ci", source("ci").replace("\non:\n", "\non:\n  merge_group: {}\n")),
+            ("ci", source("ci").replace("\non:\n", "\non:\n  pull_request_target: {}\n")),
+            ("ci", source("ci").replace("\non:\n", "\non:\n  repository_dispatch: {}\n")),
+            ("ci", source("ci").replace("\non:\n", "\non:\n  workflow_run: {}\n")),
+            ("ci", "on: {pull_request: {}}\njobs:\n  forged:\n    steps: []"),
+            ("ci", "on: [workflow_dispatch]\njobs:\n  call:\n    uses: ./.github/workflows/ub-review.yml"),
+            ("ci", "on:\n  workflow_dispatch:\njobs:\n  call:\n    steps:\n      - run: gh workflow run ci.yml"),
+            ("ripr", source("ripr").replace("23 11 * * 1", "* * * * *")),
+            ("badge-endpoints", source("badge-endpoints").replace("[ripr]", "[Native queue]")),
+            ("native-queue", source("native-queue").replace("branches: [main]", "paths: ['docs/**']\n    branches: [main]")),
+            ("dependency-review", source("dependency-review").replace("    steps:", "    steps:\n      - run: cargo xtask build")),
+        ]:
+            self.assertNotEqual(source(name), mutated)
+            with self.subTest(name=name, start=mutated[:80]), tempfile.TemporaryDirectory() as directory:
+                path = Path(".github/workflows") / f"{name}.yml"
+                root = Path(directory)
+                (root / path.parent).mkdir(parents=True)
+                (root / path).write_text(mutated, encoding="utf-8")
+                subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+                subprocess.run(["git", "add", "--", path], cwd=root, check=True)
+                record = catalog.read_workflow(root, path.as_posix())
+                doc = yaml.load(mutated, Loader=yaml.BaseLoader)
                 with self.assertRaises(AssertionError):
-                    self.assert_closed(root)
+                    self.check_workflow(name, doc, record)
 
-    def test_cache_schedule_and_result_metadata_are_retained_not_exempted(self):
-        with staged_tree() as root:
-            workflow = catalog.read_workflow(root, ROOTS[1])
-            self.assertEqual(workflow.events, frozenset({'workflow_dispatch', 'schedule'}))
-            self.assertIn('seed-cache', workflow.jobs)
-            self.assertIn("github.event_name != 'schedule'", workflow.jobs['route-ripr'].condition)
-            self.assertIn("github.event_name == 'schedule'", workflow.jobs['seed-cache'].condition)
-            # Native diagnostic intentionally still refuses this mixed cache/
-            # qualification root. Preserve that honest NOT_PROVEN boundary.
-            findings = catalog.qualification_source_findings({ROOTS[1]: workflow}, [ROOTS[1]])
-            self.assertIn('qualification_automatic_entry', {finding.code for finding in findings})
-
-    def test_policy_changes_only_event_projection_keeps_mandatory_producers(self):
-        before = tomllib.loads((ROOT / POLICY).read_text(encoding='utf-8'))
-        with staged_tree() as root:
-            after = tomllib.loads((root / POLICY).read_text(encoding='utf-8'))
-        self.assertEqual(before.keys(), after.keys())
-        for key in before:
-            if key not in {'check', 'checks'}:
-                self.assertEqual(before[key], after[key])
-
-        def canonical(rows):
-            return sorted(json.dumps(row, sort_keys=True) for row in rows)
-
-        retired = '.github/workflows/merge-group-title-check.yml'
-        expected_by_key = {}
-        for key in ('check', 'checks'):
-            expected = []
-            retired_rows = []
-            for row in before[key]:
-                if row['workflow'] == retired:
-                    retired_rows.append(row)
-                    continue
-                if key == 'checks' and row['workflow'] in ROOTS:
-                    events = [event for event in row['events'] if event not in ORDINARY]
-                    row = {**row, 'events': events or ['workflow_dispatch']}
-                expected.append(row)
-            self.assertEqual(1, len(retired_rows), retired_rows)
-            expected_by_key[key] = canonical(expected)
-            self.assertEqual(expected_by_key[key], canonical(after[key]))
-
-        corrupted = copy.deepcopy(after)
-        victim = next(row for row in corrupted['checks'] if row.get('job') == 'check-all-targets')
-        victim['job'] = 'wrong-job'
-        victim['required'] = False
-        with self.assertRaises(AssertionError):
-            self.assertEqual(expected_by_key['checks'], canonical(corrupted['checks']))
-
-    def test_projected_native_contract_remains_structurally_valid(self):
-        with staged_tree() as root:
-            git(root, 'add', '.')
-            git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-                'commit', '-qm', 'projected source only')
-            result = catalog.validate(root, root / POLICY)
-            self.assertEqual(result['status'], 'SUCCESS', result['findings'])
-            self.assertEqual(result['live_enforcement_status'], 'NOT_PROVEN')
+    def test_native_context_has_one_result_and_no_manual_authority(self):
+        policy = tomllib.loads(POLICY.read_text(encoding="utf-8"))
+        for key in ("check", "checks"):
+            required, = [row for row in policy[key] if row["required"]]
+            self.assertEqual(required["workflow"], ".github/workflows/native-queue.yml")
+            self.assertEqual(required["name"], "Perl LSP CI Result")
+            self.assertEqual(set(required["events"]), {"pull_request", "merge_group"})
+        self.assertEqual(required["ruleset_integration_id"], 15368)
+        self.assertEqual(required["job"], "result")
+        self.assertEqual(required["workflow_result"], "propagate")
+        self.assertEqual(required["applicability"], "always-or-scoped-noop")
 
     def test_actual_adapter_refuses_product_admission_before_dispatch(self):
         api = adapter_fixture.GitHub()

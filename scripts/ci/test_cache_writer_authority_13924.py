@@ -14,7 +14,8 @@ TRUSTED_SAVE = (
     "${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}"
 )
 ACTION = "Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6"
-EXPECTED_EVENTS = {"pull_request", "merge_group", "push", "workflow_dispatch"}
+# The retained cache steps belong only to the legacy diagnostic dispatch.
+EXPECTED_EVENTS = {"workflow_dispatch"}
 EXPECTED_CACHES = {
     "platform-overrides": {
         "shared-key": "ci-platform-scope-${{ hashFiles('Cargo.lock') }}",
@@ -231,6 +232,12 @@ class CacheWriterAuthorityTests(unittest.TestCase):
             events.add(match.group(1))
         self.assertEqual(EXPECTED_EVENTS, events)
         self.assertNotIn("pull_request_target", events)
+
+    def test_native_worker_has_no_shared_cache_writer(self) -> None:
+        path = WORKFLOW.with_name("native-queue.yml")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("name: Perl LSP CI Result", text)
+        self.assertNotRegex(text, r"(?i)uses:\s*['\"]?(?:actions/cache(?:/save)?|swatinem/rust-cache)@")
 
     def test_guard_evaluates_only_default_branch_refs_as_writers(self) -> None:
         allowed_refs = set(re.findall(r"github\.ref == '([^']+)'", TRUSTED_SAVE))

@@ -12,8 +12,10 @@
 
 use super::super::{
     CodeLensProvider, INVALID_PARAMS, INVALID_REQUEST, JsonRpcError, LspServer, METHOD_NOT_FOUND,
-    TestKind, TestRunner, Value, get_shebang_lens, json, position_to_offset, resolve_code_lens,
+    Value, get_shebang_lens, json, position_to_offset, resolve_code_lens,
 };
+#[cfg(feature = "legacy-runner")]
+use super::super::{TestKind, TestRunner};
 use crate::protocol::{JsonRpcId, invalid_params, req_position, req_uri};
 #[cfg(feature = "workspace")]
 use crate::runtime::readiness::IndexReadinessPolicy;
@@ -38,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Serialize a slice of typed values to a JSON array (#4995).
+#[cfg(feature = "legacy-runner")]
 fn to_json_array<T: serde::Serialize>(values: &[T]) -> Value {
     serde_json::to_value(values).unwrap_or(Value::Array(Vec::new()))
 }
@@ -1973,6 +1976,18 @@ impl LspServer {
     }
 
     /// Handle test discovery request
+    ///
+    /// Slim build: the same empty result as the full build's no-AST fallback.
+    #[cfg(not(feature = "legacy-runner"))]
+    pub(crate) fn handle_test_discovery(
+        &self,
+        _params: Option<Value>,
+    ) -> Result<Option<Value>, JsonRpcError> {
+        Ok(Some(json!([])))
+    }
+
+    /// Handle test discovery request
+    #[cfg(feature = "legacy-runner")]
     pub(crate) fn handle_test_discovery(
         &self,
         params: Option<Value>,

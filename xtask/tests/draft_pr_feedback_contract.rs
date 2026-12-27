@@ -5,7 +5,7 @@
 //! - compile-time byte assertions, restricted to strings inside YAML literal
 //!   block scalars (`run: |`), which YAML reformatting cannot re-wrap or
 //!   reorder, still fire under `cargo check --workspace --all-targets`;
-//! - the runtime test parses `ci.yml` with `serde_yaml_ng` and asserts on the
+//! - the runtime test checks both native admission and manual rollback using the
 //!   parsed job objects with whitespace-normalized expression matching, so
 //!   folded-scalar re-flow, flow-sequence reordering, and indentation churn
 //!   cannot fail the proof without a semantic change.
@@ -128,13 +128,19 @@ fn assert_draft_event_triggers(workflow: &Value) -> Result<(), Box<dyn std::erro
         .collect::<Result<Vec<_>, _>>()?;
     types.sort();
 
-    let expected = ["converted_to_draft", "opened", "ready_for_review", "reopened", "synchronize"];
-    assert!(
-        types == expected,
-        "`on.pull_request.types` must keep exactly the draft-guard trigger set \
-         {expected:?}: `ready_for_review` and `converted_to_draft` change the \
-         draft-pr-check guard behavior and must keep triggering CI. Found {types:?}"
-    );
+    let expected = [
+        "converted_to_draft",
+        "edited",
+        "labeled",
+        "opened",
+        "ready_for_review",
+        "reopened",
+        "synchronize",
+        "unlabeled",
+    ];
+    if types != expected {
+        return Err(format!("native admission has the wrong PR lifecycle: {types:?}").into());
+    }
     Ok(())
 }
 
@@ -270,7 +276,36 @@ fn drafts_keep_exact_head_cheap_feedback() -> Result<(), Box<dyn std::error::Err
     let workflow: Value = serde_yaml_ng::from_str(&ci)
         .map_err(|error| format!("ci.yml is not structurally valid YAML: {error}"))?;
 
-    assert_draft_event_triggers(&workflow)?;
+    let native: Value = serde_yaml_ng::from_str(&fs::read_to_string(
+        root.join(".github/workflows/native-queue.yml"),
+    )?)?;
+    assert_draft_event_triggers(&native)?;
+    let result = job(&native, "result")?;
+    if result.get("if").is_some() || checkout_ref_of(result, "result")? != "${{ github.sha }}" {
+        return Err("draft feedback must always run on the exact event commit".into());
+    }
+    let steps = steps_of(result, "result")?;
+    for (id, expected, guard) in [
+        ("subject", "queue_subject.py", None),
+        ("admission", "native_queue.py admission", None),
+        ("qualification", "native_queue.py", Some("github.event_name == 'merge_group'")),
+    ] {
+        let step = steps
+            .iter()
+            .find(|s| s.get("id").and_then(Value::as_str) == Some(id))
+            .ok_or_else(|| format!("native result missing {id}"))?;
+        if step.get("if").and_then(Value::as_str) != guard
+            || !step.get("run").and_then(Value::as_str).is_some_and(|v| v.contains(expected))
+        {
+            return Err(format!("unexpected command or draft reachability for {id}").into());
+        }
+    }
+    // The retired CI remains useful for manual diagnosis only. Its original
+    // selectors must still fail closed if restored during a rollback.
+    let legacy = triggers_of(&workflow)?.as_mapping().ok_or("legacy CI triggers")?;
+    if legacy.len() != 1 || !legacy.contains_key("workflow_dispatch") {
+        return Err("legacy CI can re-enter native admission".into());
+    }
     assert_draft_guard_defers_full_ci(&workflow)?;
     assert_conflict_markers_run_on_every_route(&workflow)?;
     assert_rust_formatting_stays_independent(&workflow)?;

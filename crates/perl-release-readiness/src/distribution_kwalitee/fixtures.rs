@@ -81,6 +81,28 @@ pub fn validate_fixture_contract(
     Ok(())
 }
 
+/// True when `path` is absolute under either POSIX or Windows semantics.
+///
+/// `Path::is_absolute` answers for the host platform only: on Windows
+/// `/tmp/escape` has a root but no prefix, so the host check alone accepts a
+/// POSIX-absolute path that re-roots when joined onto a Windows fixture root.
+/// The Windows-only forms are rejected on every host so one contract validates
+/// identically everywhere.
+fn is_absolute_on_any_platform(path: &str) -> bool {
+    let candidate = Path::new(path);
+    if candidate.is_absolute() || candidate.has_root() {
+        return true;
+    }
+    path.starts_with('\\') || has_windows_drive_prefix(path)
+}
+
+/// True for `C:`-qualified Windows paths, including the drive-relative
+/// `C:name` form that `Path::push` treats as replacing the base path.
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 fn validate_fixture_row(fixture: &DistributionKwaliteeFixture) -> Result<(), FixtureError> {
     if fixture.id.is_empty() || fixture.intended_proposition.is_empty() || fixture.owning_issue == 0
     {
@@ -91,7 +113,7 @@ fn validate_fixture_row(fixture: &DistributionKwaliteeFixture) -> Result<(), Fix
     }
     if fixture.id.contains(['/', '\\'])
         || fixture.id.split(['/', '\\']).any(|part| part == "." || part == "..")
-        || Path::new(&fixture.id).is_absolute()
+        || is_absolute_on_any_platform(&fixture.id)
     {
         return Err(FixtureError::InvalidFixture {
             id: fixture.id.clone(),
@@ -161,7 +183,7 @@ fn validate_fixture_row(fixture: &DistributionKwaliteeFixture) -> Result<(), Fix
     }
     if fixture.committed_files.iter().any(|path| {
         path.is_empty()
-            || Path::new(path).is_absolute()
+            || is_absolute_on_any_platform(path)
             || path.split(['/', '\\']).any(|part| part == "..")
     }) {
         return Err(FixtureError::InvalidFixture {
@@ -667,6 +689,37 @@ committed_files = []
         row = row.replace("content_status = \"reserved\"", "content_status = \"committed\"");
         row = row.replace("committed_files = []", r#"committed_files = ["../secret"]"#);
         let toml = format!("{}{row}", envelope());
+        assert!(matches!(parse_fixture_contract(&toml), Err(FixtureError::InvalidFixture { .. })));
+    }
+
+    fn committed_row_with_path(id: &str, path: &str) -> String {
+        let row = reserved_pass(id);
+        let row = row.replace("content_status = \"reserved\"", "content_status = \"committed\"");
+        // TOML literal strings keep Windows separators unescaped.
+        row.replace("committed_files = []", &format!("committed_files = ['{path}']"))
+    }
+
+    #[test]
+    fn windows_absolute_committed_paths_fail_on_every_platform() {
+        for path in [r"C:\escape", "C:/escape", r"\\server\share\escape", r"\escape", "C:escape"] {
+            let toml = format!("{}{}", envelope(), committed_row_with_path("win-abs", path));
+            assert!(
+                matches!(parse_fixture_contract(&toml), Err(FixtureError::InvalidFixture { .. })),
+                "expected `{path}` to be rejected as an escaping committed path"
+            );
+        }
+    }
+
+    #[test]
+    fn relative_committed_path_still_parses() {
+        let toml =
+            format!("{}{}", envelope(), committed_row_with_path("rel-ok", "lib/Acme/Foo.pm"));
+        assert!(parse_fixture_contract(&toml).is_ok(), "relative committed path must parse");
+    }
+
+    #[test]
+    fn windows_drive_prefixed_fixture_id_fails() {
+        let toml = format!("{}{}", envelope(), reserved_pass("C:secret"));
         assert!(matches!(parse_fixture_contract(&toml), Err(FixtureError::InvalidFixture { .. })));
     }
 

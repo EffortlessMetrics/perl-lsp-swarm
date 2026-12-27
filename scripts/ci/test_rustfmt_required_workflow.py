@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Structural contracts for rustfmt prevention: advisory producer + required Rust Small path."""
+"""Native formatter acceptance and manual rollback producer contracts."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ sys.modules[PRODUCER_SPEC.name] = producers
 PRODUCER_SPEC.loader.exec_module(producers)
 
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
+NATIVE = WORKFLOW_PATH.with_name("native-queue.yml")
 RUST_SMALL_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "em-ci-routed-rust.yml"
 POLICY_PATH = ROOT / ".ci" / "policies" / "required-checks.toml"
 JOB_ID = "rust-formatting"
@@ -190,14 +191,20 @@ def named_step(job: dict[str, Any], name: str) -> dict[str, Any]:
     return matches[0]
 
 
-def validate_contract(workflow: dict[str, Any], policy: dict[str, object]) -> None:
-    triggers = workflow.get("on", {})
-    for event in ("pull_request", "merge_group", "push"):
+def validate_native_triggers(source: str) -> None:
+    triggers = load_triggers(source)
+    for event in ("pull_request", "merge_group"):
         if event not in triggers:
             raise AssertionError(f"workflow must report on {event}")
-    pull_request = triggers.get("pull_request", {})
-    if "paths" in pull_request or "paths-ignore" in pull_request:
-        raise AssertionError("formatter context must remain terminal for docs-only PRs")
+        if {"paths", "paths-ignore"} & triggers[event].keys():
+            raise AssertionError("formatter context must remain terminal for docs-only PRs")
+    if set(triggers) != {"pull_request", "merge_group"}:
+        raise AssertionError("native formatting must not start from a push or manual action")
+
+
+def validate_contract(workflow: dict[str, Any], policy: dict[str, object]) -> None:
+    if set(workflow.get("on", {})) != {"workflow_dispatch"}:
+        raise AssertionError("legacy formatter must remain manual")
 
     job = workflow.get("jobs", {}).get(JOB_ID)
     if not isinstance(job, dict):
@@ -279,21 +286,18 @@ def validate_contract(workflow: dict[str, Any], policy: dict[str, object]) -> No
         raise AssertionError("formatter policy must name the owning workflow")
     if entry.get("job") != JOB_ID:
         raise AssertionError("formatter policy must name the owning job")
-    # Policy schema v2 separates merge-policy role from live GitHub enforcement.
-    # Dedicated `Rust formatting` stays advisory; live merge blocking is the
-    # required Perl LSP Rust Small Result path (#9127/#12320). #9959 retires
-    # duplicate meta-shard fmt without promoting this context.
+    # Only the native result may carry required formatting.
     if (
         entry.get("required") is not False
         or entry.get("policy_role") != "advisory"
         or entry.get("enforcement") != "neither"
     ):
-        raise AssertionError("formatter policy must remain advisory; live blocking stays on Rust Small")
+        raise AssertionError("formatter policy must remain advisory")
     reason = str(entry.get("reason", "")).lower()
     if "advisory receipt-producing dedicated formatter" not in reason:
         raise AssertionError("formatter policy must name the dedicated context as advisory")
-    if "perl lsp rust small result" not in reason:
-        raise AssertionError("formatter policy must declare Rust Small as the live blocker")
+    if "perl lsp ci result" not in reason:
+        raise AssertionError("formatter policy must declare the native result")
     if "9959" not in reason:
         raise AssertionError("formatter policy must record meta-shard fmt retirement")
 
@@ -464,37 +468,63 @@ def mutate_policy_entry(policy_text: str, name: str, old: str, new: str) -> str:
     return "[[checks]]".join(blocks)
 
 
-class GovernedContextSourceMutationTests(unittest.TestCase):
-    """Prove the contract rejects the governed context being dropped from real source.
-
-    The dict-level mutations above prove `validate_contract` discriminates *after*
-    parsing succeeded. They cannot fail if the hand-rolled workflow parser simply
-    stops seeing the job, which is exactly how the #6858 rebase dropped the
-    `Rust formatting` governed context with nothing going red (#9564).
-    """
-
+class NativeFormatterTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.workflow_text = NATIVE.read_text(encoding="utf-8")
         self.policy_text = POLICY_PATH.read_text(encoding="utf-8")
 
-    def validate_source(self, workflow_text: str, policy_text: str) -> None:
-        """Run the contract against workflow and policy source text."""
-        validate_contract(load_workflow(workflow_text), load_policy(policy_text))
+    def test_native_producer_and_verifier_bind_the_same_subject(self) -> None:
+        from unittest.mock import patch
+        with patch.object(sys, "path", [str(ROOT / "scripts" / "ci"), *sys.path]):
+            import native_queue
+        subject = {"head": "b" * 40, "tree": "c" * 40, "phase": "qualification"}
+        evidence = Path("evidence")
+        with patch.object(native_queue.subprocess, "check_output", return_value="/fixture/tool"), \
+                patch.object(native_queue.subprocess, "run") as invoked:
+            native_queue.formatting(subject, evidence)
+        self.assertEqual(invoked.call_count, 2)
+        produce, verify = invoked.call_args_list
+        script = "scripts/ci/rustfmt_check.py"
+        self.assertEqual(produce.args[0][:2], [sys.executable, script])
+        self.assertEqual(verify.args[0][:4], [sys.executable, "scripts/ci/verify_rustfmt_receipt.py",
+                                             "--producer", script])
+        args = produce.args[0][2:]
+        self.assertEqual(args, verify.args[0][4:])
+        self.assertIn("--rustc", args)
+        self.assertNotIn("--formatter-only", args)
+        for option, expected in [("--candidate-sha", subject["head"]),
+                                 ("--candidate-tree-sha", subject["tree"]),
+                                 ("--receipt", evidence / "formatter.json")]:
+            self.assertEqual(args[args.index(option) + 1], expected)
+        self.assertTrue(produce.kwargs["check"])
+        self.assertTrue(verify.kwargs["check"])
+
+    def test_admission_and_retention_are_terminal(self) -> None:
+        job = yaml.safe_load(self.workflow_text)["jobs"]["result"]
+        self.assertNotIn("if", job)
+        self.assertNotIn("continue-on-error", job)
+        admission, = [s for s in job["steps"] if s.get("id") == "admission"]
+        self.assertNotIn("if", admission)
+        self.assertNotIn("continue-on-error", admission)
+        self.assertIn("native_queue.py admission", admission["run"])
+        upload, = [s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+        self.assertIn("always()", upload["if"])
+        self.assertEqual(upload["with"]["path"], "${{ env.EVIDENCE }}/*.json")
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+        self.assertIn("${{ github.sha }}", upload["with"]["name"])
 
     def test_unmutated_source_satisfies_the_contract(self) -> None:
-        # Anti-vacuity anchor: the mutations below must be the reason the contract
-        # fails. Also proves the optional-text path agrees with the disk path.
-        self.validate_source(self.workflow_text, self.policy_text)
+        validate_native_triggers(self.workflow_text)
 
     def test_trigger_parsing_does_not_absorb_unrelated_top_level_sections(self) -> None:
         # Regression: the `on` section never terminated, so `concurrency`,
         # `permissions`, and `env` children (`group`, `contents`,
         # `CARGO_TERM_COLOR`, ...) were accepted as if they were workflow events.
-        triggers = load_workflow(self.workflow_text)["on"]
+        triggers = load_triggers(self.workflow_text)
         for leaked in ("group", "cancel-in-progress", "contents", "CARGO_TERM_COLOR"):
             self.assertNotIn(leaked, triggers)
         self.assertEqual(
-            set(triggers), {"pull_request", "merge_group", "push", "workflow_dispatch"}
+            set(triggers), {"pull_request", "merge_group"}
         )
 
     # The next four tests are a deliberate 2x2: {paths, paths-ignore} x
@@ -513,7 +543,7 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
         )
         self.assertNotEqual(broken, self.workflow_text)
         with self.assertRaisesRegex(AssertionError, "terminal for docs-only"):
-            self.validate_source(broken, self.policy_text)
+            validate_native_triggers(broken)
 
     def test_paths_ignore_filter_fails_closed(self) -> None:
         broken = self.workflow_text.replace(
@@ -523,7 +553,7 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
         )
         self.assertNotEqual(broken, self.workflow_text)
         with self.assertRaisesRegex(AssertionError, "terminal for docs-only"):
-            self.validate_source(broken, self.policy_text)
+            validate_native_triggers(broken)
 
     def test_flow_style_docs_only_filter_fails_closed(self) -> None:
         # A line-based reader saw `pull_request: { ... }` as an empty body and
@@ -537,7 +567,7 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
         self.assertNotEqual(broken, self.workflow_text)
         self.assertIn("paths-ignore", load_triggers(broken)["pull_request"])
         with self.assertRaisesRegex(AssertionError, "terminal for docs-only"):
-            self.validate_source(broken, self.policy_text)
+            validate_native_triggers(broken)
 
     def test_flow_style_paths_filter_fails_closed(self) -> None:
         broken = replace_pull_request_trigger(
@@ -546,7 +576,7 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
         )
         self.assertNotEqual(broken, self.workflow_text)
         with self.assertRaisesRegex(AssertionError, "terminal for docs-only"):
-            self.validate_source(broken, self.policy_text)
+            validate_native_triggers(broken)
 
     def test_non_mapping_trigger_body_fails_closed(self) -> None:
         # Regression: every non-mapping body was coerced to {}, so a workflow
@@ -558,14 +588,14 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
             )
             self.assertNotEqual(broken, self.workflow_text)
             with self.assertRaisesRegex(AssertionError, "expected a mapping"):
-                self.validate_source(broken, self.policy_text)
+                validate_native_triggers(broken)
 
     def test_empty_trigger_body_is_accepted(self) -> None:
         # Positive control for the check above: a bare `pull_request:` is legal
         # GitHub Actions, so rejecting non-mappings must not reject null bodies.
         relaxed = replace_pull_request_trigger(self.workflow_text, "  pull_request:\n")
         self.assertEqual(load_triggers(relaxed)["pull_request"], {})
-        self.validate_source(relaxed, self.policy_text)
+        validate_native_triggers(relaxed)
 
     def test_unparseable_workflow_source_fails_closed(self) -> None:
         # A corrupted or truncated ci.yml must red the gate with a named error,
@@ -578,9 +608,7 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
         # reordering `on:` moved it silently past `push:` and the mutation
         # expressed more than it said — the failure mode this suite exists to
         # catch, in the suite's own helper.
-        reordered = self.workflow_text.replace("  merge_group: {}\n", "", 1).replace(
-            "  workflow_dispatch:\n", "  merge_group: {}\n  workflow_dispatch:\n", 1
-        )
+        reordered = self.workflow_text.replace("  merge_group:\n", "  push: {}\n  merge_group:\n", 1)
         self.assertNotEqual(reordered, self.workflow_text)
         swapped = replace_pull_request_trigger(
             reordered, "  pull_request: { branches: [ main, master ] }\n"
@@ -604,15 +632,39 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
         quoted = self.workflow_text.replace("\non:\n", '\n"on":\n', 1)
         self.assertNotEqual(quoted, self.workflow_text)
         self.assertEqual(load_triggers(quoted), load_triggers(self.workflow_text))
-        self.validate_source(quoted, self.policy_text)
+        validate_native_triggers(quoted)
 
     def test_dropping_a_required_trigger_from_source_fails_closed(self) -> None:
         broken = self.workflow_text.replace(
-            "  push:\n    branches: [ main, master ]\n", "", 1
+            "  merge_group:\n    types: [checks_requested]\n", "", 1
         )
         self.assertNotEqual(broken, self.workflow_text)
-        with self.assertRaisesRegex(AssertionError, "must report on push"):
-            self.validate_source(broken, self.policy_text)
+        with self.assertRaisesRegex(AssertionError, "must report on merge_group"):
+            validate_native_triggers(broken)
+
+
+
+class GovernedContextSourceMutationTests(unittest.TestCase):
+    """Prove the contract rejects the governed context being dropped from real source.
+
+    The dict-level mutations above prove `validate_contract` discriminates *after*
+    parsing succeeded. They cannot fail if the hand-rolled workflow parser simply
+    stops seeing the job, which is exactly how the #6858 rebase dropped the
+    `Rust formatting` governed context with nothing going red (#9564).
+    """
+
+    def setUp(self) -> None:
+        self.workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.policy_text = POLICY_PATH.read_text(encoding="utf-8")
+
+    def validate_source(self, workflow_text: str, policy_text: str) -> None:
+        """Run the contract against workflow and policy source text."""
+        validate_contract(load_workflow(workflow_text), load_policy(policy_text))
+
+    def test_unmutated_source_satisfies_the_contract(self) -> None:
+        # Anti-vacuity anchor: the mutations below must be the reason the contract
+        # fails. Also proves the optional-text path agrees with the disk path.
+        self.validate_source(self.workflow_text, self.policy_text)
 
     def test_dropping_the_governed_job_from_workflow_source_fails_closed(self) -> None:
         broken = drop_governed_job(self.workflow_text)
@@ -620,7 +672,7 @@ class GovernedContextSourceMutationTests(unittest.TestCase):
         self.assertLess(len(broken), len(self.workflow_text))
         # The mutation stays surgical: the rest of the workflow is still there.
         self.assertIn("\njobs:\n", broken)
-        self.assertIn("pull_request:", broken)
+        self.assertIn("workflow_dispatch:", broken)
         with self.assertRaisesRegex(AssertionError, "formatter context name drifted"):
             self.validate_source(broken, self.policy_text)
 

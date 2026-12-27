@@ -96,12 +96,14 @@ fn test_kill_extract_substitution_parts_boolean_logic_mutations() {
     );
     assert_eq!(modifiers, "gi", "Modifiers should be 'gi'");
 
-    // Test case 3: Edge case where second delimiter might be missing
-    // Targets the trimmed.starts_with(delimiter) && logic paths
-    let (pattern, replacement, __modifiers) = extract_substitution_parts("s[test]replacement]");
+    // Test case 3: Paired pattern delimiter with its own paired replacement section
+    // Targets the paired-replacement branch (trimmed + delimiter validation paths)
+    let (pattern, replacement, __modifiers) = extract_substitution_parts("s[test][replacement]");
     assert_eq!(pattern, "test", "Pattern should be 'test' - kills boolean logic mutations");
-    // This is a malformed case but should be handled gracefully
-    assert_ne!(replacement, "", "Replacement should not be empty - validates boundary logic");
+    assert_eq!(
+        replacement, "replacement",
+        "Replacement should come from its own paired section - validates boundary logic"
+    );
 
     // Test case 4: Parentheses special case handling
     // Tests specific if delimiter == '(' && logic branches

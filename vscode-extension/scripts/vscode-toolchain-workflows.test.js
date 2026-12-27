@@ -80,16 +80,30 @@ void test('current-source smoke does not reinstall dependencies after setup', ()
   assert.doesNotMatch(source, /\bnpm\s+(?:ci|install)\b/);
 });
 
-void test('current-source Linux smoke runs when the DAP crate changes', () => {
+function assertManualSmoke(source) {
+  const triggers = source.slice(source.indexOf('on:'), source.indexOf('concurrency:'));
+  assert.match(triggers, /^  workflow_dispatch:$/m);
+  assert.match(triggers, /accepted_base_sha:\s+description: .*\s+required: true\s+type: string/);
+  assert.doesNotMatch(triggers, /^  (?:pull_request|pull_request_target|push|merge_group):/m);
+}
+
+void test('manual Linux smoke builds and identifies DAP alongside the dispatched server', () => {
   const source = readWorkflow('vscode-current-source-linux-smoke.yml');
-  assert.match(source, /^      - 'crates\/perl-dap\/\*\*'$/m);
+  assertManualSmoke(source);
+  assert.match(source, /PERL_LSP_SMOKE_SUBJECT_SHA: .*\|\| github\.sha \}\}/);
+  assert.match(source, /ref: \$\{\{ env\.PERL_LSP_SMOKE_SUBJECT_SHA \}\}/);
+  assert.match(
+    source,
+    /cargo build -p perllsp --bin perllsp -p perl-dap --bin perl-dap --release --locked/,
+  );
+  assert.match(source, /PERL_LSP_DAP_SHA256=\$\(sha256sum .*\/release\/perl-dap/);
 });
 
 void test('Linux first-hour byte leaf uses one standalone stable leg and retains its receipts', () => {
   const source = readWorkflow('vscode-current-source-linux-smoke.yml');
-  assert.match(source, /branches: \[main, master, codex\/6056-installed-identity\]/);
+  assertManualSmoke(source);
   const start = source.indexOf('- name: Run installed first-hour byte leaf under Xvfb');
-  const end = source.indexOf('- name: Record exact-subject scheduling result', start);
+  const end = source.indexOf('- name: Run two-root definition smoke', start);
   assert.ok(start > 0 && end > start);
   const step = source.slice(start, end);
   assert.match(step, /matrix\.vscode_version == 'stable'/);
@@ -107,6 +121,25 @@ void test('Linux first-hour byte leaf uses one standalone stable leg and retains
     /PERL_LSP_(?:CANDIDATE_ID|ARTIFACT_SET_ID|CANDIDATE_ARTIFACT_MANIFEST|CONSTRUCT_CANDIDATE_MANIFEST|TEST_EXPLORER_JOURNEY):/,
   );
   assert.match(source, /path: target\/receipts\/vscode-smoke\/\*\*/);
+});
+
+void test('Linux smoke runs the two-root definition observer on every VS Code leg', () => {
+  const source = readWorkflow('vscode-current-source-linux-smoke.yml');
+  const start = source.indexOf('- name: Run two-root definition smoke under Xvfb');
+  const end = source.indexOf('- name: Record exact-subject scheduling result', start);
+  assert.ok(start > 0 && end > start);
+  const step = source.slice(start, end);
+  assert.match(step, /if: \$\{\{ always\(\) && steps\.build\.outcome == 'success' \}\}/);
+  assert.match(step, /PERL_LSP_FIRST_HOUR_SERVER_PATH:.*\/release\/perllsp/);
+  assert.match(step, /PERL_LSP_SERVER_SOURCE_SHA: \$\{\{ env\.PERL_LSP_SMOKE_SUBJECT_SHA \}\}/);
+  assert.match(
+    step,
+    /PERL_LSP_SMOKE_RECEIPTS_DIR:.*\/target\/receipts\/vscode-smoke\/workspace-capabilities/,
+  );
+  assert.match(step, /run: xvfb-run -a npm run test:workspace-capabilities -- --multi-root-only/);
+  // The runner refuses non-default server tuning and selectors that replace the first-hour suite.
+  assert.doesNotMatch(step, /PERL_LSP_(?:E2E|EAGER_WORKSPACE_INDEXING):/);
+  assert.doesNotMatch(step, /PERL_LSP_(?:CONSTRUCT_CANDIDATE_MANIFEST|\w+_SMOKE):/);
 });
 
 void test('installed current-source smoke keeps E2E tuning but enables normal diagnostics', () => {
@@ -297,34 +330,24 @@ void test('managed Windows smoke packages and runs the current Test Explorer VSI
   );
 });
 
-void test('Windows first-hour byte leaf builds both release binaries at the exact PR head', () => {
+void test('manual Windows first-hour leaf builds both binaries at the dispatched commit', () => {
   const source = readWorkflow('vscode-installed-first-hour-windows.yml');
-  assert.match(source, /branches: \[main, master, codex\/6056-installed-identity\]/);
+  assertManualSmoke(source);
   const job = source.slice(source.indexOf('  installed-first-hour-windows:'));
-  for (const trigger of [
-    'vscode-extension/**',
-    'crates/perl-lsp*/**',
-    'crates/perllsp/**',
-    'crates/perl-dap/**',
-    'Cargo.toml',
-    'Cargo.lock',
-    '.github/workflows/vscode-installed-first-hour-windows.yml',
-  ]) {
-    assert.ok(source.includes(`      - '${trigger}'`), `missing Windows leaf trigger ${trigger}`);
-  }
-  assert.doesNotMatch(source, /workflow_dispatch:/);
+  assert.doesNotMatch(source, /github\.event\.pull_request/);
   assert.match(job, /runs-on: windows-latest/);
-  assert.match(job, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+  assert.match(job, /ref: \$\{\{ github\.sha \}\}/);
   assert.match(
     job,
     /cargo build -p perllsp --bin perllsp -p perl-dap --bin perl-dap --release --locked/,
   );
   assert.match(job, /PERL_LSP_FIRST_HOUR_SERVER_PATH:.*\/release\/perllsp\.exe/);
   assert.match(job, /PERL_LSP_DAP_PATH:.*\/release\/perl-dap\.exe/);
-  assert.match(
-    job,
-    /PERL_LSP_SERVER_SOURCE_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/,
-  );
+  assert.match(job, /QUALIFIED_DEFINITION_SOURCE_SHA: \$\{\{ github\.sha \}\}/);
+  assert.match(job, /PERL_LSP_PACKAGE_BASE_MODE: accepted/);
+  assert.match(job, /PERL_LSP_PACKAGE_BASE_SHA: \$\{\{ inputs\.accepted_base_sha \}\}/);
+  assert.match(job, /PERL_LSP_SERVER_SOURCE_SHA: \$\{\{ github\.sha \}\}/);
+  assert.match(job, /name: vscode-installed-first-hour-windows-\$\{\{ github\.sha \}\}/);
   assert.match(
     job,
     /PERL_LSP_SMOKE_RECEIPTS_DIR:.*\/target\/receipts\/vscode-smoke\/installed-first-hour-windows/,

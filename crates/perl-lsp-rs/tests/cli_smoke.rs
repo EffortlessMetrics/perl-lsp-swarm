@@ -159,10 +159,22 @@ fn doctor_reports_workspace_setup() -> Result<(), Box<dyn std::error::Error>> {
     let underline = lines.get(1).copied().ok_or("doctor output has no underline")?;
     assert!(!underline.is_empty() && underline.chars().all(|c| c == '='));
     assert_eq!(underline.chars().count(), expected_header.chars().count());
-    assert_eq!(
-        line_with_prefix("Workspace: "),
-        Some(format!("Workspace: {}", workspace.display()).as_str())
-    );
+    // The doctor unit tests pin spelling and pasteability (#16662). At the CLI
+    // boundary verify the printed paths resolve to the actual workspace and lib,
+    // including verbatim paths that have no lossless plain spelling on Windows.
+    let reported_workspace = line_with_prefix("Workspace: ")
+        .and_then(|line| line.strip_prefix("Workspace: "))
+        .ok_or("doctor output missing workspace path")?;
+    let check_path = |rendered: &str, expected: &std::path::Path| -> std::io::Result<()> {
+        let path = std::path::Path::new(rendered);
+        assert!(path.is_absolute(), "expected absolute doctor path: {rendered}");
+        #[cfg(windows)]
+        assert_eq!(path.canonicalize()?, expected, "wrong doctor path: {rendered}");
+        #[cfg(not(windows))]
+        assert_eq!(path, expected, "wrong doctor path: {rendered}");
+        Ok(())
+    };
+    check_path(reported_workspace, &workspace)?;
     assert_eq!(line_with_prefix("Project config: "), Some("Project config: loaded .perl-lsp.toml"));
     assert!(line_with_prefix("Perl: ").is_some());
     assert!(line_with_prefix("Perl version: ").is_some());
@@ -171,16 +183,18 @@ fn doctor_reports_workspace_setup() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(line_with_prefix("PERL5LIB: "), Some("PERL5LIB: environment empty"));
     assert_eq!(line_with_prefix("PERL5LIB precedence: "), Some("PERL5LIB precedence: prepend"));
     assert_eq!(line_with_prefix("Configured includePaths:"), Some("Configured includePaths:"));
-    let lib_entry = lines
+    let lib_entries: Vec<_> = lines
         .iter()
-        .copied()
-        .find(|line| {
-            line.starts_with("  - ")
-                && line.contains(&lib.display().to_string())
-                && line.contains(".perl-lsp.toml include_paths")
+        .filter_map(|line| {
+            let (path, _) =
+                line.strip_prefix("  - ")?.rsplit_once(" (.perl-lsp.toml include_paths,")?;
+            Some(path)
         })
-        .ok_or("doctor output missing configured includePaths entry for lib")?;
-    assert!(lib_entry.contains(".perl-lsp.toml include_paths"));
+        .collect();
+    assert_eq!(lib_entries.len(), 2, "expected configured and effective lib entries");
+    for entry in lib_entries {
+        check_path(entry, &lib)?;
+    }
     assert_eq!(line_with_prefix("Effective @INC roots:"), Some("Effective @INC roots:"));
     assert_eq!(line_with_prefix("System @INC: "), Some("System @INC: disabled"));
     assert_eq!(
@@ -217,17 +231,6 @@ fn doctor_reports_workspace_setup() -> Result<(), Box<dyn std::error::Error>> {
         "  Read-only CLI report. It does not start the LSP, mutate config, scan the workspace, or apply editor-specific settings."
     ));
     assert!(stdout.ends_with('\n'));
-    assert_eq!(
-        stdout
-            .lines()
-            .filter(|line| {
-                line.starts_with("  - ")
-                    && line.contains(".perl-lsp.toml include_paths")
-                    && line.contains(&lib.display().to_string())
-            })
-            .count(),
-        2
-    );
     Ok(())
 }
 
