@@ -104,8 +104,23 @@ impl LspServer {
                         })
                         .collect();
                     for (uri, client) in renamed {
-                        if let Some(edits) = changes.remove(&uri) {
-                            changes.insert(client, edits);
+                        let Some(edits) = changes.remove(&uri) else {
+                            continue;
+                        };
+                        // The file may already be listed under the client's
+                        // spelling; merge, so no edit is lost or repeated.
+                        match (changes.get_mut(&client), edits) {
+                            (Some(Value::Array(known)), Value::Array(more)) => {
+                                for edit in more {
+                                    if !known.contains(&edit) {
+                                        known.push(edit);
+                                    }
+                                }
+                            }
+                            (Some(_), _) => {}
+                            (None, edits) => {
+                                changes.insert(client, edits);
+                            }
                         }
                     }
                 }
@@ -499,6 +514,27 @@ impl LspServer {
 mod tests {
     use crate::runtime::LspServer;
     use serde_json::json;
+
+    /// A workspace edit that names one file under both spellings keeps
+    /// every edit once, under the client's spelling (#20022).
+    #[test]
+    fn respelled_workspace_edit_merges_both_spellings_of_one_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut server = LspServer::new();
+        let client = "file:///D:/work/Lib.pm";
+        server.test_apply_did_open(client, "package Lib;\nsub foo { 1 }\n", 1)?;
+        let edit = |line: u32| {
+            json!({"range": {"start": {"line": line, "character": 4},
+                             "end": {"line": line, "character": 7}}, "newText": "bar"})
+        };
+        let mut answer = json!({"changes": {
+            "file:///d:/work/Lib.pm": [edit(1), edit(3)],
+            client: [edit(1), edit(2)],
+        }});
+        server.respell_open_document_uris(&mut answer);
+        assert_eq!(answer, json!({"changes": {client: [edit(1), edit(2), edit(3)]}}));
+        Ok(())
+    }
 
     #[test]
     fn workspace_index_stale_for_document_false_when_document_is_not_open() {
